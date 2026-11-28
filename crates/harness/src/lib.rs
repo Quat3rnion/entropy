@@ -6,6 +6,7 @@
 
 pub mod attribution;
 pub mod board;
+pub mod dispatch;
 pub mod execution;
 pub mod fixture;
 pub mod leases;

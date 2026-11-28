@@ -314,6 +314,7 @@ impl Board {
         let allowed = matches!(
             (card.status, to),
             (CardStatus::Draft, CardStatus::Ready)
+                | (CardStatus::Ready, CardStatus::Running)
                 | (CardStatus::Ready, CardStatus::Paused)
                 | (CardStatus::Ready, CardStatus::Canceled)
                 | (CardStatus::Running, CardStatus::Paused)
@@ -342,6 +343,10 @@ impl Board {
     pub fn ready(&self, id: &str) -> Result<Card, BoardError> {
         self.transition(id, CardStatus::Ready, "card.ready")
     }
+    pub fn mark_running(&self, id: &str) -> Result<Card, BoardError> {
+        self.transition(id, CardStatus::Running, "card.dispatched")
+    }
+
     pub fn pause(&self, id: &str) -> Result<Card, BoardError> {
         self.transition(id, CardStatus::Paused, "card.paused")
     }
@@ -353,6 +358,10 @@ impl Board {
     }
     pub fn request_review(&self, id: &str) -> Result<Card, BoardError> {
         self.transition(id, CardStatus::Review, "card.review")
+    }
+
+    pub fn mark_done(&self, id: &str) -> Result<Card, BoardError> {
+        self.transition(id, CardStatus::Done, "card.done")
     }
 
     pub fn events(&self, id: &str) -> Result<Vec<Event>, BoardError> {
@@ -398,6 +407,73 @@ impl Board {
             .map_err(|e| BoardError::Io(e.to_string()))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| BoardError::Io(e.to_string()))
+    }
+
+    /// All cards in a project, newest first.
+    pub fn cards(&self, project_id: &str) -> Result<Vec<Card>, BoardError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload FROM cards WHERE project_id = ?1
+                 ORDER BY priority DESC, created_at ASC",
+            )
+            .map_err(|e| BoardError::Io(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![project_id], |row| {
+                let payload: String = row.get(0)?;
+                serde_json::from_str(&payload)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)
+            })
+            .map_err(|e| BoardError::Io(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| BoardError::Io(e.to_string()))
+    }
+
+    fn reaches(conn: &Connection, from: &str, target: &str, seen: &mut Vec<String>) -> bool {
+        if from == target {
+            return true;
+        }
+        if seen.iter().any(|s| s == from) {
+            return false;
+        }
+        seen.push(from.to_string());
+        let mut stmt = match conn.prepare("SELECT dep_id FROM deps WHERE card_id = ?1") {
+            Ok(stmt) => stmt,
+            Err(_) => return false,
+        };
+        let deps: Vec<String> = stmt
+            .query_map(params![from], |row| row.get(0))
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .collect();
+        deps.into_iter()
+            .any(|dep| Self::reaches(conn, &dep, target, seen))
+    }
+
+    /// Add an edge only when it cannot close a dependency cycle.
+    pub fn add_dependency(&self, card_id: &str, dep_id: &str) -> Result<(), BoardError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| BoardError::Io(e.to_string()))?;
+        if Self::reaches(&tx, dep_id, card_id, &mut Vec::new()) {
+            return Err(BoardError::Cycle(format!("{card_id} -> {dep_id}")));
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO deps (card_id, dep_id) VALUES (?1, ?2)",
+            params![card_id, dep_id],
+        )
+        .map_err(|e| BoardError::Io(e.to_string()))?;
+        let mut card = Self::card_in(&tx, card_id)?;
+        if !card.dependencies.iter().any(|d| d == dep_id) {
+            card.dependencies.push(dep_id.to_string());
+            Self::save(&tx, &card)?;
+        }
+        Self::event(&tx, card_id, "dependency.added", dep_id)?;
+        tx.commit().map_err(|e| BoardError::Io(e.to_string()))?;
+        Ok(())
     }
 
     pub fn ready_cards(&self, project_id: &str) -> Result<Vec<Card>, BoardError> {

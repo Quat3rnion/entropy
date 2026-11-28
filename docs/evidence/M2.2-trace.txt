@@ -1,0 +1,28 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.09s
+     Running tests/m2_2_dispatch.rs (target/debug/deps/m2_2_dispatch-bf2edff3366fa618)
+
+running 2 tests
+test dependency_cycles_are_rejected ... ok
+PLAN capacity=1
+  card-3cc6599b-c9dc-4e3d-b8f3-d6a560bb4f0c Waiting { card_id: "card-3cc6599b-c9dc-4e3d-b8f3-d6a560bb4f0c", reason: UnfinishedDependencies(["card-a5a23387-dbd3-4a47-ad45-5f8158932d5c"]) }
+  card-98039fde-2af8-4253-8219-d0ac44e2a4fa Waiting { card_id: "card-98039fde-2af8-4253-8219-d0ac44e2a4fa", reason: NotReady(Draft) }
+  card-a5a23387-dbd3-4a47-ad45-5f8158932d5c Reserved { card_id: "card-a5a23387-dbd3-4a47-ad45-5f8158932d5c", attempt_id: "attempt-de20a94f-fbad-4f69-877b-c51d3a27da2f" }
+  card-ac664c2b-f5da-4167-8fb5-abbee3c4e817 Waiting { card_id: "card-ac664c2b-f5da-4167-8fb5-abbee3c4e817", reason: CapacityFull { active: 0, capacity: 1 } }
+  card-38bcbf75-8275-4321-9fe8-c184a72a3a4d Waiting { card_id: "card-38bcbf75-8275-4321-9fe8-c184a72a3a4d", reason: CapacityFull { active: 0, capacity: 1 } }
+  card-58244580-c48f-49a5-b5e6-01d94905dad0 Waiting { card_id: "card-58244580-c48f-49a5-b5e6-01d94905dad0", reason: CapacityFull { active: 0, capacity: 1 } }
+  card-546e7577-aeb5-45b3-9b95-f2f66926e5d9 Waiting { card_id: "card-546e7577-aeb5-45b3-9b95-f2f66926e5d9", reason: NotReady(Done) }
+  card-a46a1560-c01e-4dc8-b228-34739df9dc22 Waiting { card_id: "card-a46a1560-c01e-4dc8-b228-34739df9dc22", reason: CapacityFull { active: 0, capacity: 1 } }
+PLAN capacity=5
+  card-3cc6599b-c9dc-4e3d-b8f3-d6a560bb4f0c Waiting { card_id: "card-3cc6599b-c9dc-4e3d-b8f3-d6a560bb4f0c", reason: UnfinishedDependencies(["card-a5a23387-dbd3-4a47-ad45-5f8158932d5c"]) }
+  card-98039fde-2af8-4253-8219-d0ac44e2a4fa Waiting { card_id: "card-98039fde-2af8-4253-8219-d0ac44e2a4fa", reason: NotReady(Draft) }
+  card-a5a23387-dbd3-4a47-ad45-5f8158932d5c Waiting { card_id: "card-a5a23387-dbd3-4a47-ad45-5f8158932d5c", reason: NotReady(Running) }
+  card-ac664c2b-f5da-4167-8fb5-abbee3c4e817 Reserved { card_id: "card-ac664c2b-f5da-4167-8fb5-abbee3c4e817", attempt_id: "attempt-db22f78a-0b25-4f4c-a86d-f85c2ea103ad" }
+  card-38bcbf75-8275-4321-9fe8-c184a72a3a4d Reserved { card_id: "card-38bcbf75-8275-4321-9fe8-c184a72a3a4d", attempt_id: "attempt-f90a3810-5e56-42c0-aa77-dae2a71f8687" }
+  card-58244580-c48f-49a5-b5e6-01d94905dad0 Reserved { card_id: "card-58244580-c48f-49a5-b5e6-01d94905dad0", attempt_id: "attempt-acd9e524-4df6-43b7-9c4b-acb4bf9d410b" }
+  card-546e7577-aeb5-45b3-9b95-f2f66926e5d9 Waiting { card_id: "card-546e7577-aeb5-45b3-9b95-f2f66926e5d9", reason: NotReady(Done) }
+  card-a46a1560-c01e-4dc8-b228-34739df9dc22 Reserved { card_id: "card-a46a1560-c01e-4dc8-b228-34739df9dc22", attempt_id: "attempt-bc7d20b2-b3c4-4832-a420-f6bb5d959917" }
+test dispatch_ordering_and_wait_reasons_are_deterministic ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
