@@ -1,0 +1,10 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.51s
+     Running tests/m2_3_journal.rs (target/debug/deps/m2_3_journal-840e55b6e80aa924)
+
+running 2 tests
+test recovery_returns_patch_checks_unread_question_and_next_action ... ok
+test three_crash_points_are_reconciled_without_duplicate_effects ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

@@ -9,6 +9,7 @@ pub mod board;
 pub mod dispatch;
 pub mod execution;
 pub mod fixture;
+pub mod journal;
 pub mod leases;
 pub mod store;
 pub mod types;
