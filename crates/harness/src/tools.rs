@@ -85,6 +85,7 @@ pub enum Builtin {
     AskOperator,
     BoardInspect,
     SessionRecover,
+    AgentMessage,
 }
 
 impl Builtin {
@@ -104,6 +105,7 @@ impl Builtin {
             Self::AskOperator => "ask_operator",
             Self::BoardInspect => "board_inspect",
             Self::SessionRecover => "session_recover",
+            Self::AgentMessage => "agent_message",
         }
     }
 
@@ -123,6 +125,7 @@ impl Builtin {
             Self::AskOperator,
             Self::BoardInspect,
             Self::SessionRecover,
+            Self::AgentMessage,
         ]
     }
 
@@ -326,6 +329,28 @@ impl Builtin {
                     .map_err(|e| ToolError::Workspace(e.to_string()))?;
                 Ok(ToolResult {
                     output: format!("{} {:?} priority {}", card.id, card.status, card.priority),
+                    log_handle: None,
+                    revision: None,
+                })
+            }
+            Self::AgentMessage => {
+                let store = Self::arg_str(args, "store")?;
+                let project = Self::arg_str(args, "project")?;
+                let worker = Self::arg_str(args, "worker")?;
+                let tool: crate::messaging::MessagingTool = serde_json::from_value(
+                    args.get("tool").cloned().ok_or_else(|| {
+                        ToolError::BadArguments("missing 'tool' object".to_string())
+                    })?,
+                )
+                .map_err(|e| ToolError::BadArguments(e.to_string()))?;
+                let messaging = crate::messaging::Messaging::open(std::path::Path::new(store))
+                    .map_err(ToolError::Workspace)?;
+                let identity = messaging
+                    .worker(project, worker)
+                    .map_err(ToolError::Workspace)?;
+                let result = identity.call(tool).map_err(ToolError::Workspace)?;
+                Ok(ToolResult {
+                    output: result.to_string(),
                     log_handle: None,
                     revision: None,
                 })

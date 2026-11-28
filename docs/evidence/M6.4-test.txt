@@ -1,0 +1,18 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.16s
+     Running tests/m6_gate.rs (/arboretum/entropy-m6-target/debug/deps/m6_gate-ee912aac61f6f824)
+
+running 5 tests
+no extensions: M3-style built-in read reached the model and the scripted loop finished
+plugin-only worker: factory loaded in worker; start, success and failure hooks ran; MCP disabled
+MCP-only worker: initialize, paginated discovery, and read succeeded; offline, local-only, unknown, conflicting and write tools did not reach the transport; malformed refresh invalidated prior discovery
+test m3_style_tool_loop_works_without_extensions ... ok
+test plugin_runs_only_in_worker_without_mcp ... ok
+skill authority: loaded an explicit procedure that claimed network access; the offline registry refused its tool call
+test opted_in_mcp_worker_discovers_and_calls_only_read_only_tools ... ok
+test skill_text_cannot_override_project_network_policy ... ok
+model input: A fact, A user preference, explicit global convention and restored A skill v1 present; B facts, preferences, history and skills absent; other A user and A history absent; restored procedure triggered a built-in read
+test actual_model_context_excludes_project_b_and_reflects_skill_rollback ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

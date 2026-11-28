@@ -1,0 +1,293 @@
+//! Publisher-facing forge interface and deterministic in-process adapters.
+
+use crate::types::Revision;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+
+/// The forge that owns a review.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ForgeKind {
+    GitHub,
+    GitLab,
+}
+
+/// One project and target branch, not an account-wide scope.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Target {
+    pub project_id: String,
+    pub branch: String,
+}
+
+impl Target {
+    /// Identify a target branch in a project.
+    pub fn new(project_id: impl Into<String>, branch: impl Into<String>) -> Self {
+        Self {
+            project_id: project_id.into(),
+            branch: branch.into(),
+        }
+    }
+}
+
+/// Required capability for the requested forge operation.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Scope {
+    /// Look up, create, or return drafts, but never merge.
+    Draft,
+    /// Manage drafts and perform a conditional merge.
+    Merge,
+}
+
+/// In-process credential model. Move it to the publisher; do not log or persist it.
+pub struct ScopedToken {
+    kind: ForgeKind,
+    target: Target,
+    scope: Scope,
+}
+
+impl ScopedToken {
+    /// Model a grant provisioned for one forge, project, and branch.
+    pub fn new(kind: ForgeKind, target: Target, scope: Scope) -> Self {
+        Self {
+            kind,
+            target,
+            scope,
+        }
+    }
+
+    fn authorize(&self, kind: ForgeKind, target: &Target, scope: Scope) -> Result<(), ForgeError> {
+        if self.kind == kind
+            && &self.target == target
+            && (scope == Scope::Draft || self.scope == Scope::Merge)
+        {
+            return Ok(());
+        }
+        Err(ForgeError::Denied)
+    }
+}
+
+/// Immutable payload used for lookup, review, and conditional merge.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Change {
+    pub target: Target,
+    pub base: Revision,
+    pub candidate_id: Revision,
+    pub files: BTreeMap<String, String>,
+}
+
+/// Remote review lifecycle.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ReviewState {
+    Draft,
+    Returned,
+    Merged { revision: Revision },
+}
+
+/// Remote review and the exact payload that it accepted.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Review {
+    pub id: String,
+    pub kind: ForgeKind,
+    pub change: Change,
+    pub state: ReviewState,
+}
+
+/// Forge outcomes that prevent publication or require reconciliation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ForgeError {
+    Denied,
+    LostResponse,
+    Stale { actual: Revision },
+    MissingReview,
+    ReviewConflict,
+}
+
+/// Remote operations available only with the publisher's credential.
+pub trait Forge {
+    fn kind(&self) -> ForgeKind;
+    fn head(&self, token: &ScopedToken, target: &Target) -> Result<Revision, ForgeError>;
+    fn lookup(&self, token: &ScopedToken, change: &Change) -> Result<Option<Review>, ForgeError>;
+    fn draft(&self, token: &ScopedToken, change: &Change) -> Result<Review, ForgeError>;
+    fn return_for_revision(
+        &self,
+        token: &ScopedToken,
+        change: &Change,
+    ) -> Result<Review, ForgeError>;
+    /// Compare the target to `change.base` in the same operation as the merge.
+    fn merge(&self, token: &ScopedToken, change: &Change) -> Result<Review, ForgeError>;
+}
+
+struct FakeRemote {
+    target: Target,
+    head: Revision,
+    reviews: HashMap<Revision, Review>,
+    lost_draft: bool,
+    lost_merge: bool,
+    advance_on_merge: Option<Revision>,
+}
+
+impl FakeRemote {
+    fn check_base(&self, change: &Change) -> Result<(), ForgeError> {
+        if self.head == change.base {
+            return Ok(());
+        }
+        Err(ForgeError::Stale {
+            actual: self.head.clone(),
+        })
+    }
+
+    fn review(&self, change: &Change) -> Result<Option<Review>, ForgeError> {
+        match self.reviews.get(&change.candidate_id) {
+            Some(review) if &review.change != change => Err(ForgeError::ReviewConflict),
+            review => Ok(review.cloned()),
+        }
+    }
+}
+
+macro_rules! fake_adapter {
+    ($(#[$meta:meta])* $adapter:ident, $kind:ident, $prefix:literal) => {
+        $(#[$meta])*
+        #[derive(Clone)]
+        pub struct $adapter(Arc<Mutex<FakeRemote>>);
+
+        impl $adapter {
+            /// Start an isolated remote for the given target and initial revision.
+            pub fn new(target: Target, head: Revision) -> Self {
+                Self(Arc::new(Mutex::new(FakeRemote {
+                    target,
+                    head,
+                    reviews: HashMap::new(),
+                    lost_draft: false,
+                    lost_merge: false,
+                    advance_on_merge: None,
+                })))
+            }
+
+            /// Simulate a target update from outside the publisher.
+            pub fn advance(&self, actual: Revision) {
+                self.0.lock().unwrap().head = actual;
+            }
+
+            /// Simulate a target update between the publisher's read and merge.
+            pub fn advance_on_next_merge(&self, actual: Revision) {
+                self.0.lock().unwrap().advance_on_merge = Some(actual);
+            }
+
+            /// Commit the next draft remotely but discard its response.
+            pub fn lose_next_draft_response(&self) {
+                self.0.lock().unwrap().lost_draft = true;
+            }
+
+            /// Commit the next merge remotely but discard its response.
+            pub fn lose_next_merge_response(&self) {
+                self.0.lock().unwrap().lost_merge = true;
+            }
+
+            /// Inspect the target directly from the fake's test control plane.
+            pub fn target_revision(&self) -> Revision {
+                self.0.lock().unwrap().head.clone()
+            }
+
+            /// Count remote reviews, including returned and merged reviews.
+            pub fn review_count(&self) -> usize {
+                self.0.lock().unwrap().reviews.len()
+            }
+
+            fn authorized(
+                &self,
+                token: &ScopedToken,
+                target: &Target,
+                scope: Scope,
+            ) -> Result<std::sync::MutexGuard<'_, FakeRemote>, ForgeError> {
+                token.authorize(self.kind(), target, scope)?;
+                let remote = self.0.lock().unwrap();
+                if &remote.target != target {
+                    return Err(ForgeError::Denied);
+                }
+                Ok(remote)
+            }
+        }
+
+        impl Forge for $adapter {
+            fn kind(&self) -> ForgeKind {
+                ForgeKind::$kind
+            }
+
+            fn head(&self, token: &ScopedToken, target: &Target) -> Result<Revision, ForgeError> {
+                Ok(self.authorized(token, target, Scope::Draft)?.head.clone())
+            }
+
+            fn lookup(&self, token: &ScopedToken, change: &Change) -> Result<Option<Review>, ForgeError> {
+                self.authorized(token, &change.target, Scope::Draft)?.review(change)
+            }
+
+            fn draft(&self, token: &ScopedToken, change: &Change) -> Result<Review, ForgeError> {
+                let mut remote = self.authorized(token, &change.target, Scope::Draft)?;
+                if let Some(review) = remote.review(change)? {
+                    return Ok(review);
+                }
+                remote.check_base(change)?;
+                let review = Review {
+                    id: format!("{}{}", $prefix, remote.reviews.len() + 1),
+                    kind: self.kind(),
+                    change: change.clone(),
+                    state: ReviewState::Draft,
+                };
+                remote.reviews.insert(change.candidate_id.clone(), review.clone());
+                if std::mem::take(&mut remote.lost_draft) {
+                    return Err(ForgeError::LostResponse);
+                }
+                Ok(review)
+            }
+
+            fn return_for_revision(
+                &self,
+                token: &ScopedToken,
+                change: &Change,
+            ) -> Result<Review, ForgeError> {
+                let mut remote = self.authorized(token, &change.target, Scope::Draft)?;
+                let mut review = remote.review(change)?.ok_or(ForgeError::MissingReview)?;
+                if matches!(review.state, ReviewState::Merged { .. }) {
+                    return Err(ForgeError::ReviewConflict);
+                }
+                review.state = ReviewState::Returned;
+                remote.reviews.insert(change.candidate_id.clone(), review.clone());
+                Ok(review)
+            }
+
+            fn merge(&self, token: &ScopedToken, change: &Change) -> Result<Review, ForgeError> {
+                let mut remote = self.authorized(token, &change.target, Scope::Merge)?;
+                let mut review = remote.review(change)?.ok_or(ForgeError::MissingReview)?;
+                match review.state {
+                    ReviewState::Merged { .. } => return Ok(review),
+                    ReviewState::Returned => return Err(ForgeError::ReviewConflict),
+                    ReviewState::Draft => {}
+                }
+                if let Some(actual) = remote.advance_on_merge.take() {
+                    remote.head = actual;
+                }
+                remote.check_base(change)?;
+                remote.head.clone_from(&change.candidate_id);
+                review.state = ReviewState::Merged { revision: remote.head.clone() };
+                remote.reviews.insert(change.candidate_id.clone(), review.clone());
+                if std::mem::take(&mut remote.lost_merge) {
+                    return Err(ForgeError::LostResponse);
+                }
+                Ok(review)
+            }
+        }
+    };
+}
+
+fake_adapter!(
+    /// GitHub-style in-process adapter with draft pull requests.
+    GitHub,
+    GitHub,
+    "PR#"
+);
+fake_adapter!(
+    /// GitLab-style in-process adapter with draft merge requests.
+    GitLab,
+    GitLab,
+    "MR!"
+);

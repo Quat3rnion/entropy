@@ -1,0 +1,29 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.92s
+     Running tests/m5_publish.rs (/arboretum/entropy-m5-target/debug/deps/m5_publish-044316315df43c52)
+
+running 8 tests
+PatchOnly: 1533cce3c5e6c16b810d37e2e9a8c2b51ea817e0ed8a448e934c97a300e08126 exported with no forge configured
+GitLab denied wrong-project and draft-only merge credentials: 1533cce3c5e6c16b810d37e2e9a8c2b51ea817e0ed8a448e934c97a300e08126
+test gitlab_denies_wrong_project_and_draft_only_merge_credentials ... ok
+GitLab rejected stale candidate: base=897549097349d6aca8ddcaa7861cff8ac7613bcc, target=9790bdbff795d51192af58b3c692cb019d0e6073, candidate=1533cce3c5e6c16b810d37e2e9a8c2b51ea817e0ed8a448e934c97a300e08126, race=false
+GitHub rejected stale candidate: base=897549097349d6aca8ddcaa7861cff8ac7613bcc, target=9790bdbff795d51192af58b3c692cb019d0e6073, candidate=1533cce3c5e6c16b810d37e2e9a8c2b51ea817e0ed8a448e934c97a300e08126, race=true
+Card tightened AutoMerge to PatchOnly: 1533cce3c5e6c16b810d37e2e9a8c2b51ea817e0ed8a448e934c97a300e08126
+test card_can_tighten_auto_merge_to_patch_only ... ok
+DraftPrMr: 1533cce3c5e6c16b810d37e2e9a8c2b51ea817e0ed8a448e934c97a300e08126 stayed draft despite weaker card policy and merge credential
+test patch_only_and_draft_policies_cannot_be_weakened ... ok
+GitHub verified merge: remote=PR#2, base=9790bdbff795d51192af58b3c692cb019d0e6073, candidate=3b10d520a65ff12071da11fa943e042bf98b1027c6afe72d1bb0a246e0c7b24e, landed=3b10d520a65ff12071da11fa943e042bf98b1027c6afe72d1bb0a246e0c7b24e, checks=[CheckEvidence { command: "grep -qx 'fixed' parser.rs", base_revision: "9790bdbff795d51192af58b3c692cb019d0e6073", verifier_revision: "patch-2cc811b09c5b54a99b06f68288447f9e473f70babb97153b1bc8dbdb8458899d", base: Failed, candidate: Passed }, CheckEvidence { command: "test -f app.rs", base_revision: "9790bdbff795d51192af58b3c692cb019d0e6073", verifier_revision: "patch-2cc811b09c5b54a99b06f68288447f9e473f70babb97153b1bc8dbdb8458899d", base: Passed, candidate: Passed }]
+test github_rejects_advance_at_merge ... ok
+AutoMerge governing edit: failed prior check rejected; passing edit f513808d27f0effa8457294697a32922f7ddc47ef74204bda0834e63536bbb39 needed human approval
+GitLab verified merge: remote=MR!2, base=897549097349d6aca8ddcaa7861cff8ac7613bcc, candidate=c98625cf0142772b77b0236494205840d62190ac0bb2d1d4ef156d64ae38b491, landed=c98625cf0142772b77b0236494205840d62190ac0bb2d1d4ef156d64ae38b491, checks=[CheckEvidence { command: "grep -qx 'fixed' parser.rs", base_revision: "897549097349d6aca8ddcaa7861cff8ac7613bcc", verifier_revision: "patch-1956836fea7e8769302f01aa3dcb90096dcffbe636f38789cb9c423d8bfd6c5d", base: Failed, candidate: Passed }, CheckEvidence { command: "test -f app.rs", base_revision: "897549097349d6aca8ddcaa7861cff8ac7613bcc", verifier_revision: "patch-1956836fea7e8769302f01aa3dcb90096dcffbe636f38789cb9c423d8bfd6c5d", base: Passed, candidate: Passed }]
+GitHub verified merge: remote=PR#2, base=897549097349d6aca8ddcaa7861cff8ac7613bcc, candidate=c98625cf0142772b77b0236494205840d62190ac0bb2d1d4ef156d64ae38b491, landed=c98625cf0142772b77b0236494205840d62190ac0bb2d1d4ef156d64ae38b491, checks=[CheckEvidence { command: "grep -qx 'fixed' parser.rs", base_revision: "897549097349d6aca8ddcaa7861cff8ac7613bcc", verifier_revision: "patch-1956836fea7e8769302f01aa3dcb90096dcffbe636f38789cb9c423d8bfd6c5d", base: Failed, candidate: Passed }, CheckEvidence { command: "test -f app.rs", base_revision: "897549097349d6aca8ddcaa7861cff8ac7613bcc", verifier_revision: "patch-1956836fea7e8769302f01aa3dcb90096dcffbe636f38789cb9c423d8bfd6c5d", base: Passed, candidate: Passed }]
+GitLab recovered lost draft and merge responses; returned=1533cce3c5e6c16b810d37e2e9a8c2b51ea817e0ed8a448e934c97a300e08126
+GitHub recovered lost draft and merge responses; returned=1533cce3c5e6c16b810d37e2e9a8c2b51ea817e0ed8a448e934c97a300e08126
+test governing_edit_needs_human_under_prior_policy_and_all_prior_checks ... ok
+test gitlab_review_retry_return_and_merge ... ok
+GitLab verified merge: remote=MR!1, base=9790bdbff795d51192af58b3c692cb019d0e6073, candidate=3b10d520a65ff12071da11fa943e042bf98b1027c6afe72d1bb0a246e0c7b24e, landed=3b10d520a65ff12071da11fa943e042bf98b1027c6afe72d1bb0a246e0c7b24e, checks=[CheckEvidence { command: "grep -qx 'fixed' parser.rs", base_revision: "9790bdbff795d51192af58b3c692cb019d0e6073", verifier_revision: "patch-2cc811b09c5b54a99b06f68288447f9e473f70babb97153b1bc8dbdb8458899d", base: Failed, candidate: Passed }, CheckEvidence { command: "test -f app.rs", base_revision: "9790bdbff795d51192af58b3c692cb019d0e6073", verifier_revision: "patch-2cc811b09c5b54a99b06f68288447f9e473f70babb97153b1bc8dbdb8458899d", base: Passed, candidate: Passed }]
+test github_review_retry_return_and_merge ... ok
+test gitlab_rejects_already_advanced_target ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+

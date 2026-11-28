@@ -1,0 +1,53 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.11s
+     Running tests/m4_gate.rs (/arboretum/entropy-m4-target/debug/deps/m4_gate-9c83fc256c440285)
+
+running 1 test
+API child patch-b0223d74660ccdfa70974f238a897c726d029f390a5e23e77b5b0a9b95cf4064 Passed: rustc --test app.rs -o api-suite && ./api-suite
+CLI child patch-aaec54525171bd931ae829a0bc4ef35312ee43646fb1cfcf3c112ac591c85d5b Passed: rustc --test parser.rs -o cli-suite && ./cli-suite
+Parent feature-4b41d64773acc787399c5c9e1258b22be8efb7f8d5bfcd6cb260a40d45fee9a1 Failed (before handoff)
+
+running 3 tests
+test api::emits_v2 ... ok
+test cli::parses_its_contract ... ok
+test cli_reads_real_api_output ... FAILED
+
+failures:
+
+---- cli_reads_real_api_output stdout ----
+
+thread 'cli_reads_real_api_output' (2085336) panicked at <anon>:6:34:
+assertion `left == right` failed
+  left: None
+ right: Some(7)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    cli_reads_real_api_output
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Restored accepted contract 2 via question 2; one correlated reply
+Parent feature-3c479035fd9b8a2b52728a15802034763786eaac49184a750f2647973bffe191 Passed (after handoff)
+
+running 3 tests
+test api::emits_v2 ... ok
+test cli::parses_its_contract ... ok
+test cli_reads_real_api_output ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Base a5f9d489ed58e95dde5dd7e31accd4b9446b36fe Failed; common regression:
+rustc --test - -o end-to-end <<'RS' && ./end-to-end
+#[path = "app.rs"]
+mod api;
+#[path = "parser.rs"]
+mod cli;
+#[test]
+fn cli_reads_real_api_output() { assert_eq!(cli::parse(api::output()), Some(7)); }
+RS
+test two_green_children_can_make_a_red_parent_until_the_offline_handoff_is_replayed ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.54s
+

@@ -62,7 +62,7 @@ pub struct Question {
     pub asked_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecoveryAction {
     Dispatch,
     RetryUnknown(String),

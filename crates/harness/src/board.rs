@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum CardStatus {
     Draft,
     Ready,
@@ -147,6 +148,14 @@ impl Board {
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    /// Event-writing connection for integration adapters such as the Discord
+    /// bridge. Callers must insert through the same schema as `Self::event`.
+    pub fn conn_for_events(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, Connection>, BoardError> {
+        self.lock()
     }
 
     pub fn scratch_db(name: &str) -> PathBuf {

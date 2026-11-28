@@ -1,0 +1,13 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.10s
+     Running tests/integration_wiring.rs (/arboretum/entropy-integrate-target/debug/deps/integration_wiring-702f6f8cb95ada20)
+
+running 2 tests
+test publisher_rejects_actors_without_delegation_authority ... ok
+JOIN OUTPUT null
+POST OUTPUT 1
+UNREAD [{"message":{"body":"api contract v2","id":1,"kind":{"Post":{"channel":"project"}},"mentions":[],"sender":"A"},"wake":false}]
+test messaging_is_exposed_through_the_tool_registry ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

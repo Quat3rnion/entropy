@@ -1,0 +1,171 @@
+    Updating crates.io index
+     Locking 4 packages to highest compatible versions
+      Adding ascii v1.1.0
+      Adding chunked_transfer v1.5.0
+      Adding httpdate v1.0.3
+      Adding tiny_http v0.12.0
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling serde_core v1.0.229
+   Compiling find-msvc-tools v0.1.16
+   Compiling shlex v2.0.1
+   Compiling typenum v1.20.1
+   Compiling autocfg v1.5.1
+   Compiling vcpkg v0.2.15
+   Compiling pkg-config v0.3.34
+   Compiling libc v0.2.191
+   Compiling serde v1.0.229
+   Compiling zmij v1.0.23
+   Compiling foldhash v0.2.0
+   Compiling getrandom v0.4.3
+   Compiling cfg-if v1.0.5
+   Compiling serde_json v1.0.154
+   Compiling hashbrown v0.17.2
+   Compiling const-oid v0.10.3
+   Compiling cc v1.12.0
+   Compiling thiserror v2.0.21
+   Compiling fallible-iterator v0.3.0
+   Compiling httpdate v1.0.3
+   Compiling iana-time-zone v0.1.65
+   Compiling chunked_transfer v1.5.0
+   Compiling ascii v1.1.0
+   Compiling itoa v1.0.19
+   Compiling num-traits v0.2.19
+   Compiling bitflags v2.13.2
+   Compiling memchr v2.8.3
+   Compiling smallvec v1.16.6
+   Compiling cpufeatures v0.3.1
+   Compiling fallible-streaming-iterator v0.1.9
+   Compiling log v0.4.35
+   Compiling tiny_http v0.12.0
+   Compiling hashlink v0.12.2
+   Compiling syn v3.0.10
+   Compiling hybrid-array v0.4.15
+   Compiling libsqlite3-sys v0.40.0
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.1
+   Compiling digest v0.11.3
+   Compiling sha2 v0.11.2
+   Compiling uuid v1.29.3
+   Compiling serde_derive v1.0.229
+   Compiling thiserror-impl v2.0.21
+   Compiling chrono v0.4.45
+   Compiling rusqlite v0.43.0
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+warning: unused import: `Request`
+  --> crates/harness/src/server.rs:10:33
+   |
+10 | use tiny_http::{Header, Method, Request, Response, StatusCode};
+   |                                 ^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+error[E0277]: the trait bound `TickReport: serde::Serialize` is not satisfied
+   --> crates/harness/src/server.rs:97:38
+    |
+ 97 |                     Ok(report) => ok(json!(report)),
+    |                                      ^^^^^^^^^^^^^
+    |                                      |
+    |                                      unsatisfied trait bound
+    |                                      required by a bound introduced by this call
+    |
+help: the trait `Serialize` is not implemented for `TickReport`
+   --> crates/harness/src/controller.rs:18:1
+    |
+ 18 | pub struct TickReport {
+    | ^^^^^^^^^^^^^^^^^^^^^
+    = note: for local types consider adding `#[derive(serde::Serialize)]` to your `TickReport` type
+    = note: for types from other crates check whether the crate offers a `serde` feature flag
+    = help: the following other types implement trait `Serialize`:
+              &'a T
+              &'a mut T
+              ()
+              (T,)
+              (T0, T1)
+              (T0, T1, T2)
+              (T0, T1, T2, T3)
+              (T0, T1, T2, T3, T4)
+            and 157 others
+    = note: required for `&TickReport` to implement `Serialize`
+note: required by a bound in `to_value`
+   --> /home/quaternion/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_json-1.0.154/src/value/mod.rs:997:8
+    |
+995 | pub fn to_value<T>(value: T) -> Result<Value, Error>
+    |        -------- required by a bound in this function
+996 | where
+997 |     T: Serialize,
+    |        ^^^^^^^^^ required by this bound in `to_value`
+    = note: this error originates in the macro `$crate::json_internal` which comes from the expansion of the macro `json` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0308]: mismatched types
+    --> crates/harness/src/server.rs:102:88
+     |
+ 102 |                 let project_id = crate::server::query_param(path, "project").unwrap_or("");
+     |                                                                              --------- ^^ expected `String`, found `&str`
+     |                                                                              |
+     |                                                                              arguments to this method are incorrect
+     |
+help: the return type of this call is `&'static str` due to the type of the argument passed
+    --> crates/harness/src/server.rs:102:34
+     |
+ 102 |                 let project_id = crate::server::query_param(path, "project").unwrap_or("");
+     |                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^--^
+     |                                                                                        |
+     |                                                                                        this argument influences the return type of `unwrap_or`
+note: method defined here
+    --> /home/quaternion/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/option.rs:1036:18
+     |
+1036 |     pub const fn unwrap_or(self, default: T) -> T
+     |                  ^^^^^^^^^
+help: try using a conversion method
+     |
+ 102 |                 let project_id = crate::server::query_param(path, "project").unwrap_or("".to_string());
+     |                                                                                          ++++++++++++
+
+error[E0308]: mismatched types
+   --> crates/harness/src/server.rs:103:57
+    |
+103 |                 let cards = self.controller.board.cards(project_id).unwrap_or_default();
+    |                                                   ----- ^^^^^^^^^^ expected `&str`, found `String`
+    |                                                   |
+    |                                                   arguments to this method are incorrect
+    |
+note: method defined here
+   --> crates/harness/src/board.rs:413:12
+    |
+413 |     pub fn cards(&self, project_id: &str) -> Result<Vec<Card>, BoardError> {
+    |            ^^^^^        ----------------
+help: consider borrowing here
+    |
+103 |                 let cards = self.controller.board.cards(&project_id).unwrap_or_default();
+    |                                                         +
+
+error[E0308]: mismatched types
+   --> crates/harness/src/server.rs:107:27
+    |
+107 |                     .plan(project_id)
+    |                      ---- ^^^^^^^^^^ expected `&str`, found `String`
+    |                      |
+    |                      arguments to this method are incorrect
+    |
+note: method defined here
+   --> crates/harness/src/dispatch.rs:49:12
+    |
+ 49 |     pub fn plan(&self, project_id: &str) -> Result<Vec<Decision>, BoardError> {
+    |            ^^^^        ----------------
+help: consider borrowing here
+    |
+107 |                     .plan(&project_id)
+    |                           +
+
+warning: unused import: `std::io::Read`
+   --> crates/harness/src/server.rs:157:17
+    |
+157 |             use std::io::Read;
+    |                 ^^^^^^^^^^^^^
+
+Some errors have detailed explanations: E0277, E0308.
+For more information about an error, try `rustc --explain E0277`.
+warning: `harness` (lib) generated 2 warnings
+error: could not compile `harness` (lib) due to 4 previous errors; 2 warnings emitted

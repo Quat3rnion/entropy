@@ -1,0 +1,10 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.09s
+     Running tests/m6_skills.rs (/arboretum/entropy-m6-target/debug/deps/m6_skills-508b6f40bc8baae4)
+
+running 1 test
+skills: later card consumed revision 1, then 2; disable survived restart; rollback restored 1 and its origin
+test later_cards_load_automatic_and_requested_revisions ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

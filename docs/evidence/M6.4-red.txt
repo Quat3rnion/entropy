@@ -1,0 +1,37 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+error[E0433]: cannot find module or crate `harness` in this scope
+   --> crates/harness/src/discord.rs:215:17
+    |
+215 |         board: &harness::board::Board,
+    |                 ^^^^^^^ use of unresolved module or unlinked crate `harness`
+    |
+    = help: if you wanted to use a crate named `harness`, use `cargo add harness` to add it to your `Cargo.toml`
+help: consider importing this module
+    |
+  4 + use crate::board;
+    |
+help: if you import `board`, refer to it directly
+    |
+215 -         board: &harness::board::Board,
+215 +         board: &board::Board,
+    |
+
+error[E0433]: cannot find module or crate `harness` in this scope
+   --> crates/harness/src/discord.rs:239:17
+    |
+239 |         board: &harness::board::Board,
+    |                 ^^^^^^^ use of unresolved module or unlinked crate `harness`
+    |
+    = help: if you wanted to use a crate named `harness`, use `cargo add harness` to add it to your `Cargo.toml`
+help: consider importing this module
+    |
+  4 + use crate::board;
+    |
+help: if you import `board`, refer to it directly
+    |
+239 -         board: &harness::board::Board,
+239 +         board: &board::Board,
+    |
+
+For more information about this error, try `rustc --explain E0433`.
+error: could not compile `harness` (lib) due to 2 previous errors

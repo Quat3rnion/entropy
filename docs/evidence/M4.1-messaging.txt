@@ -1,0 +1,10 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.34s
+     Running tests/m4_messaging.rs (/arboretum/entropy-m4-target/debug/deps/m4_messaging-031b54046d589567)
+
+running 2 tests
+test channel_membership_project_scope_and_wake_limit_do_not_drop_mail ... ok
+test restart_recovers_question_and_commits_only_one_correlated_reply ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

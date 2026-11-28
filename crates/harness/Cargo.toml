@@ -13,5 +13,6 @@ chrono.workspace = true
 uuid.workspace = true
 sha2.workspace = true
 rusqlite.workspace = true
+tiny_http.workspace = true
 
 [dev-dependencies]

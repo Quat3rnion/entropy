@@ -1,0 +1,26 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.77s
+     Running tests/m7_4_gate.rs (/arboretum/entropy-m7-target/debug/deps/m7_4_gate-a2f7c58e598c075b)
+
+running 1 test
+test discord_and_board_operator_gate ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/m7_api.rs (/arboretum/entropy-m7-target/debug/deps/m7_api-eb83997405c7b601)
+
+running 2 tests
+test missing_check_never_displays_as_passed ... ok
+test web_api_matches_cli_board_operations ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/m7_discord.rs (/arboretum/entropy-m7-target/debug/deps/m7_discord-2a84e5305f1c48f5)
+
+running 3 tests
+test delivery_failure_is_recoverable_and_thread_can_be_locked ... ok
+test private_context_and_approvals_stay_off_the_channel ... ok
+test two_threads_route_to_two_sessions_without_cross_delivery ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

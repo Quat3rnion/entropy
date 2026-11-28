@@ -5,16 +5,27 @@
 //! deltas, and are reconstructed in clean checkouts.
 
 pub mod agent;
+pub mod assembler;
 pub mod attribution;
 pub mod board;
 pub mod budget;
 pub mod command;
 pub mod controller;
+pub mod delegation;
 pub mod dispatch;
+pub mod discord;
 pub mod execution;
 pub mod fixture;
+pub mod forge;
 pub mod journal;
 pub mod leases;
+pub mod memory;
+pub mod messaging;
+pub mod plugins;
+pub mod policy;
+pub mod publish;
+pub mod server;
+pub mod skills;
 pub mod store;
 pub mod types;
 pub mod tools;
