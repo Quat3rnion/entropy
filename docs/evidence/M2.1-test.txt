@@ -1,0 +1,12 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.02s
+     Running tests/m2_1_board.rs (target/debug/deps/m2_1_board-2d38686a71bb55d7)
+
+running 4 tests
+test lifecycle_transitions_and_events_are_ordered ... ok
+test pause_cancel_resume_and_review_follow_the_state_machine ... ok
+test create_and_inspect_never_start_a_card ... ok
+test board_state_survives_reopen ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

@@ -5,6 +5,7 @@
 //! deltas, and are reconstructed in clean checkouts.
 
 pub mod attribution;
+pub mod board;
 pub mod execution;
 pub mod fixture;
 pub mod leases;
