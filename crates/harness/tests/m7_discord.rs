@@ -32,9 +32,14 @@ fn two_threads_route_to_two_sessions_without_cross_delivery() {
     assert!(replayed.is_empty(), "replayed event must not deliver twice");
 
     let unauthorized = bridge.receive(&event("evt-2", "thread-A", "user-2", "steer"));
-    assert!(matches!(unauthorized, Err(BridgeError::Unauthorized { .. })));
+    assert!(matches!(
+        unauthorized,
+        Err(BridgeError::Unauthorized { .. })
+    ));
 
-    let posted = bridge.post("thread-B", "https://example.test/card/1", None).unwrap();
+    let posted = bridge
+        .post("thread-B", "https://example.test/card/1", None)
+        .unwrap();
     assert_eq!(posted.session_id, "session-B");
     assert_eq!(posted.kind, OutboundKind::Link);
 }
@@ -65,7 +70,9 @@ fn private_context_and_approvals_stay_off_the_channel() {
 fn delivery_failure_is_recoverable_and_thread_can_be_locked() {
     let bridge = Bridge::new();
     bridge.bind("thread-A", "session-A", &["user-1"]).unwrap();
-    bridge.fail_delivery("thread-A", "board delivery failed").unwrap();
+    bridge
+        .fail_delivery("thread-A", "board delivery failed")
+        .unwrap();
     assert_eq!(bridge.failures(), vec!["thread-A".to_string()]);
     assert!(bridge
         .outbox()

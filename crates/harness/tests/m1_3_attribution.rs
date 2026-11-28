@@ -30,7 +30,11 @@ fn diff(repo: &DisposableRepo, checkout: &PathBuf) -> String {
         .current_dir(checkout)
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let _ = repo;
     String::from_utf8(out.stdout).unwrap()
 }
@@ -57,13 +61,29 @@ fn two_cards_reconstruct_independently_and_keep_the_human_edit() {
     let diff_a = diff(&repo, &checkout_a);
     let diff_b = diff(&repo, &checkout_b);
     assert!(diff_a.contains("card A"), "A diff must contain A's edit");
-    assert!(!diff_a.contains("card B"), "A diff must not contain B's edit");
+    assert!(
+        !diff_a.contains("card B"),
+        "A diff must not contain B's edit"
+    );
     assert!(diff_b.contains("card B"), "B diff must contain B's edit");
-    assert!(!diff_b.contains("card A"), "B diff must not contain A's edit");
+    assert!(
+        !diff_b.contains("card A"),
+        "B diff must not contain A's edit"
+    );
     assert!(diff_a.contains("maintainer") && diff_b.contains("maintainer"));
 
-    repo.git_ok(&["worktree", "remove", "--force", checkout_a.to_str().unwrap()]);
-    repo.git_ok(&["worktree", "remove", "--force", checkout_b.to_str().unwrap()]);
+    repo.git_ok(&[
+        "worktree",
+        "remove",
+        "--force",
+        checkout_a.to_str().unwrap(),
+    ]);
+    repo.git_ok(&[
+        "worktree",
+        "remove",
+        "--force",
+        checkout_b.to_str().unwrap(),
+    ]);
     std::fs::remove_dir_all(&checkout_a).ok();
     std::fs::remove_dir_all(&checkout_b).ok();
 }
@@ -74,17 +94,29 @@ fn stale_base_and_ambiguous_edits_are_reported() {
     let ws = repo.workspace();
     ws.claim("app.rs", "A").unwrap();
     let first = ws.edit("card-A", "app.rs", "A", A_EDIT).unwrap();
-    assert_eq!(first.result_revision, harness::types::revision_of(A_EDIT.as_bytes()));
+    assert_eq!(
+        first.result_revision,
+        harness::types::revision_of(A_EDIT.as_bytes())
+    );
 
     let stale = ws.edit("card-A", "app.rs", "A", "second edit\n");
-    assert!(matches!(stale, Err(AttributionError::Claim(ClaimError::StaleBase { .. }))));
+    assert!(matches!(
+        stale,
+        Err(AttributionError::Claim(ClaimError::StaleBase { .. }))
+    ));
 
     let wrong_owner = ws.edit("card-A", "app.rs", "B", "other\n");
-    assert!(matches!(wrong_owner, Err(AttributionError::Ambiguous { .. })));
+    assert!(matches!(
+        wrong_owner,
+        Err(AttributionError::Ambiguous { .. })
+    ));
 
     // A second card cannot silently take over an already attributed file.
     let wrong_card = ws.edit("card-Z", "app.rs", "A", "third\n");
-    assert!(matches!(wrong_card, Err(AttributionError::Ambiguous { .. })));
+    assert!(matches!(
+        wrong_card,
+        Err(AttributionError::Ambiguous { .. })
+    ));
 }
 
 #[test]
@@ -95,7 +127,10 @@ fn handoff_produces_a_fresh_base_for_the_successor() {
     repo.write("parser.rs", B_EDIT);
     let second = ws.handoff("parser.rs", "B", first.generation).unwrap();
     let _ = &ws;
-    assert_eq!(second.base_revision, harness::types::revision_of(B_EDIT.as_bytes()));
+    assert_eq!(
+        second.base_revision,
+        harness::types::revision_of(B_EDIT.as_bytes())
+    );
 
     let delta = ws.edit("card-B", "parser.rs", "B", B_EDIT).unwrap();
     assert_eq!(delta.base_revision, second.base_revision);

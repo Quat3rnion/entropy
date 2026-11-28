@@ -10,7 +10,7 @@ use harness::journal::Journal;
 use harness::messaging::Messaging;
 use harness::policy::{Policy, ProjectPolicy};
 use harness::publish::{PublishError, Publisher};
-use harness::tools::{args, arg_str, ToolContext, ToolEgress, ToolRegistry};
+use harness::tools::{arg_str, args, ToolContext, ToolEgress, ToolRegistry};
 use harness::types::scratch_root;
 use serde_json::json;
 use std::sync::Arc;
@@ -99,7 +99,9 @@ fn publisher_rejects_actors_without_delegation_authority() {
     let delegation = Delegation::open(&delegation_path, &board, &budgets, &ws).unwrap();
 
     let project = board.create_project("publish").unwrap();
-    let parent = board.create_card(&project.id, "feature", "", 1, &[]).unwrap();
+    let parent = board
+        .create_card(&project.id, "feature", "", 1, &[])
+        .unwrap();
     delegation
         .name_owner(&parent.id, "integration-owner", &["app.rs"])
         .unwrap();
@@ -114,18 +116,9 @@ fn publisher_rejects_actors_without_delegation_authority() {
 
     let publish_db = root.join(format!("wiring-publish-{tag}.db"));
     let policy = ProjectPolicy::new(Policy::PatchOnly, ["cargo test"], ["app.rs"]).unwrap();
-    let mut publisher = Publisher::open(
-        &publish_db,
-        Target::new(&project.id, "main"),
-        policy,
-    )
-    .unwrap();
-    let refusal = publisher.publish_authorized(
-        "candidate-1",
-        &delegation,
-        &parent.id,
-        "child",
-    );
+    let mut publisher =
+        Publisher::open(&publish_db, Target::new(&project.id, "main"), policy).unwrap();
+    let refusal = publisher.publish_authorized("candidate-1", &delegation, &parent.id, "child");
     assert!(matches!(refusal, Err(PublishError::Unauthorized(_))));
 
     std::fs::remove_file(&delegation_path).ok();

@@ -32,9 +32,20 @@ pub struct FileClaim {
 /// Why a claim or handoff was refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClaimError {
-    Conflict { path: String, owner: String },
-    StaleGeneration { path: String, expected: u64, actual: u64 },
-    StaleBase { path: String, expected: Revision, actual: Revision },
+    Conflict {
+        path: String,
+        owner: String,
+    },
+    StaleGeneration {
+        path: String,
+        expected: u64,
+        actual: u64,
+    },
+    StaleBase {
+        path: String,
+        expected: Revision,
+        actual: Revision,
+    },
     NotFound(String),
     Io(String),
 }
@@ -45,12 +56,23 @@ impl fmt::Display for ClaimError {
             Self::Conflict { path, owner } => {
                 write!(f, "path {path} is already claimed by {owner}")
             }
-            Self::StaleGeneration { path, expected, actual } => write!(
+            Self::StaleGeneration {
+                path,
+                expected,
+                actual,
+            } => write!(
                 f,
                 "stale generation for {path}: expected {expected}, found {actual}"
             ),
-            Self::StaleBase { path, expected, actual } => {
-                write!(f, "stale base for {path}: expected {expected}, found {actual}")
+            Self::StaleBase {
+                path,
+                expected,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "stale base for {path}: expected {expected}, found {actual}"
+                )
             }
             Self::NotFound(path) => write!(f, "path not found: {path}"),
             Self::Io(msg) => write!(f, "workspace error: {msg}"),
@@ -72,7 +94,7 @@ pub fn scratch_root() -> PathBuf {
 
 /// Read a file and compute its content revision.
 pub fn file_revision(root: &Path, rel: &str) -> Result<Revision, ClaimError> {
-    let bytes = std::fs::read(root.join(rel))
-        .map_err(|e| ClaimError::Io(format!("read {rel}: {e}")))?;
+    let bytes =
+        std::fs::read(root.join(rel)).map_err(|e| ClaimError::Io(format!("read {rel}: {e}")))?;
     Ok(revision_of(&bytes))
 }

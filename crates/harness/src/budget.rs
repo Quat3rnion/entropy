@@ -140,8 +140,8 @@ impl BudgetLedger {
 
     pub fn set_budget(&self, card_id: &str, budget: &Budget) -> Result<(), BudgetError> {
         let conn = self.lock()?;
-        let payload = serde_json::to_string(budget)
-            .map_err(|e| BudgetError::Corrupt(e.to_string()))?;
+        let payload =
+            serde_json::to_string(budget).map_err(|e| BudgetError::Corrupt(e.to_string()))?;
         let initial = serde_json::to_string(&Usage {
             cost: Some(0.0),
             ..Default::default()
@@ -181,8 +181,8 @@ impl BudgetLedger {
         let mut usage: Usage =
             serde_json::from_str(&payload).map_err(|e| BudgetError::Corrupt(e.to_string()))?;
         usage.add(delta);
-        let updated = serde_json::to_string(&usage)
-            .map_err(|e| BudgetError::Corrupt(e.to_string()))?;
+        let updated =
+            serde_json::to_string(&usage).map_err(|e| BudgetError::Corrupt(e.to_string()))?;
         conn.execute(
             "UPDATE runs SET usage = ?1 WHERE card_id = ?2",
             params![updated, card_id],
@@ -243,8 +243,8 @@ impl BudgetLedger {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .map_err(|_| BudgetError::NotFound(card_id.to_string()))?;
-        let budget: Budget = serde_json::from_str(&budget_json)
-            .map_err(|e| BudgetError::Corrupt(e.to_string()))?;
+        let budget: Budget =
+            serde_json::from_str(&budget_json).map_err(|e| BudgetError::Corrupt(e.to_string()))?;
         let usage: Usage =
             serde_json::from_str(&usage_json).map_err(|e| BudgetError::Corrupt(e.to_string()))?;
         if canceled != 0 {

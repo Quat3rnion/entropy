@@ -41,9 +41,14 @@ fn headless_question_releases_capacity_and_resumes_with_context() {
     board.mark_running(&card.id).unwrap();
 
     let dispatcher = Dispatcher::new(board.clone(), 1);
-    assert!(dispatcher.plan(&project.id).unwrap().iter().all(|d| {
-        !matches!(d, harness::dispatch::Decision::Reserved { .. })
-    }), "running card uses the only slot");
+    assert!(
+        dispatcher
+            .plan(&project.id)
+            .unwrap()
+            .iter()
+            .all(|d| { !matches!(d, harness::dispatch::Decision::Reserved { .. }) }),
+        "running card uses the only slot"
+    );
 
     let question = journal.ask(&card.id, "Which API shape?").unwrap();
     board.pause(&card.id).unwrap();
@@ -64,18 +69,23 @@ fn headless_question_releases_capacity_and_resumes_with_context() {
         "the freed slot went to the other Ready card"
     );
 
-    journal.record_check(&harness::journal::Check {
-        card_id: card.id.clone(),
-        name: "cargo test".to_string(),
-        passed: true,
-        revision: "rev-1".to_string(),
-        recorded_at: chrono::Utc::now(),
-    }).unwrap();
+    journal
+        .record_check(&harness::journal::Check {
+            card_id: card.id.clone(),
+            name: "cargo test".to_string(),
+            passed: true,
+            revision: "rev-1".to_string(),
+            recorded_at: chrono::Utc::now(),
+        })
+        .unwrap();
 
     journal.answer(&question.id, "versioned contract").unwrap();
     board.resume(&card.id).unwrap();
     let recovered = journal.recover(&card.id).unwrap();
     assert!(recovered.unread_questions.is_empty());
     assert_eq!(recovered.checks.len(), 1, "context survives the pause");
-    assert_eq!(recovered.next_action, harness::journal::RecoveryAction::AwaitReview);
+    assert_eq!(
+        recovered.next_action,
+        harness::journal::RecoveryAction::AwaitReview
+    );
 }

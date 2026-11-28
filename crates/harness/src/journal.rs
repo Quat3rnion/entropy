@@ -208,7 +208,9 @@ impl Journal {
             log_handle: log_handle.to_string(),
             observed_at: Utc::now(),
         };
-        let tx = conn.transaction().map_err(|e| JournalError::Io(e.to_string()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| JournalError::Io(e.to_string()))?;
         tx.execute(
             "INSERT INTO outcomes (intent_id, exit_status, revision_after, log_handle, observed_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -287,8 +289,8 @@ impl Journal {
 
     pub fn record_delta(&self, delta: &Delta) -> Result<(), JournalError> {
         let conn = self.lock()?;
-        let payload = serde_json::to_string(delta)
-            .map_err(|e| JournalError::Corrupt(e.to_string()))?;
+        let payload =
+            serde_json::to_string(delta).map_err(|e| JournalError::Corrupt(e.to_string()))?;
         conn.execute(
             "INSERT INTO deltas (card_id, payload, recorded_at) VALUES (?1, ?2, ?3)",
             params![delta.card_id, payload, Utc::now().to_rfc3339()],
@@ -327,7 +329,12 @@ impl Journal {
         conn.execute(
             "INSERT INTO questions (id, card_id, prompt, answer, unread, asked_at)
              VALUES (?1, ?2, ?3, NULL, 1, ?4)",
-            params![question.id, question.card_id, question.prompt, question.asked_at.to_rfc3339()],
+            params![
+                question.id,
+                question.card_id,
+                question.prompt,
+                question.asked_at.to_rfc3339()
+            ],
         )
         .map_err(|e| JournalError::Io(format!("ask: {e}")))?;
         Ok(question)

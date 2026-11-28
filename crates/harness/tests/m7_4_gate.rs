@@ -49,10 +49,13 @@ fn discord_and_board_operator_gate() {
         })
         .unwrap();
     assert!(other.iter().all(|o| o.session_id == "session-2"));
-    assert!(bridge.outbox().iter().all(|o| {
-        (o.thread_id == "thread-1" && o.session_id == "session-1")
-            || (o.thread_id == "thread-2" && o.session_id == "session-2")
-    }), "no cross-thread delivery");
+    assert!(
+        bridge.outbox().iter().all(|o| {
+            (o.thread_id == "thread-1" && o.session_id == "session-1")
+                || (o.thread_id == "thread-2" && o.session_id == "session-2")
+        }),
+        "no cross-thread delivery"
+    );
 
     bridge.lock("thread-1").unwrap();
     assert!(bridge
@@ -77,7 +80,9 @@ fn discord_and_board_operator_gate() {
         .collect();
     assert!(kinds.contains(&"delivery.failed".to_string()));
 
-    bridge.fail_delivery("thread-1", "operator delivery failed").unwrap();
+    bridge
+        .fail_delivery("thread-1", "operator delivery failed")
+        .unwrap();
     let report = bridge.restore_delivery("thread-1").unwrap();
     bridge.record_restore_in_board(board, &feature.id).unwrap();
     assert_eq!(report.thread_id, "thread-1");
@@ -101,7 +106,8 @@ fn discord_and_board_operator_gate() {
         feature.id
     );
     std::fs::write(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/evidence/M7.4-gate.md"),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/evidence/M7.4-gate.md"),
         evidence,
     )
     .unwrap();

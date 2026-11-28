@@ -11,14 +11,29 @@ fn bounded_run_pauses_at_the_limit_across_restart() {
         ledger
             .set_budget("card-1", &Budget::bounded(600, 2, 3))
             .unwrap();
-        ledger.add_usage("card-1", &Usage { calls: 1, ..Default::default() }).unwrap();
+        ledger
+            .add_usage(
+                "card-1",
+                &Usage {
+                    calls: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert_eq!(ledger.status("card-1").unwrap(), RunStatus::Active);
     }
     {
         let restarted = BudgetLedger::open(&path).unwrap();
         assert_eq!(restarted.usage("card-1").unwrap().calls, 1);
         restarted
-            .add_usage("card-1", &Usage { calls: 1, retries: 3, ..Default::default() })
+            .add_usage(
+                "card-1",
+                &Usage {
+                    calls: 1,
+                    retries: 3,
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert!(matches!(
             restarted.status("card-1").unwrap(),
@@ -32,9 +47,7 @@ fn bounded_run_pauses_at_the_limit_across_restart() {
 #[test]
 fn boundless_run_has_no_hidden_cap_and_releases_capacity_on_blocker() {
     let ledger = BudgetLedger::open_in_memory().unwrap();
-    ledger
-        .set_budget("card-2", &Budget::boundless())
-        .unwrap();
+    ledger.set_budget("card-2", &Budget::boundless()).unwrap();
     ledger
         .add_usage(
             "card-2",

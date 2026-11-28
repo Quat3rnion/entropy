@@ -44,7 +44,10 @@ fn dispatch_and_recovery_gate() {
         blocked_id = blocked.id.clone();
 
         let first = controller.tick(&project.id).unwrap();
-        println!("TICK 1 reserved={:?} waiting={:?}", first.reserved, first.waiting);
+        println!(
+            "TICK 1 reserved={:?} waiting={:?}",
+            first.reserved, first.waiting
+        );
         assert_eq!(first.reserved, vec![high.id.clone()]);
         assert_eq!(
             controller.board.card(&high.id).unwrap().status,
@@ -60,9 +63,20 @@ fn dispatch_and_recovery_gate() {
             "TICK 2 after restart reserved={:?} waiting={:?}",
             second.reserved, second.waiting
         );
-        assert!(second.reserved.is_empty(), "no second run for the same claim");
+        assert!(
+            second.reserved.is_empty(),
+            "no second run for the same claim"
+        );
         assert_eq!(restarted.board.attempts(&high_id).unwrap().len(), 1);
-        assert_eq!(restarted.board.card(&blocked_id).unwrap().dependencies.len(), 1);
+        assert_eq!(
+            restarted
+                .board
+                .card(&blocked_id)
+                .unwrap()
+                .dependencies
+                .len(),
+            1
+        );
 
         restarted.cancel(&high_id).unwrap();
         let third = restarted.tick(&project_id).unwrap();

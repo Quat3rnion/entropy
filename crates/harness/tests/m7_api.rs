@@ -72,7 +72,10 @@ fn missing_check_never_displays_as_passed() {
     let controller = Arc::new(Controller::open(&dir, 1).unwrap());
     let api = Api::new(controller.clone());
     let project = controller.board.create_project("checks").unwrap();
-    let card = controller.board.create_card(&project.id, "c", "", 0, &[]).unwrap();
+    let card = controller
+        .board
+        .create_card(&project.id, "c", "", 0, &[])
+        .unwrap();
 
     let (_, body) = api.handle("GET", &format!("/api/checks/{}", card.id), "");
     assert!(json(&body).as_array().unwrap().is_empty());

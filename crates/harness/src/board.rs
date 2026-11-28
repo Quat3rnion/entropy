@@ -36,7 +36,6 @@ impl CardStatus {
             Self::Canceled => "canceled",
         }
     }
-
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,9 +151,7 @@ impl Board {
 
     /// Event-writing connection for integration adapters such as the Discord
     /// bridge. Callers must insert through the same schema as `Self::event`.
-    pub fn conn_for_events(
-        &self,
-    ) -> Result<std::sync::MutexGuard<'_, Connection>, BoardError> {
+    pub fn conn_for_events(&self) -> Result<std::sync::MutexGuard<'_, Connection>, BoardError> {
         self.lock()
     }
 
@@ -170,12 +167,7 @@ impl Board {
             .map_err(|e| BoardError::Io(format!("lock: {e}")))
     }
 
-    fn event(
-        conn: &Connection,
-        card_id: &str,
-        kind: &str,
-        detail: &str,
-    ) -> Result<(), BoardError> {
+    fn event(conn: &Connection, card_id: &str, kind: &str, detail: &str) -> Result<(), BoardError> {
         conn.execute(
             "INSERT INTO events (at, card_id, kind, detail) VALUES (?1, ?2, ?3, ?4)",
             params![Utc::now().to_rfc3339(), card_id, kind, detail],
@@ -185,15 +177,11 @@ impl Board {
     }
 
     fn save(conn: &Connection, card: &Card) -> Result<(), BoardError> {
-        let payload = serde_json::to_string(card).map_err(|e| BoardError::Corrupt(e.to_string()))?;
+        let payload =
+            serde_json::to_string(card).map_err(|e| BoardError::Corrupt(e.to_string()))?;
         conn.execute(
             "UPDATE cards SET status = ?1, priority = ?2, payload = ?3 WHERE id = ?4",
-            params![
-                card.status.as_str(),
-                card.priority,
-                payload,
-                card.id
-            ],
+            params![card.status.as_str(), card.priority, payload, card.id],
         )
         .map_err(|e| BoardError::Io(format!("save card: {e}")))?;
         Ok(())
@@ -224,9 +212,7 @@ impl Board {
             Ok(Project {
                 id: row.get(0)?,
                 name: row.get(1)?,
-                created_at: created
-                    .parse()
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                created_at: created.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
             })
         })
         .map_err(|_| BoardError::NotFound(id.to_string()))
@@ -265,8 +251,8 @@ impl Board {
         let tx = conn
             .transaction()
             .map_err(|e| BoardError::Io(e.to_string()))?;
-        let payload = serde_json::to_string(&card)
-            .map_err(|e| BoardError::Corrupt(e.to_string()))?;
+        let payload =
+            serde_json::to_string(&card).map_err(|e| BoardError::Corrupt(e.to_string()))?;
         tx.execute(
             "INSERT INTO cards (id, project_id, status, priority, created_at, payload)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -430,8 +416,7 @@ impl Board {
         let rows = stmt
             .query_map(params![project_id], |row| {
                 let payload: String = row.get(0)?;
-                serde_json::from_str(&payload)
-                    .map_err(|_| rusqlite::Error::InvalidQuery)
+                serde_json::from_str(&payload).map_err(|_| rusqlite::Error::InvalidQuery)
             })
             .map_err(|e| BoardError::Io(e.to_string()))?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -496,8 +481,7 @@ impl Board {
         let rows = stmt
             .query_map(params![project_id], |row| {
                 let payload: String = row.get(0)?;
-                serde_json::from_str(&payload)
-                    .map_err(|_| rusqlite::Error::InvalidQuery)
+                serde_json::from_str(&payload).map_err(|_| rusqlite::Error::InvalidQuery)
             })
             .map_err(|e| BoardError::Io(e.to_string()))?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -507,19 +491,14 @@ impl Board {
     /// Persist an attempt row without changing card status.
     pub fn insert_attempt(&self, attempt: &Attempt) -> Result<(), BoardError> {
         let conn = self.lock()?;
-        let payload = serde_json::to_string(attempt)
-            .map_err(|e| BoardError::Corrupt(e.to_string()))?;
+        let payload =
+            serde_json::to_string(attempt).map_err(|e| BoardError::Corrupt(e.to_string()))?;
         conn.execute(
             "INSERT INTO attempts (id, card_id, status, payload) VALUES (?1, ?2, ?3, ?4)",
             params![attempt.id, attempt.card_id, "reserved", payload],
         )
         .map_err(|e| BoardError::Io(format!("insert attempt: {e}")))?;
-        Self::event(
-            &conn,
-            &attempt.card_id,
-            "attempt.reserved",
-            &attempt.id,
-        )?;
+        Self::event(&conn, &attempt.card_id, "attempt.reserved", &attempt.id)?;
         Ok(())
     }
 
@@ -531,8 +510,7 @@ impl Board {
         let rows = stmt
             .query_map(params![card_id], |row| {
                 let payload: String = row.get(0)?;
-                serde_json::from_str(&payload)
-                    .map_err(|_| rusqlite::Error::InvalidQuery)
+                serde_json::from_str(&payload).map_err(|_| rusqlite::Error::InvalidQuery)
             })
             .map_err(|e| BoardError::Io(e.to_string()))?;
         rows.collect::<Result<Vec<_>, _>>()

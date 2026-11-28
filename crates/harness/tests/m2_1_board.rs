@@ -72,7 +72,9 @@ fn pause_cancel_resume_and_review_follow_the_state_machine() {
         Err(BoardError::InvalidTransition { .. })
     ));
 
-    let dep = board.create_card(&project.id, "dep", "", 0, &[&c.id]).unwrap();
+    let dep = board
+        .create_card(&project.id, "dep", "", 0, &[&c.id])
+        .unwrap();
     assert_eq!(dep.dependencies, vec![c.id.clone()]);
     assert_eq!(board.card(&c.id).unwrap().status, CardStatus::Draft);
 }

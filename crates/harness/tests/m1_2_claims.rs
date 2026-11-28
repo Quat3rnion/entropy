@@ -15,7 +15,9 @@ fn eight_workers_claiming_one_file_produce_exactly_one_owner() {
     let mut handles = Vec::new();
     for i in 0..8 {
         let ws = Arc::clone(&ws);
-        handles.push(thread::spawn(move || ws.claim("app.rs", &format!("worker-{i}"))));
+        handles.push(thread::spawn(move || {
+            ws.claim("app.rs", &format!("worker-{i}"))
+        }));
     }
     let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
     assert_eq!(
@@ -23,10 +25,9 @@ fn eight_workers_claiming_one_file_produce_exactly_one_owner() {
         1,
         "exactly one atomic claim may win"
     );
-    assert!(results.iter().any(|r| matches!(
-        r,
-        Err(ClaimError::Conflict { .. })
-    )));
+    assert!(results
+        .iter()
+        .any(|r| matches!(r, Err(ClaimError::Conflict { .. }))));
     assert_eq!(ws.claims().len(), 1);
 }
 
@@ -78,7 +79,10 @@ fn handoff_takes_a_fresh_read_of_the_file() {
     assert_ne!(on_disk, old_revision);
 
     let next = ws.handoff("app.rs", "B", claim.generation).unwrap();
-    assert_eq!(next.base_revision, on_disk, "successor must start from disk");
+    assert_eq!(
+        next.base_revision, on_disk,
+        "successor must start from disk"
+    );
 }
 
 #[test]

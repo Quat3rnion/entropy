@@ -90,7 +90,10 @@ pub fn verify_with_deltas(
     } else {
         let mut ids: Vec<String> = applied.iter().map(|d| d.result_revision.clone()).collect();
         ids.sort();
-        format!("patch-{}", crate::types::revision_of(ids.join("").as_bytes()))
+        format!(
+            "patch-{}",
+            crate::types::revision_of(ids.join("").as_bytes())
+        )
     };
     let candidate = run(&candidate_dir, regression_command);
     let shared_tree = run(&repo.root, regression_command);

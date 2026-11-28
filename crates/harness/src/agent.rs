@@ -185,10 +185,7 @@ pub struct InferenceRouter {
 
 impl InferenceRouter {
     pub fn new(adapters: Vec<Box<dyn ModelAdapter>>) -> Self {
-        let adapters = adapters
-            .into_iter()
-            .map(|a| (a.route(), a))
-            .collect();
+        let adapters = adapters.into_iter().map(|a| (a.route(), a)).collect();
         Self { adapters }
     }
 
@@ -245,8 +242,9 @@ impl AgentLoop {
             },
         };
         let mut messages = vec![
-            ModelMessage::System("You are a harness worker. Use tools, then finish with text."
-                .to_string()),
+            ModelMessage::System(
+                "You are a harness worker. Use tools, then finish with text.".to_string(),
+            ),
             ModelMessage::User(goal.to_string()),
         ];
         let mut steps = Vec::new();

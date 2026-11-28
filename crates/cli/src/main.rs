@@ -7,7 +7,7 @@ use harness::agent::{
 };
 use harness::fixture::DisposableRepo;
 use harness::journal::Journal;
-use harness::tools::{args, arg_str, ToolContext, ToolRegistry};
+use harness::tools::{arg_str, args, ToolContext, ToolRegistry};
 use harness::verifier::{verify_with_deltas, CheckOutcome};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -74,7 +74,10 @@ fn bugfix(dir: &PathBuf, adapter: &str, offline: bool) -> Result<(), String> {
         .board
         .create_card(&project.id, "fix add()", "return 1", 1, &[])
         .map_err(|e| e.to_string())?;
-    controller.board.ready(&card.id).map_err(|e| e.to_string())?;
+    controller
+        .board
+        .ready(&card.id)
+        .map_err(|e| e.to_string())?;
     println!("READY {} {}", card.id, project.id);
     println!("DISCONNECT client; controller stops before dispatch");
     drop(controller);
@@ -85,7 +88,9 @@ fn bugfix(dir: &PathBuf, adapter: &str, offline: bool) -> Result<(), String> {
 
     let journal = Arc::new(Journal::open(&dir.join("journal.db")).map_err(|e| e.to_string())?);
     let workspace = Arc::new(repo.workspace());
-    workspace.claim("app.rs", "cli-worker").map_err(|e| e.to_string())?;
+    workspace
+        .claim("app.rs", "cli-worker")
+        .map_err(|e| e.to_string())?;
     let ctx = ToolContext {
         root: repo.root.clone(),
         workspace: workspace.clone(),
@@ -97,10 +102,7 @@ fn bugfix(dir: &PathBuf, adapter: &str, offline: bool) -> Result<(), String> {
     let fix_call = ToolCall {
         id: "fix-1".to_string(),
         name: "attributed_edit".to_string(),
-        arguments: args(&[
-            ("path", arg_str("app.rs")),
-            ("after", arg_str(FIX)),
-        ]),
+        arguments: args(&[("path", arg_str("app.rs")), ("after", arg_str(FIX))]),
     };
     let responses = vec![
         ModelResponse::ToolCalls(vec![fix_call]),
@@ -112,8 +114,12 @@ fn bugfix(dir: &PathBuf, adapter: &str, offline: bool) -> Result<(), String> {
         _ => InferenceRoute::Local,
     };
     let router = match route {
-        InferenceRoute::Scripted => InferenceRouter::new(vec![Box::new(ScriptedModel::new(responses))]),
-        InferenceRoute::Hosted => InferenceRouter::new(vec![Box::new(HostedAdapter::new(responses))]),
+        InferenceRoute::Scripted => {
+            InferenceRouter::new(vec![Box::new(ScriptedModel::new(responses))])
+        }
+        InferenceRoute::Hosted => {
+            InferenceRouter::new(vec![Box::new(HostedAdapter::new(responses))])
+        }
         InferenceRoute::Local => InferenceRouter::new(vec![Box::new(LocalAdapter::new(responses))]),
     };
     let policy = ProjectPolicy {
@@ -122,7 +128,9 @@ fn bugfix(dir: &PathBuf, adapter: &str, offline: bool) -> Result<(), String> {
         offline,
     };
     let loop_ = AgentLoop::new(router, ToolRegistry::builtins());
-    let steps = loop_.run("fix add()", policy, &ctx).map_err(|e| e.to_string())?;
+    let steps = loop_
+        .run("fix add()", policy, &ctx)
+        .map_err(|e| e.to_string())?;
     println!("STEPS {}", steps.len());
 
     let deltas = workspace.deltas_for(&card.id);
@@ -135,7 +143,10 @@ fn bugfix(dir: &PathBuf, adapter: &str, offline: bool) -> Result<(), String> {
         "BASE {:?} CANDIDATE {:?} SHARED {:?}",
         verification.base, verification.candidate, verification.shared_tree
     );
-    println!("BASE_REV {} CANDIDATE_REV {}", verification.base_revision, verification.candidate_revision);
+    println!(
+        "BASE_REV {} CANDIDATE_REV {}",
+        verification.base_revision, verification.candidate_revision
+    );
     if verification.base != CheckOutcome::Failed || verification.candidate != CheckOutcome::Passed {
         return Err("regression did not fail before and pass after the patch".to_string());
     }

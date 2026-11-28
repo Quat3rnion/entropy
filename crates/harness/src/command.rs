@@ -131,7 +131,11 @@ impl CommandLog {
     /// receives an unbounded tool response but can ask for the full log.
     pub fn excerpt(&self, handle: &str, max_bytes: usize) -> Result<String, CommandLogError> {
         let record = self.full(handle)?;
-        let mut excerpt = record.full_output.chars().take(max_bytes).collect::<String>();
+        let mut excerpt = record
+            .full_output
+            .chars()
+            .take(max_bytes)
+            .collect::<String>();
         if record.full_output.chars().count() > max_bytes {
             excerpt.push_str("\n[truncated]");
         }

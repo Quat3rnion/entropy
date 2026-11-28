@@ -31,10 +31,7 @@ impl Api {
                 };
                 let name = payload["name"].as_str().unwrap_or("");
                 match self.controller.board.create_project(name) {
-                    Ok(project) => (
-                        201,
-                        serde_json::to_string(&project).unwrap_or_default(),
-                    ),
+                    Ok(project) => (201, serde_json::to_string(&project).unwrap_or_default()),
                     Err(err) => bad(&err.to_string()),
                 }
             }

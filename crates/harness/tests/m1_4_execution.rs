@@ -85,10 +85,7 @@ fn card_worktree_is_created_from_the_same_revision_and_removed() {
         .current_dir(&guard.root)
         .output()
         .unwrap();
-    assert_eq!(
-        String::from_utf8(head.stdout).unwrap().trim(),
-        repo.head()
-    );
+    assert_eq!(String::from_utf8(head.stdout).unwrap().trim(), repo.head());
     let path = guard.root.clone();
     drop(guard);
     assert!(!path.exists(), "worktree must be removed on drop");

@@ -13,8 +13,13 @@ fn verifier_distinguishes_base_candidate_and_not_run() {
     repo.git_ok(&["commit", "-q", "-m", "bug baseline"]);
     let ws = Workspace::new(repo.root.clone());
     ws.claim("app.rs", "A").unwrap();
-    ws.edit("card-A", "app.rs", "A", "pub fn add() -> i32 { 1 } // FIXED\n")
-        .unwrap();
+    ws.edit(
+        "card-A",
+        "app.rs",
+        "A",
+        "pub fn add() -> i32 { 1 } // FIXED\n",
+    )
+    .unwrap();
 
     let result = verify(&repo, &ws, "card-A", "grep -q FIXED app.rs").unwrap();
     assert_eq!(result.base, CheckOutcome::Failed, "bug must fail on base");
@@ -34,8 +39,13 @@ fn unrelated_dirty_changes_cannot_fake_a_green_candidate() {
     repo.git_ok(&["commit", "-q", "-m", "bug baseline"]);
     let ws = Workspace::new(repo.root.clone());
     ws.claim("app.rs", "A").unwrap();
-    ws.edit("card-A", "app.rs", "A", "pub fn add() -> i32 { 1 } // FIXED\n")
-        .unwrap();
+    ws.edit(
+        "card-A",
+        "app.rs",
+        "A",
+        "pub fn add() -> i32 { 1 } // FIXED\n",
+    )
+    .unwrap();
     // An unrelated worker's dirty change makes the shared checkout pass.
     repo.write("parser.rs", "pub fn parse() -> usize { 1 } // FIXED\n");
 

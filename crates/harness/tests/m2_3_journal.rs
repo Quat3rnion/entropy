@@ -1,9 +1,9 @@
 //! M2.3 acceptance: restart before dispatch, after claim, and after an effect
 //! with no reply. Unknown outcomes are reconciled before any retry.
 
+use chrono::Utc;
 use harness::attribution::Delta;
 use harness::journal::{Check, Journal, RecoveryAction};
-use chrono::Utc;
 
 #[test]
 fn three_crash_points_are_reconciled_without_duplicate_effects() {
@@ -31,7 +31,10 @@ fn three_crash_points_are_reconciled_without_duplicate_effects() {
         let unresolved = restarted.unresolved().unwrap();
         assert_eq!(unresolved.len(), 1);
         let action = restarted.reconcile(&unresolved[0], base, false).unwrap();
-        assert_eq!(action, RecoveryAction::RetryUnknown(first_intent.id.clone()));
+        assert_eq!(
+            action,
+            RecoveryAction::RetryUnknown(first_intent.id.clone())
+        );
         assert!(restarted.unresolved().unwrap().is_empty());
     }
 
@@ -46,9 +49,7 @@ fn three_crash_points_are_reconciled_without_duplicate_effects() {
         let restarted = Journal::open(&path).unwrap();
         let unresolved = restarted.unresolved().unwrap();
         assert_eq!(unresolved.len(), 1);
-        let action = restarted
-            .reconcile(&unresolved[0], changed, true)
-            .unwrap();
+        let action = restarted.reconcile(&unresolved[0], changed, true).unwrap();
         assert_eq!(
             action,
             RecoveryAction::ResumeObserved(second_intent.id.clone())
@@ -60,7 +61,10 @@ fn three_crash_points_are_reconciled_without_duplicate_effects() {
     {
         let restarted = Journal::open(&path).unwrap();
         assert!(restarted.unresolved().unwrap().is_empty());
-        assert!(restarted.recover("card-1").unwrap().next_action != RecoveryAction::RetryUnknown(second_intent.id.clone()));
+        assert!(
+            restarted.recover("card-1").unwrap().next_action
+                != RecoveryAction::RetryUnknown(second_intent.id.clone())
+        );
     }
     std::fs::remove_file(&path).ok();
 }
@@ -101,7 +105,9 @@ fn recovery_returns_patch_checks_unread_question_and_next_action() {
             RecoveryAction::AwaitAnswer(question.id.clone())
         );
 
-        journal.answer(&question.id, "Use the versioned contract").unwrap();
+        journal
+            .answer(&question.id, "Use the versioned contract")
+            .unwrap();
         let after_answer = journal.recover("card-2").unwrap();
         assert!(after_answer.unread_questions.is_empty());
         assert_eq!(after_answer.next_action, RecoveryAction::AwaitReview);

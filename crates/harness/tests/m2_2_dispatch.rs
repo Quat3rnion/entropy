@@ -16,14 +16,20 @@ fn dispatch_ordering_and_wait_reasons_are_deterministic() {
 
     let high = board.create_card(&project.id, "high", "", 9, &[]).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(2));
-    let tie_old = board.create_card(&project.id, "tie-old", "", 5, &[]).unwrap();
+    let tie_old = board
+        .create_card(&project.id, "tie-old", "", 5, &[])
+        .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(2));
-    let tie_new = board.create_card(&project.id, "tie-new", "", 5, &[]).unwrap();
+    let tie_new = board
+        .create_card(&project.id, "tie-new", "", 5, &[])
+        .unwrap();
     let low = board.create_card(&project.id, "low", "", 1, &[]).unwrap();
     let blocked = board
         .create_card(&project.id, "blocked", "", 100, &[&high.id])
         .unwrap();
-    let draft = board.create_card(&project.id, "draft", "", 100, &[]).unwrap();
+    let draft = board
+        .create_card(&project.id, "draft", "", 100, &[])
+        .unwrap();
     let dep_ready = board
         .create_card(&project.id, "dep-ready", "", 0, &[&done.id])
         .unwrap();
@@ -65,11 +71,18 @@ fn dispatch_ordering_and_wait_reasons_are_deterministic() {
             } if card_id == &draft.id
         )
     }));
-    assert!(plan
-        .iter()
-        .filter(|d| matches!(d, Decision::Waiting { reason: WaitReason::CapacityFull { .. }, .. }))
-        .count()
-        >= 1);
+    assert!(
+        plan.iter()
+            .filter(|d| matches!(
+                d,
+                Decision::Waiting {
+                    reason: WaitReason::CapacityFull { .. },
+                    ..
+                }
+            ))
+            .count()
+            >= 1
+    );
 
     let first = dispatcher.dispatch(&project.id).unwrap();
     assert_eq!(first.len(), 1);
@@ -112,7 +125,9 @@ fn dependency_cycles_are_rejected() {
     let board = Board::open_in_memory().unwrap();
     let project = board.create_project("cycle").unwrap();
     let a = board.create_card(&project.id, "a", "", 0, &[]).unwrap();
-    let b = board.create_card(&project.id, "b", "", 0, &[&a.id]).unwrap();
+    let b = board
+        .create_card(&project.id, "b", "", 0, &[&a.id])
+        .unwrap();
     board.add_dependency(&a.id, &b.id).unwrap_err();
     assert_eq!(
         board.add_dependency(&a.id, &b.id),

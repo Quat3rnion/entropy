@@ -74,7 +74,12 @@ impl Bridge {
     }
 
     /// Bind one thread to exactly one orchestrator session.
-    pub fn bind(&self, thread_id: &str, session_id: &str, users: &[&str]) -> Result<(), BridgeError> {
+    pub fn bind(
+        &self,
+        thread_id: &str,
+        session_id: &str,
+        users: &[&str],
+    ) -> Result<(), BridgeError> {
         let mut bindings = self.bindings.lock().expect("bindings lock");
         if bindings.contains_key(thread_id) {
             return Err(BridgeError::Locked(thread_id.to_string()));
@@ -125,7 +130,10 @@ impl Bridge {
             kind: OutboundKind::Question,
             text: sanitize(&event.text),
         };
-        self.outbox.lock().expect("outbox lock").push(relayed.clone());
+        self.outbox
+            .lock()
+            .expect("outbox lock")
+            .push(relayed.clone());
         Ok(vec![ack, relayed])
     }
 
@@ -139,7 +147,12 @@ impl Bridge {
 
     /// Post a summary or link. Private context and approvals never go to a
     /// channel; secrets matching the dummy or real token shapes are redacted.
-    pub fn post(&self, thread: &str, text: &str, private: Option<&str>) -> Result<Outbound, BridgeError> {
+    pub fn post(
+        &self,
+        thread: &str,
+        text: &str,
+        private: Option<&str>,
+    ) -> Result<Outbound, BridgeError> {
         let bindings = self.bindings.lock().expect("bindings lock");
         let binding = bindings
             .get(thread)
@@ -168,7 +181,10 @@ impl Bridge {
             text: sanitize(text),
         };
         drop(bindings);
-        self.outbox.lock().expect("outbox lock").push(outbound.clone());
+        self.outbox
+            .lock()
+            .expect("outbox lock")
+            .push(outbound.clone());
         Ok(outbound)
     }
 
@@ -183,7 +199,9 @@ impl Bridge {
 
     /// Record a failed delivery so the board can show it and retry later.
     pub fn fail_delivery(&self, thread: &str, reason: &str) -> Result<(), BridgeError> {
-        let session = self.session_of(thread).ok_or_else(|| BridgeError::Unbound(thread.to_string()))?;
+        let session = self
+            .session_of(thread)
+            .ok_or_else(|| BridgeError::Unbound(thread.to_string()))?;
         self.failures
             .lock()
             .expect("failures lock")
@@ -214,7 +232,10 @@ impl Bridge {
             kind: OutboundKind::Summary,
             text: "delivery restored for this thread".to_string(),
         };
-        self.outbox.lock().expect("outbox lock").push(outbound.clone());
+        self.outbox
+            .lock()
+            .expect("outbox lock")
+            .push(outbound.clone());
         Ok(outbound)
     }
 
@@ -227,9 +248,7 @@ impl Bridge {
         reason: &str,
     ) -> Result<(), String> {
         use rusqlite::params;
-        let conn = board
-            .conn_for_events()
-            .map_err(|e| e.to_string())?;
+        let conn = board.conn_for_events().map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT INTO events (at, card_id, kind, detail) VALUES (?1, ?2, ?3, ?4)",
             params![
@@ -253,7 +272,12 @@ impl Bridge {
         let conn = board.conn_for_events().map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT INTO events (at, card_id, kind, detail) VALUES (?1, ?2, ?3, ?4)",
-            params![chrono::Utc::now().to_rfc3339(), card_id, "delivery.restored", "ok"],
+            params![
+                chrono::Utc::now().to_rfc3339(),
+                card_id,
+                "delivery.restored",
+                "ok"
+            ],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -281,9 +305,7 @@ pub fn sanitize(text: &str) -> String {
     for marker in ["SECRET-", "TOKEN-", "api_key=", "password="] {
         if let Some(start) = out.find(marker) {
             let rest = &out[start..];
-            let end = rest
-                .find(char::is_whitespace)
-                .unwrap_or(rest.len());
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
             out.replace_range(start..start + end, "[redacted]");
         }
     }

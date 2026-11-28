@@ -158,10 +158,7 @@ impl<'a> ManagedProcess<'a> {
         Ok(out)
     }
 
-    fn changes(
-        before: &HashMap<String, Vec<u8>>,
-        root: &Path,
-    ) -> Result<Vec<String>, ClaimError> {
+    fn changes(before: &HashMap<String, Vec<u8>>, root: &Path) -> Result<Vec<String>, ClaimError> {
         let after = Self::snapshot(root)?;
         let mut changed: Vec<String> = after
             .iter()
@@ -172,7 +169,11 @@ impl<'a> ManagedProcess<'a> {
         Ok(changed)
     }
 
-    fn invoke(root: &Path, program: &str, args: &[&str]) -> Result<(i32, String, String), ClaimError> {
+    fn invoke(
+        root: &Path,
+        program: &str,
+        args: &[&str],
+    ) -> Result<(i32, String, String), ClaimError> {
         let out = Command::new(program)
             .args(args)
             .current_dir(root)
@@ -246,8 +247,11 @@ impl<'a> ManagedProcess<'a> {
             }
         }
 
-        let revision = crate::types::file_revision(&self.ws.root, self.allowed.first().map(String::as_str).unwrap_or("app.rs"))
-            .unwrap_or_default();
+        let revision = crate::types::file_revision(
+            &self.ws.root,
+            self.allowed.first().map(String::as_str).unwrap_or("app.rs"),
+        )
+        .unwrap_or_default();
         drop(guard);
         Ok(ProcessOutcome {
             isolation: self.isolation,

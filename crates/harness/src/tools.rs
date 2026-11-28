@@ -236,7 +236,10 @@ impl Builtin {
                     .edit(&ctx.card_id, path, &ctx.owner, after)
                     .map_err(|e: AttributionError| ToolError::Workspace(e.to_string()))?;
                 Ok(ToolResult {
-                    output: format!("recorded {} at revision {}", delta.path, delta.result_revision),
+                    output: format!(
+                        "recorded {} at revision {}",
+                        delta.path, delta.result_revision
+                    ),
                     log_handle: None,
                     revision: Some(delta.result_revision),
                 })
@@ -337,12 +340,11 @@ impl Builtin {
                 let store = Self::arg_str(args, "store")?;
                 let project = Self::arg_str(args, "project")?;
                 let worker = Self::arg_str(args, "worker")?;
-                let tool: crate::messaging::MessagingTool = serde_json::from_value(
-                    args.get("tool").cloned().ok_or_else(|| {
+                let tool: crate::messaging::MessagingTool =
+                    serde_json::from_value(args.get("tool").cloned().ok_or_else(|| {
                         ToolError::BadArguments("missing 'tool' object".to_string())
-                    })?,
-                )
-                .map_err(|e| ToolError::BadArguments(e.to_string()))?;
+                    })?)
+                    .map_err(|e| ToolError::BadArguments(e.to_string()))?;
                 let messaging = crate::messaging::Messaging::open(std::path::Path::new(store))
                     .map_err(ToolError::Workspace)?;
                 let identity = messaging
@@ -394,7 +396,11 @@ fn walk(root: &PathBuf) -> Vec<PathBuf> {
 
 fn collect_files(root: &PathBuf, dir: &PathBuf, pattern: &str, out: &mut Vec<String>) {
     for entry in walk(dir) {
-        let rel = entry.strip_prefix(root).unwrap().to_string_lossy().to_string();
+        let rel = entry
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
         if glob_match(pattern, &rel) {
             out.push(rel);
         }
@@ -441,11 +447,9 @@ impl ToolRegistry {
         ctx: &ToolContext,
         egress: &ToolEgress,
     ) -> Result<ToolResult, ToolError> {
-        let builtin = self
-            .known
-            .get(name)
-            .copied()
-            .ok_or_else(|| ToolError::Missing(format!("{name} (available: {})", self.names().join(", "))))?;
+        let builtin = self.known.get(name).copied().ok_or_else(|| {
+            ToolError::Missing(format!("{name} (available: {})", self.names().join(", ")))
+        })?;
         if !egress.allows(builtin.needs_network()) {
             return Err(ToolError::EgressDenied(name.to_string()));
         }

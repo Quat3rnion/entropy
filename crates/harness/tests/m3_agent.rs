@@ -8,7 +8,9 @@ use harness::agent::{
 use harness::board::Board;
 use harness::fixture::DisposableRepo;
 use harness::journal::Journal;
-use harness::tools::{args, arg_str, ToolContext, ToolEgress, ToolError, ToolRegistry, NetworkPolicy};
+use harness::tools::{
+    arg_str, args, NetworkPolicy, ToolContext, ToolEgress, ToolError, ToolRegistry,
+};
 use harness::workspace::Workspace;
 use serde_json::json;
 use std::sync::Arc;
@@ -38,7 +40,9 @@ fn scripted_loop_executes_a_tool_then_finishes() {
     ];
     let router = InferenceRouter::new(vec![Box::new(ScriptedModel::new(script))]);
     let loop_ = AgentLoop::new(router, ToolRegistry::builtins());
-    let steps = loop_.run("read app.rs", ProjectPolicy::scripted(), &ctx).unwrap();
+    let steps = loop_
+        .run("read app.rs", ProjectPolicy::scripted(), &ctx)
+        .unwrap();
     assert_eq!(steps.len(), 1);
     assert_eq!(steps[0].tool.as_deref(), Some("read"));
     assert!(steps[0].result.output.contains("pub fn add"));
@@ -47,9 +51,9 @@ fn scripted_loop_executes_a_tool_then_finishes() {
 #[test]
 fn inference_routing_refuses_hosted_fallback_and_offline_access() {
     let hosted = || {
-        InferenceRouter::new(vec![Box::new(HostedAdapter::new(vec![ModelResponse::Text(
-            "hosted".to_string(),
-        )]))])
+        InferenceRouter::new(vec![Box::new(HostedAdapter::new(vec![
+            ModelResponse::Text("hosted".to_string()),
+        ]))])
     };
     let mut local_policy = ProjectPolicy::hosted();
     local_policy.local_only = true;
@@ -100,12 +104,21 @@ fn builtin_registry_exposes_all_tools_and_reports_missing_ones() {
         assert!(registry.names().contains(&name), "missing built-in {name}");
     }
     let err = registry
-        .call("nonexistent", &json!({}), &ctx, &ToolEgress { policy: NetworkPolicy::Online })
+        .call(
+            "nonexistent",
+            &json!({}),
+            &ctx,
+            &ToolEgress {
+                policy: NetworkPolicy::Online,
+            },
+        )
         .unwrap_err();
     assert!(matches!(err, ToolError::Missing(_)));
     assert!(err.to_string().contains("available:"));
 
-    let offline = ToolEgress { policy: NetworkPolicy::Offline };
+    let offline = ToolEgress {
+        policy: NetworkPolicy::Offline,
+    };
     let err = registry
         .call("web_lookup", &json!({}), &ctx, &offline)
         .unwrap_err();
@@ -117,18 +130,30 @@ fn core_tools_work_through_the_registry() {
     let repo = DisposableRepo::new("m3-2-core");
     let ctx = context(&repo);
     let registry = ToolRegistry::builtins();
-    let online = ToolEgress { policy: NetworkPolicy::Online };
+    let online = ToolEgress {
+        policy: NetworkPolicy::Online,
+    };
 
     let read = registry
         .call("read", &args(&[("path", arg_str("app.rs"))]), &ctx, &online)
         .unwrap();
     assert!(read.revision.is_some());
     let glob = registry
-        .call("glob", &args(&[("pattern", arg_str("*.rs"))]), &ctx, &online)
+        .call(
+            "glob",
+            &args(&[("pattern", arg_str("*.rs"))]),
+            &ctx,
+            &online,
+        )
         .unwrap();
     assert!(glob.output.contains("app.rs"));
     let grep = registry
-        .call("grep", &args(&[("pattern", arg_str("pub fn add"))]), &ctx, &online)
+        .call(
+            "grep",
+            &args(&[("pattern", arg_str("pub fn add"))]),
+            &ctx,
+            &online,
+        )
         .unwrap();
     assert!(grep.output.contains("app.rs:1"));
     let symbol = registry
@@ -140,9 +165,13 @@ fn core_tools_work_through_the_registry() {
         )
         .unwrap();
     assert!(symbol.output.contains("parser.rs"));
-    let status = registry.call("git_status", &json!({}), &ctx, &online).unwrap();
+    let status = registry
+        .call("git_status", &json!({}), &ctx, &online)
+        .unwrap();
     assert!(status.output.contains("config.rs"));
-    let diff = registry.call("git_diff", &json!({}), &ctx, &online).unwrap();
+    let diff = registry
+        .call("git_diff", &json!({}), &ctx, &online)
+        .unwrap();
     assert!(diff.output.contains("maintainer"));
 
     ctx.workspace.claim("app.rs", "A").unwrap();

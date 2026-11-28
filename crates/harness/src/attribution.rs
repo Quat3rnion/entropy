@@ -28,10 +28,7 @@ pub struct Delta {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttributionError {
     Claim(ClaimError),
-    Ambiguous {
-        path: String,
-        reason: String,
-    },
+    Ambiguous { path: String, reason: String },
 }
 
 impl fmt::Display for AttributionError {
@@ -81,10 +78,7 @@ impl AttributionLog {
         if claim.owner != owner {
             return Err(AttributionError::Ambiguous {
                 path: path.to_string(),
-                reason: format!(
-                    "claim owner is {} but edit came from {owner}",
-                    claim.owner
-                ),
+                reason: format!("claim owner is {} but edit came from {owner}", claim.owner),
             });
         }
         // Report conflicting ownership before a stale-base error: a second
@@ -160,11 +154,7 @@ pub fn reconstruct(
             reason: format!("no deltas recorded for card {card_id}"),
         });
     }
-    let claimed: Vec<String> = ws
-        .claims()
-        .into_iter()
-        .map(|c| c.path)
-        .collect();
+    let claimed: Vec<String> = ws.claims().into_iter().map(|c| c.path).collect();
     for entry in std::fs::read_dir(&ws.root).map_err(|e| ClaimError::Io(e.to_string()))? {
         let entry = entry.map_err(|e| ClaimError::Io(e.to_string()))?;
         let name = entry.file_name().to_string_lossy().to_string();

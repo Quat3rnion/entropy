@@ -18,7 +18,13 @@ const NEW: &str = "pub fn add(a: i32, b: i32) -> i32 { a + b } // NEW-CARD\n";
 fn checkout(repo: &DisposableRepo, label: &str) -> PathBuf {
     let path = scratch_root().join(format!("{label}-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&path).unwrap();
-    repo.git_ok(&["worktree", "add", "--detach", path.to_str().unwrap(), "HEAD"]);
+    repo.git_ok(&[
+        "worktree",
+        "add",
+        "--detach",
+        path.to_str().unwrap(),
+        "HEAD",
+    ]);
     path
 }
 
@@ -73,8 +79,14 @@ fn dead_owner_hands_off_without_a_stale_write() {
 
     let old_checkout = checkout(&repo, "m1-5-old");
     let new_checkout = checkout(&repo, "m1-5-new");
-    assert_eq!(reconstruct(&ws, "card-old", &old_checkout).unwrap().len(), 1);
-    assert_eq!(reconstruct(&ws, "card-new", &new_checkout).unwrap().len(), 1);
+    assert_eq!(
+        reconstruct(&ws, "card-old", &old_checkout).unwrap().len(),
+        1
+    );
+    assert_eq!(
+        reconstruct(&ws, "card-new", &new_checkout).unwrap().len(),
+        1
+    );
     let old_diff = git_diff(&old_checkout);
     let new_diff = git_diff(&new_checkout);
 
@@ -102,8 +114,18 @@ fn dead_owner_hands_off_without_a_stale_write() {
     let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/evidence/M1.5-gate.md");
     std::fs::write(out, evidence).unwrap();
 
-    repo.git_ok(&["worktree", "remove", "--force", old_checkout.to_str().unwrap()]);
-    repo.git_ok(&["worktree", "remove", "--force", new_checkout.to_str().unwrap()]);
+    repo.git_ok(&[
+        "worktree",
+        "remove",
+        "--force",
+        old_checkout.to_str().unwrap(),
+    ]);
+    repo.git_ok(&[
+        "worktree",
+        "remove",
+        "--force",
+        new_checkout.to_str().unwrap(),
+    ]);
     std::fs::remove_dir_all(&old_checkout).ok();
     std::fs::remove_dir_all(&new_checkout).ok();
 }

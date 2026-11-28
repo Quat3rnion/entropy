@@ -83,10 +83,7 @@ impl Controller {
                     card_id,
                     attempt_id,
                 } => {
-                    let attempts = self
-                        .board
-                        .attempts(&card_id)
-                        .map_err(|e| e.to_string())?;
+                    let attempts = self.board.attempts(&card_id).map_err(|e| e.to_string())?;
                     if attempts.iter().any(|a| a.id == attempt_id) {
                         continue;
                     }

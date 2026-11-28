@@ -25,7 +25,10 @@ fn seeded_secret_never_reaches_an_operator_surface() {
         .unwrap();
     let excerpt = log.excerpt(&handle, 500).unwrap();
     let safe = sanitize(&excerpt);
-    assert!(!safe.contains(DUMMY), "excerpt must be redacted for operators");
+    assert!(
+        !safe.contains(DUMMY),
+        "excerpt must be redacted for operators"
+    );
 
     let bridge = Bridge::new();
     bridge.bind("thread-1", "session-1", &["u1"]).unwrap();
@@ -61,10 +64,13 @@ fn cancel_during_a_long_command_releases_capacity() {
     controller.cancel(&long.id).unwrap();
 
     let plan = controller.dispatcher.plan(&project.id).unwrap();
-    assert!(plan.iter().any(|d| matches!(
-        d,
-        Decision::Reserved { card_id, .. } if card_id == &other.id
-    )), "cancelled card released its slot");
+    assert!(
+        plan.iter().any(|d| matches!(
+            d,
+            Decision::Reserved { card_id, .. } if card_id == &other.id
+        )),
+        "cancelled card released its slot"
+    );
 
     let evidence = "# M8.3 privacy and cancellation audit\n\n\
 Seeded dummy secret SECRET-DUMMY-1234 was placed in a stored command output. \
@@ -72,7 +78,8 @@ The operator excerpt and Discord summary were sanitized; no seeded secret \
 appeared in the outbox. A long-running card was cancelled while active; the \
 card became Canceled and the other Ready card became the reserved dispatch.\n";
     std::fs::write(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/evidence/M8.3-privacy.md"),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/evidence/M8.3-privacy.md"),
         evidence,
     )
     .unwrap();

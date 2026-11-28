@@ -35,7 +35,10 @@ impl Workspace {
     /// Mark a file as a protected human edit. Reconstruction preserves these
     /// files but ignores other unattributed dirty changes.
     pub fn protect(&self, path: &str) {
-        self.protected.lock().expect("protect lock").insert(path.to_string());
+        self.protected
+            .lock()
+            .expect("protect lock")
+            .insert(path.to_string());
     }
 
     pub fn is_protected(&self, path: &str) -> bool {
@@ -60,10 +63,7 @@ impl Workspace {
     }
 
     pub fn deltas_for(&self, card_id: &str) -> Vec<Delta> {
-        self.log
-            .lock()
-            .expect("log lock")
-            .for_card(card_id)
+        self.log.lock().expect("log lock").for_card(card_id)
     }
 
     /// Claim an unclaimed whole file. The base revision is read from the file

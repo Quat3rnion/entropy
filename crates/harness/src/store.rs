@@ -176,9 +176,7 @@ impl ClaimStore for SqliteStore {
     fn get(&self, path: &str) -> Result<Option<FileClaim>, ClaimError> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare(
-                "SELECT path, owner, generation, base_revision FROM claims WHERE path = ?1",
-            )
+            .prepare("SELECT path, owner, generation, base_revision FROM claims WHERE path = ?1")
             .map_err(|e| ClaimError::Io(format!("prepare get: {e}")))?;
         let mut rows = stmt
             .query(params![path])
@@ -189,12 +187,19 @@ impl ClaimStore for SqliteStore {
         {
             None => Ok(None),
             Some(row) => Ok(Some(FileClaim {
-                path: row.get(0).map_err(|e| ClaimError::Io(format!("row: {e}")))?,
-                owner: row.get(1).map_err(|e| ClaimError::Io(format!("row: {e}")))?,
+                path: row
+                    .get(0)
+                    .map_err(|e| ClaimError::Io(format!("row: {e}")))?,
+                owner: row
+                    .get(1)
+                    .map_err(|e| ClaimError::Io(format!("row: {e}")))?,
                 generation: row
                     .get::<_, i64>(2)
-                    .map_err(|e| ClaimError::Io(format!("row: {e}")))? as u64,
-                base_revision: row.get(3).map_err(|e| ClaimError::Io(format!("row: {e}")))?,
+                    .map_err(|e| ClaimError::Io(format!("row: {e}")))?
+                    as u64,
+                base_revision: row
+                    .get(3)
+                    .map_err(|e| ClaimError::Io(format!("row: {e}")))?,
             })),
         }
     }
@@ -217,7 +222,10 @@ impl ClaimStore for SqliteStore {
         if changed == 1 {
             Ok(())
         } else {
-            let actual = self.get(path)?.map(|c| c.generation).unwrap_or(expected + 1);
+            let actual = self
+                .get(path)?
+                .map(|c| c.generation)
+                .unwrap_or(expected + 1);
             Err(ClaimError::StaleGeneration {
                 path: path.to_string(),
                 expected,
@@ -248,9 +256,7 @@ impl ClaimStore for SqliteStore {
     fn list(&self) -> Result<Vec<FileClaim>, ClaimError> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare(
-                "SELECT path, owner, generation, base_revision FROM claims ORDER BY path",
-            )
+            .prepare("SELECT path, owner, generation, base_revision FROM claims ORDER BY path")
             .map_err(|e| ClaimError::Io(format!("prepare list: {e}")))?;
         let rows = stmt
             .query_map([], |row| {
