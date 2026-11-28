@@ -1,0 +1,26 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.25s
+     Running tests/m1_1_claims.rs (target/debug/deps/m1_1_claims-388e20f38295cbeb)
+
+running 3 tests
+test same_file_concurrent_claims_allow_exactly_one_owner ... FAILED
+test distinct_files_can_be_claimed_concurrently ... ok
+test fixture_has_committed_baseline_and_uncommitted_maintainer_edit ... ok
+
+failures:
+
+---- same_file_concurrent_claims_allow_exactly_one_owner stdout ----
+
+thread 'same_file_concurrent_claims_allow_exactly_one_owner' (1982907) panicked at crates/harness/tests/m1_1_claims.rs:47:5:
+assertion `left == right` failed: A and B requested the same file concurrently; exactly one may change it (A=Ok(FileClaim { path: "app.rs", owner: "A", generation: 0, base_revision: "a33db20869249b28af01c8e0cde00b70a603f5aa4bb715aae2044b84dbdd9c8e" }), B=Ok(FileClaim { path: "app.rs", owner: "B", generation: 1, base_revision: "a33db20869249b28af01c8e0cde00b70a603f5aa4bb715aae2044b84dbdd9c8e" }))
+  left: 2
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    same_file_concurrent_claims_allow_exactly_one_owner
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p harness --test m1_1_claims`
