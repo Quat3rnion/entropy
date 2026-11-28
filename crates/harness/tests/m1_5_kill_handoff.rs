@@ -35,7 +35,7 @@ fn git_diff(dir: &PathBuf) -> String {
 #[test]
 fn dead_owner_hands_off_without_a_stale_write() {
     let repo = DisposableRepo::new("m1-5-handoff");
-    let ws = Workspace::new(repo.root.clone());
+    let ws = repo.workspace();
     let claim = ws.claim("app.rs", "old-owner").unwrap();
     ws.edit("card-old", "app.rs", "old-owner", OLD).unwrap();
 

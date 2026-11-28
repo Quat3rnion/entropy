@@ -38,7 +38,7 @@ fn diff(repo: &DisposableRepo, checkout: &PathBuf) -> String {
 #[test]
 fn two_cards_reconstruct_independently_and_keep_the_human_edit() {
     let repo = DisposableRepo::new("m1-3-reconstruct");
-    let ws = Workspace::new(repo.root.clone());
+    let ws = repo.workspace();
     let a = ws.claim("app.rs", "A").unwrap();
     let b = ws.claim("parser.rs", "B").unwrap();
     assert_eq!(a.generation, 0);
@@ -71,7 +71,7 @@ fn two_cards_reconstruct_independently_and_keep_the_human_edit() {
 #[test]
 fn stale_base_and_ambiguous_edits_are_reported() {
     let repo = DisposableRepo::new("m1-3-stale");
-    let ws = Workspace::new(repo.root.clone());
+    let ws = repo.workspace();
     ws.claim("app.rs", "A").unwrap();
     let first = ws.edit("card-A", "app.rs", "A", A_EDIT).unwrap();
     assert_eq!(first.result_revision, harness::types::revision_of(A_EDIT.as_bytes()));
@@ -90,7 +90,7 @@ fn stale_base_and_ambiguous_edits_are_reported() {
 #[test]
 fn handoff_produces_a_fresh_base_for_the_successor() {
     let repo = DisposableRepo::new("m1-3-handoff");
-    let ws = Workspace::new(repo.root.clone());
+    let ws = repo.workspace();
     let first = ws.claim("parser.rs", "A").unwrap();
     repo.write("parser.rs", B_EDIT);
     let second = ws.handoff("parser.rs", "B", first.generation).unwrap();

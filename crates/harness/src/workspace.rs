@@ -7,6 +7,7 @@
 use crate::attribution::{AttributionError, AttributionLog, Delta};
 use crate::store::{ClaimStore, MemoryStore};
 use crate::types::{file_revision, ClaimError, FileClaim};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -14,6 +15,7 @@ pub struct Workspace {
     pub root: PathBuf,
     store: Arc<dyn ClaimStore>,
     log: Mutex<AttributionLog>,
+    protected: Mutex<HashSet<String>>,
 }
 
 impl Workspace {
@@ -26,7 +28,18 @@ impl Workspace {
             root,
             store,
             log: Mutex::new(AttributionLog::new()),
+            protected: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// Mark a file as a protected human edit. Reconstruction preserves these
+    /// files but ignores other unattributed dirty changes.
+    pub fn protect(&self, path: &str) {
+        self.protected.lock().expect("protect lock").insert(path.to_string());
+    }
+
+    pub fn is_protected(&self, path: &str) -> bool {
+        self.protected.lock().expect("protect lock").contains(path)
     }
 
     /// Apply an attributed edit. This is the only path that writes claimed

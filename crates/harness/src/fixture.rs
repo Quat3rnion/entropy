@@ -90,7 +90,9 @@ impl DisposableRepo {
     }
 
     pub fn workspace(&self) -> Workspace {
-        Workspace::new(self.root.clone())
+        let ws = Workspace::new(self.root.clone());
+        ws.protect("config.rs");
+        ws
     }
 }
 

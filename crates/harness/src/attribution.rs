@@ -168,7 +168,7 @@ pub fn reconstruct(
     for entry in std::fs::read_dir(&ws.root).map_err(|e| ClaimError::Io(e.to_string()))? {
         let entry = entry.map_err(|e| ClaimError::Io(e.to_string()))?;
         let name = entry.file_name().to_string_lossy().to_string();
-        if name == ".git" || claimed.contains(&name) {
+        if name == ".git" || claimed.contains(&name) || !ws.is_protected(&name) {
             continue;
         }
         if entry.path().is_file() {

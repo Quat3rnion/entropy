@@ -1,0 +1,10 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.08s
+     Running tests/m3_3_logs_questions.rs (target/debug/deps/m3_3_logs_questions-b9ce677c59c03514)
+
+running 2 tests
+test headless_question_releases_capacity_and_resumes_with_context ... ok
+test full_output_is_persisted_and_excerpt_is_bounded ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

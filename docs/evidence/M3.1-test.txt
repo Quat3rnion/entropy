@@ -1,0 +1,12 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.72s
+     Running tests/m3_agent.rs (target/debug/deps/m3_agent-e50e3184c0e47ca0)
+
+running 4 tests
+test inference_routing_refuses_hosted_fallback_and_offline_access ... ok
+test scripted_loop_executes_a_tool_then_finishes ... ok
+test builtin_registry_exposes_all_tools_and_reports_missing_ones ... ok
+test core_tools_work_through_the_registry ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

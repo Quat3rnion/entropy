@@ -1,0 +1,16 @@
+READY card-e97c27de-b766-4b7c-9bad-54c6407c3606 prj-61390130-b7d8-4f01-b737-c59c43c5b2d2
+DISCONNECT client; controller stops before dispatch
+RESUME reserved=["card-e97c27de-b766-4b7c-9bad-54c6407c3606"]
+STEPS 1
+BASE Failed CANDIDATE Passed SHARED Passed
+BASE_REV de6fcca864b60b1e10ab77d1a50cd904a615d6c6 CANDIDATE_REV patch-c0659548b54add6d9da87d5e966e91f5df68966a204f81097bf55d09eb9eb37e
+DIFF
+diff --git a/app.rs b/app.rs
+index 090265e..e8e52d4 100644
+--- a/app.rs
++++ b/app.rs
+@@ -1 +1 @@
+-pub fn add() -> i32 { 0 }
++pub fn add() -> i32 { 1 } // FIXED
+
+EVIDENCE /arboretum/m3-5-local/evidence.txt

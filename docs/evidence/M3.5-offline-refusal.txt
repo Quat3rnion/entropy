@@ -1,0 +1,4 @@
+READY card-0fd2b703-bb58-47b3-87dc-c074a92066da prj-298491fc-e0fd-4fa0-a16e-bac50c8ce44c
+DISCONNECT client; controller stops before dispatch
+RESUME reserved=["card-0fd2b703-bb58-47b3-87dc-c074a92066da"]
+error: offline project refuses outbound hosted inference
