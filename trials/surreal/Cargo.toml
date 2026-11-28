@@ -1,0 +1,15 @@
+[package]
+name = "surreal-claims-trial"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+surrealdb = { version = "=4.0.1", default-features = false, features = ["kv-mem"] }
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "sync"] }
+
+[profile.dev]
+debug = 0

@@ -1,0 +1,13 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.37s
+     Running tests/m1_4_execution.rs (target/debug/deps/m1_4_execution-62d08a4114e4aeef)
+
+running 5 tests
+test shared_tree_is_the_default ... ok
+test exclusive_window_uses_the_same_confinement ... ok
+test confined_process_applies_only_claimed_paths_and_keeps_human_edit ... ok
+test card_worktree_is_created_from_the_same_revision_and_removed ... ok
+test broad_writer_runs_in_an_isolated_worktree ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

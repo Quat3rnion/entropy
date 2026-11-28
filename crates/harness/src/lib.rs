@@ -4,6 +4,10 @@
 //! trust boundary for every attributed edit: workers claim whole files, record
 //! deltas, and are reconstructed in clean checkouts.
 
+pub mod attribution;
+pub mod execution;
 pub mod fixture;
+pub mod leases;
+pub mod store;
 pub mod types;
 pub mod workspace;

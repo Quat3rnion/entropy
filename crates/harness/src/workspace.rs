@@ -1,46 +1,120 @@
 //! Workspace service: the trust boundary for attributed edits.
 //!
-//! M1.1 establishes the service shape and the failing same-file regression.
-//! M1.2 replaces the placeholder claim rule with atomic whole-file claims.
+//! A claim covers a whole file. Insert is atomic, so concurrent requests for
+//! the same path produce exactly one owner. Handoff is a compare-and-swap on
+//! the claim generation and always takes a fresh read of the file on disk.
 
+use crate::attribution::{AttributionError, AttributionLog, Delta};
+use crate::store::{ClaimStore, MemoryStore};
 use crate::types::{file_revision, ClaimError, FileClaim};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub struct Workspace {
     pub root: PathBuf,
-    claims: Mutex<Vec<FileClaim>>,
+    store: Arc<dyn ClaimStore>,
+    log: Mutex<AttributionLog>,
 }
 
 impl Workspace {
     pub fn new(root: PathBuf) -> Self {
+        Self::with_store(root, Arc::new(MemoryStore::new()))
+    }
+
+    pub fn with_store(root: PathBuf, store: Arc<dyn ClaimStore>) -> Self {
         Self {
             root,
-            claims: Mutex::new(Vec::new()),
+            store,
+            log: Mutex::new(AttributionLog::new()),
         }
     }
 
-    /// Placeholder claim rule: records a claim without checking whether the
-    /// same path is already owned. The M1.1 regression is expected to fail
-    /// against this implementation; M1.2 makes it atomic.
+    /// Apply an attributed edit. This is the only path that writes claimed
+    /// files: it validates the claim owner and base version, writes the new
+    /// content, and records the delta as one operation.
+    pub fn edit(
+        &self,
+        card_id: &str,
+        path: &str,
+        owner: &str,
+        after: &str,
+    ) -> Result<Delta, AttributionError> {
+        let mut log = self
+            .log
+            .lock()
+            .map_err(|e| AttributionError::Claim(ClaimError::Io(format!("log lock: {e}"))))?;
+        log.record(self, card_id, path, owner, after)
+    }
+
+    pub fn deltas_for(&self, card_id: &str) -> Vec<Delta> {
+        self.log
+            .lock()
+            .expect("log lock")
+            .for_card(card_id)
+    }
+
+    /// Claim an unclaimed whole file. The base revision is read from the file
+    /// at claim time, so a worker cannot silently start from a stale base.
     pub fn claim(&self, path: &str, owner: &str) -> Result<FileClaim, ClaimError> {
         let base_revision = file_revision(&self.root, path)?;
-        let mut claims = self
-            .claims
-            .lock()
-            .map_err(|e| ClaimError::Io(format!("claim lock poisoned: {e}")))?;
-        let generation = claims.iter().filter(|c| c.path == path).count() as u64;
         let claim = FileClaim {
             path: path.to_string(),
             owner: owner.to_string(),
-            generation,
+            generation: 0,
             base_revision,
         };
-        claims.push(claim.clone());
-        Ok(claim)
+        match self.store.insert(&claim) {
+            Ok(()) => Ok(claim),
+            Err(ClaimError::Conflict { owner, .. }) => Err(ClaimError::Conflict {
+                path: path.to_string(),
+                owner,
+            }),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Hand a claimed file to a new owner. The caller must present the current
+    /// generation; a stale generation is rejected. The base revision is always
+    /// re-read from disk so the successor starts from the real current content.
+    pub fn handoff(
+        &self,
+        path: &str,
+        new_owner: &str,
+        expected_generation: u64,
+    ) -> Result<FileClaim, ClaimError> {
+        let current = self
+            .store
+            .get(path)?
+            .ok_or_else(|| ClaimError::NotFound(path.to_string()))?;
+        if current.generation != expected_generation {
+            return Err(ClaimError::StaleGeneration {
+                path: path.to_string(),
+                expected: expected_generation,
+                actual: current.generation,
+            });
+        }
+        let base_revision = file_revision(&self.root, path)?;
+        let next = FileClaim {
+            path: path.to_string(),
+            owner: new_owner.to_string(),
+            generation: expected_generation + 1,
+            base_revision,
+        };
+        self.store.cas(path, expected_generation, next.clone())?;
+        Ok(next)
+    }
+
+    /// Release a claim only when the caller presents the current generation.
+    pub fn release(&self, path: &str, expected_generation: u64) -> Result<(), ClaimError> {
+        self.store.remove(path, expected_generation)
+    }
+
+    /// Current claim for a path, including owner and generation.
+    pub fn claim_state(&self, path: &str) -> Result<Option<FileClaim>, ClaimError> {
+        self.store.get(path)
     }
 
     pub fn claims(&self) -> Vec<FileClaim> {
-        self.claims.lock().expect("claims lock").clone()
+        self.store.list().unwrap_or_default()
     }
 }
