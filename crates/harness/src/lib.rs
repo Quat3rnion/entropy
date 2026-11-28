@@ -6,6 +6,8 @@
 
 pub mod attribution;
 pub mod board;
+pub mod budget;
+pub mod controller;
 pub mod dispatch;
 pub mod execution;
 pub mod fixture;

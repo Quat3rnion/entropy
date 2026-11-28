@@ -1,0 +1,13 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.39s
+     Running tests/m2_5_gate.rs (target/debug/deps/m2_5_gate-3c5f695eca47bb63)
+
+running 1 test
+TICK 1 reserved=["card-7748181e-a1d7-475c-af1b-c28dd5570763"] waiting={"card-76fe52ca-146b-48fd-83c9-029f7f788a34": "capacity full 0/1", "card-132bb32e-6e6f-4dac-a793-a05369280e73": "capacity full 0/1", "card-64a9b2a3-94a3-4505-925a-52deb750fa0f": "waiting on card-7748181e-a1d7-475c-af1b-c28dd5570763"}
+TICK 2 after restart reserved=[] waiting={"card-132bb32e-6e6f-4dac-a793-a05369280e73": "capacity full 1/1", "card-7748181e-a1d7-475c-af1b-c28dd5570763": "not ready: Running", "card-64a9b2a3-94a3-4505-925a-52deb750fa0f": "waiting on card-7748181e-a1d7-475c-af1b-c28dd5570763", "card-76fe52ca-146b-48fd-83c9-029f7f788a34": "capacity full 1/1"}
+TICK 3 after cancel reserved=["card-76fe52ca-146b-48fd-83c9-029f7f788a34"] waiting={"card-64a9b2a3-94a3-4505-925a-52deb750fa0f": "waiting on card-7748181e-a1d7-475c-af1b-c28dd5570763", "card-7748181e-a1d7-475c-af1b-c28dd5570763": "not ready: Canceled", "card-132bb32e-6e6f-4dac-a793-a05369280e73": "capacity full 0/1"}
+DISPATCH EVENTS 2
+test dispatch_and_recovery_gate ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+

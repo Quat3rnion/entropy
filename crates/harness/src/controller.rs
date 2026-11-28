@@ -1,0 +1,141 @@
+//! Controller: composes the board, dispatcher, journal and budgets.
+//!
+//! All state is on disk, so a crash and restart is just a new Controller over
+//! the same directory. A disconnected client cannot cause a second run: the
+//! dispatcher reserves one attempt, and the journal records one intent.
+
+use crate::board::Board;
+use crate::budget::{Budget, BudgetLedger};
+use crate::dispatch::{Decision, Dispatcher, WaitReason};
+use crate::journal::{Intent, Journal, RecoveryAction};
+use crate::types::{scratch_root, Revision};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TickReport {
+    pub reserved: Vec<String>,
+    pub waiting: HashMap<String, String>,
+    pub reconciled: Vec<RecoveryAction>,
+}
+
+pub struct Controller {
+    pub board: Arc<Board>,
+    pub dispatcher: Dispatcher,
+    pub journal: Journal,
+    pub budgets: BudgetLedger,
+    pub dir: PathBuf,
+}
+
+impl Controller {
+    /// Open a controller rooted at a directory. A fresh instance over the same
+    /// directory is a controller restart.
+    pub fn open(dir: &Path, capacity: usize) -> Result<Self, String> {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let board = Arc::new(Board::open(&dir.join("board.db")).map_err(|e| e.to_string())?);
+        Ok(Self {
+            dispatcher: Dispatcher::new(board.clone(), capacity),
+            journal: Journal::open(&dir.join("journal.db")).map_err(|e| e.to_string())?,
+            budgets: BudgetLedger::open(&dir.join("budget.db")).map_err(|e| e.to_string())?,
+            board,
+            dir: dir.to_path_buf(),
+        })
+    }
+
+    pub fn scratch(name: &str) -> PathBuf {
+        let root = scratch_root();
+        std::fs::create_dir_all(&root).ok();
+        root.join(format!("controller-{name}-{}", Uuid::new_v4()))
+    }
+
+    /// Reconcile intents left by a crash before any new dispatch. The observer
+    /// supplies what actually happened on disk for each intent.
+    pub fn reconcile_before_dispatch<F>(&self, observer: F) -> Result<Vec<RecoveryAction>, String>
+    where
+        F: Fn(&Intent) -> (Revision, bool),
+    {
+        let mut actions = Vec::new();
+        for intent in self.journal.unresolved().map_err(|e| e.to_string())? {
+            let (revision, log_exists) = observer(&intent);
+            actions.push(
+                self.journal
+                    .reconcile(&intent, &revision, log_exists)
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        Ok(actions)
+    }
+
+    /// Dispatch eligible cards and record one intent per new attempt.
+    pub fn tick(&self, project_id: &str) -> Result<TickReport, String> {
+        let reconciled = self.reconcile_before_dispatch(|_| ("unchanged".to_string(), false))?;
+        let decisions = self
+            .dispatcher
+            .plan(project_id)
+            .map_err(|e| e.to_string())?;
+        let mut reserved = Vec::new();
+        let mut waiting = HashMap::new();
+        for decision in decisions {
+            match decision {
+                Decision::Reserved {
+                    card_id,
+                    attempt_id,
+                } => {
+                    let attempts = self
+                        .board
+                        .attempts(&card_id)
+                        .map_err(|e| e.to_string())?;
+                    if attempts.iter().any(|a| a.id == attempt_id) {
+                        continue;
+                    }
+                    let attempt = crate::board::Attempt {
+                        id: attempt_id,
+                        card_id: card_id.clone(),
+                        reserved_at: chrono::Utc::now(),
+                        finished_at: None,
+                    };
+                    self.board
+                        .insert_attempt(&attempt)
+                        .map_err(|e| e.to_string())?;
+                    self.board
+                        .mark_running(&card_id)
+                        .map_err(|e| e.to_string())?;
+                    self.journal
+                        .begin_intent(&card_id, &attempt.id, "run", "", "unchanged")
+                        .map_err(|e| e.to_string())?;
+                    self.budgets
+                        .set_budget(&card_id, &Budget::boundless())
+                        .map_err(|e| e.to_string())?;
+                    reserved.push(card_id);
+                }
+                Decision::Waiting { card_id, reason } => {
+                    let text = match reason {
+                        WaitReason::NotReady(status) => format!("not ready: {status:?}"),
+                        WaitReason::UnfinishedDependencies(ids) => {
+                            format!("waiting on {}", ids.join(","))
+                        }
+                        WaitReason::AlreadyRunning => "already running".to_string(),
+                        WaitReason::CapacityFull { active, capacity } => {
+                            format!("capacity full {active}/{capacity}")
+                        }
+                    };
+                    waiting.insert(card_id, text);
+                }
+            }
+        }
+        Ok(TickReport {
+            reserved,
+            waiting,
+            reconciled,
+        })
+    }
+
+    /// Cancel a card so it releases capacity and cannot be dispatched again.
+    pub fn cancel(&self, card_id: &str) -> Result<(), String> {
+        self.board.cancel(card_id).map_err(|e| e.to_string())?;
+        self.budgets.cancel(card_id).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}

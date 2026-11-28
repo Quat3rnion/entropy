@@ -1,0 +1,10 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.19s
+     Running tests/m2_4_budget.rs (target/debug/deps/m2_4_budget-dbfae7aa60fee48d)
+
+running 2 tests
+test boundless_run_has_no_hidden_cap_and_releases_capacity_on_blocker ... ok
+test bounded_run_pauses_at_the_limit_across_restart ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
