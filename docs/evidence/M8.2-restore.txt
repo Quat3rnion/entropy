@@ -1,0 +1,5 @@
+restoring /arboretum/entropy-backup-test/20261128T181533 into /arboretum/entropy-restored
+restore complete. Before dispatch resumes:
+  1. reconcile claims against live processes
+  2. reconcile remote publish effects
+  3. confirm no restored worker repeats a publish

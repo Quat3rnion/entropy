@@ -19,12 +19,14 @@ if [ -d "$ROOT/web/dist" ]; then
   cp -a "$ROOT/web/dist/." "$PREFIX/web/"
 fi
 
-if command -v useradd >/dev/null 2>&1 && ! id "$USER" >/dev/null 2>&1; then
-  useradd --system --home-dir "$STATE" --shell /usr/sbin/nologin "$USER"
+if [ "${ENTROPY_SKIP_SYSTEM:-0}" != "1" ]; then
+  if command -v useradd >/dev/null 2>&1 && ! id "$USER" >/dev/null 2>&1; then
+    useradd --system --home-dir "$STATE" --shell /usr/sbin/nologin "$USER"
+  fi
+  chown -R "$USER":"$USER" "$STATE"
 fi
-chown -R "$USER":"$USER" "$STATE"
 
-if command -v systemctl >/dev/null 2>&1; then
+if [ "${ENTROPY_SKIP_SYSTEM:-0}" != "1" ] && command -v systemctl >/dev/null 2>&1; then
   cat > /etc/systemd/system/entropy.service <<UNIT
 [Unit]
 Description=Entropy controller

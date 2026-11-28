@@ -1,0 +1,2 @@
+backing up /arboretum/m3-5-scripted to /arboretum/entropy-backup-test/20261128T181533
+backup ready: /arboretum/entropy-backup-test/20261128T181533

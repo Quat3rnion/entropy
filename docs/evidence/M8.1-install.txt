@@ -1,0 +1,68 @@
+building release binaries
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling serde_core v1.0.229
+   Compiling typenum v1.20.1
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.16
+   Compiling vcpkg v0.2.15
+   Compiling autocfg v1.5.1
+   Compiling pkg-config v0.3.34
+   Compiling libc v0.2.191
+   Compiling serde v1.0.229
+   Compiling cfg-if v1.0.5
+   Compiling zmij v1.0.23
+   Compiling foldhash v0.2.0
+   Compiling getrandom v0.4.3
+   Compiling thiserror v2.0.21
+   Compiling utf8parse v0.2.2
+   Compiling cc v1.12.0
+   Compiling hashbrown v0.17.2
+   Compiling serde_json v1.0.154
+   Compiling const-oid v0.10.3
+   Compiling anstyle-parse v1.0.0
+   Compiling iana-time-zone v0.1.65
+   Compiling itoa v1.0.19
+   Compiling cpufeatures v0.3.1
+   Compiling bitflags v2.13.2
+   Compiling num-traits v0.2.19
+   Compiling memchr v2.8.3
+   Compiling log v0.4.35
+   Compiling smallvec v1.16.6
+   Compiling is_terminal_polyfill v1.70.2
+   Compiling httpdate v1.0.3
+   Compiling fallible-streaming-iterator v0.1.9
+   Compiling fallible-iterator v0.3.0
+   Compiling chunked_transfer v1.5.0
+   Compiling ascii v1.1.0
+   Compiling colorchoice v1.0.5
+   Compiling anstyle-query v1.1.5
+   Compiling anstyle v1.0.14
+   Compiling clap_lex v1.1.2
+   Compiling heck v0.5.0
+   Compiling strsim v0.11.1
+   Compiling anstream v1.0.0
+   Compiling syn v3.0.10
+   Compiling hashlink v0.12.2
+   Compiling tiny_http v0.12.0
+   Compiling hybrid-array v0.4.15
+   Compiling clap_builder v4.6.10
+   Compiling libsqlite3-sys v0.40.0
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.1
+   Compiling digest v0.11.3
+   Compiling sha2 v0.11.2
+   Compiling uuid v1.29.3
+   Compiling serde_derive v1.0.229
+   Compiling thiserror-impl v2.0.21
+   Compiling clap_derive v4.6.9
+   Compiling clap v4.6.10
+   Compiling chrono v0.4.45
+   Compiling rusqlite v0.43.0
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+   Compiling entropy-server v0.1.0 (/home/quaternion/Projects/Entropy/crates/server)
+   Compiling entropy-cli v0.1.0 (/home/quaternion/Projects/Entropy/crates/cli)
+    Finished `release` profile [optimized] target(s) in 30.93s
+installing to /arboretum/entropy-cleanhost/bin
+install complete; first start: /arboretum/entropy-cleanhost/bin/bin/entropy-server
