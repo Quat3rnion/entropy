@@ -13,6 +13,7 @@ use crate::journal::{Intent, Journal, RecoveryAction};
 use crate::knowledge::KnowledgeStore;
 use crate::lifecycle::{Lifecycle, RunState, TerminalKind};
 use crate::messaging::Messaging;
+use crate::notifications::{NotificationKind, NotificationStore};
 use crate::overrides::OverrideStore;
 use crate::sessions::SessionRegistry;
 use crate::traces::TraceStore;
@@ -44,6 +45,7 @@ pub struct Controller {
     pub lifecycle: Arc<Lifecycle>,
     pub knowledge: Arc<KnowledgeStore>,
     pub overrides: Arc<OverrideStore>,
+    pub notifications: Arc<NotificationStore>,
     pub dir: PathBuf,
 }
 
@@ -79,6 +81,10 @@ impl Controller {
             ),
             overrides: Arc::new(
                 OverrideStore::open(&dir.join("overrides.db")).map_err(|e| e.to_string())?,
+            ),
+            notifications: Arc::new(
+                NotificationStore::open(&dir.join("notifications.db"))
+                    .map_err(|e| e.to_string())?,
             ),
             board,
             dir: dir.to_path_buf(),
@@ -146,6 +152,13 @@ impl Controller {
                     self.lifecycle
                         .start(&card_id, &attempt.id, &format!("worker-{card_id}"))
                         .map_err(|e| e.to_string())?;
+                    let _ = self.notifications.append(
+                        NotificationKind::Dispatched,
+                        "Run dispatched",
+                        &format!("Reserved attempt {} for {}", attempt.id, card_id),
+                        Some(&card_id),
+                        None,
+                    );
                     self.budgets
                         .set_budget(&card_id, &Budget::boundless())
                         .map_err(|e| e.to_string())?;
@@ -190,6 +203,18 @@ impl Controller {
             .get(run_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("no run {run_id}"))?;
+        let notice_kind = match kind {
+            TerminalKind::Completed => NotificationKind::Completed,
+            TerminalKind::Review => NotificationKind::Question,
+            TerminalKind::Blocked => NotificationKind::Blocked,
+        };
+        let _ = self.notifications.append(
+            notice_kind,
+            &format!("Worker {kind:?}"),
+            &format!("Run {run_id} for card {} handed off", run.card_id),
+            Some(&run.card_id),
+            None,
+        );
         match kind {
             TerminalKind::Completed | TerminalKind::Review => {
                 let _ = self.board.request_review(&run.card_id);

@@ -25,6 +25,7 @@ pub mod leases;
 pub mod lifecycle;
 pub mod memory;
 pub mod messaging;
+pub mod notifications;
 pub mod overrides;
 pub mod plugins;
 pub mod policy;

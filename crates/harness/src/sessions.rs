@@ -20,6 +20,8 @@ pub enum SessionStatus {
     Stopped,
     Completed,
     Failed,
+    /// A turn ended without a trustworthy outcome. Never replay implicitly.
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +143,7 @@ impl SessionRegistry {
                 "stopped" => SessionStatus::Stopped,
                 "completed" => SessionStatus::Completed,
                 "failed" => SessionStatus::Failed,
+                "unknown" => SessionStatus::Unknown,
                 _ => SessionStatus::Failed,
             },
             created_at: created.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
@@ -220,6 +223,7 @@ impl SessionRegistry {
             SessionStatus::Stopped => "stopped",
             SessionStatus::Completed => "completed",
             SessionStatus::Failed => "failed",
+            SessionStatus::Unknown => "unknown",
         };
         let changed = conn
             .execute(
@@ -376,6 +380,48 @@ impl SessionRegistry {
             delivered_at: Some(Utc::now()),
             ..injection.clone()
         }))
+    }
+
+    /// An unknown turn is resolved only by an explicit operator decision.
+    pub fn reconcile(&self, session_id: &str, status: SessionStatus) -> Result<(), SessionError> {
+        if matches!(
+            status,
+            SessionStatus::Running | SessionStatus::Waiting | SessionStatus::Unknown
+        ) {
+            return Err(SessionError::Io(
+                "reconciliation must choose completed, failed or stopped".to_string(),
+            ));
+        }
+        let current = self
+            .get(session_id)?
+            .ok_or_else(|| SessionError::NotFound(session_id.to_string()))?;
+        if current.status != SessionStatus::Unknown {
+            return Err(SessionError::Io(format!(
+                "session {} is {:?}, not unknown",
+                session_id, current.status
+            )));
+        }
+        self.set_status(session_id, status)
+    }
+
+    /// Search goals and transcript text in one project. Results carry the
+    /// session id so the operator can open the exact context.
+    pub fn search(&self, project: &str, needle: &str) -> Result<Vec<Session>, SessionError> {
+        let conn = self.lock()?;
+        let pattern = format!("%{needle}%");
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT s.id, s.agent, s.project, s.goal, s.status, s.created_at, s.updated_at
+                 FROM sessions s LEFT JOIN transcript t ON t.session_id = s.id
+                 WHERE s.project = ?1 AND (s.goal LIKE ?2 OR t.text LIKE ?2)
+                 ORDER BY s.updated_at DESC",
+            )
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![project, pattern], Self::parse_session)
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SessionError::Io(e.to_string()))
     }
 
     pub fn is_stopped(&self, session_id: &str) -> bool {

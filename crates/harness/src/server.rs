@@ -248,6 +248,14 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
+            ("GET", ["api", "sessions", "search"]) => {
+                let project = query_param(path, "project").unwrap_or_default();
+                let needle = query_param(path, "q").unwrap_or_default();
+                match self.controller.sessions.search(&project, &needle) {
+                    Ok(sessions) => ok(json!(sessions)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
             ("GET", ["api", "sessions", session_id]) => {
                 match self.controller.sessions.get(session_id) {
                     Ok(Some(session)) => ok(json!(session)),
@@ -412,6 +420,35 @@ impl Api {
                 });
                 match self.controller.overrides.set(&override_, expected, &agent) {
                     Ok(saved) => ok(json!(saved)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("GET", ["api", "notifications"]) => {
+                let unread_only = query_param(path, "unread")
+                    .map(|value| value == "1" || value == "true")
+                    .unwrap_or(false);
+                match self.controller.notifications.list(unread_only) {
+                    Ok(notices) => ok(json!(notices)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "notifications", id, "read"]) => {
+                match self.controller.notifications.mark_read(id) {
+                    Ok(()) => ok(json!({"id": id, "read": true})),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "sessions", session_id, "reconcile"]) => {
+                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                let status = match payload["status"].as_str().unwrap_or("completed") {
+                    "failed" => crate::sessions::SessionStatus::Failed,
+                    "stopped" => crate::sessions::SessionStatus::Stopped,
+                    _ => crate::sessions::SessionStatus::Completed,
+                };
+                match self.controller.sessions.reconcile(session_id, status) {
+                    Ok(()) => {
+                        ok(json!({"session_id": session_id, "status": format!("{status:?}")}))
+                    }
                     Err(err) => bad(&err.to_string()),
                 }
             }

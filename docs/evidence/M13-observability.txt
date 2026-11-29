@@ -1,0 +1,11 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 8.39s
+     Running tests/m13_observability.rs (/arboretum/entropy-m13-target/debug/deps/m13_observability-ef724f1cde02c55e)
+
+running 3 tests
+test unknown_sessions_require_explicit_reconciliation_and_are_searchable ... ok
+test notifications_persist_and_can_be_marked_read ... ok
+test notification_and_search_are_reachable_through_the_api ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+

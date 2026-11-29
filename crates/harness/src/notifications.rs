@@ -1,0 +1,154 @@
+//! Durable operator notifications. A run that finishes, blocks or asks a
+//! question leaves a record here; the operator does not need to watch a page.
+
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::Mutex;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotificationKind {
+    Dispatched,
+    Completed,
+    Question,
+    Blocked,
+    Failed,
+    Published,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notification {
+    pub id: String,
+    pub at: DateTime<Utc>,
+    pub kind: NotificationKind,
+    pub title: String,
+    pub body: String,
+    pub card_id: Option<String>,
+    pub session_id: Option<String>,
+    pub read: bool,
+}
+
+#[derive(Debug)]
+pub struct NotificationStore {
+    conn: Mutex<Connection>,
+}
+
+impl NotificationStore {
+    pub fn open_in_memory() -> Result<Self, String> {
+        Self::open(Path::new(":memory:"))
+    }
+
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let conn = Connection::open(path).map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE IF NOT EXISTS notifications (
+                 id TEXT PRIMARY KEY, at TEXT NOT NULL, kind TEXT NOT NULL,
+                 title TEXT NOT NULL, body TEXT NOT NULL,
+                 card_id TEXT, session_id TEXT, read INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+        self.conn.lock().map_err(|e| format!("lock: {e}"))
+    }
+
+    pub fn append(
+        &self,
+        kind: NotificationKind,
+        title: &str,
+        body: &str,
+        card_id: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<Notification, String> {
+        let conn = self.lock()?;
+        let label = match kind {
+            NotificationKind::Dispatched => "dispatched",
+            NotificationKind::Completed => "completed",
+            NotificationKind::Question => "question",
+            NotificationKind::Blocked => "blocked",
+            NotificationKind::Failed => "failed",
+            NotificationKind::Published => "published",
+        };
+        let notice = Notification {
+            id: format!("note-{}", Uuid::new_v4()),
+            at: Utc::now(),
+            kind,
+            title: title.to_string(),
+            body: body.to_string(),
+            card_id: card_id.map(str::to_string),
+            session_id: session_id.map(str::to_string),
+            read: false,
+        };
+        conn.execute(
+            "INSERT INTO notifications (id, at, kind, title, body, card_id, session_id, read)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+            params![
+                notice.id,
+                notice.at.to_rfc3339(),
+                label,
+                notice.title,
+                notice.body,
+                notice.card_id,
+                notice.session_id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(notice)
+    }
+
+    pub fn list(&self, unread_only: bool) -> Result<Vec<Notification>, String> {
+        let conn = self.lock()?;
+        let sql = if unread_only {
+            "SELECT id, at, kind, title, body, card_id, session_id, read FROM notifications
+             WHERE read = 0 ORDER BY at"
+        } else {
+            "SELECT id, at, kind, title, body, card_id, session_id, read FROM notifications ORDER BY at"
+        };
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                let at: String = row.get(1)?;
+                let kind: String = row.get(2)?;
+                let read: i64 = row.get(7)?;
+                Ok(Notification {
+                    id: row.get(0)?,
+                    at: at.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    kind: match kind.as_str() {
+                        "dispatched" => NotificationKind::Dispatched,
+                        "question" => NotificationKind::Question,
+                        "blocked" => NotificationKind::Blocked,
+                        "failed" => NotificationKind::Failed,
+                        "published" => NotificationKind::Published,
+                        _ => NotificationKind::Completed,
+                    },
+                    title: row.get(3)?,
+                    body: row.get(4)?,
+                    card_id: row.get(5)?,
+                    session_id: row.get(6)?,
+                    read: read != 0,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn mark_read(&self, id: &str) -> Result<(), String> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE notifications SET read = 1 WHERE id = ?1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
