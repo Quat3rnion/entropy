@@ -19,6 +19,7 @@ pub mod effect;
 pub mod execution;
 pub mod fixture;
 pub mod forge;
+pub mod git_projects;
 pub mod journal;
 pub mod knowledge;
 pub mod leases;

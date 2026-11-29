@@ -43,6 +43,12 @@ pub struct Project {
     pub id: String,
     pub name: String,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub directory: Option<String>,
+    #[serde(default)]
+    pub git_url: Option<String>,
+    #[serde(default)]
+    pub default_branch: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,7 +125,8 @@ impl Board {
             "PRAGMA journal_mode=WAL;
              PRAGMA busy_timeout=5000;
              CREATE TABLE IF NOT EXISTS projects (
-                 id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL
+                 id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL,
+                 directory TEXT, git_url TEXT, default_branch TEXT
              );
              CREATE TABLE IF NOT EXISTS cards (
                  id TEXT PRIMARY KEY,
@@ -144,6 +151,19 @@ impl Board {
              );",
         )
         .map_err(|e| BoardError::Io(e.to_string()))?;
+        for column in ["directory", "git_url", "default_branch"] {
+            let exists = conn
+                .prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name = ?1")
+                .and_then(|mut stmt| stmt.exists(params![column]))
+                .unwrap_or(true);
+            if !exists {
+                conn.execute(
+                    &format!("ALTER TABLE projects ADD COLUMN {column} TEXT"),
+                    [],
+                )
+                .map_err(|e| BoardError::Io(e.to_string()))?;
+            }
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -158,7 +178,10 @@ impl Board {
     pub fn projects(&self) -> Result<Vec<Project>, BoardError> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare("SELECT id, name, created_at FROM projects ORDER BY created_at")
+            .prepare(
+                "SELECT id, name, created_at, directory, git_url, default_branch
+                 FROM projects ORDER BY created_at",
+            )
             .map_err(|e| BoardError::Io(e.to_string()))?;
         let rows = stmt
             .query_map([], |row| {
@@ -167,6 +190,9 @@ impl Board {
                     id: row.get(0)?,
                     name: row.get(1)?,
                     created_at: created.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    directory: row.get(3)?,
+                    git_url: row.get(4)?,
+                    default_branch: row.get(5)?,
                 })
             })
             .map_err(|e| BoardError::Io(e.to_string()))?;
@@ -212,6 +238,9 @@ impl Board {
             id: format!("prj-{}", Uuid::new_v4()),
             name: name.to_string(),
             created_at: Utc::now(),
+            directory: None,
+            git_url: None,
+            default_branch: None,
         };
         conn.execute(
             "INSERT INTO projects (id, name, created_at) VALUES (?1, ?2, ?3)",
@@ -224,7 +253,10 @@ impl Board {
     pub fn project(&self, id: &str) -> Result<Project, BoardError> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare("SELECT id, name, created_at FROM projects WHERE id = ?1")
+            .prepare(
+                "SELECT id, name, created_at, directory, git_url, default_branch
+                 FROM projects WHERE id = ?1",
+            )
             .map_err(|e| BoardError::Io(e.to_string()))?;
         stmt.query_row(params![id], |row| {
             let created: String = row.get(2)?;
@@ -232,9 +264,50 @@ impl Board {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 created_at: created.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                directory: row.get(3)?,
+                git_url: row.get(4)?,
+                default_branch: row.get(5)?,
             })
         })
         .map_err(|_| BoardError::NotFound(id.to_string()))
+    }
+
+    /// Associate a project with a working directory and optional SSH remote.
+    pub fn set_project_location(
+        &self,
+        id: &str,
+        directory: &str,
+        git_url: Option<&str>,
+        default_branch: Option<&str>,
+    ) -> Result<Project, BoardError> {
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                "UPDATE projects SET directory = ?1, git_url = ?2, default_branch = ?3 WHERE id = ?4",
+                params![directory, git_url, default_branch, id],
+            )
+            .map_err(|e| BoardError::Io(e.to_string()))?;
+        if changed == 0 {
+            return Err(BoardError::NotFound(id.to_string()));
+        }
+        Self::event_static(&conn, id, "project.location", directory)
+            .map_err(|e| BoardError::Io(e.to_string()))?;
+        drop(conn);
+        self.project(id)
+    }
+
+    fn event_static(
+        conn: &Connection,
+        card_id: &str,
+        kind: &str,
+        detail: &str,
+    ) -> Result<(), String> {
+        conn.execute(
+            "INSERT INTO events (at, card_id, kind, detail) VALUES (?1, ?2, ?3, ?4)",
+            params![Utc::now().to_rfc3339(), card_id, kind, detail],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     /// Create a Draft card. Dependencies are validated for cycles at creation.

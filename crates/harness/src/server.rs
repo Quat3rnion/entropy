@@ -39,6 +39,29 @@ impl Api {
                 Ok(projects) => ok(json!(projects)),
                 Err(err) => bad(&err.to_string()),
             },
+            ("POST", ["api", "projects", "clone"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let name = payload["name"].as_str().unwrap_or("");
+                let url = payload["git_url"].as_str().unwrap_or("");
+                match crate::git_projects::clone(&self.controller.board, name, url) {
+                    Ok(project) => (201, serde_json::to_string(&project).unwrap_or_default()),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "projects", project_id, "location"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let directory = payload["directory"].as_str().unwrap_or("");
+                match crate::git_projects::locate(&self.controller.board, project_id, directory) {
+                    Ok(project) => ok(json!(project)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
             ("GET", ["api", "projects", project_id, "cards"]) => {
                 match self.controller.board.cards(project_id) {
                     Ok(cards) => ok(json!(cards)),

@@ -68,6 +68,24 @@ enum Cmd {
         #[arg(long)]
         agent: Option<String>,
     },
+    /// Clone an SSH Git remote and enroll it as a project.
+    ProjectClone {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        git_url: String,
+    },
+    /// Associate an existing local checkout with a project.
+    ProjectLocate {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        directory: String,
+    },
     /// List project notes.
     Notes {
         #[arg(long)]
@@ -241,6 +259,26 @@ fn main() {
             };
             match summary {
                 Ok(summary) => println!("{}", serde_json::to_string(&summary).unwrap_or_default()),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::ProjectClone { dir, name, git_url } => {
+            let controller = open(&dir, 1);
+            match harness::git_projects::clone(&controller.board, &name, &git_url) {
+                Ok(project) => println!("{}", serde_json::to_string(&project).unwrap_or_default()),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::ProjectLocate { dir, id, directory } => {
+            let controller = open(&dir, 1);
+            match harness::git_projects::locate(&controller.board, &id, &directory) {
+                Ok(project) => println!("{}", serde_json::to_string(&project).unwrap_or_default()),
                 Err(err) => {
                     eprintln!("error: {err}");
                     std::process::exit(1);

@@ -1,0 +1,10 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.02s
+     Running tests/m14_projects.rs (/arboretum/entropy-m14-target/debug/deps/m14_projects-9e03e43287c75ac8)
+
+running 2 tests
+test ssh_urls_are_validated_without_shell_metacharacters_or_passwords ... ok
+test project_directory_and_remote_survive_reopen_and_api_reads ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
