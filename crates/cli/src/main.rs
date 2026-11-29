@@ -80,7 +80,7 @@ enum Cmd {
         channel: String,
         #[arg(long)]
         body: String,
-        #[arg(long)]
+        #[arg(long, value_delimiter = ',')]
         recipients: Vec<String>,
     },
     /// Fix a reproducible bug end-to-end and print the evidence bundle.
