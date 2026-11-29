@@ -3,6 +3,7 @@
 # The live host is never touched. Scratch files live under SCRATCH_DIR (default /arboretum/entropy-zindex/scratch).
 #   ENTROPY_BIN=/path/to/entropy-server  (default ../target/release/entropy-server)
 #   ENTROPY_CAPACITY=12 (write tests dispatch their own cards and need room)
+#   SERVE_ONLY=1  start and seed the stack, run no tests, and wait (for manual poking)
 #   WITH_WRITES=1  also run the WRITE tests (second pass, ALLOW_WRITES=1, scratch controller only)
 #   CONTROLLER_PORT=18090  WEB_PORT=18091  SCRATCH_DIR=...  SHOT_DIR=...  GREP=...
 set -euo pipefail
@@ -13,16 +14,27 @@ CPORT="${CONTROLLER_PORT:-18090}"; WPORT="${WEB_PORT:-18091}"
 [ -x "$BIN" ] || { echo "controller binary not found: $BIN (set ENTROPY_BIN)" >&2; exit 2; }
 case "$SCRATCH_DIR" in /tmp/*) echo "refusing to use /tmp" >&2; exit 2;; esac
 rm -rf "$SCRATCH_DIR"; mkdir -p "$SCRATCH_DIR/state" "$SCRATCH_DIR/tmp"
+# Fixture checkouts for the Files view and the path picker. The controller may browse only inside FS_ROOT.
+FS_ROOT="$SCRATCH_DIR/fs"; CHECKOUT="$FS_ROOT/checkout"
+mkdir -p "$CHECKOUT/src/lib" "$CHECKOUT/docs" "$CHECKOUT/empty" "$CHECKOUT/my dir" "$FS_ROOT/second-checkout" "$FS_ROOT/plain-folder/nested"
+git init -q "$CHECKOUT"; git init -q "$FS_ROOT/second-checkout"
+printf '# Fixture\n\nA small project for the file explorer.\n' > "$CHECKOUT/README.md"
+printf 'fn main() {\n    println!("hello");\n}\n' > "$CHECKOUT/src/main.rs"; printf 'pub fn util() -> u32 { 7 }\n' > "$CHECKOUT/src/lib/util.rs"
+printf '# Notes\n\n- first\n- second\n' > "$CHECKOUT/docs/notes.md"
+printf 'API_KEY=sk-test-abcdefghijklmnop1234567890\npassword=hunter2hunter2\nREGION=eu\n' > "$CHECKOUT/settings.conf"
+: > "$CHECKOUT/empty.txt"; head -c 90000 /dev/zero | tr '\0' 'x' | fold -w 80 > "$CHECKOUT/big.log"
+printf 'bin\000ary\000data' > "$CHECKOUT/data.bin"; printf 'name with a space\n' > "$CHECKOUT/my file.txt"; printf 'x\n' > "$CHECKOUT/my dir/in.txt"
 PIDS=()
 cleanup() { for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done; }
 trap cleanup EXIT
 cd "$WEB"
 [ "${SKIP_BUILD:-0}" = 1 ] || npm run build >"$SCRATCH_DIR/build.log" 2>&1
-TMPDIR="$SCRATCH_DIR/tmp" ENTROPY_STATE_DIR="$SCRATCH_DIR/state" ENTROPY_LISTEN="127.0.0.1:$CPORT" ENTROPY_CAPACITY="${ENTROPY_CAPACITY:-12}" "$BIN" >"$SCRATCH_DIR/controller.log" 2>&1 & PIDS+=($!)
+TMPDIR="$SCRATCH_DIR/tmp" ENTROPY_STATE_DIR="$SCRATCH_DIR/state" ENTROPY_FS_ROOTS="$FS_ROOT" ENTROPY_LISTEN="127.0.0.1:$CPORT" ENTROPY_CAPACITY="${ENTROPY_CAPACITY:-12}" "$BIN" >"$SCRATCH_DIR/controller.log" 2>&1 & PIDS+=($!)
 ENTROPY_CONTROLLER="http://127.0.0.1:$CPORT" npx vite preview --host 127.0.0.1 --port "$WPORT" --strictPort >"$SCRATCH_DIR/preview.log" 2>&1 & PIDS+=($!)
 for _ in $(seq 1 50); do curl -fs "http://127.0.0.1:$WPORT/api/health" >/dev/null 2>&1 && break; sleep 0.3; done
 curl -fs "http://127.0.0.1:$WPORT/api/health" >/dev/null || { echo "scratch stack did not start; see $SCRATCH_DIR/*.log" >&2; exit 2; }
-SEED_API="http://127.0.0.1:$WPORT/api" node test/browser/seed.cjs
+SEED_DIRECTORY="$CHECKOUT" SEED_API="http://127.0.0.1:$WPORT/api" node test/browser/seed.cjs
+if [ "${SERVE_ONLY:-0}" = 1 ]; then echo "scratch stack ready on http://127.0.0.1:$WPORT/ (Ctrl-C to stop)"; wait; fi
 set +e
 # Pass 1: writes blocked. Any non-GET /api request fails the test, so this pass proves the read-only claims.
 ALLOW_WRITES=0 BASE_URL="http://127.0.0.1:$WPORT/" node test/browser/run.cjs

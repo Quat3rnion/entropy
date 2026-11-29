@@ -21,20 +21,20 @@ module.exports = suite('enrollment', [
     const f = await t.page.evaluate(() => [...document.querySelectorAll('input, textarea')].map(e => ({type: e.type, name: e.name, label: (e.closest('label')?.textContent || e.getAttribute('aria-label') || e.placeholder || '').trim()})));
     assert.equal(f.filter(x => x.type === 'password').length, 0, 'password input present'); assert.deepEqual(f.filter(x => /passw|token|secret|credential|private key|passphrase/i.test(x.label + x.name)), []);
   }},
-  {name: 'enroll validation: relative paths are rejected, absolute ones accepted; project must be chosen from the select', viewports: ['desktop'], needs: ['project'], fn: async t => {
+  {name: 'enroll: the directory is chosen with Browse, there is no typed path field, and the button needs a project and a directory', viewports: ['desktop'], needs: ['project'], fn: async t => {
     await t.open(); await t.openCreateForm(); await t.rail().getByRole('button', {name: 'Enroll existing checkout'}).click();
-    const go = t.rail().locator('form[aria-label="Enroll existing checkout"] .btn.primary'), dir = t.rail().getByRole('textbox', {name: /Checkout directory/});
-    assert.ok(await go.isDisabled()); await dir.fill('relative/path'); assert.match(await t.rail().locator('.hint.bad-t').innerText(), /absolute path/); assert.ok(await go.isDisabled());
-    await dir.fill('/srv/some/checkout'); assert.ok(await go.isDisabled(), 'enabled before a project is chosen'); await t.combo('Project to enroll into').click(); await t.page.keyboard.press('ArrowDown'); await t.page.keyboard.press('Enter');
-    assert.ok(!(await go.isDisabled())); assert.ok(t.writes.length === 0);
+    const go = t.rail().locator('form[aria-label="Enroll existing checkout"] .btn.primary');
+    assert.equal(await t.rail().getByRole('textbox', {name: /directory/i}).count(), 0, 'a typed directory field exists'); assert.equal(await t.rail().locator('output.pf-out').innerText(), 'No directory chosen');
+    assert.ok(await go.isDisabled()); await t.combo('Project to enroll into').click(); await t.page.keyboard.press('ArrowDown'); await t.page.keyboard.press('Enter'); assert.ok(await go.isDisabled(), 'enabled before a directory is chosen');
     await t.rail().getByRole('button', {name: 'New project'}).click(); assert.equal(await t.rail().getByRole('combobox', {name: 'Project to enroll into'}).count(), 0);
+    assert.ok(t.writes.length === 0);
   }},
   {name: 'Control Center project location: full path shown, enroll form validates, SSH note present', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
     await t.open({view: 'settings'}); await t.page.locator('.cc-nav').getByRole('button', {name: 'Project location'}).click();
     const p = t.data.projects.find(p => p.id === t.data.projectId); const txt = await t.page.locator('#cc-panel').innerText();
     if (p.directory) assert.ok(txt.includes(p.directory), 'full directory not shown'); else assert.match(txt, /no directory/i);
     assert.match(txt, /SSH credentials stay on the host/);
-    const f = t.page.getByRole('textbox', {name: /directory on the controller host/}); await f.fill('nope'); assert.match(await t.page.locator('#reloc-h').innerText(), /absolute path/);
-    assert.ok(await t.page.locator('form.narrow .btn.primary').isDisabled()); await t.shot(`after-location-${t.vpName}.png`);
+    assert.equal(await t.page.getByRole('textbox', {name: /directory on the controller host/}).count(), 0, 'a typed directory field exists');
+    assert.ok(await t.page.locator('form.narrow .btn.primary').isDisabled(), 'Enroll is enabled before a directory is chosen'); await t.shot(`after-location-${t.vpName}.png`);
   }}
 ]);

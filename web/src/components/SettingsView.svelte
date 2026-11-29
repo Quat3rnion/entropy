@@ -4,11 +4,12 @@
   import UsageRing from './UsageRing.svelte';
   import Receipts from './Receipts.svelte';
   import ProjectLocation from './ProjectLocation.svelte';
+  import PathField from './PathField.svelte';
   import ProjectEnroll from './ProjectEnroll.svelte';
   import SshNote from './SshNote.svelte';
   import {ui, submit, refreshHealth, refreshUsage, refreshAgents, projectRows, projectLabel, locateProject} from '../lib/store.svelte.js';
   import {api, post, put} from '../lib/api.js';
-  import {directoryProblem, usageStats, pct, num, shortId, relTime, level, THRESHOLDS, REDACTION_RULES, redactText} from '../lib/format.js';
+  import {usageStats, pct, num, shortId, relTime, level, THRESHOLDS, REDACTION_RULES, redactText} from '../lib/format.js';
 
   const POLICY = {patch_only: 'Export a local patch.', draft_pr_mr: 'Open a draft pull or merge request.', human_approval: 'Require human approval before merge.', auto_merge: 'Allow merge after required checks pass.'};
   const GROUPS = [
@@ -25,7 +26,6 @@
   const stats = $derived(usageStats(ui.usage));
   const current = $derived(projectRows().rows.find(r => r.id === ui.project));
   let relocate = $state('');
-  const relocateBad = $derived(directoryProblem(relocate));
   const lat = $derived(ui.health?.error ? 'bad' : level(ui.health?.ms, THRESHOLDS.latencyMs));
   const plain = typeof location !== 'undefined' && location.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
 
@@ -124,10 +124,8 @@
             <ProjectLocation project={current} />
             <p class="hint">Read from <code>GET /api/projects</code>. The directory is a path on the controller host, and it is shown in full here.</p>
             <form class="form narrow" onsubmit={async e => { e.preventDefault(); if (await locateProject(ui.project, relocate, projectLabel(ui.project))) relocate = ''; }}>
-              <label class="field"><span>{current?.directory ? 'Replace the enrolled checkout' : 'Enroll an existing checkout'} (directory on the controller host)</span>
-                <input bind:value={relocate} autocomplete="off" spellcheck="false" placeholder="/path/to/checkout" aria-invalid={relocateBad ? 'true' : undefined} aria-describedby="reloc-h"></label>
-              <p id="reloc-h" class="hint" class:bad-t={relocateBad}>{relocateBad || 'The controller checks that it is a Git checkout and reads the branch. A rejected path shows the controller error and changes nothing.'}</p>
-              <div><button class="btn primary" disabled={ui.busy || !relocate.trim() || !!relocateBad}>Enroll checkout</button></div>
+              <PathField label={current?.directory ? 'Replace the enrolled checkout (directory on the controller host)' : 'Enroll an existing checkout (directory on the controller host)'} bind:value={relocate} hint="Choose a Git checkout from the allowed roots. The controller checks it and reads the branch. A rejected path shows the controller error and changes nothing." />
+              <div><button class="btn primary" disabled={ui.busy || !relocate}>Enroll checkout</button></div>
             </form>
           {/if}
         </div>

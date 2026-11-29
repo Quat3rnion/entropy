@@ -1,16 +1,17 @@
 <script>
   import SshNote from './SshNote.svelte';
   import Combo from './Combo.svelte';
+  import PathField from './PathField.svelte';
   import {ui, createProject, cloneProject, createAndLocate, locateProject, projectRows} from '../lib/store.svelte.js';
-  import {sshUrlProblem, directoryProblem, projectOptions} from '../lib/format.js';
+  import {sshUrlProblem, projectOptions} from '../lib/format.js';
   let {wide = false} = $props();
   let mode = $state('create'), name = $state(''), url = $state(''), dir = $state(''), target = $state(''), which = $state('existing');
   const modes = [['create', 'Create', 'Create empty project'], ['enroll', 'Enroll', 'Enroll existing checkout'], ['clone', 'Clone', 'Clone from SSH remote']];
   const rows = $derived(projectRows().rows);
-  const urlBad = $derived(sshUrlProblem(url)), dirBad = $derived(directoryProblem(dir));
+  const urlBad = $derived(sshUrlProblem(url));
   const needsName = $derived(mode === 'create' || mode === 'clone' || (mode === 'enroll' && which === 'new'));
   const ready = $derived(!ui.busy && (!needsName || name.trim())
-    && (mode !== 'clone' || (url.trim() && !urlBad)) && (mode !== 'enroll' || (dir.trim() && !dirBad && (which === 'new' || target))));
+    && (mode !== 'clone' || (url.trim() && !urlBad)) && (mode !== 'enroll' || (dir && (which === 'new' || target))));
   const uid = Math.random().toString(36).slice(2, 7);
 
   async function run(e) {
@@ -44,9 +45,7 @@
       <label class="field"><span>{mode === 'clone' ? 'Name for the cloned project' : 'Project name'}</span><input bind:value={name} required autocomplete="off"></label>
     {/if}
     {#if mode === 'enroll'}
-      <label class="field"><span>Checkout directory on the controller host</span>
-        <input bind:value={dir} required autocomplete="off" spellcheck="false" placeholder="/path/to/checkout" aria-invalid={dirBad ? 'true' : undefined} aria-describedby="dir-h-{uid}"></label>
-      <p id="dir-h-{uid}" class="hint" class:bad-t={dirBad}>{dirBad || 'An existing Git checkout. The controller resolves the path, checks it is a Git checkout and reads its branch. It must exist on the controller host.'}</p>
+      <PathField label="Checkout directory on the controller host" bind:value={dir} hint="Choose an existing Git checkout from the allowed roots. The controller checks that it is a Git checkout and reads its branch." />
     {/if}
     {#if mode === 'clone'}
       <label class="field"><span>SSH remote</span>

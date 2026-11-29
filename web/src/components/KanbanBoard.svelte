@@ -1,0 +1,79 @@
+<script>
+  // Kanban columns from the project's sections (or the default set). Cards drag between columns; a drop calls the controller.
+  // Keyboard: focus a card, Space picks it up, Left and Right choose the column, Space or Enter drops, Escape cancels.
+  import StatusMark from './StatusMark.svelte';
+  import {ui, selectCard, moveCard} from '../lib/store.svelte.js';
+  import {buildColumns, likelyMove, shortId, closesDependency} from '../lib/format.js';
+  let {cards, byId} = $props();
+  const built = $derived(buildColumns(ui.sections ?? [], cards, {showArchived: ui.filters.showArchived || ui.filters.status.includes('archived')}));
+  const cols = $derived(built.columns);
+  let drag = $state(null), over = $state(''), grab = $state(null), live = $state('');
+  const owner = c => { const m = ui.meta[c.id]; return m?.owner === undefined ? null : (m.owner || 'unclaimed'); };
+  const openDeps = c => c.dependencies.filter(d => !closesDependency(byId.get(d)?.status)).length;
+
+  function dragStart(e, card) { drag = card; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', card.id); }
+  function dragEnd() { drag = null; over = ''; }
+  // While a card is dragged, the board scrolls sideways when the pointer is near its left or right edge.
+  function edge(e) { if (!drag) return; const r = e.currentTarget.getBoundingClientRect(); if (e.clientX < r.left + 56) e.currentTarget.scrollLeft -= 18; else if (e.clientX > r.right - 56) e.currentTarget.scrollLeft += 18; }
+  function allow(e, col) { if (!drag) return; e.preventDefault(); e.dataTransfer.dropEffect = 'move'; over = col.section.id; }
+  async function drop(e, col) { e.preventDefault(); const card = drag; drag = null; over = ''; if (card) await place(card, col); }
+  async function place(card, col) {
+    if (card.status === col.section.status) { live = `"${card.title}" is already in ${col.section.status}.`; ui.notice = live; return; }
+    const ok = await moveCard(card.id, col.section.status, card.title);
+    live = ok ? ui.notice : ui.failure;
+  }
+
+  function cardKey(e, card, ci) {
+    if (grab && grab.id === card.id) {
+      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); grab.col = Math.max(0, Math.min(cols.length - 1, grab.col + (e.key === 'ArrowRight' ? 1 : -1))); over = cols[grab.col].section.id; live = `Target column ${cols[grab.col].section.name}, status ${cols[grab.col].section.status}.${likelyMove(card.status, cols[grab.col].section.status) ? '' : ' The controller may refuse this move.'}`; }
+      else if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); const col = cols[grab.col]; const id = card.id; grab = null; over = ''; place(card, col).then(() => queueMicrotask(() => document.querySelector(`[data-card="${id}"]`)?.focus())); }
+      else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); grab = null; over = ''; live = 'Move cancelled.'; }
+      return;
+    }
+    if (e.key === ' ') { e.preventDefault(); grab = {id: card.id, col: ci}; over = cols[ci].section.id; live = `Picked up "${card.title}" from ${cols[ci].section.name}. Left and Right choose a column, Space drops, Escape cancels.`; }
+    else if (e.key === 'Enter') { e.preventDefault(); selectCard(card.id); }
+    else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault(); const list = [...e.currentTarget.closest('.k-cards').querySelectorAll('[data-card]')]; const i = list.indexOf(e.currentTarget);
+      list[Math.max(0, Math.min(list.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)))]?.focus();
+    }
+  }
+</script>
+
+<div class="k-wrap">
+  <p class="sr" role="status" aria-live="assertive">{live}</p>
+  <p class="hint k-hint">Drag a card to another column, or focus it and press Space, then Left or Right, then Space. Touch screens: choose the column in the card's Workflow tab. The controller decides every move; a refused move goes back with its error.
+    {#if built.usingDefaults} <b>Default columns (one per status, not saved).</b>{:else} Columns are the project's sections; each maps to one status.{/if}</p>
+  <div class="kanban" role="group" aria-label="Kanban board" ondragover={edge}>
+    {#each cols as col, ci (col.section.id)}
+      <section class="k-col" class:over={over === col.section.id} class:hint-ok={drag && likelyMove(drag.status, col.section.status)} class:hint-no={drag && drag.status !== col.section.status && !likelyMove(drag.status, col.section.status)}
+        data-section={col.section.id} data-status={col.section.status} aria-label="{col.section.name}, status {col.section.status}, {col.cards.length} cards" ondragover={e => allow(e, col)} ondragleave={() => { if (over === col.section.id) over = ''; }} ondrop={e => drop(e, col)}>
+        <header class="k-head"><span class="badge plain" data-status={col.section.status}><span class="shape" aria-hidden="true"></span>{col.section.name}</span><span class="count">{col.cards.length}</span></header>
+        <p class="k-map xs faint">status {col.section.status}{#if col.shares} | cards show in {col.shares.name}{/if}</p>
+        <ul class="k-cards plain">
+          {#each col.cards as card (card.id)}
+            <li><button class="k-card" class:grabbed={grab?.id === card.id} class:dragging={drag?.id === card.id} class:secondary={card.status === 'archived'} draggable="true" data-card={card.id} data-status={card.status}
+              aria-selected={ui.selected === card.id} aria-roledescription="draggable card" aria-keyshortcuts="Space" aria-label="{card.title}, status {card.status}, priority {card.priority}{ui.moving[card.id] ? ', moving' : ''}"
+              ondragstart={e => dragStart(e, card)} ondragend={dragEnd} onclick={() => selectCard(card.id)} onkeydown={e => cardKey(e, card, ci)}>
+              <span class="k-title">{card.title}</span>
+              <span class="k-meta"><span class="prio" class:hi={card.priority > 0} class:lo={card.priority < 0}>P{card.priority > 0 ? '+' : ''}{card.priority}</span><code class="xs">{shortId(card.id)}</code>
+                {#if openDeps(card)}<span class="badge warn xs">{openDeps(card)} open dep{openDeps(card) === 1 ? '' : 's'}</span>{/if}
+                {#if owner(card) && owner(card) !== 'unclaimed'}<span class="faint xs">{owner(card)}</span>{/if}
+                {#if ui.moving[card.id]}<span class="faint xs">moving...</span>{/if}</span>
+            </button></li>
+          {:else}<li class="k-empty faint small">No cards</li>{/each}
+        </ul>
+      </section>
+    {/each}
+    {#if built.unmapped.length}
+      <section class="k-col k-unmapped" aria-label="Unmapped, {built.unmapped.length} cards" data-section="unmapped">
+        <header class="k-head"><span class="badge plain" data-tone="warn"><span class="shape" aria-hidden="true"></span>Unmapped</span><span class="count">{built.unmapped.length}</span></header>
+        <p class="k-map xs faint">no section maps to these statuses; not a drop target</p>
+        <ul class="k-cards plain">
+          {#each built.unmapped as card (card.id)}
+            <li><button class="k-card" data-card={card.id} data-status={card.status} onclick={() => selectCard(card.id)} aria-label="{card.title}, status {card.status}, unmapped"><span class="k-title">{card.title}</span><span class="k-meta"><StatusMark status={card.status} /></span></button></li>
+          {/each}
+        </ul>
+      </section>
+    {/if}
+  </div>
+</div>

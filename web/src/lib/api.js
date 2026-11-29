@@ -15,6 +15,7 @@ export async function api(path, options = {}) {
 }
 
 export const post = (path, payload, timeout) => api(path, {method: 'POST', body: JSON.stringify(payload ?? {}), timeout});
+export const del = path => api(path, {method: 'DELETE'});
 export const put = (path, payload) => api(path, {method: 'PUT', body: JSON.stringify(payload ?? {})});
 
 // Keep partial results. A failed evidence request must not look like an empty list.

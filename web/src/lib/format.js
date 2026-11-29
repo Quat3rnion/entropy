@@ -530,3 +530,110 @@ export function completionMetadata({changedFiles = '', verification = '', residu
   return m;
 }
 export const missingChecks = (required, passed) => (required ?? []).filter(c => !(passed ?? []).includes(c));
+
+
+// ---- Kanban sections and moves ----
+// Default lanes, one per status, used when the project has no saved sections. They are not stored.
+export const DEFAULT_SECTIONS = STATUSES.map((status, i) => ({id: 'default-' + status, name: status[0].toUpperCase() + status.slice(1), status, position: i, virtual: true}));
+
+// Columns of the kanban board. A card sits in the first column whose status equals the card's status.
+// A card whose status has no column goes to `unmapped` (shown in its own read-only column), so no card is hidden.
+// Without saved sections the archived lane exists only while archived cards are being shown.
+export function buildColumns(sections, cards, {showArchived = false} = {}) {
+  const saved = [...(sections ?? [])].sort((a, b) => a.position - b.position || a.name.localeCompare(b.name));
+  const usingDefaults = saved.length === 0;
+  const defs = usingDefaults ? DEFAULT_SECTIONS.filter(s => showArchived || s.status !== 'archived' || cards.some(c => c.status === 'archived')) : saved;
+  const first = new Map();
+  for (const s of defs) if (!first.has(s.status)) first.set(s.status, s.id);
+  const columns = defs.map(section => ({section, cards: [], shares: first.get(section.status) !== section.id ? defs.find(d => d.id === first.get(section.status)) : null}));
+  const byId = new Map(columns.map(c => [c.section.id, c]));
+  const unmapped = [];
+  for (const card of cards) {
+    const target = first.get(card.status);
+    if (target) byId.get(target).cards.push(card); else unmapped.push(card);
+  }
+  for (const col of columns) col.cards.sort((a, b) => b.priority - a.priority || String(a.created_at).localeCompare(String(b.created_at)));
+  return {columns, unmapped, usingDefaults};
+}
+
+// Transitions the controller accepts through POST /api/cards/:id/move (mirrors board.rs `transition`).
+// Only a hint for drop targets: the controller decides and its error is shown on refusal.
+const MOVES = {draft: ['ready'], ready: ['running', 'paused', 'canceled'], running: ['blocked', 'paused', 'canceled', 'review'], paused: ['ready'], blocked: ['ready', 'archived'], review: ['review'], done: ['archived'], canceled: ['archived']};
+export const likelyMove = (from, to) => from !== to && (MOVES[from] ?? []).includes(to);
+
+export const nextSectionPosition = sections => (sections ?? []).reduce((m, s) => Math.max(m, s.position), -1) + 1;
+export const sectionOptions = columns => columns.map(c => ({value: c.section.id, label: c.section.name, sub: `status ${c.section.status}${c.shares ? ` (cards show in ${c.shares.name})` : ''}`}));
+
+// ---- Dependency graph ----
+export const NODE = {w: 210, h: 58, gapX: 90, gapY: 22, pad: 24};
+const clip = (text, n) => (text.length > n ? text.slice(0, n - 1) + '\u2026' : text);
+// Layered left-to-right layout. Edges run parent -> child (a card's `dependencies` are its parents).
+// Cycles are cut at the edge that closes them: those edges are returned flagged and drawn dashed. A dependency
+// that is not among `cards` becomes a labelled placeholder node. `hiddenEdges` counts edges whose card is filtered out.
+export function graphLayout(cards, allCards = cards, opts = {}) {
+  const {w, h, gapX, gapY, pad} = {...NODE, ...opts};
+  const shown = new Map(cards.map(c => [c.id, c])), known = new Set(allCards.map(c => c.id));
+  const missing = new Set(), edges = []; let hiddenEdges = 0;
+  for (const c of cards) for (const p of c.dependencies ?? []) {
+    if (shown.has(p)) edges.push({from: p, to: c.id, cycle: false});
+    else if (known.has(p)) hiddenEdges++;
+    else { missing.add(p); edges.push({from: p, to: c.id, cycle: false, missing: true}); }
+  }
+  const ids = [...cards.map(c => c.id), ...missing];
+  const out = new Map(ids.map(id => [id, []]));
+  for (const e of edges) out.get(e.from).push(e);
+  const state = new Map(), cycleIds = new Set();
+  const visit = id => { state.set(id, 1); for (const e of out.get(id)) { const s = state.get(e.to); if (s === 1) { e.cycle = true; cycleIds.add(e.from); cycleIds.add(e.to); } else if (!s) visit(e.to); } state.set(id, 2); };
+  for (const id of ids) if (!state.get(id)) visit(id);
+  const rank = new Map(ids.map(id => [id, 0]));
+  const live = edges.filter(e => !e.cycle);
+  for (let pass = 0; pass < ids.length; pass++) { let moved = false; for (const e of live) { const r = rank.get(e.from) + 1; if (r > rank.get(e.to)) { rank.set(e.to, r); moved = true; } } if (!moved) break; }
+  const layers = new Map();
+  for (const id of ids) { const r = rank.get(id); if (!layers.has(r)) layers.set(r, []); layers.get(r).push(id); }
+  const order = id => { const c = shown.get(id); return c ? [-c.priority, String(c.created_at)] : [1e9, id]; };
+  const nodes = [];
+  let height = 0;
+  for (const [r, list] of [...layers.entries()].sort((a, b) => a[0] - b[0])) {
+    list.sort((a, b) => { const x = order(a), y = order(b); return x[0] - y[0] || String(x[1]).localeCompare(String(y[1])); });
+    list.forEach((id, i) => { const card = shown.get(id) ?? null; nodes.push({id, card, missing: !card, x: pad + r * (w + gapX), y: pad + i * (h + gapY), w, h, title: card ? clip(card.title, 26) : clip(shortId(id) || id, 26)}); });
+    height = Math.max(height, pad * 2 + list.length * (h + gapY) - gapY);
+  }
+  const width = pad * 2 + (layers.size ? (Math.max(...layers.keys()) + 1) * (w + gapX) - gapX : 0);
+  const at = new Map(nodes.map(n => [n.id, n]));
+  for (const e of edges) {
+    const a = at.get(e.from), b = at.get(e.to), x1 = a.x + w, y1 = a.y + h / 2, x2 = b.x, y2 = b.y + h / 2;
+    if (e.cycle || x2 <= x1) { const lift = Math.min(a.y, b.y) - 14; e.d = `M${x1},${y1} C${x1 + 50},${lift} ${x2 - 50},${lift} ${x2},${y2}`; }
+    else { const k = Math.max(30, (x2 - x1) / 2); e.d = `M${x1},${y1} C${x1 + k},${y1} ${x2 - k},${y2} ${x2},${y2}`; }
+  }
+  return {nodes, edges, width: Math.max(width, 2 * pad + w), height: Math.max(height, 2 * pad + h), cycleIds: [...cycleIds], missing: [...missing], hiddenEdges};
+}
+export const fitScale = (box, view, max = 1) => Math.max(0.05, Math.min(max, view.width / box.width, view.height / box.height));
+
+// ---- File explorer and path picker ----
+// The controller reads the query string without percent-decoding, so slashes stay literal and only the characters that
+// would end or alter the query are escaped. Names with those characters cannot be read through the API.
+export const encPath = p => String(p ?? '').replace(/[%&#+?=\s]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'));
+export const unsafePath = p => /[%&#+?=\s]/.test(String(p ?? ''));
+export const joinPath = (dir, name) => (dir ? `${dir.replace(/\/$/, '')}/${name}` : name);
+export const parentPath = p => { const i = String(p ?? '').lastIndexOf('/'); return i < 0 ? '' : p.slice(0, i); };
+export function humanSize(n) { if (typeof n !== 'number') return 'unknown'; if (n < 1024) return `${n} B`; if (n < 1048576) return `${(n / 1024).toFixed(1)} KiB`; return `${(n / 1048576).toFixed(1)} MiB`; }
+// Flatten the loaded directories into the visible tree rows. `dirs` maps a relative path to {entries, loading, error}.
+export function treeRows(dirs, expanded, rel = '', depth = 0, out = []) {
+  const d = dirs[rel]; if (!d) return out;
+  for (const e of d.entries ?? []) {
+    const open = e.kind === 'directory' && expanded.has(e.path);
+    out.push({entry: e, depth, open, state: e.kind === 'directory' ? dirs[e.path] ?? null : null});
+    if (open) { const sub = dirs[e.path]; if (sub?.loading || sub?.error || (sub && !(sub.entries ?? []).length)) out.push({placeholder: sub.loading ? 'loading' : sub.error ? 'error' : 'empty', message: sub.error ?? '', depth: depth + 1, parent: e.path}); else treeRows(dirs, expanded, e.path, depth + 1, out); }
+  }
+  return out;
+}
+export const crumbsOf = rel => { const parts = String(rel ?? '').split('/').filter(Boolean); return parts.map((name, i) => ({name, path: parts.slice(0, i + 1).join('/')})); };
+// Picker breadcrumbs: the matching root is the first crumb (its full path is the title), then each folder below it.
+export function pickerCrumbs(roots, path) {
+  const root = [...(roots ?? [])].sort((a, b) => b.length - a.length).find(r => path === r || path.startsWith(r + '/'));
+  if (!root) return [];
+  const rest = path.slice(root.length).split('/').filter(Boolean);
+  return [{name: root.split('/').filter(Boolean).pop() || root, path: root, root: true}, ...rest.map((name, i) => ({name, path: root + '/' + rest.slice(0, i + 1).join('/')}))];
+}
+export const looksBinary = text => /[\u0000\uFFFD]/.test(String(text ?? '').slice(0, 4096));
+export const maskedCount = text => (String(text ?? '').match(/\[redacted[^\]]*\]/gi) ?? []).length;

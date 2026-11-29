@@ -5,10 +5,10 @@
   import StatusMark from './StatusMark.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import ContractPanel from './ContractPanel.svelte';
-  import {ui, cardChoices, workflow, dispatchTick} from '../lib/store.svelte.js';
+  import {ui, cardChoices, workflow, dispatchTick, moveCard} from '../lib/store.svelte.js';
   import {checkState} from '../lib/checks.js';
   import {statusActions, activeBlock, blockHistory, nextBlock, unblockTarget, openParentsOf, BLOCK_KINDS, BLOCK_RECURRENCE_LIMIT,
-    contractFrom, completionMetadata, missingChecks, recipientOptions, relTime, shortId} from '../lib/format.js';
+    contractFrom, completionMetadata, buildColumns, sectionOptions, likelyMove, missingChecks, recipientOptions, relTime, shortId} from '../lib/format.js';
   let {card, events, checks} = $props();
 
   const cards = $derived(cardChoices());
@@ -30,10 +30,15 @@
   let contractDraft = $state([]), addName = $state(''), contractFor = $state('');
   // Reset the forms only when another card is opened. `card` is replaced on every poll, so depend on the id value, not on the object.
   const cardId = $derived(card.id);
-  $effect(() => { cardId; goal = approach = acceptance = reason = rationale = summary = files = verification = risk = retry = addName = ''; kind = 'needs_input'; reviewer = ''; passed = []; contractFor = ''; });
+  $effect(() => { cardId; moveTo = ''; goal = approach = acceptance = reason = rationale = summary = files = verification = risk = retry = addName = ''; kind = 'needs_input'; reviewer = ''; passed = []; contractFor = ''; });
   // Start the contract editor from the recorded contract once per card.
   $effect(() => { if (events && contractFor !== card.id) { contractDraft = [...(contract?.checks ?? [])]; contractFor = card.id; } });
 
+  // Move to a section: the keyboard and touch alternative to dragging. The controller decides.
+  let moveTo = $state('');
+  const cols = $derived(buildColumns(ui.sections ?? [], [], {showArchived: true}).columns);
+  const moveSection = $derived(cols.find(c => c.section.id === moveTo)?.section ?? null);
+  const doMove = () => moveCard(card.id, moveSection.status, card.title);
   const preview = $derived(nextBlock(kind, reason.trim(), history));
   const target = $derived(unblockTarget(block?.sourcePhase, openParents.length));
   const required = $derived(contract?.checks ?? []);
@@ -59,6 +64,15 @@
     <div class="cluster"><StatusMark status={card.status} /><span class="muted small">Actions the controller accepts from this phase:</span>
       {#each actions as a (a)}<span class="badge plain">{label(a)}</span>{:else}<span class="faint small">none{card.status === 'archived' ? ' (archived is final)' : ''}</span>{/each}</div>
     <p class="hint">Lifecycle: triage, todo, ready, running, then review, blocked or done, then archived. Canceled is the operator's stop. The controller enforces every transition.</p>
+  </section>
+
+  <section class="stack tight" aria-label="Move">
+    <h3>Move to a section</h3>
+    <Combo label="Section" bind:value={moveTo} options={sectionOptions(cols)} empty="No section exists." placeholder="Search sections" />
+    {#if moveSection}<p class="note" class:warn={!likelyMove(card.status, moveSection.status) && card.status !== moveSection.status}>
+      {card.status === moveSection.status ? `Already in ${moveSection.status}.` : likelyMove(card.status, moveSection.status) ? `${card.status} to ${moveSection.status} is a transition the controller accepts.` : `${card.status} to ${moveSection.status} is probably refused. You may still try it; the controller's error is shown.`}</p>{/if}
+    <div><button class="btn small" disabled={ui.busy || !moveSection || moveSection.status === card.status} onclick={doMove}>Move card</button></div>
+    <p class="hint">Same as dragging the card on the Kanban board. The controller enforces the workflow and answers with the status it applied.</p>
   </section>
 
   <section class="stack tight" aria-label="Block state">

@@ -1,4 +1,4 @@
-import {api, post, readAll, enc} from './api.js';
+import {api, post, del, readAll, enc} from './api.js';
 import * as prefs from './prefs.js';
 import {shortId, makeReceipt, pushReceipt, toggleIn} from './format.js';
 
@@ -14,6 +14,7 @@ export const ui = $state({
   board: null, settings: null, boardErrors: [], meta: {}, detail: null, loadedAt: 0,
   sessions: null, sessionsError: '', session: '',
   projects: null, projectsError: '',
+  sections: null, sectionsError: '', moving: {},
   cardList: null, cardsError: '', agents: null, agentsGlobal: null, agentsError: '',
   health: null, usage: null, usageError: '', runs: null, now: Date.now(),
   receipts: [], lastTick: null,
@@ -28,7 +29,7 @@ if (typeof document !== 'undefined') {
     });
     $effect(() => {
       prefs.save(storage, $state.snapshot({
-        project: ui.project, view: ui.view, theme: ui.theme, density: ui.density,
+        project: ui.project, view: ui.view, boardMode: ui.boardMode, theme: ui.theme, density: ui.density,
         grouped: ui.grouped, recents: ui.recents, pinned: ui.pinned, archived: ui.archived, filters: ui.filters
       }));
     });
@@ -63,7 +64,7 @@ export async function refreshBoard() {
   const next = await readAll({board: `/board?project=${enc(project)}`, settings: `/projects/${enc(project)}/settings`});
   if (token !== boardToken || project !== ui.project) return;
   ui.board = next.board; ui.settings = next.settings; ui.boardErrors = next.errors; ui.loadedAt = Date.now();
-  refreshMeta(project); refreshCardList();
+  refreshMeta(project); refreshCardList(); refreshSections();
 }
 
 export async function refreshCardList() {
@@ -73,6 +74,15 @@ export async function refreshCardList() {
     const list = await api(`/projects/${enc(project)}/cards`);
     if (project === ui.project) { ui.cardList = list; ui.cardsError = ''; }
   } catch (e) { if (project === ui.project) ui.cardsError = e.message; }
+}
+
+export async function refreshSections() {
+  const project = ui.project;
+  if (!project) { ui.sections = null; ui.sectionsError = ''; return; }
+  try {
+    const list = await api(`/projects/${enc(project)}/sections`);
+    if (project === ui.project) { ui.sections = list; ui.sectionsError = ''; }
+  } catch (e) { if (project === ui.project) ui.sectionsError = e.message; }
 }
 
 export async function refreshAgents() {
@@ -127,7 +137,7 @@ export function openProject(id, name = '') {
   const changed = id !== ui.project;
   ui.project = id; ui.recents = prefs.remember(ui.recents, id, name);
   if (changed) {
-    boardToken++; ui.board = null; ui.settings = null; ui.meta = {}; ui.boardErrors = []; ui.cardList = null; ui.cardsError = '';
+    boardToken++; ui.board = null; ui.settings = null; ui.meta = {}; ui.boardErrors = []; ui.cardList = null; ui.cardsError = ''; ui.sections = null; ui.sectionsError = '';
     selectCard(''); ui.sessions = null; ui.session = '';
     refreshSessions();
     ui.notice = ui.failure = '';
@@ -243,6 +253,49 @@ export const linkEdge = (parentId, childId, label) => submit(async () => {
 export const unlinkEdge = (parentId, childId, label) => submit(async () => {
   await post(`/cards/${enc(parentId)}/unlink`, {child_id: childId}); await reload();
 }, `Unlinked: ${label}.`, selectedTitle());
+
+// ---- Sections and moves ----
+export const createSection = (name, status, position) => submit(async () => {
+  const r = await post(`/projects/${enc(ui.project)}/sections`, {name: name.trim(), status, position});
+  await refreshSections(); return r;
+}, r => `Section "${r.name}" created, mapped to ${r.status}.`, name.trim());
+
+export const deleteSection = section => submit(async () => {
+  await del(`/sections/${enc(section.id)}`); await refreshSections();
+}, `Section "${section.name}" deleted. Cards keep their status.`, section.name);
+
+// Rename has no endpoint: delete and create again with the same status and position. The id changes.
+export const renameSection = (section, name) => submit(async () => {
+  await del(`/sections/${enc(section.id)}`);
+  try { await post(`/projects/${enc(ui.project)}/sections`, {name: name.trim(), status: section.status, position: section.position}); }
+  catch (e) { await post(`/projects/${enc(ui.project)}/sections`, {name: section.name, status: section.status, position: section.position}).catch(() => {}); await refreshSections(); throw e; }
+  await refreshSections();
+}, `Section renamed to "${name.trim()}" (deleted and created again; the id changed).`, section.name);
+
+export const saveDefaultSections = defs => submit(async () => {
+  for (const d of defs) await post(`/projects/${enc(ui.project)}/sections`, {name: d.name, status: d.status, position: d.position});
+  await refreshSections();
+}, `Saved ${defs.length} sections.`);
+
+const patchStatus = (id, status) => {
+  for (const list of [ui.board?.cards, ui.cardList]) { const c = list?.find(x => x.id === id); if (c) c.status = status; }
+};
+// Optimistic move: show the card in the new status at once, call the controller, and roll back with its error when it refuses.
+// After success the lists are read again, because the controller may place the card elsewhere (an unblock restores the source phase).
+export async function moveCard(id, status, title = '') {
+  if (ui.moving[id] || ui.busy) return false;
+  const before = (ui.board?.cards ?? ui.cardList ?? []).find(c => c.id === id)?.status;
+  if (!before || before === status) return false;
+  ui.moving[id] = true; patchStatus(id, status);
+  const label = title || (ui.board?.cards ?? []).find(c => c.id === id)?.title || shortId(id);
+  const ok = await submit(async () => {
+    try { const r = await post(`/cards/${enc(id)}/move`, {status}); await reload(); return r; }
+    catch (e) { patchStatus(id, before); throw e; }
+  }, r => (r?.status === status ? `Moved "${label}" to ${status}.` : `Moved "${label}". The controller placed it in ${r?.status ?? 'another status'}, not ${status}.`), label);
+  delete ui.moving[id];
+  if (!ok) await reload();
+  return ok;
+}
 
 export const createTriage = fields => submit(async () => {
   const r = await post('/cards/triage', {project_id: ui.project, title: fields.title.trim(), body: fields.body, priority: fields.priority});

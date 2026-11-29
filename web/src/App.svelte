@@ -7,6 +7,7 @@
   import BoardView from './components/BoardView.svelte';
   import QueueView from './components/QueueView.svelte';
   import ActivityView from './components/ActivityView.svelte';
+  import FilesView from './components/FilesView.svelte';
   import KnowledgeView from './components/KnowledgeView.svelte';
   import SessionsView from './components/SessionsView.svelte';
   import SettingsView from './components/SettingsView.svelte';
@@ -31,6 +32,7 @@
   function keydown(e) {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); ui.palette = !ui.palette; return; }
     if (e.key === 'Escape' && !ui.palette) {
+      if (document.querySelector('[role=dialog]')) return; // the open dialog owns Escape
       if (ui.rail) { ui.rail = false; return; }
       if (drawerOpen && !typing(e.target)) selectCard('');
       return;
@@ -63,6 +65,7 @@
       {#if ui.view === 'board'}<BoardView />
       {:else if ui.view === 'queue'}<QueueView />
       {:else if ui.view === 'activity'}<ActivityView />
+      {:else if ui.view === 'files'}<FilesView />
       {:else if ui.view === 'knowledge'}<KnowledgeView />
       {:else if ui.view === 'sessions'}<SessionsView />
       {:else}<SettingsView />{/if}

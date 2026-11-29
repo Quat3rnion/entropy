@@ -58,9 +58,18 @@ The seed needs a controller where `POST /api/cards/:id/<operation>` reaches the 
 dispatcher's promote step, so a todo card without an open parent becomes ready on the next read; tests ask the controller for the
 current status instead of trusting the list read at start-up.
 
+## Explorer, kanban and graph tests
+
+`suites/explorer.cjs` covers the Files view, the directory picker, kanban columns, drag and keyboard moves, section management and
+the dependency graph. The Files and picker tests need `ENTROPY_FS_ROOTS` on the controller and an enrolled directory; `scratch.sh`
+creates fixtures under `$SCRATCH_DIR/fs` (a Git checkout with a large file, a file with fake secrets, a binary, names with spaces)
+and passes the roots. Without them the tests are `SKIP` (`needs fs`, `needs directory`). The board opens in List mode in the battery
+unless a test sets `boardMode: 'kanban'` or `'graph'`. Move refusals are mocked in the browser with `page.route`; only tests named
+`WRITE ...` change controller data. `SERVE_ONLY=1 scratch.sh` starts and seeds the stack and waits, for manual checks.
+
 ## Layout
 
 `lib.cjs` harness and geometry helpers, `run.cjs` entry, `seed.cjs`, `scratch.sh`, and `suites/`:
 `stacking` (rectangles, topmost sampling, z-order, `--chrome-h`), `picker`, `ids`, `evidence`
 (`not_run`, unavailable, visible errors), `views`, `a11y` (keyboard, focus, reduced motion, 360px),
-`enrollment`, `workflow`. The z-index scale is documented at the top of `src/style.css`.
+`enrollment`, `workflow`, `explorer`. The z-index scale is documented at the top of `src/style.css`.

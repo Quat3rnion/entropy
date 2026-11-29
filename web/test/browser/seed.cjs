@@ -15,6 +15,7 @@ const stamp = '2026-11-29T08:00:00Z';
 (async () => {
   const existing = await call('GET', '/projects'); if (existing.length && process.env.SEED_FORCE !== '1') { console.log(`controller already has ${existing.length} project(s); not seeding (SEED_FORCE=1 to add anyway)`); return; }
   const P = (await call('POST', '/projects', {name: 'Scheduler hardening'})).id;
+  if (process.env.SEED_DIRECTORY) await call('POST', `/projects/${P}/location`, {directory: process.env.SEED_DIRECTORY}); // enroll a checkout so the Files view has data
   const card = async (title, body, priority, deps = []) => (await call('POST', `/projects/${P}/cards`, {title, body, priority, dependencies: deps})).id;
   const c1 = await card('Fix lease expiry race in dispatcher', 'The dispatcher reserves a card twice when two ticks overlap. Add a fenced reserve.', 3);
   const c2 = await card('Add regression test for overlapping ticks', 'Cover the race with a deterministic test.', 2, [c1]);
@@ -40,6 +41,8 @@ const stamp = '2026-11-29T08:00:00Z';
   await call('POST', `/cards/${w}/ready`); await call('POST', `/cards/${c1}/link`, {child_id: w}); // ready -> todo while c1 is open
   const k = await card('Provision the release signing key', 'The release job needs a signing key.', 2);
   await call('POST', `/cards/${k}/ready`); await call('POST', `/cards/${k}/block`, {kind: 'needs_input', reason: 'Need the signing key from the release owner'}); // ready -> blocked
+  const rel = await card('Ship the release (waits for two parents)', 'Fan-in: needs the regression test and the worker wiring.', 1);
+  await call('POST', `/cards/${rel}/ready`); await call('POST', `/cards/${c2}/link`, {child_id: rel}); await call('POST', `/cards/${w}/link`, {child_id: rel});
   await call('POST', `/cards/${c5}/contract`, {checks: ['unit-tests', 'lint']}); // required checks that are not recorded: not_run
   for (const a of ['reviewer', 'builder']) await call('POST', '/agents', {name: a, soul_md: `# ${a}`, system_prompt: `You are ${a}.`, model: '', tool_allow: [], scope: 'global'});
   const s1 = (await call('POST', '/sessions', {agent: 'worker', project: P, goal: 'Fix lease expiry race'})).id;

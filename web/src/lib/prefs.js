@@ -1,9 +1,10 @@
 // Remembered operator view state. Storage is injected so the logic is testable.
 const KEY = 'entropy.operator.v2';
-export const VIEWS = ['board', 'queue', 'activity', 'knowledge', 'sessions', 'settings'];
+export const VIEWS = ['board', 'queue', 'activity', 'files', 'knowledge', 'sessions', 'settings'];
+export const BOARD_MODES = ['kanban', 'list', 'graph'];
 
 export const DEFAULTS = {
-  project: '', view: 'board', theme: 'dark', density: 'compact', grouped: true,
+  project: '', view: 'board', boardMode: 'kanban', theme: 'dark', density: 'compact', grouped: true,
   recents: [], pinned: [], archived: [], filters: {status: [], owner: 'all', priority: 'all', search: '', showArchived: false}
 };
 
@@ -18,6 +19,7 @@ export function sanitize(raw) {
     view: VIEWS.includes(r.view) ? r.view : DEFAULTS.view,
     theme: r.theme === 'light' ? 'light' : 'dark',
     density: r.density === 'comfortable' ? 'comfortable' : 'compact',
+    boardMode: BOARD_MODES.includes(r.boardMode) ? r.boardMode : DEFAULTS.boardMode,
     grouped: r.grouped !== false,
     pinned: idList(r.pinned), archived: idList(r.archived),
     recents: Array.isArray(r.recents)

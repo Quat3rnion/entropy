@@ -2,6 +2,9 @@
   import StatusMark from './StatusMark.svelte';
   import FilterBar from './FilterBar.svelte';
   import Combo from './Combo.svelte';
+  import KanbanBoard from './KanbanBoard.svelte';
+  import GraphView from './GraphView.svelte';
+  import SectionManager from './SectionManager.svelte';
   import {ui, cards, cardChoices, createCard, createTriage, selectCard} from '../lib/store.svelte.js';
   import {STATUSES, STATUS_HELP, filterCards, queueRows, relTime, cardOptions, closesDependency} from '../lib/format.js';
   let title = $state(''), body = $state(''), priority = $state(0), deps = $state([]), open = $state(false), jump = $state(''), start = $state('triage');
@@ -54,15 +57,23 @@
     </div>
   </details>
 
+  {#if ui.boardMode === 'kanban'}<SectionManager />{/if}
+
   <section class="panel" aria-labelledby="board-h">
     <header><h2 id="board-h">Cards {#if ui.board}<span class="count">{shown.length}</span>{/if}</h2>
+      <div class="seg" role="group" aria-label="Board layout">
+        <button aria-pressed={ui.boardMode === 'kanban'} onclick={() => (ui.boardMode = 'kanban')}>Kanban</button>
+        <button aria-pressed={ui.boardMode === 'list'} onclick={() => (ui.boardMode = 'list')}>List</button>
+        <button aria-pressed={ui.boardMode === 'graph'} onclick={() => (ui.boardMode = 'graph')}>Graph</button></div>
       <div class="jump"><Combo label="Open a card" hideLabel bind:value={jump} options={choices} loading={ui.cardList === null && !ui.cardsError} error={ui.cardsError}
         empty="This project has no cards yet." placeholder="Open a card: search by title or id" onchange={id => { if (id) { selectCard(id); jump = ''; } }} /></div></header>
-    <FilterBar showGroup shown={shown.length} />
+    <FilterBar showGroup={ui.boardMode === 'list'} shown={shown.length} />
     <div class="body flush">
       {#if !ui.board}<p class="hint" style="padding: var(--s-4)">Loading board...</p>
       {:else if !all.length}<div class="empty"><h2>No cards yet</h2><p>Create a card to start.</p></div>
-      {:else if !shown.length}<div class="empty"><h2>No cards match the filters</h2><p>{all.length} cards hidden. Clear the filters above.</p></div>
+      {:else if !shown.length && ui.boardMode !== 'kanban'}<div class="empty"><h2>No cards match the filters</h2><p>{all.length} cards hidden. Clear the filters above.</p></div>
+      {:else if ui.boardMode === 'kanban'}<KanbanBoard cards={shown} {byId} />
+      {:else if ui.boardMode === 'graph'}<GraphView cards={shown} {all} />
       {:else}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div class="table-wrap" onkeydown={nav}>

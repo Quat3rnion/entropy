@@ -34,7 +34,7 @@ async function getJson(url) { const r = await fetch(url); if (!r.ok) throw new E
 
 // Read what the controller has, so tests can pick the right assertions and skip when data is absent.
 async function discover() {
-  const d = {base: BASE, projects: [], projectId: '', cards: [], sessions: [], runs: [], agents: [], running: 0, errors: []};
+  const d = {base: BASE, projects: [], projectId: '', cards: [], sessions: [], runs: [], agents: [], sections: [], fsRoots: null, directory: '', running: 0, errors: []};
   const safe = async (key, url, fn) => { try { fn(await getJson(url)); } catch (e) { d.errors.push(`${key}: ${e.message}`); } };
   await safe('projects', BASE + 'api/projects', v => { d.projects = v; });
   let best = -1;
@@ -46,7 +46,10 @@ async function discover() {
     const q = encodeURIComponent(d.projectId);
     await safe('cards', `${BASE}api/projects/${q}/cards`, v => { d.cards = v; });
     await safe('sessions', `${BASE}api/sessions?project=${q}`, v => { d.sessions = v; });
+    await safe('sections', `${BASE}api/projects/${q}/sections`, v => { d.sections = v; });
+    d.directory = d.projects.find(p => p.id === d.projectId)?.directory || '';
   }
+  await safe('fs', BASE + 'api/fs/roots', v => { d.fsRoots = v; });
   await safe('runs', BASE + 'api/runs', v => { d.runs = v; });
   await safe('agents', BASE + 'api/agents', v => { d.agents = v.agents ?? []; d.global = v.global; });
   d.running = d.cards.filter(c => c.status === 'running').length;
@@ -64,16 +67,19 @@ async function runTest(browser, data, def, vpName) {
   const need = def.needs ?? [];
   const missing = need.filter(n => !({
     project: !!data.projectId, cards: data.cards.length > 0, running: data.running > 0, sessions: data.sessions.length > 0,
-    runs: data.runs.length > 0, agents: data.agents.length > 0 || !!data.global, multiproject: data.projects.length > 1
+    runs: data.runs.length > 0, agents: data.agents.length > 0 || !!data.global, multiproject: data.projects.length > 1, fs: Array.isArray(data.fsRoots) && data.fsRoots.length > 0, directory: !!data.directory
   })[n]);
   if (missing.length) { rec.status = 'skip'; rec.note = `needs ${missing.join(', ')}`; results.push(rec); return rec; }
   const ctx = await browser.newContext({viewport: vp, reducedMotion: def.reducedMotion ? 'reduce' : 'no-preference'});
+  // The board opens in List mode by default in the battery (older tests read the table). Tests that need the kanban or graph set def.boardMode.
+  await ctx.addInitScript(([mode]) => { try { const k = 'entropy.operator.v2'; if (!localStorage.getItem(k)) localStorage.setItem(k, JSON.stringify({boardMode: mode})); } catch {} }, [def.boardMode ?? 'list']);
   const page = await ctx.newPage();
   const errors = [], writes = [];
   page.on('pageerror', e => errors.push('pageerror: ' + e.message));
   // /api/skills and /api/mcp are probed on purpose and answer 404 (the controller has no such endpoint). Chromium logs
   // every failed resource as a console error, so those two documented probes are ignored. Any other 4xx/5xx is a failure.
-  const probe = m => /\/api\/(skills|mcp)(\?.*)?$/.test(m.location().url || '');
+  // GET /api/projects/:id/sections answers 404 on a controller older than M7.6; the UI then shows the default columns and says why.
+  const probe = m => /\/api\/(skills|mcp)(\?.*)?$/.test(m.location().url || '') || (/\/api\/projects\/[^/]+\/sections$/.test(m.location().url || '') && /status of 404/.test(m.text()));
   page.on('console', m => { if (m.type() === 'error' && !probe(m) && !(def.allowResourceErrors && /Failed to load resource|status of/.test(m.text()))) errors.push('console: ' + m.text() + (m.location().url ? ' @ ' + m.location().url : '')); });
   await ctx.route('**/api/**', route => {
     const m = route.request().method();
@@ -87,7 +93,7 @@ async function runTest(browser, data, def, vpName) {
       await page.locator('.topbar').waitFor();
       await page.evaluate(() => document.fonts.ready); // a late font swap changes the header height; sticky offsets follow one frame later
       await page.waitForTimeout(120);
-      if (data.cards.length && project === data.projectId && !def.noWaitRows) await page.locator('table.data tbody tr').first().waitFor({timeout: 15000});
+      if (data.cards.length && project === data.projectId && !def.noWaitRows) await page.locator({kanban: '.k-card', graph: '.graph .node'}[def.boardMode] ?? 'table.data tbody tr').first().waitFor({timeout: 15000});
       else await page.waitForLoadState('networkidle').catch(() => {});
       if (view && view !== 'board') { await page.locator('#view-' + view).click(); await page.waitForLoadState('networkidle').catch(() => {}); await page.waitForTimeout(250); }
     },

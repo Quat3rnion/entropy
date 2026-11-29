@@ -5,6 +5,8 @@
   let q = $state(''), idx = $state(0), input = $state(), opener;
   const commands = $derived([
     ...NAV.map(([id, l]) => ({label: `Go to ${l}`, run: () => (ui.view = id)})),
+    {label: 'Switch board to Kanban', run: () => { ui.view = 'board'; ui.boardMode = 'kanban'; }},
+    {label: 'Switch board to Graph', run: () => { ui.view = 'board'; ui.boardMode = 'graph'; }},
     {label: 'Run dispatch tick', run: dispatchTick, off: !ui.project || ui.busy},
     {label: ui.theme === 'dark' ? 'Use light theme' : 'Use dark theme', run: () => (ui.theme = ui.theme === 'dark' ? 'light' : 'dark')},
     {label: ui.density === 'compact' ? 'Use comfortable density' : 'Use compact density', run: () => (ui.density = ui.density === 'compact' ? 'comfortable' : 'compact')},
