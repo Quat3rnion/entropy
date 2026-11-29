@@ -40,6 +40,145 @@ impl Api {
                 Ok(projects) => ok(json!(projects)),
                 Err(err) => bad(&err.to_string()),
             },
+            ("GET", ["api", "providers"]) => match self.controller.providers.list() {
+                Ok(providers) => ok(json!(providers)),
+                Err(err) => bad(&err.to_string()),
+            },
+            ("POST", ["api", "providers"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let auth = match parse_auth_source(&payload["auth"]) {
+                    Ok(auth) => auth,
+                    Err(err) => return bad(&err),
+                };
+                let kind = if payload["kind"].as_str() == Some("local") {
+                    crate::provider_config::ProviderKind::Local
+                } else {
+                    crate::provider_config::ProviderKind::Hosted
+                };
+                match self.controller.providers.create(
+                    payload["name"].as_str().unwrap_or(""),
+                    kind,
+                    payload["model"].as_str().unwrap_or(""),
+                    payload["endpoint"].as_str(),
+                    auth,
+                ) {
+                    Ok(provider) => (201, serde_json::to_string(&provider).unwrap_or_default()),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("PUT", ["api", "providers", id]) => {
+                let mut payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                if payload["id"].is_null() {
+                    payload["id"] = json!(id);
+                }
+                let config: crate::provider_config::ProviderConfig =
+                    match serde_json::from_value(payload) {
+                        Ok(config) => config,
+                        Err(err) => return bad(&err.to_string()),
+                    };
+                match self.controller.providers.upsert(&config) {
+                    Ok(provider) => ok(json!(provider)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("DELETE", ["api", "providers", id]) => match self.controller.providers.delete(id) {
+                Ok(()) => ok(json!({"id": id, "deleted": true})),
+                Err(err) => bad(&err.to_string()),
+            },
+            ("GET", ["api", "providers", id, "auth"]) => {
+                match self.controller.providers.auth_status(id) {
+                    Ok(status) => ok(json!(status)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "providers", id, "test"]) => {
+                let status = match self.controller.providers.auth_status(id) {
+                    Ok(status) => status,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let enabled = self
+                    .controller
+                    .providers
+                    .get(id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| p.enabled);
+                ok(json!({"id": id, "ok": enabled, "auth": status}))
+            }
+            ("GET", ["api", "extensions"]) => {
+                let scope = query_param(path, "scope");
+                let kind = query_param(path, "kind").map(|value| {
+                    if value == "mcp" {
+                        crate::extension_catalog::ExtensionKind::Mcp
+                    } else {
+                        crate::extension_catalog::ExtensionKind::Skill
+                    }
+                });
+                match self.controller.extensions.list(scope.as_deref(), kind) {
+                    Ok(records) => ok(json!(records)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "extensions"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let kind = if payload["kind"].as_str() == Some("mcp") {
+                    crate::extension_catalog::ExtensionKind::Mcp
+                } else {
+                    crate::extension_catalog::ExtensionKind::Skill
+                };
+                let scope = parse_extension_scope(payload["scope"].as_str().unwrap_or("user"));
+                match self.controller.extensions.add_catalog(
+                    kind,
+                    payload["name"].as_str().unwrap_or(""),
+                    payload["source"].as_str().unwrap_or(""),
+                    scope,
+                    payload["config"].clone(),
+                ) {
+                    Ok(record) => (201, serde_json::to_string(&record).unwrap_or_default()),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "extensions", id, "install"]) => {
+                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                match self.controller.extensions.install(
+                    id,
+                    payload["trusted"].as_bool().unwrap_or(false),
+                    payload["note"].as_str().unwrap_or(""),
+                ) {
+                    Ok(record) => ok(json!(record)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "extensions", id, "enable"]) => {
+                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                match self
+                    .controller
+                    .extensions
+                    .set_enabled(id, payload["enabled"].as_bool().unwrap_or(true))
+                {
+                    Ok(record) => ok(json!(record)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "extensions", id, "test"]) => {
+                match self.controller.extensions.test(id) {
+                    Ok(result) => ok(json!(result)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("DELETE", ["api", "extensions", id]) => match self.controller.extensions.remove(id) {
+                Ok(()) => ok(json!({"id": id, "deleted": true})),
+                Err(err) => bad(&err),
+            },
             ("GET", ["api", "projects", project_id, "sections"]) => {
                 match self.controller.sections.list(project_id) {
                     Ok(sections) => ok(json!(sections)),
@@ -907,6 +1046,38 @@ impl Api {
             let _ = request.respond(response);
         }
         Ok(())
+    }
+}
+
+fn parse_auth_source(value: &Value) -> Result<crate::provider_config::AuthSource, String> {
+    use crate::provider_config::AuthSource;
+    match value["type"].as_str().unwrap_or("none") {
+        "env" => {
+            let var = value["var"].as_str().unwrap_or("").to_string();
+            if var.is_empty() {
+                Err("environment variable name is required".to_string())
+            } else {
+                Ok(AuthSource::Env { var })
+            }
+        }
+        "file" => {
+            let path = value["path"].as_str().unwrap_or("").to_string();
+            if path.is_empty() {
+                Err("credential file path is required".to_string())
+            } else {
+                Ok(AuthSource::File { path })
+            }
+        }
+        _ => Ok(AuthSource::None),
+    }
+}
+
+fn parse_extension_scope(value: &str) -> crate::extension_catalog::ExtensionScope {
+    use crate::extension_catalog::ExtensionScope;
+    if value == "user" {
+        ExtensionScope::User
+    } else {
+        ExtensionScope::Project(value.strip_prefix("project:").unwrap_or(value).to_string())
     }
 }
 

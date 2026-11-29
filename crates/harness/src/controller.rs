@@ -9,6 +9,7 @@ use crate::board::Board;
 use crate::budget::{Budget, BudgetLedger};
 use crate::dispatch::{Decision, Dispatcher, WaitReason};
 use crate::effect::EffectLedger;
+use crate::extension_catalog::ExtensionManager;
 use crate::fs::FileExplorer;
 use crate::journal::{Intent, Journal, RecoveryAction};
 use crate::knowledge::KnowledgeStore;
@@ -16,6 +17,7 @@ use crate::lifecycle::{Lifecycle, RunState, TerminalKind};
 use crate::messaging::Messaging;
 use crate::notifications::{NotificationKind, NotificationStore};
 use crate::overrides::OverrideStore;
+use crate::provider_config::ProviderStore;
 use crate::sections::SectionStore;
 use crate::sessions::SessionRegistry;
 use crate::traces::TraceStore;
@@ -50,6 +52,8 @@ pub struct Controller {
     pub notifications: Arc<NotificationStore>,
     pub explorer: FileExplorer,
     pub sections: Arc<SectionStore>,
+    pub providers: Arc<ProviderStore>,
+    pub extensions: Arc<ExtensionManager>,
     pub dir: PathBuf,
 }
 
@@ -93,6 +97,12 @@ impl Controller {
             explorer: FileExplorer::new(FileExplorer::default_roots()),
             sections: Arc::new(
                 SectionStore::open(&dir.join("sections.db")).map_err(|e| e.to_string())?,
+            ),
+            providers: Arc::new(
+                ProviderStore::open(&dir.join("providers.db")).map_err(|e| e.to_string())?,
+            ),
+            extensions: Arc::new(
+                ExtensionManager::open(&dir.join("extensions.db")).map_err(|e| e.to_string())?,
             ),
             board,
             dir: dir.to_path_buf(),

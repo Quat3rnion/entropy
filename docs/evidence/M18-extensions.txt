@@ -1,0 +1,13 @@
+$ TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-m18-target cargo test -p harness --test m18_extensions -- --nocapture
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.29s
+     Running tests/m18_extensions.rs (/arboretum/entropy-m18-target/debug/deps/m18_extensions-56fd572eaaa199fd)
+
+running 4 tests
+test catalog_entry_requires_trust_before_install_and_keeps_config_when_disabled ... ok
+test test_checks_configuration_without_loading_or_connecting ... ok
+test test_reports_invalid_shapes_and_shell_metacharacters ... ok
+test names_are_unique_per_scope_and_kind_and_records_survive_reopen ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+

@@ -1,0 +1,256 @@
+//! Provider configuration and authentication references.
+//!
+//! The store never holds a credential value. It records where the controller
+//! host should read one (environment variable or file) and reports only
+//! presence, so secrets cannot leak through the API, logs or traces.
+
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::Path;
+use std::sync::Mutex;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    Hosted,
+    Local,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AuthSource {
+    None,
+    Env { var: String },
+    File { path: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    pub id: String,
+    pub name: String,
+    pub kind: ProviderKind,
+    pub model: String,
+    pub endpoint: Option<String>,
+    pub auth: AuthSource,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum AuthStatus {
+    NotRequired,
+    Present,
+    Missing { source: String },
+    Invalid { source: String, reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderError {
+    Invalid(String),
+    NotFound(String),
+    Io(String),
+}
+
+impl fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(msg) => write!(f, "invalid provider: {msg}"),
+            Self::NotFound(id) => write!(f, "no provider {id}"),
+            Self::Io(msg) => write!(f, "provider error: {msg}"),
+        }
+    }
+}
+impl std::error::Error for ProviderError {}
+
+#[derive(Debug)]
+pub struct ProviderStore {
+    conn: Mutex<Connection>,
+}
+
+impl ProviderStore {
+    pub fn open_in_memory() -> Result<Self, ProviderError> {
+        Self::open(Path::new(":memory:"))
+    }
+
+    pub fn open(path: &Path) -> Result<Self, ProviderError> {
+        let conn = Connection::open(path).map_err(|e| ProviderError::Io(e.to_string()))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE IF NOT EXISTS providers (
+                 id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL,
+                 model TEXT NOT NULL, endpoint TEXT, auth TEXT NOT NULL,
+                 enabled INTEGER NOT NULL
+             );",
+        )
+        .map_err(|e| ProviderError::Io(e.to_string()))?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, ProviderError> {
+        self.conn
+            .lock()
+            .map_err(|e| ProviderError::Io(format!("lock: {e}")))
+    }
+
+    fn validate(config: &ProviderConfig) -> Result<(), ProviderError> {
+        if config.name.trim().is_empty() || config.model.trim().is_empty() {
+            return Err(ProviderError::Invalid(
+                "name and model are required".to_string(),
+            ));
+        }
+        if config.kind == ProviderKind::Hosted
+            && config.endpoint.as_deref().unwrap_or("").is_empty()
+        {
+            return Err(ProviderError::Invalid(
+                "hosted providers require an endpoint".to_string(),
+            ));
+        }
+        match &config.auth {
+            AuthSource::None => {}
+            AuthSource::Env { var } if !var.trim().is_empty() && !var.contains('=') => {}
+            AuthSource::File { path } if !path.trim().is_empty() => {}
+            _ => {
+                return Err(ProviderError::Invalid(
+                    "invalid authentication reference".to_string(),
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    pub fn upsert(&self, config: &ProviderConfig) -> Result<ProviderConfig, ProviderError> {
+        Self::validate(config)?;
+        let conn = self.lock()?;
+        let auth =
+            serde_json::to_string(&config.auth).map_err(|e| ProviderError::Io(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO providers (id, name, kind, model, endpoint, auth, enabled)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind,
+               model=excluded.model, endpoint=excluded.endpoint, auth=excluded.auth,
+               enabled=excluded.enabled",
+            params![
+                config.id,
+                config.name,
+                match config.kind {
+                    ProviderKind::Hosted => "hosted",
+                    ProviderKind::Local => "local",
+                },
+                config.model,
+                config.endpoint,
+                auth,
+                config.enabled as i64
+            ],
+        )
+        .map_err(|e| ProviderError::Io(e.to_string()))?;
+        Ok(config.clone())
+    }
+
+    pub fn create(
+        &self,
+        name: &str,
+        kind: ProviderKind,
+        model: &str,
+        endpoint: Option<&str>,
+        auth: AuthSource,
+    ) -> Result<ProviderConfig, ProviderError> {
+        self.upsert(&ProviderConfig {
+            id: format!("prv-{}", Uuid::new_v4()),
+            name: name.to_string(),
+            kind,
+            model: model.to_string(),
+            endpoint: endpoint.map(str::to_string),
+            auth,
+            enabled: true,
+        })
+    }
+
+    pub fn list(&self) -> Result<Vec<ProviderConfig>, ProviderError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT id, name, kind, model, endpoint, auth, enabled FROM providers ORDER BY name")
+            .map_err(|e| ProviderError::Io(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let kind: String = row.get(2)?;
+                let auth: String = row.get(5)?;
+                let enabled: i64 = row.get(6)?;
+                Ok(ProviderConfig {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    kind: if kind == "hosted" {
+                        ProviderKind::Hosted
+                    } else {
+                        ProviderKind::Local
+                    },
+                    model: row.get(3)?,
+                    endpoint: row.get(4)?,
+                    auth: serde_json::from_str(&auth).map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    enabled: enabled != 0,
+                })
+            })
+            .map_err(|e| ProviderError::Io(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| ProviderError::Io(e.to_string()))
+    }
+
+    pub fn get(&self, id: &str) -> Result<Option<ProviderConfig>, ProviderError> {
+        Ok(self.list()?.into_iter().find(|provider| provider.id == id))
+    }
+
+    pub fn delete(&self, id: &str) -> Result<(), ProviderError> {
+        let conn = self.lock()?;
+        conn.execute("DELETE FROM providers WHERE id = ?1", params![id])
+            .map_err(|e| ProviderError::Io(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Report only whether the referenced credential exists on this host.
+    pub fn auth_status(&self, id: &str) -> Result<AuthStatus, ProviderError> {
+        let provider = self
+            .get(id)?
+            .ok_or_else(|| ProviderError::NotFound(id.to_string()))?;
+        Ok(match provider.auth {
+            AuthSource::None => AuthStatus::NotRequired,
+            AuthSource::Env { var } => match std::env::var(&var) {
+                Ok(value) if !value.trim().is_empty() => AuthStatus::Present,
+                Ok(_) => AuthStatus::Missing {
+                    source: format!("env:{var}"),
+                },
+                Err(_) => AuthStatus::Missing {
+                    source: format!("env:{var}"),
+                },
+            },
+            AuthSource::File { path } => match std::fs::metadata(&path) {
+                Ok(meta) if meta.len() > 0 => AuthStatus::Present,
+                Ok(_) => AuthStatus::Invalid {
+                    source: format!("file:{path}"),
+                    reason: "file is empty".to_string(),
+                },
+                Err(_) => AuthStatus::Missing {
+                    source: format!("file:{path}"),
+                },
+            },
+        })
+    }
+
+    /// Resolve a credential for internal model use only. Never expose this
+    /// value through the API, traces or logs.
+    pub fn resolve_secret(&self, id: &str) -> Result<Option<String>, ProviderError> {
+        let provider = self
+            .get(id)?
+            .ok_or_else(|| ProviderError::NotFound(id.to_string()))?;
+        match provider.auth {
+            AuthSource::None => Ok(None),
+            AuthSource::Env { var } => Ok(std::env::var(var).ok()),
+            AuthSource::File { path } => std::fs::read_to_string(path)
+                .ok()
+                .map(|value| Some(value.trim().to_string()))
+                .ok_or_else(|| ProviderError::Io(format!("cannot read auth file for {id}"))),
+        }
+    }
+}

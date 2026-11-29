@@ -1,0 +1,33 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.23s
+     Running tests/m18_extensions.rs (/arboretum/entropy-m18-target/debug/deps/m18_extensions-56fd572eaaa199fd)
+
+running 4 tests
+test catalog_entry_requires_trust_before_install_and_keeps_config_when_disabled ... ok
+test test_checks_configuration_without_loading_or_connecting ... ok
+test test_reports_invalid_shapes_and_shell_metacharacters ... ok
+test names_are_unique_per_scope_and_kind_and_records_survive_reopen ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m18_providers.rs (/arboretum/entropy-m18-target/debug/deps/m18_providers-394357127438f556)
+
+running 2 tests
+test provider_store_never_persists_secret_values ... FAILED
+test provider_api_never_returns_secret_values ... ok
+
+failures:
+
+---- provider_store_never_persists_secret_values stdout ----
+
+thread 'provider_store_never_persists_secret_values' (3462223) panicked at crates/harness/tests/m18_providers.rs:56:46:
+called `Result::unwrap()` on an `Err` value: Error { kind: InvalidData, message: "stream did not contain valid UTF-8" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    provider_store_never_persists_secret_values
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+error: test failed, to rerun pass `-p harness --test m18_providers`

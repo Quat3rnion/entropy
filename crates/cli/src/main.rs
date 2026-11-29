@@ -86,6 +86,43 @@ enum Cmd {
         #[arg(long)]
         directory: String,
     },
+    /// List configured inference providers with auth status.
+    Providers,
+    /// Add a provider by environment or file credential reference.
+    ProviderAdd {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        name: String,
+        #[arg(long, value_parser = ["hosted", "local"])]
+        kind: String,
+        #[arg(long)]
+        model: String,
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[arg(long)]
+        auth_env: Option<String>,
+        #[arg(long)]
+        auth_file: Option<String>,
+    },
+    /// List skills and MCP extensions.
+    Extensions {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        scope: Option<String>,
+    },
+    /// Install an extension with an explicit trust decision.
+    ExtensionInstall {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        trusted: bool,
+        #[arg(long)]
+        note: String,
+    },
     /// List allowed filesystem picker roots.
     FsRoots,
     /// Browse an enrolled project's files.
@@ -361,6 +398,82 @@ fn main() {
             let controller = open(&dir, 1);
             match harness::git_projects::locate(&controller.board, &id, &directory) {
                 Ok(project) => println!("{}", serde_json::to_string(&project).unwrap_or_default()),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Providers => {
+            let controller = open(
+                &PathBuf::from(
+                    std::env::var("ENTROPY_STATE_DIR")
+                        .unwrap_or_else(|_| "/var/lib/entropy".to_string()),
+                ),
+                1,
+            );
+            let mut rows = Vec::new();
+            for provider in controller.providers.list().unwrap_or_default() {
+                let auth = controller.providers.auth_status(&provider.id).ok();
+                rows.push(serde_json::json!({"provider": provider, "auth": auth}));
+            }
+            println!("{}", serde_json::to_string(&rows).unwrap_or_default());
+        }
+        Cmd::ProviderAdd {
+            dir,
+            name,
+            kind,
+            model,
+            endpoint,
+            auth_env,
+            auth_file,
+        } => {
+            let controller = open(&dir, 1);
+            let auth = match (auth_env, auth_file) {
+                (Some(var), _) => harness::provider_config::AuthSource::Env { var },
+                (None, Some(path)) => harness::provider_config::AuthSource::File { path },
+                _ => harness::provider_config::AuthSource::None,
+            };
+            let provider_kind = if kind == "local" {
+                harness::provider_config::ProviderKind::Local
+            } else {
+                harness::provider_config::ProviderKind::Hosted
+            };
+            match controller.providers.create(
+                &name,
+                provider_kind,
+                &model,
+                endpoint.as_deref(),
+                auth,
+            ) {
+                Ok(provider) => {
+                    println!("{}", serde_json::to_string(&provider).unwrap_or_default())
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Extensions { dir, scope } => {
+            let controller = open(&dir, 1);
+            match controller.extensions.list(scope.as_deref(), None) {
+                Ok(records) => println!("{}", serde_json::to_string(&records).unwrap_or_default()),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::ExtensionInstall {
+            dir,
+            id,
+            trusted,
+            note,
+        } => {
+            let controller = open(&dir, 1);
+            match controller.extensions.install(&id, trusted, &note) {
+                Ok(record) => println!("{}", serde_json::to_string(&record).unwrap_or_default()),
                 Err(err) => {
                     eprintln!("error: {err}");
                     std::process::exit(1);
