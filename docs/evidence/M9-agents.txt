@@ -1,0 +1,12 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.75s
+     Running tests/m9_agents.rs (/arboretum/entropy-m9-agents-target/debug/deps/m9_agents-600f1e9049b29b33)
+
+running 4 tests
+test rejects_blank_names_and_system_prompts ... ok
+test stores_distinct_named_identities_and_replaces_by_name ... ok
+test orchestrator_defaults_to_builtin_and_accepts_only_valid_global_overrides ... ok
+test preserves_named_and_orchestrator_definitions_across_reopen ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

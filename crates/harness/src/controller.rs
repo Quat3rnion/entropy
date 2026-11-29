@@ -4,11 +4,16 @@
 //! the same directory. A disconnected client cannot cause a second run: the
 //! dispatcher reserves one attempt, and the journal records one intent.
 
+use crate::agents::AgentRegistry;
 use crate::board::Board;
 use crate::budget::{Budget, BudgetLedger};
 use crate::dispatch::{Decision, Dispatcher, WaitReason};
 use crate::journal::{Intent, Journal, RecoveryAction};
+use crate::messaging::Messaging;
+use crate::sessions::SessionRegistry;
+use crate::traces::TraceStore;
 use crate::types::{scratch_root, Revision};
+use crate::usage::UsageLedger;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,6 +31,11 @@ pub struct Controller {
     pub dispatcher: Dispatcher,
     pub journal: Journal,
     pub budgets: BudgetLedger,
+    pub agents: Arc<AgentRegistry>,
+    pub sessions: Arc<SessionRegistry>,
+    pub traces: Arc<TraceStore>,
+    pub usage: Arc<UsageLedger>,
+    pub messaging: Arc<Messaging>,
     pub dir: PathBuf,
 }
 
@@ -39,6 +49,17 @@ impl Controller {
             dispatcher: Dispatcher::new(board.clone(), capacity),
             journal: Journal::open(&dir.join("journal.db")).map_err(|e| e.to_string())?,
             budgets: BudgetLedger::open(&dir.join("budget.db")).map_err(|e| e.to_string())?,
+            agents: Arc::new(
+                AgentRegistry::open(&dir.join("agents.db")).map_err(|e| e.to_string())?,
+            ),
+            sessions: Arc::new(
+                SessionRegistry::open(&dir.join("sessions.db")).map_err(|e| e.to_string())?,
+            ),
+            traces: Arc::new(TraceStore::open(&dir.join("traces.db")).map_err(|e| e.to_string())?),
+            usage: Arc::new(UsageLedger::open(&dir.join("usage.db")).map_err(|e| e.to_string())?),
+            messaging: Arc::new(
+                Messaging::open(&dir.join("messaging.db")).map_err(|e| e.to_string())?,
+            ),
             board,
             dir: dir.to_path_buf(),
         })

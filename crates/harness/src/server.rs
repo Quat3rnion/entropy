@@ -153,6 +153,161 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
+            ("GET", ["api", "agents"]) => {
+                let agents = self.controller.agents.list().unwrap_or_default();
+                let global = self.controller.agents.global().ok();
+                ok(json!({"agents": agents, "global": global}))
+            }
+            ("POST", ["api", "agents"]) => {
+                let definition: crate::agents::AgentDefinition = match serde_json::from_str(body) {
+                    Ok(definition) => definition,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self.controller.agents.upsert(&definition) {
+                    Ok(()) => (201, serde_json::to_string(&definition).unwrap_or_default()),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "agents", "global"]) => match self.controller.agents.global() {
+                Ok(global) => ok(json!(global)),
+                Err(err) => bad(&err),
+            },
+            ("PUT", ["api", "agents", "global"]) => {
+                let definition: crate::agents::AgentDefinition = match serde_json::from_str(body) {
+                    Ok(definition) => definition,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self.controller.agents.set_global(&definition) {
+                    Ok(()) => ok(json!(definition)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "usage"]) => {
+                let project = query_param(path, "project");
+                let agent = query_param(path, "agent");
+                let session = query_param(path, "session");
+                let summary = if let Some(id) = session {
+                    self.controller.usage.summary_for_session(&id)
+                } else if let Some(id) = agent {
+                    self.controller.usage.summary_for_agent(&id)
+                } else {
+                    let _ = project;
+                    self.controller.usage.summary_all()
+                };
+                match summary {
+                    Ok(summary) => ok(json!(summary)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "usage", "export"]) => match self.controller.usage.export_json() {
+                Ok(export) => ok(
+                    json!({"records": serde_json::from_str::<Value>(&export).unwrap_or(Value::Null)}),
+                ),
+                Err(err) => bad(&err),
+            },
+            ("GET", ["api", "traces"]) => match self.controller.traces.list() {
+                Ok(traces) => ok(json!(traces)),
+                Err(err) => bad(&err),
+            },
+            ("GET", ["api", "traces", trace_id]) => match self.controller.traces.get(trace_id) {
+                Ok(Some(trace)) => ok(json!(trace)),
+                Ok(None) => not_found(trace_id),
+                Err(err) => bad(&err),
+            },
+            ("GET", ["api", "traces", trace_id, "export", format]) => {
+                let exported = match *format {
+                    "jsonl" => self.controller.traces.export_jsonl(trace_id),
+                    "markdown" | "md" => self.controller.traces.export_markdown(trace_id),
+                    _ => return bad("unsupported trace export format"),
+                };
+                match exported {
+                    Ok(text) => (200, text),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "sessions"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let agent = payload["agent"].as_str().unwrap_or("worker");
+                let project = payload["project"].as_str().unwrap_or("");
+                let goal = payload["goal"].as_str().unwrap_or("");
+                match self.controller.sessions.create(agent, project, goal) {
+                    Ok(session) => (201, serde_json::to_string(&session).unwrap_or_default()),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("GET", ["api", "sessions"]) => {
+                let project = query_param(path, "project");
+                match self.controller.sessions.list(project.as_deref()) {
+                    Ok(sessions) => ok(json!(sessions)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("GET", ["api", "sessions", session_id]) => {
+                match self.controller.sessions.get(session_id) {
+                    Ok(Some(session)) => ok(json!(session)),
+                    Ok(None) => not_found(session_id),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("GET", ["api", "sessions", session_id, "transcript"]) => {
+                match self.controller.sessions.transcript(session_id) {
+                    Ok(entries) => ok(json!(entries)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "sessions", session_id, "inject"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let kind = match payload["kind"].as_str().unwrap_or("steer") {
+                    "stop" => crate::sessions::InjectionKind::Stop,
+                    "queue" => crate::sessions::InjectionKind::Queue,
+                    _ => crate::sessions::InjectionKind::Steer,
+                };
+                let text = payload["text"].as_str().unwrap_or("");
+                match self.controller.sessions.inject(session_id, kind, text) {
+                    Ok(injection) => (201, serde_json::to_string(&injection).unwrap_or_default()),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "sessions", session_id, "stop"]) => {
+                match self
+                    .controller
+                    .sessions
+                    .set_status(session_id, crate::sessions::SessionStatus::Stopped)
+                {
+                    Ok(()) => ok(json!({"session_id": session_id, "status": "stopped"})),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "messages", "broadcast"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let sender = payload["sender"].as_str().unwrap_or("operator");
+                let channel = payload["channel"].as_str().unwrap_or("broadcast");
+                let message = payload["body"].as_str().unwrap_or("");
+                let project = payload["project"].as_str().unwrap_or("");
+                let recipients: Vec<&str> = payload["recipients"]
+                    .as_array()
+                    .map(|values| values.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                match self.controller.messaging.broadcast(
+                    sender,
+                    project,
+                    channel,
+                    message,
+                    &recipients,
+                ) {
+                    Ok(receipts) => ok(json!(receipts)),
+                    Err(err) => bad(&err),
+                }
+            }
             _ => (404, json!({"error": "not found"}).to_string()),
         }
     }

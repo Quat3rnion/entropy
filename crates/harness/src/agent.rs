@@ -4,7 +4,12 @@
 //! falls back to a hosted model, and an offline project permits neither
 //! hosted inference nor network tools.
 
+use crate::agents::AgentDefinition;
+use crate::sessions::{InjectionKind, SessionRegistry, SessionStatus};
 use crate::tools::{ToolContext, ToolEgress, ToolRegistry, ToolResult};
+use crate::traces::{TraceEvent, TraceOutcome, TraceStore};
+use crate::usage::{UsageLedger, UsageRecord, UsageSample};
+use chrono::Utc;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -95,6 +100,10 @@ pub enum ModelResponse {
 pub trait ModelAdapter: Send {
     fn route(&self) -> InferenceRoute;
     fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError>;
+    /// Usage observed by this adapter for its replies. Defaults to unknown.
+    fn sample(&self) -> UsageSample {
+        UsageSample::default()
+    }
 }
 
 /// Deterministic model used by tests. Each call consumes one scripted reply.
@@ -218,6 +227,49 @@ pub struct AgentLoop {
     pub tools: ToolRegistry,
 }
 
+/// Optional observability and control surfaces for one run.
+pub struct RunOptions<'a> {
+    pub agent: Option<&'a AgentDefinition>,
+    pub sessions: Option<&'a SessionRegistry>,
+    pub session_id: Option<&'a str>,
+    pub traces: Option<&'a TraceStore>,
+    pub usage: Option<&'a UsageLedger>,
+}
+
+impl Default for RunOptions<'_> {
+    fn default() -> Self {
+        Self {
+            agent: None,
+            sessions: None,
+            session_id: None,
+            traces: None,
+            usage: None,
+        }
+    }
+}
+
+fn emit_trace(
+    store: Option<&TraceStore>,
+    trace_id: &Option<String>,
+    attempt_id: &str,
+    agent: &str,
+    kind: &str,
+    detail: &str,
+    revision: Option<String>,
+) {
+    if let (Some(store), Some(trace_id)) = (store, trace_id) {
+        let _ = store.append(&TraceEvent {
+            at: Utc::now(),
+            session_id: trace_id.clone(),
+            attempt_id: attempt_id.to_string(),
+            agent: agent.to_string(),
+            kind: kind.to_string(),
+            detail: TraceStore::redact(detail),
+            revision,
+        });
+    }
+}
+
 impl AgentLoop {
     pub fn new(router: InferenceRouter, tools: ToolRegistry) -> Self {
         Self { router, tools }
@@ -231,6 +283,19 @@ impl AgentLoop {
         policy: ProjectPolicy,
         ctx: &ToolContext,
     ) -> Result<Vec<Step>, AgentError> {
+        self.run_with(goal, policy, ctx, RunOptions::default())
+    }
+
+    /// Run with agent identity, session control, trace and usage recording.
+    /// Agent tool allowlists are enforced here; the registry does not enforce
+    /// scope or permissions on its own.
+    pub fn run_with<'a>(
+        &self,
+        goal: &str,
+        policy: ProjectPolicy,
+        ctx: &ToolContext,
+        options: RunOptions<'a>,
+    ) -> Result<Vec<Step>, AgentError> {
         let adapter = self.router.select(policy)?;
         let egress = ToolEgress {
             policy: if policy.offline {
@@ -241,40 +306,218 @@ impl AgentLoop {
                 crate::tools::NetworkPolicy::Online
             },
         };
-        let mut messages = vec![
-            ModelMessage::System(
-                "You are a harness worker. Use tools, then finish with text.".to_string(),
-            ),
-            ModelMessage::User(goal.to_string()),
-        ];
-        let mut steps = Vec::new();
-        loop {
-            let response = adapter.infer(&messages)?;
-            match response {
-                ModelResponse::Text(text) => {
-                    messages.push(ModelMessage::User(format!("final: {text}")));
-                    return Ok(steps);
-                }
-                ModelResponse::ToolCalls(calls) => {
-                    if calls.is_empty() {
+        let agent_name = options
+            .agent
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| "worker".to_string());
+        let attempt_id = format!("attempt-{}", uuid::Uuid::new_v4());
+        let session_id = options.session_id.map(str::to_string);
+        let system = match options.agent {
+            Some(agent) => format!("{}\n\n{}", agent.soul_md, agent.system_prompt),
+            None => "You are a harness worker. Use tools, then finish with text.".to_string(),
+        };
+        if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
+            sessions
+                .append(id, "user", goal)
+                .map_err(|e| AgentError::Tool(e.to_string()))?;
+        }
+        let trace_session = options
+            .traces
+            .and_then(|store| store.start(&agent_name, goal).ok());
+        let trace_id = trace_session.as_ref().map(|trace| trace.id.clone());
+        if let (Some(store), Some(trace)) = (options.traces, &trace_session) {
+            emit_trace(
+                Some(store),
+                &session_id,
+                &attempt_id,
+                &agent_name,
+                "run.started",
+                "started",
+                None,
+            );
+            let _ = trace;
+        }
+
+        let result: Result<Vec<Step>, AgentError> = (|| {
+            let mut messages = vec![
+                ModelMessage::System(system),
+                ModelMessage::User(goal.to_string()),
+            ];
+            let mut steps = Vec::new();
+            loop {
+                if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
+                    if sessions.is_stopped(id) {
+                        emit_trace(
+                            options.traces,
+                            &trace_id,
+                            &attempt_id,
+                            &agent_name,
+                            "run.stopped",
+                            "",
+                            None,
+                        );
                         return Ok(steps);
                     }
-                    for call in calls {
-                        let result = self
-                            .tools
-                            .call(&call.name, &call.arguments, ctx, &egress)
+                    if let Some(injection) = sessions
+                        .take_injection(id)
+                        .map_err(|e| AgentError::Tool(e.to_string()))?
+                    {
+                        emit_trace(
+                            options.traces,
+                            &trace_id,
+                            &attempt_id,
+                            &agent_name,
+                            "injection.delivered",
+                            &format!("{:?}", injection.kind),
+                            None,
+                        );
+                        sessions
+                            .append(id, "user", &injection.text)
                             .map_err(|e| AgentError::Tool(e.to_string()))?;
-                        messages.push(ModelMessage::ToolResult {
-                            id: call.id,
-                            output: result.output.clone(),
-                        });
-                        steps.push(Step {
-                            tool: Some(call.name),
-                            result,
-                        });
+                        match injection.kind {
+                            InjectionKind::Stop => {
+                                sessions
+                                    .set_status(id, SessionStatus::Stopped)
+                                    .map_err(|e| AgentError::Tool(e.to_string()))?;
+                                return Ok(steps);
+                            }
+                            InjectionKind::Steer | InjectionKind::Queue => {
+                                messages.push(ModelMessage::User(injection.text));
+                            }
+                        }
+                    }
+                }
+
+                let response = adapter.infer(&messages)?;
+                match response {
+                    ModelResponse::Text(text) => {
+                        messages.push(ModelMessage::User(format!("final: {text}")));
+                        if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
+                            sessions
+                                .append(id, "assistant", &text)
+                                .map_err(|e| AgentError::Tool(e.to_string()))?;
+                        }
+                        emit_trace(
+                            options.traces,
+                            &trace_id,
+                            &attempt_id,
+                            &agent_name,
+                            "run.finished",
+                            "completed",
+                            None,
+                        );
+                        return Ok(steps);
+                    }
+                    ModelResponse::ToolCalls(calls) => {
+                        if calls.is_empty() {
+                            return Ok(steps);
+                        }
+                        for call in calls {
+                            if let Some(agent) = options.agent {
+                                if !agent.tool_allow.is_empty()
+                                    && !agent.tool_allow.contains(&call.name)
+                                {
+                                    return Err(AgentError::Tool(format!(
+                                        "tool {} is not allowed for agent {}",
+                                        call.name, agent.name
+                                    )));
+                                }
+                            }
+                            emit_trace(
+                                options.traces,
+                                &trace_id,
+                                &attempt_id,
+                                &agent_name,
+                                "tool.called",
+                                &call.name,
+                                None,
+                            );
+                            let result = self
+                                .tools
+                                .call(&call.name, &call.arguments, ctx, &egress)
+                                .map_err(|e| AgentError::Tool(e.to_string()))?;
+                            messages.push(ModelMessage::ToolResult {
+                                id: call.id,
+                                output: result.output.clone(),
+                            });
+                            if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
+                                sessions
+                                    .append(id, "tool", &result.output)
+                                    .map_err(|e| AgentError::Tool(e.to_string()))?;
+                            }
+                            emit_trace(
+                                options.traces,
+                                &trace_id,
+                                &attempt_id,
+                                &agent_name,
+                                "tool.result",
+                                &format!("{} bytes", result.output.len()),
+                                result.revision.clone(),
+                            );
+                            steps.push(Step {
+                                tool: Some(call.name),
+                                result,
+                            });
+                        }
                     }
                 }
             }
+        })();
+
+        if result.is_ok() {
+            let sample = adapter.sample();
+            let detail = serde_json::json!({
+                "input_tokens": sample.input_tokens,
+                "output_tokens": sample.output_tokens,
+                "cache_read_tokens": sample.cache_read_tokens,
+                "cache_write_tokens": sample.cache_write_tokens,
+                "latency_ms": sample.latency_ms
+            })
+            .to_string();
+            emit_trace(
+                options.traces,
+                &trace_id,
+                &attempt_id,
+                &agent_name,
+                "usage",
+                &detail,
+                None,
+            );
         }
+        let outcome = if result.is_ok() {
+            TraceOutcome::Completed
+        } else {
+            TraceOutcome::Failed
+        };
+        if let (Some(store), Some(trace)) = (options.traces, &trace_session) {
+            let _ = store.finish(&trace.id, outcome);
+        }
+        if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
+            let status = if result.is_ok() {
+                SessionStatus::Completed
+            } else {
+                SessionStatus::Failed
+            };
+            if !sessions.is_stopped(id) {
+                let _ = sessions.set_status(id, status);
+            }
+        }
+        if let Some(ledger) = options.usage {
+            let model = options
+                .agent
+                .map(|a| a.model.clone())
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| format!("{:?}", policy.inference));
+            let _ = ledger.record(&UsageRecord {
+                id: format!("usage-{}", uuid::Uuid::new_v4()),
+                session_id: session_id.clone().unwrap_or_default(),
+                attempt_id: attempt_id.clone(),
+                agent: agent_name,
+                model,
+                sample: adapter.sample(),
+                recorded_at: Utc::now(),
+            });
+        }
+        result
     }
 }

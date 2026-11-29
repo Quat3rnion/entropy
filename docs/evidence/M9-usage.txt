@@ -1,0 +1,12 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.82s
+     Running tests/m9_usage.rs (/arboretum/entropy-m9-usage-target/debug/deps/m9_usage-3049b485b7a4bb77)
+
+running 4 tests
+test combines_samples_without_inventing_cost ... ok
+test summarizes_multiple_records_and_cache_rate ... ok
+test scopes_summaries_and_distinguishes_zero_from_unknown_cost ... ok
+test exports_records_with_dimensions_and_cost_after_reopen ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

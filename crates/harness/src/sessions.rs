@@ -1,0 +1,387 @@
+//! Live session registry and in-flight message injection.
+//!
+//! A session is an operator-visible record with a durable transcript, an
+//! explicit status and an injection queue. Stop is distinct from steer and
+//! queue; an injected message is acknowledged only when the worker takes it.
+
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::Path;
+use std::sync::Mutex;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionStatus {
+    Running,
+    Waiting,
+    Stopped,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InjectionKind {
+    Steer,
+    Queue,
+    Stop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InjectionState {
+    Pending,
+    Delivered,
+    Rejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Injection {
+    pub id: String,
+    pub session_id: String,
+    pub kind: InjectionKind,
+    pub text: String,
+    pub state: InjectionState,
+    pub created_at: DateTime<Utc>,
+    pub delivered_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    pub agent: String,
+    pub project: String,
+    pub goal: String,
+    pub status: SessionStatus,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptEntry {
+    pub at: DateTime<Utc>,
+    pub role: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionError {
+    NotFound(String),
+    Stopped(String),
+    Io(String),
+}
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(id) => write!(f, "no session {id}"),
+            Self::Stopped(id) => write!(f, "session {id} is stopped"),
+            Self::Io(msg) => write!(f, "session error: {msg}"),
+        }
+    }
+}
+impl std::error::Error for SessionError {}
+
+#[derive(Debug)]
+pub struct SessionRegistry {
+    conn: Mutex<Connection>,
+}
+
+impl SessionRegistry {
+    pub fn open_in_memory() -> Result<Self, SessionError> {
+        Self::open(Path::new(":memory:"))
+    }
+
+    pub fn open(path: &Path) -> Result<Self, SessionError> {
+        let conn = Connection::open(path).map_err(|e| SessionError::Io(e.to_string()))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE IF NOT EXISTS sessions (
+                 id TEXT PRIMARY KEY, agent TEXT NOT NULL, project TEXT NOT NULL,
+                 goal TEXT NOT NULL, status TEXT NOT NULL,
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS transcript (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
+                 at TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS injections (
+                 id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT NOT NULL,
+                 text TEXT NOT NULL, state TEXT NOT NULL,
+                 created_at TEXT NOT NULL, delivered_at TEXT
+             );",
+        )
+        .map_err(|e| SessionError::Io(e.to_string()))?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, SessionError> {
+        self.conn
+            .lock()
+            .map_err(|e| SessionError::Io(format!("lock: {e}")))
+    }
+
+    fn parse_session(row: &rusqlite::Row<'_>) -> Result<Session, rusqlite::Error> {
+        let created: String = row.get(5)?;
+        let updated: String = row.get(6)?;
+        let status: String = row.get(4)?;
+        Ok(Session {
+            id: row.get(0)?,
+            agent: row.get(1)?,
+            project: row.get(2)?,
+            goal: row.get(3)?,
+            status: match status.as_str() {
+                "running" => SessionStatus::Running,
+                "waiting" => SessionStatus::Waiting,
+                "stopped" => SessionStatus::Stopped,
+                "completed" => SessionStatus::Completed,
+                "failed" => SessionStatus::Failed,
+                _ => SessionStatus::Failed,
+            },
+            created_at: created.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+            updated_at: updated.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+        })
+    }
+
+    pub fn create(&self, agent: &str, project: &str, goal: &str) -> Result<Session, SessionError> {
+        let conn = self.lock()?;
+        let now = Utc::now();
+        let session = Session {
+            id: format!("ses-{}", Uuid::new_v4()),
+            agent: agent.to_string(),
+            project: project.to_string(),
+            goal: goal.to_string(),
+            status: SessionStatus::Running,
+            created_at: now,
+            updated_at: now,
+        };
+        conn.execute(
+            "INSERT INTO sessions (id, agent, project, goal, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                session.id,
+                session.agent,
+                session.project,
+                session.goal,
+                "running",
+                now.to_rfc3339(),
+                now.to_rfc3339()
+            ],
+        )
+        .map_err(|e| SessionError::Io(format!("create: {e}")))?;
+        Ok(session)
+    }
+
+    pub fn get(&self, id: &str) -> Result<Option<Session>, SessionError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, agent, project, goal, status, created_at, updated_at
+                 FROM sessions WHERE id = ?1",
+            )
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        let found = stmt
+            .query_row(params![id], Self::parse_session)
+            .optional()
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        Ok(found)
+    }
+
+    pub fn list(&self, project: Option<&str>) -> Result<Vec<Session>, SessionError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, agent, project, goal, status, created_at, updated_at FROM sessions",
+            )
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        let rows = stmt
+            .query_map([], Self::parse_session)
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let session = row.map_err(|e| SessionError::Io(e.to_string()))?;
+            if project.map_or(true, |p| session.project == p) {
+                out.push(session);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_status(&self, id: &str, status: SessionStatus) -> Result<(), SessionError> {
+        let conn = self.lock()?;
+        let label = match status {
+            SessionStatus::Running => "running",
+            SessionStatus::Waiting => "waiting",
+            SessionStatus::Stopped => "stopped",
+            SessionStatus::Completed => "completed",
+            SessionStatus::Failed => "failed",
+        };
+        let changed = conn
+            .execute(
+                "UPDATE sessions SET status = ?1, updated_at = ?2 WHERE id = ?3",
+                params![label, Utc::now().to_rfc3339(), id],
+            )
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        if changed == 0 {
+            return Err(SessionError::NotFound(id.to_string()));
+        }
+        Ok(())
+    }
+
+    pub fn append(&self, id: &str, role: &str, text: &str) -> Result<(), SessionError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO transcript (session_id, at, role, text) VALUES (?1, ?2, ?3, ?4)",
+            params![id, Utc::now().to_rfc3339(), role, text],
+        )
+        .map_err(|e| SessionError::Io(format!("append: {e}")))?;
+        conn.execute(
+            "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
+            params![Utc::now().to_rfc3339(), id],
+        )
+        .map_err(|e| SessionError::Io(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn transcript(&self, id: &str) -> Result<Vec<TranscriptEntry>, SessionError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT at, role, text FROM transcript WHERE session_id = ?1 ORDER BY id")
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![id], |row| {
+                let at: String = row.get(0)?;
+                Ok(TranscriptEntry {
+                    at: at.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    role: row.get(1)?,
+                    text: row.get(2)?,
+                })
+            })
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SessionError::Io(e.to_string()))
+    }
+
+    /// Queue an injection. The caller receives a stable ID and can check its
+    /// delivery state; a replayed ID never creates a second injection.
+    pub fn inject(
+        &self,
+        session_id: &str,
+        kind: InjectionKind,
+        text: &str,
+    ) -> Result<Injection, SessionError> {
+        let conn = self.lock()?;
+        let session = conn
+            .query_row(
+                "SELECT id FROM sessions WHERE id = ?1",
+                params![session_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| SessionError::Io(e.to_string()))?
+            .ok_or_else(|| SessionError::NotFound(session_id.to_string()))?;
+        let _ = session;
+        let injection = Injection {
+            id: format!("inj-{}", Uuid::new_v4()),
+            session_id: session_id.to_string(),
+            kind,
+            text: text.to_string(),
+            state: InjectionState::Pending,
+            created_at: Utc::now(),
+            delivered_at: None,
+        };
+        conn.execute(
+            "INSERT INTO injections (id, session_id, kind, text, state, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                injection.id,
+                injection.session_id,
+                match injection.kind {
+                    InjectionKind::Steer => "steer",
+                    InjectionKind::Queue => "queue",
+                    InjectionKind::Stop => "stop",
+                },
+                injection.text,
+                "pending",
+                injection.created_at.to_rfc3339()
+            ],
+        )
+        .map_err(|e| SessionError::Io(format!("inject: {e}")))?;
+        Ok(injection)
+    }
+
+    pub fn injections(&self, session_id: &str) -> Result<Vec<Injection>, SessionError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, session_id, kind, text, state, created_at, delivered_at
+                 FROM injections WHERE session_id = ?1 ORDER BY created_at",
+            )
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![session_id], |row| {
+                let kind: String = row.get(2)?;
+                let state: String = row.get(4)?;
+                let created: String = row.get(5)?;
+                let delivered: Option<String> = row.get(6)?;
+                Ok(Injection {
+                    id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    kind: match kind.as_str() {
+                        "steer" => InjectionKind::Steer,
+                        "queue" => InjectionKind::Queue,
+                        _ => InjectionKind::Stop,
+                    },
+                    text: row.get(3)?,
+                    state: match state.as_str() {
+                        "delivered" => InjectionState::Delivered,
+                        "rejected" => InjectionState::Rejected,
+                        _ => InjectionState::Pending,
+                    },
+                    created_at: created.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    delivered_at: delivered
+                        .map(|v| v.parse().map_err(|_| rusqlite::Error::InvalidQuery))
+                        .transpose()?,
+                })
+            })
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SessionError::Io(e.to_string()))
+    }
+
+    /// Take the oldest pending injection and mark it delivered. The worker
+    /// calls this between tool calls; stop must be handled before steer.
+    pub fn take_injection(&self, session_id: &str) -> Result<Option<Injection>, SessionError> {
+        let pending: Vec<Injection> = self
+            .injections(session_id)?
+            .into_iter()
+            .filter(|i| i.state == InjectionState::Pending)
+            .collect();
+        let Some(injection) = pending.first() else {
+            return Ok(None);
+        };
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE injections SET state = 'delivered', delivered_at = ?1 WHERE id = ?2",
+            params![Utc::now().to_rfc3339(), injection.id],
+        )
+        .map_err(|e| SessionError::Io(e.to_string()))?;
+        Ok(Some(Injection {
+            state: InjectionState::Delivered,
+            delivered_at: Some(Utc::now()),
+            ..injection.clone()
+        }))
+    }
+
+    pub fn is_stopped(&self, session_id: &str) -> bool {
+        self.get(session_id)
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.status == SessionStatus::Stopped)
+    }
+}

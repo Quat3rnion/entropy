@@ -3,6 +3,7 @@
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use std::path::Path;
 use std::time::Duration;
 
@@ -117,7 +118,16 @@ impl Messaging {
                 wake_at INTEGER, wake_taken_at INTEGER,
                 PRIMARY KEY (project, worker, id)
              );
-             CREATE INDEX IF NOT EXISTS m4_wakes ON m4_inbox(project, worker, wake_at);",
+             CREATE INDEX IF NOT EXISTS m4_wakes ON m4_inbox(project, worker, wake_at);
+             CREATE TABLE IF NOT EXISTS m4_broadcasts (
+                 dedupe_key TEXT PRIMARY KEY, message_id INTEGER NOT NULL,
+                 sender TEXT NOT NULL, project TEXT NOT NULL,
+                 channel TEXT NOT NULL, created_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS m4_broadcast_receipts (
+                 dedupe_key TEXT NOT NULL, recipient TEXT NOT NULL,
+                 state TEXT NOT NULL, PRIMARY KEY (dedupe_key, recipient)
+             );",
         )
         .map_err(db)?;
         Ok(Self(conn))
@@ -140,6 +150,114 @@ impl Messaging {
             name: name.into(),
         })
     }
+
+    /// Broadcast one durable message to named agents in a project channel.
+    /// The message ID is stable: the same broadcast is never posted twice,
+    /// and every recipient gets a receipt with an explicit delivery state.
+    pub fn broadcast(
+        &self,
+        sender: &str,
+        project: &str,
+        channel: &str,
+        body: &str,
+        recipients: &[&str],
+    ) -> Result<Vec<DeliveryReceipt>, String> {
+        if sender.trim().is_empty()
+            || project.trim().is_empty()
+            || channel.trim().is_empty()
+            || body.trim().is_empty()
+        {
+            return Err("sender, project, channel and body are required".into());
+        }
+        if recipients.is_empty() {
+            return Err("at least one recipient is required".into());
+        }
+        let mut sorted: Vec<&str> = recipients.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let material = format!(
+            "{}|{}|{}|{}|{}",
+            sender,
+            project,
+            channel,
+            body,
+            sorted.join(",")
+        );
+        let dedupe_key =
+            sha2::Sha256::digest(material.as_bytes())
+                .iter()
+                .fold(String::new(), |mut out, b| {
+                    out.push_str(&format!("{b:02x}"));
+                    out
+                });
+
+        if let Some(existing) = self
+            .0
+            .query_row(
+                "SELECT message_id FROM m4_broadcasts WHERE dedupe_key = ?1",
+                params![dedupe_key],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(db)?
+        {
+            return self.receipts(&dedupe_key, existing);
+        }
+
+        let channel_id = Channel::Feature(channel.to_string());
+        // An addressed broadcast makes its recipients members of the channel
+        // so mentions are structured routing, not unchecked text.
+        for recipient in &sorted {
+            self.worker(project, recipient)?.join(&channel_id)?;
+        }
+        let owner = self.worker(project, sender)?;
+        owner.join(&channel_id)?;
+        let message_id = owner.post(&channel_id, body, &sorted)?;
+        self.0
+            .execute(
+                "INSERT INTO m4_broadcasts (dedupe_key, message_id, sender, project, channel, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![dedupe_key, message_id, sender, project, channel, Utc::now().to_rfc3339()],
+            )
+            .map_err(db)?;
+        for recipient in &sorted {
+            self.0
+                .execute(
+                    "INSERT OR IGNORE INTO m4_broadcast_receipts (dedupe_key, recipient, state) VALUES (?1, ?2, 'delivered')",
+                    params![dedupe_key, recipient],
+                )
+                .map_err(db)?;
+        }
+        self.receipts(&dedupe_key, message_id)
+    }
+
+    fn receipts(&self, dedupe_key: &str, message_id: i64) -> Result<Vec<DeliveryReceipt>, String> {
+        let mut stmt = self
+            .0
+            .prepare(
+                "SELECT recipient, state FROM m4_broadcast_receipts
+                 WHERE dedupe_key = ?1 ORDER BY recipient",
+            )
+            .map_err(db)?;
+        let rows = stmt
+            .query_map(params![dedupe_key], |row| {
+                Ok(DeliveryReceipt {
+                    message_id,
+                    recipient: row.get(0)?,
+                    state: row.get(1)?,
+                })
+            })
+            .map_err(db)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db)
+    }
+}
+
+/// Delivery outcome for one recipient of an operator broadcast.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryReceipt {
+    pub message_id: i64,
+    pub recipient: String,
+    pub state: String,
 }
 
 /// Address-bound local tools for one worker session.

@@ -1,0 +1,9 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.54s
+     Running tests/m9_api.rs (/arboretum/entropy-m9-main-target/debug/deps/m9_api-66b0ea6025708e3f)
+
+running 1 test
+test agent_usage_trace_session_and_broadcast_api ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+

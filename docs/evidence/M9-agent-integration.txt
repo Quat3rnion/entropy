@@ -1,0 +1,11 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.10s
+     Running tests/m9_agent_integration.rs (/arboretum/entropy-m9-main-target/debug/deps/m9_agent_integration-f73ea8e4fd2416f9)
+
+running 3 tests
+test agent_tool_allowlist_is_enforced_by_the_loop ... ok
+test run_records_trace_transcript_and_usage ... ok
+test steering_and_stop_are_delivered_before_inference ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

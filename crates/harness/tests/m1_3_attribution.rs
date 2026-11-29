@@ -4,7 +4,6 @@
 use harness::attribution::{reconstruct, AttributionError};
 use harness::fixture::DisposableRepo;
 use harness::types::ClaimError;
-use harness::workspace::Workspace;
 use std::path::PathBuf;
 use uuid::Uuid;
 

@@ -341,11 +341,30 @@ The user authorized reusing authentication and tracing logic from their
 `migrations/0005_session_password.sql`, `migrations/0012_session_affinity.sql`,
 `migrations/0022_traces.sql` and `tests/attempt_traces.rs`.
 
-Evaluation is in progress under kanban task t_04b435af. The goal is to identify
-which pieces are self-contained enough to copy, which are tied to tokomotive's
-domain, what dependencies and licence attribution they carry, and how they
-would serve Entropy's operator auth and session analytics. No code has been
-copied yet; implementation remains deferred.
+Evaluation under kanban task t_04b435af found:
+
+- Password auth uses Argon2 with a random salt, opaque 32-byte cookies stored
+  as SHA-256 hashes, HttpOnly/SameSite=Strict cookies, account-version
+  invalidation, owner/admin/viewer roles and Fetch Metadata same-origin checks.
+  These are reusable concepts, but the implementation is tied to Axum, SQLx and
+  tokomotive's account domain; Entropy needs its own identity and privilege
+  model. Do not reuse the legacy Codex OAuth: it is a provider path that the
+  tokomotive ADR warns may violate terms.
+  https://github.com/quaternion/tokomotive/blob/main/docs/adr/0004-legacy-codex-oauth.md
+- Tracing records a bounded, ordered timeline of attempts with status, error
+  classification, latency, time to first token and token/cache classes.
+  Sensitive body capture is off by default, redacted, encrypted, size-capped,
+  retention-limited and role-gated. This shape is worth borrowing for agent
+  sessions; the domain-specific failover and routing fields are not.
+- The OTLP encoder is hand-built, not an OpenTelemetry SDK, and is tied to
+  Tokio and tokomotive's provider-attempt model. Map Entropy's own session and
+  tool events first rather than copying it unchanged.
+- Licence is `MIT OR Apache-2.0`, copyright 2026 quaternion. Copied code must
+  retain the source attribution and MIT notice; Entropy's MIT declaration does
+  not replace it.
+
+No tokomotive code has been copied yet. Implementation now proceeds with
+Entropy-shaped backend modules; see the tasks linked from t_ce5ee161.
 
 ## Caveats
 

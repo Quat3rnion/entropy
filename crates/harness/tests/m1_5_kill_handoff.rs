@@ -5,7 +5,6 @@ use harness::attribution::reconstruct;
 use harness::fixture::DisposableRepo;
 use harness::leases::{LeaseError, LeaseRegistry};
 use harness::types::scratch_root;
-use harness::workspace::Workspace;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;

@@ -5,6 +5,7 @@
 //! deltas, and are reconstructed in clean checkouts.
 
 pub mod agent;
+pub mod agents;
 pub mod assembler;
 pub mod attribution;
 pub mod board;
@@ -25,9 +26,12 @@ pub mod plugins;
 pub mod policy;
 pub mod publish;
 pub mod server;
+pub mod sessions;
 pub mod skills;
 pub mod store;
 pub mod tools;
+pub mod traces;
 pub mod types;
+pub mod usage;
 pub mod verifier;
 pub mod workspace;

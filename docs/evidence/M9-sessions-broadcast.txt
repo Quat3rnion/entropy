@@ -1,0 +1,18 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.75s
+     Running tests/m9_messaging_broadcast.rs (/arboretum/entropy-m9-main-target/debug/deps/m9_messaging_broadcast-e60bc989161bbe32)
+
+running 2 tests
+test broadcast_rejects_empty_recipients ... ok
+test broadcast_deduplicates_and_returns_one_receipt_per_recipient ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m9_sessions.rs (/arboretum/entropy-m9-main-target/debug/deps/m9_sessions-606edf484923153d)
+
+running 2 tests
+test queue_and_stop_are_distinct_from_steer ... ok
+test session_transcript_and_injection_survive_restart ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

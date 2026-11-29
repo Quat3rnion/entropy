@@ -27,6 +27,62 @@ struct Cli {
 enum Cmd {
     /// Show the harness version.
     Version,
+    /// List defined agents and the global orchestrator.
+    Agents {
+        #[arg(long)]
+        dir: PathBuf,
+    },
+    /// List sessions, optionally filtered by project.
+    Sessions {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Inject a steer, queue or stop message into a live session.
+    Inject {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        session: String,
+        #[arg(long, value_parser = ["steer", "queue", "stop"])]
+        kind: String,
+        #[arg(long, default_value = "")]
+        text: String,
+    },
+    /// List traces or export one as JSONL or Markdown.
+    Traces {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        export: Option<String>,
+        #[arg(long, value_parser = ["jsonl", "markdown"])]
+        format: Option<String>,
+    },
+    /// Show usage statistics.
+    Usage {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Broadcast a durable message to named agents.
+    Broadcast {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long, default_value = "operator")]
+        sender: String,
+        #[arg(long, default_value = "")]
+        project: String,
+        #[arg(long, default_value = "broadcast")]
+        channel: String,
+        #[arg(long)]
+        body: String,
+        #[arg(long)]
+        recipients: Vec<String>,
+    },
     /// Fix a reproducible bug end-to-end and print the evidence bundle.
     Bugfix {
         /// Controller state directory.
@@ -45,6 +101,115 @@ fn main() {
     let cli = Cli::parse();
     match cli.command {
         Cmd::Version => println!("entropy {}", env!("CARGO_PKG_VERSION")),
+        Cmd::Agents { dir } => {
+            let controller = open(&dir, 1);
+            let agents = controller.agents.list().unwrap_or_default();
+            let global = controller.agents.global().ok();
+            println!(
+                "{}",
+                serde_json::json!({"agents": agents, "global": global})
+            );
+        }
+        Cmd::Sessions { dir, project } => {
+            let controller = open(&dir, 1);
+            let sessions = controller
+                .sessions
+                .list(project.as_deref())
+                .unwrap_or_default();
+            println!("{}", serde_json::to_string(&sessions).unwrap_or_default());
+        }
+        Cmd::Inject {
+            dir,
+            session,
+            kind,
+            text,
+        } => {
+            let controller = open(&dir, 1);
+            let parsed = match kind.as_str() {
+                "stop" => harness::sessions::InjectionKind::Stop,
+                "queue" => harness::sessions::InjectionKind::Queue,
+                _ => harness::sessions::InjectionKind::Steer,
+            };
+            match controller.sessions.inject(&session, parsed, &text) {
+                Ok(injection) => {
+                    println!("{}", serde_json::to_string(&injection).unwrap_or_default())
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Traces {
+            dir,
+            export,
+            format,
+        } => {
+            let controller = open(&dir, 1);
+            if let Some(id) = export {
+                let result = match format.as_deref().unwrap_or("jsonl") {
+                    "markdown" => controller.traces.export_markdown(&id),
+                    _ => controller.traces.export_jsonl(&id),
+                };
+                match result {
+                    Ok(text) => println!("{text}"),
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string(&controller.traces.list().unwrap_or_default())
+                        .unwrap_or_default()
+                );
+            }
+        }
+        Cmd::Usage {
+            dir,
+            session,
+            agent,
+        } => {
+            let controller = open(&dir, 1);
+            let summary = if let Some(id) = session {
+                controller.usage.summary_for_session(&id)
+            } else if let Some(id) = agent {
+                controller.usage.summary_for_agent(&id)
+            } else {
+                controller.usage.summary_all()
+            };
+            match summary {
+                Ok(summary) => println!("{}", serde_json::to_string(&summary).unwrap_or_default()),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Broadcast {
+            dir,
+            sender,
+            project,
+            channel,
+            body,
+            recipients,
+        } => {
+            let controller = open(&dir, 1);
+            let refs: Vec<&str> = recipients.iter().map(String::as_str).collect();
+            match controller
+                .messaging
+                .broadcast(&sender, &project, &channel, &body, &refs)
+            {
+                Ok(receipts) => {
+                    println!("{}", serde_json::to_string(&receipts).unwrap_or_default())
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Cmd::Bugfix {
             dir,
             adapter,
@@ -56,6 +221,11 @@ fn main() {
             }
         }
     }
+}
+
+fn open(dir: &PathBuf, capacity: usize) -> harness::controller::Controller {
+    harness::controller::Controller::open(dir, capacity)
+        .unwrap_or_else(|err| panic!("cannot open controller state {}: {err}", dir.display()))
 }
 
 fn bugfix(dir: &PathBuf, adapter: &str, offline: bool) -> Result<(), String> {

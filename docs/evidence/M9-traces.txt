@@ -1,0 +1,12 @@
+TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-m9-traces-target cargo test -p harness --test m9_traces -- --nocapture
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.47s
+     Running tests/m9_traces.rs (/arboretum/entropy-m9-traces-target/debug/deps/m9_traces-03ad13820acbb1a6)
+
+running 3 tests
+test exports_a_session_header_and_ordered_events ... ok
+test captures_only_redacted_bounded_sensitive_detail ... ok
+test preserves_append_order_and_outcomes_across_reopen ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

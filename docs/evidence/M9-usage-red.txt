@@ -1,0 +1,60 @@
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling serde_core v1.0.229
+   Compiling find-msvc-tools v0.1.16
+   Compiling shlex v2.0.1
+   Compiling typenum v1.20.1
+   Compiling libc v0.2.191
+   Compiling autocfg v1.5.1
+   Compiling vcpkg v0.2.15
+   Compiling pkg-config v0.3.34
+   Compiling cfg-if v1.0.5
+   Compiling foldhash v0.2.0
+   Compiling zmij v1.0.23
+   Compiling serde v1.0.229
+   Compiling getrandom v0.4.3
+   Compiling serde_json v1.0.154
+   Compiling const-oid v0.10.3
+   Compiling cc v1.12.0
+   Compiling hashbrown v0.17.2
+   Compiling thiserror v2.0.21
+   Compiling iana-time-zone v0.1.65
+   Compiling bitflags v2.13.2
+   Compiling log v0.4.35
+   Compiling fallible-streaming-iterator v0.1.9
+   Compiling httpdate v1.0.3
+   Compiling fallible-iterator v0.3.0
+   Compiling itoa v1.0.19
+   Compiling num-traits v0.2.19
+   Compiling chunked_transfer v1.5.0
+   Compiling smallvec v1.16.6
+   Compiling memchr v2.8.3
+   Compiling ascii v1.1.0
+   Compiling cpufeatures v0.3.1
+   Compiling tiny_http v0.12.0
+   Compiling hashlink v0.12.2
+   Compiling syn v3.0.10
+   Compiling hybrid-array v0.4.15
+   Compiling libsqlite3-sys v0.40.0
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.1
+   Compiling digest v0.11.3
+   Compiling uuid v1.29.3
+   Compiling sha2 v0.11.2
+   Compiling serde_derive v1.0.229
+   Compiling thiserror-impl v2.0.21
+   Compiling chrono v0.4.45
+   Compiling rusqlite v0.43.0
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+error[E0432]: unresolved imports `harness::usage::UsageLedger`, `harness::usage::UsageRecord`, `harness::usage::UsageSample`
+ --> crates/harness/tests/m9_usage.rs:1:22
+  |
+1 | use harness::usage::{UsageLedger, UsageRecord, UsageSample};
+  |                      ^^^^^^^^^^^  ^^^^^^^^^^^  ^^^^^^^^^^^ no `UsageSample` in `usage`
+  |                      |            |
+  |                      |            no `UsageRecord` in `usage`
+  |                      no `UsageLedger` in `usage`
+
+For more information about this error, try `rustc --explain E0432`.
+error: could not compile `harness` (test "m9_usage") due to 1 previous error
