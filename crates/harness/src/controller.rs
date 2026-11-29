@@ -13,6 +13,7 @@ use crate::journal::{Intent, Journal, RecoveryAction};
 use crate::knowledge::KnowledgeStore;
 use crate::lifecycle::{Lifecycle, RunState, TerminalKind};
 use crate::messaging::Messaging;
+use crate::overrides::OverrideStore;
 use crate::sessions::SessionRegistry;
 use crate::traces::TraceStore;
 use crate::types::{scratch_root, Revision};
@@ -42,6 +43,7 @@ pub struct Controller {
     pub effects: Arc<EffectLedger>,
     pub lifecycle: Arc<Lifecycle>,
     pub knowledge: Arc<KnowledgeStore>,
+    pub overrides: Arc<OverrideStore>,
     pub dir: PathBuf,
 }
 
@@ -74,6 +76,9 @@ impl Controller {
             ),
             knowledge: Arc::new(
                 KnowledgeStore::open(&dir.join("knowledge.db")).map_err(|e| e.to_string())?,
+            ),
+            overrides: Arc::new(
+                OverrideStore::open(&dir.join("overrides.db")).map_err(|e| e.to_string())?,
             ),
             board,
             dir: dir.to_path_buf(),

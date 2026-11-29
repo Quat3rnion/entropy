@@ -1,6 +1,6 @@
 <script>
   import {tick} from 'svelte';
-  import {ui, dispatchTick, openProject, selectCard, cards} from '../lib/store.svelte.js';
+  import {ui, dispatchTick, openProject, selectCard, cards, projectRows} from '../lib/store.svelte.js';
   let q = $state(''), idx = $state(0), input = $state(), opener;
   const views = [['board', 'Board'], ['queue', 'Queue'], ['activity', 'Activity'], ['knowledge', 'Knowledge'], ['sessions', 'Sessions'], ['settings', 'Settings']];
   const commands = $derived([
@@ -8,7 +8,7 @@
     {label: 'Run dispatch tick', run: dispatchTick, off: !ui.project || ui.busy},
     {label: ui.theme === 'dark' ? 'Use light theme' : 'Use dark theme', run: () => (ui.theme = ui.theme === 'dark' ? 'light' : 'dark')},
     {label: ui.density === 'compact' ? 'Use comfortable density' : 'Use compact density', run: () => (ui.density = ui.density === 'compact' ? 'comfortable' : 'compact')},
-    ...ui.recents.map(r => ({label: `Open project ${r.name || r.id.slice(0, 8)}`, run: () => openProject(r.id, r.name)})),
+    ...projectRows().rows.map(r => ({label: `Open project ${r.name || r.id.replace(/^prj-/, '').slice(0, 8)}`, run: () => openProject(r.id, r.name)})),
     ...cards().slice(0, 80).map(c => ({label: `Card: ${c.title}`, run: () => { ui.view = 'board'; selectCard(c.id); }}))
   ].filter(c => !c.off));
   const shown = $derived(commands.filter(c => c.label.toLowerCase().includes(q.trim().toLowerCase())).slice(0, 30));

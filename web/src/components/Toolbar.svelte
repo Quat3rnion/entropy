@@ -1,11 +1,12 @@
 <script>
-  import {ui, dispatchTick, cards, openProject} from '../lib/store.svelte.js';
+  import {ui, dispatchTick, cards, openProject, projectRows, projectLabel} from '../lib/store.svelte.js';
   import {STATUSES, PRIORITY_FILTERS, activeFilterCount, shortId} from '../lib/format.js';
   const views = [['board', 'Board'], ['queue', 'Queue'], ['activity', 'Activity'], ['knowledge', 'Knowledge'], ['sessions', 'Sessions'], ['settings', 'Settings']];
   const filterable = $derived(['board', 'queue', 'activity'].includes(ui.view));
   const owners = $derived([...new Set(Object.values(ui.meta).map(m => (m.owner === undefined ? null : m.owner || 'unclaimed')).filter(Boolean))].sort());
   const n = $derived(activeFilterCount(ui.filters));
-  const current = $derived(ui.recents.find(r => r.id === ui.project));
+  const plist = $derived(projectRows());
+  const current = $derived(plist.rows.find(r => r.id === ui.project));
   function toggleStatus(s) {
     const set = new Set(ui.filters.status);
     set.has(s) ? set.delete(s) : set.add(s);
@@ -23,10 +24,10 @@
   <div class="row1">
     <button class="btn icon menu" aria-label="Open navigation" aria-expanded={ui.rail} onclick={() => (ui.rail = !ui.rail)}>Menu</button>
     <label class="picker"><span class="sr">Project</span>
-      <select value={ui.project} onchange={e => e.currentTarget.value && openProject(e.currentTarget.value, ui.recents.find(r => r.id === e.currentTarget.value)?.name)}>
+      <select value={ui.project} onchange={e => e.currentTarget.value && openProject(e.currentTarget.value, plist.rows.find(r => r.id === e.currentTarget.value)?.name)}>
         {#if !ui.project}<option value="">Select a project</option>{/if}
-        {#if ui.project && !current}<option value={ui.project}>{shortId(ui.project)}</option>{/if}
-        {#each ui.recents as r (r.id)}<option value={r.id}>{r.name || shortId(r.id)}</option>{/each}
+        {#if ui.project && !current}<option value={ui.project}>{projectLabel(ui.project)}</option>{/if}
+        {#each plist.rows as r (r.id)}<option value={r.id}>{r.name || shortId(r.id)}</option>{/each}
       </select>
     </label>
     <div class="vtabs" role="tablist" aria-label="Views">

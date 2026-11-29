@@ -45,3 +45,22 @@ export function remember(recents, id, name = '') {
   const entry = {id, name: name || known?.name || ''};
   return [entry, ...recents.filter(r => r.id !== id)].slice(0, 12);
 }
+
+// Project list shown to the operator. The controller list wins whenever it was
+// read successfully (even if empty). Browser-remembered projects are a fallback
+// for a failed read only. `fetched` is the array from GET /api/projects or null.
+export function projectList(fetched, recents) {
+  if (Array.isArray(fetched)) {
+    const rows = fetched.filter(p => p && typeof p.id === 'string' && p.id)
+      .map(p => ({id: p.id, name: typeof p.name === 'string' ? p.name : '', created_at: p.created_at ?? ''}));
+    rows.sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)) || a.name.localeCompare(b.name));
+    return {source: 'controller', rows};
+  }
+  return {source: 'browser', rows: recents.map(r => ({id: r.id, name: r.name, created_at: ''}))};
+}
+
+// Best known display name for an id: controller name, else remembered name, else ''.
+export function projectName(id, fetched, recents) {
+  const hit = (Array.isArray(fetched) ? fetched : []).find(p => p?.id === id && p.name);
+  return hit?.name ?? recents.find(r => r.id === id)?.name ?? '';
+}

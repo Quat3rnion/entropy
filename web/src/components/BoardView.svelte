@@ -23,7 +23,7 @@
 </script>
 
 {#if !ui.project}
-  <div class="empty"><h2>No project open</h2><p>Pick a project in the left rail, open one by ID, or create one. The controller does not list projects, so recent projects are remembered in this browser.</p></div>
+  <div class="empty"><h2>No project open</h2><p>Pick a project in the left rail, open one by ID, or create one.</p></div>
 {:else}
   {#if ui.boardErrors.length}<p class="alert" role="alert">{ui.boardErrors.join(' | ')}</p>{/if}
   <details class="newcard" bind:open>

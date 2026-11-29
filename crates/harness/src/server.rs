@@ -363,6 +363,58 @@ impl Api {
                 Ok(None) => not_found(key),
                 Err(err) => bad(&err),
             },
+            ("GET", ["api", "cards", card_id, "execution"]) => {
+                match self.controller.overrides.get(card_id) {
+                    Ok(Some(override_)) => ok(json!(override_)),
+                    Ok(None) => ok(json!({"card_id": card_id, "revision": 0})),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("PUT", ["api", "cards", card_id, "execution"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let override_ = crate::overrides::ExecutionOverride {
+                    card_id: card_id.to_string(),
+                    model: payload["model"].as_str().map(str::to_string),
+                    provider: payload["provider"].as_str().map(str::to_string),
+                    skills: payload["skills"]
+                        .as_array()
+                        .map(|values| {
+                            values
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    tool_allow: payload["tool_allow"].as_array().map(|values| {
+                        values
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    }),
+                    credential_scope: payload["credential_scope"].as_str().map(str::to_string),
+                    revision: 0,
+                };
+                let expected = payload["revision"].as_u64().unwrap_or(0);
+                let agent = self.controller.agents.global().unwrap_or_else(|_| {
+                    crate::agents::AgentDefinition {
+                        name: "worker".to_string(),
+                        soul_md: String::new(),
+                        system_prompt: String::new(),
+                        model: String::new(),
+                        tool_allow: Vec::new(),
+                        scope: crate::agents::AgentScope::Global,
+                    }
+                });
+                match self.controller.overrides.set(&override_, expected, &agent) {
+                    Ok(saved) => ok(json!(saved)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
             ("GET", ["api", "knowledge", "notes"]) => {
                 let project = query_param(path, "project").unwrap_or_default();
                 match self.controller.knowledge.notes(&project) {

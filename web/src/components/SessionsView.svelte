@@ -9,14 +9,18 @@
   let top = $state('sessions'), scope = $state(ui.project ? 'project' : 'all');
   let list = $state(null), listErr = $state(''), agents = $state([]);
   let dtab = $state('transcript'), transcript = $state(null), trErr = $state(''), usage = $state(null), usageErr = $state('');
-  let text = $state(''), sent = $state({}), traces = $state(null), traceErr = $state('');
+  let text = $state(''), inj = $state(null), injErr = $state(''), traces = $state(null), traceErr = $state('');
   let goal = $state(''), agent = $state('worker'), showNew = $state(false);
-  let runId = $state(''), run = $state(null), runErr = $state(''), hbNote = $state('operator heartbeat'), reclaimSecs = $state(60), reclaimLimit = $state(2), reclaimed = $state(null);
+  let runId = $state(''), looked = $state(null), runs = $state(null), runsErr = $state(''), runSel = $state(''), runScope = $state('project'), runErr = $state(''), hbNote = $state('operator heartbeat'), reclaimSecs = $state(60), reclaimLimit = $state(2), reclaimed = $state(null);
   let b = $state({sender: 'operator', channel: 'broadcast', recipients: '', body: ''}), receipts = $state(null);
   const sel = $derived((list ?? []).find(s => s.id === ui.session));
   const live = s => s.status === 'running' || s.status === 'waiting';
   const myTraces = $derived((traces ?? []).filter(t => sel && (t.id === sel.id || t.events.some(e => e.session_id === sel.id))));
   const stats = $derived(usageStats(usage));
+  const cardIds = $derived(new Set((ui.board?.cards ?? []).map(c => c.id)));
+  const cardTitle = id => ui.board?.cards.find(c => c.id === id)?.title ?? shortId(id);
+  const shownRuns = $derived((runs ?? []).filter(r => runScope === 'all' || !ui.project || cardIds.has(r.card_id)));
+  const run = $derived((runs ?? []).find(r => r.id === runSel) ?? (looked?.id === runSel ? looked : null));
 
   async function loadList() {
     try { list = await api('/sessions' + (scope === 'project' && ui.project ? `?project=${enc(ui.project)}` : '')); listErr = ''; }
@@ -31,20 +35,29 @@
     const id = ui.session; usage = null; usageErr = ''; if (!id) return;
     try { const u = await api(`/usage?session=${enc(id)}`); if (id === ui.session) usage = u; } catch (e) { usageErr = e.message; }
   }
+  async function loadInj() {
+    const id = ui.session; if (!id) { inj = null; return; }
+    try { const r = await api(`/sessions/${enc(id)}/injections`); if (id === ui.session) { inj = r; injErr = ''; } }
+    catch (e) { if (id === ui.session) injErr = e.message; }
+  }
+  async function loadRuns() {
+    try { runs = await api('/runs'); runsErr = ''; } catch (e) { runsErr = e.message; }
+  }
   async function loadTraces() { try { traces = await api('/traces'); traceErr = ''; } catch (e) { traceErr = e.message; } }
   $effect(() => { scope; ui.project; loadList(); });
-  $effect(() => { ui.session; transcript = null; trErr = ''; loadTranscript(); loadUsage(); });
+  $effect(() => { ui.session; transcript = null; trErr = ''; inj = null; injErr = ''; loadTranscript(); loadUsage(); loadInj(); });
+  $effect(() => { if (top === 'runs') loadRuns(); });
   $effect(() => { if (top === 'traces' || dtab === 'usage') loadTraces(); });
   onMount(() => {
     api('/agents').then(r => { agents = r.agents ?? []; }).catch(() => {});
-    const t = setInterval(() => { if (document.hidden) return; loadList(); if (sel && live(sel)) loadTranscript(); }, 3000);
+    const t = setInterval(() => { if (document.hidden) return; loadList(); if (sel) { loadInj(); if (live(sel)) loadTranscript(); } if (top === 'runs') loadRuns(); }, 3000);
     return () => clearInterval(t);
   });
 
   const inject = kind => submit(async () => {
-    const r = await post(`/sessions/${enc(ui.session)}/inject`, {kind, text: text.trim()});
-    sent[ui.session] = [r, ...(sent[ui.session] ?? [])]; text = '';
-    await Promise.all([loadList(), loadTranscript()]);
+    await post(`/sessions/${enc(ui.session)}/inject`, {kind, text: text.trim()});
+    text = '';
+    await Promise.all([loadList(), loadTranscript(), loadInj()]);
   }, kind === 'steer' ? 'Steer message sent.' : 'Message queued.');
   const stop = () => submit(async () => { await post(`/sessions/${enc(ui.session)}/stop`); await loadList(); }, 'Session stopped.');
   const create = () => submit(async () => {
@@ -52,12 +65,12 @@
     goal = ''; showNew = false; ui.session = s.id; await loadList();
   }, 'Session created.');
   async function lookup(e) {
-    e?.preventDefault(); run = null; runErr = '';
-    try { run = await api(`/runs/${enc(runId.trim())}`); } catch (err) { runErr = err.message; }
+    e?.preventDefault(); runErr = '';
+    try { looked = await api(`/runs/${enc(runId.trim())}`); runSel = looked.id; await loadRuns(); } catch (err) { runErr = err.message; }
   }
-  const heartbeat = () => submit(async () => { await post(`/runs/${enc(run.id)}/heartbeat`, {note: hbNote}); await lookup(); }, 'Heartbeat recorded.');
-  const terminal = kind => submit(async () => { await post(`/runs/${enc(run.id)}/terminal`, {kind}); await lookup(); }, `Run marked ${kind}.`);
-  const reclaim = () => submit(async () => { reclaimed = await post('/runs/reclaim', {timeout_secs: Number(reclaimSecs), failure_limit: Number(reclaimLimit)}); }, 'Reclaim finished.');
+  const heartbeat = () => submit(async () => { await post(`/runs/${enc(run.id)}/heartbeat`, {note: hbNote}); await loadRuns(); }, 'Heartbeat recorded.');
+  const terminal = kind => submit(async () => { await post(`/runs/${enc(run.id)}/terminal`, {kind}); await loadRuns(); }, `Run marked ${kind}.`);
+  const reclaim = () => submit(async () => { reclaimed = await post('/runs/reclaim', {timeout_secs: Number(reclaimSecs), failure_limit: Number(reclaimLimit)}); await Promise.all([loadRuns(), loadList()]); }, 'Reclaim finished.');
   const broadcast = () => submit(async () => {
     receipts = await post('/messages/broadcast', {sender: b.sender, channel: b.channel, project: ui.project, body: b.body,
       recipients: b.recipients.split(',').map(x => x.trim()).filter(Boolean)});
@@ -135,11 +148,19 @@
               {#if !live(sel)}<p class="hint">This session is {sel.status}; it cannot take new messages.</p>{/if}
               <p class="hint">Steer injects after the next tool call. Queue waits for the next turn. Stop ends the session and is separate from both. Delivery is not guaranteed if the turn has already finished.</p>
             </form>
-            <h4>Sent from this page</h4>
-            {#each sent[sel.id] ?? [] as r (r.id)}
-              <p class="sub"><code class="state {r.state}">{r.state}</code> {r.kind}: {r.text} <span class="faint">{relTime(r.created_at)}</span></p>
-            {:else}<p class="hint">Nothing sent yet.</p>{/each}
-            <p class="hint">State is what the controller returned when the message was accepted. The API has no endpoint to list or re-read injections, so a pending message is not updated here.</p>
+            <h4>Injections {#if inj}<span class="count">{inj.length}</span>{/if}</h4>
+            {#if injErr}<p class="alert" role="alert">{injErr}</p>{/if}
+            {#if !inj && !injErr}<p class="hint">Loading injections...</p>
+            {:else if inj && !inj.length}<p class="hint">Nothing has been sent to this session.</p>
+            {:else}
+              <ul class="plain">
+                {#each inj ?? [] as r (r.id)}
+                  <li class="attempt"><code class="state {r.state}">{r.state}</code> <b>{r.kind}</b>: <span class="pre-wrap">{r.text}</span>
+                    <span class="faint small-t"> sent {relTime(r.created_at)}{r.delivered_at ? `, delivered ${relTime(r.delivered_at)}` : ', not delivered'}</span></li>
+                {/each}
+              </ul>
+            {/if}
+            <p class="hint">Re-read from the controller every 3 seconds. Pending means the worker has not taken the message yet.</p>
           {:else}
             {#if usageErr}<p class="alert" role="alert">{usageErr}</p>{/if}
             {#if usage}
@@ -182,14 +203,33 @@
     {/each}{/if}
 
   {:else if top === 'runs'}
-    <p class="muted">Worker runs report liveness through heartbeats. The controller has no run list, so look a run up by its ID (the Overview tab of a card can check a run from an attempt).</p>
+    <p class="muted">Worker runs report liveness through heartbeats. The list is re-read from the controller every 3 seconds.</p>
+    <div class="actions">
+      <label class="sel"><span class="sr">Scope</span><select bind:value={runScope}><option value="project" disabled={!ui.project}>Cards in this project</option><option value="all">All runs</option></select></label>
+      {#if runs}<span class="muted small-t">{shownRuns.length} of {runs.length} runs</span>{/if}
+    </div>
+    {#if runsErr}<p class="alert" role="alert">{runsErr}</p>{/if}
+    {#if !runs && !runsErr}<p class="hint">Loading runs...</p>
+    {:else if runs && !shownRuns.length}<div class="empty small"><h3>No runs</h3><p>{runs.length ? 'No run belongs to a card in this project. Choose All runs to see the rest.' : 'No worker run has been recorded.'}</p></div>
+    {:else}
+      <div class="list" role="list">
+        {#each shownRuns as r (r.id)}
+          <div role="listitem"><button class="row" aria-pressed={runSel === r.id} onclick={() => (runSel = r.id)}>
+            <span class="grow"><span class="title ellipsis block">{cardTitle(r.card_id)}</span>
+              <span class="sub faint">worker {r.worker} | attempt {shortId(r.attempt_id)} | heartbeat {relTime(r.last_heartbeat)} | failures {r.failures}</span></span>
+            <code class="state {r.state}">{r.terminal ? `${r.state}, ${r.terminal}` : r.state}</code>
+          </button></div>
+        {/each}
+      </div>
+    {/if}
     <form class="inline" onsubmit={lookup}>
-      <label class="field"><span>Run ID</span><input bind:value={runId} required spellcheck="false"></label><button class="btn">Look up</button></form>
+      <label class="field"><span>Or look up a run by ID</span><input bind:value={runId} required spellcheck="false"></label><button class="btn">Look up</button></form>
     {#if runErr}<p class="alert" role="alert">{runErr}</p>{/if}
     {#if run}
+      <h4>Run <code>{shortId(run.id)}</code></h4>
       <dl class="kv">
         <dt>State</dt><dd><code class="state {run.state}">{run.state}</code></dd>
-        <dt>Worker</dt><dd>{run.worker}</dd><dt>Card</dt><dd><code>{shortId(run.card_id)}</code></dd><dt>Attempt</dt><dd><code>{shortId(run.attempt_id)}</code></dd>
+        <dt>Worker</dt><dd>{run.worker}</dd><dt>Card</dt><dd>{cardTitle(run.card_id)} <code>{shortId(run.card_id)}</code></dd><dt>Attempt</dt><dd><code>{shortId(run.attempt_id)}</code></dd>
         <dt>Last heartbeat</dt><dd><time datetime={run.last_heartbeat} title={clock(run.last_heartbeat)}>{relTime(run.last_heartbeat)}</time></dd>
         <dt>Terminal</dt><dd>{run.terminal ?? 'not terminal'}</dd><dt>Failures</dt><dd>{run.failures}</dd>
       </dl>

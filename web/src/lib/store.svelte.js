@@ -1,5 +1,6 @@
 import {api, post, readAll, enc} from './api.js';
 import * as prefs from './prefs.js';
+import {shortId} from './format.js';
 
 const storage = typeof localStorage !== 'undefined' ? localStorage : null;
 const initial = prefs.load(storage);
@@ -12,6 +13,7 @@ export const ui = $state({
   selected: '', tab: 'overview',
   board: null, settings: null, boardErrors: [], meta: {}, detail: null, loadedAt: 0,
   sessions: null, sessionsError: '', session: '',
+  projects: null, projectsError: '',
   busy: false, notice: '', failure: ''
 });
 
@@ -35,6 +37,19 @@ const ACTIVE = new Set(['ready', 'running', 'paused', 'blocked', 'review']);
 const META_CAP = 60;
 
 export const cards = () => ui.board?.cards ?? [];
+export const projectRows = () => prefs.projectList(ui.projects, ui.recents);
+export const projectLabel = id => prefs.projectName(id, ui.projects, ui.recents) || shortId(id);
+
+// Keep the last good list when a refresh fails, and record the error beside it.
+// The rail falls back to browser-remembered projects only while no read has
+// succeeded.
+export async function refreshProjects() {
+  try {
+    ui.projects = await api('/projects'); ui.projectsError = '';
+    const hit = ui.projects.find(p => p.id === ui.project);
+    if (hit?.name) ui.recents = prefs.remember(ui.recents, hit.id, hit.name);
+  } catch (e) { ui.projectsError = e.message; }
+}
 
 export async function refreshBoard() {
   const project = ui.project;
@@ -117,6 +132,7 @@ export async function submit(fn, okMessage = '') {
 export const createProject = name => submit(async () => {
   const p = await post('/projects', {name: name.trim()});
   openProject(p.id, p.name);
+  await refreshProjects();
 }, 'Project created.');
 
 export const createCard = fields => submit(async () => {
@@ -149,12 +165,12 @@ let timer;
 export function startPolling() {
   stopPolling();
   const loop = async () => {
-    if (!document.hidden && !ui.busy) await Promise.all([refreshBoard(), refreshDetail(), refreshSessions()]);
+    if (!document.hidden && !ui.busy) await Promise.all([refreshBoard(), refreshDetail(), refreshSessions(), refreshProjects()]);
     timer = setTimeout(loop, 5000);
   };
   timer = setTimeout(loop, 5000);
   if (ui.project) refreshBoard();
-  refreshSessions();
+  refreshSessions(); refreshProjects();
   return stopPolling;
 }
 export function stopPolling() { clearTimeout(timer); }

@@ -29,3 +29,21 @@ test('recent projects are unique, newest first and bounded', () => {
   r = remember(r, 'p5');
   assert.equal(r[0].id, 'p5'); assert.equal(r[0].name, 'n5'); assert.equal(r.filter(x => x.id === 'p5').length, 1);
 });
+
+import {projectList, projectName} from '../src/lib/prefs.js';
+test('controller projects win; browser recents are a fallback only when the read failed', () => {
+  const recents = [{id: 'local', name: 'Local only'}];
+  const fetched = [{id: 'a', name: 'Alpha', created_at: '2026-01-01T00:00:00Z'}, {id: 'b', name: 'Beta', created_at: '2026-02-01T00:00:00Z'}, {id: 5}, null];
+  const ok = projectList(fetched, recents);
+  assert.equal(ok.source, 'controller'); assert.deepEqual(ok.rows.map(r => r.id), ['b', 'a']);
+  assert.equal(projectList([], recents).source, 'controller');
+  assert.deepEqual(projectList([], recents).rows, []);
+  const fb = projectList(null, recents);
+  assert.equal(fb.source, 'browser'); assert.deepEqual(fb.rows.map(r => r.id), ['local']);
+});
+test('project name prefers the controller name', () => {
+  const recents = [{id: 'a', name: 'Old'}, {id: 'c', name: 'Cee'}];
+  assert.equal(projectName('a', [{id: 'a', name: 'Alpha'}], recents), 'Alpha');
+  assert.equal(projectName('c', [{id: 'a', name: 'Alpha'}], recents), 'Cee');
+  assert.equal(projectName('zz', null, recents), '');
+});

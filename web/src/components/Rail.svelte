@@ -1,10 +1,11 @@
 <script>
-  import {ui, cards, openProject, closeProject, createProject, selectCard} from '../lib/store.svelte.js';
+  import {ui, cards, openProject, closeProject, createProject, selectCard, projectRows} from '../lib/store.svelte.js';
   import {shortId, relTime} from '../lib/format.js';
   let idInput = $state(''), name = $state('');
   const inWork = $derived(cards().filter(c => ['running', 'review', 'blocked', 'paused'].includes(c.status)));
   const live = $derived((ui.sessions ?? []).filter(s => s.status === 'running' || s.status === 'waiting'));
   const label = r => r.name || shortId(r.id);
+  const plist = $derived(projectRows());
   function openWork(id) { ui.view = 'board'; selectCard(id); ui.rail = false; }
   function openSession(id) { ui.view = 'sessions'; ui.session = id; ui.rail = false; }
 </script>
@@ -14,15 +15,18 @@
 
   <section aria-labelledby="rail-projects">
     <h2 id="rail-projects" class="eyebrow">Projects</h2>
-    {#if ui.recents.length}
+    {#if ui.projectsError}
+      <p class="hint err" role="alert">Could not read projects from the controller: {ui.projectsError}{plist.source === 'browser' ? ' Showing projects remembered in this browser instead.' : ' Showing the last list received.'}</p>
+    {:else if ui.projects === null}<p class="hint">Loading projects...</p>{/if}
+    {#if plist.rows.length}
       <ul class="plain">
-        {#each ui.recents as r (r.id)}
+        {#each plist.rows as r (r.id)}
           <li><button class="item" aria-current={r.id === ui.project ? 'true' : undefined} onclick={() => openProject(r.id, r.name)} title={r.id}>
             <span class="grow ellipsis">{label(r)}</span>{#if r.name}<code class="faint">{shortId(r.id)}</code>{/if}
           </button></li>
         {/each}
       </ul>
-    {:else}<p class="hint">The controller does not list projects. Projects you open or create are remembered in this browser.</p>{/if}
+    {:else if plist.source === 'controller'}<p class="hint">The controller has no projects yet. Create one below.</p>{/if}
     <details class="mini">
       <summary>Open or create</summary>
       <form onsubmit={e => { e.preventDefault(); openProject(idInput); idInput = ''; }}>
