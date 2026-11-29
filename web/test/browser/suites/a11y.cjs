@@ -87,7 +87,7 @@ module.exports = suite('a11y', [
     await t.openRail(); await sw('rail'); await t.openCreateForm(); for (const m of ['Enroll existing checkout', 'Clone from SSH remote']) { await t.rail().getByRole('button', {name: m}).click(); await sw(m); }
     await t.page.keyboard.press('Escape'); await t.page.waitForTimeout(300);
     await t.combo('Open a card').click(); await sw('combo'); await t.page.keyboard.press('Escape');
-    await t.openDrawer(); await sw('drawer'); for (const tab of ['Workspace', 'Patch', 'Checks', 'Activity', 'Delegation', 'Publish', 'Knowledge']) { await t.page.getByRole('tablist', {name: 'Card detail'}).getByRole('tab', {name: new RegExp('^' + tab)}).click(); await sw('drawer/' + tab); }
+    await t.openDrawer(); await sw('drawer'); for (const tab of ['Workflow', 'Links', 'Workspace', 'Patch', 'Checks', 'Activity', 'Publish', 'Knowledge']) { await t.page.getByRole('tablist', {name: 'Card detail'}).getByRole('tab', {name: new RegExp('^' + tab)}).click(); await sw('drawer/' + tab); }
     await t.page.keyboard.press('Control+k'); await t.page.locator('.palette').waitFor(); await sw('palette');
   }},
   {name: 'light theme keeps the same geometry, no overlaps and no overflow', viewports: ['desktop', 'mobile'], fn: async t => {

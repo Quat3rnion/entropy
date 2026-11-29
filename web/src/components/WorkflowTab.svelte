@@ -1,0 +1,188 @@
+<script>
+  // Actions valid for the card's status, with the typed operations of the kanban workflow.
+  // The controller validates every one of them; a refused action shows its error.
+  import Combo from './Combo.svelte';
+  import StatusMark from './StatusMark.svelte';
+  import ConfirmButton from './ConfirmButton.svelte';
+  import ContractPanel from './ContractPanel.svelte';
+  import {ui, cardChoices, workflow, dispatchTick} from '../lib/store.svelte.js';
+  import {checkState} from '../lib/checks.js';
+  import {statusActions, activeBlock, blockHistory, nextBlock, unblockTarget, openParentsOf, BLOCK_KINDS, BLOCK_RECURRENCE_LIMIT,
+    contractFrom, completionMetadata, missingChecks, recipientOptions, relTime, shortId} from '../lib/format.js';
+  let {card, events, checks} = $props();
+
+  const cards = $derived(cardChoices());
+  const history = $derived(events ? blockHistory(events) : []);
+  const block = $derived(events ? activeBlock(events, card.status) : null);
+  const actions = $derived(statusActions(card.status, {blocked: !!block}));
+  const contract = $derived(events ? contractFrom(events) : null);
+  const recorded = $derived((checks ?? []).map(c => ({...c, state: checkState(c)})));
+  const passedNames = $derived(recorded.filter(c => c.state === 'passed').map(c => c.name));
+  const openParents = $derived(openParentsOf(card, cards));
+  const reviewers = $derived([{value: 'operator', label: 'operator', sub: 'this page: the human reviewer'},
+    ...recipientOptions({agents: ui.agents ?? [], global: ui.agentsGlobal, runs: ui.runs ?? [], sessions: ui.sessions ?? []})]);
+
+  // forms
+  let goal = $state(''), approach = $state(''), acceptance = $state('');
+  let kind = $state('needs_input'), reason = $state('');
+  let reviewer = $state(''), rationale = $state('');
+  let summary = $state(''), files = $state(''), verification = $state(''), risk = $state(''), retry = $state(''), passed = $state([]);
+  let contractDraft = $state([]), addName = $state(''), contractFor = $state('');
+  // Reset the forms only when another card is opened. `card` is replaced on every poll, so depend on the id value, not on the object.
+  const cardId = $derived(card.id);
+  $effect(() => { cardId; goal = approach = acceptance = reason = rationale = summary = files = verification = risk = retry = addName = ''; kind = 'needs_input'; reviewer = ''; passed = []; contractFor = ''; });
+  // Start the contract editor from the recorded contract once per card.
+  $effect(() => { if (events && contractFor !== card.id) { contractDraft = [...(contract?.checks ?? [])]; contractFor = card.id; } });
+
+  const preview = $derived(nextBlock(kind, reason.trim(), history));
+  const target = $derived(unblockTarget(block?.sourcePhase, openParents.length));
+  const required = $derived(contract?.checks ?? []);
+  const missing = $derived(missingChecks(required, passed));
+  const contractOpts = $derived([...new Set([...contractDraft, ...required, ...recorded.map(c => c.name)])].map(n => ({value: n, label: n, sub: required.includes(n) ? 'in the contract' : recorded.some(c => c.name === n) ? 'recorded on this card' : 'new name'})));
+  const dupAdd = $derived(!!addName.trim() && contractDraft.includes(addName.trim()));
+  function addCheck() { const n = addName.trim(); if (n && !n.includes(',') && !contractDraft.includes(n)) { contractDraft = [...contractDraft, n]; addName = ''; } }
+  const label = a => ({specify: 'Specify', block: 'Block', unblock: 'Unblock', changes: 'Request changes', reopen: 'Reopen review', complete: 'Complete', archive: 'Archive', promote: 'Promote', ready: 'Ready', pause: 'Pause', resume: 'Resume', review: 'Request review', cancel: 'Cancel'}[a] ?? a);
+
+  const specify = () => workflow('specify', {goal: goal.trim(), approach: approach.trim(), acceptance: acceptance.trim()}, r => `Specified. The card is now ${r.status}.`);
+  const doBlock = () => workflow('block', {kind, reason: reason.trim()}, r => `Block recorded (${kind}). The card is now ${r.status}.`);
+  // The block record is read from events, which refresh after the action: capture the source phase first.
+  const unblock = () => { const src = block?.sourcePhase; return workflow('unblock', {}, r => `Unblocked. The controller restored the card to ${r.status}${src ? ` (source phase ${src})` : ''}.`); };
+  const changes = () => workflow('changes', {reviewer, rationale: rationale.trim()}, r => `Changes requested by ${reviewer}. The card is now ${r.status}.`);
+  const reopen = () => workflow('reopen-review', {}, r => `Review reopened. The card is ${r.status}.`);
+  const archive = () => workflow('archive', {}, r => `Archived. The card is now ${r.status}.`);
+  const complete = () => workflow('complete', {summary: summary.trim(), metadata: completionMetadata({changedFiles: files, verification, residualRisk: risk, retryNotes: retry, checksPassed: passed})}, r => `Completed. The card is now ${r.status}.`);
+  const saveContract = () => workflow('contract', {checks: [...contractDraft]}, () => `Completion contract set: ${contractDraft.length} required ${contractDraft.length === 1 ? 'check' : 'checks'}.`);
+</script>
+
+<div class="stack">
+  <section class="stack tight" aria-label="Phase">
+    <div class="cluster"><StatusMark status={card.status} /><span class="muted small">Actions the controller accepts from this phase:</span>
+      {#each actions as a (a)}<span class="badge plain">{label(a)}</span>{:else}<span class="faint small">none{card.status === 'archived' ? ' (archived is final)' : ''}</span>{/each}</div>
+    <p class="hint">Lifecycle: triage, todo, ready, running, then review, blocked or done, then archived. Canceled is the operator's stop. The controller enforces every transition.</p>
+  </section>
+
+  <section class="stack tight" aria-label="Block state">
+    <h3>Block</h3>
+    {#if !events}<p class="hint err">Card events could not be read, so block details are unknown.</p>
+    {:else if block}
+      <dl class="kv">
+        <dt>Kind</dt><dd><span class="badge" data-tone="bad"><span class="shape" aria-hidden="true"></span>{block.kind}</span></dd>
+        <dt>Reason</dt><dd class="pre-wrap">{block.reason}</dd>
+        <dt>Recurrence</dt><dd>{block.count} of {BLOCK_RECURRENCE_LIMIT} {block.count >= BLOCK_RECURRENCE_LIMIT ? '(limit reached)' : '(limit sends the card to triage)'}</dd>
+        <dt>Source phase</dt><dd>{block.sourcePhase ?? 'not reported'}</dd>
+        <dt>Since</dt><dd><time datetime={block.at}>{relTime(block.at, ui.now)}</time></dd>
+      </dl>
+    {:else if card.status === 'triage' && history.at(-1)?.toTriage}<p class="note warn">This card returned to triage after block {history.at(-1).count} of {history.at(-1).kind} ("{history.at(-1).reason}"): the recurrence limit is {BLOCK_RECURRENCE_LIMIT}. Specify it again to continue.</p>
+    {:else}<p class="hint">{card.status === 'todo' && openParents.length ? `Waiting on ${openParents.length} open ${openParents.length === 1 ? 'parent' : 'parents'}, not blocked. It is promoted when they close.` : 'No active block.'}</p>{/if}
+    {#if history.length}
+      <details class="disclosure"><summary>Block history <span class="count">{history.length}</span></summary>
+        <div class="dbody"><ul class="plain">{#each [...history].reverse() as h (h.seq)}
+          <li class="ev"><code>{h.kind}</code><span class="grow truncate" title={h.reason}>{h.reason}</span><span class="faint xs">count {h.count}{h.sourcePhase ? `, from ${h.sourcePhase}` : ''}{h.toTriage ? ', sent to triage' : ''}</span></li>{/each}</ul>
+          <p class="hint">Read from the card's block events. The API has no separate block record endpoint.</p></div></details>
+    {/if}
+  </section>
+
+  {#if actions.includes('specify')}
+    <section class="stack tight" aria-label="Specify">
+      <h3>Specify this card</h3>
+      <p class="hint">Raw idea: {card.body || 'no description'}. Specifying records goal, approach and acceptance criteria and promotes the card to todo.</p>
+      <form class="form" onsubmit={e => { e.preventDefault(); specify(); }}>
+        <label class="field"><span>Goal</span><textarea rows="2" required bind:value={goal}></textarea></label>
+        <label class="field"><span>Approach</span><textarea rows="3" bind:value={approach}></textarea></label>
+        <label class="field"><span>Acceptance criteria</span><textarea rows="3" required bind:value={acceptance}></textarea></label>
+        <div><button class="btn primary" disabled={ui.busy || !goal.trim() || !acceptance.trim()}>Specify and promote to todo</button></div>
+      </form>
+      <p class="hint">The API stores the specification but serves back only the goal (in the card.specified event), so approach and acceptance cannot be shown again here.</p>
+    </section>
+  {/if}
+
+  {#if actions.includes('promote')}
+    <section class="stack tight" aria-label="Promote">
+      <h3>Promote to ready</h3>
+      {#if openParents.length}<p class="note warn">{openParents.length} open {openParents.length === 1 ? 'parent holds' : 'parents hold'} this card in todo. It is promoted automatically when they are done or archived, or when the last one is unlinked (Links tab).</p>
+      {:else}<p class="note info">No open parent. The controller promotes this card to ready at the next dispatch tick. There is no per-card promote endpoint.</p>
+        <div><button class="btn small" disabled={ui.busy} onclick={dispatchTick} title="Promotes eligible todo cards, then reserves ready cards for the project">Run dispatch tick</button> <span class="faint xs">Also reserves ready cards in this project.</span></div>{/if}
+    </section>
+  {/if}
+
+  {#if actions.includes('block')}
+    <section class="stack tight" aria-label="Block this card">
+      <h3>Block this card</h3>
+      <form class="form" onsubmit={e => { e.preventDefault(); doBlock(); }}>
+        <div class="field"><span>Kind</span>
+          <div class="seg scroll" role="group" aria-label="Block kind">{#each BLOCK_KINDS as k (k.id)}<button type="button" aria-pressed={kind === k.id} onclick={() => (kind = k.id)}>{k.label}</button>{/each}</div>
+          <p class="hint">{BLOCK_KINDS.find(k => k.id === kind).help}</p></div>
+        <label class="field"><span>Reason and rationale</span><textarea rows="3" required bind:value={reason}></textarea></label>
+        {#if reason.trim()}<p class="note" class:warn={preview.toTriage}>This would be block number {preview.count} for the same kind and reason.
+          {#if preview.toTriage}<b>The limit is {BLOCK_RECURRENCE_LIMIT}: the card goes to triage instead of blocked.</b>{:else if preview.count > 1}One more repeat reaches the limit.{:else}Repeating it {BLOCK_RECURRENCE_LIMIT - 1 > 1 ? 'again' : 'once'} sends the card to triage.{/if}</p>{/if}
+        <div><button class="btn danger" disabled={ui.busy || !reason.trim()}>Block card</button></div>
+      </form>
+    </section>
+  {/if}
+
+  {#if actions.includes('unblock')}
+    <section class="stack tight" aria-label="Unblock">
+      <h3>Unblock</h3>
+      <p class="note info">Expected result: <b>{target}</b>. {block?.sourcePhase ? `Source phase was ${block.sourcePhase}.` : 'The source phase is not reported by the events.'}
+        {openParents.length ? ` ${openParents.length} open ${openParents.length === 1 ? 'parent keeps' : 'parents keep'} a non-review card in todo.` : ''} The controller decides; the notice after the action shows the status it returned.</p>
+      <div><button class="btn primary" disabled={ui.busy} onclick={unblock}>Unblock</button></div>
+    </section>
+  {/if}
+
+  {#if actions.includes('changes') || actions.includes('reopen')}
+    <section class="stack tight" aria-label="Review">
+      <h3>Review</h3>
+      {#if actions.includes('changes')}
+        <form class="form" onsubmit={e => { e.preventDefault(); changes(); }}>
+          <Combo label="Reviewer" bind:value={reviewer} options={reviewers} empty="No reviewer can be offered." placeholder="Search reviewers" />
+          <label class="field"><span>Rationale</span><textarea rows="3" required bind:value={rationale}></textarea></label>
+          <p class="hint">Routes the card back to ready, or to todo while a parent is open. It does not use up a block recurrence.</p>
+          <div><button class="btn" disabled={ui.busy || !reviewer || !rationale.trim()}>Request changes</button></div>
+        </form>
+      {/if}
+      {#if actions.includes('reopen')}
+        <div class="cluster"><button class="btn small" disabled={ui.busy} onclick={reopen} title="The controller accepts this only while the card is in review">Reopen review</button>
+          <span class="faint xs">Records review.reopened. The controller accepts it only while the card is in review.</span></div>
+      {/if}
+    </section>
+  {/if}
+
+  {#if actions.includes('complete')}
+    <section class="stack tight" aria-label="Complete">
+      <h3>Complete this card</h3>
+      <form class="form" onsubmit={e => { e.preventDefault(); complete(); }}>
+        <label class="field"><span>Summary (handoff for dependent cards)</span><textarea rows="3" required bind:value={summary}></textarea></label>
+        <label class="field"><span>Changed files (one per line)</span><textarea rows="2" bind:value={files}></textarea></label>
+        <label class="field"><span>Verification</span><textarea rows="2" bind:value={verification}></textarea></label>
+        <label class="field"><span>Residual risk</span><input bind:value={risk}></label>
+        <label class="field"><span>Retry notes</span><input bind:value={retry}></label>
+        <Combo multiple label="Checks passed (recorded as passed on this card)" bind:values={passed} options={passedNames.map(n => ({value: n, label: n, sub: 'recorded passed'}))} loading={!checks && !events}
+          empty="No check is recorded as passed on this card, so none can be claimed. A missing check is not_run." placeholder="Search recorded checks"
+          hint="Only checks with a recorded pass can be listed. The controller compares this list with the contract." />
+        {#if required.length}<p class="note" class:warn={missing.length}>{#if missing.length}<b>Contract requires {missing.length} more: {missing.join(', ')}.</b> Those are not_run or not selected. The controller will refuse completion; you may still submit to see its answer.{:else}Every required check is listed.{/if}</p>{/if}
+        <div><button class="btn primary" disabled={ui.busy || !summary.trim()}>Complete card</button></div>
+      </form>
+    </section>
+  {/if}
+
+  {#if actions.includes('archive')}
+    <section class="stack tight" aria-label="Archive">
+      <h3>Archive</h3>
+      <p class="hint">Archive is the recoverable close. An archived card satisfies its children's dependencies. The API has no unarchive.</p>
+      <div><ConfirmButton label="Archive card" confirmLabel="Confirm archive" danger={false} disabled={ui.busy} onconfirm={archive} /></div>
+    </section>
+  {/if}
+
+  <section class="stack tight" aria-label="Contract editor">
+    <ContractPanel {events} {checks} compact />
+    <h4>Edit the contract</h4>
+    <form class="form" onsubmit={e => { e.preventDefault(); saveContract(); }}>
+      <Combo multiple label="Required checks" bind:values={contractDraft} options={contractOpts} empty="No check name is known yet. Add one by name below." placeholder="Search known checks"
+        hint="Choose from checks recorded on this card or in the contract, or add a new check by name." />
+      <div class="inline-form"><label class="field"><span>New check name</span><input bind:value={addName} autocomplete="off" aria-describedby="chk-h"></label>
+        <button type="button" class="btn small" disabled={!addName.trim() || addName.includes(',') || dupAdd} onclick={addCheck}>Add check</button></div>
+      <p id="chk-h" class="hint" class:bad-t={dupAdd || addName.includes(',')}>{dupAdd ? 'That check is already listed.' : addName.includes(',') ? 'A check name cannot contain a comma.' : 'A check is a name, not an id. Saving replaces the whole contract.'}</p>
+      <div><button class="btn" disabled={ui.busy}>Save contract</button></div>
+    </form>
+  </section>
+</div>

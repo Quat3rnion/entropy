@@ -7,10 +7,16 @@
   import {api, enc} from '../lib/api.js';
   import {checkState} from '../lib/checks.js';
   import Receipts from './Receipts.svelte';
+  import WorkflowTab from './WorkflowTab.svelte';
+  import LinksTab from './LinksTab.svelte';
+  import ContractPanel from './ContractPanel.svelte';
   import {shortId, relTime, clock, redactText} from '../lib/format.js';
 
-  const ACTIONS = {draft: ['ready'], ready: ['pause'], running: ['review', 'pause'], paused: ['resume'], blocked: ['resume'], review: ['done']};
-  const CANCELLABLE = new Set(['draft', 'ready', 'running', 'paused', 'blocked']);
+  // Quick transitions only. Typed operations (specify, block, unblock, changes, complete, archive, contract) are in the Workflow tab.
+  // Cancel is accepted from ready and running; the controller refuses it elsewhere.
+  const QUICK = {draft: ['ready'], ready: ['pause'], running: ['review', 'pause'], paused: ['resume']};
+  const CANCELLABLE = new Set(['ready', 'running']);
+  const NEEDS_WORKFLOW = new Set(['triage', 'todo', 'blocked', 'review', 'done', 'canceled']);
   const label = a => a[0].toUpperCase() + a.slice(1);
 
   const d = $derived(ui.detail);
@@ -21,9 +27,9 @@
   const checks = $derived(d?.checks ? d.checks.map(c => ({...c, state: checkState(c)})) : null);
   const failed = $derived(checks?.filter(c => c.state === 'failed').length ?? 0);
   const tabs = $derived([
-    {id: 'overview', label: 'Overview'}, {id: 'workspace', label: 'Workspace'},
+    {id: 'overview', label: 'Overview'}, {id: 'workflow', label: 'Workflow'}, {id: 'links', label: 'Links', count: card ? (card.dependencies.length + all.filter(c => c.dependencies.includes(card.id)).length) : undefined}, {id: 'workspace', label: 'Workspace'},
     {id: 'patch', label: 'Patch', count: d?.patch?.length}, {id: 'checks', label: 'Checks', count: checks ? checks.length : undefined},
-    {id: 'activity', label: 'Activity', count: d?.events?.length}, {id: 'delegation', label: 'Delegation'},
+    {id: 'activity', label: 'Activity', count: d?.events?.length},
     {id: 'publish', label: 'Publish'}, {id: 'knowledge', label: 'Knowledge'}
   ]);
 
@@ -57,7 +63,8 @@
         <h2 id="insp-title" style="font-size:var(--fs-lg)">{card.title}</h2>
         <div class="cluster">
           <StatusMark status={card.status} />
-          {#each ACTIONS[card.status] ?? [] as a (a)}<button class="btn" class:primary={a === ACTIONS[card.status][0]} disabled={ui.busy} onclick={() => cardAction(a)}>{label(a)}</button>{/each}
+          {#each QUICK[card.status] ?? [] as a (a)}<button class="btn" class:primary={a === QUICK[card.status][0]} disabled={ui.busy} onclick={() => cardAction(a)}>{label(a)}</button>{/each}
+          {#if NEEDS_WORKFLOW.has(card.status)}<button class="btn primary" onclick={() => (ui.tab = 'workflow')}>Workflow actions</button>{/if}
           {#if CANCELLABLE.has(card.status)}<ConfirmButton label="Cancel card" confirmLabel="Confirm cancel" disabled={ui.busy} onconfirm={() => cardAction('cancel')} />{/if}
         </div>
       {:else}<h2 id="insp-title">{d ? 'Card unavailable' : 'Loading card...'}</h2>{/if}
@@ -125,7 +132,7 @@
             <p><code class="state not_run">not_run</code></p>
             <p class="hint">No check has been recorded for this card. A missing check is never treated as passed.</p>
           {:else}
-            <p class="muted">{checks.length} recorded | {checks.length - failed} passed | {failed} failed</p>
+            <p class="muted">{checks.length} recorded | {checks.filter(c => c.state === 'passed').length} passed | {failed} failed{checks.some(c => c.state === 'not_run') ? ` | ${checks.filter(c => c.state === 'not_run').length} not_run` : ''}</p>
             <ul class="plain">
               {#each checks as c, i (i)}
                 <li class="ev"><span class="grow">{c.name}</span><code class="state {c.state}">{c.state}</code>
@@ -133,21 +140,21 @@
               {/each}
             </ul>
           {/if}
+          <ContractPanel events={d.events} checks={d.checks} />
         {:else if ui.tab === 'activity'}
           {#if !d.events}<p class="hint err">Events unavailable.</p>{:else}<EventGroups events={d.events} />{/if}
-        {:else if ui.tab === 'delegation'}
-          <h3>Depends on</h3>
-          {#each card.dependencies as id (id)}<button class="link block" onclick={() => selectCard(id)}>{title(id)}</button>{:else}<p class="hint">No dependencies.</p>{/each}
-          <h3>Dependent work</h3>
-          {#each dependents as c (c.id)}<button class="link block" onclick={() => selectCard(c.id)}>{c.title}</button>{:else}<p class="hint">No cards depend on this card.</p>{/each}
-          <p class="hint">Dependency links describe prerequisites. The controller exposes no delegation or accepted-contract endpoint yet, so child assignments and contract versions are not shown here.</p>
+        {:else if ui.tab === 'workflow'}
+          <WorkflowTab {card} events={d.events} checks={d.checks} />
+        {:else if ui.tab === 'links'}
+          <LinksTab {card} />
         {:else if ui.tab === 'publish'}
           <dl class="kv">
             <dt>Policy</dt><dd><code>{ui.settings?.policy ?? 'Unavailable'}</code></dd>
             <dt>Enforced by</dt><dd>{ui.settings?.enforced_by ?? 'Unavailable'}</dd>
             <dt>Evidence</dt>
-            <dd>{#if !checks}unavailable{:else if !checks.length}<code class="state not_run">not_run</code>{:else if failed}<code class="state failed">failed</code> ({failed} of {checks.length}){:else}<code class="state passed">passed</code> ({checks.length} recorded){/if}</dd>
+            <dd>{#if !checks}unavailable{:else if !checks.length}<code class="state not_run">not_run</code>{:else if failed}<code class="state failed">failed</code> ({failed} of {checks.length}){:else if checks.some(c => c.state !== 'passed')}<code class="state not_run">not_run</code> ({checks.filter(c => c.state !== 'passed').length} of {checks.length} not passed){:else}<code class="state passed">passed</code> ({checks.length} recorded){/if}</dd>
           </dl>
+          <ContractPanel events={d.events} checks={d.checks} compact />
           <p class="hint">The policy is read-only here and enforced by the controller. The API does not expose the publication target, candidate revision or required-check list, so this tab cannot claim a card is ready to publish.</p>
           <p class="note info">Effect records (idempotency keys) cannot be looked up here. The controller has no endpoint that lists them and the keys are opaque hashes, so there is nothing to choose from. They are not typed in by hand.</p>
         {:else if ui.tab === 'knowledge'}

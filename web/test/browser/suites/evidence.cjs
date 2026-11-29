@@ -4,7 +4,7 @@ const panel = t => t.page.getByRole('complementary', {name: 'Card inspector'});
 const tab = (t, name) => t.page.getByRole('tablist', {name: 'Card detail'}).getByRole('tab', {name});
 
 async function cardWithChecks(data, want) {
-  for (const c of data.cards) { const rows = await getJson(`${BASE}api/checks/${encodeURIComponent(c.id)}`).catch(() => null); if (rows && (want ? rows.length : !rows.length)) return {card: c, rows}; }
+  for (const c of data.cards.filter(c => c.status !== 'archived')) { const rows = await getJson(`${BASE}api/checks/${encodeURIComponent(c.id)}`).catch(() => null); if (rows && (want ? rows.length : !rows.length)) return {card: c, rows}; }
   return null;
 }
 

@@ -31,7 +31,7 @@ module.exports = suite('ids', [
   {name: 'the card select and dependency select offer exactly the cards of the open project', needs: ['cards'], fn: async t => {
     await t.open(); await t.combo('Open a card').click(); let o = await t.page.locator('ul[role=listbox] > li[role=option]').allInnerTexts();
     assert.equal(o.length, t.data.cards.length); for (const c of t.data.cards) assert.ok(o.some(x => norm(x).startsWith(norm(c.title))), 'missing card ' + c.title);
-    await t.page.keyboard.press('Escape'); await t.page.locator('details.disclosure > summary').first().click();
+    await t.page.keyboard.press('Escape'); await t.page.locator('details.disclosure > summary').first().click(); await t.page.getByRole('group', {name: 'Start in'}).getByRole('button', {name: 'Draft'}).click();
     await t.combo('Depends on (cards in this project)').click(); o = await t.page.locator('ul[role=listbox] > li[role=option]').allInnerTexts(); assert.equal(o.length, t.data.cards.length);
     await t.page.keyboard.type('zzzz'); await t.page.keyboard.press('Enter'); assert.equal(await t.page.locator('.chip-sel').count(), 0, 'text that matched nothing became a dependency');
   }},

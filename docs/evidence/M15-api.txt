@@ -1,0 +1,10 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.10s
+     Running tests/m15_api.rs (/arboretum/entropy-m15-target/debug/deps/m15_api-6e406f7c64eaab46)
+
+running 2 tests
+test legacy_card_actions_still_work ... ok
+test typed_workflow_actions_are_reachable ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+

@@ -1,8 +1,11 @@
 // Pure helpers. Nothing here touches the network or the DOM.
 
-export const STATUSES = ['draft', 'ready', 'running', 'paused', 'blocked', 'review', 'done', 'canceled'];
+export const STATUSES = ['triage', 'todo', 'draft', 'ready', 'running', 'paused', 'blocked', 'review', 'done', 'canceled', 'archived'];
 
 export const STATUS_HELP = {
+  triage: 'Triage: a raw idea or a card sent back after repeated blocks. Specify it to promote it to todo.',
+  todo: 'Todo: specified, but waiting on an open parent card or for the dispatcher to promote it to ready.',
+  archived: 'Archived: closed and kept for the record. It satisfies dependencies and takes no further action.',
   draft: 'Draft: the card is not yet released for dispatch.',
   ready: 'Ready: eligible for dispatch when its dependencies are done and capacity allows.',
   running: 'Running: a worker attempt holds this card.',
@@ -75,6 +78,8 @@ export const PRIORITY_FILTERS = [
 export function filterCards(cards, f, meta = {}) {
   const q = (f.search || '').trim().toLowerCase();
   return cards.filter(c => {
+    // Archived cards are reachable (toggle or an explicit status filter) but not in the default view.
+    if (c.status === 'archived' && !f.showArchived && !f.status?.includes('archived')) return false;
     if (f.status?.length && !f.status.includes(c.status)) return false;
     if (f.priority === 'high' && !(c.priority > 0)) return false;
     if (f.priority === 'normal' && c.priority !== 0) return false;
@@ -259,7 +264,13 @@ export function splitInjections(list) {
 // ---- Active jobs for the strip. Only real controller state. ----
 export function activeJobs({cards = [], sessions = [], runs = []} = {}) {
   const byCard = new Map();
-  for (const r of runs) if (r && r.state !== 'terminated' && !r.terminal) byCard.set(r.card_id, r);
+  // A run that is still open on a card that is no longer running (done, archived, canceled, back in ready or review) is stale, not an active job.
+  for (const r of runs) {
+    if (!r || r.state === 'terminated' || r.terminal) continue;
+    const owner = cards.find(c => c.id === r.card_id);
+    if (owner && owner.status !== 'running') continue;
+    byCard.set(r.card_id, r);
+  }
   const jobs = [];
   const running = cards.filter(c => c.status === 'running');
   for (const c of running) {
@@ -388,3 +399,134 @@ export function recipientOptions({agents = [], global = null, runs = [], session
   for (const s of sessions) add(s.agent, 'session agent');
   return [...seen.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([name, why]) => ({value: name, label: name, sub: [...new Set(why)].join(', ')}));
 }
+
+
+// ---- Kanban workflow (Hermes style). Everything here is derived from API responses. ----
+// A parent satisfies a dependency only when it is done or archived. A missing parent is open, as in the controller.
+export const closesDependency = status => status === 'done' || status === 'archived';
+
+// Actions the controller accepts per status, mirroring board.rs `transition` and the typed operations.
+// The controller stays the authority: a refused action shows its error.
+export const STATUS_ACTIONS = {
+  triage: ['specify'],
+  todo: ['block', 'promote'],
+  draft: ['ready'],
+  ready: ['pause', 'block', 'cancel'],
+  running: ['review', 'complete', 'pause', 'block', 'cancel'],
+  paused: ['resume', 'block'],
+  blocked: ['unblock', 'archive'],
+  review: ['changes', 'reopen', 'complete', 'block'],
+  done: ['archive'],
+  canceled: ['archive'],
+  archived: []
+};
+export function statusActions(status, {blocked = false} = {}) {
+  const list = [...(STATUS_ACTIONS[status] ?? [])];
+  if (status === 'todo' && blocked) { list.splice(list.indexOf('block'), 1); list.unshift('unblock'); }
+  return list;
+}
+
+const parseJson = text => { try { const v = JSON.parse(text); return v && typeof v === 'object' ? v : null; } catch { return null; } };
+const BLOCK_EVENTS = new Set(['card.blocked', 'dependency_wait', 'block.recurrence_triage']);
+const CLEARING = new Set(['card.unblocked', 'card.promoted', 'card.resumed', 'card.done', 'card.archived']);
+const bySeq = events => [...(events ?? [])].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+
+// Block records are not served by a read endpoint. The controller writes the full record into the
+// event detail (kind, reason, count, source_phase), so the history is read from the card events.
+export function blockHistory(events) {
+  const out = [];
+  for (const e of bySeq(events)) {
+    if (e.kind === 'card.done') { out.length = 0; continue; } // completion resets the recurrence counter
+    if (!BLOCK_EVENTS.has(e.kind)) continue;
+    const p = parseJson(e.detail);
+    if (!p || typeof p.kind !== 'string' || typeof p.reason !== 'string') continue; // link waits carry a plain parent id
+    out.push({seq: e.seq, at: e.at, event: e.kind, kind: p.kind, reason: p.reason, count: Number(p.count) || 0, sourcePhase: p.source_phase ?? null, toTriage: e.kind === 'block.recurrence_triage'});
+  }
+  return out;
+}
+
+// The block that is in force now, or null. A block that sent the card to triage is not active.
+export function activeBlock(events, status) {
+  if (status !== 'blocked' && status !== 'todo') return null;
+  let last = null;
+  for (const e of bySeq(events)) {
+    if (CLEARING.has(e.kind)) last = null;
+    else if (BLOCK_EVENTS.has(e.kind)) {
+      const p = parseJson(e.detail);
+      last = p && typeof p.kind === 'string' && typeof p.reason === 'string' && e.kind !== 'block.recurrence_triage'
+        ? {seq: e.seq, at: e.at, event: e.kind, kind: p.kind, reason: p.reason, count: Number(p.count) || 0, sourcePhase: p.source_phase ?? null} : null;
+    }
+  }
+  return last;
+}
+
+export const BLOCK_RECURRENCE_LIMIT = 2;
+// The count a new block would get: same kind and reason as an earlier block adds one. At the limit the card returns to triage.
+export function nextBlock(kind, reason, history) {
+  const prior = [...history].reverse().find(h => h.kind === kind && h.reason === reason);
+  const count = (prior?.count ?? 0) + 1;
+  return {count, toTriage: count >= BLOCK_RECURRENCE_LIMIT};
+}
+
+// Phase an unblock restores: review for review-origin work, todo while a parent is open, otherwise ready.
+export const unblockTarget = (sourcePhase, openParentCount) => (sourcePhase === 'review' ? 'review' : openParentCount > 0 ? 'todo' : 'ready');
+
+export const BLOCK_KINDS = [
+  {id: 'needs_input', label: 'Needs input', help: 'A person has to answer or decide. The card moves to blocked.'},
+  {id: 'capability', label: 'Capability', help: 'The agent lacks a tool, permission or access. The card moves to blocked.'},
+  {id: 'transient', label: 'Transient', help: 'A temporary fault such as an outage or a rate limit. The card moves to blocked.'},
+  {id: 'dependency', label: 'Dependency', help: 'Waits for another card. With an open parent the card waits in todo and resumes when the parent completes; without one it is stored as needs_input.'}
+];
+
+// Completion contract: the required check names come from the latest completion.contract_set event.
+export function contractFrom(events) {
+  let found = null;
+  for (const e of bySeq(events)) {
+    if (e.kind !== 'completion.contract_set') continue;
+    const v = (() => { try { return JSON.parse(e.detail); } catch { return null; } })();
+    if (Array.isArray(v) && v.every(x => typeof x === 'string')) found = {checks: v, at: e.at, seq: e.seq};
+  }
+  return found;
+}
+
+// One row per required check. A check that is not recorded is not_run, never passed.
+export function contractRows(required, checks, checkState) {
+  const rows = (checks ?? []);
+  const named = n => [...rows].reverse().find(r => r.name === n);
+  const req = (required ?? []).map(name => { const r = named(name); return {name, state: r ? checkState(r) : 'not_run', recorded: !!r, row: r ?? null}; });
+  const extra = rows.filter(r => !(required ?? []).includes(r.name)).map(r => ({name: r.name, state: checkState(r), recorded: true, row: r}));
+  return {required: req, extra};
+}
+
+// Edges. `cards` is the loaded GET /api/projects/:id/cards list.
+export const parentsOf = (card, cards) => (card?.dependencies ?? []).map(id => cards.find(c => c.id === id) ?? {id, missing: true, title: '', status: 'unknown'});
+export const childrenOf = (card, cards) => (card ? cards.filter(c => c.dependencies?.includes(card.id)) : []);
+export const openParentsOf = (card, cards) => parentsOf(card, cards).filter(p => p.missing || !closesDependency(p.status));
+function walk(startIds, next) { const seen = new Set(), todo = [...startIds]; while (todo.length) { const id = todo.pop(); if (seen.has(id)) continue; seen.add(id); todo.push(...next(id)); } return seen; }
+export const descendantsOf = (id, cards) => walk(cards.filter(c => c.dependencies?.includes(id)).map(c => c.id), x => cards.filter(c => c.dependencies?.includes(x)).map(c => c.id));
+export const ancestorsOf = (id, cards) => walk(cards.find(c => c.id === id)?.dependencies ?? [], x => cards.find(c => c.id === x)?.dependencies ?? []);
+// Cards that can become a parent of `card` without a cycle. A running child cannot take a new edge.
+export function parentChoices(card, cards) {
+  if (!card || card.status === 'running') return [];
+  const skip = new Set([card.id, ...(card.dependencies ?? []), ...descendantsOf(card.id, cards)]);
+  return cards.filter(c => !skip.has(c.id));
+}
+// Cards that can become a child of `card`. Running cards cannot be linked and ancestors would close a cycle.
+export function childChoices(card, cards) {
+  if (!card) return [];
+  const skip = new Set([card.id, ...childrenOf(card, cards).map(c => c.id), ...ancestorsOf(card.id, cards)]);
+  return cards.filter(c => !skip.has(c.id) && c.status !== 'running');
+}
+
+// Completion metadata as the controller reads it. `checks_passed` is the only key it enforces.
+export function completionMetadata({changedFiles = '', verification = '', residualRisk = '', retryNotes = '', checksPassed = []} = {}) {
+  const m = {};
+  const files = String(changedFiles).split('\n').map(x => x.trim()).filter(Boolean);
+  if (files.length) m.changed_files = files;
+  if (String(verification).trim()) m.verification = String(verification).trim();
+  if (String(residualRisk).trim()) m.residual_risk = String(residualRisk).trim();
+  if (String(retryNotes).trim()) m.retry_notes = String(retryNotes).trim();
+  m.checks_passed = [...checksPassed];
+  return m;
+}
+export const missingChecks = (required, passed) => (required ?? []).filter(c => !(passed ?? []).includes(c));

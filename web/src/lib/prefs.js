@@ -4,7 +4,7 @@ export const VIEWS = ['board', 'queue', 'activity', 'knowledge', 'sessions', 'se
 
 export const DEFAULTS = {
   project: '', view: 'board', theme: 'dark', density: 'compact', grouped: true,
-  recents: [], pinned: [], archived: [], filters: {status: [], owner: 'all', priority: 'all', search: ''}
+  recents: [], pinned: [], archived: [], filters: {status: [], owner: 'all', priority: 'all', search: '', showArchived: false}
 };
 
 const str = (v, d) => (typeof v === 'string' ? v : d);
@@ -27,7 +27,8 @@ export function sanitize(raw) {
       status: Array.isArray(f.status) ? f.status.filter(s => typeof s === 'string') : [],
       owner: str(f.owner, 'all'),
       priority: ['all', 'high', 'normal', 'low'].includes(f.priority) ? f.priority : 'all',
-      search: str(f.search, '')
+      search: str(f.search, ''),
+      showArchived: f.showArchived === true
     }
   };
 }

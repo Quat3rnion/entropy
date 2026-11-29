@@ -1,0 +1,41 @@
+<script>
+  // Completion contract and its evidence. Required checks come from the card's completion.contract_set events
+  // (the API has no read endpoint for the contract). Recorded checks come from GET /api/checks/:id.
+  import StatusMark from './StatusMark.svelte';
+  import {contractFrom, contractRows, relTime} from '../lib/format.js';
+  import {checkState} from '../lib/checks.js';
+  import {ui} from '../lib/store.svelte.js';
+  let {events, checks, compact = false} = $props();
+  const contract = $derived(events ? contractFrom(events) : null);
+  const rows = $derived(contractRows(contract?.checks ?? [], checks ?? [], checkState));
+  const notRun = $derived(rows.required.filter(r => r.state === 'not_run').length);
+  const notPassed = $derived(rows.required.filter(r => r.state !== 'passed').length);
+</script>
+
+<section class="stack tight" aria-label="Completion contract">
+  <h3>Completion contract</h3>
+  {#if !events}<p class="hint err">The card events could not be read, so the contract is unknown. This is not the same as no contract.</p>
+  {:else if !contract}
+    <p class="hint">No completion contract is recorded for this card, so completion does not require named checks.{compact ? '' : ' The API has no read endpoint for the contract; it is read from the card events.'}</p>
+  {:else}
+    <p class="muted small">{contract.checks.length} required {contract.checks.length === 1 ? 'check' : 'checks'}, set {relTime(contract.at, ui.now)}.
+      {#if !checks}<b class="warn-t">Recorded checks could not be read, so the state of each required check is unknown.</b>
+      {:else if notPassed}<b class="warn-t">{notPassed} not passed ({notRun} not_run).</b> The controller refuses completion until every required check is passed.
+      {:else}<span class="ok-t">Every required check has a recorded pass.</span>{/if}</p>
+    {#if !contract.checks.length}<p class="hint">The contract lists no checks.</p>
+    {:else}
+      <ul class="plain" aria-label="Required checks">
+        {#each rows.required as r (r.name)}
+          <li class="ev"><span class="grow">{r.name}</span>
+            {#if checks}<code class="state {r.state}">{r.state}</code>{:else}<code class="state unknown">unknown</code>{/if}
+            <span class="faint xs">{r.recorded ? `rev ${(r.row.revision ?? '').toString().replace(/^.*-/, '').slice(0, 8)} | ${relTime(r.row.recorded_at, ui.now)}` : 'no record'}</span></li>
+        {/each}
+      </ul>
+    {/if}
+    <p class="hint">A missing check is <code class="state not_run">not_run</code>, never passed.</p>
+  {/if}
+  {#if checks && contract && rows.extra.length}
+    <h4>Other recorded checks (not in the contract)</h4>
+    <ul class="plain">{#each rows.extra as r (r.name)}<li class="ev"><span class="grow">{r.name}</span><code class="state {r.state}">{r.state}</code></li>{/each}</ul>
+  {/if}
+</section>

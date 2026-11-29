@@ -182,14 +182,22 @@ input[type='checkbox'], input[type='radio'] { width: 16px; height: 16px; margin:
 [data-status='review'] { --tone: var(--review); }
 [data-status='done'], [data-session='completed'] { --tone: var(--ok); }
 [data-status='canceled'] { --tone: var(--muted); }
+[data-status='triage'] { --tone: var(--warn); }
+[data-status='todo'] { --tone: var(--info); }
+[data-status='archived'] { --tone: var(--muted); }
 [data-tone='ok'] { --tone: var(--ok); } [data-tone='warn'] { --tone: var(--warn); } [data-tone='bad'] { --tone: var(--bad); }
 [data-tone='info'] { --tone: var(--info); } [data-tone='unknown'], [data-tone='muted'] { --tone: var(--muted); } [data-tone='accent'] { --tone: var(--accent); }
 
 .shape { display: inline-block; width: 9px; height: 9px; flex: none; background: var(--tone, var(--muted)); border-radius: 50%; }
-[data-status='draft'] .shape, [data-session='stopped'] .shape, [data-status='canceled'] .shape, [data-tone='unknown'] .shape { background: transparent; border: 2px solid var(--tone); }
+[data-status='draft'] .shape, [data-session='stopped'] .shape, [data-status='canceled'] .shape, [data-status='archived'] .shape, [data-status='todo'] .shape, [data-status='triage'] .shape, [data-tone='unknown'] .shape { background: transparent; border: 2px solid var(--tone); }
 [data-status='paused'] .shape, [data-session='waiting'] .shape, [data-tone='warn'] .shape { border-radius: 0; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
 [data-status='blocked'] .shape, [data-session='failed'] .shape, [data-tone='bad'] .shape { border-radius: 1px; transform: rotate(45deg) scale(0.85); }
 [data-status='review'] .shape { border-radius: 2px; }
+[data-status='triage'] .shape { border-style: dashed; }
+[data-status='todo'] .shape { border-radius: 2px; }
+[data-status='archived'] .shape { border-style: dotted; }
+table.data tbody tr.secondary, .rows > li.secondary { opacity: 0.62; }
+table.data tbody tr.secondary:hover { opacity: 0.9; }
 [data-status='running'] .shape, [data-session='running'] .shape { box-shadow: 0 0 0 0 var(--tone); animation: pulse 2s var(--ease) infinite; }
 @keyframes pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--tone) 60%, transparent); } 70%, 100% { box-shadow: 0 0 0 6px transparent; } }
 .badge { display: inline-flex; align-items: center; gap: 6px; padding: 1px 8px; border-radius: var(--r-pill); font-size: var(--fs-xs); font-weight: 600; white-space: nowrap; color: var(--text); border: 1px solid color-mix(in srgb, var(--tone, var(--muted)) 55%, var(--line)); background: color-mix(in srgb, var(--tone, var(--muted)) 13%, transparent); cursor: default; }

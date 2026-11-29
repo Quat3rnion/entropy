@@ -219,10 +219,35 @@ export const createCard = fields => submit(async () => {
   await refreshBoard(); selectCard(r.id);
 }, 'Card created.');
 
+const selectedTitle = () => ui.detail?.card?.title ?? cards().find(c => c.id === ui.selected)?.title ?? shortId(ui.selected);
+const reload = () => Promise.all([refreshBoard(), refreshDetail(), refreshCardList()]);
+
 export const cardAction = action => submit(async () => {
-  await post(`/cards/${enc(ui.selected)}/${action}`);
-  await Promise.all([refreshBoard(), refreshDetail()]);
-}, `Card ${action} requested.`, ui.detail?.card?.title ?? cards().find(c => c.id === ui.selected)?.title ?? shortId(ui.selected));
+  const r = await post(`/cards/${enc(ui.selected)}/${action}`);
+  await reload();
+  return r;
+}, r => `Card ${action} accepted. It is now ${r?.status ?? 'updated'}.`, selectedTitle());
+
+// Workflow operations on the selected card (specify, block, unblock, changes, reopen-review, archive, complete, contract).
+// The notice names the status the controller reports back, not the one the page expected.
+export const workflow = (op, payload, message) => submit(async () => {
+  const r = await post(`/cards/${enc(ui.selected)}/${op}`, payload);
+  await reload();
+  return r;
+}, r => (typeof message === 'function' ? message(r) : message), selectedTitle());
+
+// Edge parent -> child. The link and unlink endpoints live on the parent.
+export const linkEdge = (parentId, childId, label) => submit(async () => {
+  await post(`/cards/${enc(parentId)}/link`, {child_id: childId}); await reload();
+}, `Linked: ${label}.`, selectedTitle());
+export const unlinkEdge = (parentId, childId, label) => submit(async () => {
+  await post(`/cards/${enc(parentId)}/unlink`, {child_id: childId}); await reload();
+}, `Unlinked: ${label}.`, selectedTitle());
+
+export const createTriage = fields => submit(async () => {
+  const r = await post('/cards/triage', {project_id: ui.project, title: fields.title.trim(), body: fields.body, priority: fields.priority});
+  await Promise.all([refreshBoard(), refreshCardList()]); selectCard(r.id);
+}, 'Card created in triage.');
 
 export const dispatchTick = () => submit(async () => {
   const r = await post('/tick', {project_id: ui.project});

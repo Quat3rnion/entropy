@@ -60,7 +60,8 @@ test('active jobs come only from running cards, open runs and live sessions', ()
     {id: 'r3', card_id: 'c2', worker: 'w3', state: 'active', terminal: null}];
   const sessions = [{id: 's1', goal: 'G', agent: 'a', status: 'waiting'}, {id: 's2', goal: 'H', agent: 'a', status: 'completed'}];
   const jobs = activeJobs({cards, runs, sessions});
-  assert.deepEqual(jobs.map(j => j.key), ['card-c1', 'card-c3', 'run-r3', 'ses-s1']);
+  assert.deepEqual(jobs.map(j => j.key), ['card-c1', 'card-c3', 'ses-s1']); // r3 belongs to a card that is only ready: a stale run
+  assert.deepEqual(activeJobs({cards: [], runs: [{id: 'r9', card_id: 'unknown-card', worker: 'w', state: 'active', terminal: null}]}).map(j => j.key), ['run-r9']);
   assert.equal(jobs[0].sub, 'worker w1'); assert.equal(jobs[1].sub, 'no run record');
   assert.deepEqual(activeJobs(), []);
 });

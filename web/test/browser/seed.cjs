@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Seed a SCRATCH controller through its public API. Never point this at a controller whose data you keep.
 //   SEED_API=http://127.0.0.1:18091/api node test/browser/seed.cjs
-// Creates one project with cards in several states (one running pair, one with no recorded check),
+// Creates one project with cards in every workflow state (triage, todo, ready, running, blocked, review, done, archived; a
+// completion contract with unrecorded checks),
 // two agents, two sessions with queued injections, a note, a plan with todos and a proposed second plan.
 const API = (process.env.SEED_API || 'http://127.0.0.1:18091/api').replace(/\/$/, '');
 const call = async (method, path, body) => {
@@ -23,6 +24,23 @@ const stamp = '2026-11-29T08:00:00Z';
   for (const c of [c1, c2, c3]) await call('POST', `/cards/${c}/ready`);
   await call('POST', '/tick', {project_id: P});
   await call('POST', `/cards/${c5}/ready`); await call('POST', '/tick', {project_id: P});
+  // Workflow states. Done after the last tick that matters, so nothing here is promoted or reserved unexpectedly.
+  await call('POST', `/cards/${c3}/review`); // running -> review
+  const d1 = await card('Write release notes', 'Summarize the scheduler changes.', 1);
+  await call('POST', `/cards/${d1}/ready`); await call('POST', '/tick', {project_id: P});
+  await call('POST', `/cards/${d1}/complete`, {summary: 'Release notes drafted.', metadata: {changed_files: ['docs/release.md'], checks_passed: []}}); // running -> done
+  const a1 = await card('Remove the legacy worktree flag', 'Obsolete after the fenced reserve.', -5);
+  await call('POST', `/cards/${a1}/ready`); await call('POST', '/tick', {project_id: P});
+  await call('POST', `/cards/${a1}/cancel`); await call('POST', `/cards/${a1}/archive`); // running -> canceled -> archived
+  await call('POST', '/cards/triage', {project_id: P, title: 'Idea: rate-limit the tick endpoint', body: 'Operators can overload the controller with repeated ticks.', priority: 4});
+  await call('POST', '/cards/triage', {project_id: P, title: 'Idea: show queue wait reason on every card', body: '', priority: 0});
+  const sp = (await call('POST', '/cards/triage', {project_id: P, title: 'Idea: document the four block kinds', body: 'Operators confuse needs_input and capability.', priority: 0})).id;
+  await call('POST', `/cards/${sp}/specify`, {goal: 'Document block kinds', approach: 'Add a table to the operator guide.', acceptance: 'Each kind has one example.'}); // triage -> todo, no parent
+  const w = await card('Wire the fenced reserve into the worker', 'Depends on the dispatcher fix.', 2);
+  await call('POST', `/cards/${w}/ready`); await call('POST', `/cards/${c1}/link`, {child_id: w}); // ready -> todo while c1 is open
+  const k = await card('Provision the release signing key', 'The release job needs a signing key.', 2);
+  await call('POST', `/cards/${k}/ready`); await call('POST', `/cards/${k}/block`, {kind: 'needs_input', reason: 'Need the signing key from the release owner'}); // ready -> blocked
+  await call('POST', `/cards/${c5}/contract`, {checks: ['unit-tests', 'lint']}); // required checks that are not recorded: not_run
   for (const a of ['reviewer', 'builder']) await call('POST', '/agents', {name: a, soul_md: `# ${a}`, system_prompt: `You are ${a}.`, model: '', tool_allow: [], scope: 'global'});
   const s1 = (await call('POST', '/sessions', {agent: 'worker', project: P, goal: 'Fix lease expiry race'})).id;
   await call('POST', '/sessions', {agent: 'reviewer', project: P, goal: 'Review scheduler evidence'});

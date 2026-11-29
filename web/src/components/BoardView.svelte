@@ -2,9 +2,9 @@
   import StatusMark from './StatusMark.svelte';
   import FilterBar from './FilterBar.svelte';
   import Combo from './Combo.svelte';
-  import {ui, cards, cardChoices, createCard, selectCard} from '../lib/store.svelte.js';
-  import {STATUSES, STATUS_HELP, filterCards, queueRows, relTime, cardOptions} from '../lib/format.js';
-  let title = $state(''), body = $state(''), priority = $state(0), deps = $state([]), open = $state(false), jump = $state('');
+  import {ui, cards, cardChoices, createCard, createTriage, selectCard} from '../lib/store.svelte.js';
+  import {STATUSES, STATUS_HELP, filterCards, queueRows, relTime, cardOptions, closesDependency} from '../lib/format.js';
+  let title = $state(''), body = $state(''), priority = $state(0), deps = $state([]), open = $state(false), jump = $state(''), start = $state('triage');
   const choices = $derived(cardOptions(cardChoices()));
   const all = $derived(cards());
   const byId = $derived(new Map(all.map(c => [c.id, c])));
@@ -15,7 +15,7 @@
   const sections = $derived(ui.grouped ? groups.map(g => ({key: g.status, status: g.status, rows: g.rows})) : [{key: 'flat', status: '', rows: flat}]);
   async function submit(e) {
     e.preventDefault();
-    const ok = await createCard({title, body, priority, dependencies: [...deps]});
+    const ok = start === 'triage' ? await createTriage({title, body, priority}) : await createCard({title, body, priority, dependencies: [...deps]});
     if (ok) { title = body = ''; deps = []; priority = 0; open = false; }
   }
   function nav(e) {
@@ -26,7 +26,7 @@
   }
   const owner = c => { const m = ui.meta[c.id]; return m?.owner === undefined ? (m ? 'unknown' : 'loading') : (m.owner || 'unclaimed'); };
   const attempts = c => { const m = ui.meta[c.id]; return m?.attempts === undefined ? (m ? 'unknown' : '...') : m.attempts; };
-  const openDeps = c => c.dependencies.filter(d => byId.get(d)?.status !== 'done' && byId.get(d)?.status !== 'canceled').length;
+  const openDeps = c => c.dependencies.filter(d => !closesDependency(byId.get(d)?.status)).length;
 </script>
 
 {#if !ui.project}
@@ -35,14 +35,19 @@
   {#if ui.boardErrors.length}<p class="note bad" role="alert">{ui.boardErrors.join(' | ')}</p>{/if}
 
   <details class="disclosure" bind:open>
-    <summary><b>New card</b><span class="faint small">New cards begin as draft. Mark one ready so a dispatch tick can reserve it.</span></summary>
+    <summary><b>New card</b><span class="faint small">Raw ideas start in triage. Specify one to promote it to todo; a draft is marked ready by hand.</span></summary>
     <div class="dbody">
       <form class="form" onsubmit={submit}>
+        <div class="field"><span>Start in</span>
+          <div class="seg" role="group" aria-label="Start in">
+            <button type="button" aria-pressed={start === 'triage'} onclick={() => (start = 'triage')}>Triage</button>
+            <button type="button" aria-pressed={start === 'draft'} onclick={() => (start = 'draft')}>Draft</button>
+          </div></div>
         <label class="field"><span>Title</span><input required bind:value={title}></label>
         <label class="field"><span>Description</span><textarea rows="3" bind:value={body}></textarea></label>
         <div class="split">
           <label class="field"><span>Priority</span><input required type="number" step="1" min="-2147483648" max="2147483647" bind:value={priority}></label>
-          <Combo multiple label="Depends on (cards in this project)" bind:values={deps} options={choices} loading={ui.cardList === null && !ui.cardsError} error={ui.cardsError} empty="This project has no cards yet, so there is nothing to depend on." placeholder="Search cards by title or id" />
+          {#if start === 'draft'}<Combo multiple label="Depends on (cards in this project)" bind:values={deps} options={choices} loading={ui.cardList === null && !ui.cardsError} error={ui.cardsError} empty="This project has no cards yet, so there is nothing to depend on." placeholder="Search cards by title or id" />{:else}<p class="hint">Parents are linked after the card is specified, from its Links tab. The triage endpoint takes no dependencies.</p>{/if}
         </div>
         <div><button class="btn primary" disabled={ui.busy || !title.trim()}>Create card</button></div>
       </form>
@@ -68,7 +73,7 @@
               <tbody>
                 {#if g.status}<tr class="grp"><th colspan="8" scope="colgroup"><span class="cluster"><span class="badge plain" data-status={g.status}><span class="shape" aria-hidden="true"></span>{g.status}</span><span class="count">{g.rows.length}</span><span class="faint small hide-s" style="font-weight:400;text-transform:none">{STATUS_HELP[g.status]}</span></span></th></tr>{/if}
                 {#each g.rows as c (c.id)}
-                  <tr aria-selected={ui.selected === c.id} onclick={() => selectCard(c.id)}>
+                  <tr aria-selected={ui.selected === c.id} class:secondary={c.status === 'archived'} onclick={() => selectCard(c.id)}>
                     <td data-label="Priority"><span class="prio" title="Priority {c.priority}" class:hi={c.priority > 0} class:lo={c.priority < 0}>P{c.priority > 0 ? '+' : ''}{c.priority}</span></td>
                     <td data-label="Card" class="wrap"><button class="cell-title" data-row aria-pressed={ui.selected === c.id} onclick={e => { e.stopPropagation(); selectCard(c.id); }}>{c.title}</button><span class="cell-sub mono">{c.id.replace(/^card-/, '').slice(0, 8)}</span></td>
                     <td data-label="Status"><StatusMark status={c.status} /></td>

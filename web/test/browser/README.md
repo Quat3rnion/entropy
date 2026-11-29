@@ -6,7 +6,8 @@ Run from `web/`.
 ```
 npm run test:browser                                   # BASE_URL, default http://127.0.0.1:18091/
 BASE_URL=http://192.168.50.87:8081/ npm run test:browser   # live host, read-only
-test/browser/scratch.sh                                # build, start a scratch controller, seed it, run, stop
+test/browser/scratch.sh                                # build, start a scratch controller, seed it, run (writes blocked), stop
+WITH_WRITES=1 test/browser/scratch.sh                  # then also run the WRITE tests (second pass, ALLOW_WRITES=1)
 ```
 
 ## Safety: writes are off by default
@@ -46,9 +47,20 @@ Tests that need data the controller does not have (running cards, sessions, runs
 one project) are reported as `SKIP` with the reason. They are not counted as passes. The live host
 has no sessions or runs, so populated session and run behaviour needs the scratch controller.
 
+## Workflow tests
+
+`suites/workflow.cjs` covers the kanban workflow UI (triage, todo, archived lanes; specify, block, unblock, request changes,
+reopen review, complete, archive, contract, links). The read-only tests render the states the seed creates (`seed.cjs` makes a
+card in every state). The tests named `WRITE ...` create their own cards through the API and need `ALLOW_WRITES=1`; they are
+skipped otherwise, and `scratch.sh` runs them in a second pass only when `WITH_WRITES=1`. Never run them against a controller you keep.
+
+The seed needs a controller where `POST /api/cards/:id/<operation>` reaches the typed handlers. Reading the board also runs the
+dispatcher's promote step, so a todo card without an open parent becomes ready on the next read; tests ask the controller for the
+current status instead of trusting the list read at start-up.
+
 ## Layout
 
 `lib.cjs` harness and geometry helpers, `run.cjs` entry, `seed.cjs`, `scratch.sh`, and `suites/`:
 `stacking` (rectangles, topmost sampling, z-order, `--chrome-h`), `picker`, `ids`, `evidence`
 (`not_run`, unavailable, visible errors), `views`, `a11y` (keyboard, focus, reduced motion, 360px),
-`enrollment`. The z-index scale is documented at the top of `src/style.css`.
+`enrollment`, `workflow`. The z-index scale is documented at the top of `src/style.css`.

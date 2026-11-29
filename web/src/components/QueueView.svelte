@@ -2,12 +2,17 @@
   import StatusMark from './StatusMark.svelte';
   import FilterBar from './FilterBar.svelte';
   import {ui, selectCard, dispatchTick} from '../lib/store.svelte.js';
-  import {queueRows, filterCards, shortId} from '../lib/format.js';
+  import {queueRows, filterCards, shortId, STATUSES, STATUS_HELP} from '../lib/format.js';
   const rows = $derived(queueRows(ui.board));
   const visible = $derived(rows.filter(r => r.card && filterCards([r.card], ui.filters, ui.meta).length));
   const missing = $derived(rows.filter(r => !r.card).length);
   const title = id => ui.board?.cards.find(c => c.id === id)?.title ?? shortId(id);
   const tick = $derived(ui.lastTick);
+  let grouped = $state(false);
+  // Controller order is kept inside each group. Statuses follow the lane order of the board.
+  const sections = $derived(grouped
+    ? STATUSES.map(s => ({key: s, status: s, rows: visible.filter(r => r.card.status === s)})).filter(g => g.rows.length)
+    : [{key: 'all', status: '', rows: visible}]);
 </script>
 
 {#if !ui.project}<section class="panel"><div class="empty"><h2>No project open</h2><p>Open a project to read the dispatch plan.</p></div></section>
@@ -19,7 +24,8 @@
   {/if}
   <section class="panel" aria-labelledby="queue-h">
     <header><h2 id="queue-h">Dispatch plan {#if ui.board}<span class="count">{visible.length}</span>{/if}</h2>
-      <button class="btn primary" disabled={ui.busy || !rows.length} onclick={dispatchTick}>Run dispatch tick</button></header>
+      <div class="cluster"><label class="check"><input type="checkbox" bind:checked={grouped}> Group by status</label>
+        <button class="btn primary" disabled={ui.busy || !rows.length} onclick={dispatchTick}>Run dispatch tick</button></div></header>
     <FilterBar shown={visible.length} />
     <div class="body flush">
       {#if !ui.board}<p class="hint" style="padding: var(--s-4)">Loading queue...</p>
@@ -30,9 +36,11 @@
           <table class="data stackable">
             <caption class="sr">Dispatch plan in controller order</caption>
             <thead><tr><th scope="col">#</th><th scope="col">Card</th><th scope="col">Decision</th><th scope="col">Status</th></tr></thead>
+            {#each sections as g (g.key)}
             <tbody>
-              {#each visible as r (r.cardId)}
-                <tr aria-selected={ui.selected === r.cardId} onclick={() => selectCard(r.cardId)}>
+              {#if g.status}<tr class="grp"><th colspan="4" scope="colgroup"><span class="cluster"><span class="badge plain" data-status={g.status}><span class="shape" aria-hidden="true"></span>{g.status}</span><span class="count">{g.rows.length}</span><span class="faint small hide-s" style="font-weight:400;text-transform:none">{STATUS_HELP[g.status]}</span></span></th></tr>{/if}
+              {#each g.rows as r (r.cardId)}
+                <tr aria-selected={ui.selected === r.cardId} class:secondary={r.card.status === 'archived'} onclick={() => selectCard(r.cardId)}>
                   <td data-label="Position"><span class="pos" aria-label="Queue position {r.position}">{r.position}</span></td>
                   <td data-label="Card" class="wrap"><button class="cell-title" onclick={e => { e.stopPropagation(); selectCard(r.cardId); }} aria-pressed={ui.selected === r.cardId}>{r.card.title}</button></td>
                   <td data-label="Decision" class="wrap">
@@ -45,6 +53,7 @@
                 </tr>
               {/each}
             </tbody>
+            {/each}
           </table>
         </div>
         {#if missing}<p class="hint" style="padding: var(--s-3) var(--s-4)">{missing} queue {missing === 1 ? 'row refers' : 'rows refer'} to cards not in the board payload.</p>{/if}

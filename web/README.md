@@ -25,6 +25,8 @@ Session pin and archive marks are browser preferences only; the controller has n
 
 The last project, view, filters, theme, density, pins and archive marks are kept in `localStorage` (`entropy.operator.v2`). The rail lists projects from `GET /api/projects` by name and refreshes every five seconds. If that request fails, the rail says so and falls back to projects remembered in this browser; it keeps the last good controller list while a later refresh fails. You can also open a project by ID.
 
+The card inspector has a Workflow tab (actions valid for the card's status: specify, promote note, block with a typed kind, unblock with the expected restored phase, request changes, reopen review, complete with a summary and metadata, archive, completion contract) and a Links tab (parents and children, link and unlink). Block details, recurrence counts and the contract are read from the card's events because the API has no read endpoint for them. Archived cards are hidden by default (Show archived or the archived status filter reveals them).
+
 Ids are never typed. Projects, cards, sessions, runs, agents, recipients, plans, notes and artifact owners are chosen from searchable selects (`Combo.svelte`) filled from the controller list endpoints. With no data, the select is disabled and says why. Effect keys cannot be looked up because the controller has no list of them.
 
 ## Rules the UI keeps

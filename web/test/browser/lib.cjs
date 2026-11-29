@@ -54,11 +54,13 @@ async function discover() {
   return d;
 }
 
+class Skip extends Error { constructor(why) { super(why); this.skip = true; } }
 const results = [];
 async function runTest(browser, data, def, vpName) {
   const vp = VIEWPORTS[vpName] ?? VIEWPORTS.desktop;
   const name = vpName ? `${def.name} [${vpName}]` : def.name;
   const t0 = Date.now(), rec = {name, status: 'pass', ms: 0, note: ''};
+  if (def.writes && !ALLOW_WRITES) { const rec = {name, status: 'skip', ms: 0, note: 'writes to the controller; set ALLOW_WRITES=1 and use a scratch controller'}; results.push(rec); return rec; }
   const need = def.needs ?? [];
   const missing = need.filter(n => !({
     project: !!data.projectId, cards: data.cards.length > 0, running: data.running > 0, sessions: data.sessions.length > 0,
@@ -83,6 +85,8 @@ async function runTest(browser, data, def, vpName) {
     async open({view, project = data.projectId, query = ''} = {}) {
       await page.goto(`${BASE}${project ? '?project=' + encodeURIComponent(project) : ''}${query}`);
       await page.locator('.topbar').waitFor();
+      await page.evaluate(() => document.fonts.ready); // a late font swap changes the header height; sticky offsets follow one frame later
+      await page.waitForTimeout(120);
       if (data.cards.length && project === data.projectId && !def.noWaitRows) await page.locator('table.data tbody tr').first().waitFor({timeout: 15000});
       else await page.waitForLoadState('networkidle').catch(() => {});
       if (view && view !== 'board') { await page.locator('#view-' + view).click(); await page.waitForLoadState('networkidle').catch(() => {}); await page.waitForTimeout(250); }
@@ -93,12 +97,12 @@ async function runTest(browser, data, def, vpName) {
     async openRail() { if (vp.width <= 760 && await page.getByRole('button', {name: 'Open navigation'}).getAttribute('aria-expanded') !== 'true') { await page.getByRole('button', {name: 'Open navigation'}).click(); await page.waitForTimeout(260); } },
     async openCreateForm() { await t.openRail(); const d = t.rail().locator('details.mini'); if (await d.getAttribute('open') === null) await d.locator('summary').click(); },
     async openDrawer(title) {
-      const row = page.locator('table.data').getByRole('button', {name: title ?? data.cards[0].title, exact: true}).first();
+      const row = page.locator('table.data').getByRole('button', {name: title ?? data.cards.find(c => c.status !== 'archived').title, exact: true}).first();
       await row.click(); await page.getByRole('complementary', {name: 'Card inspector'}).waitFor(); await page.waitForTimeout(150);
     },
     errors, writes
   };
-  try { await def.fn(t); } catch (e) { rec.status = 'fail'; rec.note = (e && e.message || String(e)).split('\n').slice(0, 6).join('\n    '); }
+  try { await def.fn(t); } catch (e) { if (e && e.skip) { rec.status = 'skip'; rec.note = e.message; } else { rec.status = 'fail'; rec.note = (e && e.message || String(e)).split('\n').slice(0, 6).join('\n    '); } }
   if (rec.status === 'pass' && writes.length) { rec.status = 'fail'; rec.note = 'blocked write request(s): ' + writes.join(', '); }
   if (rec.status === 'pass' && errors.length && !def.allowErrors) { rec.status = 'fail'; rec.note = 'console/page errors: ' + errors.join(' | '); }
   if (rec.status === 'fail' && SHOT_DIR) { try { fs.mkdirSync(SHOT_DIR, {recursive: true}); await page.screenshot({path: path.join(SHOT_DIR, 'FAIL-' + name.replace(/[^a-z0-9]+/gi, '-').slice(0, 80) + '.png')}); } catch { /* ignore */ } }
@@ -160,4 +164,4 @@ async function runAll(suites) {
   return c.fail ? 1 : 0;
 }
 
-module.exports = {BASE, VIEWPORTS, VIEWS, ALLOW_WRITES, assert, suite, runAll, rectOf, overlapArea, coveredShare, getJson};
+module.exports = {Skip, BASE, VIEWPORTS, VIEWS, ALLOW_WRITES, assert, suite, runAll, rectOf, overlapArea, coveredShare, getJson};

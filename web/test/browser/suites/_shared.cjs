@@ -33,7 +33,9 @@ function assertDisjoint(r, names = ['header', 'jobs', 'rail', 'drawer', 'foot'],
   for (let i = 0; i < names.length; i++) for (let j = i + 1; j < names.length; j++) {
     const a = r[names[i]], b = r[names[j]]; if (!a || !b) continue;
     const area = overlapArea(a, b);
-    assert.ok(area <= tol, `${names[i]} and ${names[j]} overlap by ${Math.round(area)}px2: ${JSON.stringify(a)} vs ${JSON.stringify(b)}`);
+    // Sub-pixel rounding of sticky offsets (a page scrolled by a fraction of a pixel) is not an overlap: both depths must exceed 1px.
+    const w = Math.min(a.right, b.right) - Math.max(a.left, b.left), h = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+    assert.ok(area <= tol || w <= 1 || h <= 1, `${names[i]} and ${names[j]} overlap by ${Math.round(area)}px2: ${JSON.stringify(a)} vs ${JSON.stringify(b)}`);
   }
 }
 

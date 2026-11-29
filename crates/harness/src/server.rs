@@ -108,7 +108,6 @@ impl Api {
                     Err(err) => not_found(&err.to_string()),
                 }
             }
-            ("POST", ["api", "cards", card_id, action]) => self.card_action(card_id, action),
             ("GET", ["api", "cards", card_id, "events"]) => {
                 match self.controller.board.events(card_id) {
                     Ok(events) => ok(json!(events)),
@@ -777,6 +776,9 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            // Keep the generic action last: the typed workflow routes above
+            // must win for paths such as /api/cards/:id/specify.
+            ("POST", ["api", "cards", card_id, action]) => self.card_action(card_id, action),
             _ => (404, json!({"error": "not found"}).to_string()),
         }
     }

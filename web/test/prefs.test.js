@@ -6,7 +6,7 @@ const memory = (seed = {}) => { const m = {...seed}; return {getItem: k => m[k] 
 
 test('saved view state round-trips', () => {
   const s = memory();
-  const prefs = {...DEFAULTS, project: 'p1', view: 'queue', theme: 'light', filters: {status: ['ready'], owner: 'ann', priority: 'high', search: 'x'}};
+  const prefs = {...DEFAULTS, project: 'p1', view: 'queue', theme: 'light', filters: {status: ['ready'], owner: 'ann', priority: 'high', search: 'x', showArchived: true}};
   assert.equal(save(s, prefs), true);
   const back = load(s);
   assert.equal(back.project, 'p1'); assert.equal(back.view, 'queue'); assert.equal(back.theme, 'light');
