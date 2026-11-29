@@ -67,9 +67,17 @@ and passes the roots. Without them the tests are `SKIP` (`needs fs`, `needs dire
 unless a test sets `boardMode: 'kanban'` or `'graph'`. Move refusals are mocked in the browser with `page.route`; only tests named
 `WRITE ...` change controller data. `SERVE_ONLY=1 scratch.sh` starts and seeds the stack and waits, for manual checks.
 
+## Markdown and navigation tests
+
+`suites/markdown.cjs` mocks agent output in the browser (transcripts, injections, notes, artifacts, traces) and checks structure, the hostile
+HTML payload (nothing may run: `window.__pwned` stays undefined), link rules, the source toggle, the plain-text fallback and redaction. One
+`WRITE` test saves a note on a scratch controller. `suites/navigation.cjs` covers the rail project switcher (more than one project is
+mocked), landmarks, headings, skip links, Back and Escape order, duplicate controls and 360px. Transcript tests need a session; the live host
+has none, so they are `SKIP` there.
+
 ## Layout
 
 `lib.cjs` harness and geometry helpers, `run.cjs` entry, `seed.cjs`, `scratch.sh`, and `suites/`:
 `stacking` (rectangles, topmost sampling, z-order, `--chrome-h`), `picker`, `ids`, `evidence`
 (`not_run`, unavailable, visible errors), `views`, `a11y` (keyboard, focus, reduced motion, 360px),
-`enrollment`, `workflow`, `explorer`. The z-index scale is documented at the top of `src/style.css`.
+`enrollment`, `workflow`, `explorer`, `markdown`, `navigation`. The z-index scale is documented at the top of `src/style.css`.

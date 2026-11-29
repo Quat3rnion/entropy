@@ -1,6 +1,8 @@
 <script>
+  import NoProject from './NoProject.svelte';
   import {onMount} from 'svelte';
   import EventGroups from './EventGroups.svelte';
+  import Markdown from './Markdown.svelte';
   import StatusMark from './StatusMark.svelte';
   import FilterBar from './FilterBar.svelte';
   import {ui, selectCard} from '../lib/store.svelte.js';
@@ -35,7 +37,7 @@
   const phases = $derived(['all', ...new Set((loaded ?? []).flatMap(r => (r.events ?? []).map(e => phaseOf(e.kind))))]);
 </script>
 
-{#if !ui.project}<section class="panel"><div class="empty"><h2>No project open</h2><p>Open a project to read recent card activity.</p></div></section>
+{#if !ui.project}<NoProject text="Activity is read per project." />
 {:else}
   <p class="note info">The controller has no project-wide event feed and no push stream. This page polls the per-card events of up to {cap} non-draft cards every 5 seconds and merges them here. New rows are highlighted briefly.</p>
   {#if errors.length}<p class="note bad" role="alert">{errors.join(' | ')}</p>{/if}
@@ -62,7 +64,8 @@
                 </summary>
                 <div class="fbody">
                   <div class="cluster"><StatusMark status={r.card.status} /><button class="btn small" onclick={() => selectCard(r.card.id, 'activity')}>Open card</button><span class="faint xs">{clock(r.e.at)} | seq {r.e.seq}</span></div>
-                  <pre>{JSON.stringify(redactDeep(r.e), null, 2)}</pre>
+                  {#if r.e.detail}<Markdown text={r.e.detail} label="{r.e.kind} detail" compact />{/if}
+                  <details class="raw"><summary class="faint xs">Raw event (redacted)</summary><pre>{JSON.stringify(redactDeep(r.e), null, 2)}</pre></details>
                 </div>
               </details>
             </li>

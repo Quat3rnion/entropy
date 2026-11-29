@@ -51,17 +51,12 @@ module.exports = suite('stacking', [
     assert.ok(Math.abs(after.v - after.h) <= 1, `--chrome-h ${after.v} vs ${after.h}`);
     if (t.vp.width > 760) assert.ok(Math.abs(after.railTop - after.bottom) <= 1, 'rail did not follow the header');
   }, allowResourceErrors: true},
-  {name: 'project picker list is portaled, opaque, topmost and inside the viewport', viewports: ['desktop', 'tablet', 'mobile'], needs: ['project'], fn: async t => {
-    await t.open(); await t.combo('Project').click();
-    await assertListPlaced(t.page, 'project picker'); await t.shot(`after-picker-${t.vpName}.png`);
+  {name: 'card select list is portaled, opaque, topmost and inside the viewport', viewports: ['desktop', 'tablet', 'mobile'], needs: ['cards'], fn: async t => {
+    await t.open(); await t.combo('Open a card').click();
+    await assertListPlaced(t.page, 'card select'); await t.shot(`after-picker-${t.vpName}.png`);
   }},
-  {name: 'picker list stays on top of the job strip (regression: backdrop-filter stacking context)', viewports: ['desktop', 'tablet'], needs: ['project', 'running'], fn: async t => {
-    await t.open(); assert.ok(await t.page.locator('.jobs .chip').count() > 0, 'expected job chips');
-    await t.combo('Project').click(); const info = await assertListPlaced(t.page, 'picker over strip');
-    const strip = await t.page.evaluate(rectOf, '.jobs'); assert.ok(strip && info.top < strip.bottom, 'list does not reach the job strip, so this case did not exercise the overlap');
-  }},
-  {name: 'picker list stays on top while the drawer is open', viewports: ['desktop', 'tablet'], needs: ['project', 'cards'], fn: async t => {
-    await t.open(); await t.openDrawer(); await t.combo('Project').click(); await assertListPlaced(t.page, 'picker with drawer');
+  {name: 'picker list stays on top while the drawer is open', viewports: ['desktop'], needs: ['cards'], fn: async t => {
+    await t.open(); await t.openDrawer(); await t.combo('Open a card').click(); await assertListPlaced(t.page, 'picker with drawer');
     await t.shot(`after-picker-drawer-${t.vpName}.png`);
   }},
   {name: 'card select list stays on top and clear of the footer, with and without the drawer', viewports: ['desktop', 'tablet', 'mobile'], needs: ['cards'], fn: async t => {
@@ -125,7 +120,7 @@ module.exports = suite('stacking', [
     const m = await t.page.evaluate(() => ({sw: document.documentElement.scrollWidth, chrome: document.querySelector('.chrome').getBoundingClientRect().height, jobs: document.querySelector('.jobs').getBoundingClientRect().height, strip: (() => { const c = document.querySelector('.jobs .chips'); return {sw: c.scrollWidth, cw: c.clientWidth}; })()}));
     assert.ok(m.sw <= t.vp.width, `page overflows: ${m.sw}`); assert.ok(m.chrome < 230, `header grew to ${m.chrome}px`); assert.ok(m.jobs < 60, `job strip wrapped to ${m.jobs}px`); assert.ok(m.strip.sw > m.strip.cw, 'chips should scroll inside the strip');
     assertDisjoint(await rects(t.page));
-    await t.combo('Project').click(); await assertListPlaced(t.page, 'long-name picker'); await t.shot(`after-long-names-${t.vpName}.png`); await t.page.keyboard.press('Escape');
+    const pn = await t.page.evaluate(() => { const b = document.querySelector('.proj-now'), r = b.getBoundingClientRect(); return {right: r.right, w: r.width, over: b.scrollWidth > b.clientWidth + 1 && getComputedStyle(b.querySelector('.pn')).overflow !== 'hidden'}; }); assert.ok(pn.right <= t.vp.width, 'project display leaves the viewport'); assert.ok(pn.w <= 212, 'project display is wider than 210px: ' + pn.w); await t.shot(`after-long-names-${t.vpName}.png`);
     const c = await t.page.evaluate(coveredShare, '.chrome'); assert.ok(c.ok >= c.total - 1, 'chrome is covered by ' + c.bad.join(', '));
   }},
   {name: 'usage ring stays hit-testable and inside its panel (mocked session and usage)', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {

@@ -1,4 +1,5 @@
 <script>
+  import NoProject from './NoProject.svelte';
   // Tree browser for the open project's enrolled directory. Entries come from GET /api/fs/project, previews from GET /api/fs/read.
   // Every path is chosen from the tree; nothing is typed.
   import {ui, projectRows, projectLabel} from '../lib/store.svelte.js';
@@ -57,7 +58,7 @@
 </script>
 
 {#if !ui.project}
-  <section class="panel"><div class="empty"><h2>No project open</h2><p>Open a project to browse its files.</p></div></section>
+  <NoProject text="Files are read from the directory enrolled for a project." />
 {:else if !row}
   <section class="panel"><div class="empty"><h2>The project is not in the controller list</h2><p>Its enrolled directory is unknown, so there is nothing to browse.</p></div></section>
 {:else if !directory}

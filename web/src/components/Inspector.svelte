@@ -9,6 +9,7 @@
   import Receipts from './Receipts.svelte';
   import WorkflowTab from './WorkflowTab.svelte';
   import LinksTab from './LinksTab.svelte';
+  import Markdown from './Markdown.svelte';
   import ContractPanel from './ContractPanel.svelte';
   import {shortId, relTime, clock, redactText} from '../lib/format.js';
 
@@ -162,7 +163,7 @@
           {:else if !artifacts}<p class="hint">Loading artifacts...</p>
           {:else if !artifacts.length}<p class="hint">No artifacts are linked to this card (owner kind "card").</p>
           {:else}
-            <ul class="plain">{#each artifacts as a (a.id)}<li class="art"><b>{a.kind}</b> <code class="faint">{a.reference}</code><br><span class="muted">{a.summary}</span></li>{/each}</ul>
+            <ul class="plain">{#each artifacts as a (a.id)}<li class="art"><b>{a.kind}</b> <code class="faint">{a.reference}</code><div class="muted"><Markdown text={a.summary} label="Artifact summary {a.kind}" compact /></div></li>{/each}</ul>
           {/if}
           <button class="btn small" onclick={() => (ui.view = 'knowledge')}>Open project knowledge</button>
         {/if}

@@ -2,7 +2,8 @@
   import ProjectLocation from './ProjectLocation.svelte';
   import ProjectEnroll from './ProjectEnroll.svelte';
   import {ui, cards, openProject, closeProject, selectCard, projectRows} from '../lib/store.svelte.js';
-  import {shortId, relTime, liveSession, shortPath, remoteLabel} from '../lib/format.js';
+  import {tick} from 'svelte';
+  import {shortId, relTime, liveSession, shortPath, remoteLabel, filterProjects} from '../lib/format.js';
   const inWork = $derived(cards().filter(c => ['running', 'review', 'blocked', 'paused'].includes(c.status)));
   const live = $derived((ui.sessions ?? []).filter(liveSession));
   const railSessions = $derived([...(ui.sessions ?? [])].filter(s => !ui.archived.includes(s.id))
@@ -10,27 +11,50 @@
   const label = r => r.name || shortId(r.id);
   const plist = $derived(projectRows());
   const current = $derived(plist.rows.find(r => r.id === ui.project));
+  let pq = $state(''), railEl = $state(), listEl = $state(), opened = false;
+  const shownProjects = $derived(filterProjects(plist.rows, pq));
+  const tabStop = $derived(shownProjects.some(r => r.id === ui.project) ? ui.project : shownProjects[0]?.id);
+  function projectKeys(e) {
+    const items = [...listEl.querySelectorAll('.proj-item')], i = items.indexOf(document.activeElement);
+    const to = {ArrowDown: Math.min(items.length - 1, i + 1), ArrowUp: i - 1, Home: 0, End: items.length - 1}[e.key];
+    if (to === undefined || i < 0) return;
+    e.preventDefault();
+    if (to < 0) document.getElementById('rail-project-search').focus(); else items[to].focus();
+  }
+  function searchKeys(e) {
+    if (e.key === 'ArrowDown') { e.preventDefault(); listEl.querySelector('.proj-item')?.focus(); }
+    else if (e.key === 'Enter' && shownProjects.length) { e.preventDefault(); const r = shownProjects[0]; openProject(r.id, r.name); }
+    else if (e.key === 'Escape' && pq) { e.preventDefault(); e.stopPropagation(); pq = ''; }
+  }
+  // Below 761px the rail is a slide-over: move focus into it when it opens and give focus back to the Menu button when it closes.
+  $effect(() => {
+    if (ui.rail) { opened = true; tick().then(() => setTimeout(() => { if (ui.rail && !railEl?.contains(document.activeElement)) document.getElementById('rail-project-search')?.focus(); }, 200)); }
+    else if (opened) { opened = false; if (railEl?.contains(document.activeElement) || document.activeElement === document.body) document.querySelector('.topbar .menu')?.focus(); }
+  });
   function openWork(id) { ui.view = 'board'; selectCard(id); ui.rail = false; }
   function openSession(id) { ui.view = 'sessions'; ui.session = id; ui.rail = false; }
 </script>
 
-<nav class="rail" class:open={ui.rail} aria-label="Workspace">
+<nav class="rail" id="workspace" class:open={ui.rail} aria-label="Workspace" bind:this={railEl}>
   <section class="panel" aria-labelledby="rail-projects">
-    <header><h2 id="rail-projects" class="eyebrow">Projects</h2></header>
+    <header><h2 id="rail-projects" class="eyebrow">Projects {#if plist.rows.length}<span class="count">{pq.trim() ? `${shownProjects.length} of ${plist.rows.length}` : plist.rows.length}</span>{/if}</h2></header>
     <div class="body">
       {#if ui.projectsError}
         <p class="note bad" role="alert">Could not read projects from the controller: {ui.projectsError}{plist.source === 'browser' ? ' Showing projects remembered in this browser instead.' : ' Showing the last list received.'}</p>
       {:else if ui.projects === null}<p class="hint" style="padding: var(--s-2)">Loading projects...</p>{/if}
       {#if plist.rows.length}
-        <ul class="plain">
-          {#each plist.rows as r (r.id)}
-            <li><button class="rail-item two" aria-current={r.id === ui.project ? 'true' : undefined} onclick={() => openProject(r.id, r.name)}
+        <label class="search rail-search"><span class="sr">Search projects</span>
+          <input id="rail-project-search" type="search" bind:value={pq} placeholder="Search projects" autocomplete="off" spellcheck="false" aria-controls="rail-project-list" onkeydown={searchKeys}></label>
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <ul class="plain proj-list" id="rail-project-list" aria-label="Projects" bind:this={listEl} onkeydown={projectKeys}>
+          {#each shownProjects as r (r.id)}
+            <li><button class="proj-item" data-project={r.id} aria-current={r.id === ui.project ? 'true' : undefined} tabindex={r.id === tabStop ? 0 : -1} onclick={() => openProject(r.id, r.name)}
               title={`${r.id}${r.directory ? '\n' + r.directory : '\nno directory enrolled'}${r.git_url ? '\n' + remoteLabel(r.git_url) : ''}`}>
-              <span class="grow"><span class="truncate block">{label(r)}</span>
-                <span class="faint xs truncate block mono">{r.directory ? shortPath(r.directory, 28) : plist.source === 'controller' ? 'no directory' : 'location unknown'}</span></span>
-              {#if r.name}<code class="faint xs">{shortId(r.id)}</code>{/if}
+              <span class="pi-top"><span class="pi-name">{label(r)}</span>{#if r.id === ui.project}<span class="badge pi-cur" data-tone="info"><span class="shape" aria-hidden="true"></span>Current</span>{/if}</span>
+              <span class="pi-sub truncate"><code>{shortId(r.id)}</code> <span class="mono">{r.directory ? shortPath(r.directory, 30) : plist.source === 'controller' ? 'no directory' : 'location unknown'}</span></span>
+              {#if r.git_url}<span class="pi-sub truncate">{remoteLabel(r.git_url)}</span>{/if}
             </button></li>
-          {/each}
+          {:else}<li class="hint" style="padding: var(--s-2)">No project matches "{pq}". <button class="link" onclick={() => (pq = '')}>Clear the search</button></li>{/each}
         </ul>
       {:else if plist.source === 'controller'}<p class="hint" style="padding: var(--s-2)">The controller has no projects yet. Create one below.</p>{/if}
       <details class="mini">

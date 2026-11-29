@@ -5,12 +5,14 @@
   import {ui, submit, togglePin, toggleArchive, refreshAgents} from '../lib/store.svelte.js';
   import UsageRing from './UsageRing.svelte';
   import Combo from './Combo.svelte';
+  import Markdown from './Markdown.svelte';
   import {api, post, enc} from '../lib/api.js';
   import {relTime, clock, shortId, usageStats, pct, num, sessionRows, splitInjections, redactText, liveSession, sessionOptions, runOptions, recipientOptions, agentOptions} from '../lib/format.js';
 
   let top = $state('sessions'), scope = $state(ui.project ? 'project' : 'all');
   let list = $state(null), listErr = $state('');
   let transcript = $state(null), trErr = $state(''), usage = $state(null), usageErr = $state('');
+  let trSource = $state(false);
   let text = $state(''), inj = $state(null), injErr = $state(''), traces = $state(null), traceErr = $state('');
   let goal = $state(''), agent = $state(''), showNew = $state(false), remoteIds = $state([]);
   let runs = $state(null), runsErr = $state(''), runSel = $state(''), runScope = $state('project'), hbNote = $state('operator heartbeat'), reclaimSecs = $state(60), reclaimLimit = $state(2), reclaimed = $state(null);
@@ -174,7 +176,9 @@
           </section>
 
           <section class="panel" aria-labelledby="tr-h">
-            <header><h2 id="tr-h">Transcript</h2>{#if live(sel)}<span class="faint small">Live: refreshes every 3 seconds. Secrets are redacted in this view.</span>{:else}<span class="faint small">Secrets are redacted in this view.</span>{/if}</header>
+            <header><h2 id="tr-h">Transcript</h2>
+              <div class="seg small" role="group" aria-label="Transcript view"><button aria-pressed={!trSource} onclick={() => (trSource = false)}>Rendered</button><button aria-pressed={trSource} onclick={() => (trSource = true)}>Source</button></div>
+              {#if live(sel)}<span class="faint small">Live: refreshes every 3 seconds. Markdown is rendered safely; secrets are redacted.</span>{:else}<span class="faint small">Markdown is rendered safely; secrets are redacted.</span>{/if}</header>
             <div class="body flush">
               {#if trErr}<p class="note bad" role="alert" style="margin:var(--s-3)">{trErr}</p>{/if}
               {#if !transcript}<p class="hint" style="padding:var(--s-4)">Loading transcript...</p>
@@ -185,7 +189,7 @@
                   {#each transcript as t, i (i)}
                     {@const j = entryJson(t.text)}
                     <li data-role={t.role}><div class="between"><b>{t.role}</b><time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time></div>
-                      {#if j}<details class="disclosure"><summary>Structured payload ({t.text.length} chars)</summary><div class="dbody"><pre>{redactText(j)}</pre></div></details>{:else}<p class="pre-wrap">{redactText(t.text)}</p>{/if}</li>
+                      {#if j}<details class="disclosure"><summary>Structured payload ({t.text.length} chars)</summary><div class="dbody"><pre>{redactText(j)}</pre></div></details>{:else}<Markdown text={t.text} source={trSource} label="{t.role} message" />{/if}</li>
                   {/each}
                 </ol>
               {/if}
@@ -205,7 +209,7 @@
                     {#each queued.pending as r, i (r.id)}
                       <li class="item-card"><div class="between"><span class="cluster"><span class="pos" aria-label="Position {i + 1}">{i + 1}</span><span class="badge" data-tone="warn"><span class="shape" aria-hidden="true"></span>pending</span><b>{r.kind}</b></span>
                         <span class="faint xs">sent {relTime(r.created_at, ui.now)}</span></div>
-                        <p class="pre-wrap" style="margin-top:var(--s-2)">{redactText(r.text)}</p>
+                        <div style="margin-top:var(--s-2)"><Markdown text={r.text} label="{r.kind} message" compact /></div>
                         <p class="sub">{r.kind === 'steer' ? 'Delivered after the next tool call.' : 'Delivered as the next turn.'}</p></li>
                     {/each}
                   </ol>
@@ -216,7 +220,7 @@
                       {#each queued.settled as r (r.id)}
                         <div class="item-card"><div class="between"><span class="cluster"><code class="state {r.state}">{r.state}</code><b>{r.kind}</b></span>
                           <span class="faint xs">sent {relTime(r.created_at, ui.now)}{r.delivered_at ? `, delivered ${relTime(r.delivered_at, ui.now)}` : ', not delivered'}</span></div>
-                          <p class="pre-wrap" style="margin-top:var(--s-2)">{redactText(r.text)}</p></div>
+                          <div style="margin-top:var(--s-2)"><Markdown text={r.text} label="{r.kind} message" compact /></div></div>
                       {/each}
                     </div></details>
                 {/if}
@@ -281,7 +285,7 @@
             <div class="dbody">
               <p class="sub">Trace <code>{t.id}</code>{t.finished_at ? `, finished ${relTime(t.finished_at, ui.now)}` : ', not finished'}
                 | <a href="/api/traces/{enc(t.id)}/export/markdown" target="_blank" rel="noopener">Export Markdown</a> | <a href="/api/traces/{enc(t.id)}/export/jsonl" target="_blank" rel="noopener">Export JSONL</a></p>
-              <ul class="plain">{#each t.events as e, i (i)}<li class="ev"><code>{e.kind}</code><span class="grow truncate" title={redactText(e.detail)}>{redactText(e.detail)}</span><time class="faint xs" datetime={e.at}>{relTime(e.at, ui.now)}</time></li>{/each}</ul>
+              <ol class="plain trace-events" aria-label="Trace events">{#each t.events as e, i (i)}<li class="trace-ev"><div class="ev"><code>{e.kind}</code><span class="grow"></span><time class="faint xs" datetime={e.at}>{relTime(e.at, ui.now)}</time></div>{#if e.detail}<Markdown text={e.detail} label="{e.kind} detail" compact />{/if}</li>{/each}</ol>
             </div>
           </details>
         {/each}</div>{/if}

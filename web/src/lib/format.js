@@ -637,3 +637,10 @@ export function pickerCrumbs(roots, path) {
 }
 export const looksBinary = text => /[\u0000\uFFFD]/.test(String(text ?? '').slice(0, 4096));
 export const maskedCount = text => (String(text ?? '').match(/\[redacted[^\]]*\]/gi) ?? []).length;
+
+// Left-rail project search: every word must appear in the name, id, directory or remote (case-insensitive).
+export function filterProjects(rows, query) {
+  const words = String(query ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return rows ?? [];
+  return (rows ?? []).filter(r => { const hay = [r.name, r.id, shortId(r.id), r.directory, r.git_url].filter(Boolean).join('\n').toLowerCase(); return words.every(w => hay.includes(w)); });
+}

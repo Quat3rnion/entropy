@@ -13,7 +13,9 @@
   import SettingsView from './components/SettingsView.svelte';
   import Inspector from './components/Inspector.svelte';
   import Palette from './components/Palette.svelte';
-  import {ui, startPolling, selectCard} from './lib/store.svelte.js';
+  import {ui, startPolling, selectCard, focusProjects, projectLabel} from './lib/store.svelte.js';
+  import {NAV} from './lib/nav.js';
+  const viewName = $derived(NAV.find(n => n[0] === ui.view)?.[1] ?? '');
 
   onMount(() => startPolling());
   const drawerOpen = $derived(!!ui.selected && ['board', 'queue', 'activity'].includes(ui.view));
@@ -45,6 +47,7 @@
 
 <svelte:window onkeydown={keydown} />
 <a class="skip" href="#main">Skip to content</a>
+<a class="skip skip2" href="#workspace" onclick={e => { e.preventDefault(); focusProjects(); }}>Skip to projects</a>
 
 <div class="chrome" bind:this={chromeEl}>
   <Header />
@@ -57,6 +60,7 @@
     <div class="scrim rail-scrim" role="presentation" onclick={() => (ui.rail = false)}></div>{/if}
   <main id="main" class="main" tabindex="-1">
     <div class="stack" id="view-panel" role="tabpanel" aria-labelledby="view-{ui.view}">
+      {#if ui.view !== 'settings'}<h1 class="sr" id="page-title">{viewName}{ui.project ? `: ${projectLabel(ui.project)}` : ''}</h1>{/if}
       <div class="live" aria-live="polite" role="status">
         {#if ui.busy}<p class="note info">Sending request...</p>
         {:else if ui.notice}<p class="note ok"><b>Accepted.</b> {ui.notice} <button class="btn ghost small" onclick={() => (ui.notice = '')}>Dismiss</button></p>{/if}

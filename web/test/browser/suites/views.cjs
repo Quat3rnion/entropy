@@ -43,7 +43,7 @@ module.exports = suite('views', [
   {name: 'activity feed merges events newest first and rows expand', needs: ['cards'], fn: async t => {
     await t.open({view: 'activity'}); await t.page.locator('.feed > li').first().waitFor({timeout: 10000});
     const times = await t.page.locator('.feed > li time').evaluateAll(es => es.map(e => Date.parse(e.getAttribute('datetime')))); assert.ok(times.length > 0); for (let i = 1; i < times.length; i++) assert.ok(times[i - 1] >= times[i], 'feed is not newest first');
-    await t.page.locator('.feed > li summary').first().click(); await t.page.locator('.feed details[open] pre').first().waitFor();
+    await t.page.locator('.feed > li summary').first().click(); await t.page.locator('.feed details[open] .fbody .md-wrap, .feed details[open] .fbody details.raw').first().waitFor(); await t.page.locator('.feed details[open] details.raw summary').first().click(); await t.page.locator('.feed details[open] details.raw pre').first().waitFor();
   }},
   {name: 'job strip lists the running cards and opens the inspector', needs: ['running'], fn: async t => {
     await t.open(); const chips = await t.page.locator('.jobs .chip').count(); assert.ok(chips >= t.data.running, `${chips} chips for ${t.data.running} running cards`);

@@ -17,6 +17,8 @@
     "vite": "8.4.0"
   },
   "dependencies": {
-    "@fontsource-variable/ibm-plex-sans": "5.3.0"
+    "@fontsource-variable/ibm-plex-sans": "5.3.0",
+    "dompurify": "3.5.0",
+    "marked": "18.3.0"
   }
 }

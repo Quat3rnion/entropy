@@ -23,9 +23,8 @@ module.exports = suite('ids', [
     assert.equal(await t.page.locator('input[type=password]').count(), 0);
     console.log(`#   ${seen.size} distinct free-text fields checked`);
   }},
-  {name: 'the project select offers exactly the controller projects (name and short id)', needs: ['project'], fn: async t => {
-    await t.open(); await t.combo('Project').click();
-    const o = await t.page.locator('ul[role=listbox] > li[role=option]').allInnerTexts(); assert.equal(o.length, t.data.projects.length);
+  {name: 'the project list in the rail offers exactly the controller projects (name and short id)', needs: ['project'], fn: async t => {
+    await t.open(); await t.openRail(); const o = await t.rail().locator('.proj-item').allInnerTexts(); assert.equal(o.length, t.data.projects.length);
     for (const p of t.data.projects) assert.ok(o.some(x => norm(x).includes(p.name || '') && x.includes(p.id.replace(/^prj-/, '').slice(0, 8))), `missing ${p.name} ${p.id}`);
   }},
   {name: 'the card select and dependency select offer exactly the cards of the open project', needs: ['cards'], fn: async t => {

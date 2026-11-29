@@ -1,4 +1,5 @@
 <script>
+  import NoProject from './NoProject.svelte';
   import StatusMark from './StatusMark.svelte';
   import FilterBar from './FilterBar.svelte';
   import {ui, selectCard, dispatchTick} from '../lib/store.svelte.js';
@@ -15,7 +16,7 @@
     : [{key: 'all', status: '', rows: visible}]);
 </script>
 
-{#if !ui.project}<section class="panel"><div class="empty"><h2>No project open</h2><p>Open a project to read the dispatch plan.</p></div></section>
+{#if !ui.project}<NoProject text="The dispatch plan belongs to a project." />
 {:else}
   {#if ui.boardErrors.length}<p class="note bad" role="alert">{ui.boardErrors.join(' | ')}</p>{/if}
   <p class="note info">Order is the controller's current plan. The top row is next. A waiting row shows why it cannot be reserved. This page only reads the plan; the controller decides.</p>

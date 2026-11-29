@@ -6,6 +6,9 @@ const storage = typeof localStorage !== 'undefined' ? localStorage : null;
 const initial = prefs.load(storage);
 const urlProject = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('project') : '';
 if (urlProject) initial.project = urlProject.trim();
+// The view is part of the address, so the browser Back button returns to the previous view (a new history entry per view change).
+const urlView = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('view') : '';
+if (urlView && prefs.VIEWS.includes(urlView)) initial.view = urlView;
 
 export const ui = $state({
   ...initial,
@@ -26,6 +29,19 @@ if (typeof document !== 'undefined') {
     $effect(() => {
       document.documentElement.dataset.theme = ui.theme;
       document.documentElement.dataset.density = ui.density;
+    });
+    let seeded = false;
+    $effect(() => {
+      const view = ui.view, url = new URL(location.href);
+      if (url.searchParams.get('view') === view) { seeded = true; return; }
+      url.searchParams.set('view', view);
+      if (seeded) history.pushState(null, '', url); else history.replaceState(null, '', url);
+      seeded = true;
+    });
+    window.addEventListener('popstate', () => {
+      const v = new URLSearchParams(location.search).get('view');
+      if (v && prefs.VIEWS.includes(v) && v !== ui.view) ui.view = v;
+      rememberUrl(); // an older entry may carry another project in its address; the open project wins
     });
     $effect(() => {
       prefs.save(storage, $state.snapshot({
@@ -144,6 +160,14 @@ export function openProject(id, name = '') {
   }
   rememberUrl(); ui.rail = false;
   refreshBoard();
+}
+
+// Move keyboard focus to the project search in the left rail. Below 761px the rail is a slide-over, so open it first.
+export function focusProjects() {
+  const narrow = typeof matchMedia !== 'undefined' && matchMedia('(max-width: 760px)').matches;
+  if (narrow) ui.rail = true;
+  const go = () => document.getElementById('rail-project-search')?.focus();
+  if (narrow) setTimeout(go, 200); else go();
 }
 
 export function closeProject() {

@@ -1,7 +1,9 @@
 <script>
+  import NoProject from './NoProject.svelte';
   import {onMount} from 'svelte';
   import Tabs from './Tabs.svelte';
   import Combo from './Combo.svelte';
+  import Markdown from './Markdown.svelte';
   import {ui, cardChoices, submit} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
   import {redactText, cardOptions, planOptions, noteOptions, planChecklist, todoState, PLAN_STATUS, PLAN_NEXT, reviewState, shortId, relTime, clock} from '../lib/format.js';
@@ -87,7 +89,7 @@
   }
 </script>
 
-{#if !ui.project}<section class="panel"><div class="empty"><h2>No project open</h2><p>Notes, todos, plans and artifacts are scoped to a project.</p></div></section>
+{#if !ui.project}<NoProject text="Notes, todos, plans and artifacts are scoped to a project." />
 {:else}
 <div class="stack">
   <section class="panel" aria-labelledby="kn-h">
@@ -110,7 +112,7 @@
           {#each notes ?? [] as n (n.id)}
             <article class="item-card">
               <header class="between"><b>{n.title}</b><span class="faint xs">{n.source} | {relTime(n.updated_at)} | rev {shortId(n.revision)}</span></header>
-              <p class="pre-wrap" style="margin: var(--s-2) 0">{redactText(n.body)}</p>
+              <div style="margin: var(--s-2) 0"><Markdown text={n.body} toggle label="Note {n.title}" /></div>
               <button class="btn small" onclick={() => { editNote = n; nTitle = n.title; nBody = n.body; }}>Edit</button>
             </article>
           {/each}
@@ -208,7 +210,7 @@
                 <dd>{#if !rs.reviewed}<span class="muted">Not reviewed</span>
                   {:else}<code>{shortId(plan.reviewed_revision)}</code> {#if rs.stale}<b class="warn-t">Stale: the plan changed after this review</b>{:else}<span class="ok-t">matches the current revision</span>{/if}{/if}</dd>
                 <dt>Reviewer</dt><dd>{plan.reviewer ?? 'none'}</dd>
-                <dt>Rationale</dt><dd class="pre-wrap">{plan.rationale ?? 'none'}</dd>
+                <dt>Rationale</dt><dd>{#if plan.rationale}<Markdown text={plan.rationale} label="Rationale" compact />{:else}none{/if}</dd>
                 <dt>Updated</dt><dd><time datetime={plan.updated_at} title={clock(plan.updated_at)}>{relTime(plan.updated_at)}</time></dd>
               </dl>
 
@@ -216,7 +218,6 @@
                 <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax={progress.total} aria-valuenow={progress.done} aria-label="Plan checklist progress">
                   <span style="width:{(progress.done / progress.total) * 100}%"></span></div>
                 <p class="muted">{progress.done} of {progress.total} steps done (from the "## Steps" checklist)</p>
-                <ul class="plain steps">{#each progress.items as it, i (i)}<li><span class="box" aria-hidden="true">{it.done ? 'x' : ' '}</span><span class="sr">{it.done ? 'done' : 'open'}:</span> {it.text}</li>{/each}</ul>
               {:else}<p class="hint">No checklist progress: add a "## Steps" heading with "- [ ]" items.</p>{/if}
 
               {#if editing}
@@ -225,7 +226,7 @@
                 <p class="hint">Saving a changed plan returns it to draft and clears the review.</p>
               {:else}
                 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-                <pre class="md" tabindex="0" aria-label="Plan markdown">{plan.markdown}</pre>
+                <Markdown text={plan.markdown} toggle label="Plan markdown" />
                 <button class="btn small" disabled={LOCKED.has(plan.status)} title={LOCKED.has(plan.status) ? 'Approved plans cannot be edited' : ''} onclick={() => { draftMd = plan.markdown; editing = true; }}>Edit markdown</button>
               {/if}
             </div>
@@ -257,7 +258,7 @@
               {#if planArtifacts[plan.id] === undefined}<p class="hint">Loading...</p>
               {:else if planArtifacts[plan.id] === null}<p class="hint err">Review history unavailable.</p>
               {:else if !planArtifacts[plan.id].length}<p class="hint">No recorded review decisions.</p>
-              {:else}<ul class="plain">{#each planArtifacts[plan.id] as a (a.id)}<li class="art"><b>{a.summary.split('\n')[0]}</b> <code class="faint">rev {shortId(a.reference)}</code><br><span class="muted pre-wrap">{a.summary.split('\n').slice(1).join('\n')}</span></li>{/each}</ul>{/if}
+              {:else}<ul class="plain">{#each planArtifacts[plan.id] as a (a.id)}<li class="art"><b>{a.summary.split('\n')[0]}</b> <code class="faint">rev {shortId(a.reference)}</code><div class="muted"><Markdown text={a.summary.split('\n').slice(1).join('\n')} label="Review decision" compact /></div></li>{/each}</ul>{/if}
               <h4>Todos in this plan ({planTodos.length})</h4>
               {#each planTodos as t (t.id)}{@const st = todoState(t, data.todos ?? [])}
                 <p class="sub"><code class="state {st.state}">{st.state}</code> {t.text}</p>
@@ -284,7 +285,7 @@
         {/if}
         {#if ownerSel && cardArtifacts === null}<p class="hint">Loading artifacts...</p>
         {:else if ownerSel && cardArtifacts && !cardArtifacts.length}<p class="hint">No artifacts are recorded for this {ownerKind}.</p>
-        {:else}{#each cardArtifacts ?? [] as a (a.id)}<p class="art"><b>{a.kind}</b> <code class="faint">{ownerKind === 'plan' ? 'rev ' + shortId(a.reference) : a.reference}</code> {ownerKind === 'plan' ? a.summary.split('\n')[0] : a.summary}</p>{/each}{/if}
+        {:else}{#each cardArtifacts ?? [] as a (a.id)}<div class="art"><b>{a.kind}</b> <code class="faint">{ownerKind === 'plan' ? 'rev ' + shortId(a.reference) : a.reference}</code> <Markdown text={ownerKind === 'plan' ? a.summary.split('\n')[0] : a.summary} label="Artifact summary {a.kind}" compact /></div>{/each}{/if}
       </div>
     </section>
   {/if}

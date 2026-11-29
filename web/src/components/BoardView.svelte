@@ -1,4 +1,5 @@
 <script>
+  import NoProject from './NoProject.svelte';
   import StatusMark from './StatusMark.svelte';
   import FilterBar from './FilterBar.svelte';
   import Combo from './Combo.svelte';
@@ -33,7 +34,7 @@
 </script>
 
 {#if !ui.project}
-  <section class="panel"><div class="empty"><h2>No project open</h2><p>Pick a project in the left rail or header, open one by ID, or create one.</p></div></section>
+  <NoProject text="The board shows the cards of one project." />
 {:else}
   {#if ui.boardErrors.length}<p class="note bad" role="alert">{ui.boardErrors.join(' | ')}</p>{/if}
 
@@ -56,8 +57,6 @@
       </form>
     </div>
   </details>
-
-  {#if ui.boardMode === 'kanban'}<SectionManager />{/if}
 
   <section class="panel" aria-labelledby="board-h">
     <header><h2 id="board-h">Cards {#if ui.board}<span class="count">{shown.length}</span>{/if}</h2>
@@ -100,6 +99,7 @@
           </table>
         </div>
       {/if}
+      {#if ui.boardMode === 'kanban' && ui.board}<div class="board-foot"><SectionManager /></div>{/if}
     </div>
   </section>
 {/if}

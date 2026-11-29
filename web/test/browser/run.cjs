@@ -1,5 +1,5 @@
 #!/usr/bin/env node
 // Entry point of `npm run test:browser`. See README.md in this folder.
 const {runAll} = require('./lib.cjs');
-const suites = ['stacking', 'picker', 'ids', 'evidence', 'views', 'a11y', 'enrollment', 'workflow', 'explorer'].map(n => require(`./suites/${n}.cjs`));
+const suites = ['stacking', 'picker', 'ids', 'evidence', 'views', 'a11y', 'enrollment', 'workflow', 'explorer', 'markdown', 'navigation'].map(n => require(`./suites/${n}.cjs`));
 runAll(suites).then(code => process.exit(code), e => { console.error('runner error:', e); process.exit(2); });
