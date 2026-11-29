@@ -1,45 +1,54 @@
 <script>
   import StatusMark from './StatusMark.svelte';
+  import FilterBar from './FilterBar.svelte';
   import {ui, selectCard, dispatchTick} from '../lib/store.svelte.js';
   import {queueRows, filterCards, shortId} from '../lib/format.js';
   const rows = $derived(queueRows(ui.board));
   const visible = $derived(rows.filter(r => r.card && filterCards([r.card], ui.filters, ui.meta).length));
   const missing = $derived(rows.filter(r => !r.card).length);
   const title = id => ui.board?.cards.find(c => c.id === id)?.title ?? shortId(id);
+  const tick = $derived(ui.lastTick);
 </script>
 
-{#if !ui.project}<div class="empty"><h2>No project open</h2><p>Open a project to read the dispatch plan.</p></div>
+{#if !ui.project}<section class="panel"><div class="empty"><h2>No project open</h2><p>Open a project to read the dispatch plan.</p></div></section>
 {:else}
-  {#if ui.boardErrors.length}<p class="alert" role="alert">{ui.boardErrors.join(' | ')}</p>{/if}
-  <section class="pad">
-    <div class="between">
-      <p class="muted">Order is the controller's current plan. The top row is next. A waiting row shows why it cannot be reserved.</p>
-      <button class="btn primary" disabled={ui.busy || !rows.length} onclick={dispatchTick}>Run dispatch tick</button>
+  {#if ui.boardErrors.length}<p class="note bad" role="alert">{ui.boardErrors.join(' | ')}</p>{/if}
+  <p class="note info">Order is the controller's current plan. The top row is next. A waiting row shows why it cannot be reserved. This page only reads the plan; the controller decides.</p>
+  {#if tick}
+    <p class="note ok" role="status"><b>Last dispatch tick</b> {tick.at.slice(11, 19)}Z from this tab: reserved {tick.reserved.length} {tick.reserved.length === 1 ? 'card' : 'cards'}{#if tick.reserved.length}: {tick.reserved.map(id => title(typeof id === 'string' ? id : id?.card_id ?? '')).join(', ')}{/if}.</p>
+  {/if}
+  <section class="panel" aria-labelledby="queue-h">
+    <header><h2 id="queue-h">Dispatch plan {#if ui.board}<span class="count">{visible.length}</span>{/if}</h2>
+      <button class="btn primary" disabled={ui.busy || !rows.length} onclick={dispatchTick}>Run dispatch tick</button></header>
+    <FilterBar shown={visible.length} />
+    <div class="body flush">
+      {#if !ui.board}<p class="hint" style="padding: var(--s-4)">Loading queue...</p>
+      {:else if !rows.length}<div class="empty"><h2>Queue is empty</h2><p>The dispatcher has no decisions. Cards must be ready before they join the plan.</p></div>
+      {:else if !visible.length}<div class="empty"><h2>No queue rows match the filters</h2></div>
+      {:else}
+        <div class="table-wrap">
+          <table class="data stackable">
+            <caption class="sr">Dispatch plan in controller order</caption>
+            <thead><tr><th scope="col">#</th><th scope="col">Card</th><th scope="col">Decision</th><th scope="col">Status</th></tr></thead>
+            <tbody>
+              {#each visible as r (r.cardId)}
+                <tr aria-selected={ui.selected === r.cardId} onclick={() => selectCard(r.cardId)}>
+                  <td data-label="Position"><span class="pos" aria-label="Queue position {r.position}">{r.position}</span></td>
+                  <td data-label="Card" class="wrap"><button class="cell-title" onclick={e => { e.stopPropagation(); selectCard(r.cardId); }} aria-pressed={ui.selected === r.cardId}>{r.card.title}</button></td>
+                  <td data-label="Decision" class="wrap">
+                    {#if r.next}<span class="badge" data-tone="ok"><span class="shape" aria-hidden="true"></span>next</span> <span class="faint">will be reserved on the next tick</span>
+                    {:else}<span class="badge" data-tone="warn"><span class="shape" aria-hidden="true"></span>waiting</span> {r.wait.text}
+                      {#if r.wait.ids.length}<span class="faint"> ({r.wait.ids.map(title).join(', ')})</span>{/if}
+                    {/if}
+                  </td>
+                  <td data-label="Status"><StatusMark status={r.card.status} /></td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+        {#if missing}<p class="hint" style="padding: var(--s-3) var(--s-4)">{missing} queue {missing === 1 ? 'row refers' : 'rows refer'} to cards not in the board payload.</p>{/if}
+      {/if}
     </div>
-    {#if !ui.board}<p class="hint">Loading queue...</p>
-    {:else if !rows.length}<div class="empty"><h2>Queue is empty</h2><p>The dispatcher has no decisions. Cards must be ready before they join the plan.</p></div>
-    {:else if !visible.length}<div class="empty"><h2>No queue rows match the filters</h2></div>
-    {:else}
-      <ol class="queue">
-        {#each visible as r (r.cardId)}
-          <li>
-            <button class="row" aria-pressed={ui.selected === r.cardId} onclick={() => selectCard(r.cardId)}>
-              <span class="pos" aria-label="Queue position {r.position}">{r.position}</span>
-              <span class="grow">
-                <span class="title ellipsis block">{r.card.title}</span>
-                <span class="sub">
-                  {#if r.next}<b class="ok-t">Next: will be reserved on the next tick</b>
-                  {:else}<span class="warn-t">Waiting: {r.wait.text}</span>
-                    {#if r.wait.ids.length}<span class="faint"> ({r.wait.ids.map(title).join(', ')})</span>{/if}
-                  {/if}
-                </span>
-              </span>
-              <StatusMark status={r.card.status} />
-            </button>
-          </li>
-        {/each}
-      </ol>
-      {#if missing}<p class="hint">{missing} queue {missing === 1 ? 'row refers' : 'rows refer'} to cards not in the board payload.</p>{/if}
-    {/if}
   </section>
 {/if}

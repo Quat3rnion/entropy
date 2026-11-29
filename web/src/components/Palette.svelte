@@ -1,10 +1,10 @@
 <script>
   import {tick} from 'svelte';
+  import {NAV} from '../lib/nav.js';
   import {ui, dispatchTick, openProject, selectCard, cards, projectRows} from '../lib/store.svelte.js';
   let q = $state(''), idx = $state(0), input = $state(), opener;
-  const views = [['board', 'Board'], ['queue', 'Queue'], ['activity', 'Activity'], ['knowledge', 'Knowledge'], ['sessions', 'Sessions'], ['settings', 'Settings']];
   const commands = $derived([
-    ...views.map(([id, l]) => ({label: `Go to ${l}`, run: () => (ui.view = id)})),
+    ...NAV.map(([id, l]) => ({label: `Go to ${l}`, run: () => (ui.view = id)})),
     {label: 'Run dispatch tick', run: dispatchTick, off: !ui.project || ui.busy},
     {label: ui.theme === 'dark' ? 'Use light theme' : 'Use dark theme', run: () => (ui.theme = ui.theme === 'dark' ? 'light' : 'dark')},
     {label: ui.density === 'compact' ? 'Use comfortable density' : 'Use compact density', run: () => (ui.density = ui.density === 'compact' ? 'comfortable' : 'compact')},

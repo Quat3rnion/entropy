@@ -6,7 +6,8 @@
   import {ui, cards, selectCard, cardAction} from '../lib/store.svelte.js';
   import {api, enc} from '../lib/api.js';
   import {checkState} from '../lib/checks.js';
-  import {shortId, relTime, clock} from '../lib/format.js';
+  import Receipts from './Receipts.svelte';
+  import {shortId, relTime, clock, redactText} from '../lib/format.js';
 
   const ACTIONS = {draft: ['ready'], ready: ['pause'], running: ['review', 'pause'], paused: ['resume'], blocked: ['resume'], review: ['done']};
   const CANCELLABLE = new Set(['draft', 'ready', 'running', 'paused', 'blocked']);
@@ -46,31 +47,33 @@
   const lines = text => String(text ?? '').split('\n');
 </script>
 
-<section class="inspector" aria-labelledby="insp-title">
+<section class="stack" aria-labelledby="insp-title">
   {#if !ui.selected}
-    <p class="hint pad">Select a card to inspect.</p>
+    <p class="hint">Select a card to inspect.</p>
   {:else}
-    <header class="insp-head">
-      <div class="between top">
+    <section class="panel">
+      <header>
         <span class="eyebrow">Card <code>{shortId(ui.selected)}</code></span>
         <button class="btn small ghost" onclick={() => selectCard('')} aria-label="Close inspector">Close</button>
-      </div>
+      </header>
+      <div class="body">
       {#if card}
-        <h2 id="insp-title">{card.title}</h2>
-        <div class="actions">
-          <StatusMark status={card.status} pill />
+        <h2 id="insp-title" style="font-size:var(--fs-lg)">{card.title}</h2>
+        <div class="cluster">
+          <StatusMark status={card.status} />
           {#each ACTIONS[card.status] ?? [] as a (a)}<button class="btn" class:primary={a === ACTIONS[card.status][0]} disabled={ui.busy} onclick={() => cardAction(a)}>{label(a)}</button>{/each}
           {#if CANCELLABLE.has(card.status)}<ConfirmButton label="Cancel card" confirmLabel="Confirm cancel" disabled={ui.busy} onconfirm={() => cardAction('cancel')} />{/if}
         </div>
       {:else}<h2 id="insp-title">{d ? 'Card unavailable' : 'Loading card...'}</h2>{/if}
-      {#if d?.errors?.length}<p class="alert" role="alert">{d.errors.join(' | ')}</p>{/if}
-    </header>
+      {#if d?.errors?.length}<p class="note bad" role="alert">{d.errors.join(' | ')}</p>{/if}
+      </div>
+    </section>
 
     {#if card}
       <Tabs {tabs} bind:value={ui.tab} label="Card detail" idPrefix="insp" />
-      <div class="panel" id="insp-panel" role="tabpanel" aria-labelledby="insp-{ui.tab}" tabindex="-1">
+      <section class="panel"><div class="body insp-body" id="insp-panel" role="tabpanel" aria-labelledby="insp-{ui.tab}" tabindex="-1">
         {#if ui.tab === 'overview'}
-          <p class="body">{card.body || 'No description.'}</p>
+          <p class="desc">{card.body || 'No description.'}</p>
           <dl class="kv">
             <dt>ID</dt><dd><code>{card.id}</code></dd>
             <dt>Priority</dt><dd>{card.priority}</dd>
@@ -80,9 +83,9 @@
           {#if !d.attempts}<p class="hint err">Attempts unavailable.</p>
           {:else if !d.attempts.length}<p class="hint">No attempts yet.</p>
           {:else}
-            <ul class="plain">
+            <ul class="plain stack tight">
               {#each d.attempts as a (a.id)}
-                <li class="attempt">
+                <li class="item-card">
                   <div class="between"><code>{shortId(a.id)}</code><span class="faint">reserved {relTime(a.reserved_at)}{a.finished_at ? `, finished ${relTime(a.finished_at)}` : ', not finished'}</span>
                     <button class="btn small" onclick={() => checkRun(a.id)} disabled={runs[a.id]?.loading}>Check run</button></div>
                   {#if runs[a.id]?.run}
@@ -93,6 +96,8 @@
               {/each}
             </ul>
           {/if}
+          <h3>Action receipts</h3>
+          <Receipts target={card.title} limit={5} />
         {:else if ui.tab === 'workspace'}
           <dl class="kv">
             <dt>File owner</dt><dd>{d.workspace ? d.workspace.file_owner ?? 'Unclaimed' : 'Unavailable'}</dd>
@@ -108,8 +113,8 @@
             {#each d.patch as p, i (i)}
               <figure class="diff">
                 <figcaption>
-                  <b class="ellipsis">{p.path}</b>
-                  <span class="faint">owner {p.owner} | claim gen {p.claim_generation}</span>
+                  <b class="truncate">{p.path}</b>
+                  <span class="faint small">owner {p.owner} | claim gen {p.claim_generation}</span>
                   <code class="faint">{shortId(p.base_revision)} -> {shortId(p.result_revision)}</code>
                 </figcaption>
                 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -127,8 +132,8 @@
             <p class="muted">{checks.length} recorded | {checks.length - failed} passed | {failed} failed</p>
             <ul class="plain">
               {#each checks as c, i (i)}
-                <li class="check-row"><span class="grow">{c.name}</span><code class="state {c.state}">{c.state}</code>
-                  <span class="faint small-t">rev {shortId(c.revision)} | {relTime(c.recorded_at)}</span></li>
+                <li class="ev"><span class="grow">{c.name}</span><code class="state {c.state}">{c.state}</code>
+                  <span class="faint xs">rev {shortId(c.revision)} | {relTime(c.recorded_at)}</span></li>
               {/each}
             </ul>
           {/if}
@@ -148,14 +153,14 @@
             <dd>{#if !checks}unavailable{:else if !checks.length}<code class="state not_run">not_run</code>{:else if failed}<code class="state failed">failed</code> ({failed} of {checks.length}){:else}<code class="state passed">passed</code> ({checks.length} recorded){/if}</dd>
           </dl>
           <p class="hint">The policy is read-only here and enforced by the controller. The API does not expose the publication target, candidate revision or required-check list, so this tab cannot claim a card is ready to publish.</p>
-          <form class="inline" onsubmit={lookupEffect}>
+          <form class="inline-form" onsubmit={lookupEffect}>
             <label class="field"><span>Look up an effect by key</span><input bind:value={effectKey} required spellcheck="false"></label>
             <button class="btn small" disabled={!effectKey.trim()}>Look up</button>
           </form>
-          {#if effectErr}<p class="alert" role="alert">{effectErr}</p>{/if}
+          {#if effectErr}<p class="note bad" role="alert">{effectErr}</p>{/if}
           {#if effect}<dl class="kv"><dt>Status</dt><dd>{effect.status}</dd><dt>Intent</dt><dd><code>{shortId(effect.intent_id)}</code></dd><dt>Result</dt><dd>{effect.result_ref ?? 'none'}</dd></dl>{/if}
         {:else if ui.tab === 'knowledge'}
-          {#if artifactErr}<p class="alert" role="alert">{artifactErr}</p>
+          {#if artifactErr}<p class="note bad" role="alert">{artifactErr}</p>
           {:else if !artifacts}<p class="hint">Loading artifacts...</p>
           {:else if !artifacts.length}<p class="hint">No artifacts are linked to this card (owner kind "card").</p>
           {:else}
@@ -163,7 +168,7 @@
           {/if}
           <button class="btn small" onclick={() => (ui.view = 'knowledge')}>Open project knowledge</button>
         {/if}
-      </div>
+      </div></section>
     {/if}
   {/if}
 </section>

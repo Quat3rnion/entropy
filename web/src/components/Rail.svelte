@@ -1,9 +1,11 @@
 <script>
   import {ui, cards, openProject, closeProject, createProject, selectCard, projectRows} from '../lib/store.svelte.js';
-  import {shortId, relTime} from '../lib/format.js';
+  import {shortId, relTime, liveSession} from '../lib/format.js';
   let idInput = $state(''), name = $state('');
   const inWork = $derived(cards().filter(c => ['running', 'review', 'blocked', 'paused'].includes(c.status)));
-  const live = $derived((ui.sessions ?? []).filter(s => s.status === 'running' || s.status === 'waiting'));
+  const live = $derived((ui.sessions ?? []).filter(liveSession));
+  const railSessions = $derived([...(ui.sessions ?? [])].filter(s => !ui.archived.includes(s.id))
+    .sort((a, b) => (ui.pinned.includes(b.id) - ui.pinned.includes(a.id)) || (liveSession(b) - liveSession(a)) || String(b.updated_at).localeCompare(String(a.updated_at))).slice(0, 8));
   const label = r => r.name || shortId(r.id);
   const plist = $derived(projectRows());
   function openWork(id) { ui.view = 'board'; selectCard(id); ui.rail = false; }
@@ -11,71 +13,78 @@
 </script>
 
 <nav class="rail" class:open={ui.rail} aria-label="Workspace">
-  <div class="brand"><span class="logo" aria-hidden="true"></span><b>Entropy</b><span class="muted">operator</span></div>
-
-  <section aria-labelledby="rail-projects">
-    <h2 id="rail-projects" class="eyebrow">Projects</h2>
-    {#if ui.projectsError}
-      <p class="hint err" role="alert">Could not read projects from the controller: {ui.projectsError}{plist.source === 'browser' ? ' Showing projects remembered in this browser instead.' : ' Showing the last list received.'}</p>
-    {:else if ui.projects === null}<p class="hint">Loading projects...</p>{/if}
-    {#if plist.rows.length}
-      <ul class="plain">
-        {#each plist.rows as r (r.id)}
-          <li><button class="item" aria-current={r.id === ui.project ? 'true' : undefined} onclick={() => openProject(r.id, r.name)} title={r.id}>
-            <span class="grow ellipsis">{label(r)}</span>{#if r.name}<code class="faint">{shortId(r.id)}</code>{/if}
-          </button></li>
-        {/each}
-      </ul>
-    {:else if plist.source === 'controller'}<p class="hint">The controller has no projects yet. Create one below.</p>{/if}
-    <details class="mini">
-      <summary>Open or create</summary>
-      <form onsubmit={e => { e.preventDefault(); openProject(idInput); idInput = ''; }}>
-        <label class="field"><span>Open by project ID</span><input bind:value={idInput} required autocomplete="off" spellcheck="false"></label>
-        <button class="btn small" disabled={ui.busy || !idInput.trim()}>Open</button>
-      </form>
-      <form onsubmit={async e => { e.preventDefault(); if (await createProject(name)) name = ''; }}>
-        <label class="field"><span>New project name</span><input bind:value={name} required autocomplete="off"></label>
-        <button class="btn small" disabled={ui.busy || !name.trim()}>Create</button>
-      </form>
-    </details>
+  <section class="panel" aria-labelledby="rail-projects">
+    <header><h2 id="rail-projects" class="eyebrow">Projects</h2></header>
+    <div class="body">
+      {#if ui.projectsError}
+        <p class="note bad" role="alert">Could not read projects from the controller: {ui.projectsError}{plist.source === 'browser' ? ' Showing projects remembered in this browser instead.' : ' Showing the last list received.'}</p>
+      {:else if ui.projects === null}<p class="hint" style="padding: var(--s-2)">Loading projects...</p>{/if}
+      {#if plist.rows.length}
+        <ul class="plain">
+          {#each plist.rows as r (r.id)}
+            <li><button class="rail-item" aria-current={r.id === ui.project ? 'true' : undefined} onclick={() => openProject(r.id, r.name)} title={r.id}>
+              <span class="grow truncate">{label(r)}</span>{#if r.name}<code class="faint xs">{shortId(r.id)}</code>{/if}
+            </button></li>
+          {/each}
+        </ul>
+      {:else if plist.source === 'controller'}<p class="hint" style="padding: var(--s-2)">The controller has no projects yet. Create one below.</p>{/if}
+      <details class="mini">
+        <summary>Open or create</summary>
+        <form onsubmit={e => { e.preventDefault(); openProject(idInput); idInput = ''; }}>
+          <label class="field"><span>Open by project ID</span><input bind:value={idInput} required autocomplete="off" spellcheck="false"></label>
+          <button class="btn small" disabled={ui.busy || !idInput.trim()}>Open</button>
+        </form>
+        <form onsubmit={async e => { e.preventDefault(); if (await createProject(name)) name = ''; }}>
+          <label class="field"><span>New project name</span><input bind:value={name} required autocomplete="off"></label>
+          <button class="btn small" disabled={ui.busy || !name.trim()}>Create</button>
+        </form>
+      </details>
+    </div>
   </section>
 
-  <section aria-labelledby="rail-work">
-    <h2 id="rail-work" class="eyebrow">In work {#if ui.project}<span class="count">{inWork.length}</span>{/if}</h2>
-    {#if !ui.project}<p class="hint">Open a project to see running cards.</p>
-    {:else if !ui.board}<p class="hint">Loading...</p>
-    {:else if !inWork.length}<p class="hint">No running, review, blocked or paused cards.</p>
-    {:else}
-      <ul class="plain">
-        {#each inWork as c (c.id)}
-          <li><button class="item" aria-current={c.id === ui.selected ? 'true' : undefined} onclick={() => openWork(c.id)}>
-            <span class="dot" data-status={c.status} aria-hidden="true"></span><span class="grow ellipsis">{c.title}</span><span class="sr">{c.status}</span>
-          </button></li>
-        {/each}
-      </ul>
-    {/if}
+  <section class="panel" aria-labelledby="rail-work">
+    <header><h2 id="rail-work" class="eyebrow">In work {#if ui.project}<span class="count">{inWork.length}</span>{/if}</h2></header>
+    <div class="body">
+      {#if !ui.project}<p class="hint" style="padding: var(--s-2)">Open a project to see running cards.</p>
+      {:else if !ui.board}<p class="hint" style="padding: var(--s-2)">Loading...</p>
+      {:else if !inWork.length}<p class="hint" style="padding: var(--s-2)">No running, review, blocked or paused cards.</p>
+      {:else}
+        <ul class="plain">
+          {#each inWork as c (c.id)}
+            <li><button class="rail-item" aria-current={c.id === ui.selected ? 'true' : undefined} onclick={() => openWork(c.id)} data-status={c.status}>
+              <span class="shape" aria-hidden="true"></span><span class="grow truncate">{c.title}</span><span class="faint xs">{c.status}</span>
+            </button></li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
   </section>
 
-  <section aria-labelledby="rail-sessions">
-    <h2 id="rail-sessions" class="eyebrow">Sessions {#if ui.sessions}<span class="count">{live.length} live</span>{/if}</h2>
-    {#if ui.sessionsError}<p class="hint err">{ui.sessionsError}</p>
-    {:else if !ui.sessions}<p class="hint">Loading...</p>
-    {:else if !ui.sessions.length}<p class="hint">No sessions recorded.</p>
-    {:else}
-      <ul class="plain">
-        {#each ui.sessions.slice(0, 8) as s (s.id)}
-          <li><button class="item two" aria-current={s.id === ui.session && ui.view === 'sessions' ? 'true' : undefined} onclick={() => openSession(s.id)}>
-            <span class="dot" data-session={s.status} aria-hidden="true"></span>
-            <span class="grow"><span class="ellipsis block">{s.goal || s.agent}</span><span class="faint small-t">{s.agent} | {s.status} | {relTime(s.updated_at)}</span></span>
-          </button></li>
-        {/each}
-      </ul>
-    {/if}
+  <section class="panel" aria-labelledby="rail-sessions">
+    <header><h2 id="rail-sessions" class="eyebrow">Sessions {#if ui.sessions}<span class="count">{live.length} live</span>{/if}</h2></header>
+    <div class="body">
+      {#if ui.sessionsError}<p class="hint err" style="padding: var(--s-2)">{ui.sessionsError}</p>
+      {:else if !ui.sessions}<p class="hint" style="padding: var(--s-2)">Loading...</p>
+      {:else if !ui.sessions.length}<p class="hint" style="padding: var(--s-2)">No sessions recorded.</p>
+      {:else}
+        <ul class="plain">
+          {#each railSessions as s (s.id)}
+            <li><button class="rail-item two" aria-current={s.id === ui.session && ui.view === 'sessions' ? 'true' : undefined} onclick={() => openSession(s.id)} data-session={s.status}>
+              <span class="shape" aria-hidden="true"></span>
+              <span class="grow"><span class="truncate block">{#if ui.pinned.includes(s.id)}<span class="pinmark" title="Pinned in this browser">Pinned</span>{' '}{/if}{s.goal || s.agent}</span><span class="faint xs">{s.agent} | {s.status} | {relTime(s.updated_at, ui.now)}</span></span>
+            </button></li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
   </section>
 
-  <div class="rail-foot">
-    <button class="btn small" onclick={() => (ui.theme = ui.theme === 'dark' ? 'light' : 'dark')} aria-label="Switch to {ui.theme === 'dark' ? 'light' : 'dark'} theme">{ui.theme === 'dark' ? 'Light theme' : 'Dark theme'}</button>
-    <button class="btn small" onclick={() => (ui.density = ui.density === 'compact' ? 'comfortable' : 'compact')} aria-label="Switch density">{ui.density === 'compact' ? 'Comfortable' : 'Compact'}</button>
-    {#if ui.project}<button class="btn small ghost" onclick={closeProject}>Close project</button>{/if}
+  <div class="rail-tools show-s" role="group" aria-label="Interface tools">
+    <div class="seg" role="group" aria-label="Theme">
+      <button aria-pressed={ui.theme === 'dark'} onclick={() => (ui.theme = 'dark')}>Dark</button>
+      <button aria-pressed={ui.theme === 'light'} onclick={() => (ui.theme = 'light')}>Light</button>
+    </div>
+    <button class="btn small" onclick={() => { ui.rail = false; ui.palette = true; }}>Commands</button>
   </div>
+  {#if ui.project}<div><button class="btn small ghost" onclick={closeProject}>Close project</button></div>{/if}
 </nav>

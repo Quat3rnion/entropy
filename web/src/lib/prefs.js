@@ -4,10 +4,11 @@ export const VIEWS = ['board', 'queue', 'activity', 'knowledge', 'sessions', 'se
 
 export const DEFAULTS = {
   project: '', view: 'board', theme: 'dark', density: 'compact', grouped: true,
-  recents: [], filters: {status: [], owner: 'all', priority: 'all', search: ''}
+  recents: [], pinned: [], archived: [], filters: {status: [], owner: 'all', priority: 'all', search: ''}
 };
 
 const str = (v, d) => (typeof v === 'string' ? v : d);
+const idList = v => (Array.isArray(v) ? [...new Set(v.filter(x => typeof x === 'string' && x))].slice(-200) : []);
 
 export function sanitize(raw) {
   const r = raw && typeof raw === 'object' ? raw : {};
@@ -18,6 +19,7 @@ export function sanitize(raw) {
     theme: r.theme === 'light' ? 'light' : 'dark',
     density: r.density === 'comfortable' ? 'comfortable' : 'compact',
     grouped: r.grouped !== false,
+    pinned: idList(r.pinned), archived: idList(r.archived),
     recents: Array.isArray(r.recents)
       ? r.recents.filter(x => x && typeof x.id === 'string' && x.id).slice(0, 12).map(x => ({id: x.id, name: str(x.name, '')}))
       : [],

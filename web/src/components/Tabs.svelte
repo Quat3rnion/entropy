@@ -1,5 +1,5 @@
 <script>
-  // Roving-tabindex tab list. The parent renders the matching tabpanel.
+  // Segmented tab list with roving tabindex. The parent renders the matching tabpanel.
   let {tabs, value = $bindable(), label, idPrefix = 'tab', onchange} = $props();
   function move(e, i) {
     const keys = {ArrowRight: 1, ArrowLeft: -1, Home: 'first', End: 'last'};
@@ -12,7 +12,7 @@
   }
 </script>
 
-<div class="tabs" role="tablist" aria-label={label}>
+<div class="seg scroll" role="tablist" aria-label={label}>
   {#each tabs as t, i (t.id)}
     <button role="tab" id="{idPrefix}-{t.id}" aria-selected={value === t.id} aria-controls="{idPrefix}-panel"
       tabindex={value === t.id ? 0 : -1} class:on={value === t.id}

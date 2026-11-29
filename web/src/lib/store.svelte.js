@@ -1,6 +1,6 @@
 import {api, post, readAll, enc} from './api.js';
 import * as prefs from './prefs.js';
-import {shortId} from './format.js';
+import {shortId, makeReceipt, pushReceipt, toggleIn} from './format.js';
 
 const storage = typeof localStorage !== 'undefined' ? localStorage : null;
 const initial = prefs.load(storage);
@@ -14,6 +14,8 @@ export const ui = $state({
   board: null, settings: null, boardErrors: [], meta: {}, detail: null, loadedAt: 0,
   sessions: null, sessionsError: '', session: '',
   projects: null, projectsError: '',
+  health: null, usage: null, usageError: '', runs: null, now: Date.now(),
+  receipts: [], lastTick: null,
   busy: false, notice: '', failure: ''
 });
 
@@ -26,7 +28,7 @@ if (typeof document !== 'undefined') {
     $effect(() => {
       prefs.save(storage, $state.snapshot({
         project: ui.project, view: ui.view, theme: ui.theme, density: ui.density,
-        grouped: ui.grouped, recents: ui.recents, filters: ui.filters
+        grouped: ui.grouped, recents: ui.recents, pinned: ui.pinned, archived: ui.archived, filters: ui.filters
       }));
     });
   });
@@ -121,12 +123,19 @@ export function closeProject() {
   ui.project = ''; ui.board = null; ui.settings = null; ui.meta = {}; selectCard(''); rememberUrl();
 }
 
-export async function submit(fn, okMessage = '') {
+export async function submit(fn, okMessage = '', target = '') {
   if (ui.busy) return false;
   ui.busy = true; ui.failure = ''; ui.notice = '';
-  try { const r = await fn(); ui.notice = typeof okMessage === 'function' ? okMessage(r) : okMessage; return true; }
-  catch (e) { ui.failure = e.message; return false; }
-  finally { ui.busy = false; }
+  try {
+    const r = await fn();
+    ui.notice = typeof okMessage === 'function' ? okMessage(r) : okMessage;
+    ui.receipts = pushReceipt(ui.receipts, makeReceipt(true, ui.notice, target));
+    return true;
+  } catch (e) {
+    ui.failure = e.message;
+    ui.receipts = pushReceipt(ui.receipts, makeReceipt(false, e.message, target));
+    return false;
+  } finally { ui.busy = false; }
 }
 
 export const createProject = name => submit(async () => {
@@ -146,13 +155,14 @@ export const createCard = fields => submit(async () => {
 export const cardAction = action => submit(async () => {
   await post(`/cards/${enc(ui.selected)}/${action}`);
   await Promise.all([refreshBoard(), refreshDetail()]);
-}, `Card ${action} requested.`);
+}, `Card ${action} requested.`, ui.detail?.card?.title ?? cards().find(c => c.id === ui.selected)?.title ?? shortId(ui.selected));
 
 export const dispatchTick = () => submit(async () => {
   const r = await post('/tick', {project_id: ui.project});
+  ui.lastTick = {at: new Date().toISOString(), reserved: Array.isArray(r?.reserved) ? r.reserved : []};
   await Promise.all([refreshBoard(), refreshDetail()]);
   return r;
-}, r => `Dispatch tick complete. Reserved: ${r?.reserved?.length ?? 0}.`);
+}, r => `Dispatch tick complete. Reserved: ${r?.reserved?.length ?? 0}.`, ui.project ? projectLabel(ui.project) : '');
 
 export async function refreshSessions() {
   try {
@@ -161,16 +171,41 @@ export async function refreshSessions() {
   } catch (e) { ui.sessionsError = e.message; }
 }
 
-let timer;
+// Controller health, measured by the browser: round-trip time of GET /api/health.
+export async function refreshHealth() {
+  const t0 = performance.now();
+  try {
+    const h = await api('/health');
+    ui.health = {status: String(h?.status ?? 'unknown'), ms: Math.round(performance.now() - t0), at: Date.now(), error: ''};
+  } catch (e) { ui.health = {status: 'unreachable', ms: null, at: Date.now(), error: e.message}; }
+}
+
+export async function refreshUsage() {
+  try { ui.usage = await api('/usage'); ui.usageError = ''; } catch (e) { ui.usageError = e.message; }
+}
+
+export async function refreshRuns() {
+  try { ui.runs = await api('/runs'); } catch { /* keep the last list; the Runs tab shows its own error */ }
+}
+
+let timer, clockTimer;
 export function startPolling() {
   stopPolling();
   const loop = async () => {
-    if (!document.hidden && !ui.busy) await Promise.all([refreshBoard(), refreshDetail(), refreshSessions(), refreshProjects()]);
+    if (!document.hidden && !ui.busy) await Promise.all([refreshHealth(), refreshBoard(), refreshDetail(), refreshSessions(), refreshProjects(), refreshUsage(), refreshRuns()]);
     timer = setTimeout(loop, 5000);
   };
   timer = setTimeout(loop, 5000);
+  clockTimer = setInterval(() => { ui.now = Date.now(); }, 2000);
   if (ui.project) refreshBoard();
-  refreshSessions(); refreshProjects();
+  refreshHealth(); refreshSessions(); refreshProjects(); refreshUsage(); refreshRuns();
   return stopPolling;
 }
-export function stopPolling() { clearTimeout(timer); }
+export function stopPolling() { clearTimeout(timer); clearInterval(clockTimer); }
+
+export function togglePin(id) { ui.pinned = toggleIn(ui.pinned, id); }
+export function toggleArchive(id) {
+  const on = !ui.archived.includes(id);
+  ui.archived = toggleIn(ui.archived, id);
+  if (on) ui.pinned = ui.pinned.filter(x => x !== id);
+}

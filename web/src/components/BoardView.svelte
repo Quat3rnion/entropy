@@ -1,7 +1,8 @@
 <script>
-  import CardRow from './CardRow.svelte';
-  import {ui, cards, createCard} from '../lib/store.svelte.js';
-  import {STATUSES, STATUS_HELP, filterCards, queueRows} from '../lib/format.js';
+  import StatusMark from './StatusMark.svelte';
+  import FilterBar from './FilterBar.svelte';
+  import {ui, cards, createCard, selectCard} from '../lib/store.svelte.js';
+  import {STATUSES, STATUS_HELP, filterCards, queueRows, relTime} from '../lib/format.js';
   let title = $state(''), body = $state(''), priority = $state(0), deps = $state(''), open = $state(false);
   const all = $derived(cards());
   const byId = $derived(new Map(all.map(c => [c.id, c])));
@@ -9,6 +10,7 @@
   const pos = $derived(new Map(queueRows(ui.board).map(r => [r.cardId, r.position])));
   const groups = $derived(STATUSES.map(s => ({status: s, rows: shown.filter(c => c.status === s)})).filter(g => g.rows.length));
   const flat = $derived([...shown].sort((a, b) => (pos.get(a.id) ?? 1e6) - (pos.get(b.id) ?? 1e6) || b.created_at.localeCompare(a.created_at)));
+  const sections = $derived(ui.grouped ? groups.map(g => ({key: g.status, status: g.status, rows: g.rows})) : [{key: 'flat', status: '', rows: flat}]);
   async function submit(e) {
     e.preventDefault();
     const ok = await createCard({title, body, priority, dependencies: deps.split(',').map(x => x.trim()).filter(Boolean)});
@@ -20,42 +22,65 @@
     const i = rows.indexOf(document.activeElement); if (i < 0) return;
     e.preventDefault(); rows[Math.max(0, Math.min(rows.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)))].focus();
   }
+  const owner = c => { const m = ui.meta[c.id]; return m?.owner === undefined ? (m ? 'unknown' : 'loading') : (m.owner || 'unclaimed'); };
+  const attempts = c => { const m = ui.meta[c.id]; return m?.attempts === undefined ? (m ? 'unknown' : '...') : m.attempts; };
+  const openDeps = c => c.dependencies.filter(d => byId.get(d)?.status !== 'done' && byId.get(d)?.status !== 'canceled').length;
 </script>
 
 {#if !ui.project}
-  <div class="empty"><h2>No project open</h2><p>Pick a project in the left rail, open one by ID, or create one.</p></div>
+  <section class="panel"><div class="empty"><h2>No project open</h2><p>Pick a project in the left rail or header, open one by ID, or create one.</p></div></section>
 {:else}
-  {#if ui.boardErrors.length}<p class="alert" role="alert">{ui.boardErrors.join(' | ')}</p>{/if}
-  <details class="newcard" bind:open>
-    <summary class="btn">New card</summary>
-    <form class="form" onsubmit={submit}>
-      <label class="field"><span>Title</span><input required bind:value={title}></label>
-      <label class="field"><span>Description</span><textarea rows="3" bind:value={body}></textarea></label>
-      <div class="split">
-        <label class="field"><span>Priority</span><input required type="number" step="1" min="-2147483648" max="2147483647" bind:value={priority}></label>
-        <label class="field"><span>Dependency IDs (comma-separated)</span><input bind:value={deps} spellcheck="false"></label>
-      </div>
-      <div><button class="btn primary" disabled={ui.busy || !title.trim()}>Create card</button></div>
-    </form>
+  {#if ui.boardErrors.length}<p class="note bad" role="alert">{ui.boardErrors.join(' | ')}</p>{/if}
+
+  <details class="disclosure" bind:open>
+    <summary><b>New card</b><span class="faint small">New cards begin as draft. Mark one ready so a dispatch tick can reserve it.</span></summary>
+    <div class="dbody">
+      <form class="form" onsubmit={submit}>
+        <label class="field"><span>Title</span><input required bind:value={title}></label>
+        <label class="field"><span>Description</span><textarea rows="3" bind:value={body}></textarea></label>
+        <div class="split">
+          <label class="field"><span>Priority</span><input required type="number" step="1" min="-2147483648" max="2147483647" bind:value={priority}></label>
+          <label class="field"><span>Dependency IDs (comma-separated)</span><input bind:value={deps} spellcheck="false"></label>
+        </div>
+        <div><button class="btn primary" disabled={ui.busy || !title.trim()}>Create card</button></div>
+      </form>
+    </div>
   </details>
 
-  {#if !ui.board}<p class="hint pad">Loading board...</p>
-  {:else if !all.length}<div class="empty"><h2>No cards yet</h2><p>Create a card to start. New cards begin as draft; mark one ready so a dispatch tick can reserve it.</p></div>
-  {:else if !shown.length}<div class="empty"><h2>No cards match the filters</h2><p>{all.length} cards hidden. Clear the filters in the toolbar.</p></div>
-  {:else if ui.grouped}
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <div class="list" role="list" onkeydown={nav}>
-      {#each groups as g (g.status)}
-        <details class="group" open>
-          <summary><span class="dot" data-status={g.status} aria-hidden="true"></span><b>{g.status}</b><span class="count">{g.rows.length}</span><span class="faint hide-s">{STATUS_HELP[g.status]}</span></summary>
-          {#each g.rows as c (c.id)}<div role="listitem"><CardRow card={c} position={pos.get(c.id)} {byId} /></div>{/each}
-        </details>
-      {/each}
+  <section class="panel" aria-labelledby="board-h">
+    <header><h2 id="board-h">Cards {#if ui.board}<span class="count">{shown.length}</span>{/if}</h2>
+      <span class="faint small hide-s">Select a row to open the inspector. Arrow keys move between rows.</span></header>
+    <FilterBar showGroup shown={shown.length} />
+    <div class="body flush">
+      {#if !ui.board}<p class="hint" style="padding: var(--s-4)">Loading board...</p>
+      {:else if !all.length}<div class="empty"><h2>No cards yet</h2><p>Create a card to start.</p></div>
+      {:else if !shown.length}<div class="empty"><h2>No cards match the filters</h2><p>{all.length} cards hidden. Clear the filters above.</p></div>
+      {:else}
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div class="table-wrap" onkeydown={nav}>
+          <table class="data stackable">
+            <caption class="sr">Cards{ui.grouped ? ', grouped by status' : ''}</caption>
+            <thead><tr><th scope="col">Pri</th><th scope="col">Card</th><th scope="col">Status</th><th scope="col">Owner</th><th scope="col" class="num">Attempts</th><th scope="col">Deps</th><th scope="col">Queue</th><th scope="col">Created</th></tr></thead>
+            {#each sections as g (g.key)}
+              <tbody>
+                {#if g.status}<tr class="grp"><th colspan="8" scope="colgroup"><span class="cluster"><span class="badge plain" data-status={g.status}><span class="shape" aria-hidden="true"></span>{g.status}</span><span class="count">{g.rows.length}</span><span class="faint small hide-s" style="font-weight:400;text-transform:none">{STATUS_HELP[g.status]}</span></span></th></tr>{/if}
+                {#each g.rows as c (c.id)}
+                  <tr aria-selected={ui.selected === c.id} onclick={() => selectCard(c.id)}>
+                    <td data-label="Priority"><span class="prio" title="Priority {c.priority}" class:hi={c.priority > 0} class:lo={c.priority < 0}>P{c.priority > 0 ? '+' : ''}{c.priority}</span></td>
+                    <td data-label="Card" class="wrap"><button class="cell-title" data-row aria-pressed={ui.selected === c.id} onclick={e => { e.stopPropagation(); selectCard(c.id); }}>{c.title}</button><span class="cell-sub mono">{c.id.replace(/^card-/, '').slice(0, 8)}</span></td>
+                    <td data-label="Status"><StatusMark status={c.status} /></td>
+                    <td data-label="Owner">{owner(c)}</td>
+                    <td data-label="Attempts" class="num">{attempts(c)}</td>
+                    <td data-label="Dependencies">{#if c.dependencies.length}{c.dependencies.length}{#if openDeps(c)} <span class="warn-t">({openDeps(c)} open)</span>{/if}{:else}<span class="faint">none</span>{/if}</td>
+                    <td data-label="Queue position">{#if pos.get(c.id)}#{pos.get(c.id)}{:else}<span class="faint">none</span>{/if}</td>
+                    <td data-label="Created" class="nowrap"><time datetime={c.created_at}>{relTime(c.created_at, ui.now)}</time></td>
+                  </tr>
+                {/each}
+              </tbody>
+            {/each}
+          </table>
+        </div>
+      {/if}
     </div>
-  {:else}
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <div class="list" role="list" onkeydown={nav}>
-      {#each flat as c (c.id)}<div role="listitem"><CardRow card={c} position={pos.get(c.id)} {byId} /></div>{/each}
-    </div>
-  {/if}
+  </section>
 {/if}

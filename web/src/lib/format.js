@@ -183,3 +183,107 @@ export function groupEvents(events) {
   }
   return groups;
 }
+
+// ---- Redaction of free text (log lines, event details, transcripts) ----
+// `redact` above handles structured values. Log text needs substring rules.
+export const REDACTION_RULES = [
+  {id: 'token-prefix', label: 'Known token shapes (sk-, ghp_, glpat-, xoxb-, JWT)', pattern: /\b(?:sk-|ghp_|glpat-|xox[bap]-)[\w.-]{8,}|\beyJ[\w-]{8,}\.[\w-]{4,}\.[\w-]{4,}/g, replace: '[redacted]'},
+  {id: 'bearer', label: 'Bearer credentials', pattern: /\bBearer\s+[\w.~+/-]{8,}=*/gi, replace: 'Bearer [redacted]'},
+  {id: 'assignment', label: 'key, token, secret, password or authorization assignments', pattern: /\b((?:api[_-]?key|access[_-]?key|token|secret|passw(?:or)?d|authorization|credential|cookie)\w*\s*[:=]\s*)(?:Bearer\s+)?(?:"[^"]*"|'[^']*'|[^\s,;&]+)/gi, replace: '$1[redacted]'}
+];
+
+export function redactText(text) {
+  let out = String(text ?? '');
+  for (const r of REDACTION_RULES) out = out.replace(r.pattern, r.replace);
+  return out;
+}
+
+// Redact structured data, then string leaves too, before showing raw JSON.
+export function redactDeep(value) {
+  const first = redact(value);
+  const walk = v => (typeof v === 'string' ? redactText(v) : Array.isArray(v) ? v.map(walk) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x)])) : v);
+  return walk(first);
+}
+
+// ---- Health thresholds. Green, amber, red are UI thresholds, not controller policy. ----
+export const THRESHOLDS = {latencyMs: [400, 1500], boardAgeS: [12, 30]};
+export function level(value, [amber, red]) {
+  if (value === null || value === undefined || Number.isNaN(value)) return 'unknown';
+  return value >= red ? 'bad' : value >= amber ? 'warn' : 'ok';
+}
+const RANK = {ok: 0, unknown: 1, warn: 2, bad: 3};
+export const worst = levels => levels.reduce((a, b) => (RANK[b] > RANK[a] ? b : a), 'ok');
+
+// Connection text for the header. Derived only from what the browser measured.
+export function connection(health, now = Date.now()) {
+  if (!health || !health.at) return {tone: 'unknown', text: 'Checking controller'};
+  if (health.error) return {tone: 'bad', text: 'Controller unreachable'};
+  const ms = health.ms, lv = level(ms, THRESHOLDS.latencyMs);
+  const age = (now - health.at) / 1000;
+  if (age > 20) return {tone: 'warn', text: 'Controller check is stale'};
+  return {tone: lv === 'unknown' ? 'ok' : lv, text: health.status === 'ok' ? 'Controller connected' : `Controller reports ${health.status}`};
+}
+
+// ---- Sessions ----
+export const liveSession = s => s?.status === 'running' || s?.status === 'waiting';
+
+export function sessionMatches(s, q) {
+  const needle = String(q ?? '').trim().toLowerCase();
+  if (!needle) return true;
+  return `${s.goal ?? ''} ${s.agent ?? ''} ${s.id ?? ''} ${s.status ?? ''} ${s.project ?? ''}`.toLowerCase().includes(needle);
+}
+
+// filter: all | live | pinned | archived. Pins and archive marks are browser preferences.
+export function sessionRows(list, {q = '', filter = 'all', pinned = [], archived = []} = {}) {
+  const pin = new Set(pinned), arch = new Set(archived);
+  const rows = (list ?? []).filter(s => sessionMatches(s, q)).filter(s => {
+    if (filter === 'archived') return arch.has(s.id);
+    if (arch.has(s.id)) return false;
+    if (filter === 'live') return liveSession(s);
+    if (filter === 'pinned') return pin.has(s.id);
+    return true;
+  });
+  return rows.map(s => ({s, pinned: pin.has(s.id), archived: arch.has(s.id)}))
+    .sort((a, b) => (b.pinned - a.pinned) || String(b.s.updated_at).localeCompare(String(a.s.updated_at)));
+}
+
+export function toggleIn(list, id) {
+  return list.includes(id) ? list.filter(x => x !== id) : [...list, id].slice(-200);
+}
+
+export function splitInjections(list) {
+  const rows = [...(list ?? [])].sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+  return {pending: rows.filter(r => r.state === 'pending'), settled: rows.filter(r => r.state !== 'pending').reverse()};
+}
+
+// ---- Active jobs for the strip. Only real controller state. ----
+export function activeJobs({cards = [], sessions = [], runs = []} = {}) {
+  const byCard = new Map();
+  for (const r of runs) if (r && r.state !== 'terminated' && !r.terminal) byCard.set(r.card_id, r);
+  const jobs = [];
+  const running = cards.filter(c => c.status === 'running');
+  for (const c of running) {
+    const run = byCard.get(c.id);
+    jobs.push({key: 'card-' + c.id, kind: 'card', id: c.id, label: c.title, sub: run ? `worker ${run.worker}` : 'no run record', heartbeat: run?.last_heartbeat ?? null});
+    byCard.delete(c.id);
+  }
+  for (const r of byCard.values()) jobs.push({key: 'run-' + r.id, kind: 'run', id: r.card_id, label: cards.find(c => c.id === r.card_id)?.title ?? 'run ' + shortId(r.id), sub: `worker ${r.worker}`, heartbeat: r.last_heartbeat});
+  for (const s of sessions.filter(liveSession)) jobs.push({key: 'ses-' + s.id, kind: 'session', id: s.id, label: s.goal || s.agent, sub: `${s.agent} ${s.status}`, heartbeat: null});
+  return jobs;
+}
+
+// ---- Activity feed. Flatten events from many cards, newest first. ----
+export function feedRows(rows, phase = 'all') {
+  const out = [];
+  for (const r of rows ?? []) for (const e of r.events ?? []) {
+    if (phase !== 'all' && phaseOf(e.kind) !== phase) continue;
+    out.push({key: `${r.card.id}:${e.seq}`, card: r.card, e});
+  }
+  return out.sort((a, b) => String(b.e.at).localeCompare(String(a.e.at)) || (b.e.seq ?? 0) - (a.e.seq ?? 0));
+}
+
+// ---- Action receipts. Kept in memory for this tab only. ----
+export function makeReceipt(ok, text, target = '', at = new Date().toISOString()) {
+  return {at, ok: !!ok, text: String(text ?? ''), target: String(target ?? '')};
+}
+export const pushReceipt = (list, r, cap = 50) => [r, ...list].slice(0, cap);

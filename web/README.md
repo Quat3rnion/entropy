@@ -13,17 +13,23 @@ Set `ENTROPY_CONTROLLER` to the address of the running controller. Vite forwards
 
 ## Layout
 
-- Left rail: projects, cards in work, live sessions, theme and density switches.
-- Work area toolbar: project picker, view tabs (Board, Queue, Activity, Knowledge, Sessions, Settings), search, status/owner/priority filters, group toggle and **Dispatch**.
-- Right drawer: card inspector with Overview, Workspace, Patch, Checks, Activity, Delegation, Publish and Knowledge tabs. On narrow screens the rail is a slide-over and the drawer is a full-screen sheet.
+The look follows the Model Brewery workbench (`docs/visual-direction.md`): IBM Plex Sans (self-hosted through `@fontsource-variable/ibm-plex-sans`), a purple-tinted dark palette with a light theme of the same geometry, flat bordered panels, no general shadows, and `--s-1..--s-6` and `--r-sm..--r-pill` tokens in `src/style.css`.
+
+- Sticky translucent header: brand mark, project picker, horizontally scrollable section tabs (Board, Queue, Activity, Knowledge, Sessions, Control Center), a text connection status measured from `GET /api/health`, a Dark or Light segmented control, `Ctrl K` and **Dispatch**. When cards are running or sessions are live, an active-job strip sits under the header.
+- Left rail: projects, cards in work, sessions (pinned first). Central work area: a vertical stack of `.panel` sections with dense tables that reflow to labelled blocks at 640px. Right drawer: card inspector with Overview, Workspace, Patch, Checks, Activity, Delegation, Publish and Knowledge tabs. On narrow screens the rail is a slide-over and the drawer is a full-screen sheet.
+- Health footer: controller round trip, board read age, visible error count, live sessions and cache read share, with green, amber and red thresholds (`THRESHOLDS` in `src/lib/format.js`). These are interface thresholds, not controller policy.
+- Control Center groups Health, Security, Action receipts, Publication policy, Agents, Extensions, Usage and Display. Security shows connection state, that the page holds no credential, that the controller enforces trust, and the log redaction policy.
 - `Ctrl+K` (or `Cmd+K`) opens a command palette. `/` focuses search. `Esc` closes the drawer, rail or palette. Arrow keys move between rows and tabs.
 
-The last project, view, filters, theme and density are kept in `localStorage` (`entropy.operator.v2`). The rail lists projects from `GET /api/projects` by name and refreshes every five seconds. If that request fails, the rail says so and falls back to projects remembered in this browser; it keeps the last good controller list while a later refresh fails. You can also open a project by ID.
+Session pin and archive marks are browser preferences only; the controller has no endpoint for them. The activity feed polls per-card events every five seconds; there is no push stream. The usage ring shows cache read share because `GET /api/usage` reports no context window size. Action receipts live in memory for the tab.
+
+The last project, view, filters, theme, density, pins and archive marks are kept in `localStorage` (`entropy.operator.v2`). The rail lists projects from `GET /api/projects` by name and refreshes every five seconds. If that request fails, the rail says so and falls back to projects remembered in this browser; it keeps the last good controller list while a later refresh fails. You can also open a project by ID.
 
 ## Rules the UI keeps
 
 - A card with no recorded check shows `not_run`. A failed read shows "unavailable". Neither is shown as passed.
 - Failed requests show their error text in the page. No data is invented: where the controller has no endpoint (skills and MCP catalog, delegation contract, publication candidate), the page says so.
+- Event details, raw events, transcripts, trace events and extension configuration are shown through a redaction filter (`redactText`, `redactDeep`). It is a display filter and does not replace controller redaction.
 - The page never enforces policy. The controller does; trust and publication policy are read-only here.
 
 ## API used
