@@ -68,6 +68,66 @@ enum Cmd {
         #[arg(long)]
         agent: Option<String>,
     },
+    /// List project notes.
+    Notes {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        project: String,
+    },
+    /// List project todos, optionally only ready ones under a plan.
+    Todos {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        plan: Option<String>,
+        #[arg(long)]
+        ready: bool,
+    },
+    /// List saved plans.
+    Plans {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        project: String,
+    },
+    /// Submit a plan review decision.
+    PlanReview {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long, value_parser = ["proposed", "changes_requested", "approved", "in_progress", "verified"])]
+        status: String,
+        #[arg(long)]
+        reviewer: Option<String>,
+        #[arg(long)]
+        revision: Option<String>,
+        #[arg(long)]
+        rationale: Option<String>,
+    },
+    /// List artifacts attached to a knowledge object.
+    Artifacts {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        owner: String,
+    },
+    /// Search notes, todos and plans in one project.
+    KnowledgeSearch {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        query: String,
+    },
     /// Broadcast a durable message to named agents.
     Broadcast {
         #[arg(long)]
@@ -181,6 +241,105 @@ fn main() {
             };
             match summary {
                 Ok(summary) => println!("{}", serde_json::to_string(&summary).unwrap_or_default()),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Notes { dir, project } => {
+            let controller = open(&dir, 1);
+            println!(
+                "{}",
+                serde_json::to_string(&controller.knowledge.notes(&project).unwrap_or_default())
+                    .unwrap_or_default()
+            );
+        }
+        Cmd::Todos {
+            dir,
+            project,
+            plan,
+            ready,
+        } => {
+            let controller = open(&dir, 1);
+            let todos = if ready {
+                controller
+                    .knowledge
+                    .ready_todos(&project, plan.as_deref().unwrap_or(""))
+            } else {
+                controller.knowledge.todos(&project, plan.as_deref())
+            };
+            match todos {
+                Ok(todos) => println!("{}", serde_json::to_string(&todos).unwrap_or_default()),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Plans { dir, project } => {
+            let controller = open(&dir, 1);
+            println!(
+                "{}",
+                serde_json::to_string(&controller.knowledge.plans(&project).unwrap_or_default())
+                    .unwrap_or_default()
+            );
+        }
+        Cmd::PlanReview {
+            dir,
+            id,
+            status,
+            reviewer,
+            revision,
+            rationale,
+        } => {
+            let controller = open(&dir, 1);
+            let parsed = match status.as_str() {
+                "changes_requested" => harness::knowledge::PlanStatus::ChangesRequested,
+                "approved" => harness::knowledge::PlanStatus::Approved,
+                "in_progress" => harness::knowledge::PlanStatus::InProgress,
+                "verified" => harness::knowledge::PlanStatus::Verified,
+                _ => harness::knowledge::PlanStatus::Proposed,
+            };
+            match controller.knowledge.set_plan_status(
+                &id,
+                parsed,
+                reviewer.as_deref(),
+                revision.as_deref(),
+                rationale.as_deref(),
+            ) {
+                Ok(plan) => println!("{}", serde_json::to_string(&plan).unwrap_or_default()),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Artifacts {
+            dir,
+            project,
+            kind,
+            owner,
+        } => {
+            let controller = open(&dir, 1);
+            match controller.knowledge.artifacts(&project, &kind, &owner) {
+                Ok(artifacts) => {
+                    println!("{}", serde_json::to_string(&artifacts).unwrap_or_default())
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::KnowledgeSearch {
+            dir,
+            project,
+            query,
+        } => {
+            let controller = open(&dir, 1);
+            match controller.knowledge.search(&project, &query) {
+                Ok(found) => println!("{found}"),
                 Err(err) => {
                     eprintln!("error: {err}");
                     std::process::exit(1);

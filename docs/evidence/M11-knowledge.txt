@@ -1,0 +1,16 @@
+$ TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-m11-knowledge-target cargo test -p harness --test m11_knowledge -- --nocapture
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.70s
+     Running tests/m11_knowledge.rs (/arboretum/entropy-m11-knowledge-target/debug/deps/m11_knowledge-8e1aec2108ffb04e)
+
+running 7 tests
+test pins_are_idempotent_and_session_scoped ... ok
+test artifacts_are_immutable_and_listed_by_project_and_owner ... ok
+test search_matches_across_sections_in_one_project ... ok
+test ready_todos_require_completed_dependencies_in_the_same_plan ... ok
+test plan_review_binds_approval_and_execution_to_the_current_revision ... ok
+test note_updates_require_current_revision_and_survive_reopen ... ok
+test only_one_writer_can_replace_a_note_at_the_same_revision ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+

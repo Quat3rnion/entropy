@@ -350,6 +350,162 @@ impl Api {
                 Ok(None) => not_found(key),
                 Err(err) => bad(&err),
             },
+            ("GET", ["api", "knowledge", "notes"]) => {
+                let project = query_param(path, "project").unwrap_or_default();
+                match self.controller.knowledge.notes(&project) {
+                    Ok(notes) => ok(json!(notes)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "knowledge", "notes"]) => {
+                let note: crate::knowledge::Note = match serde_json::from_str(body) {
+                    Ok(note) => note,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let expected = query_param(path, "expected").unwrap_or_default();
+                let expected = if expected.is_empty() {
+                    None
+                } else {
+                    Some(expected.as_str())
+                };
+                match self.controller.knowledge.upsert_note(&note, expected) {
+                    Ok(saved) => ok(json!(saved)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "knowledge", "todos"]) => {
+                let project = query_param(path, "project").unwrap_or_default();
+                let plan = query_param(path, "plan");
+                match self.controller.knowledge.todos(&project, plan.as_deref()) {
+                    Ok(todos) => ok(json!(todos)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "knowledge", "todos"]) => {
+                let todo: crate::knowledge::Todo = match serde_json::from_str(body) {
+                    Ok(todo) => todo,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self.controller.knowledge.upsert_todo(&todo) {
+                    Ok(saved) => ok(json!(saved)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "knowledge", "plans"]) => {
+                let project = query_param(path, "project").unwrap_or_default();
+                match self.controller.knowledge.plans(&project) {
+                    Ok(plans) => ok(json!(plans)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "knowledge", "plans"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let project = payload["project_id"].as_str().unwrap_or("");
+                let title = payload["title"].as_str().unwrap_or("");
+                let markdown = payload["markdown"].as_str().unwrap_or("");
+                match self
+                    .controller
+                    .knowledge
+                    .create_plan(project, title, markdown)
+                {
+                    Ok(plan) => (201, serde_json::to_string(&plan).unwrap_or_default()),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "knowledge", "plans", plan_id, "review"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let status = match payload["status"].as_str().unwrap_or("proposed") {
+                    "changes_requested" => crate::knowledge::PlanStatus::ChangesRequested,
+                    "approved" => crate::knowledge::PlanStatus::Approved,
+                    "in_progress" => crate::knowledge::PlanStatus::InProgress,
+                    "verified" => crate::knowledge::PlanStatus::Verified,
+                    _ => crate::knowledge::PlanStatus::Proposed,
+                };
+                let reviewer = payload["reviewer"].as_str();
+                let revision = payload["revision"].as_str();
+                let rationale = payload["rationale"].as_str();
+                match self
+                    .controller
+                    .knowledge
+                    .set_plan_status(plan_id, status, reviewer, revision, rationale)
+                {
+                    Ok(plan) => ok(json!(plan)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "knowledge", "plans", plan_id, "edit"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let markdown = payload["markdown"].as_str().unwrap_or("");
+                let expected = payload["revision"].as_str().unwrap_or("");
+                match self
+                    .controller
+                    .knowledge
+                    .set_plan_markdown(plan_id, markdown, expected)
+                {
+                    Ok(plan) => ok(json!(plan)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "knowledge", "artifacts"]) => {
+                let project = query_param(path, "project").unwrap_or_default();
+                let owner_kind = query_param(path, "kind").unwrap_or_default();
+                let owner_id = query_param(path, "owner").unwrap_or_default();
+                match self
+                    .controller
+                    .knowledge
+                    .artifacts(&project, &owner_kind, &owner_id)
+                {
+                    Ok(artifacts) => ok(json!(artifacts)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "knowledge", "artifacts"]) => {
+                let artifact: crate::knowledge::Artifact = match serde_json::from_str(body) {
+                    Ok(artifact) => artifact,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self.controller.knowledge.upsert_artifact(&artifact) {
+                    Ok(saved) => ok(json!(saved)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "knowledge", "pin"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let session = payload["session_id"].as_str().unwrap_or("");
+                let kind = payload["kind"].as_str().unwrap_or("");
+                let id = payload["id"].as_str().unwrap_or("");
+                match self.controller.knowledge.pin(session, kind, id) {
+                    Ok(()) => ok(json!({"session_id": session, "kind": kind, "id": id})),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "knowledge", "pinned"]) => {
+                let session = query_param(path, "session").unwrap_or_default();
+                match self.controller.knowledge.pinned(&session) {
+                    Ok(pinned) => ok(json!(pinned)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "knowledge", "search"]) => {
+                let project = query_param(path, "project").unwrap_or_default();
+                let needle = query_param(path, "q").unwrap_or_default();
+                match self.controller.knowledge.search(&project, &needle) {
+                    Ok(found) => ok(found),
+                    Err(err) => bad(&err),
+                }
+            }
             _ => (404, json!({"error": "not found"}).to_string()),
         }
     }

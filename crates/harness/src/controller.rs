@@ -10,6 +10,7 @@ use crate::budget::{Budget, BudgetLedger};
 use crate::dispatch::{Decision, Dispatcher, WaitReason};
 use crate::effect::EffectLedger;
 use crate::journal::{Intent, Journal, RecoveryAction};
+use crate::knowledge::KnowledgeStore;
 use crate::lifecycle::{Lifecycle, RunState, TerminalKind};
 use crate::messaging::Messaging;
 use crate::sessions::SessionRegistry;
@@ -40,6 +41,7 @@ pub struct Controller {
     pub messaging: Arc<Messaging>,
     pub effects: Arc<EffectLedger>,
     pub lifecycle: Arc<Lifecycle>,
+    pub knowledge: Arc<KnowledgeStore>,
     pub dir: PathBuf,
 }
 
@@ -69,6 +71,9 @@ impl Controller {
             ),
             lifecycle: Arc::new(
                 Lifecycle::open(&dir.join("lifecycle.db")).map_err(|e| e.to_string())?,
+            ),
+            knowledge: Arc::new(
+                KnowledgeStore::open(&dir.join("knowledge.db")).map_err(|e| e.to_string())?,
             ),
             board,
             dir: dir.to_path_buf(),

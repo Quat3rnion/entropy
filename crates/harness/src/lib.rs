@@ -20,6 +20,7 @@ pub mod execution;
 pub mod fixture;
 pub mod forge;
 pub mod journal;
+pub mod knowledge;
 pub mod leases;
 pub mod lifecycle;
 pub mod memory;
