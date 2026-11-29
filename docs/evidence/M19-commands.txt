@@ -1,0 +1,15 @@
+$ TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-m19-commands-target cargo test -p harness --test m19_commands -- --nocapture
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.20s
+     Running tests/m19_commands.rs (/arboretum/entropy-m19-commands-target/debug/deps/m19_commands-e4e5602f3b85ed39)
+
+running 6 tests
+test arguments_are_trimmed_and_defaults_are_normalized ... ok
+test all_catalog_commands_parse ... ok
+test evaluate_returns_actions_and_describes_requests_not_completion ... ok
+test evaluating_commands_does_not_apply_their_actions ... ok
+test invalid_commands_return_useful_errors ... ok
+test informational_commands_defer_to_controller_and_help_lists_commands ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

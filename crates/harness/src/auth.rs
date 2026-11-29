@@ -1,0 +1,222 @@
+//! Operator credentials and opaque sessions for a local controller.
+
+use argon2::{
+    password_hash::{Error as PasswordError, PasswordHasher, PasswordVerifier},
+    Argon2,
+};
+use chrono::{DateTime, Utc};
+use rusqlite::{params, types::Type, Connection, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{path::Path, time::Duration};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Viewer,
+    Operator,
+    Admin,
+    Owner,
+}
+
+impl Role {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Operator => "operator",
+            Self::Admin => "admin",
+            Self::Owner => "owner",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Principal {
+    pub id: String,
+    pub name: String,
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    pub token: String,
+    pub principal: Principal,
+    pub created_at: DateTime<Utc>,
+}
+
+pub struct AuthStore {
+    db: Connection,
+}
+
+impl AuthStore {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        Self::init(Connection::open(path).map_err(storage_error)?)
+    }
+
+    pub fn open_in_memory() -> Result<Self, String> {
+        Self::init(Connection::open_in_memory().map_err(storage_error)?)
+    }
+
+    fn init(db: Connection) -> Result<Self, String> {
+        db.busy_timeout(Duration::from_secs(5))
+            .map_err(storage_error)?;
+        db.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS auth_principals (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 name TEXT UNIQUE NOT NULL,
+                 role TEXT NOT NULL CHECK (role IN ('viewer', 'operator', 'admin', 'owner')),
+                 password_hash TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS auth_sessions (
+                 token_hash BLOB PRIMARY KEY NOT NULL,
+                 principal_id TEXT NOT NULL REFERENCES auth_principals (id),
+                 created_at TEXT NOT NULL
+             );",
+        )
+        .map_err(storage_error)?;
+        Ok(Self { db })
+    }
+
+    /// Create a principal or update the exact name, invalidating all prior sessions.
+    pub fn set_password(
+        &self,
+        name: &str,
+        role: Role,
+        password: &str,
+    ) -> Result<Principal, String> {
+        if name.trim().is_empty() || password.trim().is_empty() {
+            return Err("Name and password must not be blank.".into());
+        }
+        // Argon2 generates a random salt and includes it in the PHC string.
+        let hash = Argon2::default()
+            .hash_password(password.as_bytes())
+            .map_err(|_| "Could not hash the password.".to_string())?
+            .to_string();
+        let tx = self.db.unchecked_transaction().map_err(storage_error)?;
+        let principal = tx
+            .query_row(
+                "INSERT INTO auth_principals (id, name, role, password_hash)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (name) DO UPDATE SET
+                     role = excluded.role, password_hash = excluded.password_hash
+                 RETURNING id, name, role",
+                params![Uuid::new_v4().to_string(), name, role.key(), hash],
+                read_principal,
+            )
+            .map_err(storage_error)?;
+        tx.execute(
+            "DELETE FROM auth_sessions WHERE principal_id = ?1",
+            [&principal.id],
+        )
+        .map_err(storage_error)?;
+        tx.commit().map_err(storage_error)?;
+        Ok(principal)
+    }
+
+    pub fn authenticate(&self, name: &str, password: &str) -> Result<Option<Session>, String> {
+        let Some((principal, hash)) = self
+            .db
+            .query_row(
+                "SELECT id, name, role, password_hash FROM auth_principals WHERE name = ?1",
+                [name],
+                |row| Ok((read_principal(row)?, row.get::<_, String>(3)?)),
+            )
+            .optional()
+            .map_err(storage_error)?
+        else {
+            return Ok(None);
+        };
+        match Argon2::default().verify_password(password.as_bytes(), hash.as_str()) {
+            Ok(()) => {}
+            Err(PasswordError::PasswordInvalid) => return Ok(None),
+            Err(_) => return Err("Could not verify the password hash.".into()),
+        }
+
+        // Two independent UUIDv4 values give the bearer token 244 random bits.
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let created_at = Utc::now();
+        // Do not issue a session if the credentials changed during verification.
+        let inserted = self
+            .db
+            .execute(
+                "INSERT INTO auth_sessions (token_hash, principal_id, created_at)
+                 SELECT ?1, id, ?2 FROM auth_principals WHERE id = ?3 AND password_hash = ?4",
+                params![
+                    token_hash(&token).as_slice(),
+                    created_at.to_rfc3339(),
+                    principal.id,
+                    hash
+                ],
+            )
+            .map_err(storage_error)?;
+        Ok((inserted == 1).then_some(Session {
+            token,
+            principal,
+            created_at,
+        }))
+    }
+
+    pub fn session(&self, token: &str) -> Result<Option<Principal>, String> {
+        self.db
+            .query_row(
+                "SELECT p.id, p.name, p.role
+                 FROM auth_sessions AS s JOIN auth_principals AS p ON p.id = s.principal_id
+                 WHERE s.token_hash = ?1",
+                [token_hash(token).as_slice()],
+                read_principal,
+            )
+            .optional()
+            .map_err(storage_error)
+    }
+
+    pub fn revoke(&self, token: &str) -> Result<(), String> {
+        self.db
+            .execute(
+                "DELETE FROM auth_sessions WHERE token_hash = ?1",
+                [token_hash(token).as_slice()],
+            )
+            .map_err(storage_error)?;
+        Ok(())
+    }
+
+    pub fn require(&self, token: &str, minimum: Role) -> Result<Principal, String> {
+        let principal = self
+            .session(token)?
+            .ok_or_else(|| "Missing or invalid session.".to_string())?;
+        if principal.role < minimum {
+            return Err(format!("Insufficient role: {} required.", minimum.key()));
+        }
+        Ok(principal)
+    }
+}
+
+fn read_principal(row: &Row<'_>) -> rusqlite::Result<Principal> {
+    let role = match row.get_ref(2)?.as_str()? {
+        "viewer" => Role::Viewer,
+        "operator" => Role::Operator,
+        "admin" => Role::Admin,
+        "owner" => Role::Owner,
+        _ => {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                2,
+                Type::Text,
+                "Unknown role in the authentication store.".into(),
+            ));
+        }
+    };
+    Ok(Principal {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        role,
+    })
+}
+
+fn token_hash(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+fn storage_error(error: rusqlite::Error) -> String {
+    format!("Authentication storage error: {error}")
+}

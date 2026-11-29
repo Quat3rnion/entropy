@@ -1,0 +1,17 @@
+$ TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-m19-schedule-target cargo test -p harness --test m19_schedule -- --nocapture
+
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.64s
+     Running tests/m19_schedule.rs (/arboretum/entropy-m19-schedule-target/debug/deps/m19_schedule-f49f2092a7bc3581)
+
+running 7 tests
+test creates_enabled_interval_from_the_given_instant ... ok
+test rejects_times_not_written_as_hh_mm_in_range ... ok
+test creates_daily_at_the_next_utc_occurrence ... ok
+test lists_by_project_and_finds_due_schedules_in_time_order ... ok
+test disabling_keeps_the_schedule_configured_but_hides_it_from_due_work ... ok
+test mark_run_advances_from_the_actual_run_time ... ok
+test persists_config_and_run_state_and_does_not_restore_deleted_entries ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

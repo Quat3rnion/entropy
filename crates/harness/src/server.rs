@@ -12,15 +12,22 @@ use tiny_http::{Header, Method, Response, StatusCode};
 
 pub struct Api {
     pub controller: Arc<Controller>,
+    require_auth: bool,
 }
 
 impl Api {
     pub fn new(controller: Arc<Controller>) -> Self {
-        Self { controller }
+        let require_auth = std::env::var("ENTROPY_REQUIRE_AUTH")
+            .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        Self {
+            controller,
+            require_auth,
+        }
     }
 
     /// Handle one API call. Returns (status, JSON body).
-    pub fn handle(&self, method: &str, path: &str, body: &str) -> (u16, String) {
+    fn handle_inner(&self, method: &str, path: &str, body: &str) -> (u16, String) {
         let route = path.split('?').next().unwrap_or(path);
         let parts: Vec<&str> = route.trim_matches('/').split('/').collect();
         match (method, parts.as_slice()) {
@@ -40,6 +47,209 @@ impl Api {
                 Ok(projects) => ok(json!(projects)),
                 Err(err) => bad(&err.to_string()),
             },
+            ("POST", ["api", "auth", "password"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let role = match payload["role"].as_str().unwrap_or("viewer") {
+                    "operator" => crate::auth::Role::Operator,
+                    "admin" => crate::auth::Role::Admin,
+                    "owner" => crate::auth::Role::Owner,
+                    _ => crate::auth::Role::Viewer,
+                };
+                match self.controller.auth.set_password(
+                    payload["name"].as_str().unwrap_or(""),
+                    role,
+                    payload["password"].as_str().unwrap_or(""),
+                ) {
+                    Ok(principal) => ok(json!(principal)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "auth", "login"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self.controller.auth.authenticate(
+                    payload["name"].as_str().unwrap_or(""),
+                    payload["password"].as_str().unwrap_or(""),
+                ) {
+                    Ok(Some(session)) => ok(json!(session)),
+                    Ok(None) => (401, json!({"error": "invalid credentials"}).to_string()),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "auth", "session"]) => {
+                let token = query_param(path, "token").unwrap_or_default();
+                match self.controller.auth.session(&token) {
+                    Ok(Some(principal)) => ok(json!(principal)),
+                    Ok(None) => (401, json!({"error": "no such session"}).to_string()),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "auth", "revoke"]) => {
+                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                match self
+                    .controller
+                    .auth
+                    .revoke(payload["token"].as_str().unwrap_or(""))
+                {
+                    Ok(()) => ok(json!({"revoked": true})),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "commands", "catalog"]) => ok(json!(crate::slash_commands::catalog())),
+            ("POST", ["api", "commands", "parse"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let input = payload["input"].as_str().unwrap_or("");
+                let command = match crate::slash_commands::parse(input) {
+                    Ok(command) => command,
+                    Err(err) => return bad(&err),
+                };
+                let outcome = crate::slash_commands::evaluate(command, payload["goal"].as_str());
+                ok(json!(outcome))
+            }
+            ("POST", ["api", "compaction"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let messages: Vec<crate::compaction::CompactMessage> =
+                    match serde_json::from_value(payload["messages"].clone()) {
+                        Ok(messages) => messages,
+                        Err(err) => return bad(&err.to_string()),
+                    };
+                let method = parse_compaction_method(payload["method"].as_str().unwrap_or("soft"));
+                let result =
+                    crate::compaction::compact(&messages, method, payload["focus"].as_str());
+                ok(json!(result))
+            }
+            ("POST", ["api", "compaction", "shake"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let messages: Vec<crate::compaction::CompactMessage> =
+                    match serde_json::from_value(payload["messages"].clone()) {
+                        Ok(messages) => messages,
+                        Err(err) => return bad(&err.to_string()),
+                    };
+                let target = match payload["target"].as_str().unwrap_or("elide") {
+                    "images" => crate::compaction::ShakeTarget::Images,
+                    "thinking" => crate::compaction::ShakeTarget::Thinking,
+                    _ => crate::compaction::ShakeTarget::Elide,
+                };
+                ok(json!(crate::compaction::shake(&messages, target)))
+            }
+            ("GET", ["api", "boards"]) => match self.controller.boards.list() {
+                Ok(boards) => ok(json!(boards)),
+                Err(err) => bad(&err),
+            },
+            ("POST", ["api", "boards"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self.controller.boards.create(
+                    payload["slug"].as_str().unwrap_or(""),
+                    payload["name"].as_str().unwrap_or(""),
+                ) {
+                    Ok(board) => (201, serde_json::to_string(&board).unwrap_or_default()),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "boards", "current"]) => match self.controller.boards.current() {
+                Ok(board) => ok(json!(board)),
+                Err(err) => bad(&err),
+            },
+            ("POST", ["api", "boards", slug, "current"]) => {
+                match self.controller.boards.set_current(slug) {
+                    Ok(()) => ok(json!({"slug": slug, "current": true})),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "boards", slug, "tenant"]) => {
+                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                match self
+                    .controller
+                    .boards
+                    .set_tenant(slug, payload["tenant"].as_str())
+                {
+                    Ok(board) => ok(json!(board)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "schedules"]) => {
+                let project = query_param(path, "project");
+                match self.controller.schedules.list(project.as_deref()) {
+                    Ok(schedules) => ok(json!(schedules)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "schedules"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let kind = if payload["kind"]["type"].as_str() == Some("daily") {
+                    crate::scheduler::ScheduleKind::Daily {
+                        time: payload["kind"]["time"].as_str().unwrap_or("").to_string(),
+                    }
+                } else {
+                    crate::scheduler::ScheduleKind::Interval {
+                        seconds: payload["kind"]["seconds"].as_u64().unwrap_or(3600),
+                    }
+                };
+                let from = chrono::Utc::now();
+                match self.controller.schedules.create(
+                    payload["card_id"].as_str().unwrap_or(""),
+                    payload["project_id"].as_str().unwrap_or(""),
+                    kind,
+                    from,
+                ) {
+                    Ok(schedule) => (201, serde_json::to_string(&schedule).unwrap_or_default()),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "schedules", id, "run"]) => {
+                match self.controller.schedules.mark_run(id, chrono::Utc::now()) {
+                    Ok(schedule) => ok(json!(schedule)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "schedules", id, "enable"]) => {
+                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                match self
+                    .controller
+                    .schedules
+                    .set_enabled(id, payload["enabled"].as_bool().unwrap_or(true))
+                {
+                    Ok(schedule) => ok(json!(schedule)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("DELETE", ["api", "schedules", id]) => match self.controller.schedules.delete(id) {
+                Ok(()) => ok(json!({"id": id, "deleted": true})),
+                Err(err) => bad(&err),
+            },
+            ("POST", ["api", "otlp", "export"]) => {
+                let Some(exporter) = &self.controller.otlp else {
+                    return bad("OTLP export is not configured");
+                };
+                let spans: Vec<crate::otlp::GenAiSpan> = match serde_json::from_str(body) {
+                    Ok(spans) => spans,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match exporter.export(&spans) {
+                    Ok(()) => ok(json!({"exported": spans.len()})),
+                    Err(err) => bad(&err),
+                }
+            }
             ("GET", ["api", "providers"]) => match self.controller.providers.list() {
                 Ok(providers) => ok(json!(providers)),
                 Err(err) => bad(&err.to_string()),
@@ -1014,6 +1224,38 @@ impl Api {
         }
     }
 
+    /// Handle a call with an optional session token from the HTTP layer.
+    pub fn handle_with_auth(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+        token: Option<&str>,
+    ) -> (u16, String) {
+        let route = path.split('?').next().unwrap_or(path);
+        let public = matches!(
+            route,
+            "/api/health" | "/api/auth/login" | "/api/auth/session"
+        );
+        if self.require_auth && !public {
+            let role = match token {
+                Some(token) => self
+                    .controller
+                    .auth
+                    .require(token, crate::auth::Role::Viewer),
+                None => Err("a session token is required".to_string()),
+            };
+            if let Err(err) = role {
+                return (401, json!({"error": err}).to_string());
+            }
+        }
+        self.handle_inner(method, path, body)
+    }
+
+    pub fn handle(&self, method: &str, path: &str, body: &str) -> (u16, String) {
+        self.handle_with_auth(method, path, body, None)
+    }
+
     fn card_action(&self, card_id: &str, action: &str) -> (u16, String) {
         let result = match action {
             "ready" => self.controller.board.ready(card_id),
@@ -1039,7 +1281,27 @@ impl Api {
             let path = request.url().to_string();
             let mut body = String::new();
             let _ = request.as_reader().read_to_string(&mut body);
-            let (status, text) = self.handle(&method, &path, &body);
+            let token = request
+                .headers()
+                .iter()
+                .find(|header| {
+                    header
+                        .field
+                        .as_str()
+                        .as_str()
+                        .eq_ignore_ascii_case("cookie")
+                })
+                .and_then(|header| {
+                    header.value.as_str().split(';').find_map(|part| {
+                        let (name, value) = part.trim().split_once('=')?;
+                        if name.eq_ignore_ascii_case("entropy_session") {
+                            Some(value)
+                        } else {
+                            None
+                        }
+                    })
+                });
+            let (status, text) = self.handle_with_auth(&method, &path, &body, token);
             let response = Response::from_string(text)
                 .with_status_code(StatusCode(status))
                 .with_header(
@@ -1048,6 +1310,17 @@ impl Api {
             let _ = request.respond(response);
         }
         Ok(())
+    }
+}
+
+fn parse_compaction_method(value: &str) -> crate::compaction::Method {
+    use crate::compaction::Method;
+    match value {
+        "remote" => Method::Remote,
+        "snapcompact" => Method::Snapcompact,
+        "handoff" => Method::Handoff,
+        "shake" => Method::Shake,
+        _ => Method::Soft,
     }
 }
 

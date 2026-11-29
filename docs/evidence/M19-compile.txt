@@ -1,0 +1,582 @@
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling libc v0.2.191
+   Compiling cmov v0.5.4
+   Compiling typenum v1.20.1
+   Compiling serde_core v1.0.229
+   Compiling getrandom v0.4.3
+   Compiling cfg-if v1.0.5
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.16
+   Compiling autocfg v1.5.1
+   Compiling vcpkg v0.2.15
+   Compiling const-oid v0.10.3
+   Compiling pkg-config v0.3.34
+   Compiling base64ct v1.8.3
+   Compiling zmij v1.0.23
+   Compiling foldhash v0.2.0
+   Compiling cc v1.12.0
+   Compiling serde v1.0.229
+   Compiling cpufeatures v0.3.1
+   Compiling thiserror v2.0.21
+   Compiling serde_json v1.0.154
+   Compiling hashbrown v0.17.2
+   Compiling ctutils v0.4.8
+   Compiling log v0.4.35
+   Compiling smallvec v1.16.6
+   Compiling num-traits v0.2.19
+   Compiling httpdate v1.0.3
+   Compiling chunked_transfer v1.5.0
+   Compiling ascii v1.1.0
+   Compiling iana-time-zone v0.1.65
+   Compiling itoa v1.0.19
+   Compiling memchr v2.8.3
+   Compiling bitflags v2.13.2
+   Compiling fallible-streaming-iterator v0.1.9
+   Compiling fallible-iterator v0.3.0
+   Compiling utf8parse v0.2.2
+   Compiling tiny_http v0.12.0
+   Compiling anstyle-parse v1.0.0
+   Compiling is_terminal_polyfill v1.70.2
+   Compiling anstyle-query v1.1.5
+   Compiling hashlink v0.12.2
+   Compiling anstyle v1.0.14
+   Compiling colorchoice v1.0.5
+   Compiling strsim v0.11.1
+   Compiling syn v3.0.10
+   Compiling clap_lex v1.1.2
+   Compiling heck v0.5.0
+   Compiling hybrid-array v0.4.15
+   Compiling anstream v1.0.0
+   Compiling clap_builder v4.6.10
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.1
+   Compiling libsqlite3-sys v0.40.0
+   Compiling phc v0.6.1
+   Compiling password-hash v0.6.1
+   Compiling digest v0.11.3
+   Compiling uuid v1.29.3
+   Compiling blake2 v0.11.0
+   Compiling sha2 v0.11.2
+   Compiling argon2 v0.6.0
+   Compiling serde_derive v1.0.229
+   Compiling thiserror-impl v2.0.21
+   Compiling clap_derive v4.6.9
+   Compiling clap v4.6.10
+   Compiling chrono v0.4.45
+   Compiling rusqlite v0.43.0
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+error[E0308]: mismatched types
+   --> crates/harness/src/controller.rs:123:50
+    |
+123 |                     OtlpExporter::new(&endpoint, std::env::var("ENTROPY_OTLP_TOKEN_ENV").ok())
+    |                     -----------------            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Option<&str>`, found `Option<String>`
+    |                     |
+    |                     arguments to this function are incorrect
+    |
+    = note: expected enum `Option<&str>`
+               found enum `Option<std::string::String>`
+note: associated function defined here
+   --> crates/harness/src/otlp.rs:104:12
+    |
+104 |     pub fn new(endpoint: &str, token_env: Option<&str>) -> Result<Self, String> {
+    |            ^^^                 -----------------------
+help: try using `.as_deref()` to convert `std::option::Option<std::string::String>` to `std::option::Option<&str>`
+    |
+123 |                     OtlpExporter::new(&endpoint, std::env::var("ENTROPY_OTLP_TOKEN_ENV").ok().as_deref())
+    |                                                                                              +++++++++++
+
+error[E0277]: the trait bound `Principal: serde::Serialize` is not satisfied
+   --> crates/harness/src/server.rs:66:41
+    |
+ 66 |                     Ok(principal) => ok(json!(principal)),
+    |                                         ^^^^^^^^^^^^^^^^
+    |                                         |
+    |                                         unsatisfied trait bound
+    |                                         required by a bound introduced by this call
+    |
+help: the trait `agents::_::_serde::Serialize` is not implemented for `Principal`
+   --> crates/harness/src/auth.rs:35:1
+    |
+ 35 | pub struct Principal {
+    | ^^^^^^^^^^^^^^^^^^^^
+    = note: for local types consider adding `#[derive(serde::Serialize)]` to your `Principal` type
+    = note: for types from other crates check whether the crate offers a `serde` feature flag
+    = help: the following other types implement trait `agents::_::_serde::Serialize`:
+              &'a T
+              &'a mut T
+              ()
+              (T,)
+              (T0, T1)
+              (T0, T1, T2)
+              (T0, T1, T2, T3)
+              (T0, T1, T2, T3, T4)
+            and 227 others
+    = note: required for `&Principal` to implement `agents::_::_serde::Serialize`
+note: required by a bound in `to_value`
+   --> /home/quaternion/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_json-1.0.154/src/value/mod.rs:997:8
+    |
+995 | pub fn to_value<T>(value: T) -> Result<Value, Error>
+    |        -------- required by a bound in this function
+996 | where
+997 |     T: Serialize,
+    |        ^^^^^^^^^ required by this bound in `to_value`
+    = note: this error originates in the macro `$crate::json_internal` which comes from the expansion of the macro `json` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `auth::Session: serde::Serialize` is not satisfied
+   --> crates/harness/src/server.rs:79:45
+    |
+ 79 |                     Ok(Some(session)) => ok(json!(session)),
+    |                                             ^^^^^^^^^^^^^^
+    |                                             |
+    |                                             unsatisfied trait bound
+    |                                             required by a bound introduced by this call
+    |
+help: the trait `agents::_::_serde::Serialize` is not implemented for `auth::Session`
+   --> crates/harness/src/auth.rs:41:1
+    |
+ 41 | pub struct Session {
+    | ^^^^^^^^^^^^^^^^^^
+    = note: for local types consider adding `#[derive(serde::Serialize)]` to your `auth::Session` type
+    = note: for types from other crates check whether the crate offers a `serde` feature flag
+    = help: the following other types implement trait `agents::_::_serde::Serialize`:
+              &'a T
+              &'a mut T
+              ()
+              (T,)
+              (T0, T1)
+              (T0, T1, T2)
+              (T0, T1, T2, T3)
+              (T0, T1, T2, T3, T4)
+            and 227 others
+    = note: required for `&auth::Session` to implement `agents::_::_serde::Serialize`
+note: required by a bound in `to_value`
+   --> /home/quaternion/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_json-1.0.154/src/value/mod.rs:997:8
+    |
+995 | pub fn to_value<T>(value: T) -> Result<Value, Error>
+    |        -------- required by a bound in this function
+996 | where
+997 |     T: Serialize,
+    |        ^^^^^^^^^ required by this bound in `to_value`
+    = note: this error originates in the macro `$crate::json_internal` which comes from the expansion of the macro `json` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `Principal: serde::Serialize` is not satisfied
+   --> crates/harness/src/server.rs:87:47
+    |
+ 87 |                     Ok(Some(principal)) => ok(json!(principal)),
+    |                                               ^^^^^^^^^^^^^^^^
+    |                                               |
+    |                                               unsatisfied trait bound
+    |                                               required by a bound introduced by this call
+    |
+help: the trait `agents::_::_serde::Serialize` is not implemented for `Principal`
+   --> crates/harness/src/auth.rs:35:1
+    |
+ 35 | pub struct Principal {
+    | ^^^^^^^^^^^^^^^^^^^^
+    = note: for local types consider adding `#[derive(serde::Serialize)]` to your `Principal` type
+    = note: for types from other crates check whether the crate offers a `serde` feature flag
+    = help: the following other types implement trait `agents::_::_serde::Serialize`:
+              &'a T
+              &'a mut T
+              ()
+              (T,)
+              (T0, T1)
+              (T0, T1, T2)
+              (T0, T1, T2, T3)
+              (T0, T1, T2, T3, T4)
+            and 227 others
+    = note: required for `&Principal` to implement `agents::_::_serde::Serialize`
+note: required by a bound in `to_value`
+   --> /home/quaternion/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_json-1.0.154/src/value/mod.rs:997:8
+    |
+995 | pub fn to_value<T>(value: T) -> Result<Value, Error>
+    |        -------- required by a bound in this function
+996 | where
+997 |     T: Serialize,
+    |        ^^^^^^^^^ required by this bound in `to_value`
+    = note: this error originates in the macro `$crate::json_internal` which comes from the expansion of the macro `json` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `CommandOutcome: serde::Serialize` is not satisfied
+   --> crates/harness/src/server.rs:115:20
+    |
+115 |                 ok(json!(outcome))
+    |                    ^^^^^^^^^^^^^^
+    |                    |
+    |                    unsatisfied trait bound
+    |                    required by a bound introduced by this call
+    |
+help: the trait `agents::_::_serde::Serialize` is not implemented for `CommandOutcome`
+   --> crates/harness/src/slash_commands.rs:39:1
+    |
+ 39 | pub struct CommandOutcome {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^
+    = note: for local types consider adding `#[derive(serde::Serialize)]` to your `CommandOutcome` type
+    = note: for types from other crates check whether the crate offers a `serde` feature flag
+    = help: the following other types implement trait `agents::_::_serde::Serialize`:
+              &'a T
+              &'a mut T
+              ()
+              (T,)
+              (T0, T1)
+              (T0, T1, T2)
+              (T0, T1, T2, T3)
+              (T0, T1, T2, T3, T4)
+            and 227 others
+    = note: required for `&CommandOutcome` to implement `agents::_::_serde::Serialize`
+note: required by a bound in `to_value`
+   --> /home/quaternion/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_json-1.0.154/src/value/mod.rs:997:8
+    |
+995 | pub fn to_value<T>(value: T) -> Result<Value, Error>
+    |        -------- required by a bound in this function
+996 | where
+997 |     T: Serialize,
+    |        ^^^^^^^^^ required by this bound in `to_value`
+    = note: this error originates in the macro `$crate::json_internal` which comes from the expansion of the macro `json` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `CompactMessage: serde::Deserialize<'de>` is not satisfied
+    --> crates/harness/src/server.rs:123:27
+     |
+ 123 |                     match serde_json::from_value(payload["messages"].clone()) {
+     |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+     |
+help: the trait `agents::_::_serde::Deserialize<'_>` is not implemented for `CompactMessage`
+    --> crates/harness/src/compaction.rs:20:1
+     |
+  20 | pub struct CompactMessage {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^
+     = note: for local types consider adding `#[derive(serde::Deserialize)]` to your `CompactMessage` type
+     = note: for types from other crates check whether the crate offers a `serde` feature flag
+     = help: the following other types implement trait `agents::_::_serde::Deserialize<'de>`:
+               &'a Path
+               &'a [u8]
+               &'a str
+               ()
+               (T,)
+               (T0, T1)
+               (T0, T1, T2)
+               (T0, T1, T2, T3)
+             and 239 others
+     = note: required for `Vec<CompactMessage>` to implement `for<'de> agents::_::_serde::Deserialize<'de>`
+     = note: required for `Vec<CompactMessage>` to implement `DeserializeOwned`
+note: required by a bound in `from_value`
+    --> /home/quaternion/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_json-1.0.154/src/value/mod.rs:1039:8
+     |
+1037 | pub fn from_value<T>(value: Value) -> Result<T, Error>
+     |        ---------- required by a bound in this function
+1038 | where
+1039 |     T: DeserializeOwned,
+     |        ^^^^^^^^^^^^^^^^ required by this bound in `from_value`
+
+error[E0277]: the trait bound `CompactionResult: serde::Serialize` is not satisfied
+   --> crates/harness/src/server.rs:130:20
+    |
+130 |                 ok(json!(result))
+    |                    ^^^^^^^^^^^^^
+    |                    |
+    |                    unsatisfied trait bound
+    |                    required by a bound introduced by this call
+    |
+help: the trait `agents::_::_serde::Serialize` is not implemented for `CompactionResult`
+   --> crates/harness/src/compaction.rs:30:1
+    |
+ 30 | pub struct CompactionResult {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = note: for local types consider adding `#[derive(serde::Serialize)]` to your `CompactionResult` type
+    = note: for types from other crates check whether the crate offers a `serde` feature flag
+    = help: the following other types implement trait `agents::_::_serde::Serialize`:
+              &'a T
+              &'a mut T
+              ()
+              (T,)
+              (T0, T1)
+              (T0, T1, T2)
+              (T0, T1, T2, T3)
+              (T0, T1, T2, T3, T4)
+            and 227 others
+    = note: required for `&CompactionResult` to implement `agents::_::_serde::Serialize`
+note: required by a bound in `to_value`
+   --> /home/quaternion/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_json-1.0.154/src/value/mod.rs:997:8
+    |
+995 | pub fn to_value<T>(value: T) -> Result<Value, Error>
+    |        -------- required by a bound in this function
+996 | where
+997 |     T: Serialize,
+    |        ^^^^^^^^^ required by this bound in `to_value`
+    = note: this error originates in the macro `$crate::json_internal` which comes from the expansion of the macro `json` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `CompactMessage: serde::Deserialize<'de>` is not satisfied
+    --> crates/harness/src/server.rs:138:27
+     |
+ 138 |                     match serde_json::from_value(payload["messages"].clone()) {
+     |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+     |
+help: the trait `agents::_::_serde::Deserialize<'_>` is not implemented for `CompactMessage`
+    --> crates/harness/src/compaction.rs:20:1
+     |
+  20 | pub struct CompactMessage {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^
+     = note: for local types consider adding `#[derive(serde::Deserialize)]` to your `CompactMessage` type
+     = note: for types from other crates check whether the crate offers a `serde` feature flag
+     = help: the following other types implement trait `agents::_::_serde::Deserialize<'de>`:
+               &'a Path
+               &'a [u8]
+               &'a str
+               ()
+               (T,)
+               (T0, T1)
+               (T0, T1, T2)
+               (T0, T1, T2, T3)
+             and 239 others
+     = note: required for `Vec<CompactMessage>` to implement `for<'de> agents::_::_serde::Deserialize<'de>`
+     = note: required for `Vec<CompactMessage>` to implement `DeserializeOwned`
+note: required by a bound in `from_value`
+    --> /home/quaternion/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_json-1.0.154/src/value/mod.rs:1039:8
+     |
+1037 | pub fn from_value<T>(value: Value) -> Result<T, Error>
+     |        ---------- required by a bound in this function
+1038 | where
+1039 |     T: DeserializeOwned,
+     |        ^^^^^^^^^^^^^^^^ required by this bound in `from_value`
+
+error[E0277]: the trait bound `CompactionResult: serde::Serialize` is not satisfied
+   --> crates/harness/src/server.rs:147:20
+    |
+147 |                 ok(json!(crate::compaction::shake(&messages, target)))
+    |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |                    |
+    |                    unsatisfied trait bound
+    |                    required by a bound introduced by this call
+    |
+help: the trait `agents::_::_serde::Serialize` is not implemented for `CompactionResult`
+   --> crates/harness/src/compaction.rs:30:1
+    |
+ 30 | pub struct CompactionResult {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = note: for local types consider adding `#[derive(serde::Serialize)]` to your `CompactionResult` type
+    = note: for types from other crates check whether the crate offers a `serde` feature flag
+    = help: the following other types implement trait `agents::_::_serde::Serialize`:
+              &'a T
+              &'a mut T
+              ()
+              (T,)
+              (T0, T1)
+              (T0, T1, T2)
+              (T0, T1, T2, T3)
+              (T0, T1, T2, T3, T4)
+            and 227 others
+    = note: required for `&CompactionResult` to implement `agents::_::_serde::Serialize`
+note: required by a bound in `to_value`
+   --> /home/quaternion/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_json-1.0.154/src/value/mod.rs:997:8
+    |
+995 | pub fn to_value<T>(value: T) -> Result<Value, Error>
+    |        -------- required by a bound in this function
+996 | where
+997 |     T: Serialize,
+    |        ^^^^^^^^^ required by this bound in `to_value`
+    = note: this error originates in the macro `$crate::json_internal` which comes from the expansion of the macro `json` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `BoardRef: serde::Serialize` is not satisfied
+   --> crates/harness/src/server.rs:150:34
+    |
+150 |                 Ok(boards) => ok(json!(boards)),
+    |                                  ^^^^^^^^^^^^^
+    |                                  |
+    |                                  unsatisfied trait bound
+    |                                  required by a bound introduced by this call
+    |
+help: the trait `agents::_::_serde::Serialize` is not implemented for `BoardRef`
+   --> crates/harness/src/boards.rs:7:1
+    |
+  7 | pub struct BoardRef {
+    | ^^^^^^^^^^^^^^^^^^^
+    = note: for local types consider adding `#[derive(serde::Serialize)]` to your `BoardRef` type
+    = note: for types from other crates check whether the crate offers a `serde` feature flag
+    = help: the following other types implement trait `agents::_::_serde::Serialize`:
+              &'a T
+              &'a mut T
+              ()
+              (T,)
+              (T0, T1)
+              (T0, T1, T2)
+              (T0, T1, T2, T3)
+              (T0, T1, T2, T3, T4)
+            and 227 others
+    = note: required for `Vec<BoardRef>` to implement `agents::_::_serde::Serialize`
+    = note: 1 redundant requirement hidden
+    = note: required for `&Vec<BoardRef>` to implement `agents::_::_serde::Serialize`
+note: required by a bound in `to_value`
+   --> /home/quaternion/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_json-1.0.154/src/value/mod.rs:997:8
+    |
+995 | pub fn to_value<T>(value: T) -> Result<Value, Error>
+    |        -------- required by a bound in this function
+996 | where
+997 |     T: Serialize,
+    |        ^^^^^^^^^ required by this bound in `to_value`
+    = note: this error originates in the macro `$crate::json_internal` which comes from the expansion of the macro `json` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `BoardRef: serde::Serialize` is not satisfied
+    --> crates/harness/src/server.rs:162:62
+     |
+ 162 |                     Ok(board) => (201, serde_json::to_string(&board).unwrap_or_default()),
+     |                                        --------------------- ^^^^^^ unsatisfied trait bound
+     |                                        |
+     |                                        required by a bound introduced by this call
+     |
+help: the trait `agents::_::_serde::Serialize` is not implemented for `BoardRef`
+    --> crates/harness/src/boards.rs:7:1
+     |
+   7 | pub struct BoardRef {
+     | ^^^^^^^^^^^^^^^^^^^
+     = note: for local types consider adding `#[derive(serde::Serialize)]` to your `BoardRef` type
+     = note: for types from other crates check whether the crate offers a `serde` feature flag
+     = help: the following other types implement trait `agents::_::_serde::Serialize`:
+               &'a T
+               &'a mut T
+               ()
+               (T,)
+               (T0, T1)
+               (T0, T1, T2)
+               (T0, T1, T2, T3)
+               (T0, T1, T2, T3, T4)
+             and 227 others
+note: required by a bound in `serde_json::to_string`
+    --> /home/quaternion/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_json-1.0.154/src/ser.rs:2247:17
+     |
+2245 | pub fn to_string<T>(value: &T) -> Result<String>
+     |        --------- required by a bound in this function
+2246 | where
+2247 |     T: ?Sized + Serialize,
+     |                 ^^^^^^^^^ required by this bound in `to_string`
+
+error[E0277]: the trait bound `BoardRef: serde::Serialize` is not satisfied
+   --> crates/harness/src/server.rs:167:33
+    |
+167 |                 Ok(board) => ok(json!(board)),
+    |                                 ^^^^^^^^^^^^
+    |                                 |
+    |                                 unsatisfied trait bound
+    |                                 required by a bound introduced by this call
+    |
+help: the trait `agents::_::_serde::Serialize` is not implemented for `BoardRef`
+   --> crates/harness/src/boards.rs:7:1
+    |
+  7 | pub struct BoardRef {
+    | ^^^^^^^^^^^^^^^^^^^
+    = note: for local types consider adding `#[derive(serde::Serialize)]` to your `BoardRef` type
+    = note: for types from other crates check whether the crate offers a `serde` feature flag
+    = help: the following other types implement trait `agents::_::_serde::Serialize`:
+              &'a T
+              &'a mut T
+              ()
+              (T,)
+              (T0, T1)
+              (T0, T1, T2)
+              (T0, T1, T2, T3)
+              (T0, T1, T2, T3, T4)
+            and 227 others
+    = note: required for `std::option::Option<BoardRef>` to implement `agents::_::_serde::Serialize`
+    = note: 1 redundant requirement hidden
+    = note: required for `&std::option::Option<BoardRef>` to implement `agents::_::_serde::Serialize`
+note: required by a bound in `to_value`
+   --> /home/quaternion/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_json-1.0.154/src/value/mod.rs:997:8
+    |
+995 | pub fn to_value<T>(value: T) -> Result<Value, Error>
+    |        -------- required by a bound in this function
+996 | where
+997 |     T: Serialize,
+    |        ^^^^^^^^^ required by this bound in `to_value`
+    = note: this error originates in the macro `$crate::json_internal` which comes from the expansion of the macro `json` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `BoardRef: serde::Serialize` is not satisfied
+   --> crates/harness/src/server.rs:183:37
+    |
+183 |                     Ok(board) => ok(json!(board)),
+    |                                     ^^^^^^^^^^^^
+    |                                     |
+    |                                     unsatisfied trait bound
+    |                                     required by a bound introduced by this call
+    |
+help: the trait `agents::_::_serde::Serialize` is not implemented for `BoardRef`
+   --> crates/harness/src/boards.rs:7:1
+    |
+  7 | pub struct BoardRef {
+    | ^^^^^^^^^^^^^^^^^^^
+    = note: for local types consider adding `#[derive(serde::Serialize)]` to your `BoardRef` type
+    = note: for types from other crates check whether the crate offers a `serde` feature flag
+    = help: the following other types implement trait `agents::_::_serde::Serialize`:
+              &'a T
+              &'a mut T
+              ()
+              (T,)
+              (T0, T1)
+              (T0, T1, T2)
+              (T0, T1, T2, T3)
+              (T0, T1, T2, T3, T4)
+            and 227 others
+    = note: required for `&BoardRef` to implement `agents::_::_serde::Serialize`
+note: required by a bound in `to_value`
+   --> /home/quaternion/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_json-1.0.154/src/value/mod.rs:997:8
+    |
+995 | pub fn to_value<T>(value: T) -> Result<Value, Error>
+    |        -------- required by a bound in this function
+996 | where
+997 |     T: Serialize,
+    |        ^^^^^^^^^ required by this bound in `to_value`
+    = note: this error originates in the macro `$crate::json_internal` which comes from the expansion of the macro `json` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `GenAiSpan: serde::Deserialize<'de>` is not satisfied
+    --> crates/harness/src/server.rs:244:64
+     |
+ 244 |                 let spans: Vec<crate::otlp::GenAiSpan> = match serde_json::from_str(body) {
+     |                                                                ^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+     |
+help: the trait `agents::_::_serde::Deserialize<'_>` is not implemented for `GenAiSpan`
+    --> crates/harness/src/otlp.rs:10:1
+     |
+  10 | pub struct GenAiSpan {
+     | ^^^^^^^^^^^^^^^^^^^^
+     = note: for local types consider adding `#[derive(serde::Deserialize)]` to your `GenAiSpan` type
+     = note: for types from other crates check whether the crate offers a `serde` feature flag
+     = help: the following other types implement trait `agents::_::_serde::Deserialize<'de>`:
+               &'a Path
+               &'a [u8]
+               &'a str
+               ()
+               (T,)
+               (T0, T1)
+               (T0, T1, T2)
+               (T0, T1, T2, T3)
+             and 239 others
+     = note: required for `Vec<GenAiSpan>` to implement `agents::_::_serde::Deserialize<'_>`
+note: required by a bound in `serde_json::from_str`
+    --> /home/quaternion/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_json-1.0.154/src/de.rs:2711:8
+     |
+2709 | pub fn from_str<'a, T>(s: &'a str) -> Result<T>
+     |        -------- required by a bound in this function
+2710 | where
+2711 |     T: de::Deserialize<'a>,
+     |        ^^^^^^^^^^^^^^^^^^^ required by this bound in `from_str`
+
+error[E0308]: mismatched types
+    --> crates/harness/src/server.rs:1287:75
+     |
+1287 |                 .find(|header| header.field.as_str().eq_ignore_ascii_case("cookie"))
+     |                                                      -------------------- ^^^^^^^^ expected `&AsciiStr`, found `&str`
+     |                                                      |
+     |                                                      arguments to this method are incorrect
+     |
+     = note: expected reference `&ascii::ascii_str::AsciiStr`
+                found reference `&'static str`
+note: method defined here
+    --> /home/quaternion/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ascii-1.1.0/src/ascii_str.rs:267:12
+     |
+ 267 |     pub fn eq_ignore_ascii_case(&self, other: &Self) -> bool {
+     |            ^^^^^^^^^^^^^^^^^^^^
+
+Some errors have detailed explanations: E0277, E0308.
+For more information about an error, try `rustc --explain E0277`.
+error: could not compile `harness` (lib) due to 15 previous errors
+warning: build failed, waiting for other jobs to finish...
+error: could not compile `harness` (lib test) due to 15 previous errors

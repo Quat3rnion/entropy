@@ -1,0 +1,16 @@
+$ TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-m19-compaction-target cargo test -p harness --test m19_compaction -- --nocapture
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.90s
+     Running tests/m19_compaction.rs (/arboretum/entropy-m19-compaction-target/debug/deps/m19_compaction-54bf93686716a6b7)
+
+running 7 tests
+test handoff_separates_explicit_goals_decisions_progress_and_next_steps ... ok
+test image_and_thinking_shakes_remove_only_the_requested_unprotected_blocks ... ok
+test remote_and_snapcompact_keep_context_until_external_work_is_available ... ok
+test token_estimates_account_for_characters_and_words ... ok
+test dispatch_order_and_fallback_routes_are_distinct ... ok
+test soft_keeps_the_last_four_unprotected_messages_and_all_protected_messages ... ok
+test elide_keeps_tool_pairs_and_protected_messages_in_place ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

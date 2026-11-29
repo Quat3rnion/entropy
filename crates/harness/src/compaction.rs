@@ -1,0 +1,297 @@
+use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Method {
+    Remote,
+    Snapcompact,
+    Handoff,
+    Shake,
+    Soft,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShakeTarget {
+    Elide,
+    Images,
+    Thinking,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactMessage {
+    pub id: String,
+    pub role: String,
+    pub text: String,
+    pub images: usize,
+    pub thinking: Option<String>,
+    pub protected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionResult {
+    pub method: Method,
+    pub kept: Vec<CompactMessage>,
+    pub summary: Option<String>,
+    pub artifacts: Vec<String>,
+    pub before_tokens: usize,
+    pub after_tokens: usize,
+    pub removed_images: usize,
+    pub removed_thinking: usize,
+    pub note: String,
+}
+
+/// Estimate text tokens as the greater of word count and one token per four characters.
+pub fn estimate_tokens(text: &str) -> usize {
+    let words = text.split_whitespace().count();
+    if words == 0 {
+        return 0;
+    }
+    words.max(text.trim().chars().count().div_ceil(4))
+}
+
+const ELIDE_THRESHOLD: usize = 240;
+const RECENT_MESSAGES: usize = 4;
+// Image dimensions are not available. Use a fixed estimate per image block.
+const IMAGE_TOKENS: usize = 256;
+
+fn message_tokens(messages: &[CompactMessage]) -> usize {
+    messages.iter().fold(0, |tokens, message| {
+        tokens
+            .saturating_add(estimate_tokens(&message.text))
+            .saturating_add(message.thinking.as_deref().map_or(0, estimate_tokens))
+            .saturating_add(message.images.saturating_mul(IMAGE_TOKENS))
+    })
+}
+
+impl CompactionResult {
+    fn new(method: Method, messages: &[CompactMessage]) -> Self {
+        let before_tokens = message_tokens(messages);
+        Self {
+            method,
+            kept: messages.to_vec(),
+            summary: None,
+            artifacts: Vec::new(),
+            before_tokens,
+            after_tokens: before_tokens,
+            removed_images: 0,
+            removed_thinking: 0,
+            note: String::new(),
+        }
+    }
+
+    fn recount(&mut self) {
+        self.after_tokens = message_tokens(&self.kept)
+            .saturating_add(self.summary.as_deref().map_or(0, estimate_tokens));
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&CompactMessage) -> bool) {
+        self.kept.retain(|message| {
+            if message.protected || keep(message) {
+                true
+            } else {
+                self.removed_images = self.removed_images.saturating_add(message.images);
+                self.removed_thinking += usize::from(message.thinking.is_some());
+                false
+            }
+        });
+    }
+}
+
+fn artifact_reference(kind: &str, id: &str) -> String {
+    let mut reference = format!("artifact://{kind}/");
+    for byte in id.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => {
+                reference.push(char::from(byte));
+            }
+            _ => write!(reference, "%{byte:02X}").expect("write to String"),
+        }
+    }
+    reference
+}
+
+pub fn shake(messages: &[CompactMessage], target: ShakeTarget) -> CompactionResult {
+    let mut result = CompactionResult::new(Method::Shake, messages);
+    for message in result.kept.iter_mut().filter(|message| !message.protected) {
+        match target {
+            ShakeTarget::Elide if estimate_tokens(&message.text) > ELIDE_THRESHOLD => {
+                let reference = artifact_reference("message", &message.id);
+                message.text.clone_from(&reference);
+                result.artifacts.push(reference);
+            }
+            ShakeTarget::Elide => {}
+            ShakeTarget::Images => {
+                result.removed_images = result
+                    .removed_images
+                    .saturating_add(std::mem::take(&mut message.images));
+            }
+            ShakeTarget::Thinking => {
+                result.removed_thinking += usize::from(message.thinking.take().is_some());
+            }
+        }
+    }
+    result.note = match target {
+        ShakeTarget::Elide if result.artifacts.is_empty() => "No message text was elided.".into(),
+        ShakeTarget::Elide => format!(
+            "Elided text in {} messages. Original text was not stored as artifacts.",
+            result.artifacts.len()
+        ),
+        ShakeTarget::Images => format!("Removed {} image blocks.", result.removed_images),
+        ShakeTarget::Thinking => format!("Removed {} thinking blocks.", result.removed_thinking),
+    };
+    result.recount();
+    result
+}
+
+pub fn default_order() -> Vec<Method> {
+    vec![
+        Method::Remote,
+        Method::Snapcompact,
+        Method::Handoff,
+        Method::Shake,
+        Method::Soft,
+    ]
+}
+
+pub fn fallback(method: Method) -> Method {
+    match method {
+        Method::Remote | Method::Shake | Method::Soft => Method::Soft,
+        Method::Snapcompact => Method::Handoff,
+        Method::Handoff => Method::Shake,
+    }
+}
+
+pub fn compact(
+    messages: &[CompactMessage],
+    method: Method,
+    focus: Option<&str>,
+) -> CompactionResult {
+    if method == Method::Shake {
+        return shake(messages, ShakeTarget::Elide);
+    }
+
+    let mut result = CompactionResult::new(method, messages);
+    result.note = match method {
+        Method::Remote => "Remote compaction requires provider-native replay; context was not changed.",
+        Method::Snapcompact => {
+            let reference = messages.last().map_or_else(
+                || "artifact://image-archive".into(),
+                |message| artifact_reference("image-archive", &message.id),
+            );
+            result.artifacts.push(reference);
+            "Snapcompact requires a vision model; no image archive was created and context was not changed."
+        }
+        Method::Handoff => {
+            result.retain(|_| false);
+            result.summary = Some(handoff_summary(messages, focus));
+            "Created a structured recap from message text without a model."
+        }
+        Method::Soft => {
+            let mut skip = messages
+                .iter()
+                .filter(|message| !message.protected)
+                .count()
+                .saturating_sub(RECENT_MESSAGES);
+            result.retain(|_| {
+                if skip == 0 {
+                    true
+                } else {
+                    skip -= 1;
+                    false
+                }
+            });
+            result.summary = Some(soft_summary(messages, focus));
+            "Created a mechanical summary and kept up to four recent unprotected messages."
+        }
+        Method::Shake => unreachable!("Shake is handled by delegation"),
+    }
+    .into();
+    result.recount();
+    result
+}
+
+fn summary_header(title: &str, focus: Option<&str>) -> String {
+    match focus {
+        Some(focus) => format!("{title}\nFocus: {focus}"),
+        None => title.into(),
+    }
+}
+
+fn soft_summary(messages: &[CompactMessage], focus: Option<&str>) -> String {
+    let mut summary = summary_header("Context summary", focus);
+    match messages {
+        [] => summary.push_str("\nNo messages."),
+        [only] => {
+            let _ = write!(summary, "\nOldest and newest message: {}", only.text);
+        }
+        [first, .., last] => {
+            let _ = write!(
+                summary,
+                "\nOldest message: {}\nNewest message: {}",
+                first.text, last.text
+            );
+        }
+    }
+    summary
+}
+
+fn handoff_summary(messages: &[CompactMessage], focus: Option<&str>) -> String {
+    let mut sections = [
+        ("Goals", Vec::new()),
+        ("Decisions", Vec::new()),
+        ("Progress", Vec::new()),
+        ("Next steps", Vec::new()),
+    ];
+    // Protected messages remain available verbatim, so the recap need not repeat them.
+    for (role, line) in messages
+        .iter()
+        .filter(|message| !message.protected)
+        .flat_map(|message| {
+            message
+                .text
+                .lines()
+                .map(|line| (message.role.as_str(), line))
+        })
+    {
+        let line = line.trim();
+        let default_section = if role == "user" { 0 } else { 2 };
+        let (section, text) =
+            line.split_once(':')
+                .map_or((default_section, line), |(label, text)| {
+                    match label.trim().to_ascii_lowercase().as_str() {
+                        "goal" | "goals" => (0, text.trim()),
+                        "decision" | "decisions" => (1, text.trim()),
+                        "progress" => (2, text.trim()),
+                        "next" | "next step" | "next steps" => (3, text.trim()),
+                        _ => (default_section, line),
+                    }
+                });
+        if !text.is_empty() {
+            sections[section].1.push(text);
+        }
+    }
+
+    let mut summary = summary_header("Handoff recap", focus);
+    for (heading, lines) in sections {
+        let _ = write!(summary, "\n{heading}:");
+        if lines.is_empty() {
+            summary.push_str("\n- Not stated.");
+        }
+        for line in lines
+            .iter()
+            .skip(lines.len().saturating_sub(RECENT_MESSAGES))
+        {
+            // Bound excerpts so that a large single-line result does not fill the recap.
+            let end = line.char_indices().nth(240).map(|(index, _)| index);
+            match end {
+                Some(end) => {
+                    let _ = write!(summary, "\n- {}...", &line[..end]);
+                }
+                None => {
+                    let _ = write!(summary, "\n- {line}");
+                }
+            }
+        }
+    }
+    summary
+}

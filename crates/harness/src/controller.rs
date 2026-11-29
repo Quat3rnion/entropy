@@ -5,7 +5,9 @@
 //! dispatcher reserves one attempt, and the journal records one intent.
 
 use crate::agents::AgentRegistry;
+use crate::auth::AuthStore;
 use crate::board::Board;
+use crate::boards::BoardRegistry;
 use crate::budget::{Budget, BudgetLedger};
 use crate::dispatch::{Decision, Dispatcher, WaitReason};
 use crate::effect::EffectLedger;
@@ -16,8 +18,10 @@ use crate::knowledge::KnowledgeStore;
 use crate::lifecycle::{Lifecycle, RunState, TerminalKind};
 use crate::messaging::Messaging;
 use crate::notifications::{NotificationKind, NotificationStore};
+use crate::otlp::OtlpExporter;
 use crate::overrides::OverrideStore;
 use crate::provider_config::ProviderStore;
+use crate::scheduler::ScheduleStore;
 use crate::sections::SectionStore;
 use crate::sessions::SessionRegistry;
 use crate::traces::TraceStore;
@@ -54,6 +58,10 @@ pub struct Controller {
     pub sections: Arc<SectionStore>,
     pub providers: Arc<ProviderStore>,
     pub extensions: Arc<ExtensionManager>,
+    pub auth: Arc<AuthStore>,
+    pub boards: Arc<BoardRegistry>,
+    pub schedules: Arc<ScheduleStore>,
+    pub otlp: Option<OtlpExporter>,
     pub dir: PathBuf,
 }
 
@@ -104,6 +112,21 @@ impl Controller {
             extensions: Arc::new(
                 ExtensionManager::open(&dir.join("extensions.db")).map_err(|e| e.to_string())?,
             ),
+            auth: Arc::new(AuthStore::open(&dir.join("auth.db")).map_err(|e| e.to_string())?),
+            boards: Arc::new(BoardRegistry::open(&dir).map_err(|e| e.to_string())?),
+            schedules: Arc::new(
+                ScheduleStore::open(&dir.join("schedules.db")).map_err(|e| e.to_string())?,
+            ),
+            otlp: std::env::var("ENTROPY_OTLP_ENDPOINT")
+                .ok()
+                .map(|endpoint| {
+                    OtlpExporter::new(
+                        &endpoint,
+                        std::env::var("ENTROPY_OTLP_TOKEN_ENV").ok().as_deref(),
+                    )
+                })
+                .transpose()
+                .map_err(|e| e.to_string())?,
             board,
             dir: dir.to_path_buf(),
         })

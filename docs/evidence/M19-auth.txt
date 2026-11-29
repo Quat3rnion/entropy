@@ -1,0 +1,12 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.81s
+     Running tests/m19_auth.rs (/arboretum/entropy-m19-auth-target/debug/deps/m19_auth-04506481447a6093)
+
+running 4 tests
+test roles_are_ordered_and_revocation_removes_only_the_named_session ... ok
+test valid_credentials_issue_distinct_sessions ... ok
+test setting_the_same_name_updates_one_principal_and_invalidates_old_sessions ... ok
+test credentials_and_sessions_persist_without_storing_plaintext ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.54s
+

@@ -7,6 +7,7 @@
 use crate::agents::AgentDefinition;
 use crate::effect::{effect_key, EffectLedger, EffectStatus};
 use crate::lifecycle::{Lifecycle, TerminalKind};
+use crate::provider_config::{AuthStatus, ProviderKind, ProviderStore};
 use crate::sessions::{InjectionKind, SessionRegistry, SessionStatus};
 use crate::tools::{ToolContext, ToolEgress, ToolRegistry, ToolResult};
 use crate::traces::{TraceEvent, TraceOutcome, TraceStore};
@@ -239,6 +240,8 @@ pub struct RunOptions<'a> {
     pub effects: Option<&'a EffectLedger>,
     pub lifecycle: Option<&'a Lifecycle>,
     pub run_id: Option<&'a str>,
+    pub providers: Option<&'a ProviderStore>,
+    pub provider_id: Option<&'a str>,
 }
 
 impl Default for RunOptions<'_> {
@@ -252,6 +255,8 @@ impl Default for RunOptions<'_> {
             effects: None,
             lifecycle: None,
             run_id: None,
+            providers: None,
+            provider_id: None,
         }
     }
 }
@@ -305,6 +310,34 @@ impl AgentLoop {
         options: RunOptions<'a>,
     ) -> Result<Vec<Step>, AgentError> {
         let adapter = self.router.select(policy)?;
+        let mut selected_provider: Option<crate::provider_config::ProviderConfig> = None;
+        if let (Some(store), Some(id)) = (options.providers, options.provider_id) {
+            let provider = store
+                .get(id)
+                .map_err(|err| AgentError::Tool(err.to_string()))?
+                .ok_or_else(|| AgentError::Tool(format!("no provider {id}")))?;
+            if !provider.enabled {
+                return Err(AgentError::Tool(format!(
+                    "provider {} is disabled",
+                    provider.name
+                )));
+            }
+            let auth = store
+                .auth_status(id)
+                .map_err(|err| AgentError::Tool(err.to_string()))?;
+            if provider.kind == ProviderKind::Hosted
+                && matches!(
+                    auth,
+                    AuthStatus::Missing { .. } | AuthStatus::Invalid { .. }
+                )
+            {
+                return Err(AgentError::Tool(format!(
+                    "provider {} has no usable credential",
+                    provider.name
+                )));
+            }
+            selected_provider = Some(provider);
+        }
         let egress = ToolEgress {
             policy: if policy.offline {
                 crate::tools::NetworkPolicy::Offline
@@ -333,6 +366,17 @@ impl AgentLoop {
             .traces
             .and_then(|store| store.start(&agent_name, goal).ok());
         let trace_id = trace_session.as_ref().map(|trace| trace.id.clone());
+        if let Some(provider) = &selected_provider {
+            emit_trace(
+                options.traces,
+                &trace_id,
+                &attempt_id,
+                &agent_name,
+                "provider.selected",
+                &format!("{} {}", provider.name, provider.model),
+                None,
+            );
+        }
         if let (Some(store), Some(trace)) = (options.traces, &trace_session) {
             emit_trace(
                 Some(store),
