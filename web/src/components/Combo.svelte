@@ -3,13 +3,18 @@
   // options and can choose only one of them. Typed text is never a value: on blur it is dropped.
   // With no options the control is disabled and the reason is shown as text, never a manual field.
   import {filterOptions} from '../lib/format.js';
+
+  // The list is moved to <body> and placed with position:fixed. The sticky header uses
+  // backdrop-filter, which makes it a stacking context and the containing block of fixed
+  // descendants, so a list left inside it was painted under the job strip and mispositioned.
+  function portal(node) { document.body.appendChild(node); return {destroy() { node.remove(); }}; }
   let {
     options = [], value = $bindable(''), values = $bindable([]), multiple = false,
     label, hideLabel = false, placeholder = 'Type to search', empty = 'Nothing to choose from.', error = '', loading = false,
     disabled = false, onchange, onquery, sheet = false, hint = '', clearable = false, fallback = ''
   } = $props();
   const uid = 'cb-' + Math.random().toString(36).slice(2, 8);
-  let open = $state(false), q = $state(''), active = $state(0), input = $state(), root = $state(), remote = $state(null), timer;
+  let open = $state(false), q = $state(''), active = $state(0), input = $state(), root = $state(), listEl = $state(), remote = $state(null), pos = $state(''), timer;
   const byValue = $derived(new Map(options.map(o => [o.value, o])));
   const chosen = $derived(multiple ? values : value ? [value] : []);
   const selectedLabel = $derived(!multiple && value ? (byValue.get(value)?.label ?? fallback) : '');
@@ -22,7 +27,27 @@
   const none = $derived(!loading && !error && options.length === 0);
   const reason = $derived(error ? `Could not load: ${error}` : loading ? 'Loading...' : none ? empty : '');
 
-  function show() { if (disabled || options.length === 0) return; open = true; q = ''; remote = null; active = Math.max(0, matches.findIndex(o => chosen.includes(o.value))); }
+  function place() {
+    const box = root?.querySelector('.combo-box')?.getBoundingClientRect(); if (!box) return;
+    const vw = window.innerWidth, vh = window.innerHeight, gap = 4, margin = 8;
+    const width = Math.min(Math.max(box.width, sheet ? 288 : 0), vw - 2 * margin);
+    const left = Math.max(margin, Math.min(box.left, vw - width - margin));
+    // Keep clear of the health footer: it is a sticky layer the list must not cover.
+    const floor = Math.min(vh, document.querySelector('.foot')?.getBoundingClientRect().top ?? vh);
+    const below = floor - box.bottom - gap - margin, above = box.top - gap - margin;
+    const flip = below < 180 && above > below, room = Math.max(96, Math.min(280, flip ? above : below));
+    pos = `left:${left}px;width:${width}px;max-height:${room}px;` + (flip ? `bottom:${vh - box.top + gap}px;` : `top:${box.bottom + gap}px;`);
+  }
+  function show() { if (disabled || options.length === 0) return; place(); open = true; q = ''; remote = null; active = Math.max(0, matches.findIndex(o => chosen.includes(o.value))); }
+  $effect(() => {
+    if (!open) return;
+    const outside = e => { if (!root?.contains(e.target) && !listEl?.contains(e.target)) hide(); };
+    const scrolled = e => { if (!listEl?.contains(e.target)) hide(); };
+    window.addEventListener('pointerdown', outside, true);
+    window.addEventListener('scroll', scrolled, true);
+    window.addEventListener('resize', hide);
+    return () => { window.removeEventListener('pointerdown', outside, true); window.removeEventListener('scroll', scrolled, true); window.removeEventListener('resize', hide); };
+  });
   function hide() { open = false; q = ''; remote = null; clearTimeout(timer); }
   function pick(o) {
     if (!byValue.has(o.value)) return; // only loaded options can be chosen
@@ -32,6 +57,7 @@
   }
   function clear() { if (multiple) values = []; else value = ''; onchange?.(multiple ? values : ''); }
   function typed() {
+    if (!open) place();
     open = true; active = 0; clearTimeout(timer);
     if (onquery && q.trim()) timer = setTimeout(async () => { const t = q; try { const ids = await onquery(t); if (t === q) remote = ids; } catch { remote = null; } }, 250);
     else remote = null;
@@ -73,8 +99,8 @@
     <span class="caret" aria-hidden="true"></span>
     {#if clearable && chosen.length && !multiple}<button type="button" class="clear" aria-label="Clear {label}" onclick={clear}>x</button>{/if}
   </div>
-  {#if open}
-    <ul class="combo-list" id="{uid}-l" role="listbox" aria-label={label} aria-multiselectable={multiple || undefined}>
+  {#if open && options.length}
+    <ul class="combo-list" use:portal bind:this={listEl} style={pos} id="{uid}-l" role="listbox" aria-label={label} aria-multiselectable={multiple || undefined}>
       {#each matches as o, i (o.value)}
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <li id="{uid}-o{i}" role="option" aria-selected={chosen.includes(o.value)} class:on={i === active} class:sel={chosen.includes(o.value)}

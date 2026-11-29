@@ -25,7 +25,7 @@
 
 {#if ui.palette}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <div class="scrim" role="presentation" onclick={close}></div>
+  <div class="scrim palette-scrim" role="presentation" onclick={close}></div>
   <div class="palette" role="dialog" aria-modal="true" aria-label="Command palette" tabindex="-1" onkeydown={key}>
     <input bind:this={input} bind:value={q} oninput={() => (idx = 0)} placeholder="Type a command, project or card" role="combobox" aria-expanded="true"
       aria-controls="pal-list" aria-activedescendant={shown[idx] ? `pal-${idx}` : undefined} autocomplete="off" aria-label="Command">

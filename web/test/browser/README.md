@@ -1,0 +1,54 @@
+# Browser test battery
+
+Playwright (`playwright-core`) tests that drive headless Chromium against the built UI.
+Run from `web/`.
+
+```
+npm run test:browser                                   # BASE_URL, default http://127.0.0.1:18091/
+BASE_URL=http://192.168.50.87:8081/ npm run test:browser   # live host, read-only
+test/browser/scratch.sh                                # build, start a scratch controller, seed it, run, stop
+```
+
+## Safety: writes are off by default
+
+Every context aborts non-GET `/api` requests and the test fails if one is attempted. Tests that
+show error or accepted states mock the response in the browser (`page.route`), so the server is
+not touched. Set `ALLOW_WRITES=1` only for a scratch controller. `seed.cjs` writes through the
+API and must only target a scratch controller.
+
+## Pointing it at a scratch controller
+
+`scratch.sh` does it for you (controller binary from `ENTROPY_BIN`, default
+`../target/release/entropy-server`; web server is `vite preview` with an `/api` proxy). By hand:
+
+```
+TMPDIR=<dir> ENTROPY_STATE_DIR=<dir> ENTROPY_LISTEN=127.0.0.1:18090 entropy-server &
+ENTROPY_CONTROLLER=http://127.0.0.1:18090 npx vite preview --host 127.0.0.1 --port 18091 --strictPort &
+SEED_API=http://127.0.0.1:18091/api node test/browser/seed.cjs
+BASE_URL=http://127.0.0.1:18091/ npm run test:browser
+```
+
+Keep scratch files off `/tmp` on this host (use `/arboretum`).
+
+## Environment
+
+| Variable | Meaning |
+| --- | --- |
+| `BASE_URL` | Page origin. Default `http://127.0.0.1:18091/`. |
+| `PROJECT_ID` | Project to open. Default: the project with the most cards. |
+| `ALLOW_WRITES` | `1` lets non-GET `/api` requests through. |
+| `CHROMIUM_PATH` | Chromium or chrome-headless-shell. Default: the newest `~/.cache/ms-playwright/chromium_headless_shell-*`. |
+| `SHOT_DIR` | If set, tests save screenshots there (and `FAIL-*.png` for failures). |
+| `GREP` | Run only tests whose name contains this text. |
+| `REPORT` | Write a JSON report to this path. |
+
+Tests that need data the controller does not have (running cards, sessions, runs, agents, more than
+one project) are reported as `SKIP` with the reason. They are not counted as passes. The live host
+has no sessions or runs, so populated session and run behaviour needs the scratch controller.
+
+## Layout
+
+`lib.cjs` harness and geometry helpers, `run.cjs` entry, `seed.cjs`, `scratch.sh`, and `suites/`:
+`stacking` (rectangles, topmost sampling, z-order, `--chrome-h`), `picker`, `ids`, `evidence`
+(`not_run`, unavailable, visible errors), `views`, `a11y` (keyboard, focus, reduced motion, 360px),
+`enrollment`. The z-index scale is documented at the top of `src/style.css`.

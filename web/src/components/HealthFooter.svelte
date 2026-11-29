@@ -1,7 +1,7 @@
 <script>
   import {ui} from '../lib/store.svelte.js';
   import {level, THRESHOLDS, usageStats, pct, liveSession} from '../lib/format.js';
-  let {height = $bindable(34)} = $props();
+  let {el = $bindable()} = $props();
   const [la, lr] = THRESHOLDS.latencyMs, [ba, br] = THRESHOLDS.boardAgeS;
   const ctl = $derived(ui.health?.error ? 'bad' : level(ui.health?.ms, THRESHOLDS.latencyMs));
   const age = $derived(ui.loadedAt ? Math.max(0, Math.round((ui.now - ui.loadedAt) / 1000)) : null);
@@ -11,7 +11,7 @@
   const stats = $derived(usageStats(ui.usage));
 </script>
 
-<footer class="foot" aria-label="Health" bind:clientHeight={height}>
+<footer class="foot" aria-label="Health" bind:this={el}>
   <span class="item" data-tone={ctl} title="Round trip of GET /api/health. Green under {la} ms, amber under {lr} ms, red beyond or unreachable."><span class="shape" aria-hidden="true"></span>
     Controller {ui.health?.error ? 'unreachable' : ui.health?.ms != null ? `${ui.health.ms} ms` : 'checking'}</span>
   <span class="item" data-tone={fresh} title="Age of the last board read. Green under {ba} s, amber under {br} s, red beyond."><span class="shape" aria-hidden="true"></span>

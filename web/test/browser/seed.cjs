@@ -1,0 +1,41 @@
+#!/usr/bin/env node
+// Seed a SCRATCH controller through its public API. Never point this at a controller whose data you keep.
+//   SEED_API=http://127.0.0.1:18091/api node test/browser/seed.cjs
+// Creates one project with cards in several states (one running pair, one with no recorded check),
+// two agents, two sessions with queued injections, a note, a plan with todos and a proposed second plan.
+const API = (process.env.SEED_API || 'http://127.0.0.1:18091/api').replace(/\/$/, '');
+const call = async (method, path, body) => {
+  const r = await fetch(API + path, {method, headers: {'Content-Type': 'application/json'}, body: body ? JSON.stringify(body) : undefined});
+  const text = await r.text(); let json; try { json = JSON.parse(text); } catch { json = text; }
+  if (!r.ok) throw new Error(`${method} ${path}: HTTP ${r.status} ${text}`);
+  return json;
+};
+const stamp = '2026-11-29T08:00:00Z';
+(async () => {
+  const existing = await call('GET', '/projects'); if (existing.length && process.env.SEED_FORCE !== '1') { console.log(`controller already has ${existing.length} project(s); not seeding (SEED_FORCE=1 to add anyway)`); return; }
+  const P = (await call('POST', '/projects', {name: 'Scheduler hardening'})).id;
+  const card = async (title, body, priority, deps = []) => (await call('POST', `/projects/${P}/cards`, {title, body, priority, dependencies: deps})).id;
+  const c1 = await card('Fix lease expiry race in dispatcher', 'The dispatcher reserves a card twice when two ticks overlap. Add a fenced reserve.', 3);
+  const c2 = await card('Add regression test for overlapping ticks', 'Cover the race with a deterministic test.', 2, [c1]);
+  const c3 = await card('Document dispatch capacity limits', '', 0);
+  await card('Rotate scratch worktrees after cancel', 'Cleanup follow-up.', -1);
+  const c5 = await card('Review scheduler evidence bundle with a deliberately long title that must truncate in rows and strips', 'Check red/green evidence before merge.', 1);
+  for (const c of [c1, c2, c3]) await call('POST', `/cards/${c}/ready`);
+  await call('POST', '/tick', {project_id: P});
+  await call('POST', `/cards/${c5}/ready`); await call('POST', '/tick', {project_id: P});
+  for (const a of ['reviewer', 'builder']) await call('POST', '/agents', {name: a, soul_md: `# ${a}`, system_prompt: `You are ${a}.`, model: '', tool_allow: [], scope: 'global'});
+  const s1 = (await call('POST', '/sessions', {agent: 'worker', project: P, goal: 'Fix lease expiry race'})).id;
+  await call('POST', '/sessions', {agent: 'reviewer', project: P, goal: 'Review scheduler evidence'});
+  await call('POST', `/sessions/${s1}/inject`, {kind: 'steer', text: 'Prefer a fenced reserve over a mutex.'});
+  await call('POST', `/sessions/${s1}/inject`, {kind: 'queue', text: 'After that, add the regression test.'});
+  await call('POST', '/knowledge/notes', {id: '', project_id: P, title: 'Dispatcher invariants', body: 'A card has at most one open attempt.\nLeases are fenced by generation.', source: 'human', chat_ref: null, revision: '', created_at: stamp, updated_at: stamp});
+  const plan = (await call('POST', '/knowledge/plans', {project_id: P, title: 'Fence the dispatcher reserve', markdown: '# Fence the dispatcher reserve\n\n## Steps\n- [x] Reproduce the double reserve\n- [ ] Add regression test\n'})).id;
+  const todo = async (text, done, plan_id, dependencies = []) => (await call('POST', '/knowledge/todos', {id: '', project_id: P, text, done, plan_id, dependencies, created_at: stamp, updated_at: stamp})).id;
+  const t1 = await todo('Reproduce the double reserve', true, plan); await todo('Add regression test', false, plan, [t1]); await todo('Ask ops about worktree retention', false, null);
+  await call('POST', `/knowledge/plans/${plan}/review`, {status: 'proposed'});
+  const revision = (await call('GET', `/knowledge/plans?project=${P}`))[0].revision;
+  await call('POST', `/knowledge/plans/${plan}/review`, {status: 'approved', reviewer: 'operator', rationale: 'Scope is small and the invariant is testable.', revision});
+  const plan2 = (await call('POST', '/knowledge/plans', {project_id: P, title: 'Retire shared-tree workspace mode', markdown: '## Steps\n- [ ] Inventory callers\n'})).id;
+  await call('POST', `/knowledge/plans/${plan2}/review`, {status: 'proposed'});
+  console.log(`seeded project ${P}`);
+})().catch(e => { console.error('seed failed:', e.message); process.exit(1); });

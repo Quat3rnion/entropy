@@ -17,10 +17,14 @@
   onMount(() => startPolling());
   const drawerOpen = $derived(!!ui.selected && ['board', 'queue', 'activity'].includes(ui.view));
   $effect(() => { ui.view; ui.notice = ''; });
-  let chromeH = $state(56), footH = $state(34);
+  // Header and footer heights feed sticky offsets. clientHeight rounds to whole pixels, which left the
+  // rail 1px under the footer when the real height was fractional, so measure the border box instead.
+  let chromeEl = $state(), footEl = $state();
   $effect(() => {
-    document.documentElement.style.setProperty('--chrome-h', chromeH + 'px');
-    document.documentElement.style.setProperty('--foot-h', footH + 'px');
+    const root = document.documentElement.style;
+    const watch = (el, name) => { if (!el) return () => {}; const set = () => root.setProperty(name, el.getBoundingClientRect().height + 'px'); set(); const ro = new ResizeObserver(set); ro.observe(el); return () => ro.disconnect(); };
+    const stops = [watch(chromeEl, '--chrome-h'), watch(footEl, '--foot-h')];
+    return () => stops.forEach(f => f());
   });
 
   function typing(t) { return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable); }
@@ -40,7 +44,7 @@
 <svelte:window onkeydown={keydown} />
 <a class="skip" href="#main">Skip to content</a>
 
-<div class="chrome" bind:clientHeight={chromeH}>
+<div class="chrome" bind:this={chromeEl}>
   <Header />
   <JobStrip />
 </div>
@@ -68,5 +72,5 @@
     <aside class="drawer" aria-label="Card inspector"><Inspector /></aside>
   {/if}
 </div>
-<HealthFooter bind:height={footH} />
+<HealthFooter bind:el={footEl} />
 <Palette />
