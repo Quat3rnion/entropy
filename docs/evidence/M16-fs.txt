@@ -1,0 +1,10 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.10s
+     Running tests/m16_fs.rs (/arboretum/entropy-m16-target/debug/deps/m16_fs-af4f74efdbe084ca)
+
+running 2 tests
+test project_browsing_is_contained_and_previews_are_redacted ... ok
+test filesystem_endpoints_expose_the_explorer ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+

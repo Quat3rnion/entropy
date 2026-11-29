@@ -9,6 +9,7 @@ use crate::board::Board;
 use crate::budget::{Budget, BudgetLedger};
 use crate::dispatch::{Decision, Dispatcher, WaitReason};
 use crate::effect::EffectLedger;
+use crate::fs::FileExplorer;
 use crate::journal::{Intent, Journal, RecoveryAction};
 use crate::knowledge::KnowledgeStore;
 use crate::lifecycle::{Lifecycle, RunState, TerminalKind};
@@ -46,6 +47,7 @@ pub struct Controller {
     pub knowledge: Arc<KnowledgeStore>,
     pub overrides: Arc<OverrideStore>,
     pub notifications: Arc<NotificationStore>,
+    pub explorer: FileExplorer,
     pub dir: PathBuf,
 }
 
@@ -86,6 +88,7 @@ impl Controller {
                 NotificationStore::open(&dir.join("notifications.db"))
                     .map_err(|e| e.to_string())?,
             ),
+            explorer: FileExplorer::new(FileExplorer::default_roots()),
             board,
             dir: dir.to_path_buf(),
         })

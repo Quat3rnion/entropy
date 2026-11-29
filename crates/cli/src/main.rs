@@ -86,6 +86,33 @@ enum Cmd {
         #[arg(long)]
         directory: String,
     },
+    /// List allowed filesystem picker roots.
+    FsRoots,
+    /// Browse an enrolled project's files.
+    FsProject {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        project: String,
+        #[arg(long, default_value = "")]
+        path: String,
+    },
+    /// Browse directories inside an allowed root.
+    FsBrowse {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        path: String,
+    },
+    /// Read a bounded, redacted project file preview.
+    FsRead {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        path: String,
+    },
     /// Create a card in triage.
     Triage {
         #[arg(long)]
@@ -334,6 +361,76 @@ fn main() {
             let controller = open(&dir, 1);
             match harness::git_projects::locate(&controller.board, &id, &directory) {
                 Ok(project) => println!("{}", serde_json::to_string(&project).unwrap_or_default()),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::FsRoots => {
+            let roots = harness::fs::FileExplorer::default_roots();
+            println!("{}", serde_json::to_string(&roots).unwrap_or_default());
+        }
+        Cmd::FsProject { dir, project, path } => {
+            let controller = open(&dir, 1);
+            match controller.board.project(&project) {
+                Ok(p) => match p.directory {
+                    Some(root) => match controller
+                        .explorer
+                        .list_project(std::path::Path::new(&root), &path)
+                    {
+                        Ok(entries) => {
+                            println!("{}", serde_json::to_string(&entries).unwrap_or_default())
+                        }
+                        Err(err) => {
+                            eprintln!("error: {err}");
+                            std::process::exit(1);
+                        }
+                    },
+                    None => {
+                        eprintln!("error: project has no enrolled directory");
+                        std::process::exit(1);
+                    }
+                },
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::FsBrowse { dir, path } => {
+            let controller = open(&dir, 1);
+            match controller.explorer.browse(&path) {
+                Ok(entries) => println!("{}", serde_json::to_string(&entries).unwrap_or_default()),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::FsRead { dir, project, path } => {
+            let controller = open(&dir, 1);
+            match controller.board.project(&project) {
+                Ok(p) => match p.directory {
+                    Some(root) => match controller.explorer.read_project(
+                        std::path::Path::new(&root),
+                        &path,
+                        65_536,
+                    ) {
+                        Ok((text, truncated)) => println!(
+                            "{}",
+                            serde_json::json!({"text": text, "truncated": truncated})
+                        ),
+                        Err(err) => {
+                            eprintln!("error: {err}");
+                            std::process::exit(1);
+                        }
+                    },
+                    None => {
+                        eprintln!("error: project has no enrolled directory");
+                        std::process::exit(1);
+                    }
+                },
                 Err(err) => {
                     eprintln!("error: {err}");
                     std::process::exit(1);

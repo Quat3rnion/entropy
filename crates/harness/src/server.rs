@@ -6,6 +6,7 @@ use crate::dispatch::Decision;
 use crate::verifier::CheckOutcome;
 use serde_json::{json, Value};
 use std::io::Cursor;
+use std::path::Path;
 use std::sync::Arc;
 use tiny_http::{Header, Method, Response, StatusCode};
 
@@ -39,6 +40,56 @@ impl Api {
                 Ok(projects) => ok(json!(projects)),
                 Err(err) => bad(&err.to_string()),
             },
+            ("GET", ["api", "fs", "roots"]) => ok(json!(self.controller.explorer.roots())),
+            ("GET", ["api", "fs", "browse"]) => {
+                let path = query_param(path, "path").unwrap_or_default();
+                match self.controller.explorer.browse(&path) {
+                    Ok(entries) => ok(json!(entries)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("GET", ["api", "fs", "project"]) => {
+                let project_id = query_param(path, "project").unwrap_or_default();
+                let rel = query_param(path, "path").unwrap_or_default();
+                match self.controller.board.project(&project_id) {
+                    Ok(project) => match project.directory {
+                        Some(directory) => {
+                            match self
+                                .controller
+                                .explorer
+                                .list_project(Path::new(&directory), &rel)
+                            {
+                                Ok(entries) => ok(json!(entries)),
+                                Err(err) => bad(&err.to_string()),
+                            }
+                        }
+                        None => bad("project has no enrolled directory"),
+                    },
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("GET", ["api", "fs", "read"]) => {
+                let project_id = query_param(path, "project").unwrap_or_default();
+                let rel = query_param(path, "path").unwrap_or_default();
+                match self.controller.board.project(&project_id) {
+                    Ok(project) => match project.directory {
+                        Some(directory) => {
+                            match self.controller.explorer.read_project(
+                                Path::new(&directory),
+                                &rel,
+                                65_536,
+                            ) {
+                                Ok((text, truncated)) => {
+                                    ok(json!({"path": rel, "text": text, "truncated": truncated}))
+                                }
+                                Err(err) => bad(&err.to_string()),
+                            }
+                        }
+                        None => bad("project has no enrolled directory"),
+                    },
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
             ("POST", ["api", "projects", "clone"]) => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
