@@ -75,9 +75,16 @@ HTML payload (nothing may run: `window.__pwned` stays undefined), link rules, th
 mocked), landmarks, headings, skip links, Back and Escape order, duplicate controls and 360px. Transcript tests need a session; the live host
 has none, so they are `SKIP` there.
 
+## Management tests
+
+`suites/management.cjs` drives Providers and Extensions against a small stateful fake of the controller installed with `page.route`, so the read-only pass
+writes nothing. Two `WRITE` tests use the real endpoints on a scratch controller (the controller must be built from efc303c or later). The same
+suite covers the M7.8 fixes: link spaces and entity decoding, Source mode of JSON output, and focus with no project list. On the live host
+(older controller) `/api/providers` and `/api/extensions` answer 404; the harness ignores only those 404 console lines and the UI shows the error.
+
 ## Layout
 
 `lib.cjs` harness and geometry helpers, `run.cjs` entry, `seed.cjs`, `scratch.sh`, and `suites/`:
 `stacking` (rectangles, topmost sampling, z-order, `--chrome-h`), `picker`, `ids`, `evidence`
 (`not_run`, unavailable, visible errors), `views`, `a11y` (keyboard, focus, reduced motion, 360px),
-`enrollment`, `workflow`, `explorer`, `markdown`, `navigation`. The z-index scale is documented at the top of `src/style.css`.
+`enrollment`, `workflow`, `explorer`, `markdown`, `navigation`, `management`. The z-index scale is documented at the top of `src/style.css`.

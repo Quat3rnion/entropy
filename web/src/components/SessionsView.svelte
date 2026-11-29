@@ -87,7 +87,12 @@
     receipts = await post('/messages/broadcast', {sender: 'operator', channel: 'broadcast', project: ui.project, body: b.body, recipients: [...b.recipients]});
     b.body = ''; b.recipients = [];
   }, 'Broadcast sent.');
-  function entryJson(t) { const s = t.trim(); if (!/^[{[]/.test(s)) return null; try { return JSON.stringify(JSON.parse(s), null, 2); } catch { return null; } }
+  // JSON output is pretty-printed for reading only in the Rendered view, and only when no number would change: JSON.stringify(JSON.parse(x))
+  // rounds integers above 2^53 (large ids). Source mode and such payloads show the redacted original text unchanged.
+  function entryJson(t) {
+    const s = t.trim(); if (!/^[{[]/.test(s) || /(?<![\w.])-?\d{16,}(?![\w.])/.test(s)) return null;
+    try { return JSON.stringify(JSON.parse(s), null, 2); } catch { return null; }
+  }
   const outcome = t => String(t.status).toLowerCase();
   const topTabs = [{id: 'sessions', label: 'Sessions'}, {id: 'traces', label: 'Traces'}, {id: 'runs', label: 'Runs'}, {id: 'broadcast', label: 'Broadcast'}];
   const canSend = $derived(sel && live(sel) && text.trim() && !ui.busy);
@@ -187,9 +192,9 @@
                 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                 <ol class="transcript" aria-label="Transcript" tabindex="0">
                   {#each transcript as t, i (i)}
-                    {@const j = entryJson(t.text)}
+                    {@const j = trSource ? null : entryJson(t.text)}{@const wide = !trSource && /^\s*[{[]/.test(t.text) && j === null && /(?<![\w.])-?\d{16,}(?![\w.])/.test(t.text)}
                     <li data-role={t.role}><div class="between"><b>{t.role}</b><time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time></div>
-                      {#if j}<details class="disclosure"><summary>Structured payload ({t.text.length} chars)</summary><div class="dbody"><pre>{redactText(j)}</pre></div></details>{:else}<Markdown text={t.text} source={trSource} label="{t.role} message" />{/if}</li>
+                      {#if j}<details class="disclosure"><summary>Structured payload ({t.text.length} chars)</summary><div class="dbody"><pre>{redactText(j)}</pre></div></details>{:else if wide}<p class="hint xs">Shown exactly as sent: this JSON holds integers too large to be reformatted without changing them.</p><pre class="md-plain" tabindex="0" aria-label="{t.role} message, original text">{redactText(t.text)}</pre>{:else}<Markdown text={t.text} source={trSource} label="{t.role} message" />{/if}</li>
                   {/each}
                 </ol>
               {/if}

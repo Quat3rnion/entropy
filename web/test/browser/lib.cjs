@@ -78,8 +78,8 @@ async function runTest(browser, data, def, vpName) {
   page.on('pageerror', e => errors.push('pageerror: ' + e.message));
   // /api/skills and /api/mcp are probed on purpose and answer 404 (the controller has no such endpoint). Chromium logs
   // every failed resource as a console error, so those two documented probes are ignored. Any other 4xx/5xx is a failure.
-  // GET /api/projects/:id/sections answers 404 on a controller older than M7.6; the UI then shows the default columns and says why.
-  const probe = m => /\/api\/(skills|mcp)(\?.*)?$/.test(m.location().url || '') || (/\/api\/projects\/[^/]+\/sections$/.test(m.location().url || '') && /status of 404/.test(m.text()));
+  // GET sections (M7.6), /api/providers and /api/extensions (M7.8) answer 404 on an older controller; the UI then shows the default columns and says why.
+  const probe = m => /\/api\/(skills|mcp)(\?.*)?$/.test(m.location().url || '') || (/\/api\/(projects\/[^/]+\/sections|providers(\/[^/]+\/auth)?|extensions)(\?.*)?$/.test(m.location().url || '') && /status of 404/.test(m.text()));
   page.on('console', m => { if (m.type() === 'error' && !probe(m) && !(def.allowResourceErrors && /Failed to load resource|status of/.test(m.text()))) errors.push('console: ' + m.text() + (m.location().url ? ' @ ' + m.location().url : '')); });
   await ctx.route('**/api/**', route => {
     const m = route.request().method();

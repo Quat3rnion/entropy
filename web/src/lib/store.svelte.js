@@ -162,11 +162,15 @@ export function openProject(id, name = '') {
   refreshBoard();
 }
 
-// Move keyboard focus to the project search in the left rail. Below 761px the rail is a slide-over, so open it first.
+// The place keyboard focus goes for "projects": the search box when the list exists, otherwise (loading, or no project yet) the Create, enroll or
+// clone disclosure, which the rail always renders.
+export const projectFocusTarget = () => document.getElementById('rail-project-search') ?? document.getElementById('rail-create-summary');
+
+// Move keyboard focus to the project list in the left rail. Below 761px the rail is a slide-over, so open it first.
 export function focusProjects() {
   const narrow = typeof matchMedia !== 'undefined' && matchMedia('(max-width: 760px)').matches;
   if (narrow) ui.rail = true;
-  const go = () => document.getElementById('rail-project-search')?.focus();
+  const go = () => projectFocusTarget()?.focus();
   if (narrow) setTimeout(go, 200); else go();
 }
 

@@ -194,6 +194,7 @@ export function groupEvents(events) {
 export const REDACTION_RULES = [
   {id: 'token-prefix', label: 'Known token shapes (sk-, ghp_, glpat-, xoxb-, JWT)', pattern: /\b(?:sk-|ghp_|glpat-|xox[bap]-)[\w.-]{8,}|\beyJ[\w-]{8,}\.[\w-]{4,}\.[\w-]{4,}/g, replace: '[redacted]'},
   {id: 'bearer', label: 'Bearer credentials', pattern: /\bBearer\s+[\w.~+/-]{8,}=*/gi, replace: 'Bearer [redacted]'},
+  {id: 'env-assignment', label: 'prefixed variable assignments such as API_TOKEN=, MY_SECRET= or DB_PASSWORD=', pattern: /\b([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_(?:API_?KEY|ACCESS_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|COOKIE)S?\s*[:=]\s*)(?:Bearer\s+)?(?:"[^"]*"|'[^']*'|[^\s,;&]+)/g, replace: '$1[redacted]'},
   {id: 'assignment', label: 'key, token, secret, password or authorization assignments', pattern: /\b((?:api[_-]?key|access[_-]?key|token|secret|passw(?:or)?d|authorization|credential|cookie)\w*\s*[:=]\s*)(?:Bearer\s+)?(?:"[^"]*"|'[^']*'|[^\s,;&]+)/gi, replace: '$1[redacted]'}
 ];
 

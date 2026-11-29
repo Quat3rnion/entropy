@@ -1,6 +1,7 @@
 <script>
   import {onMount} from 'svelte';
   import ExtensionsView from './ExtensionsView.svelte';
+  import ProvidersView from './ProvidersView.svelte';
   import UsageRing from './UsageRing.svelte';
   import Receipts from './Receipts.svelte';
   import ProjectLocation from './ProjectLocation.svelte';
@@ -14,7 +15,7 @@
   const POLICY = {patch_only: 'Export a local patch.', draft_pr_mr: 'Open a draft pull or merge request.', human_approval: 'Require human approval before merge.', auto_merge: 'Allow merge after required checks pass.'};
   const GROUPS = [
     ['Controller', [['health', 'Health'], ['security', 'Security'], ['receipts', 'Action receipts']]],
-    ['Workspace', [['location', 'Project location'], ['project', 'Publication policy'], ['agents', 'Agents'], ['extensions', 'Extensions']]],
+    ['Workspace', [['location', 'Project location'], ['project', 'Publication policy'], ['agents', 'Agents'], ['providers', 'Providers'], ['extensions', 'Extensions']]],
     ['Observability', [['usage', 'Usage']]],
     ['Interface', [['display', 'Display']]]
   ];
@@ -186,6 +187,9 @@
           <div><button class="btn primary" disabled={ui.busy || !a.name.trim()}>Save agent</button></div>
         </form>
       </section>
+
+    {:else if ui.cc === 'providers'}
+      <ProvidersView />
 
     {:else if ui.cc === 'extensions'}
       <ExtensionsView />

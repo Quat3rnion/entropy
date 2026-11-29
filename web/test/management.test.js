@@ -1,0 +1,66 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {envNameProblem, credentialPathProblem, endpointProblem, providerPayload, authInfo, authRef, providerTestVerdict, scopeKey, scopeLabel, splitExtensions, statusInfo, trustInfo, installProblem, extensionPayload, extensionFormProblem, listQuery, looksLikeSecret} from '../src/lib/management.js';
+
+test('credential references refuse secret values and accept names and paths', () => {
+  assert.equal(envNameProblem('MY_PROVIDER_KEY'), '');
+  for (const bad of ['', 'sk-abcdefghijklmnop1234', 'KEY=abc', 'ghp_abcdefghijklmnop1234', '9LIVES', 'has space', 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789']) assert.notEqual(envNameProblem(bad), '', bad);
+  assert.equal(credentialPathProblem('/etc/entropy/provider.key'), '');
+  for (const bad of ['', 'relative/key', '/etc/../key', 'sk-abcdefghijklmnop1234', '/a\u0000b']) assert.notEqual(credentialPathProblem(bad), '', JSON.stringify(bad));
+  assert.equal(looksLikeSecret('MY_PROVIDER_KEY'), false);
+});
+
+test('endpoint: http(s) only, no userinfo, no key in the query; hosted needs one, local may omit it', () => {
+  assert.equal(endpointProblem('https://api.example/v1', 'hosted'), ''); assert.equal(endpointProblem('', 'local'), ''); assert.notEqual(endpointProblem('', 'hosted'), '');
+  for (const bad of ['ftp://x.example', 'not a url', 'https://user:pw@x.example', 'https://x.example/v1?api_key=abc', 'https://x.example/?token=1']) assert.notEqual(endpointProblem(bad, 'hosted'), '', bad);
+});
+
+test('payload carries references only; there is no key for a credential value', () => {
+  const p = providerPayload({name: ' A ', kind: 'hosted', model: ' m ', endpoint: ' https://x.example ', auth: 'env', envVar: ' VAR ', filePath: 'ignored'});
+  assert.deepEqual(p, {name: 'A', kind: 'hosted', model: 'm', endpoint: 'https://x.example', auth: {type: 'env', var: 'VAR'}});
+  assert.deepEqual(providerPayload({name: 'a', kind: 'local', model: 'm', endpoint: '', auth: 'none', envVar: '', filePath: ''}).auth, {type: 'none'});
+  assert.deepEqual(providerPayload({name: 'a', kind: 'local', model: 'm', endpoint: '', auth: 'file', envVar: '', filePath: '/k'}).auth, {type: 'file', path: '/k'});
+  assert.equal(authRef({type: 'file', path: '/k'}), 'file /k'); assert.equal(authRef({type: 'none'}), 'none');
+});
+
+test('auth state and test verdict never read as success without evidence', () => {
+  assert.equal(authInfo({status: 'present'}).tone, 'ok'); assert.equal(authInfo({status: 'missing', source: 'env:X'}).tone, 'bad'); assert.equal(authInfo(null).label, 'not checked'); assert.equal(authInfo({status: 'weird'}).tone, 'unknown');
+  assert.equal(providerTestVerdict({ok: true, auth: {status: 'missing', source: 'env:X'}}).tone, 'bad');
+  assert.equal(providerTestVerdict({ok: false, auth: {status: 'present'}}).tone, 'warn');
+  const ok = providerTestVerdict({ok: true, auth: {status: 'present'}}); assert.equal(ok.tone, 'ok'); assert.match(ok.text, /no request was sent to the model/);
+  assert.equal(providerTestVerdict(null).tone, 'unknown');
+});
+
+test('extension scope, grouping, status and trust', () => {
+  assert.equal(scopeKey('user'), 'user'); assert.equal(scopeKey({project: 'prj-1'}), 'project:prj-1'); assert.equal(scopeLabel({project: 'prj-12345678-x'}, () => 'Alpha'), 'project Alpha'); assert.equal(scopeLabel({project: 'prj-12345678-x'}), 'project 12345678');
+  const rows = [{id: 'a', status: 'available', trusted: false, installed_at: null}, {id: 'b', status: 'enabled', trusted: true, installed_at: '2026-01-01T00:00:00Z'}, {id: 'c', status: 'installed', trusted: false, installed_at: '2026-01-01T00:00:00Z'}];
+  const g = splitExtensions(rows); assert.deepEqual(g.installed.map(r => r.id), ['b']); assert.deepEqual(g.catalog.map(r => r.id), ['a', 'c']); assert.deepEqual(splitExtensions(null), {installed: [], catalog: []});
+  assert.equal(statusInfo(rows[0]).label, 'available, not installed'); assert.equal(statusInfo({}).tone, 'unknown'); assert.equal(trustInfo(rows[1]).label, 'trusted'); assert.equal(trustInfo(rows[0]).label, 'not trusted');
+});
+
+test('install needs the trust box and a nonblank note', () => {
+  assert.notEqual(installProblem(false, 'why'), ''); assert.notEqual(installProblem(true, '   '), ''); assert.equal(installProblem(true, 'reviewed the source'), '');
+});
+
+test('extension form and payload mirror the controller checks', () => {
+  const base = {kind: 'mcp', name: 'fs', source: 'npm:x', scope: 'user', instructions: '', transport: 'command', command: 'fs-server', url: '', args: ''};
+  assert.equal(extensionFormProblem(base), '');
+  for (const cmd of ['two words', 'a|b', 'a;b', '$(x)', 'a\tb', '']) assert.notEqual(extensionFormProblem({...base, command: cmd}), '', JSON.stringify(cmd));
+  assert.notEqual(extensionFormProblem({...base, transport: 'url', url: 'https://u:p@x.example'}), ''); assert.equal(extensionFormProblem({...base, transport: 'url', url: 'https://x.example/mcp'}), '');
+  assert.notEqual(extensionFormProblem({...base, args: 'sk-abcdefghijklmnop1234'}), '');
+  assert.notEqual(extensionFormProblem({...base, kind: 'skill', instructions: '  '}), ''); assert.equal(extensionFormProblem({...base, kind: 'skill', instructions: 'Do x'}), '');
+  assert.deepEqual(extensionPayload({...base, args: '--stdio\n\n-v'}, 'user'), {kind: 'mcp', name: 'fs', source: 'npm:x', scope: 'user', config: {command: 'fs-server', args: ['--stdio', '-v']}});
+  assert.deepEqual(extensionPayload({...base, kind: 'skill', instructions: 'Do x'}, 'project:p1').config, {instructions: 'Do x'});
+  assert.deepEqual(extensionPayload({...base, transport: 'url', url: ' https://x.example '}, 'user').config, {url: 'https://x.example'});
+});
+
+test('list query uses the controller parameters and does not encode the colon in scope', () => {
+  assert.equal(listQuery('mcp', 'all', 'p'), '/extensions?kind=mcp'); assert.equal(listQuery('skill', 'user', 'p'), '/extensions?kind=skill&scope=user'); assert.equal(listQuery('skill', 'project', 'prj-1'), '/extensions?kind=skill&scope=project:prj-1'); assert.equal(listQuery('skill', 'project', ''), '/extensions?kind=skill');
+});
+
+import {redactText} from '../src/lib/format.js';
+test('prefixed variable assignments are redacted; plain counters are not', () => {
+  assert.equal(redactText('API_TOKEN=hunter2hunter2 and MY_DB_PASSWORD: abc'), 'API_TOKEN=[redacted] and MY_DB_PASSWORD: [redacted]');
+  assert.equal(redactText('input_tokens=1200 REGION=eu'), 'input_tokens=1200 REGION=eu');
+  assert.equal(envNameProblem('ENTROPY_UI_TEST_MISSING_MOHW3K9Q'), '');
+});

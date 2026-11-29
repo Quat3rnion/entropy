@@ -15,7 +15,7 @@ module.exports = suite('ids', [
     for (const v of VIEWS) { await t.page.locator('#view-' + v).click(); await t.page.waitForTimeout(250); await add(v); }
     await t.page.locator('#view-sessions').click(); for (const id of ['traces', 'runs', 'broadcast', 'sessions']) { await t.page.locator('#st-' + id).click(); await t.page.waitForTimeout(150); await add('sessions/' + id); }
     await t.page.locator('#view-knowledge').click(); for (const id of ['notes', 'todos', 'plans', 'artifacts']) { await t.page.locator('#kn-' + id).click(); await t.page.waitForTimeout(150); await add('knowledge/' + id); }
-    await t.page.locator('#view-settings').click(); for (const s of ['Health', 'Security', 'Project location', 'Publication policy', 'Agents', 'Extensions', 'Usage', 'Display']) { await t.page.locator('.cc-nav').getByRole('button', {name: s}).click(); await t.page.waitForTimeout(100); await add('settings/' + s); }
+    await t.page.locator('#view-settings').click(); for (const s of ['Health', 'Security', 'Project location', 'Publication policy', 'Agents', 'Providers', 'Extensions', 'Usage', 'Display']) { await t.page.locator('.cc-nav').getByRole('button', {name: s}).click(); await t.page.waitForTimeout(100); await add('settings/' + s); }
     await t.page.locator('#view-board').click(); await t.openCreateForm(); for (const m of ['Create empty project', 'Enroll existing checkout', 'Clone from SSH remote']) { await t.rail().getByRole('button', {name: m}).click(); await add('rail/' + m); }
     const unl = [...seen].filter(x => /\(unlabelled\)/.test(x)); assert.deepEqual(unl, [], 'unlabelled text fields');
     const bad = [...seen].filter(x => ID_WORDS.test(x.split(': ').slice(1).join(': '))); assert.deepEqual(bad, [], 'id-like text fields');

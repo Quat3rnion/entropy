@@ -88,6 +88,11 @@ fn provider_api_never_returns_secret_values() {
 
     let (status, body) = api.handle("POST", &format!("/api/providers/{id}/test"), "");
     assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        parsed(&body)["ok"],
+        false,
+        "missing credentials cannot pass Test"
+    );
 
     let (status, _) = api.handle("DELETE", &format!("/api/providers/{id}"), "");
     assert_eq!(status, 200);

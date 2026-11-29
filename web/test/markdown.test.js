@@ -61,3 +61,17 @@ test('filterProjects matches name, id, short id, directory and remote; every wor
   assert.deepEqual(filterProjects(rows, 'bbbb').map(r => r.name), ['Docs']); assert.deepEqual(filterProjects(rows, 'org sched').map(r => r.name), ['Scheduler']);
   assert.deepEqual(filterProjects(rows, 'docs srv'), []); assert.deepEqual(filterProjects(null, 'x'), []);
 });
+
+import {cleanHref, decodeEntities} from '../src/lib/markdown.js';
+test('a valid destination keeps its spaces and path characters; entities decode once', () => {
+  assert.equal(cleanHref('https://ci.example/Run notes.txt'), 'https://ci.example/Run notes.txt');
+  assert.match(markdownToHtml('[report](<https://ci.example/Run notes.txt>)'), /<a href="https:\/\/ci\.example\/Run notes\.txt">report<\/a>/);
+  assert.equal(cleanHref('https://a.example/?a=1&amp;b=2&#38;c=3&#x26;d=4'), 'https://a.example/?a=1&b=2&c=3&d=4');
+  assert.match(markdownToHtml('[q](https://a.example/?a=1&amp;b=2)'), /href="https:\/\/a\.example\/\?a=1&amp;b=2"/, 'one level of escaping in the attribute, not &amp;amp;');
+  assert.equal(decodeEntities('&amp;lt;'), '&lt;'); assert.equal(decodeEntities('&bogus; &#0; &#xD800;'), '&bogus; &#0; &#xD800;');
+  assert.equal(cleanHref('/files/My Report.md?x=1'), '/files/My Report.md?x=1');
+});
+test('whitespace is not removed to make a dangerous address pass', () => {
+  for (const bad of ['java script:alert(1)', 'java&#10;script:alert(1)', 'java&#9;script:alert(1)', 'https://exa mple.com/', 'ht tp://a.example', '&#106;avascript:alert(1)', 'https://a.example/x\\y', '/\\evil.example', '\u0085javascript:x'])
+    assert.equal(cleanHref(bad), null, JSON.stringify(bad));
+});

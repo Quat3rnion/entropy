@@ -1,7 +1,7 @@
 <script>
   import ProjectLocation from './ProjectLocation.svelte';
   import ProjectEnroll from './ProjectEnroll.svelte';
-  import {ui, cards, openProject, closeProject, selectCard, projectRows} from '../lib/store.svelte.js';
+  import {ui, cards, projectFocusTarget, openProject, closeProject, selectCard, projectRows} from '../lib/store.svelte.js';
   import {tick} from 'svelte';
   import {shortId, relTime, liveSession, shortPath, remoteLabel, filterProjects} from '../lib/format.js';
   const inWork = $derived(cards().filter(c => ['running', 'review', 'blocked', 'paused'].includes(c.status)));
@@ -11,7 +11,7 @@
   const label = r => r.name || shortId(r.id);
   const plist = $derived(projectRows());
   const current = $derived(plist.rows.find(r => r.id === ui.project));
-  let pq = $state(''), railEl = $state(), listEl = $state(), opened = false;
+  let createOpen = $state(false), pq = $state(''), railEl = $state(), listEl = $state(), opened = false;
   const shownProjects = $derived(filterProjects(plist.rows, pq));
   const tabStop = $derived(shownProjects.some(r => r.id === ui.project) ? ui.project : shownProjects[0]?.id);
   function projectKeys(e) {
@@ -28,9 +28,11 @@
   }
   // Below 761px the rail is a slide-over: move focus into it when it opens and give focus back to the Menu button when it closes.
   $effect(() => {
-    if (ui.rail) { opened = true; tick().then(() => setTimeout(() => { if (ui.rail && !railEl?.contains(document.activeElement)) document.getElementById('rail-project-search')?.focus(); }, 200)); }
+    if (ui.rail) { opened = true; tick().then(() => setTimeout(() => { if (ui.rail && !railEl?.contains(document.activeElement)) projectFocusTarget()?.focus(); }, 200)); }
     else if (opened) { opened = false; if (railEl?.contains(document.activeElement) || document.activeElement === document.body) document.querySelector('.topbar .menu')?.focus(); }
   });
+  // First install: the controller answered and has no project, so the create form is the thing to do.
+  $effect(() => { if (Array.isArray(ui.projects) && !ui.projects.length) createOpen = true; });
   function openWork(id) { ui.view = 'board'; selectCard(id); ui.rail = false; }
   function openSession(id) { ui.view = 'sessions'; ui.session = id; ui.rail = false; }
 </script>
@@ -57,8 +59,8 @@
           {:else}<li class="hint" style="padding: var(--s-2)">No project matches "{pq}". <button class="link" onclick={() => (pq = '')}>Clear the search</button></li>{/each}
         </ul>
       {:else if plist.source === 'controller'}<p class="hint" style="padding: var(--s-2)">The controller has no projects yet. Create one below.</p>{/if}
-      <details class="mini">
-        <summary>Create, enroll or clone</summary>
+      <details class="mini" bind:open={createOpen}>
+        <summary id="rail-create-summary">Create, enroll or clone</summary>
         <ProjectEnroll />
       </details>
     </div>

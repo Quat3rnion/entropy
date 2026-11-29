@@ -10,15 +10,32 @@ export const MAX_RENDER_CHARS = 200_000;
 
 const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 
+// CommonMark decodes HTML entities in a link destination (&amp; in a query string means &). marked leaves them, so decode here, once.
+const NAMED = {amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0'};
+export function decodeEntities(text) {
+  return String(text ?? '').replace(/&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([A-Za-z]{2,6}));/g, (m, dec, hex, name) => {
+    if (name) return NAMED[name] ?? m;
+    const cp = dec ? Number(dec) : parseInt(hex, 16);
+    return cp > 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff) ? String.fromCodePoint(cp) : m;
+  });
+}
+
 // Classify a link target. External: http or https. Internal: a path on this origin or an anchor. Anything else is blocked
-// (javascript:, data:, vbscript:, file:, mailto:, protocol-relative //host, relative file names).
+// (javascript:, data:, vbscript:, file:, mailto:, protocol-relative //host, relative file names). Spaces and other path characters
+// are NOT removed: the address is validated as written, so [r](<https://ci.example/Run notes.txt>) keeps its space.
 export function linkKind(href) {
-  const h = String(href ?? '').replace(/[\u0000-\u001f\u007f\s]+/g, '');
-  if (!h) return null;
+  const h = String(href ?? '').trim();
+  if (!h || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(h)) return null; // control characters hide schemes ("java\nscript:")
   if (h.startsWith('#')) return 'internal';
-  if (h.startsWith('/') && !h.startsWith('//') && !h.startsWith('/\\')) return 'internal';
-  try { const u = new URL(h); if (u.protocol === 'http:' || u.protocol === 'https:') return u.host ? 'external' : null; } catch { /* not absolute */ }
+  if (h.startsWith('/') && !h.startsWith('//') && !h.startsWith('/\\') && !h.includes('\\')) return 'internal';
+  try { const u = new URL(h); if ((u.protocol === 'http:' || u.protocol === 'https:') && u.host && !h.includes('\\')) return 'external'; } catch { /* not absolute */ }
   return null;
+}
+
+// The attribute value for a link, or null when it must not be linked.
+export function cleanHref(raw) {
+  const h = decodeEntities(raw).trim();
+  return linkKind(h) ? h : null;
 }
 
 const lang = l => { const w = String(l ?? '').trim().split(/\s+/)[0]; return /^[\w+#.-]{1,24}$/.test(w) ? w : ''; };
@@ -30,9 +47,8 @@ marked.use({
     code: ({text, lang: l}) => { const name = lang(l); return `<figure class="md-code">${name ? `<figcaption>${esc(name)}</figcaption>` : ''}<pre tabindex="0"><code${name ? ` class="language-${esc(name)}"` : ''}>${esc(text)}</code></pre></figure>`; },
     heading(token) { const level = Math.min(6, token.depth + 2); return `<h${level} class="md-h md-h${token.depth}">${this.parser.parseInline(token.tokens)}</h${level}>`; },
     link(token) {
-      const inner = this.parser.parseInline(token.tokens), kind = linkKind(token.href);
-      if (!kind) return `<span class="md-badlink" title="Link blocked: only http, https and same-origin addresses are linked">${inner}</span>`;
-      const href = String(token.href).replace(/[\u0000-\u001f\u007f\s]+/g, '');
+      const inner = this.parser.parseInline(token.tokens), href = cleanHref(token.href);
+      if (!href) return `<span class="md-badlink" title="Link blocked: only http, https and same-origin addresses are linked">${inner}</span>`;
       return `<a href="${esc(href)}"${token.title ? ` title="${esc(token.title)}"` : ''}>${inner}</a>`;
     },
     image: ({text, href}) => `<span class="md-image" title="${esc(href)}">[image: ${esc(text || 'no description')}]</span>`,

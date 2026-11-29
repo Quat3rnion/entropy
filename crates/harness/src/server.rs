@@ -109,7 +109,9 @@ impl Api {
                     .ok()
                     .flatten()
                     .is_some_and(|p| p.enabled);
-                ok(json!({"id": id, "ok": enabled, "auth": status}))
+                use crate::provider_config::AuthStatus;
+                let authenticated = matches!(status, AuthStatus::Present | AuthStatus::NotRequired);
+                ok(json!({"id": id, "ok": enabled && authenticated, "auth": status}))
             }
             ("GET", ["api", "extensions"]) => {
                 let scope = query_param(path, "scope");
