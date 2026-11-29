@@ -147,6 +147,22 @@ with artifacts bound to the exact candidate revision.
 5. Benchmark fixtures, portable evidence bundles and OTLP spans.
 6. Sysadmin domain model and additional operator surfaces.
 
+## Scout update, 2026-11-29
+
+Three read-only scouts mapped the current tree after the management backends landed. Their concrete findings, beyond the priority table above:
+
+- `Controller::tick` reserves a card and records an intent, but does not start `AgentLoop`; the CLI `bugfix` path runs the loop and verifier, and `Publisher` is still a separate service not wired into one automatic controller flow.
+- `AgentLoop` receives adapters directly from `InferenceRouter`; the new `ProviderStore` and its credential references are not used by inference yet.
+- HTTP `server.rs` has no general operator authentication; only delegated-work authorization, publication authorization and Discord thread/user checks exist.
+- Slash commands, context compaction and image eviction are absent. `command.rs` is a command-log store, not a command parser.
+- Multi-board isolation is project-scoped inside one database; there is no tenant identity or per-board store boundary.
+- Recurring/scheduled work, OTLP export, and extension content materialisation or update are absent. Extension install is metadata-only by design.
+- Attempt state has two supported persistence paths (`board.db` attempts via `Dispatcher::dispatch` and `lifecycle.db` via `Dispatcher::claim`); `Controller::tick` uses a fixed reconciliation observer.
+- The web UI had stale copy claiming no skills/MCP endpoints, no provider management surface, and three confirmed interaction defects: Markdown link whitespace loss, transcript Source ignoring original JSON, and project-focus fallback missing with zero projects.
+- `README.md` remains a GitLab template naming `entrpoy`; `docs/plan.md` checkboxes are still unchecked despite evidence; `docs/install.md` cites a `project create` CLI command that does not exist; backup scripts cover the state directory but offer no manifest, checksums, retention or restore rehearsal.
+
+These are captured as follow-up work; the first four UI items and the three interaction defects are being addressed in M7.8. No claim is made that the remaining items are implemented.
+
 ## Caveats
 
 Version drift matters. Roo Code's docs state the extension shut down on
