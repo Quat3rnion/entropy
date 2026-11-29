@@ -1,0 +1,40 @@
+# Entropy agent notes
+
+## Source of truth
+
+- `docs/plan.md` is the agreed milestone plan; `docs/product-scope.md` fixes the domain (development and sysadmin work).
+- `README.md` is still the GitLab starter template and still says `entrpoy`; the project is `Entropy`. Trust `Cargo.toml`, `web/package.json`, `scripts/` and the docs over the README.
+- Research and direction: `docs/harness-gap-review.md`, `docs/kanban-workflow.md`, `docs/ui-research.md`, `docs/commands-and-extensions-research.md`, `docs/visual-direction.md`.
+- GitLab project is `quaternion/Entropy`. The API often times out; if an issue cannot be created, say so on the kanban card instead of retrying repeatedly.
+
+## Layout
+
+- Rust workspace: `crates/harness` (library with all services), `crates/cli` (`entropy-cli`), `crates/server` (`entropy-server`).
+- Controller state is a directory of SQLite files, opened by `Controller::open`; no external database service is required, despite the README's SurrealDB sentence.
+- `crates/harness/src/server.rs` is the API used by both CLI and web. `web/` is a Svelte 5 + Vite app; its browser suite is in `web/test/browser/`.
+- Tests regenerate `docs/evidence/M1.5-gate.md`, `M2.5-gate.txt` and `M7.4-gate.md` with fresh IDs; commit them after the final verification run.
+
+## Commands
+
+- Full Rust suite: `TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/<scratch> cargo test --workspace`
+- One integration test: `TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/<scratch> cargo test -p harness --test <name> -- --nocapture`
+- Format check: `cargo fmt --all -- --check` (format with `cargo fmt --all`)
+- Web: from `web/`, `npm ci`, `npm test`, `npm run build`, `npm run test:browser`
+- Browser suite is read-only by default: non-GET `/api` requests fail the test. `BASE_URL` selects the target; `test/browser/scratch.sh` builds, seeds and runs against a scratch controller. See `web/test/browser/README.md`.
+- Release install/backup/restore: `scripts/install.sh`, `scripts/backup.sh`, `scripts/restore.sh`. `ENTROPY_SKIP_SYSTEM=1` skips useradd/systemd when testing locally.
+
+## Environment quirks
+
+- Keep all scratch builds, fixtures and worktrees under `/arboretum`, never `/tmp`. Set `TMPDIR=/arboretum`. Target directories are large; delete old `entropy-*-target` directories before a full suite if disk is tight.
+- `target/` is untracked and there is intentionally no `.gitignore` entry. Do not stage `target/`, `web/node_modules/` or `web/dist/` generated output. Stage `web/package.json`, `web/package-lock.json`, `web/src/` and `web/test/`.
+- The server serves only `/api`; a separate proxy serves `web/dist` when hosting the board locally. The controller needs `ENTROPY_STATE_DIR`, `ENTROPY_LISTEN` and `ENTROPY_CAPACITY`.
+- Latest crate versions are required. Check `cargo search <crate> --limit 1` before adding a dependency; workspace pins are already current.
+
+## Product rules that affect implementation
+
+- Unit of work is a kanban card. Project knowledge (notes, todos, plans, artifacts) proposes and reviews work; it is not a second task tracker.
+- A missing check must render `not_run`, never passed. No fake data in the UI; absent endpoints must say so.
+- No manual ID entry anywhere in the UI. Every ID choice is a searchable select loaded from the controller API, with an honest empty state.
+- UI subagents use model `anthropic/claude-sonnet-5-5`.
+- Controller enforces trust and policy; the browser is a management surface only. SSH credentials stay on the host; clone URLs are validated and Git runs without a shell.
+- Persist intent before effects, use stable effect keys, require worker heartbeats and a terminal handoff, and never replay an unknown effect automatically.
