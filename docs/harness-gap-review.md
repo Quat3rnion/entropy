@@ -161,7 +161,14 @@ Three read-only scouts mapped the current tree after the management backends lan
 - The web UI had stale copy claiming no skills/MCP endpoints, no provider management surface, and three confirmed interaction defects: Markdown link whitespace loss, transcript Source ignoring original JSON, and project-focus fallback missing with zero projects.
 - `README.md` remains a GitLab template naming `entrpoy`; `docs/plan.md` checkboxes are still unchecked despite evidence; `docs/install.md` cites a `project create` CLI command that does not exist; backup scripts cover the state directory but offer no manifest, checksums, retention or restore rehearsal.
 
-These are captured as follow-up work; the first four UI items and the three interaction defects are being addressed in M7.8. No claim is made that the remaining items are implemented.
+Status after the M19 fan-out (commit a3ee27e): slash commands, context
+compaction with shake targets, operator auth, multi-board registry/tenants,
+schedules, OTLP spans/export, and provider-credential gating in the agent loop
+are implemented and covered by focused tests and API routes. The stale README
+was replaced. Still open: one automatic controller flow that runs the agent
+loop, verifier and publisher from a tick; extension content materialisation and
+in-place update; M8.4 live-service evidence; and GitLab issue creation while
+the API is unavailable.
 
 ## Caveats
 
