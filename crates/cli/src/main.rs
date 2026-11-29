@@ -86,6 +86,61 @@ enum Cmd {
         #[arg(long)]
         directory: String,
     },
+    /// Create a card in triage.
+    Triage {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "")]
+        body: String,
+        #[arg(long, default_value_t = 0)]
+        priority: i32,
+    },
+    /// Specify a triaged card and promote it to todo.
+    Specify {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        card: String,
+        #[arg(long)]
+        goal: String,
+        #[arg(long, default_value = "")]
+        approach: String,
+        #[arg(long, default_value = "")]
+        acceptance: String,
+    },
+    /// Block a card with a typed reason.
+    BlockCard {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        card: String,
+        #[arg(long, value_parser = ["dependency", "needs_input", "capability", "transient"])]
+        kind: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Unblock a card and restore its source phase.
+    UnblockCard {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        card: String,
+    },
+    /// Complete a card with a summary and metadata JSON.
+    CompleteCard {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        card: String,
+        #[arg(long)]
+        summary: String,
+        #[arg(long, default_value = "{}")]
+        metadata: String,
+    },
     /// List project notes.
     Notes {
         #[arg(long)]
@@ -279,6 +334,90 @@ fn main() {
             let controller = open(&dir, 1);
             match harness::git_projects::locate(&controller.board, &id, &directory) {
                 Ok(project) => println!("{}", serde_json::to_string(&project).unwrap_or_default()),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Triage {
+            dir,
+            project,
+            title,
+            body,
+            priority,
+        } => {
+            let controller = open(&dir, 1);
+            match controller
+                .board
+                .create_triage_card(&project, &title, &body, priority)
+            {
+                Ok(card) => println!("{}", serde_json::to_string(&card).unwrap_or_default()),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Specify {
+            dir,
+            card,
+            goal,
+            approach,
+            acceptance,
+        } => {
+            let controller = open(&dir, 1);
+            match controller
+                .board
+                .specify_card(&card, &goal, &approach, &acceptance)
+            {
+                Ok(card) => println!("{}", serde_json::to_string(&card).unwrap_or_default()),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::BlockCard {
+            dir,
+            card,
+            kind,
+            reason,
+        } => {
+            let controller = open(&dir, 1);
+            let parsed = match kind.as_str() {
+                "dependency" => harness::board::BlockKind::Dependency,
+                "capability" => harness::board::BlockKind::Capability,
+                "transient" => harness::board::BlockKind::Transient,
+                _ => harness::board::BlockKind::NeedsInput,
+            };
+            match controller.board.block_card(&card, parsed, &reason) {
+                Ok(card) => println!("{}", serde_json::to_string(&card).unwrap_or_default()),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::UnblockCard { dir, card } => {
+            let controller = open(&dir, 1);
+            match controller.board.unblock_card(&card) {
+                Ok(card) => println!("{}", serde_json::to_string(&card).unwrap_or_default()),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::CompleteCard {
+            dir,
+            card,
+            summary,
+            metadata,
+        } => {
+            let controller = open(&dir, 1);
+            match controller.board.complete_card(&card, &summary, &metadata) {
+                Ok(card) => println!("{}", serde_json::to_string(&card).unwrap_or_default()),
                 Err(err) => {
                     eprintln!("error: {err}");
                     std::process::exit(1);

@@ -4,9 +4,14 @@
 //! A run must end with a terminal handoff: complete, request review, or
 //! block. Missing heartbeats mark a run stale so the dispatcher can reclaim
 //! it. Repeated failures park the card instead of respawning into a loop.
+//!
+//! A standalone dispatch stores its claim and run in one board transaction.
+//! The controller uses a separate lifecycle database. It starts the run while
+//! the board reservation is locked, but a crash before the board commit can
+//! leave a lifecycle run without a matching board attempt.
 
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::Path;
@@ -30,6 +35,32 @@ pub enum TerminalKind {
     Blocked,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    Spawn,
+    Transient,
+    ProtocolViolation,
+    TerminalProvider,
+}
+
+impl FailureKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Spawn => "spawn",
+            Self::Transient => "transient",
+            Self::ProtocolViolation => "protocol_violation",
+            Self::TerminalProvider => "terminal_provider",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryAction {
+    Requeue,
+    Block,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Heartbeat {
     pub at: DateTime<Utc>,
@@ -48,12 +79,31 @@ pub struct WorkerRun {
     pub failures: u32,
     pub started_at: DateTime<Utc>,
     pub last_heartbeat: DateTime<Utc>,
+    #[serde(default)]
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
+}
+
+impl WorkerRun {
+    fn needs_terminal(&self) -> bool {
+        self.terminal.is_none() && matches!(self.state, RunState::Active | RunState::Stale)
+    }
+
+    fn require_open(&self) -> Result<(), LifecycleError> {
+        if self.needs_terminal() {
+            Ok(())
+        } else {
+            Err(LifecycleError::ClosedRun(self.id.clone()))
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LifecycleError {
     NotFound(String),
     InvalidHandoff { from: RunState, to: TerminalKind },
+    ClosedRun(String),
     Io(String),
 }
 
@@ -64,6 +114,7 @@ impl fmt::Display for LifecycleError {
             Self::InvalidHandoff { from, to } => {
                 write!(f, "invalid terminal handoff {from:?} -> {to:?}")
             }
+            Self::ClosedRun(id) => write!(f, "worker run {id} is closed"),
             Self::Io(msg) => write!(f, "lifecycle error: {msg}"),
         }
     }
@@ -73,7 +124,12 @@ impl std::error::Error for LifecycleError {}
 #[derive(Debug)]
 pub struct Lifecycle {
     conn: Mutex<Connection>,
+    spawn_limit: u32,
+    protocol_limit: u32,
 }
+
+const RUN_COLUMNS: &str = "id, card_id, attempt_id, worker, state, terminal, failures,
+                           started_at, last_heartbeat, lease_expires_at, failure_reason";
 
 impl Lifecycle {
     pub fn open_in_memory() -> Result<Self, LifecycleError> {
@@ -81,14 +137,29 @@ impl Lifecycle {
     }
 
     pub fn open(path: &Path) -> Result<Self, LifecycleError> {
-        let conn = Connection::open(path).map_err(|e| LifecycleError::Io(e.to_string()))?;
+        let mut conn = Connection::open(path).map_err(|e| LifecycleError::Io(e.to_string()))?;
+        conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;")
+            .map_err(|e| LifecycleError::Io(e.to_string()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| LifecycleError::Io(e.to_string()))?;
+        Self::initialize(&tx)?;
+        tx.commit().map_err(|e| LifecycleError::Io(e.to_string()))?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            spawn_limit: 2,
+            protocol_limit: 3,
+        })
+    }
+
+    pub(crate) fn initialize(conn: &Connection) -> Result<(), LifecycleError> {
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS worker_runs (
+            "CREATE TABLE IF NOT EXISTS worker_runs (
                  id TEXT PRIMARY KEY, card_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
                  worker TEXT NOT NULL, state TEXT NOT NULL, terminal TEXT,
                  failures INTEGER NOT NULL DEFAULT 0, started_at TEXT NOT NULL,
-                 last_heartbeat TEXT NOT NULL
+                 last_heartbeat TEXT NOT NULL, lease_expires_at TEXT,
+                 failure_reason TEXT, failure_kind TEXT
              );
              CREATE TABLE IF NOT EXISTS heartbeats (
                  id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
@@ -96,9 +167,28 @@ impl Lifecycle {
              );",
         )
         .map_err(|e| LifecycleError::Io(e.to_string()))?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+        for column in ["lease_expires_at", "failure_reason", "failure_kind"] {
+            let exists = conn
+                .prepare("SELECT 1 FROM pragma_table_info('worker_runs') WHERE name = ?1")
+                .and_then(|mut stmt| stmt.exists([column]))
+                .map_err(|e| LifecycleError::Io(e.to_string()))?;
+            if !exists {
+                conn.execute(
+                    &format!("ALTER TABLE worker_runs ADD COLUMN {column} TEXT"),
+                    [],
+                )
+                .map_err(|e| LifecycleError::Io(e.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Set the failure limits for this lifecycle handle. A limit of zero blocks
+    /// on the first failure, like a limit of one.
+    pub fn with_failure_limits(mut self, spawn_limit: u32, protocol_limit: u32) -> Self {
+        self.spawn_limit = spawn_limit.max(1);
+        self.protocol_limit = protocol_limit.max(1);
+        self
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, LifecycleError> {
@@ -112,6 +202,7 @@ impl Lifecycle {
         let terminal: Option<String> = row.get(5)?;
         let started: String = row.get(7)?;
         let heartbeat: String = row.get(8)?;
+        let lease: Option<String> = row.get(9)?;
         Ok(WorkerRun {
             id: row.get(0)?,
             card_id: row.get(1)?,
@@ -133,6 +224,10 @@ impl Lifecycle {
             last_heartbeat: heartbeat
                 .parse()
                 .map_err(|_| rusqlite::Error::InvalidQuery)?,
+            lease_expires_at: lease
+                .map(|at| at.parse().map_err(|_| rusqlite::Error::InvalidQuery))
+                .transpose()?,
+            failure_reason: row.get(10)?,
         })
     }
 
@@ -143,7 +238,17 @@ impl Lifecycle {
         worker: &str,
     ) -> Result<WorkerRun, LifecycleError> {
         let conn = self.lock()?;
+        Self::start_in(&conn, card_id, attempt_id, worker)
+    }
+
+    pub(crate) fn start_in(
+        conn: &Connection,
+        card_id: &str,
+        attempt_id: &str,
+        worker: &str,
+    ) -> Result<WorkerRun, LifecycleError> {
         let now = Utc::now();
+        let lease_expires_at = now + Duration::hours(4);
         let run = WorkerRun {
             id: format!("run-{}", Uuid::new_v4()),
             card_id: card_id.to_string(),
@@ -154,11 +259,13 @@ impl Lifecycle {
             failures: 0,
             started_at: now,
             last_heartbeat: now,
+            lease_expires_at: Some(lease_expires_at),
+            failure_reason: None,
         };
         conn.execute(
-            "INSERT INTO worker_runs (id, card_id, attempt_id, worker, state, terminal, failures, started_at, last_heartbeat)
-             VALUES (?1, ?2, ?3, ?4, 'active', NULL, 0, ?5, ?6)",
-            params![run.id, run.card_id, run.attempt_id, run.worker, now.to_rfc3339(), now.to_rfc3339()],
+            "INSERT INTO worker_runs (id, card_id, attempt_id, worker, state, started_at, last_heartbeat, lease_expires_at)
+             VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?5, ?6)",
+            params![run.id, run.card_id, run.attempt_id, run.worker, now.to_rfc3339(), lease_expires_at.to_rfc3339()],
         )
         .map_err(|e| LifecycleError::Io(format!("start: {e}")))?;
         Ok(run)
@@ -166,10 +273,9 @@ impl Lifecycle {
 
     fn get_in(conn: &Connection, id: &str) -> Result<Option<WorkerRun>, LifecycleError> {
         let mut stmt = conn
-            .prepare(
-                "SELECT id, card_id, attempt_id, worker, state, terminal, failures, started_at, last_heartbeat
-                 FROM worker_runs WHERE id = ?1",
-            )
+            .prepare(&format!(
+                "SELECT {RUN_COLUMNS} FROM worker_runs WHERE id = ?1"
+            ))
             .map_err(|e| LifecycleError::Io(e.to_string()))?;
         stmt.query_row(params![id], Self::row)
             .optional()
@@ -181,13 +287,16 @@ impl Lifecycle {
         Self::get_in(&conn, id)
     }
 
+    fn require_run(conn: &Connection, id: &str) -> Result<WorkerRun, LifecycleError> {
+        Self::get_in(conn, id)?.ok_or_else(|| LifecycleError::NotFound(id.to_string()))
+    }
+
     pub fn list(&self) -> Result<Vec<WorkerRun>, LifecycleError> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare(
-                "SELECT id, card_id, attempt_id, worker, state, terminal, failures, started_at, last_heartbeat
-                 FROM worker_runs ORDER BY started_at DESC",
-            )
+            .prepare(&format!(
+                "SELECT {RUN_COLUMNS} FROM worker_runs ORDER BY started_at DESC"
+            ))
             .map_err(|e| LifecycleError::Io(e.to_string()))?;
         let rows = stmt
             .query_map([], Self::row)
@@ -199,10 +308,9 @@ impl Lifecycle {
     pub fn run_for_card(&self, card_id: &str) -> Result<Option<WorkerRun>, LifecycleError> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare(
-                "SELECT id, card_id, attempt_id, worker, state, terminal, failures, started_at, last_heartbeat
-                 FROM worker_runs WHERE card_id = ?1 ORDER BY started_at DESC LIMIT 1",
-            )
+            .prepare(&format!(
+                "SELECT {RUN_COLUMNS} FROM worker_runs WHERE card_id = ?1 ORDER BY rowid DESC LIMIT 1"
+            ))
             .map_err(|e| LifecycleError::Io(e.to_string()))?;
         stmt.query_row(params![card_id], Self::row)
             .optional()
@@ -217,18 +325,15 @@ impl Lifecycle {
     ) -> Result<(), LifecycleError> {
         let mut conn = self.lock()?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| LifecycleError::Io(e.to_string()))?;
+        Self::require_run(&tx, id)?.require_open()?;
         let now = Utc::now().to_rfc3339();
-        let changed = tx
-            .execute(
-                "UPDATE worker_runs SET state = 'active', last_heartbeat = ?1 WHERE id = ?2",
-                params![now, id],
-            )
-            .map_err(|e| LifecycleError::Io(e.to_string()))?;
-        if changed == 0 {
-            return Err(LifecycleError::NotFound(id.to_string()));
-        }
+        tx.execute(
+            "UPDATE worker_runs SET state = 'active', last_heartbeat = ?1 WHERE id = ?2",
+            params![now, id],
+        )
+        .map_err(|e| LifecycleError::Io(e.to_string()))?;
         tx.execute(
             "INSERT INTO heartbeats (run_id, at, note, revision) VALUES (?1, ?2, ?3, ?4)",
             params![id, now, note, revision],
@@ -259,23 +364,14 @@ impl Lifecycle {
 
     /// Record the required terminal handoff. Terminated runs are final.
     pub fn terminal(&self, id: &str, kind: TerminalKind) -> Result<WorkerRun, LifecycleError> {
-        let conn = self.lock()?;
-        let current = conn
-            .query_row(
-                "SELECT state FROM worker_runs WHERE id = ?1",
-                params![id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(|e| LifecycleError::Io(e.to_string()))?
-            .ok_or_else(|| LifecycleError::NotFound(id.to_string()))?;
-        if current == "terminated" || current == "blocked" {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| LifecycleError::Io(e.to_string()))?;
+        let current = Self::require_run(&tx, id)?;
+        if !current.needs_terminal() {
             return Err(LifecycleError::InvalidHandoff {
-                from: if current == "terminated" {
-                    RunState::Terminated
-                } else {
-                    RunState::Blocked
-                },
+                from: current.state,
                 to: kind,
             });
         }
@@ -289,25 +385,116 @@ impl Lifecycle {
             TerminalKind::Review => "review",
             TerminalKind::Blocked => "blocked",
         };
-        conn.execute(
+        tx.execute(
             "UPDATE worker_runs SET state = ?1, terminal = ?2 WHERE id = ?3",
             params![state, label, id],
         )
         .map_err(|e| LifecycleError::Io(e.to_string()))?;
-        Ok(Self::get_in(&conn, id)?.expect("run just updated"))
+        let run = Self::require_run(&tx, id)?;
+        tx.commit().map_err(|e| LifecycleError::Io(e.to_string()))?;
+        Ok(run)
     }
 
     /// Record a failure. After `limit` consecutive failures the caller should
     /// park the card instead of respawning.
     pub fn fail(&self, id: &str, reason: &str) -> Result<WorkerRun, LifecycleError> {
-        let conn = self.lock()?;
-        conn.execute(
-            "UPDATE worker_runs SET failures = failures + 1, state = 'stale' WHERE id = ?1",
-            params![id],
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| LifecycleError::Io(e.to_string()))?;
+        Self::require_run(&tx, id)?.require_open()?;
+        tx.execute(
+            "UPDATE worker_runs SET failures = failures + 1, state = 'stale', failure_reason = ?2
+             WHERE id = ?1",
+            params![id, reason],
         )
         .map_err(|e| LifecycleError::Io(e.to_string()))?;
-        let _ = reason;
-        Ok(Self::get_in(&conn, id)?.ok_or_else(|| LifecycleError::NotFound(id.to_string()))?)
+        let run = Self::require_run(&tx, id)?;
+        tx.commit().map_err(|e| LifecycleError::Io(e.to_string()))?;
+        Ok(run)
+    }
+
+    /// Close a failed attempt and return the board action for its caller.
+    /// A transient failure does not affect the consecutive failure budget.
+    pub fn classify_failure(
+        &self,
+        run_id: &str,
+        kind: FailureKind,
+        reason: &str,
+    ) -> Result<RecoveryAction, LifecycleError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| LifecycleError::Io(e.to_string()))?;
+        let run = Self::require_run(&tx, run_id)?;
+        run.require_open()?;
+        let limit = match kind {
+            FailureKind::Spawn => self.spawn_limit,
+            FailureKind::ProtocolViolation => self.protocol_limit,
+            FailureKind::TerminalProvider => 1,
+            FailureKind::Transient => 0,
+        };
+        let failures = if limit == 0 {
+            0
+        } else {
+            let previous = tx
+                .query_row(
+                    "SELECT failure_kind, failures, state FROM worker_runs WHERE card_id = ?1
+                 AND rowid < (SELECT rowid FROM worker_runs WHERE id = ?2)
+                 AND failure_kind IS NOT 'transient' ORDER BY rowid DESC LIMIT 1",
+                    params![run.card_id, run.id],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, u32>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| LifecycleError::Io(e.to_string()))?;
+            match previous {
+                Some((Some(label), failures, state))
+                    if label == kind.label() && state != "blocked" =>
+                {
+                    failures.saturating_add(1)
+                }
+                _ => 1,
+            }
+        };
+        let (state, terminal, action) = if limit > 0 && failures >= limit {
+            ("blocked", Some("blocked"), RecoveryAction::Block)
+        } else {
+            ("terminated", None, RecoveryAction::Requeue)
+        };
+        tx.execute(
+            "UPDATE worker_runs SET state = ?1, terminal = ?2, failures = ?3, failure_kind = ?4,
+             failure_reason = ?5 WHERE id = ?6",
+            params![state, terminal, failures, kind.label(), reason, run_id],
+        )
+        .map_err(|e| LifecycleError::Io(e.to_string()))?;
+        tx.commit().map_err(|e| LifecycleError::Io(e.to_string()))?;
+        Ok(action)
+    }
+
+    /// A live heartbeat prevents reclaim even after the runtime limit.
+    pub fn is_expired(
+        &self,
+        run_id: &str,
+        max_runtime: Duration,
+        heartbeat_window: Duration,
+    ) -> Result<bool, LifecycleError> {
+        let conn = self.lock()?;
+        let run = Self::require_run(&conn, run_id)?;
+        let now = Utc::now();
+        Ok(run.needs_terminal()
+            && now - run.started_at >= max_runtime
+            && now - run.last_heartbeat >= heartbeat_window)
+    }
+
+    pub fn needs_terminal(&self, run_id: &str) -> Result<bool, LifecycleError> {
+        let conn = self.lock()?;
+        Ok(Self::require_run(&conn, run_id)?.needs_terminal())
     }
 
     /// Runs whose heartbeat is older than `timeout` and which have no terminal
@@ -316,10 +503,10 @@ impl Lifecycle {
         let cutoff = (Utc::now() - timeout).to_rfc3339();
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare(
-                "SELECT id, card_id, attempt_id, worker, state, terminal, failures, started_at, last_heartbeat
-                 FROM worker_runs WHERE state = 'active' AND last_heartbeat < ?1",
-            )
+            .prepare(&format!(
+                "SELECT {RUN_COLUMNS} FROM worker_runs
+                 WHERE state = 'active' AND terminal IS NULL AND last_heartbeat < ?1"
+            ))
             .map_err(|e| LifecycleError::Io(e.to_string()))?;
         let rows = stmt
             .query_map(params![cutoff], Self::row)
@@ -337,5 +524,3 @@ impl Lifecycle {
         Ok(self.get(id)?.is_some_and(|run| run.failures >= limit))
     }
 }
-
-use rusqlite::OptionalExtension;

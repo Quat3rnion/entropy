@@ -130,27 +130,15 @@ impl Controller {
                     card_id,
                     attempt_id,
                 } => {
-                    let attempts = self.board.attempts(&card_id).map_err(|e| e.to_string())?;
-                    if attempts.iter().any(|a| a.id == attempt_id) {
+                    let Some(attempt) = self
+                        .dispatcher
+                        .claim(project_id, &card_id, &attempt_id, &self.lifecycle)
+                        .map_err(|e| e.to_string())?
+                    else {
                         continue;
-                    }
-                    let attempt = crate::board::Attempt {
-                        id: attempt_id,
-                        card_id: card_id.clone(),
-                        reserved_at: chrono::Utc::now(),
-                        finished_at: None,
                     };
-                    self.board
-                        .insert_attempt(&attempt)
-                        .map_err(|e| e.to_string())?;
-                    self.board
-                        .mark_running(&card_id)
-                        .map_err(|e| e.to_string())?;
                     self.journal
                         .begin_intent(&card_id, &attempt.id, "run", "", "unchanged")
-                        .map_err(|e| e.to_string())?;
-                    self.lifecycle
-                        .start(&card_id, &attempt.id, &format!("worker-{card_id}"))
                         .map_err(|e| e.to_string())?;
                     let _ = self.notifications.append(
                         NotificationKind::Dispatched,

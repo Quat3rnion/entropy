@@ -3,8 +3,10 @@
 //! card wins a tie, and one attempt is reserved atomically per dispatch.
 
 use crate::board::{Attempt, Board, BoardError, Card, CardStatus};
+use crate::lifecycle::Lifecycle;
 use chrono::Utc;
-use std::sync::{Arc, Mutex};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use std::sync::Arc;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,20 +35,17 @@ impl Decision {
 pub struct Dispatcher {
     pub board: Arc<Board>,
     pub capacity: usize,
-    gate: Mutex<()>,
 }
 
 impl Dispatcher {
     pub fn new(board: Arc<Board>, capacity: usize) -> Self {
-        Self {
-            board,
-            capacity,
-            gate: Mutex::new(()),
-        }
+        Self { board, capacity }
     }
 
-    /// Explain the decision for every card, including why each one waits.
+    /// Promote eligible Todo cards, then preview decisions. A planned
+    /// reservation is not a claim until it is written to the board.
     pub fn plan(&self, project_id: &str) -> Result<Vec<Decision>, BoardError> {
+        self.board.promote_ready(project_id)?;
         let cards = self.board.cards(project_id)?;
         let active = cards
             .iter()
@@ -58,7 +57,7 @@ impl Dispatcher {
         let mut decisions = Vec::new();
 
         for card in &cards {
-            if card.status != CardStatus::Ready {
+            if !matches!(card.status, CardStatus::Ready | CardStatus::Todo) {
                 decisions.push(Decision::Waiting {
                     card_id: card.id.clone(),
                     reason: WaitReason::NotReady(card.status),
@@ -71,7 +70,7 @@ impl Dispatcher {
                 .filter(|dep| {
                     by_id
                         .get(dep.as_str())
-                        .map(|c| c.status != CardStatus::Done)
+                        .map(|c| !matches!(c.status, CardStatus::Done | CardStatus::Archived))
                         .unwrap_or(true)
                 })
                 .cloned()
@@ -83,7 +82,19 @@ impl Dispatcher {
                 });
                 continue;
             }
-            if !self.board.attempts(&card.id)?.is_empty() {
+            if card.status == CardStatus::Todo {
+                decisions.push(Decision::Waiting {
+                    card_id: card.id.clone(),
+                    reason: WaitReason::NotReady(card.status),
+                });
+                continue;
+            }
+            if self
+                .board
+                .attempts(&card.id)?
+                .iter()
+                .any(|attempt| attempt.finished_at.is_none())
+            {
                 decisions.push(Decision::Waiting {
                     card_id: card.id.clone(),
                     reason: WaitReason::AlreadyRunning,
@@ -109,13 +120,8 @@ impl Dispatcher {
         Ok(decisions)
     }
 
-    /// Atomically reserve the planned attempts and move their cards to
-    /// Running. A second concurrent dispatch cannot win the same card.
+    /// Claim eligible cards and store their lifecycle runs in the board DB.
     pub fn dispatch(&self, project_id: &str) -> Result<Vec<Attempt>, BoardError> {
-        let _gate = self
-            .gate
-            .lock()
-            .map_err(|e| BoardError::Io(format!("dispatch lock: {e}")))?;
         let decisions = self.plan(project_id)?;
         let mut attempts = Vec::new();
         for decision in decisions {
@@ -124,17 +130,104 @@ impl Dispatcher {
                 attempt_id,
             } = decision
             {
-                let attempt = Attempt {
-                    id: attempt_id,
-                    card_id: card_id.clone(),
-                    reserved_at: Utc::now(),
-                    finished_at: None,
-                };
-                self.board.insert_attempt(&attempt)?;
-                self.board.mark_running(&card_id)?;
-                attempts.push(attempt);
+                if let Some(attempt) = self.claim_in(project_id, &card_id, &attempt_id, None)? {
+                    attempts.push(attempt);
+                }
             }
         }
         Ok(attempts)
+    }
+
+    /// Commit one planned reservation with the controller's lifecycle store.
+    /// On a lost race, return None without starting a run.
+    ///
+    /// Use a separate lifecycle DB, or use `dispatch` to write all claim
+    /// state into the board DB in one transaction.
+    pub fn claim(
+        &self,
+        project_id: &str,
+        card_id: &str,
+        attempt_id: &str,
+        lifecycle: &Lifecycle,
+    ) -> Result<Option<Attempt>, BoardError> {
+        self.claim_in(project_id, card_id, attempt_id, Some(lifecycle))
+    }
+
+    fn claim_in(
+        &self,
+        project_id: &str,
+        card_id: &str,
+        attempt_id: &str,
+        lifecycle: Option<&Lifecycle>,
+    ) -> Result<Option<Attempt>, BoardError> {
+        let db_error = |e: rusqlite::Error| BoardError::Io(format!("claim attempt: {e}"));
+        let mut conn = self.board.conn_for_events()?;
+        // Lock the SQLite writer before rechecking eligibility and capacity.
+        // A mutex on Dispatcher cannot protect independent board handles.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let payload: Option<String> = tx
+            .query_row(
+                "SELECT payload FROM cards WHERE id = ?1 AND project_id = ?2 AND status = 'ready'
+                 AND NOT EXISTS (SELECT 1 FROM attempts WHERE id = ?4 OR (card_id = ?1
+                                 AND json_extract(payload, '$.finished_at') IS NULL))
+                 AND NOT EXISTS (
+                     SELECT 1 FROM deps LEFT JOIN cards AS parent ON parent.id = deps.dep_id
+                     WHERE deps.card_id = ?1 AND (parent.id IS NULL OR parent.project_id != ?2
+                            OR parent.status NOT IN ('done', 'archived'))
+                 )
+                 AND (SELECT COUNT(*) FROM cards WHERE project_id = ?2 AND status = 'running') < ?3",
+                params![card_id, project_id, i64::try_from(self.capacity).unwrap_or(i64::MAX), attempt_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let Some(payload) = payload else {
+            return Ok(None);
+        };
+        let mut card: Card =
+            serde_json::from_str(&payload).map_err(|e| BoardError::Corrupt(e.to_string()))?;
+        card.status = CardStatus::Running;
+        let attempt = Attempt {
+            id: attempt_id.to_string(),
+            card_id: card_id.to_string(),
+            reserved_at: Utc::now(),
+            finished_at: None,
+        };
+        let attempt_payload =
+            serde_json::to_string(&attempt).map_err(|e| BoardError::Corrupt(e.to_string()))?;
+        let card_payload =
+            serde_json::to_string(&card).map_err(|e| BoardError::Corrupt(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO attempts (id, card_id, status, payload) VALUES (?1, ?2, 'reserved', ?3)",
+            params![attempt_id, card_id, attempt_payload],
+        )
+        .map_err(db_error)?;
+        tx.execute(
+            "UPDATE cards SET status = 'running', payload = ?1 WHERE id = ?2",
+            params![card_payload, card_id],
+        )
+        .map_err(db_error)?;
+        for (kind, detail) in [
+            ("attempt.reserved", attempt_id),
+            ("card.dispatched", "running"),
+        ] {
+            tx.execute(
+                "INSERT INTO events (at, card_id, kind, detail) VALUES (?1, ?2, ?3, ?4)",
+                params![attempt.reserved_at.to_rfc3339(), card_id, kind, detail],
+            )
+            .map_err(db_error)?;
+        }
+        let worker = format!("worker-{card_id}");
+        let run = if let Some(lifecycle) = lifecycle {
+            lifecycle.start(card_id, attempt_id, &worker)
+        } else {
+            Lifecycle::initialize(&tx)
+                .and_then(|()| Lifecycle::start_in(&tx, card_id, attempt_id, &worker))
+        };
+        run.map_err(|e| BoardError::Io(e.to_string()))?;
+        tx.commit().map_err(db_error)?;
+        Ok(Some(attempt))
     }
 }

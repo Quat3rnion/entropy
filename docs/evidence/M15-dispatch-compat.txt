@@ -1,0 +1,29 @@
+$ TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-m15-dispatch-target cargo test -p harness --test m2_2_dispatch --test m10_lifecycle --test m10_agent_integration
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.12s
+     Running tests/m10_agent_integration.rs (/arboretum/entropy-m15-dispatch-target/debug/deps/m10_agent_integration-47d40a94ec5a38e6)
+
+running 3 tests
+test worker_run_gets_heartbeats_and_a_terminal_handoff ... ok
+test failed_run_hands_off_as_blocked ... ok
+test duplicate_tool_effects_are_not_replayed ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m10_lifecycle.rs (/arboretum/entropy-m15-dispatch-target/debug/deps/m10_lifecycle-9ea84622f55b2e22)
+
+running 3 tests
+test heartbeat_keeps_a_run_active_and_missing_heartbeat_marks_it_stale ... ok
+test terminal_handoff_is_required_and_final ... ok
+test failures_park_the_card_after_the_limit_and_state_survives_restart ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m2_2_dispatch.rs (/arboretum/entropy-m15-dispatch-target/debug/deps/m2_2_dispatch-0dec72684769919c)
+
+running 2 tests
+test dependency_cycles_are_rejected ... ok
+test dispatch_ordering_and_wait_reasons_are_deterministic ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

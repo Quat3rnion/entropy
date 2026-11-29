@@ -3,7 +3,7 @@
 
 use crate::types::scratch_root;
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,9 @@ pub enum CardStatus {
     Review,
     Done,
     Canceled,
+    Triage,
+    Todo,
+    Archived,
 }
 
 impl CardStatus {
@@ -34,7 +37,14 @@ impl CardStatus {
             Self::Review => "review",
             Self::Done => "done",
             Self::Canceled => "canceled",
+            Self::Triage => "triage",
+            Self::Todo => "todo",
+            Self::Archived => "archived",
         }
+    }
+
+    fn satisfies_dependency(self) -> bool {
+        matches!(self, Self::Done | Self::Archived)
     }
 }
 
@@ -80,12 +90,48 @@ pub struct Event {
     pub detail: String,
 }
 
+// Repeating the same kind and reason this many times requires triage.
+const BLOCK_RECURRENCE_LIMIT: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockKind {
+    Dependency,
+    NeedsInput,
+    Capability,
+    Transient,
+}
+
+impl BlockKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Dependency => "dependency",
+            Self::NeedsInput => "needs_input",
+            Self::Capability => "capability",
+            Self::Transient => "transient",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Block {
+    pub card_id: String,
+    pub kind: BlockKind,
+    pub reason: String,
+    pub count: u32,
+    pub source_phase: CardStatus,
+    pub created_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoardError {
     NotFound(String),
     InvalidTransition { from: CardStatus, to: CardStatus },
     Cycle(String),
     AlreadyExists(String),
+    RunningChild(String),
+    MissingCompletionChecks(Vec<String>),
+    InvalidCompletionMetadata(String),
     Corrupt(String),
     Io(String),
 }
@@ -99,6 +145,15 @@ impl fmt::Display for BoardError {
             }
             Self::Cycle(id) => write!(f, "dependency cycle at {id}"),
             Self::AlreadyExists(id) => write!(f, "already exists: {id}"),
+            Self::RunningChild(id) => write!(f, "cannot link a running child: {id}"),
+            Self::MissingCompletionChecks(checks) => {
+                write!(
+                    f,
+                    "missing required completion checks: {}",
+                    checks.join(", ")
+                )
+            }
+            Self::InvalidCompletionMetadata(msg) => write!(f, "invalid completion metadata: {msg}"),
             Self::Corrupt(msg) => write!(f, "corrupt board: {msg}"),
             Self::Io(msg) => write!(f, "board error: {msg}"),
         }
@@ -144,11 +199,28 @@ impl Board {
                  id TEXT PRIMARY KEY, card_id TEXT NOT NULL,
                  status TEXT NOT NULL, payload TEXT NOT NULL
              );
-             CREATE TABLE IF NOT EXISTS events (
+              CREATE TABLE IF NOT EXISTS events (
                  seq INTEGER PRIMARY KEY AUTOINCREMENT,
                  at TEXT NOT NULL, card_id TEXT NOT NULL,
                  kind TEXT NOT NULL, detail TEXT NOT NULL
-             );",
+              );
+              CREATE TABLE IF NOT EXISTS card_specs (
+                  card_id TEXT PRIMARY KEY, goal TEXT NOT NULL,
+                  approach TEXT NOT NULL, acceptance TEXT NOT NULL
+              );
+              CREATE TABLE IF NOT EXISTS card_handoffs (
+                  card_id TEXT PRIMARY KEY, summary TEXT NOT NULL,
+                  metadata_json TEXT NOT NULL, created_at TEXT NOT NULL
+              );
+              CREATE TABLE IF NOT EXISTS completion_contracts (
+                  card_id TEXT PRIMARY KEY, required_checks TEXT NOT NULL
+              );
+              CREATE TABLE IF NOT EXISTS blocks (
+                  card_id TEXT NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL,
+                  count INTEGER NOT NULL, source_phase TEXT NOT NULL,
+                  created_at TEXT NOT NULL, active INTEGER NOT NULL,
+                  PRIMARY KEY (card_id, kind, reason)
+              );",
         )
         .map_err(|e| BoardError::Io(e.to_string()))?;
         for column in ["directory", "git_url", "default_branch"] {
@@ -343,6 +415,35 @@ impl Board {
         priority: i32,
         dependencies: &[&str],
     ) -> Result<Card, BoardError> {
+        self.create_card_in_phase(
+            project_id,
+            title,
+            body,
+            priority,
+            dependencies,
+            CardStatus::Draft,
+        )
+    }
+
+    pub fn create_triage_card(
+        &self,
+        project_id: &str,
+        title: &str,
+        body: &str,
+        priority: i32,
+    ) -> Result<Card, BoardError> {
+        self.create_card_in_phase(project_id, title, body, priority, &[], CardStatus::Triage)
+    }
+
+    fn create_card_in_phase(
+        &self,
+        project_id: &str,
+        title: &str,
+        body: &str,
+        priority: i32,
+        dependencies: &[&str],
+        status: CardStatus,
+    ) -> Result<Card, BoardError> {
         let mut conn = self.lock()?;
         let exists: i64 = conn
             .query_row(
@@ -359,7 +460,7 @@ impl Board {
             project_id: project_id.to_string(),
             title: title.to_string(),
             body: body.to_string(),
-            status: CardStatus::Draft,
+            status,
             priority,
             dependencies: dependencies.iter().map(|s| s.to_string()).collect(),
             created_at: Utc::now(),
@@ -394,6 +495,100 @@ impl Board {
         Ok(card)
     }
 
+    pub fn specify_card(
+        &self,
+        id: &str,
+        goal: &str,
+        approach: &str,
+        acceptance: &str,
+    ) -> Result<Card, BoardError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        let mut card = Self::card_in(&tx, id)?;
+        if card.status != CardStatus::Triage {
+            return Err(BoardError::InvalidTransition {
+                from: card.status,
+                to: CardStatus::Todo,
+            });
+        }
+        tx.execute(
+            "INSERT INTO card_specs (card_id, goal, approach, acceptance) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(card_id) DO UPDATE SET
+                 goal=excluded.goal, approach=excluded.approach, acceptance=excluded.acceptance",
+            params![id, goal, approach, acceptance],
+        )
+        .map_err(board_io)?;
+        Self::move_card(&tx, &mut card, CardStatus::Todo, "card.specified", goal)?;
+        tx.commit().map_err(board_io)?;
+        Ok(card)
+    }
+
+    fn move_card(
+        conn: &Connection,
+        card: &mut Card,
+        to: CardStatus,
+        kind: &str,
+        detail: &str,
+    ) -> Result<(), BoardError> {
+        card.status = to;
+        Self::save(conn, card)?;
+        Self::event(conn, &card.id, kind, detail)
+    }
+
+    fn has_open_parent(conn: &Connection, card_id: &str) -> Result<bool, BoardError> {
+        conn.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM deps LEFT JOIN cards AS parent ON parent.id = deps.dep_id
+                 WHERE deps.card_id = ?1
+                   AND (parent.status IS NULL OR parent.status NOT IN ('done', 'archived'))
+             )",
+            params![card_id],
+            |row| row.get(0),
+        )
+        .map_err(board_io)
+    }
+
+    fn promote_if_clear(conn: &Connection, card: &mut Card) -> Result<bool, BoardError> {
+        if card.status != CardStatus::Todo || Self::has_open_parent(conn, &card.id)? {
+            return Ok(false);
+        }
+        if Self::clear_active_block(conn, &card.id)? {
+            Self::event(conn, &card.id, "card.unblocked", "dependency cleared")?;
+        }
+        Self::move_card(conn, card, CardStatus::Ready, "card.promoted", "ready")?;
+        Ok(true)
+    }
+
+    pub fn promote_ready(&self, project_id: &str) -> Result<Vec<Card>, BoardError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        let ids = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id FROM cards WHERE project_id = ?1 AND status = 'todo'
+                 ORDER BY priority DESC, created_at ASC, id",
+                )
+                .map_err(board_io)?;
+            let rows = stmt
+                .query_map(params![project_id], |row| row.get::<_, String>(0))
+                .map_err(board_io)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(board_io)?
+        };
+        let mut promoted = Vec::new();
+        for id in ids {
+            let mut card = Self::card_in(&tx, &id)?;
+            if Self::promote_if_clear(&tx, &mut card)? {
+                promoted.push(card);
+            }
+        }
+        tx.commit().map_err(board_io)?;
+        Ok(promoted)
+    }
+
     fn card_in(conn: &Connection, id: &str) -> Result<Card, BoardError> {
         let payload: String = conn
             .query_row(
@@ -421,7 +616,10 @@ impl Board {
 
     fn transition(&self, id: &str, to: CardStatus, kind: &str) -> Result<Card, BoardError> {
         let mut conn = self.lock()?;
-        let mut card = Self::card_in(&conn, id)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        let mut card = Self::card_in(&tx, id)?;
         let allowed = matches!(
             (card.status, to),
             (CardStatus::Draft, CardStatus::Ready)
@@ -434,7 +632,11 @@ impl Board {
                 | (CardStatus::Running, CardStatus::Review)
                 | (CardStatus::Paused, CardStatus::Ready)
                 | (CardStatus::Blocked, CardStatus::Ready)
-                | (CardStatus::Review, CardStatus::Done)
+                | (CardStatus::Review, CardStatus::Review)
+                | (
+                    CardStatus::Done | CardStatus::Blocked | CardStatus::Canceled,
+                    CardStatus::Archived
+                )
         );
         if !allowed {
             return Err(BoardError::InvalidTransition {
@@ -442,13 +644,21 @@ impl Board {
                 to,
             });
         }
-        let tx = conn
-            .transaction()
-            .map_err(|e| BoardError::Io(e.to_string()))?;
-        card.status = to;
-        Self::save(&tx, &card)?;
-        Self::event(&tx, id, kind, card.status.as_str())?;
-        tx.commit().map_err(|e| BoardError::Io(e.to_string()))?;
+        let source = if card.status == CardStatus::Blocked && to == CardStatus::Ready {
+            Self::active_block_source(&tx, id)?
+        } else {
+            None
+        };
+        if let Some(source) = source {
+            Self::unblock_in(&tx, &mut card, Some(&source), kind)?;
+        } else {
+            Self::move_card(&tx, &mut card, to, kind, to.as_str())?;
+        }
+        if to == CardStatus::Archived {
+            Self::clear_active_block(&tx, id)?;
+            Self::release_children(&tx, id)?;
+        }
+        tx.commit().map_err(board_io)?;
         Ok(card)
     }
 
@@ -461,6 +671,129 @@ impl Board {
 
     pub fn block(&self, id: &str) -> Result<Card, BoardError> {
         self.transition(id, CardStatus::Blocked, "card.blocked")
+    }
+
+    pub fn block_card(&self, id: &str, kind: BlockKind, reason: &str) -> Result<Card, BoardError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        let mut card = Self::card_in(&tx, id)?;
+        if !matches!(
+            card.status,
+            CardStatus::Todo
+                | CardStatus::Ready
+                | CardStatus::Running
+                | CardStatus::Paused
+                | CardStatus::Review
+        ) || Self::active_block_source(&tx, id)?.is_some()
+        {
+            return Err(BoardError::InvalidTransition {
+                from: card.status,
+                to: CardStatus::Blocked,
+            });
+        }
+        let previous: Option<u32> = tx
+            .query_row(
+                "SELECT count FROM blocks WHERE card_id = ?1 AND kind = ?2 AND reason = ?3",
+                params![id, kind.as_str(), reason],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(board_io)?;
+        let block = Block {
+            card_id: id.to_string(),
+            kind,
+            reason: reason.to_string(),
+            count: previous.unwrap_or(0).saturating_add(1),
+            source_phase: card.status,
+            created_at: Utc::now(),
+        };
+        let (to, event) = if block.count >= BLOCK_RECURRENCE_LIMIT {
+            (CardStatus::Triage, "block.recurrence_triage")
+        } else if kind == BlockKind::Dependency && Self::has_open_parent(&tx, id)? {
+            (CardStatus::Todo, "dependency_wait")
+        } else {
+            (CardStatus::Blocked, "card.blocked")
+        };
+        tx.execute(
+            "INSERT INTO blocks (card_id, kind, reason, count, source_phase, created_at, active)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(card_id, kind, reason) DO UPDATE SET
+                 count=excluded.count, source_phase=excluded.source_phase,
+                 created_at=excluded.created_at, active=excluded.active",
+            params![
+                id,
+                kind.as_str(),
+                reason,
+                block.count,
+                block.source_phase.as_str(),
+                block.created_at.to_rfc3339(),
+                to != CardStatus::Triage
+            ],
+        )
+        .map_err(board_io)?;
+        let detail =
+            serde_json::to_string(&block).map_err(|e| BoardError::Corrupt(e.to_string()))?;
+        Self::move_card(&tx, &mut card, to, event, &detail)?;
+        tx.commit().map_err(board_io)?;
+        Ok(card)
+    }
+
+    pub fn unblock_card(&self, id: &str) -> Result<Card, BoardError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        let mut card = Self::card_in(&tx, id)?;
+        let source = Self::active_block_source(&tx, id)?;
+        if !(card.status == CardStatus::Blocked
+            || (card.status == CardStatus::Todo && source.is_some()))
+        {
+            return Err(BoardError::InvalidTransition {
+                from: card.status,
+                to: CardStatus::Ready,
+            });
+        }
+        Self::unblock_in(&tx, &mut card, source.as_deref(), "card.unblocked")?;
+        tx.commit().map_err(board_io)?;
+        Ok(card)
+    }
+
+    fn active_block_source(conn: &Connection, id: &str) -> Result<Option<String>, BoardError> {
+        conn.query_row(
+            "SELECT source_phase FROM blocks WHERE card_id = ?1 AND active",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(board_io)
+    }
+
+    fn clear_active_block(conn: &Connection, id: &str) -> Result<bool, BoardError> {
+        conn.execute(
+            "UPDATE blocks SET active = 0 WHERE card_id = ?1 AND active",
+            params![id],
+        )
+        .map(|changed| changed != 0)
+        .map_err(board_io)
+    }
+
+    fn unblock_in(
+        conn: &Connection,
+        card: &mut Card,
+        source: Option<&str>,
+        event: &str,
+    ) -> Result<(), BoardError> {
+        let to = if source == Some(CardStatus::Review.as_str()) {
+            CardStatus::Review
+        } else if Self::has_open_parent(conn, &card.id)? {
+            CardStatus::Todo
+        } else {
+            CardStatus::Ready
+        };
+        Self::clear_active_block(conn, &card.id)?;
+        Self::move_card(conn, card, to, event, to.as_str())
     }
 
     pub fn pause(&self, id: &str) -> Result<Card, BoardError> {
@@ -477,7 +810,141 @@ impl Board {
     }
 
     pub fn mark_done(&self, id: &str) -> Result<Card, BoardError> {
-        self.transition(id, CardStatus::Done, "card.done")
+        self.complete(id, "", "{}", false)
+    }
+
+    pub fn request_changes(
+        &self,
+        id: &str,
+        reviewer: &str,
+        rationale: &str,
+    ) -> Result<Card, BoardError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        let mut card = Self::card_in(&tx, id)?;
+        if card.status != CardStatus::Review {
+            return Err(BoardError::InvalidTransition {
+                from: card.status,
+                to: CardStatus::Ready,
+            });
+        }
+        let to = if Self::has_open_parent(&tx, id)? {
+            CardStatus::Todo
+        } else {
+            CardStatus::Ready
+        };
+        let detail = serde_json::json!({"reviewer": reviewer, "rationale": rationale, "to": to});
+        Self::move_card(
+            &tx,
+            &mut card,
+            to,
+            "review.changes_requested",
+            &detail.to_string(),
+        )?;
+        tx.commit().map_err(board_io)?;
+        Ok(card)
+    }
+
+    pub fn reopen_review(&self, id: &str) -> Result<Card, BoardError> {
+        self.transition(id, CardStatus::Review, "review.reopened")
+    }
+
+    pub fn archive(&self, id: &str) -> Result<Card, BoardError> {
+        self.transition(id, CardStatus::Archived, "card.archived")
+    }
+
+    pub fn set_completion_contract(
+        &self,
+        id: &str,
+        required_checks: &[&str],
+    ) -> Result<(), BoardError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        Self::card_in(&tx, id)?;
+        let checks = serde_json::json!(required_checks).to_string();
+        tx.execute(
+            "INSERT INTO completion_contracts (card_id, required_checks) VALUES (?1, ?2)
+             ON CONFLICT(card_id) DO UPDATE SET required_checks=excluded.required_checks",
+            params![id, checks],
+        )
+        .map_err(board_io)?;
+        Self::event(&tx, id, "completion.contract_set", &checks)?;
+        tx.commit().map_err(board_io)
+    }
+
+    pub fn complete_card(
+        &self,
+        id: &str,
+        summary: &str,
+        metadata_json: &str,
+    ) -> Result<Card, BoardError> {
+        self.complete(id, summary, metadata_json, true)
+    }
+
+    fn complete(
+        &self,
+        id: &str,
+        summary: &str,
+        metadata_json: &str,
+        allow_running: bool,
+    ) -> Result<Card, BoardError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        let mut card = Self::card_in(&tx, id)?;
+        if !(card.status == CardStatus::Review
+            || (allow_running && card.status == CardStatus::Running))
+        {
+            return Err(BoardError::InvalidTransition {
+                from: card.status,
+                to: CardStatus::Done,
+            });
+        }
+        let metadata: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(metadata_json)
+                .map_err(|e| BoardError::InvalidCompletionMetadata(e.to_string()))?;
+        let passed: Vec<String> = match metadata.get("checks_passed") {
+            None => Vec::new(),
+            Some(value) => serde_json::from_value(value.clone()).map_err(|e| {
+                BoardError::InvalidCompletionMetadata(format!("checks_passed: {e}"))
+            })?,
+        };
+        let required: Option<String> = tx
+            .query_row(
+                "SELECT required_checks FROM completion_contracts WHERE card_id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(board_io)?;
+        if let Some(required) = required {
+            let required: Vec<String> =
+                serde_json::from_str(&required).map_err(|e| BoardError::Corrupt(e.to_string()))?;
+            let missing: Vec<_> = required
+                .into_iter()
+                .filter(|check| !passed.contains(check))
+                .collect();
+            if !missing.is_empty() {
+                return Err(BoardError::MissingCompletionChecks(missing));
+            }
+        }
+        tx.execute(
+            "INSERT INTO card_handoffs (card_id, summary, metadata_json, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![id, summary, metadata_json, Utc::now().to_rfc3339()],
+        )
+        .map_err(board_io)?;
+        tx.execute("DELETE FROM blocks WHERE card_id = ?1", params![id])
+            .map_err(board_io)?;
+        Self::move_card(&tx, &mut card, CardStatus::Done, "card.done", "done")?;
+        Self::release_children(&tx, id)?;
+        tx.commit().map_err(board_io)?;
+        Ok(card)
     }
 
     pub fn events(&self, id: &str) -> Result<Vec<Event>, BoardError> {
@@ -591,6 +1058,99 @@ impl Board {
         Ok(())
     }
 
+    /// Add a parent-to-child edge and gate ready work until the parent closes.
+    pub fn link(&self, parent: &str, child: &str) -> Result<(), BoardError> {
+        self.link_child(parent, child, false)
+    }
+
+    pub fn decompose(&self, parent_id: &str, child_id: &str) -> Result<(), BoardError> {
+        self.link_child(parent_id, child_id, true)
+    }
+
+    fn link_child(&self, parent: &str, child: &str, decomposition: bool) -> Result<(), BoardError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        let parent_card = Self::card_in(&tx, parent)?;
+        let mut card = Self::card_in(&tx, child)?;
+        if card.status == CardStatus::Running {
+            return Err(BoardError::RunningChild(child.to_string()));
+        }
+        if Self::reaches(&tx, parent, child, &mut Vec::new()) {
+            return Err(BoardError::Cycle(format!("{child} -> {parent}")));
+        }
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO deps (card_id, dep_id) VALUES (?1, ?2)",
+                params![child, parent],
+            )
+            .map_err(board_io)?
+            != 0;
+        if inserted {
+            card.dependencies.push(parent.to_string());
+            Self::event(&tx, child, "dependency.added", parent)?;
+        }
+        if decomposition {
+            Self::event(&tx, child, "dependency.decomposed", parent)?;
+        }
+        let waits = !parent_card.status.satisfies_dependency();
+        let demote =
+            card.status == CardStatus::Ready || (decomposition && card.status == CardStatus::Draft);
+        if waits && demote {
+            Self::move_card(&tx, &mut card, CardStatus::Todo, "dependency_wait", parent)?;
+        } else if inserted {
+            Self::save(&tx, &card)?;
+            if waits {
+                Self::event(&tx, child, "dependency_wait", parent)?;
+            }
+        }
+        tx.commit().map_err(board_io)
+    }
+
+    pub fn unlink(&self, parent: &str, child: &str) -> Result<(), BoardError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        let mut card = Self::card_in(&tx, child)?;
+        let removed = tx
+            .execute(
+                "DELETE FROM deps WHERE card_id = ?1 AND dep_id = ?2",
+                params![child, parent],
+            )
+            .map_err(board_io)?;
+        if removed != 0 {
+            card.dependencies.retain(|dep| dep != parent);
+            Self::event(&tx, child, "dependency.removed", parent)?;
+            if !Self::promote_if_clear(&tx, &mut card)? {
+                Self::save(&tx, &card)?;
+            }
+        }
+        tx.commit().map_err(board_io)
+    }
+
+    fn release_children(conn: &Connection, parent: &str) -> Result<(), BoardError> {
+        let ids = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT cards.id FROM deps JOIN cards ON cards.id = deps.card_id
+                 WHERE deps.dep_id = ?1 AND cards.status = 'todo'
+                 ORDER BY cards.priority DESC, cards.created_at ASC, cards.id",
+                )
+                .map_err(board_io)?;
+            let rows = stmt
+                .query_map(params![parent], |row| row.get::<_, String>(0))
+                .map_err(board_io)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(board_io)?
+        };
+        for id in ids {
+            let mut child = Self::card_in(conn, &id)?;
+            Self::promote_if_clear(conn, &mut child)?;
+        }
+        Ok(())
+    }
+
     pub fn ready_cards(&self, project_id: &str) -> Result<Vec<Card>, BoardError> {
         let conn = self.lock()?;
         let mut stmt = conn
@@ -637,4 +1197,57 @@ impl Board {
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| BoardError::Io(e.to_string()))
     }
+
+    /// Atomically close an owning attempt and restore its card for retry.
+    /// Returns false when the attempt is already finished, so a stale worker
+    /// cannot requeue a successor's run.
+    pub fn retry_attempt(&self, attempt_id: &str) -> Result<bool, BoardError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(board_io)?;
+        let payload: Option<String> = tx
+            .query_row(
+                "SELECT payload FROM attempts WHERE id = ?1",
+                params![attempt_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(board_io)?;
+        let Some(payload) = payload else {
+            return Ok(false);
+        };
+        let mut attempt: Attempt =
+            serde_json::from_str(&payload).map_err(|e| BoardError::Corrupt(e.to_string()))?;
+        if attempt.finished_at.is_some() {
+            return Ok(false);
+        }
+        attempt.finished_at = Some(Utc::now());
+        let updated =
+            serde_json::to_string(&attempt).map_err(|e| BoardError::Corrupt(e.to_string()))?;
+        tx.execute(
+            "UPDATE attempts SET status = 'released', payload = ?1 WHERE id = ?2",
+            params![updated, attempt_id],
+        )
+        .map_err(board_io)?;
+        let mut card = Self::card_in(&tx, &attempt.card_id)?;
+        if card.status != CardStatus::Running {
+            return Err(BoardError::InvalidTransition {
+                from: card.status,
+                to: CardStatus::Ready,
+            });
+        }
+        card.status = if Self::has_open_parent(&tx, &card.id)? {
+            CardStatus::Todo
+        } else {
+            CardStatus::Ready
+        };
+        Self::save(&tx, &card)?;
+        Self::event(&tx, &card.id, "attempt.released", attempt_id)?;
+        Self::event(&tx, &card.id, "card.requeued", card.status.as_str())?;
+        tx.commit().map_err(board_io)?;
+        Ok(true)
+    }
+}
+
+fn board_io(error: rusqlite::Error) -> BoardError {
+    BoardError::Io(error.to_string())
 }

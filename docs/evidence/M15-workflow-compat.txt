@@ -1,0 +1,47 @@
+$ TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-m15-board-target cargo test -p harness --test m2_1_board --test m2_2_dispatch --test m3_3_logs_questions -- --nocapture
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.12s
+     Running tests/m2_1_board.rs (/arboretum/entropy-m15-board-target/debug/deps/m2_1_board-07fefb829b937c8f)
+
+running 4 tests
+test create_and_inspect_never_start_a_card ... ok
+test lifecycle_transitions_and_events_are_ordered ... ok
+test pause_cancel_resume_and_review_follow_the_state_machine ... ok
+test board_state_survives_reopen ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m2_2_dispatch.rs (/arboretum/entropy-m15-board-target/debug/deps/m2_2_dispatch-0dec72684769919c)
+
+running 2 tests
+test dependency_cycles_are_rejected ... ok
+PLAN capacity=1
+  card-8e4d55df-8e4b-4aa5-a6a4-a2779e382950 Waiting { card_id: "card-8e4d55df-8e4b-4aa5-a6a4-a2779e382950", reason: UnfinishedDependencies(["card-41d041c5-8c88-40f8-8357-2a74cc40dc30"]) }
+  card-7a8d7bba-ec8f-47e8-a456-72311403a09b Waiting { card_id: "card-7a8d7bba-ec8f-47e8-a456-72311403a09b", reason: NotReady(Draft) }
+  card-41d041c5-8c88-40f8-8357-2a74cc40dc30 Reserved { card_id: "card-41d041c5-8c88-40f8-8357-2a74cc40dc30", attempt_id: "attempt-54c23081-26e0-49cd-967b-b1fd933e7002" }
+  card-c756130a-953d-4524-9c44-bd9af601b607 Waiting { card_id: "card-c756130a-953d-4524-9c44-bd9af601b607", reason: CapacityFull { active: 0, capacity: 1 } }
+  card-cfa1f31a-1eae-4cfe-8418-3377e4ff8739 Waiting { card_id: "card-cfa1f31a-1eae-4cfe-8418-3377e4ff8739", reason: CapacityFull { active: 0, capacity: 1 } }
+  card-49adc016-0734-449f-9c35-d2d8865d3f0f Waiting { card_id: "card-49adc016-0734-449f-9c35-d2d8865d3f0f", reason: CapacityFull { active: 0, capacity: 1 } }
+  card-d5fdf6d1-c415-4816-9054-81da72699fce Waiting { card_id: "card-d5fdf6d1-c415-4816-9054-81da72699fce", reason: NotReady(Done) }
+  card-1de8c3e9-8ffb-4cb6-b410-593054f861d7 Waiting { card_id: "card-1de8c3e9-8ffb-4cb6-b410-593054f861d7", reason: CapacityFull { active: 0, capacity: 1 } }
+PLAN capacity=5
+  card-8e4d55df-8e4b-4aa5-a6a4-a2779e382950 Waiting { card_id: "card-8e4d55df-8e4b-4aa5-a6a4-a2779e382950", reason: UnfinishedDependencies(["card-41d041c5-8c88-40f8-8357-2a74cc40dc30"]) }
+  card-7a8d7bba-ec8f-47e8-a456-72311403a09b Waiting { card_id: "card-7a8d7bba-ec8f-47e8-a456-72311403a09b", reason: NotReady(Draft) }
+  card-41d041c5-8c88-40f8-8357-2a74cc40dc30 Waiting { card_id: "card-41d041c5-8c88-40f8-8357-2a74cc40dc30", reason: NotReady(Running) }
+  card-c756130a-953d-4524-9c44-bd9af601b607 Reserved { card_id: "card-c756130a-953d-4524-9c44-bd9af601b607", attempt_id: "attempt-3d21b88b-f90c-45a1-a287-eba8909cd9cd" }
+  card-cfa1f31a-1eae-4cfe-8418-3377e4ff8739 Reserved { card_id: "card-cfa1f31a-1eae-4cfe-8418-3377e4ff8739", attempt_id: "attempt-77ddf2ea-0b1f-4b12-8804-637deaf2c3f2" }
+  card-49adc016-0734-449f-9c35-d2d8865d3f0f Reserved { card_id: "card-49adc016-0734-449f-9c35-d2d8865d3f0f", attempt_id: "attempt-54d84e54-3791-4e71-8e3a-bd65b0228179" }
+  card-d5fdf6d1-c415-4816-9054-81da72699fce Waiting { card_id: "card-d5fdf6d1-c415-4816-9054-81da72699fce", reason: NotReady(Done) }
+  card-1de8c3e9-8ffb-4cb6-b410-593054f861d7 Reserved { card_id: "card-1de8c3e9-8ffb-4cb6-b410-593054f861d7", attempt_id: "attempt-82014ff2-2726-4aa5-a43d-040e26841942" }
+test dispatch_ordering_and_wait_reasons_are_deterministic ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m3_3_logs_questions.rs (/arboretum/entropy-m15-board-target/debug/deps/m3_3_logs_questions-0f591e1592cf27b0)
+
+running 2 tests
+test headless_question_releases_capacity_and_resumes_with_context ... ok
+test full_output_is_persisted_and_excerpt_is_bounded ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

@@ -1,0 +1,17 @@
+$ TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-m15-board-target cargo test -p harness --test m15_workflow -- --nocapture
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.90s
+     Running tests/m15_workflow.rs (/arboretum/entropy-m15-board-target/debug/deps/m15_workflow-4ac6591a78e18896)
+
+running 8 tests
+test triage_requires_specification_before_promotion ... ok
+test completion_contract_checks_apply_to_both_completion_paths ... ok
+test links_demote_and_unlinks_release_but_running_children_reject_new_edges ... ok
+test a_second_same_cause_block_after_unblock_requires_triage ... ok
+test review_can_be_reopened_or_returned_for_changes_without_reopening_done ... ok
+test dependency_blocks_wait_and_unblock_respects_open_parents ... ok
+test decomposition_waits_for_every_parent_before_automatic_promotion ... ok
+test workflow_state_and_events_survive_migration_and_reopen ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

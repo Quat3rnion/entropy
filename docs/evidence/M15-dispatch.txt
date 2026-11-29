@@ -1,0 +1,27 @@
+$ TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-m15-dispatch-target cargo test -p harness --test m15_dispatch -- --nocapture
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.88s
+     Running tests/m15_dispatch.rs (/arboretum/entropy-m15-dispatch-target/debug/deps/m15_dispatch-4ab71045f8bfcba2)
+
+running 8 tests
+test terminal_provider_failure_blocks_immediately ... ok
+test expiry_requires_both_excessive_runtime_and_old_heartbeat ... ok
+test active_and_stale_runs_need_a_handoff_but_terminal_runs_are_final ... ok
+test transient_failure_requeues_without_counting_against_spawn_limit ... ok
+test spawn_limit_is_configurable_and_protocol_violations_block_at_three ... ok
+test controller_claim_rejects_a_changed_capacity_and_replayed_reservation ... ok
+test plan_promotes_unblocked_todo_and_keeps_priority_then_age_order ... ok
+test concurrent_previews_yield_one_claim_across_independent_connections ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+Scope notes:
+- The contention test uses independent SQLite connections to one board file.
+- Standalone dispatch commits the attempt, card status, events, and worker run
+  in one SQLite transaction. Controller claims use a separate lifecycle file:
+  a crash after the run insert and before the board commit can leave an orphan
+  run, but concurrent claims cannot reserve the same card twice.
+- classify_failure returns the requested board action. Applying Requeue needs
+  a board operation such as retry_attempt(&self, attempt_id: &str) ->
+  Result<bool, BoardError> that finishes the current attempt and moves its
+  still-owned Running card to Ready or Todo in the same transaction.

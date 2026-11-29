@@ -394,6 +394,152 @@ impl Api {
                 Ok(None) => not_found(key),
                 Err(err) => bad(&err),
             },
+            ("POST", ["api", "cards", "triage"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let project = payload["project_id"].as_str().unwrap_or("");
+                let title = payload["title"].as_str().unwrap_or("");
+                let body_text = payload["body"].as_str().unwrap_or("");
+                let priority = payload["priority"].as_i64().unwrap_or(0) as i32;
+                match self
+                    .controller
+                    .board
+                    .create_triage_card(project, title, body_text, priority)
+                {
+                    Ok(card) => (201, serde_json::to_string(&card).unwrap_or_default()),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "cards", card_id, "specify"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self.controller.board.specify_card(
+                    card_id,
+                    payload["goal"].as_str().unwrap_or(""),
+                    payload["approach"].as_str().unwrap_or(""),
+                    payload["acceptance"].as_str().unwrap_or(""),
+                ) {
+                    Ok(card) => ok(json!(card)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "cards", card_id, "block"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let kind = match payload["kind"].as_str().unwrap_or("needs_input") {
+                    "dependency" => crate::board::BlockKind::Dependency,
+                    "capability" => crate::board::BlockKind::Capability,
+                    "transient" => crate::board::BlockKind::Transient,
+                    _ => crate::board::BlockKind::NeedsInput,
+                };
+                match self.controller.board.block_card(
+                    card_id,
+                    kind,
+                    payload["reason"].as_str().unwrap_or(""),
+                ) {
+                    Ok(card) => ok(json!(card)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "cards", card_id, "unblock"]) => {
+                match self.controller.board.unblock_card(card_id) {
+                    Ok(card) => ok(json!(card)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "cards", card_id, "changes"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self.controller.board.request_changes(
+                    card_id,
+                    payload["reviewer"].as_str().unwrap_or(""),
+                    payload["rationale"].as_str().unwrap_or(""),
+                ) {
+                    Ok(card) => ok(json!(card)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "cards", card_id, "reopen-review"]) => {
+                match self.controller.board.reopen_review(card_id) {
+                    Ok(card) => ok(json!(card)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "cards", card_id, "archive"]) => {
+                match self.controller.board.archive(card_id) {
+                    Ok(card) => ok(json!(card)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "cards", card_id, "complete"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let metadata = payload["metadata"].to_string();
+                match self.controller.board.complete_card(
+                    card_id,
+                    payload["summary"].as_str().unwrap_or(""),
+                    &metadata,
+                ) {
+                    Ok(card) => ok(json!(card)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "cards", card_id, "contract"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let checks: Vec<&str> = payload["checks"]
+                    .as_array()
+                    .map(|values| values.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                match self
+                    .controller
+                    .board
+                    .set_completion_contract(card_id, &checks)
+                {
+                    Ok(()) => ok(json!({"card_id": card_id, "checks": checks})),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "cards", card_id, "link"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self
+                    .controller
+                    .board
+                    .link(card_id, payload["child_id"].as_str().unwrap_or(""))
+                {
+                    Ok(()) => ok(json!({"parent": card_id})),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "cards", card_id, "unlink"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self
+                    .controller
+                    .board
+                    .unlink(card_id, payload["child_id"].as_str().unwrap_or(""))
+                {
+                    Ok(()) => ok(json!({"parent": card_id})),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
             ("GET", ["api", "cards", card_id, "execution"]) => {
                 match self.controller.overrides.get(card_id) {
                     Ok(Some(override_)) => ok(json!(override_)),
