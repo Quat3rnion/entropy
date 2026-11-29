@@ -32,6 +32,7 @@ pub mod overrides;
 pub mod plugins;
 pub mod policy;
 pub mod publish;
+pub mod sections;
 pub mod server;
 pub mod sessions;
 pub mod skills;

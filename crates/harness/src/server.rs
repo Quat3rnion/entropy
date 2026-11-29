@@ -40,6 +40,45 @@ impl Api {
                 Ok(projects) => ok(json!(projects)),
                 Err(err) => bad(&err.to_string()),
             },
+            ("GET", ["api", "projects", project_id, "sections"]) => {
+                match self.controller.sections.list(project_id) {
+                    Ok(sections) => ok(json!(sections)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "projects", project_id, "sections"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let status = parse_card_status(payload["status"].as_str().unwrap_or("ready"));
+                match self.controller.sections.create(
+                    project_id,
+                    payload["name"].as_str().unwrap_or(""),
+                    status,
+                    payload["position"].as_i64().unwrap_or(0) as i32,
+                ) {
+                    Ok(section) => (201, serde_json::to_string(&section).unwrap_or_default()),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("DELETE", ["api", "sections", section_id]) => {
+                match self.controller.sections.delete(section_id) {
+                    Ok(()) => ok(json!({"id": section_id, "deleted": true})),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "cards", card_id, "move"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let status = parse_card_status(payload["status"].as_str().unwrap_or("ready"));
+                match self.controller.board.move_card_status(card_id, status) {
+                    Ok(card) => ok(json!(card)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
             ("GET", ["api", "fs", "roots"]) => ok(json!(self.controller.explorer.roots())),
             ("GET", ["api", "fs", "browse"]) => {
                 let path = query_param(path, "path").unwrap_or_default();
@@ -868,6 +907,23 @@ impl Api {
             let _ = request.respond(response);
         }
         Ok(())
+    }
+}
+
+fn parse_card_status(value: &str) -> crate::board::CardStatus {
+    use crate::board::CardStatus;
+    match value {
+        "triage" => CardStatus::Triage,
+        "todo" => CardStatus::Todo,
+        "running" => CardStatus::Running,
+        "paused" => CardStatus::Paused,
+        "blocked" => CardStatus::Blocked,
+        "review" => CardStatus::Review,
+        "done" => CardStatus::Done,
+        "canceled" => CardStatus::Canceled,
+        "draft" => CardStatus::Draft,
+        "archived" => CardStatus::Archived,
+        _ => CardStatus::Ready,
     }
 }
 

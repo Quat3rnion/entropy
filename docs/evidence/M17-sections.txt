@@ -1,0 +1,10 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.70s
+     Running tests/m17_sections.rs (/arboretum/entropy-m17-target/debug/deps/m17_sections-98532561aa7e388d)
+
+running 2 tests
+test sections_persist_and_can_be_deleted ... ok
+test section_and_move_endpoints_work ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+

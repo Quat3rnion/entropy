@@ -16,6 +16,7 @@ use crate::lifecycle::{Lifecycle, RunState, TerminalKind};
 use crate::messaging::Messaging;
 use crate::notifications::{NotificationKind, NotificationStore};
 use crate::overrides::OverrideStore;
+use crate::sections::SectionStore;
 use crate::sessions::SessionRegistry;
 use crate::traces::TraceStore;
 use crate::types::{scratch_root, Revision};
@@ -48,6 +49,7 @@ pub struct Controller {
     pub overrides: Arc<OverrideStore>,
     pub notifications: Arc<NotificationStore>,
     pub explorer: FileExplorer,
+    pub sections: Arc<SectionStore>,
     pub dir: PathBuf,
 }
 
@@ -89,6 +91,9 @@ impl Controller {
                     .map_err(|e| e.to_string())?,
             ),
             explorer: FileExplorer::new(FileExplorer::default_roots()),
+            sections: Arc::new(
+                SectionStore::open(&dir.join("sections.db")).map_err(|e| e.to_string())?,
+            ),
             board,
             dir: dir.to_path_buf(),
         })

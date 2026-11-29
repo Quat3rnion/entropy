@@ -669,6 +669,12 @@ impl Board {
         self.transition(id, CardStatus::Running, "card.dispatched")
     }
 
+    /// Move a card into a custom section's canonical status. The same
+    /// transition policy applies as for every other lifecycle operation.
+    pub fn move_card_status(&self, id: &str, status: CardStatus) -> Result<Card, BoardError> {
+        self.transition(id, status, "card.moved")
+    }
+
     pub fn block(&self, id: &str) -> Result<Card, BoardError> {
         self.transition(id, CardStatus::Blocked, "card.blocked")
     }
