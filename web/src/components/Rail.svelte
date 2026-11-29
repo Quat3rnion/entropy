@@ -1,13 +1,15 @@
 <script>
-  import {ui, cards, openProject, closeProject, createProject, selectCard, projectRows} from '../lib/store.svelte.js';
-  import {shortId, relTime, liveSession} from '../lib/format.js';
-  let idInput = $state(''), name = $state('');
+  import ProjectLocation from './ProjectLocation.svelte';
+  import ProjectEnroll from './ProjectEnroll.svelte';
+  import {ui, cards, openProject, closeProject, selectCard, projectRows} from '../lib/store.svelte.js';
+  import {shortId, relTime, liveSession, shortPath, remoteLabel} from '../lib/format.js';
   const inWork = $derived(cards().filter(c => ['running', 'review', 'blocked', 'paused'].includes(c.status)));
   const live = $derived((ui.sessions ?? []).filter(liveSession));
   const railSessions = $derived([...(ui.sessions ?? [])].filter(s => !ui.archived.includes(s.id))
     .sort((a, b) => (ui.pinned.includes(b.id) - ui.pinned.includes(a.id)) || (liveSession(b) - liveSession(a)) || String(b.updated_at).localeCompare(String(a.updated_at))).slice(0, 8));
   const label = r => r.name || shortId(r.id);
   const plist = $derived(projectRows());
+  const current = $derived(plist.rows.find(r => r.id === ui.project));
   function openWork(id) { ui.view = 'board'; selectCard(id); ui.rail = false; }
   function openSession(id) { ui.view = 'sessions'; ui.session = id; ui.rail = false; }
 </script>
@@ -22,25 +24,28 @@
       {#if plist.rows.length}
         <ul class="plain">
           {#each plist.rows as r (r.id)}
-            <li><button class="rail-item" aria-current={r.id === ui.project ? 'true' : undefined} onclick={() => openProject(r.id, r.name)} title={r.id}>
-              <span class="grow truncate">{label(r)}</span>{#if r.name}<code class="faint xs">{shortId(r.id)}</code>{/if}
+            <li><button class="rail-item two" aria-current={r.id === ui.project ? 'true' : undefined} onclick={() => openProject(r.id, r.name)}
+              title={`${r.id}${r.directory ? '\n' + r.directory : '\nno directory enrolled'}${r.git_url ? '\n' + remoteLabel(r.git_url) : ''}`}>
+              <span class="grow"><span class="truncate block">{label(r)}</span>
+                <span class="faint xs truncate block mono">{r.directory ? shortPath(r.directory, 28) : plist.source === 'controller' ? 'no directory' : 'location unknown'}</span></span>
+              {#if r.name}<code class="faint xs">{shortId(r.id)}</code>{/if}
             </button></li>
           {/each}
         </ul>
       {:else if plist.source === 'controller'}<p class="hint" style="padding: var(--s-2)">The controller has no projects yet. Create one below.</p>{/if}
       <details class="mini">
-        <summary>Open or create</summary>
-        <form onsubmit={e => { e.preventDefault(); openProject(idInput); idInput = ''; }}>
-          <label class="field"><span>Open by project ID</span><input bind:value={idInput} required autocomplete="off" spellcheck="false"></label>
-          <button class="btn small" disabled={ui.busy || !idInput.trim()}>Open</button>
-        </form>
-        <form onsubmit={async e => { e.preventDefault(); if (await createProject(name)) name = ''; }}>
-          <label class="field"><span>New project name</span><input bind:value={name} required autocomplete="off"></label>
-          <button class="btn small" disabled={ui.busy || !name.trim()}>Create</button>
-        </form>
+        <summary>Create, enroll or clone</summary>
+        <ProjectEnroll />
       </details>
     </div>
   </section>
+
+  {#if ui.project}
+    <section class="panel" aria-labelledby="rail-loc">
+      <header><h2 id="rail-loc" class="eyebrow">Location</h2><button class="btn small ghost" onclick={() => { ui.view = 'settings'; ui.cc = 'location'; ui.rail = false; }}>Details</button></header>
+      <div class="body"><div style="padding: var(--s-2)"><ProjectLocation project={current} short /></div></div>
+    </section>
+  {/if}
 
   <section class="panel" aria-labelledby="rail-work">
     <header><h2 id="rail-work" class="eyebrow">In work {#if ui.project}<span class="count">{inWork.length}</span>{/if}</h2></header>

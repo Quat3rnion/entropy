@@ -28,7 +28,7 @@
   ]);
 
   // Lazy data for the Knowledge and Overview tabs.
-  let artifacts = $state(null), artifactErr = $state(''), runs = $state({}), effectKey = $state(''), effect = $state(null), effectErr = $state('');
+  let artifacts = $state(null), artifactErr = $state(''), runs = $state({});
   $effect(() => {
     if (ui.tab !== 'knowledge' || !ui.selected || !ui.project) return;
     const id = ui.selected; artifacts = null; artifactErr = '';
@@ -39,10 +39,6 @@
     runs[attemptId] = {loading: true};
     try { runs[attemptId] = {run: await api(`/runs/${enc(attemptId)}`)}; }
     catch (e) { runs[attemptId] = {error: e.message}; }
-  }
-  async function lookupEffect(e) {
-    e.preventDefault(); effect = null; effectErr = '';
-    try { effect = await api(`/effects/${enc(effectKey.trim())}`); } catch (err) { effectErr = err.message; }
   }
   const lines = text => String(text ?? '').split('\n');
 </script>
@@ -153,12 +149,7 @@
             <dd>{#if !checks}unavailable{:else if !checks.length}<code class="state not_run">not_run</code>{:else if failed}<code class="state failed">failed</code> ({failed} of {checks.length}){:else}<code class="state passed">passed</code> ({checks.length} recorded){/if}</dd>
           </dl>
           <p class="hint">The policy is read-only here and enforced by the controller. The API does not expose the publication target, candidate revision or required-check list, so this tab cannot claim a card is ready to publish.</p>
-          <form class="inline-form" onsubmit={lookupEffect}>
-            <label class="field"><span>Look up an effect by key</span><input bind:value={effectKey} required spellcheck="false"></label>
-            <button class="btn small" disabled={!effectKey.trim()}>Look up</button>
-          </form>
-          {#if effectErr}<p class="note bad" role="alert">{effectErr}</p>{/if}
-          {#if effect}<dl class="kv"><dt>Status</dt><dd>{effect.status}</dd><dt>Intent</dt><dd><code>{shortId(effect.intent_id)}</code></dd><dt>Result</dt><dd>{effect.result_ref ?? 'none'}</dd></dl>{/if}
+          <p class="note info">Effect records (idempotency keys) cannot be looked up here. The controller has no endpoint that lists them and the keys are opaque hashes, so there is nothing to choose from. They are not typed in by hand.</p>
         {:else if ui.tab === 'knowledge'}
           {#if artifactErr}<p class="note bad" role="alert">{artifactErr}</p>
           {:else if !artifacts}<p class="hint">Loading artifacts...</p>

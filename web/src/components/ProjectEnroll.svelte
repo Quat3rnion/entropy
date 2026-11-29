@@ -1,0 +1,62 @@
+<script>
+  import SshNote from './SshNote.svelte';
+  import Combo from './Combo.svelte';
+  import {ui, createProject, cloneProject, createAndLocate, locateProject, projectRows} from '../lib/store.svelte.js';
+  import {sshUrlProblem, directoryProblem, projectOptions} from '../lib/format.js';
+  let {wide = false} = $props();
+  let mode = $state('create'), name = $state(''), url = $state(''), dir = $state(''), target = $state(''), which = $state('existing');
+  const modes = [['create', 'Create', 'Create empty project'], ['enroll', 'Enroll', 'Enroll existing checkout'], ['clone', 'Clone', 'Clone from SSH remote']];
+  const rows = $derived(projectRows().rows);
+  const urlBad = $derived(sshUrlProblem(url)), dirBad = $derived(directoryProblem(dir));
+  const needsName = $derived(mode === 'create' || mode === 'clone' || (mode === 'enroll' && which === 'new'));
+  const ready = $derived(!ui.busy && (!needsName || name.trim())
+    && (mode !== 'clone' || (url.trim() && !urlBad)) && (mode !== 'enroll' || (dir.trim() && !dirBad && (which === 'new' || target))));
+  const uid = Math.random().toString(36).slice(2, 7);
+
+  async function run(e) {
+    e.preventDefault();
+    if (!ready) return;
+    let ok = false;
+    if (mode === 'create') ok = await createProject(name);
+    else if (mode === 'clone') ok = await cloneProject(name, url);
+    else if (which === 'new') ok = await createAndLocate(name, dir);
+    else ok = await locateProject(target, dir, rows.find(r => r.id === target)?.name);
+    if (ok) { name = url = dir = ''; target = ''; }
+  }
+</script>
+
+<div class="enroll">
+  <div class="seg scroll" role="group" aria-label="Project action">
+    {#each modes as [id, label, full] (id)}<button type="button" aria-pressed={mode === id} aria-label={full} onclick={() => (mode = id)}>{label}</button>{/each}
+  </div>
+  <form onsubmit={run} aria-label={modes.find(m => m[0] === mode)[2]}>
+    {#if mode === 'enroll'}
+      <div class="seg" role="group" aria-label="Enroll into">
+        <button type="button" aria-pressed={which === 'existing'} onclick={() => (which = 'existing')}>Existing project</button>
+        <button type="button" aria-pressed={which === 'new'} onclick={() => (which = 'new')}>New project</button>
+      </div>
+      {#if which === 'existing'}
+        <Combo label="Project to enroll into" bind:value={target} options={projectOptions(rows)} loading={ui.projects === null && !ui.projectsError}
+          error={ui.projectsError && !rows.length ? ui.projectsError : ''} empty="The controller has no projects. Use New project, or create one first." placeholder="Search projects" />
+      {/if}
+    {/if}
+    {#if needsName}
+      <label class="field"><span>{mode === 'clone' ? 'Name for the cloned project' : 'Project name'}</span><input bind:value={name} required autocomplete="off"></label>
+    {/if}
+    {#if mode === 'enroll'}
+      <label class="field"><span>Checkout directory on the controller host</span>
+        <input bind:value={dir} required autocomplete="off" spellcheck="false" placeholder="/path/to/checkout" aria-invalid={dirBad ? 'true' : undefined} aria-describedby="dir-h-{uid}"></label>
+      <p id="dir-h-{uid}" class="hint" class:bad-t={dirBad}>{dirBad || 'An existing Git checkout. The controller resolves the path, checks it is a Git checkout and reads its branch. It must exist on the controller host.'}</p>
+    {/if}
+    {#if mode === 'clone'}
+      <label class="field"><span>SSH remote</span>
+        <input bind:value={url} required autocomplete="off" spellcheck="false" placeholder="git@host:org/repo.git" aria-invalid={urlBad ? 'true' : undefined} aria-describedby="url-h-{uid}"></label>
+      <p id="url-h-{uid}" class="hint" class:bad-t={urlBad}>{urlBad || 'Accepted: git@host:path or ssh://host/path. No passwords in the URL. The controller checks the URL again.'}</p>
+      {#if !wide}<SshNote short />{/if}
+    {/if}
+    {#if mode === 'create'}<p class="hint">Creates an empty project with no directory. Enroll a checkout later from Control Center.</p>{/if}
+    <button class="btn small primary" disabled={!ready}>{ui.busy ? 'Working...' : mode === 'create' ? 'Create project' : mode === 'enroll' ? (which === 'new' ? 'Create and enroll' : 'Enroll checkout') : 'Clone and create'}</button>
+    {#if mode === 'clone' && ui.busy}<p class="hint" role="status">Git is cloning on the controller host. This can take a while.</p>{/if}
+  </form>
+
+</div>

@@ -2,22 +2,30 @@
   import {onMount} from 'svelte';
   import Tabs from './Tabs.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
-  import {ui, submit, togglePin, toggleArchive} from '../lib/store.svelte.js';
+  import {ui, submit, togglePin, toggleArchive, refreshAgents} from '../lib/store.svelte.js';
   import UsageRing from './UsageRing.svelte';
+  import Combo from './Combo.svelte';
   import {api, post, enc} from '../lib/api.js';
-  import {relTime, clock, shortId, usageStats, pct, num, sessionRows, splitInjections, redactText, liveSession} from '../lib/format.js';
+  import {relTime, clock, shortId, usageStats, pct, num, sessionRows, splitInjections, redactText, liveSession, sessionOptions, runOptions, recipientOptions, agentOptions} from '../lib/format.js';
 
   let top = $state('sessions'), scope = $state(ui.project ? 'project' : 'all');
-  let list = $state(null), listErr = $state(''), agents = $state([]);
+  let list = $state(null), listErr = $state('');
   let transcript = $state(null), trErr = $state(''), usage = $state(null), usageErr = $state('');
   let text = $state(''), inj = $state(null), injErr = $state(''), traces = $state(null), traceErr = $state('');
-  let goal = $state(''), agent = $state('worker'), showNew = $state(false);
-  let runId = $state(''), looked = $state(null), runs = $state(null), runsErr = $state(''), runSel = $state(''), runScope = $state('project'), runErr = $state(''), hbNote = $state('operator heartbeat'), reclaimSecs = $state(60), reclaimLimit = $state(2), reclaimed = $state(null);
-  let b = $state({sender: 'operator', channel: 'broadcast', recipients: '', body: ''}), receipts = $state(null);
+  let goal = $state(''), agent = $state(''), showNew = $state(false), remoteIds = $state([]);
+  let runs = $state(null), runsErr = $state(''), runSel = $state(''), runScope = $state('project'), hbNote = $state('operator heartbeat'), reclaimSecs = $state(60), reclaimLimit = $state(2), reclaimed = $state(null);
+  let b = $state({recipients: [], body: ''}), receipts = $state(null);
   const sel = $derived((list ?? []).find(s => s.id === ui.session));
   const live = liveSession;
   let q = $state(''), filter = $state('all');
-  const rows = $derived(sessionRows(list, {q, filter, pinned: ui.pinned, archived: ui.archived}));
+  const rows = $derived(sessionRows(list, {q, filter, pinned: ui.pinned, archived: ui.archived, also: remoteIds}));
+  const sessChoices = $derived(sessionOptions(list));
+  const recipChoices = $derived(recipientOptions({agents: ui.agents ?? [], global: ui.agentsGlobal, runs: runs ?? ui.runs ?? [], sessions: list ?? []}));
+  const runChoices = $derived(runOptions(shownRuns, ui.board?.cards ?? []));
+  const searchable = $derived(scope === 'project' && !!ui.project);
+  let qTimer;
+  $effect(() => { const text = q.trim(), project = ui.project; clearTimeout(qTimer); if (!searchable || !text) { remoteIds = []; return; } qTimer = setTimeout(async () => { try { const r = await api(`/sessions/search?project=${enc(project)}&q=${enc(text)}`); if (text === q.trim()) remoteIds = r.map(x => x.id); } catch { remoteIds = []; } }, 250); return () => clearTimeout(qTimer); });
+  async function searchIds(text) { if (!searchable) return []; return (await api(`/sessions/search?project=${enc(ui.project)}&q=${enc(text)}`)).map(x => x.id); }
   const queued = $derived(splitInjections(inj));
   const archivedCount = $derived((list ?? []).filter(s => ui.archived.includes(s.id)).length);
   const pinnedCount = $derived((list ?? []).filter(s => ui.pinned.includes(s.id) && !ui.archived.includes(s.id)).length);
@@ -26,7 +34,7 @@
   const cardIds = $derived(new Set((ui.board?.cards ?? []).map(c => c.id)));
   const cardTitle = id => ui.board?.cards.find(c => c.id === id)?.title ?? shortId(id);
   const shownRuns = $derived((runs ?? []).filter(r => runScope === 'all' || !ui.project || cardIds.has(r.card_id)));
-  const run = $derived((runs ?? []).find(r => r.id === runSel) ?? (looked?.id === runSel ? looked : null));
+  const run = $derived((runs ?? []).find(r => r.id === runSel) ?? null);
 
   async function loadList() {
     try { list = await api('/sessions' + (scope === 'project' && ui.project ? `?project=${enc(ui.project)}` : '')); listErr = ''; }
@@ -55,7 +63,7 @@
   $effect(() => { if (top === 'runs') loadRuns(); });
   $effect(() => { if (top === 'traces' || (top === 'sessions' && ui.session)) loadTraces(); });
   onMount(() => {
-    api('/agents').then(r => { agents = r.agents ?? []; }).catch(() => {});
+    refreshAgents();
     const t = setInterval(() => { if (document.hidden) return; loadList(); if (sel) { loadInj(); if (live(sel)) loadTranscript(); } if (top === 'runs') loadRuns(); }, 3000);
     return () => clearInterval(t);
   });
@@ -67,20 +75,15 @@
   }, kind === 'steer' ? 'Steer message sent.' : 'Message queued.');
   const stop = () => submit(async () => { await post(`/sessions/${enc(ui.session)}/stop`); await loadList(); }, 'Session stopped.');
   const create = () => submit(async () => {
-    const s = await post('/sessions', {agent: agent.trim() || 'worker', project: ui.project, goal: goal.trim()});
-    goal = ''; showNew = false; ui.session = s.id; await loadList();
+    const s = await post('/sessions', {agent, project: ui.project, goal: goal.trim()});
+    goal = ''; agent = ''; showNew = false; ui.session = s.id; await loadList();
   }, 'Session created.');
-  async function lookup(e) {
-    e?.preventDefault(); runErr = '';
-    try { looked = await api(`/runs/${enc(runId.trim())}`); runSel = looked.id; await loadRuns(); } catch (err) { runErr = err.message; }
-  }
   const heartbeat = () => submit(async () => { await post(`/runs/${enc(run.id)}/heartbeat`, {note: hbNote}); await loadRuns(); }, 'Heartbeat recorded.');
   const terminal = kind => submit(async () => { await post(`/runs/${enc(run.id)}/terminal`, {kind}); await loadRuns(); }, `Run marked ${kind}.`);
   const reclaim = () => submit(async () => { reclaimed = await post('/runs/reclaim', {timeout_secs: Number(reclaimSecs), failure_limit: Number(reclaimLimit)}); await Promise.all([loadRuns(), loadList()]); }, 'Reclaim finished.');
   const broadcast = () => submit(async () => {
-    receipts = await post('/messages/broadcast', {sender: b.sender, channel: b.channel, project: ui.project, body: b.body,
-      recipients: b.recipients.split(',').map(x => x.trim()).filter(Boolean)});
-    b.body = '';
+    receipts = await post('/messages/broadcast', {sender: 'operator', channel: 'broadcast', project: ui.project, body: b.body, recipients: [...b.recipients]});
+    b.body = ''; b.recipients = [];
   }, 'Broadcast sent.');
   function entryJson(t) { const s = t.trim(); if (!/^[{[]/.test(s)) return null; try { return JSON.stringify(JSON.parse(s), null, 2); } catch { return null; } }
   const outcome = t => String(t.status).toLowerCase();
@@ -93,6 +96,11 @@
   <div id="st-panel" role="tabpanel" aria-labelledby="st-{top}" tabindex="-1" class="stack">
 
   {#if top === 'sessions'}
+    <div class="panel"><div class="toolbar">
+      <div class="sess-pick"><Combo label="Session" bind:value={ui.session} options={sessChoices} loading={list === null && !listErr} error={listErr} onquery={searchIds}
+        empty={scope === 'project' ? 'This project has no sessions recorded.' : 'The controller has no sessions recorded.'} placeholder="Search sessions by goal, agent, status or transcript"
+        hint={searchable ? 'Typing also asks the controller to search goals and transcripts in this project.' : 'Search matches goal, agent and status. Choose scope "This project" to search transcripts too.'} /></div>
+    </div></div>
     <div class="grid-2 wide-r">
       <section class="panel" aria-labelledby="sl-h">
         <header><h2 id="sl-h">Sessions {#if list}<span class="count">{rows.length}</span>{/if}</h2>
@@ -101,11 +109,11 @@
             <button class="btn small" aria-expanded={showNew} onclick={() => (showNew = !showNew)}>New session</button></div></header>
         {#if showNew}
           <form class="body form" onsubmit={e => { e.preventDefault(); create(); }} style="border-bottom:1px solid var(--line-soft)">
-            <label class="field"><span>Agent</span><input list="agent-names" bind:value={agent}></label>
-            <datalist id="agent-names">{#each agents as a (a.name)}<option value={a.name}></option>{/each}</datalist>
+            <Combo label="Agent" bind:value={agent} options={agentOptions(ui.agents, ui.agentsGlobal)} loading={ui.agents === null && !ui.agentsError} error={ui.agentsError}
+              empty="No agent is defined. Define one in Control Center > Agents first." placeholder="Search defined agents" />
             <label class="field"><span>Goal</span><input required bind:value={goal}></label>
             <p class="hint">Project: {ui.project ? shortId(ui.project) : 'none (a project is recommended)'}. This records a session; it does not start a worker by itself.</p>
-            <div><button class="btn primary" disabled={ui.busy || !goal.trim()}>Create session</button></div>
+            <div><button class="btn primary" disabled={ui.busy || !goal.trim() || !agent}>Create session</button></div>
           </form>
         {/if}
         <div class="toolbar">
@@ -303,14 +311,13 @@
       </div>
     </section>
     <section class="panel" aria-labelledby="rl-h">
-      <header><h2 id="rl-h">Look up a run</h2></header>
+      <header><h2 id="rl-h">Selected run</h2></header>
       <div class="body">
-        <form class="inline-form" onsubmit={lookup}>
-          <label class="field"><span>Run ID</span><input bind:value={runId} required spellcheck="false"></label><button class="btn">Look up</button></form>
-        {#if runErr}<p class="note bad" role="alert">{runErr}</p>{/if}
+        <Combo label="Run" bind:value={runSel} options={runChoices} loading={runs === null && !runsErr} error={runsErr}
+          empty={runs && runs.length ? 'No run belongs to a card in this project. Choose All runs.' : 'No worker run has been recorded by the controller.'} placeholder="Search runs by card, worker or state" />
         {#if run}
-          <h4>Run <code>{shortId(run.id)}</code></h4>
           <dl class="kv">
+            <dt>Run ID</dt><dd><code>{run.id}</code> <span class="faint">read-only</span></dd>
             <dt>State</dt><dd><code class="state {run.state}">{run.state}</code></dd>
             <dt>Worker</dt><dd>{run.worker}</dd><dt>Card</dt><dd>{cardTitle(run.card_id)} <code>{shortId(run.card_id)}</code></dd><dt>Attempt</dt><dd><code>{shortId(run.attempt_id)}</code></dd>
             <dt>Last heartbeat</dt><dd><time datetime={run.last_heartbeat} title={clock(run.last_heartbeat)}>{relTime(run.last_heartbeat, ui.now)}</time></dd>
@@ -338,13 +345,14 @@
     <section class="panel" aria-labelledby="bc-h">
       <header><h2 id="bc-h">Broadcast</h2></header>
       <form class="body form narrow" onsubmit={e => { e.preventDefault(); broadcast(); }}>
-        <p class="muted">Send an attributed message through the controller's messaging layer. Leave recipients empty to address the channel.</p>
-        <div class="split"><label class="field"><span>Sender</span><input required bind:value={b.sender}></label>
-          <label class="field"><span>Channel</span><input required bind:value={b.channel}></label></div>
-        <label class="field"><span>Recipients (comma-separated agent names)</span><input bind:value={b.recipients}></label>
+        <p class="muted">Send an attributed message through the controller's messaging layer. At least one recipient is required.</p>
+        <dl class="kv"><dt>Sender</dt><dd>operator <span class="faint">this page</span></dd><dt>Channel</dt><dd>broadcast <span class="faint">the controller's default; it has no channel list</span></dd></dl>
+        <Combo multiple label="Recipients" bind:values={b.recipients} options={recipChoices} loading={ui.agents === null && !ui.agentsError && runs === null}
+          error={ui.agentsError && !recipChoices.length ? ui.agentsError : ''} empty="No agent is defined and no run or session names a worker yet. Define an agent in Control Center, then return." placeholder="Search known agents and workers"
+          hint={recipChoices.length ? 'Known names: defined agents, workers of known runs and agents of known sessions. The controller has no list of addresses seen in messaging.' : ''} />
         <label class="field"><span>Message</span><textarea rows="4" required bind:value={b.body}></textarea></label>
-        <p class="hint">Project scope: {ui.project ? shortId(ui.project) : 'none'}.</p>
-        <div><button class="btn primary" disabled={ui.busy || !b.body.trim() || !b.sender.trim()}>Send broadcast</button></div>
+        <p class="hint" class:bad-t={!ui.project}>{ui.project ? `Project scope: ${shortId(ui.project)}.` : 'Open a project first: a broadcast is scoped to a project.'}</p>
+        <div><button class="btn primary" disabled={ui.busy || !b.body.trim() || !b.recipients.length || !ui.project}>Send broadcast</button></div>
       </form>
     </section>
     {#if receipts}

@@ -1,9 +1,9 @@
 <script>
   import {ui, dispatchTick, openProject, projectRows, projectLabel} from '../lib/store.svelte.js';
-  import {connection, shortId} from '../lib/format.js';
+  import Combo from './Combo.svelte';
+  import {connection, projectOptions} from '../lib/format.js';
   import {NAV} from '../lib/nav.js';
   const plist = $derived(projectRows());
-  const current = $derived(plist.rows.find(r => r.id === ui.project));
   const conn = $derived(connection(ui.health, ui.now));
   function go(e, i) {
     const d = {ArrowRight: 1, ArrowLeft: -1}[e.key]; if (!d) return;
@@ -18,13 +18,13 @@
     <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true" focusable="false"><rect x="1" y="1" width="20" height="20" rx="5" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.4"/><rect x="5" y="5" width="12" height="2.6" rx="1.3" fill="var(--accent)"/><rect x="5" y="9.7" width="8" height="2.6" rx="1.3" fill="var(--accent)" opacity=".8"/><rect x="5" y="14.4" width="4" height="2.6" rx="1.3" fill="var(--accent)" opacity=".55"/></svg>
     <span class="hide-s">Entropy</span> <span class="muted hide-s">operator</span>
   </span>
-  <label class="picker"><span class="sr">Project</span>
-    <select value={ui.project} onchange={e => e.currentTarget.value && openProject(e.currentTarget.value, plist.rows.find(r => r.id === e.currentTarget.value)?.name)}>
-      {#if !ui.project}<option value="">Select a project</option>{/if}
-      {#if ui.project && !current}<option value={ui.project}>{projectLabel(ui.project)}</option>{/if}
-      {#each plist.rows as r (r.id)}<option value={r.id}>{r.name || shortId(r.id)}</option>{/each}
-    </select>
-  </label>
+  <div class="picker">
+    <Combo label="Project" hideLabel sheet options={projectOptions(plist.rows)} value={ui.project} fallback={ui.project ? projectLabel(ui.project) : ''}
+      placeholder={ui.project ? projectLabel(ui.project) : 'Select a project'}
+      error={plist.source === 'browser' ? ui.projectsError : ''} empty="The controller has no projects yet. Create one from the rail."
+      loading={ui.projects === null && !ui.projectsError}
+      onchange={id => { if (id && id !== ui.project) openProject(id, plist.rows.find(r => r.id === id)?.name); }} />
+  </div>
   <div class="seg scroll nav" role="tablist" aria-label="Views">
     {#each NAV as [id, label], i (id)}
       <button role="tab" id="view-{id}" aria-selected={ui.view === id} aria-controls="view-panel" tabindex={ui.view === id ? 0 : -1} class:on={ui.view === id}

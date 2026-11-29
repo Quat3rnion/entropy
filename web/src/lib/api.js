@@ -5,7 +5,7 @@ export async function api(path, options = {}) {
   const res = await fetch('/api' + path, {
     ...options,
     headers: options.body ? {'Content-Type': 'application/json'} : {},
-    signal: options.signal ?? AbortSignal.timeout(12000)
+    signal: options.signal ?? AbortSignal.timeout(options.timeout ?? 12000)
   });
   if (!res.ok) {
     const detail = await res.json().catch(() => ({}));
@@ -14,7 +14,7 @@ export async function api(path, options = {}) {
   return res.json();
 }
 
-export const post = (path, payload) => api(path, {method: 'POST', body: JSON.stringify(payload ?? {})});
+export const post = (path, payload, timeout) => api(path, {method: 'POST', body: JSON.stringify(payload ?? {}), timeout});
 export const put = (path, payload) => api(path, {method: 'PUT', body: JSON.stringify(payload ?? {})});
 
 // Keep partial results. A failed evidence request must not look like an empty list.

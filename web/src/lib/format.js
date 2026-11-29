@@ -234,9 +234,9 @@ export function sessionMatches(s, q) {
 }
 
 // filter: all | live | pinned | archived. Pins and archive marks are browser preferences.
-export function sessionRows(list, {q = '', filter = 'all', pinned = [], archived = []} = {}) {
-  const pin = new Set(pinned), arch = new Set(archived);
-  const rows = (list ?? []).filter(s => sessionMatches(s, q)).filter(s => {
+export function sessionRows(list, {q = '', filter = 'all', pinned = [], archived = [], also = []} = {}) {
+  const pin = new Set(pinned), arch = new Set(archived), extra = new Set(also);
+  const rows = (list ?? []).filter(s => sessionMatches(s, q) || extra.has(s.id)).filter(s => {
     if (filter === 'archived') return arch.has(s.id);
     if (arch.has(s.id)) return false;
     if (filter === 'live') return liveSession(s);
@@ -287,3 +287,104 @@ export function makeReceipt(ok, text, target = '', at = new Date().toISOString()
   return {at, ok: !!ok, text: String(text ?? ''), target: String(target ?? '')};
 }
 export const pushReceipt = (list, r, cap = 50) => [r, ...list].slice(0, cap);
+
+// ---- Project enrollment. Client checks are hints; the controller validates again. ----
+const URL_FORBIDDEN = new Set([' ', '\t', '\n', '\r', ';', '|', '&', '$', '`', "'", '"', '\\']);
+
+// Mirrors crates/harness/src/git_projects.rs validate_ssh_url. Returns '' when the URL
+// passes the same rules, or a short reason. An empty field returns '' (nothing to say yet).
+export function sshUrlProblem(raw) {
+  const url = String(raw ?? '').trim();
+  if (!url) return '';
+  if (/^https?:\/\//i.test(url)) return 'HTTP and HTTPS URLs are not accepted. Use git@host:path or ssh://host/path.';
+  if (/^(git|ftp|file):\/\//i.test(url)) return 'Only git@host:path or ssh://host/path are accepted.';
+  const scp = url.startsWith('git@') && url.includes(':');
+  const scheme = url.startsWith('ssh://') && url.length > 'ssh://'.length;
+  if (!scp && !scheme) return 'Expected git@host:path or ssh://host/path.';
+  if ([...url].some(c => URL_FORBIDDEN.has(c))) return 'Contains whitespace or shell metacharacters.';
+  const at = url.indexOf('@');
+  if (at >= 0) {
+    const before = url.slice(0, at), userinfo = before.slice(before.lastIndexOf('//') + (before.includes('//') ? 2 : 0));
+    if (userinfo.includes(':')) return 'Passwords and tokens in the URL are not allowed. SSH supplies the credentials.';
+  }
+  return '';
+}
+
+// A checkout path must be absolute: the controller resolves it on its own host.
+export function directoryProblem(raw) {
+  const dir = String(raw ?? '').trim();
+  if (!dir) return '';
+  if (/[\0\n\r]/.test(dir)) return 'Contains a control character.';
+  if (!dir.startsWith('/')) return 'Use an absolute path on the controller host, starting with /.';
+  return '';
+}
+
+// Short form for tight places. Keeps the tail, which is the part that tells paths apart.
+export function shortPath(path, max = 30) {
+  const p = String(path ?? '');
+  if (p.length <= max) return p;
+  const parts = p.split('/').filter(Boolean);
+  let tail = parts.pop() ?? '';
+  while (parts.length && `.../${parts[parts.length - 1]}/${tail}`.length <= max) tail = `${parts.pop()}/${tail}`;
+  const out = `.../${tail}`;
+  return out.length <= max ? out : `.../${tail.slice(0, Math.max(1, max - 8))}...`;
+}
+
+// Middle ellipsis for remotes: the host at the start and the repository name at the end both matter.
+export function shortMiddle(text, max = 28) {
+  const t = String(text ?? '');
+  if (t.length <= max) return t;
+  const head = Math.ceil((max - 3) * 0.55), tail = max - 3 - head;
+  return t.slice(0, head) + '...' + t.slice(t.length - tail);
+}
+
+// Remote for display. The server refuses passwords, but strip any userinfo secret anyway.
+export function remoteLabel(url) {
+  return redactText(String(url ?? '')).replace(/^(ssh:\/\/[^:@/]+):[^@/]*@/, '$1@');
+}
+
+// The state of a project's location, from the API record only.
+export function locationOf(p) {
+  const directory = p?.directory ?? null, remote = p?.git_url ?? null, branch = p?.default_branch ?? null;
+  return {directory, remote, branch, enrolled: !!directory, cloned: !!remote};
+}
+
+// ---- Searchable selects. Options are built only from controller list responses. ----
+// An option is {value, label, sub, keywords}. `value` is the controller id.
+export function filterOptions(options, query) {
+  const tokens = String(query ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return options;
+  return options.filter(o => {
+    const hay = `${o.label} ${o.sub ?? ''} ${o.value} ${o.keywords ?? ''}`.toLowerCase();
+    return tokens.every(t => hay.includes(t));
+  });
+}
+
+export const projectOptions = rows => (rows ?? []).map(p => ({value: p.id, label: p.name || shortId(p.id), sub: `${shortId(p.id)}${p.directory ? ' | ' + shortPath(p.directory, 34) : ' | no directory'}`, keywords: `${p.directory ?? ''} ${p.git_url ?? ''}`}));
+export const cardOptions = cards => (cards ?? []).map(c => ({value: c.id, label: c.title, sub: `${shortId(c.id)} | ${c.status}`, keywords: c.status}));
+export const sessionOptions = list => (list ?? []).map(s => ({value: s.id, label: s.goal || s.agent || shortId(s.id), sub: `${s.agent} | ${s.status} | ${shortId(s.id)}`, keywords: `${s.agent} ${s.status}`}));
+export function runOptions(runs, cards = []) {
+  const title = id => cards.find(c => c.id === id)?.title;
+  return (runs ?? []).map(r => ({value: r.id, label: title(r.card_id) ?? `card ${shortId(r.card_id)}`, sub: `worker ${r.worker} | ${r.terminal ? r.state + ', ' + r.terminal : r.state} | ${shortId(r.id)}`, keywords: `${r.worker} ${r.state} ${r.terminal ?? ''}`}));
+}
+export function agentOptions(agents, global = null) {
+  const list = [...(agents ?? [])];
+  if (global?.name && !list.some(a => a.name === global.name)) list.unshift({...global, _default: true});
+  return list.map(a => ({value: a.name, label: a.name, sub: `${a._default ? 'default orchestrator | ' : ''}model ${a.model || 'caller decides'} | tools ${a.tool_allow?.length ?? 0}`}));
+}
+export const planOptions = plans => (plans ?? []).map(p => ({value: p.id, label: p.title, sub: `${shortId(p.id)} | ${p.status}`, keywords: p.status}));
+export const noteOptions = notes => (notes ?? []).map(n => ({value: n.id, label: n.title, sub: shortId(n.id)}));
+export const todoOptions = todos => (todos ?? []).map(t => ({value: t.id, label: t.text, sub: `${shortId(t.id)} | ${t.done ? 'done' : 'open'}`}));
+
+// Broadcast recipients are agent names. Known names come from the agent registry, the
+// workers of known runs and the agents of known sessions. The controller has no endpoint
+// that lists addresses seen in messaging, so nothing else can be offered.
+export function recipientOptions({agents = [], global = null, runs = [], sessions = []} = {}) {
+  const seen = new Map();
+  const add = (name, why) => { if (name && typeof name === 'string') seen.set(name, [...(seen.get(name) ?? []), why]); };
+  if (global?.name) add(global.name, 'default orchestrator');
+  for (const a of agents) add(a.name, 'defined agent');
+  for (const r of runs) add(r.worker, 'run worker');
+  for (const s of sessions) add(s.agent, 'session agent');
+  return [...seen.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([name, why]) => ({value: name, label: name, sub: [...new Set(why)].join(', ')}));
+}

@@ -1,13 +1,14 @@
 <script>
   import {onMount} from 'svelte';
   import Tabs from './Tabs.svelte';
-  import {ui, cards, submit} from '../lib/store.svelte.js';
+  import Combo from './Combo.svelte';
+  import {ui, cardChoices, submit} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
-  import {redactText, planChecklist, todoState, PLAN_STATUS, PLAN_NEXT, reviewState, shortId, relTime, clock} from '../lib/format.js';
+  import {redactText, cardOptions, planOptions, noteOptions, planChecklist, todoState, PLAN_STATUS, PLAN_NEXT, reviewState, shortId, relTime, clock} from '../lib/format.js';
 
   let tab = $state('plans'), q = $state(''), data = $state({notes: null, todos: null, plans: null}), errors = $state([]);
-  let found = $state(null), planArtifacts = $state({}), cardOwner = $state(''), cardArtifacts = $state(null);
-  let selPlan = $state(''), editing = $state(false), draftMd = $state('');
+  let found = $state(null), planArtifacts = $state({}), ownerKind = $state('plan'), ownerSel = $state(''), cardArtifacts = $state(null);
+  let noteSel = $state(''), selPlan = $state(''), editing = $state(false), draftMd = $state('');
   let reviewer = $state(localStorage.getItem('entropy.reviewer') ?? ''), rationale = $state('');
   let nTitle = $state(''), nBody = $state(''), editNote = $state(null);
   let tText = $state(''), tPlan = $state(''), tDeps = $state([]);
@@ -78,10 +79,11 @@
   }, `Plan moved to ${PLAN_STATUS[status] ?? status}.`);
   const savePlan = () => run(async () => { await post(`/knowledge/plans/${enc(plan.id)}/edit`, {markdown: draftMd, revision: plan.revision}); editing = false; }, 'Plan saved. Review was cleared.');
   const LOCKED = new Set(['approved', 'in_progress', 'verified']);
-  async function loadCardArtifacts() {
+  async function loadOwnerArtifacts() {
     cardArtifacts = null;
-    if (!cardOwner) return;
-    try { cardArtifacts = await api(`/knowledge/artifacts?project=${P()}&kind=card&owner=${enc(cardOwner)}`); } catch (e) { errors = [`artifacts: ${e.message}`]; }
+    if (!ownerSel) return;
+    const kind = ownerKind, id = ownerSel;
+    try { const r = await api(`/knowledge/artifacts?project=${P()}&kind=${kind}&owner=${enc(id)}`); if (kind === ownerKind && id === ownerSel) cardArtifacts = r; } catch (e) { errors = [`artifacts: ${e.message}`]; }
   }
 </script>
 
@@ -117,6 +119,9 @@
       <section class="panel" aria-labelledby="nf-h">
         <header><h2 id="nf-h">{editNote ? 'Edit note' : 'New note'}</h2></header>
         <form class="body form" onsubmit={e => { e.preventDefault(); saveNote(); }}>
+          <Combo label="Edit an existing note" bind:value={noteSel} options={noteOptions(data.notes)} clearable loading={data.notes === null && !errors.length}
+            empty="This project has no notes yet." placeholder="Search notes by title"
+            onchange={id => { const n = (data.notes ?? []).find(x => x.id === id); if (n) { editNote = n; nTitle = n.title; nBody = n.body; } else { editNote = null; nTitle = nBody = ''; } }} />
           <label class="field"><span>Title</span><input required bind:value={nTitle}></label>
           <label class="field"><span>Body</span><textarea rows="5" bind:value={nBody}></textarea></label>
           <div class="cluster"><button class="btn primary" disabled={ui.busy || !nTitle.trim()}>Save note</button>
@@ -150,8 +155,8 @@
         <header><h2 id="tf-h">New todo</h2></header>
         <form class="body form" onsubmit={e => { e.preventDefault(); saveTodo(); }}>
           <label class="field"><span>Text</span><input required bind:value={tText}></label>
-          <label class="field"><span>Plan</span><select bind:value={tPlan} onchange={() => (tDeps = [])}><option value="">Standalone (no dependencies)</option>
-            {#each data.plans ?? [] as p (p.id)}<option value={p.id}>{p.title}</option>{/each}</select></label>
+          <Combo label="Plan (optional; empty means standalone)" bind:value={tPlan} options={planOptions(data.plans)} clearable loading={data.plans === null && !errors.length}
+            empty="This project has no plans, so the todo will be standalone." placeholder="Search plans" onchange={() => (tDeps = [])} />
           {#if tPlan}
             <fieldset class="field"><legend>Depends on</legend>
               {#each (data.todos ?? []).filter(t => t.plan_id === tPlan) as t (t.id)}
@@ -265,22 +270,21 @@
 
   {:else}
     <section class="panel" aria-labelledby="ap-h">
-      <header><h2 id="ap-h">Plan review artifacts</h2></header>
+      <header><h2 id="ap-h">Artifacts</h2></header>
       <div class="body">
-        {#each data.plans ?? [] as p (p.id)}
-          <div class="item-card"><b>{p.title}</b>
-            {#each planArtifacts[p.id] ?? [] as a (a.id)}<p class="art"><b>{a.kind}</b> <code class="faint">rev {shortId(a.reference)}</code> {a.summary.split('\n')[0]}</p>{:else}<p class="hint">No artifacts.</p>{/each}</div>
-        {:else}<p class="hint">No plans, so no plan artifacts.</p>{/each}
-      </div>
-    </section>
-    <section class="panel" aria-labelledby="ac-h">
-      <header><h2 id="ac-h">Card artifacts</h2></header>
-      <div class="body">
-        <label class="field narrow"><span>Card</span><select bind:value={cardOwner} onchange={loadCardArtifacts}><option value="">Choose a card</option>
-          {#each cards() as c (c.id)}<option value={c.id}>{c.title}</option>{/each}</select></label>
-        {#if cardOwner && !cardArtifacts}<p class="hint">Loading...</p>
-        {:else if cardArtifacts && !cardArtifacts.length}<p class="hint">No artifacts for this card.</p>
-        {:else}{#each cardArtifacts ?? [] as a (a.id)}<p class="art"><b>{a.kind}</b> <code class="faint">{a.reference}</code> {a.summary}</p>{/each}{/if}
+        <p class="hint">The controller lists artifacts by owner. Choose the kind of owner, then the object from the loaded list.</p>
+        <div class="seg" role="group" aria-label="Owner kind">
+          <button aria-pressed={ownerKind === 'plan'} onclick={() => { ownerKind = 'plan'; ownerSel = ''; cardArtifacts = null; }}>Plan</button>
+          <button aria-pressed={ownerKind === 'card'} onclick={() => { ownerKind = 'card'; ownerSel = ''; cardArtifacts = null; }}>Card</button>
+        </div>
+        {#if ownerKind === 'plan'}
+          <Combo label="Plan" bind:value={ownerSel} options={planOptions(data.plans)} loading={data.plans === null && !errors.length} empty="This project has no plans, so there are no plan artifacts." placeholder="Search plans by title" onchange={loadOwnerArtifacts} />
+        {:else}
+          <Combo label="Card" bind:value={ownerSel} options={cardOptions(cardChoices())} loading={ui.cardList === null && !ui.cardsError} error={ui.cardsError} empty="This project has no cards." placeholder="Search cards by title or id" onchange={loadOwnerArtifacts} />
+        {/if}
+        {#if ownerSel && cardArtifacts === null}<p class="hint">Loading artifacts...</p>
+        {:else if ownerSel && cardArtifacts && !cardArtifacts.length}<p class="hint">No artifacts are recorded for this {ownerKind}.</p>
+        {:else}{#each cardArtifacts ?? [] as a (a.id)}<p class="art"><b>{a.kind}</b> <code class="faint">{ownerKind === 'plan' ? 'rev ' + shortId(a.reference) : a.reference}</code> {ownerKind === 'plan' ? a.summary.split('\n')[0] : a.summary}</p>{/each}{/if}
       </div>
     </section>
   {/if}

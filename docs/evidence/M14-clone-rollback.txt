@@ -1,0 +1,9 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.68s
+     Running tests/m14_clone_rollback.rs (/arboretum/entropy-m14-target/debug/deps/m14_clone_rollback-b6936541e43ffc6b)
+
+running 1 test
+test failed_clone_removes_the_temporary_project ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.15s
+

@@ -3,29 +3,35 @@
   import ExtensionsView from './ExtensionsView.svelte';
   import UsageRing from './UsageRing.svelte';
   import Receipts from './Receipts.svelte';
-  import {ui, submit, refreshHealth, refreshUsage} from '../lib/store.svelte.js';
+  import ProjectLocation from './ProjectLocation.svelte';
+  import ProjectEnroll from './ProjectEnroll.svelte';
+  import SshNote from './SshNote.svelte';
+  import {ui, submit, refreshHealth, refreshUsage, refreshAgents, projectRows, projectLabel, locateProject} from '../lib/store.svelte.js';
   import {api, post, put} from '../lib/api.js';
-  import {usageStats, pct, num, shortId, relTime, level, THRESHOLDS, REDACTION_RULES, redactText} from '../lib/format.js';
+  import {directoryProblem, usageStats, pct, num, shortId, relTime, level, THRESHOLDS, REDACTION_RULES, redactText} from '../lib/format.js';
 
   const POLICY = {patch_only: 'Export a local patch.', draft_pr_mr: 'Open a draft pull or merge request.', human_approval: 'Require human approval before merge.', auto_merge: 'Allow merge after required checks pass.'};
   const GROUPS = [
     ['Controller', [['health', 'Health'], ['security', 'Security'], ['receipts', 'Action receipts']]],
-    ['Workspace', [['project', 'Publication policy'], ['agents', 'Agents'], ['extensions', 'Extensions']]],
+    ['Workspace', [['location', 'Project location'], ['project', 'Publication policy'], ['agents', 'Agents'], ['extensions', 'Extensions']]],
     ['Observability', [['usage', 'Usage']]],
     ['Interface', [['display', 'Display']]]
   ];
-  let section = $state('health'), agents = $state(null), global = $state(null), err = $state(''), probeText = $state('Authorization: Bearer abcd1234efgh5678 and token=hunter2 plus sk-abcdefghijkl');
+  let agents = $state(null), global = $state(null), err = $state(''), probeText = $state('Authorization: Bearer abcd1234efgh5678 and token=hunter2 plus sk-abcdefghijkl');
   let g = $state({name: '', soul_md: '', system_prompt: '', model: '', tools: ''});
   let a = $state({name: '', soul_md: '', system_prompt: '', model: '', tools: '', scope: 'global'});
   const scopeLabel = s => (typeof s === 'string' ? s : s?.project ? `project ${shortId(s.project)}` : 'unknown');
   const toolsOf = text => text.split(',').map(x => x.trim()).filter(Boolean);
   const stats = $derived(usageStats(ui.usage));
+  const current = $derived(projectRows().rows.find(r => r.id === ui.project));
+  let relocate = $state('');
+  const relocateBad = $derived(directoryProblem(relocate));
   const lat = $derived(ui.health?.error ? 'bad' : level(ui.health?.ms, THRESHOLDS.latencyMs));
   const plain = typeof location !== 'undefined' && location.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
 
   async function loadAgents() {
     try {
-      const r = await api('/agents'); agents = r.agents; global = r.global; err = '';
+      const r = await api('/agents'); agents = r.agents; global = r.global; err = ''; refreshAgents();
       if (r.global) g = {name: r.global.name, soul_md: r.global.soul_md, system_prompt: r.global.system_prompt, model: r.global.model, tools: r.global.tool_allow.join(', ')};
     } catch (e) { err = e.message; }
   }
@@ -50,14 +56,14 @@
       {#each GROUPS as [name, items] (name)}
         <div class="group"><span class="eyebrow">{name}</span>
           {#each items as [id, label] (id)}
-            <button aria-current={section === id ? 'page' : undefined} onclick={() => (section = id)}>{label}{#if id === 'receipts' && ui.receipts.length}<span class="count">{ui.receipts.length}</span>{/if}</button>
+            <button aria-current={ui.cc === id ? 'page' : undefined} onclick={() => (ui.cc = id)}>{label}{#if id === 'receipts' && ui.receipts.length}<span class="count">{ui.receipts.length}</span>{/if}</button>
           {/each}
         </div>
       {/each}
     </nav>
 
     <div class="stack" id="cc-panel">
-    {#if section === 'health'}
+    {#if ui.cc === 'health'}
       <section class="panel" aria-labelledby="h-h">
         <header><h2 id="h-h">Controller health</h2>
           <span class="badge" data-tone={lat}><span class="shape" aria-hidden="true"></span>{ui.health?.error ? 'unreachable' : ui.health ? ui.health.status : 'checking'}</span></header>
@@ -74,7 +80,7 @@
         </div>
       </section>
 
-    {:else if section === 'security'}
+    {:else if ui.cc === 'security'}
       <section class="panel" aria-labelledby="s1-h">
         <header><h2 id="s1-h">Connection and trust</h2>
           <span class="badge" data-tone={ui.health?.error ? 'bad' : ui.health ? 'ok' : 'unknown'}><span class="shape" aria-hidden="true"></span>{ui.health?.error ? 'controller unreachable' : ui.health ? 'controller connected' : 'checking'}</span></header>
@@ -101,14 +107,38 @@
         </div>
       </section>
 
-    {:else if section === 'receipts'}
+    {:else if ui.cc === 'receipts'}
       <section class="panel" aria-labelledby="r-h">
         <header><h2 id="r-h">Action receipts {#if ui.receipts.length}<span class="count">{ui.receipts.length}</span>{/if}</h2></header>
         <div class="body flush"><div style="padding: var(--s-3) var(--s-4)"><p class="hint">Each row is an action this browser tab sent, with the controller's answer. Receipts live in memory and clear on reload. The controller's own event log is authoritative.</p></div>
           <Receipts limit={50} /></div>
       </section>
 
-    {:else if section === 'project'}
+    {:else if ui.cc === 'location'}
+      <section class="panel" aria-labelledby="pl-h">
+        <header><h2 id="pl-h">Project location</h2>{#if ui.project}<span class="faint small">{projectLabel(ui.project)}</span>{/if}</header>
+        <div class="body">
+          {#if !ui.project}<p class="hint">Open a project to read its location.</p>
+          {:else}
+            {#if ui.projectsError}<p class="note warn" role="status">The project list could not be refreshed ({ui.projectsError}). The location below is the last list received.</p>{/if}
+            <ProjectLocation project={current} />
+            <p class="hint">Read from <code>GET /api/projects</code>. The directory is a path on the controller host, and it is shown in full here.</p>
+            <form class="form narrow" onsubmit={async e => { e.preventDefault(); if (await locateProject(ui.project, relocate, projectLabel(ui.project))) relocate = ''; }}>
+              <label class="field"><span>{current?.directory ? 'Replace the enrolled checkout' : 'Enroll an existing checkout'} (directory on the controller host)</span>
+                <input bind:value={relocate} autocomplete="off" spellcheck="false" placeholder="/path/to/checkout" aria-invalid={relocateBad ? 'true' : undefined} aria-describedby="reloc-h"></label>
+              <p id="reloc-h" class="hint" class:bad-t={relocateBad}>{relocateBad || 'The controller checks that it is a Git checkout and reads the branch. A rejected path shows the controller error and changes nothing.'}</p>
+              <div><button class="btn primary" disabled={ui.busy || !relocate.trim() || !!relocateBad}>Enroll checkout</button></div>
+            </form>
+          {/if}
+        </div>
+      </section>
+      <section class="panel" aria-labelledby="pe-h">
+        <header><h2 id="pe-h">Create, enroll or clone a project</h2></header>
+        <div class="body"><ProjectEnroll wide /></div>
+      </section>
+      <SshNote />
+
+    {:else if ui.cc === 'project'}
       <section class="panel" aria-labelledby="p-h">
         <header><h2 id="p-h">Publication policy</h2></header>
         <div class="body">
@@ -121,7 +151,7 @@
         </div>
       </section>
 
-    {:else if section === 'agents'}
+    {:else if ui.cc === 'agents'}
       {#if err}<p class="note bad" role="alert">{err}</p>{/if}
       <p class="note info">A SOUL.md and a system prompt shape identity. They do not grant permissions: the tool allowlist is enforced by the controller.</p>
       <section class="panel" aria-labelledby="ao-h">
@@ -159,10 +189,10 @@
         </form>
       </section>
 
-    {:else if section === 'extensions'}
+    {:else if ui.cc === 'extensions'}
       <ExtensionsView />
 
-    {:else if section === 'usage'}
+    {:else if ui.cc === 'usage'}
       <section class="panel" aria-labelledby="u-h">
         <header><h2 id="u-h">Usage, all sessions</h2><a class="btn small" href="/api/usage/export" target="_blank" rel="noopener">Open raw usage export (JSON)</a></header>
         <div class="body">

@@ -272,6 +272,30 @@ impl Board {
         .map_err(|_| BoardError::NotFound(id.to_string()))
     }
 
+    /// Remove a project that was created but never enrolled successfully.
+    /// Used to roll back a failed clone; only empty projects are eligible.
+    pub fn delete_project(&self, id: &str) -> Result<(), BoardError> {
+        let conn = self.lock()?;
+        let cards: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cards WHERE project_id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .map_err(|e| BoardError::Io(e.to_string()))?;
+        if cards > 0 {
+            return Err(BoardError::InvalidTransition {
+                from: CardStatus::Draft,
+                to: CardStatus::Canceled,
+            });
+        }
+        conn.execute("DELETE FROM events WHERE card_id = ?1", params![id])
+            .map_err(|e| BoardError::Io(e.to_string()))?;
+        conn.execute("DELETE FROM projects WHERE id = ?1", params![id])
+            .map_err(|e| BoardError::Io(e.to_string()))?;
+        Ok(())
+    }
+
     /// Associate a project with a working directory and optional SSH remote.
     pub fn set_project_location(
         &self,

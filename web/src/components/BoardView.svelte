@@ -1,9 +1,11 @@
 <script>
   import StatusMark from './StatusMark.svelte';
   import FilterBar from './FilterBar.svelte';
-  import {ui, cards, createCard, selectCard} from '../lib/store.svelte.js';
-  import {STATUSES, STATUS_HELP, filterCards, queueRows, relTime} from '../lib/format.js';
-  let title = $state(''), body = $state(''), priority = $state(0), deps = $state(''), open = $state(false);
+  import Combo from './Combo.svelte';
+  import {ui, cards, cardChoices, createCard, selectCard} from '../lib/store.svelte.js';
+  import {STATUSES, STATUS_HELP, filterCards, queueRows, relTime, cardOptions} from '../lib/format.js';
+  let title = $state(''), body = $state(''), priority = $state(0), deps = $state([]), open = $state(false), jump = $state('');
+  const choices = $derived(cardOptions(cardChoices()));
   const all = $derived(cards());
   const byId = $derived(new Map(all.map(c => [c.id, c])));
   const shown = $derived(filterCards(all, ui.filters, ui.meta));
@@ -13,8 +15,8 @@
   const sections = $derived(ui.grouped ? groups.map(g => ({key: g.status, status: g.status, rows: g.rows})) : [{key: 'flat', status: '', rows: flat}]);
   async function submit(e) {
     e.preventDefault();
-    const ok = await createCard({title, body, priority, dependencies: deps.split(',').map(x => x.trim()).filter(Boolean)});
-    if (ok) { title = body = deps = ''; priority = 0; open = false; }
+    const ok = await createCard({title, body, priority, dependencies: [...deps]});
+    if (ok) { title = body = ''; deps = []; priority = 0; open = false; }
   }
   function nav(e) {
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
@@ -40,7 +42,7 @@
         <label class="field"><span>Description</span><textarea rows="3" bind:value={body}></textarea></label>
         <div class="split">
           <label class="field"><span>Priority</span><input required type="number" step="1" min="-2147483648" max="2147483647" bind:value={priority}></label>
-          <label class="field"><span>Dependency IDs (comma-separated)</span><input bind:value={deps} spellcheck="false"></label>
+          <Combo multiple label="Depends on (cards in this project)" bind:values={deps} options={choices} loading={ui.cardList === null && !ui.cardsError} error={ui.cardsError} empty="This project has no cards yet, so there is nothing to depend on." placeholder="Search cards by title or id" />
         </div>
         <div><button class="btn primary" disabled={ui.busy || !title.trim()}>Create card</button></div>
       </form>
@@ -49,7 +51,8 @@
 
   <section class="panel" aria-labelledby="board-h">
     <header><h2 id="board-h">Cards {#if ui.board}<span class="count">{shown.length}</span>{/if}</h2>
-      <span class="faint small hide-s">Select a row to open the inspector. Arrow keys move between rows.</span></header>
+      <div class="jump"><Combo label="Open a card" hideLabel bind:value={jump} options={choices} loading={ui.cardList === null && !ui.cardsError} error={ui.cardsError}
+        empty="This project has no cards yet." placeholder="Open a card: search by title or id" onchange={id => { if (id) { selectCard(id); jump = ''; } }} /></div></header>
     <FilterBar showGroup shown={shown.length} />
     <div class="body flush">
       {#if !ui.board}<p class="hint" style="padding: var(--s-4)">Loading board...</p>

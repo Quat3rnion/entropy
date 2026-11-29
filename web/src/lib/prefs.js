@@ -54,11 +54,12 @@ export function remember(recents, id, name = '') {
 export function projectList(fetched, recents) {
   if (Array.isArray(fetched)) {
     const rows = fetched.filter(p => p && typeof p.id === 'string' && p.id)
-      .map(p => ({id: p.id, name: typeof p.name === 'string' ? p.name : '', created_at: p.created_at ?? ''}));
+      .map(p => ({id: p.id, name: typeof p.name === 'string' ? p.name : '', created_at: p.created_at ?? '',
+        directory: str(p.directory, null), git_url: str(p.git_url, null), default_branch: str(p.default_branch, null)}));
     rows.sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)) || a.name.localeCompare(b.name));
     return {source: 'controller', rows};
   }
-  return {source: 'browser', rows: recents.map(r => ({id: r.id, name: r.name, created_at: ''}))};
+  return {source: 'browser', rows: recents.map(r => ({id: r.id, name: r.name, created_at: '', directory: null, git_url: null, default_branch: null}))};
 }
 
 // Best known display name for an id: controller name, else remembered name, else ''.

@@ -381,3 +381,45 @@ details.disclosure.flat > summary { padding-left: 14px; }
 .live:empty { margin-bottom: calc(var(--s-4) * -1); }
 .rail-item code { flex: none; white-space: nowrap; }
 .rail-item > .faint { flex: none; white-space: nowrap; }
+
+/* Project enrollment */
+.enroll { display: grid; gap: var(--s-3); padding: var(--s-2) 0; min-width: 0; }
+.enroll form { display: grid; gap: var(--s-2); margin: 0; }
+.enroll .seg { width: 100%; } .enroll .seg > button { flex: 1 1 auto; justify-content: center; padding: 0 var(--s-2); }
+.enroll .note { font-size: var(--fs-xs); }
+.enroll .hint { font-size: var(--fs-xs); }
+.kv.loc.short { grid-template-columns: max-content minmax(0, 1fr); gap: 2px var(--s-3); font-size: var(--fs-xs); }
+.kv.loc code { white-space: normal; overflow-wrap: anywhere; }
+.rail .kv.loc { margin: 0; }
+
+/* Searchable select (Combo.svelte) */
+.combo { position: relative; display: flex; flex-direction: column; gap: var(--s-1); min-width: 0; }
+.combo > label.field > span { font-size: var(--fs-sm); font-weight: 500; color: var(--text-2); }
+.combo > label.field { margin: 0; }
+.combo-box { position: relative; min-width: 0; }
+.combo-box input { padding-right: 28px; text-overflow: ellipsis; }
+.combo-box .caret { position: absolute; right: 12px; top: 50%; width: 6px; height: 6px; margin-top: -5px; border-right: 1.6px solid var(--text-2); border-bottom: 1.6px solid var(--text-2); transform: rotate(45deg); pointer-events: none; }
+.combo-box .clear { position: absolute; right: 24px; top: 50%; transform: translateY(-50%); min-width: 22px; min-height: 22px; border: 0; background: transparent; color: var(--text-2); cursor: pointer; border-radius: var(--r-sm); }
+.combo-list { position: absolute; z-index: 60; left: 0; right: 0; top: 100%; margin: 4px 0 0; padding: var(--s-1); list-style: none; max-height: 260px; overflow: auto; background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--r-md); }
+.combo.sheet:not(.in-rail) .combo-list { min-width: 18rem; }
+.combo-list li { display: flex; flex-direction: column; padding: 6px var(--s-3); border-radius: var(--r-sm); cursor: pointer; min-width: 0; }
+.combo-list li.on { background: var(--accent-soft); }
+.combo-list li.sel { box-shadow: inset 3px 0 0 var(--accent); }
+.combo-list li.none { color: var(--text-2); cursor: default; white-space: normal; }
+.combo-list .o-s { font-size: var(--fs-xs); color: var(--muted); }
+.chips-sel { display: flex; flex-wrap: wrap; gap: var(--s-1); margin: 0; padding: 0; }
+.chip-sel { display: inline-flex; align-items: center; gap: var(--s-1); max-width: 100%; padding: 0 0 0 var(--s-2); border: 1px solid var(--accent); border-radius: var(--r-pill); background: var(--accent-soft); font-size: var(--fs-xs); }
+.chip-sel .x { min-width: 22px; min-height: 22px; border: 0; background: transparent; color: var(--text-2); cursor: pointer; border-radius: var(--r-pill); }
+.chip-sel .x:hover { color: var(--bad); }
+.topbar .combo { min-width: 150px; }
+.topbar .combo-box input { font-weight: 600; min-height: 32px; }
+@media (min-width: 761px) { .topbar .combo { width: 190px; } }
+@media (min-width: 761px) and (max-width: 1500px) { .brand .muted { display: none; } }
+@media (max-width: 760px) {
+  .combo.sheet .combo-list { position: fixed; left: var(--s-3); right: var(--s-3); top: var(--chrome-h); min-width: 0 !important; max-height: 50vh; }
+  .topbar .combo { flex: 1 1 90px; min-width: 0; }
+  .topbar .picker { flex: 1 1 90px; min-width: 0; }
+}
+.jump { width: min(100%, 320px); }
+.jump .combo-list { left: auto; right: 0; min-width: min(20rem, 100%); }
+.sess-pick { width: min(100%, 560px); }

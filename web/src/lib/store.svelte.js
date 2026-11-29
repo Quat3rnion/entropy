@@ -9,11 +9,12 @@ if (urlProject) initial.project = urlProject.trim();
 
 export const ui = $state({
   ...initial,
-  rail: false, palette: false,
+  rail: false, palette: false, cc: 'health',
   selected: '', tab: 'overview',
   board: null, settings: null, boardErrors: [], meta: {}, detail: null, loadedAt: 0,
   sessions: null, sessionsError: '', session: '',
   projects: null, projectsError: '',
+  cardList: null, cardsError: '', agents: null, agentsGlobal: null, agentsError: '',
   health: null, usage: null, usageError: '', runs: null, now: Date.now(),
   receipts: [], lastTick: null,
   busy: false, notice: '', failure: ''
@@ -38,7 +39,9 @@ let boardToken = 0, detailToken = 0;
 const ACTIVE = new Set(['ready', 'running', 'paused', 'blocked', 'review']);
 const META_CAP = 60;
 
+// Card options come from GET /api/projects/:id/cards. The board payload is the fallback for display only.
 export const cards = () => ui.board?.cards ?? [];
+export const cardChoices = () => ui.cardList ?? [];
 export const projectRows = () => prefs.projectList(ui.projects, ui.recents);
 export const projectLabel = id => prefs.projectName(id, ui.projects, ui.recents) || shortId(id);
 
@@ -60,7 +63,21 @@ export async function refreshBoard() {
   const next = await readAll({board: `/board?project=${enc(project)}`, settings: `/projects/${enc(project)}/settings`});
   if (token !== boardToken || project !== ui.project) return;
   ui.board = next.board; ui.settings = next.settings; ui.boardErrors = next.errors; ui.loadedAt = Date.now();
-  refreshMeta(project);
+  refreshMeta(project); refreshCardList();
+}
+
+export async function refreshCardList() {
+  const project = ui.project;
+  if (!project) { ui.cardList = null; ui.cardsError = ''; return; }
+  try {
+    const list = await api(`/projects/${enc(project)}/cards`);
+    if (project === ui.project) { ui.cardList = list; ui.cardsError = ''; }
+  } catch (e) { if (project === ui.project) ui.cardsError = e.message; }
+}
+
+export async function refreshAgents() {
+  try { const r = await api('/agents'); ui.agents = r.agents ?? []; ui.agentsGlobal = r.global ?? null; ui.agentsError = ''; }
+  catch (e) { ui.agentsError = e.message; }
 }
 
 // Owner and attempt counts are not in the board payload. Read them per card,
@@ -110,7 +127,7 @@ export function openProject(id, name = '') {
   const changed = id !== ui.project;
   ui.project = id; ui.recents = prefs.remember(ui.recents, id, name);
   if (changed) {
-    boardToken++; ui.board = null; ui.settings = null; ui.meta = {}; ui.boardErrors = [];
+    boardToken++; ui.board = null; ui.settings = null; ui.meta = {}; ui.boardErrors = []; ui.cardList = null; ui.cardsError = '';
     selectCard(''); ui.sessions = null; ui.session = '';
     refreshSessions();
     ui.notice = ui.failure = '';
@@ -120,7 +137,7 @@ export function openProject(id, name = '') {
 }
 
 export function closeProject() {
-  ui.project = ''; ui.board = null; ui.settings = null; ui.meta = {}; selectCard(''); rememberUrl();
+  ui.project = ''; ui.board = null; ui.settings = null; ui.meta = {}; ui.cardList = null; ui.cardsError = ''; selectCard(''); rememberUrl();
 }
 
 export async function submit(fn, okMessage = '', target = '') {
@@ -143,6 +160,56 @@ export const createProject = name => submit(async () => {
   openProject(p.id, p.name);
   await refreshProjects();
 }, 'Project created.');
+
+// Clone runs Git on the controller host and can be slow, so allow a longer timeout.
+export async function cloneProject(name, gitUrl) {
+  if (ui.busy) return false;
+  const known = new Set((ui.projects ?? []).map(p => p.id)), label = name.trim();
+  ui.busy = true; ui.failure = ''; ui.notice = '';
+  try {
+    const p = await post('/projects/clone', {name: label, git_url: gitUrl.trim()}, 180000);
+    await refreshProjects(); openProject(p.id, p.name);
+    ui.notice = `Cloned ${p.git_url ?? 'remote'} into project ${p.name}.`;
+    ui.receipts = pushReceipt(ui.receipts, makeReceipt(true, ui.notice, label));
+    return true;
+  } catch (e) {
+    // The controller creates the project record before it runs Git. Read the list again and
+    // say so if an empty record was left behind, so the operator is not surprised later.
+    await refreshProjects();
+    const left = (ui.projects ?? []).filter(p => !known.has(p.id) && !p.directory);
+    ui.failure = e.message + (left.length ? ` The controller kept an empty project record from this attempt: ${left.map(p => `${p.name} (${shortId(p.id)})`).join(', ')}. It has no directory.` : '');
+    ui.receipts = pushReceipt(ui.receipts, makeReceipt(false, ui.failure, label));
+    return false;
+  } finally { ui.busy = false; }
+}
+
+// Associate an existing checkout with a project the controller already has.
+export const locateProject = (id, directory, label = '') => submit(async () => {
+  const p = await post(`/projects/${enc(id)}/location`, {directory: directory.trim()});
+  await refreshProjects();
+  return p;
+}, p => `Enrolled ${p.directory ?? directory.trim()}${p.default_branch ? ` on branch ${p.default_branch}` : ''}.`, label || shortId(id));
+
+// Create a project, then enroll a checkout. Two controller calls; if the second fails the
+// project exists without a location and the error says so.
+export async function createAndLocate(name, directory) {
+  if (ui.busy) return false;
+  ui.busy = true; ui.failure = ''; ui.notice = '';
+  let created = null;
+  try {
+    created = await post('/projects', {name: name.trim()});
+    const p = await post(`/projects/${enc(created.id)}/location`, {directory: directory.trim()});
+    await refreshProjects(); openProject(p.id, p.name);
+    ui.notice = `Created ${p.name} and enrolled ${p.directory ?? directory.trim()}${p.default_branch ? ` on branch ${p.default_branch}` : ''}.`;
+    ui.receipts = pushReceipt(ui.receipts, makeReceipt(true, ui.notice, name.trim()));
+    return true;
+  } catch (e) {
+    ui.failure = created ? `Project ${created.name} (${shortId(created.id)}) was created, but enrolling the directory failed: ${e.message}` : e.message;
+    ui.receipts = pushReceipt(ui.receipts, makeReceipt(false, ui.failure, name.trim()));
+    if (created) await refreshProjects();
+    return false;
+  } finally { ui.busy = false; }
+}
 
 export const createCard = fields => submit(async () => {
   const r = await post(`/projects/${enc(ui.project)}/cards`, {
@@ -192,13 +259,13 @@ let timer, clockTimer;
 export function startPolling() {
   stopPolling();
   const loop = async () => {
-    if (!document.hidden && !ui.busy) await Promise.all([refreshHealth(), refreshBoard(), refreshDetail(), refreshSessions(), refreshProjects(), refreshUsage(), refreshRuns()]);
+    if (!document.hidden && !ui.busy) await Promise.all([refreshHealth(), refreshBoard(), refreshDetail(), refreshSessions(), refreshProjects(), refreshUsage(), refreshRuns(), refreshAgents()]);
     timer = setTimeout(loop, 5000);
   };
   timer = setTimeout(loop, 5000);
   clockTimer = setInterval(() => { ui.now = Date.now(); }, 2000);
   if (ui.project) refreshBoard();
-  refreshHealth(); refreshSessions(); refreshProjects(); refreshUsage(); refreshRuns();
+  refreshHealth(); refreshSessions(); refreshProjects(); refreshUsage(); refreshRuns(); refreshAgents();
   return stopPolling;
 }
 export function stopPolling() { clearTimeout(timer); clearInterval(clockTimer); }

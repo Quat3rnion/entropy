@@ -127,6 +127,7 @@ pub fn clone(board: &Board, name: &str, url: &str) -> Result<Project, GitProject
     let target = root.to_string_lossy().to_string();
     if let Err(err) = run_git(&["clone", "--depth", "1", url, &target], None) {
         let _ = std::fs::remove_dir_all(&root);
+        let _ = board.delete_project(&project.id);
         return Err(err);
     }
     let branch = default_branch(&root);
