@@ -1,0 +1,20 @@
+$ TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-m20-permissions-target cargo test -p harness --test m20_permissions -- --nocapture
+
+    Updating crates.io index
+     Locking 1 package to highest compatible version
+      Adding base64 v0.23.1
+   Compiling base64 v0.23.1
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.13s
+     Running tests/m20_permissions.rs (/arboretum/entropy-m20-permissions-target/debug/deps/m20_permissions-5646e1fbd2f9cb35)
+
+running 7 tests
+test most_specific_rule_wins_or_default_applies ... ok
+test stores_policy_per_agent_and_denies_when_unset ... ok
+test pending_lists_only_unresolved_requests_for_the_selected_agent ... ok
+test decisions_are_cached_only_for_the_exact_finalized_call ... ok
+test requests_are_deduplicated_and_only_pending_requests_can_change ... ok
+test concurrent_connections_share_one_request_and_one_final_decision ... ok
+test policies_and_approval_records_survive_reopen ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s

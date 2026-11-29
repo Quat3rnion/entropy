@@ -18,15 +18,20 @@ use crate::knowledge::KnowledgeStore;
 use crate::lifecycle::{Lifecycle, RunState, TerminalKind};
 use crate::messaging::Messaging;
 use crate::notifications::{NotificationKind, NotificationStore};
+use crate::orchestrator::{self, OrchestratorAction};
 use crate::otlp::OtlpExporter;
 use crate::overrides::OverrideStore;
 use crate::provider_config::ProviderStore;
 use crate::scheduler::ScheduleStore;
+use crate::secret_store::SecretStore;
 use crate::sections::SectionStore;
 use crate::sessions::SessionRegistry;
+use crate::tool_permissions::PermissionStore;
+use crate::tools::{ToolContext, ToolEgress, ToolRegistry};
 use crate::traces::TraceStore;
 use crate::types::{scratch_root, Revision};
 use crate::usage::UsageLedger;
+use crate::workspace::Workspace;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -57,10 +62,12 @@ pub struct Controller {
     pub explorer: FileExplorer,
     pub sections: Arc<SectionStore>,
     pub providers: Arc<ProviderStore>,
+    pub secrets: Arc<SecretStore>,
     pub extensions: Arc<ExtensionManager>,
     pub auth: Arc<AuthStore>,
     pub boards: Arc<BoardRegistry>,
     pub schedules: Arc<ScheduleStore>,
+    pub permissions: Arc<PermissionStore>,
     pub otlp: Option<OtlpExporter>,
     pub dir: PathBuf,
 }
@@ -71,6 +78,7 @@ impl Controller {
     pub fn open(dir: &Path, capacity: usize) -> Result<Self, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let board = Arc::new(Board::open(&dir.join("board.db")).map_err(|e| e.to_string())?);
+        let secrets = Arc::new(SecretStore::open(dir).map_err(|e| e.to_string())?);
         Ok(Self {
             dispatcher: Dispatcher::new(board.clone(), capacity),
             journal: Journal::open(&dir.join("journal.db")).map_err(|e| e.to_string())?,
@@ -107,8 +115,11 @@ impl Controller {
                 SectionStore::open(&dir.join("sections.db")).map_err(|e| e.to_string())?,
             ),
             providers: Arc::new(
-                ProviderStore::open(&dir.join("providers.db")).map_err(|e| e.to_string())?,
+                ProviderStore::open(&dir.join("providers.db"))
+                    .map_err(|e| e.to_string())?
+                    .with_secrets(secrets.clone()),
             ),
+            secrets,
             extensions: Arc::new(
                 ExtensionManager::open(&dir.join("extensions.db")).map_err(|e| e.to_string())?,
             ),
@@ -116,6 +127,9 @@ impl Controller {
             boards: Arc::new(BoardRegistry::open(&dir).map_err(|e| e.to_string())?),
             schedules: Arc::new(
                 ScheduleStore::open(&dir.join("schedules.db")).map_err(|e| e.to_string())?,
+            ),
+            permissions: Arc::new(
+                PermissionStore::open(&dir.join("permissions.db")).map_err(|e| e.to_string())?,
             ),
             otlp: std::env::var("ENTROPY_OTLP_ENDPOINT")
                 .ok()
@@ -213,6 +227,119 @@ impl Controller {
             waiting,
             reconciled,
         })
+    }
+
+    /// Prepare and apply operator chat intents for a project. Runtime data is
+    /// read from the controller; preparation never fabricates a result.
+    pub fn chat(
+        &self,
+        project_id: &str,
+        session_id: Option<&str>,
+        input: &str,
+    ) -> Result<orchestrator::ChatResponse, String> {
+        let mut skills: Vec<String> = self
+            .extensions
+            .list(
+                Some(project_id),
+                Some(crate::extension_catalog::ExtensionKind::Skill),
+            )
+            .unwrap_or_default()
+            .into_iter()
+            .map(|record| record.name)
+            .collect();
+        skills.push("orchestrator".to_string());
+        let tools = ToolRegistry::builtins()
+            .names()
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let mut response = orchestrator::prepare(input, &skills, &tools);
+
+        if let Some(id) = session_id {
+            let _ = self.sessions.append(id, "user", input);
+            let _ = self.sessions.append(id, "assistant", &response.text);
+        }
+        for action in &response.actions {
+            match action {
+                OrchestratorAction::SetGoal(goal) => {
+                    if let Some(id) = session_id {
+                        let _ = self.sessions.append(id, "system", &format!("goal: {goal}"));
+                    }
+                }
+                OrchestratorAction::Dispatch => {
+                    let _ = self.tick(project_id);
+                }
+                OrchestratorAction::Pause => {
+                    if let Some(id) = session_id {
+                        let _ = self
+                            .sessions
+                            .set_status(id, crate::sessions::SessionStatus::Waiting);
+                    }
+                }
+                OrchestratorAction::Cancel => {
+                    if let Some(id) = session_id {
+                        let _ = self
+                            .sessions
+                            .set_status(id, crate::sessions::SessionStatus::Stopped);
+                    }
+                }
+                OrchestratorAction::ReadyCard(card) => {
+                    let _ = self.board.ready(card);
+                }
+                OrchestratorAction::CreateCard {
+                    title,
+                    body,
+                    priority,
+                } => {
+                    let _ = self
+                        .board
+                        .create_card(project_id, title, body, *priority, &[]);
+                }
+                OrchestratorAction::RunTool { name, arguments } => {
+                    let project = self.board.project(project_id).ok();
+                    let root = project
+                        .and_then(|p| p.directory)
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| scratch_root().join("chat"));
+                    let workspace = Workspace::new(root);
+                    let ctx = ToolContext {
+                        root: workspace.root.clone(),
+                        workspace: Arc::new(workspace),
+                        card_id: session_id.unwrap_or("chat").to_string(),
+                        owner: "orchestrator".to_string(),
+                        board: Some(self.board.clone()),
+                        journal: Some(Arc::new(
+                            Journal::open(&self.dir.join("journal.db")).unwrap_or_else(|_| {
+                                Journal::open(std::path::Path::new(":memory:"))
+                                    .expect("in-memory journal")
+                            }),
+                        )),
+                    };
+                    let egress = ToolEgress {
+                        policy: crate::tools::NetworkPolicy::Online,
+                    };
+                    match ToolRegistry::builtins().call(name, arguments, &ctx, &egress) {
+                        Ok(result) => response.text.push_str(&format!(
+                            "\n{name}: {} bytes of output",
+                            result.output.len()
+                        )),
+                        Err(err) => response.text.push_str(&format!("\n{name}: {err}")),
+                    }
+                }
+                OrchestratorAction::AskApproval { id } => {
+                    response.text.push_str(&format!(
+                        "\nApproval request {id} is pending operator decision"
+                    ));
+                }
+                OrchestratorAction::UnknownCommand(command) => {
+                    response
+                        .text
+                        .push_str(&format!("\nCommand {command} was not executed"));
+                }
+                OrchestratorAction::None => {}
+            }
+        }
+        Ok(response)
     }
 
     /// Signal liveness for a dispatched worker run.

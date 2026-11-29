@@ -1,0 +1,53 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+error[E0599]: no variant, associated function, or constant named `Paused` found for enum `SessionStatus` in the current scope
+   --> crates/harness/src/controller.rs:276:77
+    |
+276 | ...                   .set_status(id, crate::sessions::SessionStatus::Paused);
+    |                                                                       ^^^^^^ variant, associated function, or constant not found in `SessionStatus`
+    |
+   ::: crates/harness/src/sessions.rs:17:1
+    |
+ 17 | pub enum SessionStatus {
+    | ---------------------- variant, associated function, or constant `Paused` not found for this enum
+
+error[E0599]: no method named `clone` found for struct `Journal` in the current scope
+   --> crates/harness/src/controller.rs:311:52
+    |
+311 |                         journal: Some(self.journal.clone()),
+    |                                                    ^^^^^ method not found in `Journal`
+    |
+   ::: crates/harness/src/journal.rs:104:1
+    |
+104 | pub struct Journal {
+    | ------------------ method `clone` not found for this struct
+    |
+    = help: items from traits can only be used if the trait is implemented and in scope
+    = note: the following trait defines an item `clone`, perhaps you need to implement it:
+            candidate #1: `Clone`
+
+warning: unreachable pattern
+   --> crates/harness/src/server.rs:283:13
+    |
+259 |             ("GET", ["api", "permissions", agent]) => {
+    |             -------------------------------------- matches all the relevant values
+...
+283 |             ("GET", ["api", "permissions", "pending"]) => {
+    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no value can reach this
+    |
+    = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+
+warning: unreachable pattern
+   --> crates/harness/src/server.rs:745:13
+    |
+316 |             ("GET", ["api", "agents", "global"]) => match self.controller.agents.global_agents() {
+    |             ------------------------------------ matches all the relevant values
+...
+745 |             ("GET", ["api", "agents", "global"]) => match self.controller.agents.global() {
+    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no value can reach this
+
+For more information about this error, try `rustc --explain E0599`.
+warning: `harness` (lib test) generated 2 warnings
+error: could not compile `harness` (lib test) due to 2 previous errors; 2 warnings emitted
+warning: build failed, waiting for other jobs to finish...
+warning: `harness` (lib) generated 2 warnings (2 duplicates)
+error: could not compile `harness` (lib) due to 2 previous errors; 2 warnings emitted

@@ -1,0 +1,178 @@
+//! Encrypt inline credentials with an environment key or a private state file.
+//! Keep the state directory writable only by the controller and trusted operators.
+//! Anyone who can read both the key and the records can decrypt the credentials.
+
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+
+use aes_gcm::aead::{Aead, Generate, Nonce, Tag};
+use aes_gcm::{Aes256Gcm, Key, KeyInit};
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+const ALGORITHM: &str = "AES-256-GCM";
+const KEY_LEN: usize = 32;
+const KEY_MODE: u32 = 0o600;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct EncryptedSecret {
+    pub algorithm: String,
+    pub nonce: String,
+    pub ciphertext: String,
+}
+
+pub struct SecretStore {
+    cipher: Aes256Gcm,
+}
+
+impl SecretStore {
+    pub fn open(dir: &Path) -> Result<Self, String> {
+        let key = match std::env::var("ENTROPY_SECRET_KEY") {
+            Ok(value) => decode_env_key(&value)?,
+            Err(std::env::VarError::NotPresent) => {
+                open_key_file(dir).map_err(|err| format!("Cannot load secret.key: {err}"))?
+            }
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err("ENTROPY_SECRET_KEY must be hex or Base64".into());
+            }
+        };
+        Ok(Self {
+            cipher: Aes256Gcm::new(&key),
+        })
+    }
+
+    pub fn encrypt(&self, plaintext: &str) -> Result<EncryptedSecret, String> {
+        let nonce = Nonce::<Aes256Gcm>::try_generate()
+            .map_err(|_| "Cannot generate a random secret nonce")?;
+        let ciphertext = self
+            .cipher
+            .encrypt(&nonce, plaintext.as_bytes())
+            .map_err(|_| "Cannot encrypt secret")?;
+        Ok(EncryptedSecret {
+            algorithm: ALGORITHM.into(),
+            nonce: encode_hex(&nonce),
+            ciphertext: encode_hex(&ciphertext),
+        })
+    }
+
+    pub fn decrypt(&self, secret: &EncryptedSecret) -> Result<String, String> {
+        if secret.algorithm != ALGORITHM {
+            return Err("Unsupported secret encryption algorithm".into());
+        }
+        let nonce = decode_hex(&secret.nonce).ok_or("Secret nonce is not valid hex")?;
+        let nonce = <&Nonce<Aes256Gcm>>::try_from(nonce.as_slice())
+            .map_err(|_| "Secret nonce must be 12 bytes")?;
+        let ciphertext =
+            decode_hex(&secret.ciphertext).ok_or("Secret ciphertext is not valid hex")?;
+        if ciphertext.len() < Tag::<Aes256Gcm>::default().len() {
+            return Err("Secret ciphertext is too short for an authentication tag".into());
+        }
+        let plaintext = self
+            .cipher
+            .decrypt(nonce, ciphertext.as_slice())
+            .map_err(|_| "Secret authentication failed")?;
+        String::from_utf8(plaintext).map_err(|_| "Decrypted secret is not valid UTF-8".into())
+    }
+
+    pub fn redact(value: &str) -> String {
+        match value.char_indices().rev().nth(3) {
+            Some((index, _)) if index > 0 => format!("****{}", &value[index..]),
+            _ => "****".into(),
+        }
+    }
+}
+
+fn decode_env_key(value: &str) -> Result<Key<Aes256Gcm>, String> {
+    let bytes = match value.len() {
+        64 => decode_hex(value),
+        44 => STANDARD.decode(value).ok(),
+        43 => STANDARD_NO_PAD.decode(value).ok(),
+        _ => None,
+    };
+    bytes
+        .and_then(|bytes| Key::<Aes256Gcm>::try_from(bytes.as_slice()).ok())
+        .ok_or_else(|| "ENTROPY_SECRET_KEY must encode exactly 32 bytes as hex or Base64".into())
+}
+
+fn open_key_file(dir: &Path) -> io::Result<Key<Aes256Gcm>> {
+    let path = dir.join("secret.key");
+    let key = match read_key_file(&path) {
+        Ok(key) => key,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+            create_key_file(dir, &path)?;
+            read_key_file(&path)?
+        }
+        Err(err) => return Err(err),
+    };
+    // An opener that sees a just-published key must also wait for the directory sync.
+    File::open(dir)?.sync_all()?;
+    Ok(key)
+}
+
+fn read_key_file(path: &Path) -> io::Result<Key<Aes256Gcm>> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o777 != KEY_MODE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "secret.key must be a regular file with mode 0600",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(KEY_LEN + 1);
+    File::open(path)?
+        .take((KEY_LEN + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    Key::<Aes256Gcm>::try_from(bytes.as_slice())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "secret.key must be 32 bytes"))
+}
+
+fn create_key_file(dir: &Path, path: &Path) -> io::Result<()> {
+    let key = Key::<Aes256Gcm>::try_generate()
+        .map_err(|_| io::Error::other("Cannot generate a random encryption key"))?;
+    let staging = dir.join(format!(".secret.key.{}", Uuid::new_v4()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(KEY_MODE)
+        .open(&staging)?;
+    let result = (|| {
+        file.set_permissions(Permissions::from_mode(KEY_MODE))?;
+        file.write_all(&key)?;
+        file.sync_all()?;
+        // Publish a complete key without overwriting a concurrent opener's key.
+        match fs::hard_link(&staging, path) {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            other => other,
+        }
+    })();
+    let cleanup = fs::remove_file(staging);
+    result.and(cleanup)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8] = b"0123456789abcdef";
+    let mut value = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        value.push(char::from(HEX[usize::from(byte >> 4)]));
+        value.push(char::from(HEX[usize::from(byte & 0xf)]));
+    }
+    value
+}
+
+fn decode_hex(value: &str) -> Option<Vec<u8>> {
+    let pairs = value.as_bytes().chunks_exact(2);
+    if !pairs.remainder().is_empty() {
+        return None;
+    }
+    pairs
+        .map(|pair| {
+            let hi = char::from(pair[0]).to_digit(16)?;
+            let lo = char::from(pair[1]).to_digit(16)?;
+            Some(((hi << 4) | lo) as u8)
+        })
+        .collect()
+}

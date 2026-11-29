@@ -1,0 +1,24 @@
+Command:
+TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-m20-orchestrator-target cargo test -p harness --test m20_orchestrator -- --nocapture
+
+Exit status: 0
+
+Output:
+resource-queue: ticket build-9bf33f8b: granted, running
+   Compiling base64 v0.23.1
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.21s
+     Running tests/m20_orchestrator.rs (/arboretum/entropy-m20-orchestrator-target/debug/deps/m20_orchestrator-58701576c213b26e)
+
+running 9 tests
+test does_not_replace_a_malformed_tool_object_with_defaults ... ok
+test plain_text_is_echoed_without_actions ... ok
+test informational_commands_defer_to_the_controller_or_show_local_help ... ok
+test filters_multiple_skill_and_tool_references ... ok
+test prepares_slash_actions_without_claiming_execution ... ok
+test prepares_references_in_valid_slash_inputs ... ok
+test slash_errors_never_prepare_tool_calls ... ok
+test parses_each_tool_object_and_keeps_references_in_values_inert ... ok
+test serializes_actions_with_lowercase_tags ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

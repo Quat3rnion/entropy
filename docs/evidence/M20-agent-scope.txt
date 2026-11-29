@@ -1,0 +1,39 @@
+Command:
+TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-m20-agent-scope-target cargo test -p harness --test m20_agent_scope -- --nocapture
+
+Exit status: 0
+
+Output:
+resource-queue: ticket build-220c3b2e: granted, running
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.91s
+     Running tests/m20_agent_scope.rs (/arboretum/entropy-m20-agent-scope-target/debug/deps/m20_agent_scope-3bee2bd313e5c61e)
+
+running 6 tests
+test rejects_duplicate_global_registration_and_invalid_scopes ... ok
+test named_global_agent_is_inherited_by_two_projects ... ok
+test removes_only_the_requested_scope ... ok
+test project_overrides_replace_globals_without_crossing_projects ... ok
+test opens_a_legacy_database_without_losing_definitions ... ok
+test singleton_and_named_orchestrator_stay_separate_across_reopen ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+Compatibility check:
+TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-m20-agent-scope-target cargo test -p harness --test m9_agents -- --nocapture
+
+Exit status: 0
+
+Output:
+resource-queue: ticket build-49651379: granted, running
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.77s
+     Running tests/m9_agents.rs (/arboretum/entropy-m20-agent-scope-target/debug/deps/m9_agents-28db4d6893b62073)
+
+running 4 tests
+test rejects_blank_names_and_system_prompts ... ok
+test stores_distinct_named_identities_and_replaces_by_name ... ok
+test orchestrator_defaults_to_builtin_and_accepts_only_valid_global_overrides ... ok
+test preserves_named_and_orchestrator_definitions_across_reopen ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.64s

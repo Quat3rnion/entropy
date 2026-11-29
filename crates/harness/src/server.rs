@@ -250,6 +250,115 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            ("GET", ["api", "providers", "presets"]) => {
+                ok(json!(crate::provider_presets::presets()))
+            }
+            ("GET", ["api", "providers", "presets", "oauth"]) => {
+                ok(json!(crate::provider_presets::oauth_flows()))
+            }
+            ("GET", ["api", "permissions", "pending"]) => {
+                let agent = query_param(path, "agent");
+                match self.controller.permissions.pending(agent.as_deref()) {
+                    Ok(requests) => ok(json!(requests)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "permissions", agent]) => {
+                ok(json!(self.controller.permissions.get(agent)))
+            }
+            ("PUT", ["api", "permissions", agent]) => {
+                let set: crate::tool_permissions::PermissionSet = match serde_json::from_str(body) {
+                    Ok(set) => set,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self.controller.permissions.set(agent, &set) {
+                    Ok(()) => ok(json!(set)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "permissions", agent, "request"]) => {
+                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                match self.controller.permissions.request(
+                    agent,
+                    payload["tool"].as_str().unwrap_or(""),
+                    payload["arguments_hash"].as_str().unwrap_or(""),
+                ) {
+                    Ok(request) => (201, serde_json::to_string(&request).unwrap_or_default()),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "permissions", "approvals", id, "approve"]) => {
+                match self.controller.permissions.approve(id) {
+                    Ok(request) => ok(json!(request)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "permissions", "approvals", id, "deny"]) => {
+                match self.controller.permissions.deny(id) {
+                    Ok(request) => ok(json!(request)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "chat"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self.controller.chat(
+                    payload["project_id"].as_str().unwrap_or(""),
+                    payload["session_id"].as_str(),
+                    payload["input"].as_str().unwrap_or(""),
+                ) {
+                    Ok(response) => ok(json!(response)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "agents", "definitions", "global"]) => {
+                match self.controller.agents.global_agents() {
+                    Ok(agents) => ok(json!(agents)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "agents", "definitions", "global"]) => {
+                let definition: crate::agents::AgentDefinition = match serde_json::from_str(body) {
+                    Ok(definition) => definition,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self.controller.agents.upsert_global(&definition) {
+                    Ok(agent) => (201, serde_json::to_string(&agent).unwrap_or_default()),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "projects", project_id, "agents"]) => {
+                match self.controller.agents.list_for_project(project_id) {
+                    Ok(agents) => ok(json!(agents)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "projects", project_id, "agents"]) => {
+                let mut definition: crate::agents::AgentDefinition =
+                    match serde_json::from_str(body) {
+                        Ok(definition) => definition,
+                        Err(err) => return bad(&err.to_string()),
+                    };
+                definition.scope = crate::agents::AgentScope::Project(project_id.to_string());
+                match self.controller.agents.upsert(&definition) {
+                    Ok(agent) => (201, serde_json::to_string(&agent).unwrap_or_default()),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("DELETE", ["api", "agents", name]) => {
+                let scope = query_param(path, "scope").unwrap_or_else(|| "user".to_string());
+                let parsed = if scope == "global" {
+                    crate::agents::AgentScope::Global
+                } else {
+                    crate::agents::AgentScope::Project(scope)
+                };
+                match self.controller.agents.remove(name, parsed) {
+                    Ok(()) => ok(json!({"name": name, "deleted": true})),
+                    Err(err) => bad(&err),
+                }
+            }
             ("GET", ["api", "providers"]) => match self.controller.providers.list() {
                 Ok(providers) => ok(json!(providers)),
                 Err(err) => bad(&err.to_string()),
@@ -259,7 +368,8 @@ impl Api {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
                 };
-                let auth = match parse_auth_source(&payload["auth"]) {
+                let auth = match parse_auth_source(&payload["auth"], Some(&self.controller.secrets))
+                {
                     Ok(auth) => auth,
                     Err(err) => return bad(&err),
                 };
@@ -1324,7 +1434,10 @@ fn parse_compaction_method(value: &str) -> crate::compaction::Method {
     }
 }
 
-fn parse_auth_source(value: &Value) -> Result<crate::provider_config::AuthSource, String> {
+fn parse_auth_source(
+    value: &Value,
+    secrets: Option<&crate::secret_store::SecretStore>,
+) -> Result<crate::provider_config::AuthSource, String> {
     use crate::provider_config::AuthSource;
     match value["type"].as_str().unwrap_or("none") {
         "env" => {
@@ -1342,6 +1455,16 @@ fn parse_auth_source(value: &Value) -> Result<crate::provider_config::AuthSource
             } else {
                 Ok(AuthSource::File { path })
             }
+        }
+        "inline" => {
+            let store =
+                secrets.ok_or_else(|| "inline credential store is unavailable".to_string())?;
+            let value = value["value"].as_str().unwrap_or("");
+            if value.is_empty() {
+                return Err("inline credential value is required".to_string());
+            }
+            let secret = store.encrypt(value).map_err(|err| err.to_string())?;
+            Ok(AuthSource::Inline { secret })
         }
         _ => Ok(AuthSource::None),
     }

@@ -9,6 +9,7 @@ use crate::effect::{effect_key, EffectLedger, EffectStatus};
 use crate::lifecycle::{Lifecycle, TerminalKind};
 use crate::provider_config::{AuthStatus, ProviderKind, ProviderStore};
 use crate::sessions::{InjectionKind, SessionRegistry, SessionStatus};
+use crate::tool_permissions::{PermissionStore, ToolPermission};
 use crate::tools::{ToolContext, ToolEgress, ToolRegistry, ToolResult};
 use crate::traces::{TraceEvent, TraceOutcome, TraceStore};
 use crate::usage::{UsageLedger, UsageRecord, UsageSample};
@@ -242,6 +243,7 @@ pub struct RunOptions<'a> {
     pub run_id: Option<&'a str>,
     pub providers: Option<&'a ProviderStore>,
     pub provider_id: Option<&'a str>,
+    pub permissions: Option<&'a PermissionStore>,
 }
 
 impl Default for RunOptions<'_> {
@@ -257,6 +259,7 @@ impl Default for RunOptions<'_> {
             run_id: None,
             providers: None,
             provider_id: None,
+            permissions: None,
         }
     }
 }
@@ -473,6 +476,72 @@ impl AgentLoop {
                                         "tool {} is not allowed for agent {}",
                                         call.name, agent.name
                                     )));
+                                }
+                            }
+                            let arguments_hash =
+                                crate::types::revision_of(call.arguments.to_string().as_bytes());
+                            if let Some(store) = options.permissions {
+                                let rule = store.get(&agent_name).ok();
+                                let decision = rule
+                                    .as_ref()
+                                    .map(|set| set.evaluate(&call.name))
+                                    .unwrap_or(ToolPermission::Deny);
+                                match decision {
+                                    ToolPermission::Deny => {
+                                        return Err(AgentError::Tool(format!(
+                                            "tool {} is denied for agent {}",
+                                            call.name, agent_name
+                                        )))
+                                    }
+                                    ToolPermission::Ask => {
+                                        match store.decision(
+                                            &agent_name,
+                                            &call.name,
+                                            &arguments_hash,
+                                        ) {
+                                            Ok(Some(true)) => {}
+                                            Ok(Some(false)) => {
+                                                return Err(AgentError::Tool(format!(
+                                                    "tool {} was denied by the operator",
+                                                    call.name
+                                                )))
+                                            }
+                                            _ => {
+                                                let _ = store.request(
+                                                    &agent_name,
+                                                    &call.name,
+                                                    &arguments_hash,
+                                                );
+                                                emit_trace(
+                                                    options.traces,
+                                                    &trace_id,
+                                                    &attempt_id,
+                                                    &agent_name,
+                                                    "tool.awaiting_approval",
+                                                    &call.name,
+                                                    None,
+                                                );
+                                                let result = ToolResult {
+                                                    output: format!(
+                                                        "tool {} awaits operator approval",
+                                                        call.name
+                                                    ),
+                                                    log_handle: None,
+                                                    revision: None,
+                                                };
+                                                messages.push(ModelMessage::ToolResult {
+                                                    id: call.id,
+                                                    output: result.output.clone(),
+                                                });
+                                                steps.push(Step {
+                                                    tool: Some(call.name),
+                                                    result,
+                                                });
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    ToolPermission::Allow => {}
                                 }
                             }
                             emit_trace(

@@ -4,10 +4,12 @@
 //! host should read one (environment variable or file) and reports only
 //! presence, so secrets cannot leak through the API, logs or traces.
 
+use crate::secret_store::SecretStore;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::Mutex;
 use uuid::Uuid;
 
@@ -22,8 +24,17 @@ pub enum ProviderKind {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AuthSource {
     None,
-    Env { var: String },
-    File { path: String },
+    Env {
+        var: String,
+    },
+    File {
+        path: String,
+    },
+    /// Encrypted inline credential entered in the operator UI. The value is
+    /// never returned by any API response.
+    Inline {
+        secret: crate::secret_store::EncryptedSecret,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,9 +75,9 @@ impl fmt::Display for ProviderError {
 }
 impl std::error::Error for ProviderError {}
 
-#[derive(Debug)]
 pub struct ProviderStore {
     conn: Mutex<Connection>,
+    secrets: Option<Arc<SecretStore>>,
 }
 
 impl ProviderStore {
@@ -87,7 +98,14 @@ impl ProviderStore {
         .map_err(|e| ProviderError::Io(e.to_string()))?;
         Ok(Self {
             conn: Mutex::new(conn),
+            secrets: None,
         })
+    }
+
+    /// Attach the encrypted secret store used for inline credentials.
+    pub fn with_secrets(mut self, secrets: Arc<SecretStore>) -> Self {
+        self.secrets = Some(secrets);
+        self
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, ProviderError> {
@@ -113,6 +131,7 @@ impl ProviderStore {
             AuthSource::None => {}
             AuthSource::Env { var } if !var.trim().is_empty() && !var.contains('=') => {}
             AuthSource::File { path } if !path.trim().is_empty() => {}
+            AuthSource::Inline { secret } if secret.algorithm == "AES-256-GCM" => {}
             _ => {
                 return Err(ProviderError::Invalid(
                     "invalid authentication reference".to_string(),
@@ -235,6 +254,7 @@ impl ProviderStore {
                     source: format!("file:{path}"),
                 },
             },
+            AuthSource::Inline { .. } => AuthStatus::Present,
         })
     }
 
@@ -251,6 +271,15 @@ impl ProviderStore {
                 .ok()
                 .map(|value| Some(value.trim().to_string()))
                 .ok_or_else(|| ProviderError::Io(format!("cannot read auth file for {id}"))),
+            AuthSource::Inline { secret } => {
+                let store = self.secrets.as_ref().ok_or_else(|| {
+                    ProviderError::Io("inline credential store is not configured".to_string())
+                })?;
+                store
+                    .decrypt(&secret)
+                    .map(Some)
+                    .map_err(|err| ProviderError::Io(err))
+            }
         }
     }
 }

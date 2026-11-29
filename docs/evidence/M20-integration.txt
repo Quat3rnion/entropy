@@ -1,0 +1,16 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.57s
+     Running tests/m20_api.rs (/arboretum/entropy-m20-target/debug/deps/m20_api-a3c02dcd4d9628e6)
+
+running 1 test
+test inline_credentials_presets_permissions_chat_and_agent_scopes ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/m20_permission_loop.rs (/arboretum/entropy-m20-target/debug/deps/m20_permission_loop-acad0fc00d4de780)
+
+running 1 test
+test deny_blocks_and_ask_defers_a_tool ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

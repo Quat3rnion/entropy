@@ -1,7 +1,8 @@
 //! Agent identity storage. This registry does not store sessions or memory.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Params, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ pub enum AgentScope {
 /// Standing instructions and configuration for one agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentDefinition {
-    /// Unique, case-sensitive name in the registry.
+    /// Unique, case-sensitive name within its scope.
     pub name: String,
     /// Contents of the agent's SOUL.md. This text does not grant permissions.
     pub soul_md: String,
@@ -32,13 +33,15 @@ pub struct AgentDefinition {
     pub scope: AgentScope,
 }
 
-/// SQLite catalog for trusted callers. Lookups do not filter by scope.
+/// SQLite catalog for trusted callers. Scopes do not grant access.
 pub struct AgentRegistry {
     db: Connection,
 }
 
 // Valid names cannot be empty, so no named row can use this slot.
 const ORCHESTRATOR_SLOT: &str = "";
+// Project IDs cannot be blank, so this key identifies named global agents.
+const GLOBAL_SCOPE: &str = "";
 
 impl AgentRegistry {
     /// Open or create a durable catalog at `path`.
@@ -51,44 +54,152 @@ impl AgentRegistry {
         Self::init(Connection::open_in_memory().map_err(storage_error)?)
     }
 
-    fn init(db: Connection) -> Result<Self, String> {
+    fn init(mut db: Connection) -> Result<Self, String> {
         db.busy_timeout(Duration::from_secs(5))
             .map_err(storage_error)?;
-        db.execute_batch(
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
+        // Move legacy named rows to the scoped catalog. Leave the singleton
+        // in its original slot and require explicit registration to inherit.
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS agent_definitions (
                  slot TEXT PRIMARY KEY NOT NULL,
                  definition TEXT NOT NULL
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS scoped_agent_definitions (
+                 project_id TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 definition TEXT NOT NULL,
+                 inherited INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (project_id, name)
+             );
+             INSERT INTO scoped_agent_definitions (project_id, name, definition)
+                 SELECT COALESCE(json_extract(definition, '$.scope.project'), ''), slot, definition
+                 FROM agent_definitions WHERE slot != '';
+             DELETE FROM agent_definitions WHERE slot != '';",
         )
         .map_err(storage_error)?;
+        tx.commit().map_err(storage_error)?;
         Ok(Self { db })
     }
 
-    /// Save a named definition. Replaces the previous definition with that name.
+    /// Save a named definition. Replaces the previous definition in that scope.
+    /// Use `upsert_global` to register a new inheritable global definition.
     pub fn upsert(&self, def: &AgentDefinition) -> Result<(), String> {
-        self.save(&def.name, def)
+        let project_id = scope_key(&def.scope)?;
+        let definition = encode(def)?;
+        self.db
+            .execute(
+                "INSERT INTO scoped_agent_definitions (project_id, name, definition)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT (project_id, name) DO UPDATE SET definition = excluded.definition",
+                params![project_id, def.name, definition],
+            )
+            .map_err(storage_error)?;
+        Ok(())
     }
 
-    /// Find a named definition by its exact name, regardless of scope.
+    /// Find a named definition by exact name. If scopes share the name, return
+    /// the named global definition first, then the first project by ID.
     pub fn get(&self, name: &str) -> Result<Option<AgentDefinition>, String> {
-        if name == ORCHESTRATOR_SLOT {
-            return Ok(None);
-        }
-        self.load(name)
+        self.load(
+            "SELECT definition FROM scoped_agent_definitions
+             WHERE name = ?1 ORDER BY project_id LIMIT 1",
+            [name],
+        )
     }
 
     /// List named definitions from all scopes in name order. This list does not
     /// include the default orchestrator or its override.
     pub fn list(&self) -> Result<Vec<AgentDefinition>, String> {
-        let mut stmt = self
+        self.definitions(
+            "SELECT definition FROM scoped_agent_definitions ORDER BY name, project_id",
+            [],
+        )
+    }
+
+    /// Register an inheritable global definition. Rejects a duplicate
+    /// inheritable name and does not change the default orchestrator.
+    pub fn upsert_global(&self, definition: &AgentDefinition) -> Result<AgentDefinition, String> {
+        if definition.scope != AgentScope::Global {
+            return Err("An inheritable agent must have global scope.".into());
+        }
+        let encoded = encode(definition)?;
+        let changed = self
             .db
-            .prepare("SELECT definition FROM agent_definitions WHERE slot != ?1 ORDER BY slot")
+            .execute(
+                "INSERT INTO scoped_agent_definitions (project_id, name, definition, inherited)
+                 VALUES (?1, ?2, ?3, 1)
+                 ON CONFLICT (project_id, name) DO UPDATE
+                 SET definition = excluded.definition, inherited = 1
+                 WHERE inherited = 0",
+                params![GLOBAL_SCOPE, definition.name, encoded],
+            )
             .map_err(storage_error)?;
-        let rows = stmt
-            .query_map([ORCHESTRATOR_SLOT], |row| row.get::<_, String>(0))
+        if changed == 0 {
+            return Err(format!(
+                "Global agent '{}' already exists.",
+                definition.name
+            ));
+        }
+        Ok(definition.clone())
+    }
+
+    /// List inheritable global definitions in name order.
+    pub fn global_agents(&self) -> Result<Vec<AgentDefinition>, String> {
+        self.definitions(
+            "SELECT definition FROM scoped_agent_definitions
+             WHERE project_id = ?1 AND inherited = 1 ORDER BY name",
+            [GLOBAL_SCOPE],
+        )
+    }
+
+    /// List inheritable definitions first, with project overrides in place.
+    /// Append project-only definitions in name order.
+    pub fn list_for_project(&self, project_id: &str) -> Result<Vec<AgentDefinition>, String> {
+        validate_project_id(project_id)?;
+        let definitions = self.definitions(
+            "SELECT definition FROM scoped_agent_definitions
+             WHERE project_id = ?1 OR (project_id = ?2 AND inherited = 1)
+             ORDER BY project_id != ?2, name",
+            [project_id, GLOBAL_SCOPE],
+        )?;
+        let mut result = Vec::new();
+        let mut inherited = HashMap::new();
+        for definition in definitions {
+            if definition.scope == AgentScope::Global {
+                inherited.insert(definition.name.clone(), result.len());
+            } else if let Some(&index) = inherited.get(&definition.name) {
+                result[index] = definition;
+                continue;
+            }
+            result.push(definition);
+        }
+        Ok(result)
+    }
+
+    /// Find the project definition first, then the inheritable global
+    /// definition. This does not consult the default orchestrator.
+    pub fn resolve(&self, name: &str, project_id: &str) -> Result<Option<AgentDefinition>, String> {
+        validate_project_id(project_id)?;
+        self.load(
+            "SELECT definition FROM scoped_agent_definitions
+             WHERE name = ?1 AND (project_id = ?2 OR (project_id = ?3 AND inherited = 1))
+             ORDER BY project_id != ?2 LIMIT 1",
+            [name, project_id, GLOBAL_SCOPE],
+        )
+    }
+
+    /// Remove a named definition in this scope, if it exists.
+    pub fn remove(&self, name: &str, scope: AgentScope) -> Result<(), String> {
+        self.db
+            .execute(
+                "DELETE FROM scoped_agent_definitions WHERE project_id = ?1 AND name = ?2",
+                params![scope_key(&scope)?, name],
+            )
             .map_err(storage_error)?;
-        rows.map(|row| decode(&row.map_err(storage_error)?))
-            .collect()
+        Ok(())
     }
 
     /// Replace the default orchestrator. The definition must have global scope.
@@ -96,7 +207,15 @@ impl AgentRegistry {
         if def.scope != AgentScope::Global {
             return Err("The default orchestrator must have global scope.".into());
         }
-        self.save(ORCHESTRATOR_SLOT, def)
+        let definition = encode(def)?;
+        self.db
+            .execute(
+                "INSERT INTO agent_definitions (slot, definition) VALUES (?1, ?2)
+                 ON CONFLICT (slot) DO UPDATE SET definition = excluded.definition",
+                params![ORCHESTRATOR_SLOT, definition],
+            )
+            .map_err(storage_error)?;
+        Ok(())
     }
 
     /// Return the saved orchestrator or the built-in `orchestrator` identity.
@@ -104,7 +223,10 @@ impl AgentRegistry {
     /// no tools. Reading it does not save it to the catalog.
     pub fn global(&self) -> Result<AgentDefinition, String> {
         Ok(self
-            .load(ORCHESTRATOR_SLOT)?
+            .load(
+                "SELECT definition FROM agent_definitions WHERE slot = ?1",
+                [ORCHESTRATOR_SLOT],
+            )?
             .unwrap_or_else(|| AgentDefinition {
                 name: "orchestrator".into(),
                 soul_md: "# Orchestrator\n\
@@ -121,36 +243,50 @@ impl AgentRegistry {
             }))
     }
 
-    fn save(&self, slot: &str, def: &AgentDefinition) -> Result<(), String> {
-        if def.name.trim().is_empty() {
-            return Err("The agent name is required.".into());
-        }
-        if def.system_prompt.trim().is_empty() {
-            return Err("The agent system prompt is required.".into());
-        }
-        let definition = serde_json::to_string(def).map_err(|err| err.to_string())?;
-        self.db
-            .execute(
-                "INSERT INTO agent_definitions (slot, definition) VALUES (?1, ?2)
-                 ON CONFLICT (slot) DO UPDATE SET definition = excluded.definition",
-                params![slot, definition],
-            )
+    fn definitions(&self, sql: &str, params: impl Params) -> Result<Vec<AgentDefinition>, String> {
+        let mut stmt = self.db.prepare(sql).map_err(storage_error)?;
+        let rows = stmt
+            .query_map(params, |row| row.get::<_, String>(0))
             .map_err(storage_error)?;
-        Ok(())
+        rows.map(|row| decode(&row.map_err(storage_error)?))
+            .collect()
     }
 
-    fn load(&self, slot: &str) -> Result<Option<AgentDefinition>, String> {
+    fn load(&self, sql: &str, params: impl Params) -> Result<Option<AgentDefinition>, String> {
         let definition: Option<String> = self
             .db
-            .query_row(
-                "SELECT definition FROM agent_definitions WHERE slot = ?1",
-                [slot],
-                |row| row.get(0),
-            )
+            .query_row(sql, params, |row| row.get(0))
             .optional()
             .map_err(storage_error)?;
         definition.as_deref().map(decode).transpose()
     }
+}
+
+fn scope_key(scope: &AgentScope) -> Result<&str, String> {
+    match scope {
+        AgentScope::Global => Ok(GLOBAL_SCOPE),
+        AgentScope::Project(id) => {
+            validate_project_id(id)?;
+            Ok(id)
+        }
+    }
+}
+
+fn validate_project_id(id: &str) -> Result<(), String> {
+    if id.trim().is_empty() {
+        return Err("The project ID is required.".into());
+    }
+    Ok(())
+}
+
+fn encode(def: &AgentDefinition) -> Result<String, String> {
+    if def.name.trim().is_empty() {
+        return Err("The agent name is required.".into());
+    }
+    if def.system_prompt.trim().is_empty() {
+        return Err("The agent system prompt is required.".into());
+    }
+    serde_json::to_string(def).map_err(|err| err.to_string())
 }
 
 fn decode(definition: &str) -> Result<AgentDefinition, String> {

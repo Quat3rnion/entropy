@@ -1,0 +1,23 @@
+Command:
+TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-m20-presets-target cargo test -p harness --test m20_presets -- --nocapture
+
+Exit code: 0
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.65s
+     Running tests/m20_presets.rs (/arboretum/entropy-m20-presets-target/debug/deps/m20_presets-07ba12583bfd474d)
+
+running 5 tests
+test lookup_is_exact_and_returns_an_owned_preset ... ok
+test wire_kinds_use_lowercase_serde_names ... ok
+test roster_has_unique_ids_and_exact_verified_base_urls ... ok
+test oauth_lists_the_device_and_pkce_presets ... ok
+test catalog_fields_contain_metadata_only ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Caveats:
+- This test does not contact providers. The verified flag records catalog status.
+- Tokomotion documents ChatGPT paste sign-in, not a device grant. The requested
+  ChatGPT device metadata is not verified.
+- Codex is private/legacy and is not verified. Its authorize field holds the
+  legacy polling URL because the data type has no separate polling field.
