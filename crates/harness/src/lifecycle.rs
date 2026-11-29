@@ -181,6 +181,21 @@ impl Lifecycle {
         Self::get_in(&conn, id)
     }
 
+    pub fn list(&self) -> Result<Vec<WorkerRun>, LifecycleError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, card_id, attempt_id, worker, state, terminal, failures, started_at, last_heartbeat
+                 FROM worker_runs ORDER BY started_at DESC",
+            )
+            .map_err(|e| LifecycleError::Io(e.to_string()))?;
+        let rows = stmt
+            .query_map([], Self::row)
+            .map_err(|e| LifecycleError::Io(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| LifecycleError::Io(e.to_string()))
+    }
+
     pub fn run_for_card(&self, card_id: &str) -> Result<Option<WorkerRun>, LifecycleError> {
         let conn = self.lock()?;
         let mut stmt = conn

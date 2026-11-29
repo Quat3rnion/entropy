@@ -35,7 +35,10 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "projects"]) => ok(json!([])),
+            ("GET", ["api", "projects"]) => match self.controller.board.projects() {
+                Ok(projects) => ok(json!(projects)),
+                Err(err) => bad(&err.to_string()),
+            },
             ("GET", ["api", "projects", project_id, "cards"]) => {
                 match self.controller.board.cards(project_id) {
                     Ok(cards) => ok(json!(cards)),
@@ -306,6 +309,16 @@ impl Api {
                 ) {
                     Ok(receipts) => ok(json!(receipts)),
                     Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "runs"]) => match self.controller.lifecycle.list() {
+                Ok(runs) => ok(json!(runs)),
+                Err(err) => bad(&err.to_string()),
+            },
+            ("GET", ["api", "sessions", session_id, "injections"]) => {
+                match self.controller.sessions.injections(session_id) {
+                    Ok(injections) => ok(json!(injections)),
+                    Err(err) => bad(&err.to_string()),
                 }
             }
             ("GET", ["api", "runs", run_id]) => match self.controller.lifecycle.get(run_id) {

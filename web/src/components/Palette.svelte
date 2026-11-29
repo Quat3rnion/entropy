@@ -1,0 +1,40 @@
+<script>
+  import {tick} from 'svelte';
+  import {ui, dispatchTick, openProject, selectCard, cards} from '../lib/store.svelte.js';
+  let q = $state(''), idx = $state(0), input = $state(), opener;
+  const views = [['board', 'Board'], ['queue', 'Queue'], ['activity', 'Activity'], ['knowledge', 'Knowledge'], ['sessions', 'Sessions'], ['settings', 'Settings']];
+  const commands = $derived([
+    ...views.map(([id, l]) => ({label: `Go to ${l}`, run: () => (ui.view = id)})),
+    {label: 'Run dispatch tick', run: dispatchTick, off: !ui.project || ui.busy},
+    {label: ui.theme === 'dark' ? 'Use light theme' : 'Use dark theme', run: () => (ui.theme = ui.theme === 'dark' ? 'light' : 'dark')},
+    {label: ui.density === 'compact' ? 'Use comfortable density' : 'Use compact density', run: () => (ui.density = ui.density === 'compact' ? 'comfortable' : 'compact')},
+    ...ui.recents.map(r => ({label: `Open project ${r.name || r.id.slice(0, 8)}`, run: () => openProject(r.id, r.name)})),
+    ...cards().slice(0, 80).map(c => ({label: `Card: ${c.title}`, run: () => { ui.view = 'board'; selectCard(c.id); }}))
+  ].filter(c => !c.off));
+  const shown = $derived(commands.filter(c => c.label.toLowerCase().includes(q.trim().toLowerCase())).slice(0, 30));
+  $effect(() => { if (ui.palette) { opener = document.activeElement; q = ''; idx = 0; tick().then(() => input?.focus()); } });
+  function close() { ui.palette = false; opener?.focus?.(); }
+  function key(e) {
+    if (e.key === 'Escape') { e.preventDefault(); close(); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); idx = Math.min(idx + 1, shown.length - 1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); idx = Math.max(idx - 1, 0); }
+    else if (e.key === 'Enter') { e.preventDefault(); const c = shown[idx]; if (c) { ui.palette = false; c.run(); } }
+    else if (e.key === 'Tab') { e.preventDefault(); input?.focus(); }
+  }
+</script>
+
+{#if ui.palette}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div class="scrim" role="presentation" onclick={close}></div>
+  <div class="palette" role="dialog" aria-modal="true" aria-label="Command palette" tabindex="-1" onkeydown={key}>
+    <input bind:this={input} bind:value={q} oninput={() => (idx = 0)} placeholder="Type a command, project or card" role="combobox" aria-expanded="true"
+      aria-controls="pal-list" aria-activedescendant={shown[idx] ? `pal-${idx}` : undefined} autocomplete="off" aria-label="Command">
+    <ul id="pal-list" role="listbox" aria-label="Commands">
+      {#each shown as c, i (c.label)}
+        <!-- svelte-ignore a11y_click_events_have_key_events -->
+        <li id="pal-{i}" role="option" aria-selected={i === idx} class:on={i === idx}
+          onclick={() => { ui.palette = false; c.run(); }} onmousemove={() => (idx = i)}>{c.label}</li>
+      {:else}<li class="faint" role="option" aria-selected="false">No matching command</li>{/each}
+    </ul>
+  </div>
+{/if}

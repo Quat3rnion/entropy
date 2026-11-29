@@ -155,6 +155,25 @@ impl Board {
         self.lock()
     }
 
+    pub fn projects(&self) -> Result<Vec<Project>, BoardError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT id, name, created_at FROM projects ORDER BY created_at")
+            .map_err(|e| BoardError::Io(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let created: String = row.get(2)?;
+                Ok(Project {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    created_at: created.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                })
+            })
+            .map_err(|e| BoardError::Io(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| BoardError::Io(e.to_string()))
+    }
+
     pub fn scratch_db(name: &str) -> PathBuf {
         let root = scratch_root();
         std::fs::create_dir_all(&root).ok();
