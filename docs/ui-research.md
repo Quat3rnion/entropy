@@ -224,6 +224,129 @@ evidence and approvals as first-class objects, with host/service work shown in
 the same board language as code work. Avoid turning it into a generic chat
 client: the unit of work stays a card with verifiable evidence.
 
+## Additional operator requirements from the user
+
+Stated on 2026-11-28, deferred with the UI work. These are requirements, not
+yet designed or implemented:
+
+- Multiple defined agents, each with its own system prompt and `SOUL.md`.
+- A global `SOUL.md` and system prompt for the default orchestrator agent.
+- Rich statistics: tokens used, cache hits and other useful usage data.
+- Persisted session traces, viewing live sessions, and chatting with or
+  injecting messages into an agent session.
+- An operator interface over the internal messaging/IRC layer so information
+  can be broadcast to agents.
+
+### Sourced reference findings
+
+**Agent identity.** OpenChamber agents are named OpenCode configurations with
+description, model, temperature, standing prompt and tool rules. Definitions
+can be project- or user-scoped, with `primary`, `subagent` or `all` modes;
+permission rules are evaluated in order with the last match winning. Project
+notes, todos and plans stay separate from agent identity; memory is off by
+default and can be user-wide or project-scoped.
+https://github.com/openchamber/openchamber/blob/main/packages/docs/content/docs/providers.mdx
+https://github.com/openchamber/openchamber/blob/main/packages/web/server/lib/opencode/DOCUMENTATION.md
+https://github.com/openchamber/openchamber/blob/main/packages/docs/content/docs/notes-todos-plans.mdx
+
+Hermes gives each profile its own configuration, SOUL.md, memory, skills,
+sessions, credentials and state database. SOUL.md is the primary identity;
+without it Hermes uses a built-in identity. Project context files are a
+separate prompt layer. A profile scopes Hermes state, not filesystem access.
+https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/profiles.md
+https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/features/context-files.md
+
+Borrow: keep identity, prompt, model, tool permissions and scope explicit and
+separate from session state and project memory. Do not present a SOUL.md as a
+security boundary.
+
+**Usage statistics.** OpenChamber shows provider quota windows, model
+breakdown and pace on a Usage page, while the work-status panel shows context,
+cost, cache-hit rate and turn statistics. Context percentage comes from the
+latest round trip and cache-hit rate from that reply; session token totals are
+separate. Refresh errors are stored apart from the last successful quota
+sample.
+https://github.com/openchamber/openchamber/blob/main/packages/docs/content/docs/usage.mdx
+https://github.com/openchamber/openchamber/blob/main/packages/ui/src/components/chat/work-status/DOCUMENTATION.md
+https://github.com/openchamber/openchamber/blob/main/packages/ui/src/stores/DOCUMENTATION.md
+
+Hermes `/usage` reports tokens, cost, duration and provider limits; `/context`
+gives a model-window breakdown; `/insights` gives historical analytics. Session
+and per-model usage records are persisted in SQLite.
+https://github.com/NousResearch/hermes-agent/blob/main/website/docs/reference/slash-commands.md
+https://github.com/NousResearch/hermes-agent/blob/main/website/docs/developer-guide/session-storage.md
+
+Borrow: show current context separately from cumulative tokens and cost, label
+the model and quota window, and keep the last good sample when a refresh fails.
+
+**Session traces.** Hermes SQLite stores session metadata, system-prompt
+snapshots, message history, tool calls and results, and token counts. Sessions
+can be browsed, searched, resumed and exported as JSONL, Markdown, HTML or
+trace formats. A crash mid-turn is marked unknown and is not replayed
+automatically; the operator resolves it.
+https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/sessions.md
+https://github.com/NousResearch/hermes-agent/blob/main/website/docs/developer-guide/session-storage.md
+
+OpenChamber shows live sessions and subagents in a status panel and documents
+Markdown session export; a richer multi-format export proposal is not evidence
+of a shipped feature.
+https://github.com/openchamber/openchamber/releases/tag/v2.7.3
+https://github.com/openchamber/openchamber/issues/5231
+
+Borrow: store structured events and rendered text, retain parent/child links
+and explicit completed, failed and unknown outcomes, and redact before export.
+
+**Live sessions and injection.** OpenChamber separates steer, queue and
+immediate follow-up, and exposes stop on the active turn.
+https://github.com/openchamber/openchamber/blob/main/packages/ui/src/components/chat/work-status/DOCUMENTATION.md
+https://github.com/openchamber/openchamber/issues/1766
+
+Hermes `/steer` injects after the next tool call, `/queue` schedules the next
+turn and `/stop` interrupts; a crash never justifies replay because actions may
+already have run. Steering has documented edge cases around clarification and
+turn completion, so it must not be treated as infallible.
+https://github.com/NousResearch/hermes-agent/blob/main/website/docs/reference/slash-commands.md
+https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/sessions.md
+https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/bot-mode.md
+
+Borrow: acknowledge each send mode with delivery state, keep stop distinct
+from queue and steer, and represent ambiguous completion as unknown.
+
+**Operator messaging.** OpenChamber's verified model is hierarchical leads and
+subagents; no verified first-party shared agent room or broadcast feature was
+found.
+https://github.com/openchamber/openchamber/releases/tag/v2.8.0
+https://github.com/openchamber/openchamber/issues/2164
+
+Hermes Bot Mode has group rooms with named members, mentions, `@all`,
+serial rounds and per-member sessions. Bot-to-bot messages are attributed and
+delivered through `message_agent`, with target validation, bounded rounds,
+duplicate rejection, explicit delivery outcomes and authorization controls.
+Group rooms are a Bot Mode/gateway surface, not the standalone dashboard.
+https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/bot-mode.md
+https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/messaging/feishu.md
+
+Borrow: model operator messages as durable attributed events with explicit
+recipients, receipts and pending/failed states. Treat mentions as structured
+routing, make broadcast scope explicit and deduplicate with stable IDs.
+
+Tracked as kanban task t_ce5ee161.
+
+## Reuse opportunity: tokomotive authentication and tracing
+
+The user authorized reusing authentication and tracing logic from their
+`quaternion/tokomotive` project. The local checkout is at
+`/home/quaternion/Projects/llm-accounting`. Relevant areas found so far include
+`src/oauth.rs`, `src/web/oauth.rs`, `docs/adr/0004-legacy-codex-oauth.md`,
+`migrations/0005_session_password.sql`, `migrations/0012_session_affinity.sql`,
+`migrations/0022_traces.sql` and `tests/attempt_traces.rs`.
+
+Evaluation is in progress under kanban task t_04b435af. The goal is to identify
+which pieces are self-contained enough to copy, which are tied to tokomotive's
+domain, what dependencies and licence attribution they carry, and how they
+would serve Entropy's operator auth and session analytics. No code has been
+copied yet; implementation remains deferred.
+
 ## Caveats
 
 This document records research and direction only. Visual details inferred
