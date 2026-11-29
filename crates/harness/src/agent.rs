@@ -5,6 +5,8 @@
 //! hosted inference nor network tools.
 
 use crate::agents::AgentDefinition;
+use crate::effect::{effect_key, EffectLedger, EffectStatus};
+use crate::lifecycle::{Lifecycle, TerminalKind};
 use crate::sessions::{InjectionKind, SessionRegistry, SessionStatus};
 use crate::tools::{ToolContext, ToolEgress, ToolRegistry, ToolResult};
 use crate::traces::{TraceEvent, TraceOutcome, TraceStore};
@@ -234,6 +236,9 @@ pub struct RunOptions<'a> {
     pub session_id: Option<&'a str>,
     pub traces: Option<&'a TraceStore>,
     pub usage: Option<&'a UsageLedger>,
+    pub effects: Option<&'a EffectLedger>,
+    pub lifecycle: Option<&'a Lifecycle>,
+    pub run_id: Option<&'a str>,
 }
 
 impl Default for RunOptions<'_> {
@@ -244,6 +249,9 @@ impl Default for RunOptions<'_> {
             session_id: None,
             traces: None,
             usage: None,
+            effects: None,
+            lifecycle: None,
+            run_id: None,
         }
     }
 }
@@ -432,10 +440,63 @@ impl AgentLoop {
                                 &call.name,
                                 None,
                             );
-                            let result = self
-                                .tools
-                                .call(&call.name, &call.arguments, ctx, &egress)
-                                .map_err(|e| AgentError::Tool(e.to_string()))?;
+                            if let (Some(lifecycle), Some(run_id)) =
+                                (options.lifecycle, options.run_id)
+                            {
+                                let _ = lifecycle.heartbeat(
+                                    run_id,
+                                    &format!("before {}", call.name),
+                                    None,
+                                );
+                            }
+                            let key = effect_key(&[
+                                session_id.as_deref().unwrap_or("ephemeral"),
+                                &attempt_id,
+                                &call.name,
+                                &call.arguments.to_string(),
+                            ]);
+                            let previously_done = match options.effects {
+                                Some(ledger) => match ledger.begin(&key, &attempt_id) {
+                                    Ok(record) if record.status != EffectStatus::Pending => {
+                                        Some(record.status)
+                                    }
+                                    Ok(_) => None,
+                                    Err(err) => return Err(AgentError::Tool(err)),
+                                },
+                                None => None,
+                            };
+                            let result = if let Some(status) = previously_done {
+                                emit_trace(
+                                    options.traces,
+                                    &trace_id,
+                                    &attempt_id,
+                                    &agent_name,
+                                    "effect.skipped",
+                                    &format!("{status:?}"),
+                                    None,
+                                );
+                                ToolResult {
+                                    output: format!("effect already {status:?}; not replayed"),
+                                    log_handle: None,
+                                    revision: None,
+                                }
+                            } else {
+                                let executed = self
+                                    .tools
+                                    .call(&call.name, &call.arguments, ctx, &egress)
+                                    .map_err(|e| AgentError::Tool(e.to_string()))?;
+                                if let Some(ledger) = options.effects {
+                                    let reference = executed
+                                        .revision
+                                        .clone()
+                                        .or_else(|| executed.log_handle.clone())
+                                        .unwrap_or_else(|| {
+                                            crate::types::revision_of(executed.output.as_bytes())
+                                        });
+                                    let _ = ledger.complete(&key, &reference);
+                                }
+                                executed
+                            };
                             messages.push(ModelMessage::ToolResult {
                                 id: call.id,
                                 output: result.output.clone(),
@@ -489,6 +550,20 @@ impl AgentLoop {
         } else {
             TraceOutcome::Failed
         };
+        if let (Some(lifecycle), Some(run_id)) = (options.lifecycle, options.run_id) {
+            let kind = if result.is_err() {
+                TerminalKind::Blocked
+            } else if result.as_ref().is_ok_and(|completed| {
+                completed
+                    .iter()
+                    .any(|step| step.tool.as_deref() == Some("ask_operator"))
+            }) {
+                TerminalKind::Review
+            } else {
+                TerminalKind::Completed
+            };
+            let _ = lifecycle.terminal(run_id, kind);
+        }
         if let (Some(store), Some(trace)) = (options.traces, &trace_session) {
             let _ = store.finish(&trace.id, outcome);
         }

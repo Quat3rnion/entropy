@@ -72,6 +72,7 @@ fn run_records_trace_transcript_and_usage() {
                 session_id: Some(&session.id),
                 traces: Some(&traces),
                 usage: Some(&usage),
+                ..RunOptions::default()
             },
         )
         .unwrap();

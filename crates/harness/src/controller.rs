@@ -8,7 +8,9 @@ use crate::agents::AgentRegistry;
 use crate::board::Board;
 use crate::budget::{Budget, BudgetLedger};
 use crate::dispatch::{Decision, Dispatcher, WaitReason};
+use crate::effect::EffectLedger;
 use crate::journal::{Intent, Journal, RecoveryAction};
+use crate::lifecycle::{Lifecycle, RunState, TerminalKind};
 use crate::messaging::Messaging;
 use crate::sessions::SessionRegistry;
 use crate::traces::TraceStore;
@@ -36,6 +38,8 @@ pub struct Controller {
     pub traces: Arc<TraceStore>,
     pub usage: Arc<UsageLedger>,
     pub messaging: Arc<Messaging>,
+    pub effects: Arc<EffectLedger>,
+    pub lifecycle: Arc<Lifecycle>,
     pub dir: PathBuf,
 }
 
@@ -59,6 +63,12 @@ impl Controller {
             usage: Arc::new(UsageLedger::open(&dir.join("usage.db")).map_err(|e| e.to_string())?),
             messaging: Arc::new(
                 Messaging::open(&dir.join("messaging.db")).map_err(|e| e.to_string())?,
+            ),
+            effects: Arc::new(
+                EffectLedger::open(&dir.join("effects.db")).map_err(|e| e.to_string())?,
+            ),
+            lifecycle: Arc::new(
+                Lifecycle::open(&dir.join("lifecycle.db")).map_err(|e| e.to_string())?,
             ),
             board,
             dir: dir.to_path_buf(),
@@ -123,6 +133,9 @@ impl Controller {
                     self.journal
                         .begin_intent(&card_id, &attempt.id, "run", "", "unchanged")
                         .map_err(|e| e.to_string())?;
+                    self.lifecycle
+                        .start(&card_id, &attempt.id, &format!("worker-{card_id}"))
+                        .map_err(|e| e.to_string())?;
                     self.budgets
                         .set_budget(&card_id, &Budget::boundless())
                         .map_err(|e| e.to_string())?;
@@ -148,6 +161,68 @@ impl Controller {
             waiting,
             reconciled,
         })
+    }
+
+    /// Signal liveness for a dispatched worker run.
+    pub fn heartbeat(&self, run_id: &str, note: &str) -> Result<(), String> {
+        self.lifecycle
+            .heartbeat(run_id, note, None)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Record the mandatory terminal handoff for a worker run.
+    pub fn terminal(&self, run_id: &str, kind: TerminalKind) -> Result<(), String> {
+        self.lifecycle
+            .terminal(run_id, kind)
+            .map_err(|e| e.to_string())?;
+        let run = self
+            .lifecycle
+            .get(run_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("no run {run_id}"))?;
+        match kind {
+            TerminalKind::Completed | TerminalKind::Review => {
+                let _ = self.board.request_review(&run.card_id);
+            }
+            TerminalKind::Blocked => {
+                let _ = self.board.block(&run.card_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reclaim stale runs. Runs past the failure limit park their cards;
+    /// others are marked stale so the dispatcher can retry them.
+    pub fn reclaim_stale(
+        &self,
+        timeout: chrono::Duration,
+        failure_limit: u32,
+    ) -> Result<Vec<String>, String> {
+        let stale = self
+            .lifecycle
+            .stale_runs(timeout)
+            .map_err(|e| e.to_string())?;
+        let mut reclaimed = Vec::new();
+        for run in stale {
+            let failed = self
+                .lifecycle
+                .fail(&run.id, "heartbeat expired")
+                .map_err(|e| e.to_string())?;
+            if failed.failures >= failure_limit {
+                let _ = self.board.block(&run.card_id);
+            } else {
+                reclaimed.push(run.card_id);
+            }
+        }
+        Ok(reclaimed)
+    }
+
+    pub fn run_state(&self, run_id: &str) -> Result<Option<RunState>, String> {
+        Ok(self
+            .lifecycle
+            .get(run_id)
+            .map_err(|e| e.to_string())?
+            .map(|run| run.state))
     }
 
     /// Cancel a card so it releases capacity and cannot be dispatched again.

@@ -1,0 +1,11 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.59s
+     Running tests/m10_lifecycle.rs (/arboretum/entropy-m10-main-target/debug/deps/m10_lifecycle-9ea84622f55b2e22)
+
+running 3 tests
+test heartbeat_keeps_a_run_active_and_missing_heartbeat_marks_it_stale ... ok
+test terminal_handoff_is_required_and_final ... ok
+test failures_park_the_card_after_the_limit_and_state_survives_restart ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

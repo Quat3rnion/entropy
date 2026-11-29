@@ -10,8 +10,10 @@ use crate::types::{scratch_root, ClaimError, FileClaim, Revision};
 use crate::workspace::Workspace;
 use std::collections::HashMap;
 use std::fmt;
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::Mutex;
 use uuid::Uuid;
 
@@ -87,6 +89,8 @@ pub enum Isolation {
     Exclusive,
     /// Run in a separate worktree and apply only claimed paths back.
     IsolatedWorktree,
+    /// Mount the host read-only, except for allowed files claimed by this owner.
+    Bubblewrap,
 }
 
 impl fmt::Display for Isolation {
@@ -95,6 +99,7 @@ impl fmt::Display for Isolation {
             Self::Confined => "confined",
             Self::Exclusive => "exclusive",
             Self::IsolatedWorktree => "isolated-worktree",
+            Self::Bubblewrap => "bubblewrap",
         };
         write!(f, "{name}")
     }
@@ -145,40 +150,153 @@ impl<'a> ManagedProcess<'a> {
 
     fn snapshot(root: &Path) -> Result<HashMap<String, Vec<u8>>, ClaimError> {
         let mut out = HashMap::new();
-        for entry in std::fs::read_dir(root).map_err(|e| ClaimError::Io(e.to_string()))? {
-            let entry = entry.map_err(|e| ClaimError::Io(e.to_string()))?;
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name == ".git" || !entry.path().is_file() {
-                continue;
+        let mut directories = vec![root.to_path_buf()];
+        while let Some(dir) = directories.pop() {
+            for entry in std::fs::read_dir(dir).map_err(|e| ClaimError::Io(e.to_string()))? {
+                let entry = entry.map_err(|e| ClaimError::Io(e.to_string()))?;
+                let name = entry.file_name();
+                if name == ".git" || name == "target" {
+                    continue;
+                }
+                let file_type = entry
+                    .file_type()
+                    .map_err(|e| ClaimError::Io(e.to_string()))?;
+                let path = entry.path();
+                if file_type.is_dir() {
+                    directories.push(path);
+                } else if file_type.is_file() && !name.to_string_lossy().ends_with(".db") {
+                    let bytes = std::fs::read(&path)
+                        .map_err(|e| ClaimError::Io(format!("snapshot {}: {e}", path.display())))?;
+                    let relative = path.strip_prefix(root).expect("snapshot path under root");
+                    out.insert(relative.to_string_lossy().into_owned(), bytes);
+                }
             }
-            let bytes = std::fs::read(entry.path())
-                .map_err(|e| ClaimError::Io(format!("snapshot {name}: {e}")))?;
-            out.insert(name, bytes);
         }
         Ok(out)
     }
 
-    fn changes(before: &HashMap<String, Vec<u8>>, root: &Path) -> Result<Vec<String>, ClaimError> {
-        let after = Self::snapshot(root)?;
+    fn changes(before: &HashMap<String, Vec<u8>>, after: &HashMap<String, Vec<u8>>) -> Vec<String> {
         let mut changed: Vec<String> = after
             .iter()
             .filter(|(path, bytes)| before.get(*path) != Some(*bytes))
             .map(|(path, _)| path.clone())
+            .chain(
+                before
+                    .keys()
+                    .filter(|path| !after.contains_key(*path))
+                    .cloned(),
+            )
             .collect();
         changed.sort();
-        Ok(changed)
+        changed
+    }
+
+    fn restore_removed(root: &Path, path: &str, original: &[u8]) -> Result<(), ClaimError> {
+        let root = root
+            .canonicalize()
+            .map_err(|e| ClaimError::Io(format!("resolve workspace: {e}")))?;
+        let file = root.join(path);
+        let parent = file.parent().expect("snapshot path has a parent");
+        if parent.canonicalize().ok().as_deref() != Some(parent) {
+            return Err(ClaimError::Io(format!(
+                "cannot restore {path}: parent changed"
+            )));
+        }
+        // Refuse to follow a symlink or replace a new entry at this path.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(file)
+            .and_then(|mut file| file.write_all(original))
+            .map_err(|e| ClaimError::Io(format!("restore {path}: {e}")))
+    }
+
+    fn bubblewrap(
+        &self,
+        root: &Path,
+        before: &HashMap<String, Vec<u8>>,
+        program: &str,
+        args: &[&str],
+    ) -> Result<Output, ClaimError> {
+        const BWRAP: &str = "/usr/bin/bwrap";
+        std::fs::metadata(BWRAP)
+            .map_err(|e| ClaimError::Io(format!("bwrap unavailable at {BWRAP}: {e}")))?;
+        let root = root
+            .canonicalize()
+            .map_err(|e| ClaimError::Io(format!("resolve workspace: {e}")))?;
+        let mut cmd = Command::new(BWRAP);
+        cmd.args([
+            "--die-with-parent",
+            "--new-session",
+            "--unshare-pid",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--remount-ro",
+            "/proc",
+        ])
+        .arg("--chdir")
+        .arg(&root);
+        for path in &self.allowed {
+            if !before.contains_key(path) {
+                return Err(ClaimError::Io(format!(
+                    "bubblewrap: {path} is not a regular workspace file in the snapshot"
+                )));
+            }
+            let claim = self
+                .ws
+                .claim_state(path)?
+                .ok_or_else(|| ClaimError::NotFound(path.clone()))?;
+            if claim.owner != self.owner {
+                return Err(ClaimError::Conflict {
+                    path: path.clone(),
+                    owner: claim.owner,
+                });
+            }
+            let file = root.join(path);
+            let canonical = file
+                .canonicalize()
+                .map_err(|e| ClaimError::Io(format!("resolve {path}: {e}")))?;
+            let metadata = canonical
+                .metadata()
+                .map_err(|e| ClaimError::Io(format!("inspect {path}: {e}")))?;
+            if file.as_os_str() != canonical.as_os_str()
+                || !metadata.is_file()
+                || metadata.nlink() != 1
+            {
+                return Err(ClaimError::Io(format!(
+                    "bubblewrap: {path} must be a regular file without symlink or hardlink aliases"
+                )));
+            }
+            cmd.arg("--bind").arg(&file).arg(&file);
+        }
+        cmd.arg("--")
+            .arg(program)
+            .args(args)
+            .output()
+            .map_err(|e| ClaimError::Io(format!("cannot start bwrap at {BWRAP}: {e}")))
     }
 
     fn invoke(
+        &self,
         root: &Path,
+        before: &HashMap<String, Vec<u8>>,
         program: &str,
         args: &[&str],
     ) -> Result<(i32, String, String), ClaimError> {
-        let out = Command::new(program)
-            .args(args)
-            .current_dir(root)
-            .output()
-            .map_err(|e| ClaimError::Io(format!("run {program}: {e}")))?;
+        let out = if self.isolation == Isolation::Bubblewrap {
+            self.bubblewrap(root, before, program, args)?
+        } else {
+            Command::new(program)
+                .args(args)
+                .current_dir(root)
+                .output()
+                .map_err(|e| ClaimError::Io(format!("run {program}: {e}")))?
+        };
         Ok((
             out.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&out.stdout).to_string(),
@@ -215,13 +333,16 @@ impl<'a> ManagedProcess<'a> {
             .unwrap_or(&self.ws.root);
 
         let before = Self::snapshot(actual_root)?;
-        let (exit_status, stdout, stderr) = Self::invoke(actual_root, program, args)?;
-        let changed = Self::changes(&before, actual_root)?;
+        let (exit_status, stdout, stderr) = self.invoke(actual_root, &before, program, args)?;
+        let after = Self::snapshot(actual_root)?;
+        let changed = Self::changes(&before, &after);
 
         let mut applied = Vec::new();
         let mut denied = Vec::new();
         for path in changed {
-            if self.allowed.contains(&path) {
+            if let Some(bytes) = after.get(&path).filter(|_| self.allowed.contains(&path)) {
+                let content = std::str::from_utf8(bytes)
+                    .map_err(|e| ClaimError::Io(format!("read {path}: {e}")))?;
                 // Rewind the shared file to its claimed base before recording,
                 // so the delta is validated against the version the worker
                 // actually started from.
@@ -229,9 +350,7 @@ impl<'a> ManagedProcess<'a> {
                     std::fs::write(self.ws.root.join(&path), original)
                         .map_err(|e| ClaimError::Io(format!("rewind {path}: {e}")))?;
                 }
-                let content = std::fs::read_to_string(actual_root.join(&path))
-                    .map_err(|e| ClaimError::Io(format!("read {path}: {e}")))?;
-                self.ws.edit(self.card_id, &path, self.owner, &content)?;
+                self.ws.edit(self.card_id, &path, self.owner, content)?;
                 applied.push(path);
             } else {
                 denied.push(path.clone());
@@ -240,8 +359,15 @@ impl<'a> ManagedProcess<'a> {
                 // that does not contain the maintainer's edit.
                 if self.isolation != Isolation::IsolatedWorktree {
                     if let Some(original) = before.get(&path) {
-                        std::fs::write(self.ws.root.join(&path), original)
-                            .map_err(|e| ClaimError::Io(format!("restore {path}: {e}")))?;
+                        if after.contains_key(&path) {
+                            std::fs::write(self.ws.root.join(&path), original)
+                                .map_err(|e| ClaimError::Io(format!("restore {path}: {e}")))?;
+                        } else {
+                            Self::restore_removed(&self.ws.root, &path, original)?;
+                        }
+                    } else {
+                        std::fs::remove_file(self.ws.root.join(&path))
+                            .map_err(|e| ClaimError::Io(format!("remove {path}: {e}")))?;
                     }
                 }
             }

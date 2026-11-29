@@ -1,0 +1,29 @@
+Command:
+TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-m10-lease-target cargo test -p harness --test m10_leases --test m10_execution -- --nocapture
+
+Execution output from the combined run (/usr/bin/bwrap 0.13.1 installed):
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.20s
+     Running tests/m10_execution.rs (/arboretum/entropy-m10-lease-target/debug/deps/m10_execution-0bba3109f71d3961)
+
+running 2 tests
+test confined_process_detects_and_reverts_nested_writes ... ok
+test bubblewrap_blocks_unclaimed_writes_before_they_happen ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+Compatibility command:
+TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-m10-lease-target cargo test -p harness --test m1_4_execution
+
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.10s
+     Running tests/m1_4_execution.rs (/arboretum/entropy-m10-lease-target/debug/deps/m1_4_execution-7981156fd00ed6c1)
+
+running 5 tests
+test shared_tree_is_the_default ... ok
+test confined_process_applies_only_claimed_paths_and_keeps_human_edit ... ok
+test exclusive_window_uses_the_same_confinement ... ok
+test broad_writer_runs_in_an_isolated_worktree ... ok
+test card_worktree_is_created_from_the_same_revision_and_removed ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s

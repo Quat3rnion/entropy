@@ -1,0 +1,15 @@
+TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-m10-effect-target cargo test -p harness --test m10_effect -- --nocapture
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.65s
+     Running tests/m10_effect.rs (/arboretum/entropy-m10-effect-target/debug/deps/m10_effect-cf374360e30a8fc6)
+
+running 6 tests
+test effect_keys_are_stable_and_preserve_part_boundaries ... ok
+test duplicate_begin_returns_the_existing_effect ... ok
+test effects_without_a_downstream_reference_stay_pending ... ok
+test complete_keeps_the_first_downstream_reference ... ok
+test reconciles_a_pending_effect_from_a_downstream_observation ... ok
+test preserves_pending_and_terminal_effects_across_reopen ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

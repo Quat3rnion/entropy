@@ -312,6 +312,7 @@ impl Board {
                 | (CardStatus::Ready, CardStatus::Running)
                 | (CardStatus::Ready, CardStatus::Paused)
                 | (CardStatus::Ready, CardStatus::Canceled)
+                | (CardStatus::Running, CardStatus::Blocked)
                 | (CardStatus::Running, CardStatus::Paused)
                 | (CardStatus::Running, CardStatus::Canceled)
                 | (CardStatus::Running, CardStatus::Review)
@@ -340,6 +341,10 @@ impl Board {
     }
     pub fn mark_running(&self, id: &str) -> Result<Card, BoardError> {
         self.transition(id, CardStatus::Running, "card.dispatched")
+    }
+
+    pub fn block(&self, id: &str) -> Result<Card, BoardError> {
+        self.transition(id, CardStatus::Blocked, "card.blocked")
     }
 
     pub fn pause(&self, id: &str) -> Result<Card, BoardError> {

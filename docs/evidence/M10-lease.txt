@@ -1,0 +1,26 @@
+Command:
+TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-m10-lease-target cargo test -p harness --test m10_leases --test m10_execution -- --nocapture
+
+Lease output from the combined run:
+     Running tests/m10_leases.rs (/arboretum/entropy-m10-lease-target/debug/deps/m10_leases-aad0f73411bb9b53)
+
+running 2 tests
+test active_lease_survives_reopen ... ok
+test durable_handoff_requires_a_dead_writer_and_its_fence ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+Compatibility command:
+TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-m10-lease-target cargo test -p harness --test m1_5_kill_handoff
+
+This test writes M1.5-gate.md. The command ran from a scratch copy of the
+current sources so the test did not overwrite the repository evidence.
+
+   Compiling harness v0.1.0 (/arboretum/entropy-m10-evidence.OL1Xx6/source/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.10s
+     Running tests/m1_5_kill_handoff.rs (/arboretum/entropy-m10-lease-target/debug/deps/m1_5_kill_handoff-b90348a5de7dceb1)
+
+running 1 test
+test dead_owner_hands_off_without_a_stale_write ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
