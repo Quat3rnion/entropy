@@ -175,8 +175,8 @@ module.exports = suite('management', [
     assert.ok(await ext(t, 'ext-6').isVisible(), 'the new entry is not in the catalog'); assert.equal(await ext(t, 'ext-6').locator('[data-trust]').innerText(), 'not trusted');
   }},
   {name: 'Extensions: Configuration tab picks an entry from a searchable list (no typed id) and shows redacted config read-only', allowResourceErrors: true, needs: ['project'], fn: async t => {
-    fakeExt(t, seedEx(t)); await cc(t, 'Extensions'); await t.page.locator('#ex-config').click(); assert.match(await panel(t).innerText(), /no update endpoint/); const c = t.combo('Entry'); await c.click(); await t.page.getByRole('option', {name: /Release notes/}).click();
-    const pre = t.page.getByLabel('Configuration of Release notes'); await pre.waitFor(); const txt = await pre.innerText(); assert.doesNotMatch(txt, /hunter2hunter2/); assert.match(txt, /instructions/); assert.equal(await panel(t).locator('textarea').count(), 0, 'configuration should be read-only here');
+    fakeExt(t, seedEx(t)); await cc(t, 'Extensions'); await t.page.locator('#ex-config').click(); assert.match(await panel(t).innerText(), /Saving changes the configuration only/); const c = t.combo('Entry'); await c.click(); await t.page.getByRole('option', {name: /Release notes/}).click();
+    const pre = t.page.getByLabel('Configuration of Release notes', {exact: true}); await pre.waitFor(); const txt = await pre.innerText(); assert.doesNotMatch(txt, /hunter2hunter2/); assert.match(txt, /instructions/); assert.equal(await panel(t).locator('pre[aria-label^="Configuration of"]').count(), 1, 'the redacted view is missing'); assert.equal(await panel(t).locator('textarea').count(), 1, 'only the configuration editor takes text'); assert.equal(await panel(t).locator('[data-config-text]').inputValue(), '', 'a secret-shaped config was put in the editor');
     await t.page.getByRole('button', {name: 'Test configuration'}).click(); await t.page.locator('[data-test]').waitFor();
   }},
   {name: 'Extensions: states are visible: loading, empty, failed read, 404 from an older controller (mocked)', allowResourceErrors: true, needs: ['project'], fn: async t => {

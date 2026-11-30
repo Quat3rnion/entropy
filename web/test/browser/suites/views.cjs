@@ -1,6 +1,6 @@
 const {suite, assert, VIEWS} = require('../lib.cjs');
 
-const SETTINGS = ['Health', 'Security', 'Project location', 'Publication policy', 'Agents', 'Tool permissions', 'Providers', 'Extensions', 'Usage', 'Display', 'Action receipts'];
+const SETTINGS = ['Health', 'Security', 'Project location', 'Publication policy', 'Agents', 'Tool permissions', 'Providers', 'Extensions', 'Usage', 'Display', 'Action receipts', 'Authentication', 'Schedules', 'Notifications', 'Runtime'];
 const heading = {board: 'Cards', chat: 'Chat', queue: 'Dispatch plan', activity: 'Event feed', knowledge: 'Project knowledge', memory: 'Agent memory', sessions: 'Sessions', settings: 'Control Center'};
 
 module.exports = suite('views', [

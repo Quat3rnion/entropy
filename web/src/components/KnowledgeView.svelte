@@ -11,7 +11,8 @@
   let tab = $state('plans'), q = $state(''), data = $state({notes: null, todos: null, plans: null}), errors = $state([]);
   let found = $state(null), planArtifacts = $state({}), ownerKind = $state('plan'), ownerSel = $state(''), cardArtifacts = $state(null);
   let noteSel = $state(''), selPlan = $state(''), editing = $state(false), draftMd = $state('');
-  let reviewer = $state(localStorage.getItem('entropy.reviewer') ?? ''), rationale = $state('');
+  let rationale = $state('');
+  const reviewer = $derived(ui.reviewer);
   let nTitle = $state(''), nBody = $state(''), editNote = $state(null);
   let tText = $state(''), tPlan = $state(''), tDeps = $state([]);
   let pTitle = $state('Untitled plan'), pMd = $state('## Steps\n- [ ] First step\n'), showNewPlan = $state(false);
@@ -73,7 +74,7 @@
     selPlan = p.id; showNewPlan = false;
   }, 'Plan created.');
   const review = status => run(async () => {
-    localStorage.setItem('entropy.reviewer', reviewer.trim());
+    ui.reviewer = ui.reviewer.trim();
     const body = {status};
     if (status === 'approved' || status === 'changes_requested') Object.assign(body, {reviewer: reviewer.trim(), rationale: rationale.trim(), revision: plan.revision});
     await post(`/knowledge/plans/${enc(plan.id)}/review`, body);
@@ -238,7 +239,7 @@
               {#if next.length}
                 {#if next.includes('approved') || next.includes('changes_requested')}
                   <div class="split">
-                    <label class="field"><span>Reviewer</span><input bind:value={reviewer} autocomplete="off"></label>
+                    <label class="field"><span>Reviewer</span><input bind:value={ui.reviewer} autocomplete="off"></label>
                     <label class="field"><span>Reviewing revision</span><input readonly value={plan.revision} aria-readonly="true"></label>
                   </div>
                   <label class="field"><span>Rationale (required to approve or request changes)</span><textarea rows="3" bind:value={rationale}></textarea></label>

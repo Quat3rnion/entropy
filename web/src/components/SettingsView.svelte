@@ -1,6 +1,10 @@
 <script>
   import {onMount} from 'svelte';
   import ExtensionsView from './ExtensionsView.svelte';
+  import AuthPanel from './AuthPanel.svelte';
+  import SchedulesPanel from './SchedulesPanel.svelte';
+  import NotificationsPanel from './NotificationsPanel.svelte';
+  import RuntimePanel from './RuntimePanel.svelte';
   import ProvidersView from './ProvidersView.svelte';
   import AgentsView from './AgentsView.svelte';
   import PermissionsView from './PermissionsView.svelte';
@@ -18,11 +22,13 @@
 
   const POLICY = {patch_only: 'Export a local patch.', draft_pr_mr: 'Open a draft pull or merge request.', human_approval: 'Require human approval before merge.', auto_merge: 'Allow merge after required checks pass.'};
   const GROUPS = [
-    ['Controller', [['health', 'Health'], ['security', 'Security'], ['receipts', 'Action receipts']]],
+    ['Controller', [['health', 'Health'], ['security', 'Security'], ['auth', 'Authentication'], ['schedules', 'Schedules'], ['notifications', 'Notifications'], ['receipts', 'Action receipts']]],
     ['Workspace', [['location', 'Project location'], ['project', 'Publication policy'], ['agents', 'Agents'], ['permissions', 'Tool permissions'], ['providers', 'Providers'], ['extensions', 'Extensions']]],
-    ['Observability', [['usage', 'Usage']]],
+    ['Observability', [['usage', 'Usage'], ['runtime', 'Runtime']]],
     ['Interface', [['display', 'Display']]]
   ];
+  let unread = $state(null);
+  async function countUnread() { try { unread = (await api('/notifications?unread=1')).length; } catch { unread = null; } }
   let usageSession = $state(''), scoped = $state(null), scopedErr = $state(''), allSessions = $state(null), allSessionsErr = $state('');
   async function loadScoped() {
     scoped = null; scopedErr = ''; const id = usageSession; if (!id) return;
@@ -37,7 +43,7 @@
   const lat = $derived(ui.health?.error ? 'bad' : level(ui.health?.ms, THRESHOLDS.latencyMs));
   const plain = typeof location !== 'undefined' && location.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
 
-  onMount(() => { refreshHealth(); refreshUsage(); loadAllSessions(); });
+  onMount(() => { refreshHealth(); refreshUsage(); loadAllSessions(); countUnread(); });
 </script>
 
 <div class="stack">
@@ -47,7 +53,7 @@
       {#each GROUPS as [name, items] (name)}
         <div class="group"><span class="eyebrow">{name}</span>
           {#each items as [id, label] (id)}
-            <button aria-current={ui.cc === id ? 'page' : undefined} onclick={() => (ui.cc = id)}>{label}{#if id === 'receipts' && ui.receipts.length}<span class="count">{ui.receipts.length}</span>{/if}</button>
+            <button aria-current={ui.cc === id ? 'page' : undefined} onclick={() => (ui.cc = id)}>{label}{#if id === 'receipts' && ui.receipts.length}<span class="count">{ui.receipts.length}</span>{:else if id === 'notifications' && unread}<span class="count" data-unread>{unread}</span>{/if}</button>
           {/each}
         </div>
       {/each}
@@ -97,6 +103,18 @@
           <pre class="block" aria-label="Redacted result">{redactText(probeText)}</pre>
         </div>
       </section>
+
+    {:else if ui.cc === 'auth'}
+      <AuthPanel />
+
+    {:else if ui.cc === 'schedules'}
+      <SchedulesPanel />
+
+    {:else if ui.cc === 'notifications'}
+      <NotificationsPanel onunread={n => (unread = n)} />
+
+    {:else if ui.cc === 'runtime'}
+      <RuntimePanel />
 
     {:else if ui.cc === 'receipts'}
       <section class="panel" aria-labelledby="r-h">
@@ -188,6 +206,8 @@
             <div class="cluster"><label class="check"><input type="radio" name="dens" value="compact" bind:group={ui.density}> Compact</label>
               <label class="check"><input type="radio" name="dens" value="comfortable" bind:group={ui.density}> Comfortable</label></div></fieldset>
           <p class="hint">Both themes use the same geometry. Choices are saved in this browser.</p>
+          <label class="field narrow"><span>Reviewer name</span><input bind:value={ui.reviewer} autocomplete="off" maxlength="120" data-reviewer></label>
+          <p class="hint" data-reviewer-hint>Used when you approve a plan or request changes in Knowledge, and shared with that view. It is kept only in this browser (local storage), not on the controller, and it is a label, not a sign-in.
         </div>
       </section>
     {/if}

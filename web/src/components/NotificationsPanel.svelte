@@ -1,0 +1,55 @@
+<script>
+  // Notifications: records the controller leaves when a run finishes, blocks, fails or asks a question (GET /api/notifications, POST /api/notifications/:id/read).
+  // This is an action surface, not a form: the only change is marking one read. Text is shown as plain redacted text.
+  import {onMount} from 'svelte';
+  import {ui, submit, selectCard} from '../lib/store.svelte.js';
+  import {api, post, enc} from '../lib/api.js';
+  import {relTime, clock, redactText, shortId} from '../lib/format.js';
+  import {noteTone, notificationQuery, sortNotes} from '../lib/settings.js';
+
+  let {onunread} = $props();
+  let unread = $state(false), list = $state(null), err = $state(''), actionErr = $state('');
+  let token = 0;
+  async function load() {
+    const my = ++token; err = '';
+    try { const r = await api('/notifications' + notificationQuery(unread)); if (my === token) { list = r; countUnread(); } } catch (e) { if (my === token) { err = e.message; list = null; } }
+  }
+  // The nav shows how many are unread whatever the filter is, so the count is read from the controller's own unread list.
+  async function countUnread() { try { const r = await api('/notifications?unread=1'); onunread?.(r.length); } catch { onunread?.(null); } }
+  onMount(load);
+  $effect(() => { unread; list = null; load(); });
+  const rows = $derived(sortNotes(list));
+  const missing = $derived(err && /\(404\)/.test(err));
+  const known = id => !!id && (ui.cardList ?? []).some(c => c.id === id);
+  const markRead = n => { actionErr = ''; return submit(async () => { await post(`/notifications/${enc(n.id)}/read`, {}); await load(); }, 'Marked read.', n.title).then(ok => { if (!ok) actionErr = ui.failure; return ok; }); };
+  const openCard = id => { ui.view = 'board'; selectCard(id); };
+</script>
+
+<section class="panel" aria-labelledby="nt-h">
+  <header><h2 id="nt-h">Notifications {#if list}<span class="count" data-count>{list.length}</span>{/if}</h2>
+    <div class="cluster"><label class="check"><input type="checkbox" bind:checked={unread}> Unread only</label><button class="btn small" onclick={load}>Refresh</button></div></header>
+  <div class="body">
+    <p class="hint">The controller leaves a notification when a card is dispatched, completed, blocked, fails, is published or asks a question. Marking one read only records that you saw it. Nothing on this page changes a card.</p>
+    {#if err}<p class="note {missing ? 'warn' : 'bad'}" role={missing ? 'status' : 'alert'} data-note-error>{missing ? 'This controller has no notification endpoint (HTTP 404). ' : 'Notifications could not be read. '}{err}</p>
+    {:else if !list}<p class="hint">Loading notifications...</p>
+    {:else if !rows.length}<div class="empty left" data-empty><h3>{unread ? 'Nothing unread' : 'No notifications'}</h3><p>{unread ? 'Every notification has been read. Clear Unread only to see them all.' : 'A run that finishes, blocks, fails or asks a question will leave one here.'}</p></div>
+    {:else}
+      <ul class="plain stack tight" aria-label="Notifications, newest first">
+        {#each rows as n (n.id)}
+          <li class="item-card" class:unread={!n.read} data-note={n.id} data-read={String(n.read)} data-kind={n.kind}>
+            <div class="between"><b data-note-title>{redactText(n.title)}</b>
+              <span class="badges"><span class="badge" data-tone={noteTone(n.kind)}><span class="shape" aria-hidden="true"></span>{n.kind}</span>
+                <span class="badge" data-tone={n.read ? 'unknown' : 'info'} data-read-state><span class="shape" aria-hidden="true"></span>{n.read ? 'read' : 'unread'}</span></span></div>
+            {#if n.body}<p class="pre-wrap" data-note-body>{redactText(n.body)}</p>{/if}
+            <p class="xs faint"><time datetime={n.at} title={clock(n.at)}>{relTime(n.at, ui.now)}</time>{#if n.card_id} | card <code>{shortId(n.card_id)}</code>{/if}{#if n.session_id} | session <code>{shortId(n.session_id)}</code>{/if}</p>
+            <div class="cluster row-acts">
+              {#if !n.read}<button class="btn small" disabled={ui.busy} onclick={() => markRead(n)} aria-label="Mark {redactText(n.title)} as read">Mark read</button>{/if}
+              {#if known(n.card_id)}<button class="btn small" onclick={() => openCard(n.card_id)}>Open the card</button>{/if}
+            </div>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+    {#if actionErr}<p class="note bad" role="alert" data-note-action-error>{actionErr}</p>{/if}
+  </div>
+</section>

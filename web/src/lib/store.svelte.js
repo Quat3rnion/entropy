@@ -4,6 +4,9 @@ import {shortId, makeReceipt, pushReceipt, toggleIn} from './format.js';
 
 const storage = typeof localStorage !== 'undefined' ? localStorage : null;
 const initial = prefs.load(storage);
+// The reviewer name is a browser-only preference. It keeps the key the Knowledge view always used, so an earlier choice survives.
+const REVIEWER_KEY = 'entropy.reviewer';
+initial.reviewer = (() => { try { return storage?.getItem(REVIEWER_KEY) ?? ''; } catch { return ''; } })();
 const urlProject = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('project') : '';
 if (urlProject) initial.project = urlProject.trim();
 // The view is part of the address, so the browser Back button returns to the previous view (a new history entry per view change).
@@ -44,6 +47,7 @@ if (typeof document !== 'undefined') {
       rememberUrl(); // an older entry may carry another project in its address; the open project wins
     });
     $effect(() => {
+      try { if (storage && storage.getItem(REVIEWER_KEY) !== ui.reviewer.trim()) storage.setItem(REVIEWER_KEY, ui.reviewer.trim()); } catch { /* storage may be unavailable */ }
       prefs.save(storage, $state.snapshot({
         project: ui.project, view: ui.view, boardMode: ui.boardMode, theme: ui.theme, density: ui.density,
         grouped: ui.grouped, recents: ui.recents, pinned: ui.pinned, archived: ui.archived, filters: ui.filters

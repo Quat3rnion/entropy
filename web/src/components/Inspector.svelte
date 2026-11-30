@@ -11,6 +11,7 @@
   import LinksTab from './LinksTab.svelte';
   import Markdown from './Markdown.svelte';
   import ContractPanel from './ContractPanel.svelte';
+  import CardSchedule from './CardSchedule.svelte';
   import {shortId, relTime, clock, redactText} from '../lib/format.js';
 
   // Quick transitions only. Typed operations (specify, block, unblock, changes, complete, archive, contract) are in the Workflow tab.
@@ -100,6 +101,7 @@
               {/each}
             </ul>
           {/if}
+          <CardSchedule {card} />
           <h3>Action receipts</h3>
           <Receipts target={card.title} limit={5} />
         {:else if ui.tab === 'workspace'}

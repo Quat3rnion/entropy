@@ -1,0 +1,134 @@
+<script>
+  // Schedules: recurring runs of a card or a prompt (GET /api/schedules?project=, POST /api/schedules, POST /:id/run, POST /:id/enable, DELETE /:id, POST /api/schedules/run-due).
+  // The project comes from the loaded project list and the card from that project's loaded cards; nothing is typed as an id. "Run now" EXECUTES the schedule: a card is
+  // readied and dispatched, a prompt is sent to orchestrator chat. The controller answers {ok, detail}, and this panel shows that answer as it is. Agents can create
+  // schedules too (the `schedule` tool); they appear in this list, but the controller records no creator, so the list cannot say who made one.
+  import {onMount} from 'svelte';
+  import Combo from './Combo.svelte';
+  import ConfirmButton from './ConfirmButton.svelte';
+  import Markdown from './Markdown.svelte';
+  import {ui, submit, projectRows, projectLabel} from '../lib/store.svelte.js';
+  import {api, post, del, enc} from '../lib/api.js';
+  import {projectOptions, cardOptions, relTime, clock, shortId, redactText} from '../lib/format.js';
+  import {UNITS, blankSchedule, scheduleProblem, schedulePayload, frequentWarning, kindText, normaliseKind, sortSchedules, targetOf, runResult, runsSummary} from '../lib/settings.js';
+
+  let project = $state(ui.project), list = $state(null), err = $state(''), cards = $state(null), cardsErr = $state(''), f = $state({...blankSchedule(), project: ui.project}), showForm = $state(false), actionErr = $state('');
+  let results = $state({}), dueRuns = $state(null);
+  const uid = Math.random().toString(36).slice(2, 7);
+  let token = 0, ctoken = 0;
+  const rows = $derived(projectRows().rows);
+  const rowsSorted = $derived(sortSchedules(list));
+  const problem = $derived(scheduleProblem(f));
+  const warn = $derived(frequentWarning(f));
+  const missing = $derived(err && /\(404\)/.test(err));
+  const cardTitle = id => (cards ?? []).find(c => c.id === id)?.title;
+  const name = s => { const t = targetOf(s); return t?.type === 'prompt' ? 'prompt' : (cardTitle(t?.id) ?? 'card not in the loaded list'); };
+  const short = s => { const t = targetOf(s); return t?.type === 'prompt' ? 'prompt' : (cardTitle(t?.id) ?? shortId(t?.id ?? s.id)); };
+
+  async function load() {
+    const my = ++token; list = null; err = ''; if (!project) return;
+    try { const r = await api(`/schedules?project=${enc(project)}`); if (my === token) list = r; } catch (e) { if (my === token) err = e.message; }
+  }
+  async function loadCards(pid) {
+    const my = ++ctoken; cards = null; cardsErr = ''; if (!pid) return;
+    try { const r = await api(`/projects/${enc(pid)}/cards`); if (my === ctoken) cards = r; } catch (e) { if (my === ctoken) cardsErr = e.message; }
+  }
+  onMount(() => { load(); });
+  $effect(() => { project; load(); });
+  $effect(() => { loadCards(project); });
+  // The form's project follows the list's project until the operator changes it there.
+  $effect(() => { f.project = project; f.card = ''; });
+
+  async function run(fn, msg, target) { actionErr = ''; const ok = await submit(fn, msg, target); if (!ok) actionErr = ui.failure; else await load(); return ok; }
+  const create = async () => { if (problem) return; const ok = await run(() => post('/schedules', schedulePayload(f)), 'Schedule created.', f.target === 'prompt' ? 'prompt schedule' : (cardTitle(f.card) ?? 'schedule')); if (ok) { showForm = false; f = {...blankSchedule(), project}; } };
+  // The answer is the run itself. It is kept per schedule and shown under it, ok or not; a failed run is not an error of this page.
+  const runNow = s => run(async () => { const r = await post(`/schedules/${enc(s.id)}/run`, {}); results[s.id] = {at: Date.now(), res: runResult(r), raw: r}; return r; }, r => (runResult(r).known ? (r.ok ? 'Schedule ran.' : 'Schedule ran and failed. See the result under it.') : 'The controller accepted the request but returned no run result.'), short(s));
+  const runDue = () => run(async () => { const r = await post('/schedules/run-due', {}); dueRuns = {at: Date.now(), runs: Array.isArray(r) ? r : []}; for (const x of dueRuns.runs) results[x.schedule_id] = {at: Date.now(), res: runResult(x), raw: x}; return r; }, r => { const m = runsSummary(r); return m.n ? `Ran ${m.n} due ${m.n === 1 ? 'schedule' : 'schedules'}: ${m.ok} ok, ${m.failed} failed.` : 'No schedule was due.'; }, 'due schedules');
+  const enable = (s, on) => run(() => post(`/schedules/${enc(s.id)}/enable`, {enabled: on}), on ? 'Schedule enabled.' : 'Schedule disabled.', short(s));
+  const remove = s => run(() => del(`/schedules/${enc(s.id)}`), 'Schedule deleted.', short(s));
+</script>
+
+<div class="stack">
+  <section class="panel" aria-labelledby="sc-h">
+    <header><h2 id="sc-h">Schedules {#if list}<span class="count" data-count>{list.length}</span>{/if}</h2>
+      <div class="cluster"><button class="btn small" onclick={load}>Refresh</button><button class="btn small primary" aria-expanded={showForm} aria-controls="sc-form" disabled={!project} onclick={() => (showForm = !showForm)}>{showForm ? 'Close form' : 'Add schedule'}</button></div></header>
+    <div class="body">
+      <p class="hint">A schedule runs a <b>card</b> (the controller readies it and dispatches it) or sends a <b>prompt</b> to orchestrator chat, <b>daily</b> at a time of day in UTC or at a fixed <b>interval</b>. Times are UTC. <b>Run now</b> really runs it and shows what the controller answered; <b>Disable</b> keeps the schedule but stops it from coming due. Agents can create schedules with their <code>schedule</code> tool, and those are listed here too. The controller does not record who created one.</p>
+      <Combo label="Project" bind:value={project} options={projectOptions(rows)} loading={ui.projects === null && !ui.projectsError} error={ui.projectsError && !rows.length ? ui.projectsError : ''} empty="The controller has no projects." placeholder="Search projects" />
+      <div class="cluster due-row"><ConfirmButton small danger={false} label="Run all due schedules" confirmLabel="Confirm: run every due schedule" disabled={ui.busy} onconfirm={runDue} />
+        <span class="hint xs" data-due-note>Runs every enabled schedule that is due now, in every project, not only the one chosen. The controller also sweeps due schedules about once a minute.</span></div>
+      {#if dueRuns}
+        <div class="note {dueRuns.runs.some(r => r.ok === false) ? 'warn' : 'ok'}" role="status" data-due-result>
+          {#if !dueRuns.runs.length}<p>No schedule was due.</p>
+          {:else}<p><b>{dueRuns.runs.length} due {dueRuns.runs.length === 1 ? 'schedule' : 'schedules'} ran:</b> {runsSummary(dueRuns.runs).ok} ok, {runsSummary(dueRuns.runs).failed} failed.</p>
+            <ul class="plain stack tight">{#each dueRuns.runs as r (r.schedule_id)}<li class="xs" data-due-run={r.schedule_id}><span class="badge" data-tone={r.ok ? 'ok' : 'bad'}><span class="shape" aria-hidden="true"></span>{r.ok ? 'ok' : 'failed'}</span> <code>{r.target}</code> {redactText(String(r.detail ?? '')).slice(0, 240)}</li>{/each}</ul>{/if}
+        </div>
+      {/if}
+      {#if !project}<p class="hint">Choose a project to see its schedules.</p>
+      {:else if err}<p class="note {missing ? 'warn' : 'bad'}" role={missing ? 'status' : 'alert'} data-sched-error>{missing ? 'This controller has no schedule endpoint (HTTP 404). ' : 'Schedules could not be read. '}{err}</p>
+      {:else if !list}<p class="hint">Loading schedules...</p>
+      {:else if !list.length}<div class="empty left" data-empty><h3>No schedules in {projectLabel(project)}</h3><p>Add one to run a card or a prompt on a timetable.</p></div>
+      {:else}
+        <ul class="plain stack tight" aria-label="Schedules of {projectLabel(project)}">
+          {#each rowsSorted as s (s.id)}
+            {@const k = normaliseKind(s.kind)}{@const t = targetOf(s)}{@const r = results[s.id]}
+            <li class="item-card" data-schedule={s.id} data-enabled={String(s.enabled)} data-target={t?.type ?? 'unknown'}>
+              <div class="between"><b data-sched-card>{#if t?.type === 'prompt'}<span class="badge plain">prompt</span> {redactText(t.text).slice(0, 120)}{redactText(t.text).length > 120 ? '...' : ''}{:else}{name(s)}{/if}</b>
+                <span class="badges"><span class="badge" data-tone={s.enabled ? 'ok' : 'warn'} data-sched-state><span class="shape" aria-hidden="true"></span>{s.enabled ? 'enabled' : 'disabled'}</span><span class="badge plain" data-sched-kind>{kindText(k)}</span></span></div>
+              <dl class="kv small-kv">
+                <dt>Runs</dt><dd data-sched-target>{t?.type === 'prompt' ? 'a prompt sent to orchestrator chat' : t?.type === 'card' ? 'a card, readied and dispatched' : 'unknown target'}</dd>
+                <dt>Next</dt><dd data-next>{#if s.enabled}<time datetime={s.next_at} title={clock(s.next_at)}>{relTime(s.next_at, ui.now)}</time> <span class="faint">{clock(s.next_at)}</span>{:else}<span class="muted">not while disabled</span>{/if}</dd>
+                <dt>Last run</dt><dd data-last>{#if s.last_at}<time datetime={s.last_at} title={clock(s.last_at)}>{relTime(s.last_at, ui.now)}</time>{:else}<span class="muted">never</span>{/if}</dd>
+                {#if t?.type === 'card'}<dt>Card</dt><dd><code class="faint">{shortId(t.id)}</code></dd>{/if}
+              </dl>
+              {#if r}
+                <div class="note {r.res.known ? (r.res.ok ? 'ok' : 'bad') : 'warn'}" role="status" data-run-result data-run-ok={r.res.known ? String(r.res.ok) : 'unknown'}>
+                  {#if r.res.known}<p><b>{r.res.ok ? 'Run ok.' : 'Run failed.'}</b> <span class="faint xs">{r.res.target}{r.res.at ? ' | ' + clock(r.res.at) : ''}</span></p>
+                    {#if r.res.detail}<div data-run-detail><Markdown text={r.res.detail} label="Run result" compact /></div>{:else}<p class="hint xs">The controller gave no detail.</p>{/if}
+                  {:else}<p>The controller accepted the request but did not return a run result (an older controller returns the schedule record only), so nothing is claimed about whether it worked.</p>{/if}
+                </div>
+              {/if}
+              <div class="cluster row-acts">
+                <ConfirmButton small danger={false} label="Run now" confirmLabel="Confirm: run it now" disabled={ui.busy} onconfirm={() => runNow(s)} />
+                <button class="btn small" disabled={ui.busy} onclick={() => enable(s, !s.enabled)} aria-label="{s.enabled ? 'Disable' : 'Enable'} the schedule for {short(s)}">{s.enabled ? 'Disable' : 'Enable'}</button>
+                <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy} onconfirm={() => remove(s)} />
+              </div>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+      {#if actionErr}<p class="note bad" role="alert" data-sched-action-error>{actionErr}</p>{/if}
+    </div>
+  </section>
+
+  {#if showForm}
+    <section class="panel" id="sc-form" aria-labelledby="sf-h">
+      <header><h2 id="sf-h">Add a schedule</h2></header>
+      <form class="body form narrow" onsubmit={e => { e.preventDefault(); create(); }} aria-label="Add a schedule">
+        <Combo label="Project for the schedule" bind:value={project} options={projectOptions(rows)} empty="The controller has no projects." placeholder="Search projects" />
+        <div class="field"><span id="tg-{uid}">Runs</span>
+          <div class="seg" role="group" aria-labelledby="tg-{uid}"><button type="button" aria-pressed={f.target === 'card'} onclick={() => (f.target = 'card')}>A card</button><button type="button" aria-pressed={f.target === 'prompt'} onclick={() => (f.target = 'prompt')}>A prompt</button></div></div>
+        {#if f.target === 'card'}
+          <Combo label="Card to run" bind:value={f.card} options={cardOptions(cards)} loading={cards === null && !cardsErr && !!project} error={cardsErr} empty="This project has no cards." placeholder="Search cards by title" />
+          <p class="hint xs">The controller readies the card and dispatches it when the schedule runs. It is dispatched only if the dispatch plan allows it, and the result says so.</p>
+        {:else}
+          <label class="field"><span>Prompt (sent to orchestrator chat)</span><textarea rows="4" bind:value={f.prompt} data-sched-prompt></textarea></label>
+          <p class="hint xs">Sent as one chat message to the orchestrator of this project, answered by the model chosen under Agents, Model routes. A prompt cannot hold a secret: nothing here is encrypted.</p>
+        {/if}
+        <div class="field"><span id="st-{uid}">Repeat</span>
+          <div class="seg" role="group" aria-labelledby="st-{uid}"><button type="button" aria-pressed={f.type === 'daily'} onclick={() => (f.type = 'daily')}>Daily at a time</button><button type="button" aria-pressed={f.type === 'interval'} onclick={() => (f.type = 'interval')}>Every interval</button></div></div>
+        {#if f.type === 'daily'}
+          <label class="field narrow-field"><span>Time of day (UTC)</span><input type="time" bind:value={f.time} required></label>
+        {:else}
+          <div class="split">
+            <label class="field"><span>Every</span><input type="number" min="1" step="1" bind:value={f.every} required></label>
+            <label class="field"><span>Unit</span><select bind:value={f.unit}>{#each UNITS as [u] (u)}<option value={u}>{u}</option>{/each}</select></label>
+          </div>
+        {/if}
+        {#if warn}<p class="hint warn-t" data-frequent>{warn}</p>{/if}
+        <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem}>Create schedule</button><button type="button" class="btn" onclick={() => (showForm = false)}>Cancel</button></div>
+        {#if problem}<p class="hint" data-problem>Not ready: {problem}</p>{/if}
+      </form>
+    </section>
+  {/if}
+</div>

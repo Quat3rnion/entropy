@@ -6,8 +6,9 @@
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import {ui, submit, projectLabel} from '../lib/store.svelte.js';
-  import {api, post, del, enc} from '../lib/api.js';
+  import {api, post, put, del, enc} from '../lib/api.js';
   import {redactDeep, relTime, clock} from '../lib/format.js';
+  import {configDraft, configParse, configProblem, sameJson} from '../lib/settings.js';
   import {splitExtensions, statusInfo, trustInfo, scopeLabel, scopeKey, installProblem, extensionPayload, extensionFormProblem, listQuery} from '../lib/management.js';
 
   let tab = $state('installed'), kind = $state('skill'), scope = $state('all'), q = $state('');
@@ -38,6 +39,18 @@
   const formProblem = $derived(extensionFormProblem(f));
   const addScope = $derived(f.scope === 'project' && ui.project ? `project:${ui.project}` : 'user');
 
+  // Configuration editor. It edits the config only: the controller keeps trust, the install note and enabled state as they are, and the result says so.
+  let cfgText = $state(''), cfgHidden = $state(false), cfgFor = $state(''), cfgErr = $state(''), cfgDone = $state(null);
+  $effect(() => { const p = picked; if (!p) { cfgFor = ''; return; } if (cfgFor !== p.id) { cfgFor = p.id; const d = configDraft(p.config, redactDeep(p.config)); cfgText = d.text; cfgHidden = d.hidden; cfgErr = ''; cfgDone = null; } });
+  const cfgParsed = $derived(configParse(cfgText));
+  const cfgHint = $derived(cfgParsed.error ?? (picked ? configProblem(picked.kind, cfgParsed.value) : ''));
+  const cfgDirty = $derived(!!picked && !cfgParsed.error && !sameJson(cfgParsed.value, picked.config));
+  const resetCfg = () => { if (!picked) return; const d = configDraft(picked.config, redactDeep(picked.config)); cfgText = d.text; cfgHidden = d.hidden; cfgErr = ''; };
+  async function saveCfg() {
+    if (!picked || cfgParsed.error || ui.busy) return; cfgErr = ''; cfgDone = null; const before = {trusted: picked.trusted, status: picked.status, note: picked.note ?? '', id: picked.id};
+    const ok = await submit(async () => { const r = await put(`/extensions/${enc(before.id)}/config`, {config: cfgParsed.value}); cfgDone = {before, after: {trusted: r.trusted, status: r.status, note: r.note ?? ''}}; await load(); return r; }, r => `Configuration of ${r.name} saved. Trust and enabled state were not changed.`, picked.name);
+    if (!ok) cfgErr = ui.failure; else { cfgHidden = false; }
+  }
   const add = () => submit(async () => { const r = await post('/extensions', extensionPayload(f, addScope)); kind = f.kind; f = blank(); showAdd = false; tab = 'catalog'; await load(); return r; }, r => `Added ${r.name} to the catalog. It is not installed.`, f.name.trim());
   const install = r => submit(async () => { const x = trust[r.id]; await post(`/extensions/${enc(r.id)}/install`, {trusted: x.ok, note: x.note.trim()}); trust[r.id] = {ok: false, note: ''}; await load(); }, `Installed ${r.name} with an explicit trust decision.`, r.name);
   const enable = (r, on) => submit(async () => { await post(`/extensions/${enc(r.id)}/enable`, {enabled: on}); await load(); }, `${r.name} ${on ? 'enabled' : 'disabled'}.`, r.name);
@@ -152,7 +165,7 @@
       </ul>
     {/if}
   {:else}
-    <p class="hint">A record's configuration is set when it is added. The controller has no update endpoint, so to change one, remove it and add it again.</p>
+    <p class="hint" data-config-intro>Edit the configuration of a catalog or installed entry. <b>Saving changes the configuration only.</b> It does not install, trust, enable or disable the entry, and it does not change the trust note. The controller checks the configuration and refuses one that is not valid.</p>
     <Combo label="Entry" bind:value={cfgSel} options={configChoices} empty="There are no {KIND[kind]} in this view." placeholder="Search {KIND[kind]} by name" />
     {#if picked}
       <div class="item-card" data-config={picked.id}>
@@ -161,7 +174,20 @@
           <dt>Trust</dt><dd>{picked.trusted ? 'trusted' : 'not trusted'}{picked.note ? ` (${picked.note})` : ''}</dd></dl>
         <h4>Configuration (secrets redacted)</h4>
         <pre aria-label="Configuration of {picked.name}">{JSON.stringify(redactDeep(picked.config), null, 2)}</pre>
-        <div class="cluster"><button class="btn small" disabled={tests[picked.id]?.loading} onclick={() => test(picked)}>Test configuration</button></div>
+        <form class="form cfg-edit" aria-label="Edit configuration of {picked.name}" onsubmit={e => { e.preventDefault(); saveCfg(); }} data-config-form>
+          <label class="field"><span>Configuration (JSON object)</span>
+            <textarea rows="8" bind:value={cfgText} spellcheck="false" autocomplete="off" aria-invalid={cfgText && cfgHint ? 'true' : undefined} aria-describedby="cfh-{uid}" data-config-text></textarea></label>
+          {#if cfgHidden}<p class="note warn" role="status" data-config-hidden>This configuration holds a value that looks like a secret, so it is not shown here and the box starts empty. Saving replaces the whole configuration with what you write. Secrets belong on the controller host, not in a catalog record.</p>{/if}
+          <p class="hint" id="cfh-{uid}" data-config-hint class:bad-t={cfgText && cfgHint}>{cfgText ? (cfgHint || (cfgDirty ? 'Valid. Not saved yet.' : 'No change from the saved configuration.')) : 'Skill: {"instructions": "..."}. MCP server: {"command": "program", "args": ["..."]} or {"url": "https://..."}.'}</p>
+          <p class="hint xs" data-config-keeps>Stays as it is when you save: <b>{picked.trusted ? 'trusted' : 'not trusted'}</b>, <b>{statusInfo(picked).label}</b>{picked.note ? ', and the trust note' : ''}.</p>
+          <div class="cluster"><button class="btn primary small" disabled={ui.busy || !!cfgParsed.error || !cfgDirty}>Save configuration</button><button type="button" class="btn small" disabled={!cfgText && !cfgHidden} onclick={resetCfg}>Discard changes</button>
+            <button type="button" class="btn small" disabled={tests[picked.id]?.loading} onclick={() => test(picked)}>Test configuration</button></div>
+          {#if cfgHint && cfgText && cfgDirty}<p class="hint xs" data-config-warn>The controller decides: {cfgHint}</p>{/if}
+        </form>
+        {#if cfgDone && cfgDone.before.id === picked.id}
+          {@const same = cfgDone.before.trusted === cfgDone.after.trusted && cfgDone.before.status === cfgDone.after.status && cfgDone.before.note === cfgDone.after.note}
+          <p class="note {same ? 'ok' : 'warn'}" role="status" data-config-saved>{same ? 'Configuration saved. Trust, the trust note and enabled state are unchanged.' : 'Configuration saved, but the controller also reports a different trust or enabled state than before. Check the badges above.'}</p>{/if}
+        {#if cfgErr}<p class="note bad" role="alert" data-config-error>The configuration was not saved: {cfgErr}</p>{/if}
         {@render testbox(picked)}
       </div>
     {/if}
