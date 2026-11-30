@@ -195,3 +195,17 @@ Still open: one automatic controller flow that runs the agent loop, verifier
 and publisher from a tick; extension content materialisation and in-place
 update; M8.4 live forge and Discord evidence; GitLab issue creation while the
 API is unavailable.
+
+## Status after M25 (commit 10dbef5)
+
+Agent memory is now durable and linked. Entries carry verbatim evidence,
+source identifiers, kind, scope, salience, confidence and status; typed links
+form a graph with bounded, cycle-safe chain traversal and ranked recall that
+records access. Recalled entries are injected into chat as data, never as
+instructions. The reference systems (OpenChamber memory and Muse-memory)
+document evidence, scopes, pinning and tidy-up but not claim-to-claim links or
+graph traversal, so link types and depth rules are Entropy design decisions.
+
+Provider Test now sends a real authenticated models request and caches the
+discovered model IDs on create or refresh. No credential is returned or stored
+by the probe.
