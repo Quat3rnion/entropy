@@ -737,6 +737,20 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            ("PUT", ["api", "extensions", id, "config"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self
+                    .controller
+                    .extensions
+                    .set_config(id, payload["config"].clone())
+                {
+                    Ok(record) => ok(json!(record)),
+                    Err(err) => bad(&err),
+                }
+            }
             ("POST", ["api", "extensions", id, "install"]) => {
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 match self.controller.extensions.install(
@@ -1615,6 +1629,19 @@ impl Api {
             route,
             "/api/health" | "/api/auth/login" | "/api/auth/session"
         );
+        // Changing credentials is an owner action, never a viewer action.
+        if self.require_auth && route == "/api/auth/password" {
+            let owner = match token {
+                Some(token) => self
+                    .controller
+                    .auth
+                    .require(token, crate::auth::Role::Owner),
+                None => Err("an owner session is required".to_string()),
+            };
+            if let Err(err) = owner {
+                return (401, json!({"error": err}).to_string());
+            }
+        }
         if self.require_auth && !public {
             let role = match token {
                 Some(token) => self

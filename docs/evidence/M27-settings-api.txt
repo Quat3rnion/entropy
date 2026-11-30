@@ -1,0 +1,10 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.97s
+     Running tests/m27_settings_api.rs (/arboretum/entropy-m22-target/debug/deps/m27_settings_api-597d862d6b794ca2)
+
+running 2 tests
+test credential_changes_require_an_owner_session ... ok
+test extension_config_can_be_updated_from_settings ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.37s
+
