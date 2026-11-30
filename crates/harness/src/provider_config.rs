@@ -58,6 +58,9 @@ pub struct ProviderConfig {
     /// Defaults to OpenAI-compatible when omitted by older clients.
     #[serde(default)]
     pub protocol: ProviderProtocol,
+    /// Model IDs discovered from the provider's models endpoint.
+    #[serde(default)]
+    pub models: Vec<String>,
     pub enabled: bool,
 }
 
@@ -114,6 +117,10 @@ impl ProviderStore {
             "ALTER TABLE providers ADD COLUMN protocol TEXT NOT NULL DEFAULT 'openai'",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE providers ADD COLUMN models TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
         Ok(Self {
             conn: Mutex::new(conn),
             secrets: None,
@@ -165,11 +172,11 @@ impl ProviderStore {
         let auth =
             serde_json::to_string(&config.auth).map_err(|e| ProviderError::Io(e.to_string()))?;
         conn.execute(
-            "INSERT INTO providers (id, name, kind, model, endpoint, auth, protocol, enabled)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO providers (id, name, kind, model, endpoint, auth, protocol, models, enabled)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind,
                model=excluded.model, endpoint=excluded.endpoint, auth=excluded.auth,
-               protocol=excluded.protocol, enabled=excluded.enabled",
+               protocol=excluded.protocol, models=excluded.models, enabled=excluded.enabled",
             params![
                 config.id,
                 config.name,
@@ -184,6 +191,8 @@ impl ProviderStore {
                     ProviderProtocol::OpenAI => "openai",
                     ProviderProtocol::Anthropic => "anthropic",
                 },
+                serde_json::to_string(&config.models)
+                    .map_err(|e| ProviderError::Io(e.to_string()))?,
                 config.enabled as i64
             ],
         )
@@ -219,6 +228,7 @@ impl ProviderStore {
             endpoint: endpoint.map(str::to_string),
             auth,
             protocol,
+            models: Vec::new(),
             enabled: true,
         })
     }
@@ -226,14 +236,15 @@ impl ProviderStore {
     pub fn list(&self) -> Result<Vec<ProviderConfig>, ProviderError> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare("SELECT id, name, kind, model, endpoint, auth, protocol, enabled FROM providers ORDER BY name")
+            .prepare("SELECT id, name, kind, model, endpoint, auth, protocol, models, enabled FROM providers ORDER BY name")
             .map_err(|e| ProviderError::Io(e.to_string()))?;
         let rows = stmt
             .query_map([], |row| {
                 let kind: String = row.get(2)?;
                 let auth: String = row.get(5)?;
                 let protocol: String = row.get(6)?;
-                let enabled: i64 = row.get(7)?;
+                let models: String = row.get(7)?;
+                let enabled: i64 = row.get(8)?;
                 Ok(ProviderConfig {
                     id: row.get(0)?,
                     name: row.get(1)?,
@@ -250,6 +261,7 @@ impl ProviderStore {
                     } else {
                         ProviderProtocol::OpenAI
                     },
+                    models: serde_json::from_str(&models).unwrap_or_default(),
                     enabled: enabled != 0,
                 })
             })

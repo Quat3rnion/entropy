@@ -1,0 +1,15 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.33s
+     Running tests/m24_memory_graph.rs (/arboretum/entropy-m22-target/debug/deps/m24_memory_graph-8881db59b646b2db)
+
+running 7 tests
+test explain_shows_links_and_supersession ... ok
+test entries_validate_and_preserve_provenance_counters ... ok
+test recall_ranks_relevant_entries_and_records_access ... ok
+test typed_links_form_a_filterable_graph ... ok
+test chains_find_a_path_and_bound_cycles ... ok
+test memory_api_round_trips_entries_links_and_chains ... ok
+test recalled_memory_is_injected_into_the_model_prompt ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+

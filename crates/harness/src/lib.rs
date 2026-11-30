@@ -32,6 +32,7 @@ pub mod knowledge;
 pub mod leases;
 pub mod lifecycle;
 pub mod memory;
+pub mod memory_graph;
 pub mod messaging;
 pub mod model_routing;
 pub mod notifications;

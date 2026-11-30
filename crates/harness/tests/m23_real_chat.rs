@@ -51,6 +51,7 @@ fn provider(base: String, protocol: ProviderProtocol, auth: AuthSource) -> Provi
         endpoint: Some(base),
         auth,
         protocol,
+        models: Vec::new(),
         enabled: true,
     }
 }

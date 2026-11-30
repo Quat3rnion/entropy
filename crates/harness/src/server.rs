@@ -251,6 +251,139 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            ("GET", ["api", "memory", "graph"]) => {
+                let filter = crate::memory_graph::MemoryFilter {
+                    scope: parse_memory_scope(query_param(path, "scope").as_deref()),
+                    kind: parse_memory_kind(query_param(path, "kind").as_deref()),
+                    tag: query_param(path, "tag"),
+                    include_inactive: query_param(path, "inactive").as_deref() == Some("1"),
+                    limit: query_param(path, "limit")
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(0),
+                };
+                match self.controller.memory.graph(&filter) {
+                    Ok(graph) => ok(json!(graph)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("GET", ["api", "memory", "stats"]) => match self.controller.memory.stats() {
+                Ok(stats) => ok(json!(stats)),
+                Err(err) => bad(&err.to_string()),
+            },
+            ("GET", ["api", "memory", "recall"]) => {
+                let filter = crate::memory_graph::MemoryFilter {
+                    scope: parse_memory_scope(query_param(path, "scope").as_deref()),
+                    limit: query_param(path, "limit")
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(8),
+                    ..crate::memory_graph::MemoryFilter::default()
+                };
+                match self
+                    .controller
+                    .memory
+                    .recall(query_param(path, "q").as_deref().unwrap_or(""), &filter)
+                {
+                    Ok(hits) => ok(json!(hits)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("GET", ["api", "memory", "explain", id]) => match self.controller.memory.explain(id) {
+                Ok(explanation) => ok(json!(explanation)),
+                Err(err) => bad(&err.to_string()),
+            },
+            ("GET", ["api", "memory", "chain", id]) => {
+                let to = query_param(path, "to");
+                let depth = query_param(path, "depth")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(4);
+                let nodes = query_param(path, "nodes")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(16);
+                match self
+                    .controller
+                    .memory
+                    .chain(id, to.as_deref(), depth, nodes)
+                {
+                    Ok(chain) => ok(json!(chain)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("GET", ["api", "memory", "links"]) => {
+                let direction = query_param(path, "direction").unwrap_or_else(|| "both".into());
+                let parsed = match direction.as_str() {
+                    "incoming" => crate::memory_graph::LinkDirection::Incoming,
+                    "outgoing" => crate::memory_graph::LinkDirection::Outgoing,
+                    _ => crate::memory_graph::LinkDirection::Both,
+                };
+                match self
+                    .controller
+                    .memory
+                    .links(query_param(path, "from").as_deref().unwrap_or(""), parsed)
+                {
+                    Ok(links) => ok(json!(links)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "memory", "links", "remove"]) => {
+                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                match self.controller.memory.unlink(
+                    payload["from"].as_str().unwrap_or(""),
+                    payload["to"].as_str().unwrap_or(""),
+                    parse_link_kind(payload["kind"].as_str().unwrap_or("relates_to")),
+                ) {
+                    Ok(()) => ok(json!({"removed": true})),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "memory", "links"]) => {
+                let link: crate::memory_graph::MemoryLink = match serde_json::from_str(body) {
+                    Ok(link) => link,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self.controller.memory.link(&link) {
+                    Ok(saved) => (201, serde_json::to_string(&saved).unwrap_or_default()),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "memory", "entries", id, "retract"]) => {
+                match self.controller.memory.retract(id) {
+                    Ok(()) => ok(json!({"id": id, "retracted": true})),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("PUT", ["api", "memory", "entries", id]) => {
+                let mut entry: crate::memory_graph::MemoryEntry = match serde_json::from_str(body) {
+                    Ok(entry) => entry,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                entry.id = id.to_string();
+                match self.controller.memory.upsert(&entry) {
+                    Ok(saved) => ok(json!(saved)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "memory", "entries"]) => {
+                let mut entry: crate::memory_graph::MemoryEntry = match serde_json::from_str(body) {
+                    Ok(entry) => entry,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                entry.id.clear();
+                match self.controller.memory.upsert(&entry) {
+                    Ok(saved) => (201, serde_json::to_string(&saved).unwrap_or_default()),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("DELETE", ["api", "memory", "entries", id]) => {
+                match self.controller.memory.delete(id) {
+                    Ok(()) => ok(json!({"id": id, "deleted": true})),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("GET", ["api", "memory", "entries", id]) => match self.controller.memory.get(id) {
+                Ok(Some(entry)) => ok(json!(entry)),
+                Ok(None) => not_found(id),
+                Err(err) => bad(&err.to_string()),
+            },
             ("GET", ["api", "model-routes"]) => {
                 let project = query_param(path, "project");
                 match self.controller.routes.list(project.as_deref()) {
@@ -454,7 +587,17 @@ impl Api {
                     auth,
                     protocol,
                 ) {
-                    Ok(provider) => (201, serde_json::to_string(&provider).unwrap_or_default()),
+                    Ok(provider) => {
+                        let _ = self.controller.refresh_provider_models(&provider.id);
+                        let saved = self
+                            .controller
+                            .providers
+                            .get(&provider.id)
+                            .ok()
+                            .flatten()
+                            .unwrap_or(provider);
+                        (201, serde_json::to_string(&saved).unwrap_or_default())
+                    }
                     Err(err) => bad(&err.to_string()),
                 }
             }
@@ -486,22 +629,46 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "providers", id, "test"]) => {
-                let status = match self.controller.providers.auth_status(id) {
-                    Ok(status) => status,
-                    Err(err) => return bad(&err.to_string()),
-                };
-                let enabled = self
-                    .controller
-                    .providers
-                    .get(id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|p| p.enabled);
-                use crate::provider_config::AuthStatus;
-                let authenticated = matches!(status, AuthStatus::Present | AuthStatus::NotRequired);
-                ok(json!({"id": id, "ok": enabled && authenticated, "auth": status}))
+            ("GET", ["api", "providers", id, "models"]) => {
+                match self.controller.providers.get(id) {
+                    Ok(Some(provider)) => ok(json!(provider.models)),
+                    Ok(None) => not_found(id),
+                    Err(err) => bad(&err.to_string()),
+                }
             }
+            ("POST", ["api", "providers", id, "models", "refresh"]) => {
+                match self.controller.refresh_provider_models(id) {
+                    Ok(probe) => {
+                        let models = self
+                            .controller
+                            .providers
+                            .get(id)
+                            .ok()
+                            .flatten()
+                            .map(|provider| provider.models)
+                            .unwrap_or_default();
+                        ok(json!({
+                            "id": id, "ok": probe.ok, "status": probe.status,
+                            "models": models, "error": probe.error
+                        }))
+                    }
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "providers", id, "test"]) => match self.controller.test_provider(id) {
+                Ok(probe) => {
+                    let status = self.controller.providers.auth_status(id).unwrap_or(
+                        crate::provider_config::AuthStatus::Missing {
+                            source: "unknown".to_string(),
+                        },
+                    );
+                    ok(json!({
+                        "id": id, "ok": probe.ok, "status": probe.status,
+                        "auth": status, "models": probe.models, "error": probe.error
+                    }))
+                }
+                Err(err) => bad(&err),
+            },
             ("GET", ["api", "extensions"]) => {
                 let scope = query_param(path, "scope");
                 let kind = query_param(path, "kind").map(|value| {
@@ -1501,6 +1668,34 @@ fn parse_compaction_method(value: &str) -> crate::compaction::Method {
         "shake" => Method::Shake,
         _ => Method::Soft,
     }
+}
+
+fn parse_memory_scope(value: Option<&str>) -> Option<crate::memory_graph::MemoryScope> {
+    use crate::memory_graph::MemoryScope;
+    let value = value?.trim();
+    if value.is_empty() || value == "global" {
+        return Some(MemoryScope::Global);
+    }
+    let (kind, id) = value.split_once(':')?;
+    if id.trim().is_empty() {
+        return None;
+    }
+    let id = id.to_string();
+    match kind {
+        "project" => Some(MemoryScope::Project { id }),
+        "agent" => Some(MemoryScope::Agent { id }),
+        "session" => Some(MemoryScope::Session { id }),
+        _ => None,
+    }
+}
+
+fn parse_memory_kind(value: Option<&str>) -> Option<crate::memory_graph::MemoryKind> {
+    serde_json::from_value(serde_json::Value::String(value?.to_string())).ok()
+}
+
+fn parse_link_kind(value: &str) -> crate::memory_graph::LinkKind {
+    serde_json::from_value(serde_json::Value::String(value.to_string()))
+        .unwrap_or(crate::memory_graph::LinkKind::RelatesTo)
 }
 
 fn parse_auth_source(
