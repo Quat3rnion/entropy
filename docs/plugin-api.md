@@ -204,10 +204,11 @@ end
 `POST /api/plugins/emit` rejects unknown event names with HTTP 400. It is the
 safe way to exercise a plugin without waiting for the lifecycle event.
 
-## Migration from extensions
+## Plugins, skills and MCP servers
 
-The old extension catalog still stores skill and MCP metadata with trust,
-install and enable states. It does not execute plugin code. New plugin code
-belongs here, in `plugins.db`, with explicit capability grants and receipts.
-A skill can be bundled by a plugin through `entropy.register`, but skills remain
-read-on-demand knowledge documents, not executable plugins.
+Plugins are one of three separate concepts. Skills are SKILL.md knowledge
+documents and MCP servers are external tool servers; both are stored in the
+extension catalog behind `/api/extensions`, but they are managed on their own
+pages and described in `docs/skills-and-mcp.md`. Executable plugin code belongs
+here, in `plugins.db`, with explicit capability grants and receipts. A plugin
+cannot grant trust to a skill or MCP server.

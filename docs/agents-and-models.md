@@ -89,6 +89,6 @@ A skill created by an agent is a proposal. Its status is `available` and its
 it becomes active. Editing config never grants trust. Supporting files are
 stored in `config.files`; paths must be relative and cannot contain `..`.
 
-The extension catalog also stores MCP metadata and is managed through
-`/api/extensions`. Executable plugin code belongs in the plugin API described
-in `docs/plugin-api.md`.
+MCP servers share the catalog storage but are a different concept; see
+`docs/skills-and-mcp.md`. Executable plugin code belongs in the plugin API
+described in `docs/plugin-api.md`.

@@ -116,6 +116,25 @@ See `docs/plugin-api.md` for the plugin SDK and payload shapes.
 | POST | `/api/extensions/:id/{install,enable,test}` | Trust, enable and test. |
 | DELETE | `/api/extensions/:id` | Remove. |
 
+## Skills, MCP servers and registry index
+
+See `docs/skills-and-mcp.md` for the trust model.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/skills`, `/api/mcp` | Catalog records of one kind. |
+| POST | `/api/mcp/:id/connect` | Trust-gated handshake and tool listing; never calls a tool. |
+| PUT | `/api/mcp/:id/access` | Classify one tool `read_only` or `blocked`. |
+| GET | `/api/registry/stats` | Entry counts and last sync per source. |
+| POST | `/api/registry/sync` | Index `skills.sh`, `mcp-registry` or `mcpmarket`; returns `next`. |
+| GET | `/api/registry/search` | Search the local index: `q`, `source`, `kind`, `limit`, `offset`. |
+| GET | `/api/registry/skills/preview?key=` | Inert SKILL.md preview from GitHub raw. |
+| POST | `/api/registry/skills/import` | Create an untrusted skill record. |
+| GET | `/api/registry/mcp/detail?key=` | One MCP Market page, on demand. |
+| POST | `/api/registry/mcp/import` | Create an untrusted MCP record from the official registry. |
+| GET | `/api/readiness` | First-run checklist. |
+| GET | `/api/permissions/:agent/saved` | Whether an operator saved a policy. |
+
 ## Schedules
 
 See `docs/schedules.md` for target and cadence shapes.
