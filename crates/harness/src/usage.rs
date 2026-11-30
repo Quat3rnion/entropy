@@ -84,6 +84,15 @@ pub struct UsageSummary {
 }
 
 impl UsageSummary {
+    /// Output tokens per second across recorded runs. None when the timing
+    /// or token data is unknown, so the UI can show `unknown` honestly.
+    pub fn output_tokens_per_second(&self) -> Option<f64> {
+        if self.latency_ms == 0 || self.records == 0 {
+            return None;
+        }
+        Some(self.output_tokens as f64 / (self.latency_ms as f64 / 1000.0))
+    }
+
     pub fn cache_hit_rate(&self) -> f64 {
         let read = self.cache_read_tokens as f64;
         let total = self.input_tokens as f64 + read;

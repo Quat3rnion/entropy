@@ -319,11 +319,19 @@ impl Controller {
                         policy: crate::tools::NetworkPolicy::Online,
                     };
                     match ToolRegistry::builtins().call(name, arguments, &ctx, &egress) {
-                        Ok(result) => response.text.push_str(&format!(
-                            "\n{name}: {} bytes of output",
-                            result.output.len()
-                        )),
-                        Err(err) => response.text.push_str(&format!("\n{name}: {err}")),
+                        Ok(result) => {
+                            let excerpt: String = result.output.chars().take(1200).collect();
+                            let redacted = crate::traces::TraceStore::redact(&excerpt);
+                            response.text.push_str(&format!(
+                                "\n{name} succeeded: {redacted}{}",
+                                if result.output.chars().count() > 1200 {
+                                    "\n[output truncated]"
+                                } else {
+                                    ""
+                                }
+                            ));
+                        }
+                        Err(err) => response.text.push_str(&format!("\n{name} failed: {err}")),
                     }
                 }
                 OrchestratorAction::AskApproval { id } => {
@@ -338,6 +346,13 @@ impl Controller {
                 }
                 OrchestratorAction::None => {}
             }
+        }
+        if let Some(id) = session_id {
+            let _ = self.sessions.append(
+                id,
+                "system",
+                &format!("controller handled {} chat actions", response.actions.len()),
+            );
         }
         Ok(response)
     }

@@ -3,6 +3,7 @@
 
 use crate::controller::Controller;
 use crate::dispatch::Decision;
+use crate::tools::ToolRegistry;
 use crate::verifier::CheckOutcome;
 use serde_json::{json, Value};
 use std::io::Cursor;
@@ -264,8 +265,12 @@ impl Api {
                 }
             }
             ("GET", ["api", "permissions", agent]) => {
-                ok(json!(self.controller.permissions.get(agent)))
+                match self.controller.permissions.get(agent) {
+                    Ok(set) => ok(json!(set)),
+                    Err(err) => bad(&err),
+                }
             }
+            ("GET", ["api", "tools"]) => ok(json!(ToolRegistry::builtins().names())),
             ("PUT", ["api", "permissions", agent]) => {
                 let set: crate::tool_permissions::PermissionSet = match serde_json::from_str(body) {
                     Ok(set) => set,
