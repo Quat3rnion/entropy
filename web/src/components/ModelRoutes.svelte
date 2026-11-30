@@ -7,13 +7,13 @@
   import ConfirmButton from './ConfirmButton.svelte';
   import {ui, submit, projectRows, projectLabel} from '../lib/store.svelte.js';
   import {api, post, del, enc} from '../lib/api.js';
-  import {projectOptions} from '../lib/format.js';
+  import {projectOptions, redactText} from '../lib/format.js';
   import {authInfo} from '../lib/management.js';
   import {providerOptions, modelOptions, keyOptions, routeApplies, splitRoutes, blankRoute, blankTarget, routeToForm, routePayload, routeProblem, moveItem, protocolLabel, protocolOf} from '../lib/routing.js';
 
   let {globals = null, projectAgents = null, pid = ''} = $props();
   let routes = $state(null), routesErr = $state(''), providers = $state(null), provErr = $state(''), auth = $state({});
-  let ed = $state(null), f = $state(blankRoute());
+  let ed = $state(null), f = $state(blankRoute()), refresh = $state({});
   const uid = Math.random().toString(36).slice(2, 7);
   const rows = $derived(projectRows().rows);
   const split = $derived(splitRoutes(routes));
@@ -29,6 +29,13 @@
   async function loadRoutes() { try { routes = await api('/model-routes'); routesErr = ''; } catch (e) { routesErr = e.message; routes = []; } }
   onMount(() => { loadRoutes(); loadProviders(); });
 
+  // Asks the endpoint for its models again (POST /api/providers/:id/models/refresh) and reads the providers so the select shows them.
+  async function refreshModels(id) {
+    if (!id) return; refresh[id] = {loading: true};
+    try { const r = await post(`/providers/${enc(id)}/models/refresh`, {}); refresh[id] = {result: r}; await loadProviders(); }
+    catch (e) { refresh[id] = {error: e.message}; }
+  }
+  const refreshNote = id => { const r = refresh[id]; return !r ? null : r.loading ? {tone: 'unknown', text: 'Refreshing...'} : r.error ? {tone: 'bad', text: `Refreshing failed: ${redactText(r.error)}`} : r.result.ok ? {tone: 'ok', text: `HTTP ${r.result.status}: ${(r.result.models ?? []).length} models found.`} : {tone: 'bad', text: `${r.result.status ? 'HTTP ' + r.result.status : 'No HTTP response'}: the refresh failed.${r.result.error ? ' ' + redactText(r.result.error) : ''}`}; };
   const provider = id => (providers ?? []).find(p => p.id === id);
   function stateOf(t) {
     const p = provider(t.provider_id);
@@ -57,6 +64,14 @@
     if (ed?.key === r.key) close();
   }, `Route for ${r.key} removed.`, r.key);
 </script>
+
+{#snippet refreshRow(id)}
+  {#if id}{@const p = provider(id)}{@const n = refreshNote(id)}
+    <div class="cluster" data-model-refresh={id}><button type="button" class="btn small" disabled={refresh[id]?.loading} onclick={() => refreshModels(id)} aria-label="Refresh the models of {p?.name ?? 'this provider'}">{refresh[id]?.loading ? 'Refreshing...' : 'Refresh models'}</button>
+      <span class="faint xs" data-model-count>{(p?.models ?? []).length ? `${p.models.length} discovered` : 'none discovered yet'}</span>
+      {#if n && !refresh[id]?.loading}<span class="xs {n.tone === 'bad' ? 'bad-t' : 'ok-t'}" role="status" data-refresh-note>{n.text}</span>{/if}</div>
+  {/if}
+{/snippet}
 
 {#snippet target(t, n, label)}
   {@const st = stateOf(t)}{@const p = provider(t.provider_id)}
@@ -131,6 +146,7 @@
           <p class="eyebrow">Primary</p>
           <Combo label="Primary provider" bind:value={f.primary.provider_id} options={provOpts} loading={providers === null && !provErr} error={provErr} empty="The controller lists no providers." placeholder="Search providers" onchange={id => setProvider(f.primary, id)} />
           <Combo label="Primary model" bind:value={f.primary.model} options={modelOptions(providers, f.primary.provider_id, f.primary.model)} empty={f.primary.provider_id ? 'This provider record has no model.' : 'Choose a provider first.'} placeholder="Search models" />
+          {@render refreshRow(f.primary.provider_id)}
         </div>
         {#each f.fallbacks as t, i (i)}
           <div class="tgt" data-form-target={i + 1}>
@@ -141,10 +157,11 @@
                 <button type="button" class="btn small" onclick={() => dropFallback(i)} aria-label="Remove fallback {i + 1}">Remove</button></span></div>
             <Combo label="Fallback {i + 1} provider" bind:value={t.provider_id} options={provOpts} empty="The controller lists no providers." placeholder="Search providers" onchange={id => setProvider(t, id)} />
             <Combo label="Fallback {i + 1} model" bind:value={t.model} options={modelOptions(providers, t.provider_id, t.model)} empty={t.provider_id ? 'This provider record has no model.' : 'Choose a provider first.'} placeholder="Search models" />
+            {@render refreshRow(t.provider_id)}
           </div>
         {/each}
         <div><button type="button" class="btn small" onclick={addFallback} disabled={!providers?.length}>Add fallback</button></div>
-        <p class="hint xs">Models come from the chosen provider record. To use another model, add a provider record for it.</p>
+        <p class="hint xs">Models are the one on the provider record plus the ones the controller discovered from its endpoint. Refresh asks the endpoint again.</p>
       </fieldset>
 
       <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem}>{ed.key ? 'Save changes' : existing ? 'Replace route' : 'Save route'}</button><button type="button" class="btn" onclick={close}>Cancel</button></div>

@@ -96,6 +96,19 @@ export function providerTestVerdict(r, enabled) {
   return {tone: 'ok', text: `Enabled and ${a.label}. This is a configuration check; no request was sent to the model.`};
 }
 
+// A controller that sends a real request answers {id, ok, status, auth, models, error}: status is the HTTP status (0 when no request was sent, for example
+// because the credential is missing), models what /v1/models listed. An older controller answers {ok, auth} only; that is a configuration check.
+export const isLiveTest = r => !!r && typeof r === 'object' && typeof r.status === 'number';
+export const modelList = r => (Array.isArray(r?.models) ? r.models.filter(x => typeof x === 'string') : []);
+export function testOutcome(r, enabled) {
+  if (!isLiveTest(r)) return {live: false, ...providerTestVerdict(r, enabled), status: null, error: '', models: []};
+  const a = authInfo(r.auth), models = modelList(r), error = typeof r.error === 'string' ? r.error : '';
+  if (enabled === false && r.status === 0) return {live: true, tone: 'warn', text: `The provider is disabled, so no request was sent. Credential: ${a.label}.`, status: 0, error, models};
+  if (r.status === 0) return {live: true, tone: 'bad', text: `No request was sent${error ? '' : ' (no reason given)'}. Credential: ${a.label}.`, status: 0, error, models};
+  if (r.ok) return {live: true, tone: 'ok', text: `The endpoint answered HTTP ${r.status}: the request worked.`, status: r.status, error, models};
+  return {live: true, tone: 'bad', text: `The endpoint answered HTTP ${r.status}: the request failed.`, status: r.status, error, models};
+}
+
 // ---- Extensions ----
 export const scopeKey = s => (s === 'user' || s == null ? 'user' : typeof s === 'string' ? s : s.project ? `project:${s.project}` : 'unknown');
 export function scopeLabel(s, projectName = () => '') {

@@ -8,9 +8,9 @@
   import {api, post, put, del, enc} from '../lib/api.js';
   import {redactText, shortId} from '../lib/format.js';
   import {presetProtocol, protocolLabel, protocolOf, PROTOCOLS} from '../lib/routing.js';
-  import {envNameProblem, credentialPathProblem, endpointProblem, keyProblem, providerPayload, keepAuth, authRef, authInfo, providerTestVerdict, presetOptions, presetDefaults, presetFlow, presetIsOAuth} from '../lib/management.js';
+  import {envNameProblem, credentialPathProblem, endpointProblem, keyProblem, providerPayload, keepAuth, authRef, authInfo, providerTestVerdict, testOutcome, modelList, presetOptions, presetDefaults, presetFlow, presetIsOAuth} from '../lib/management.js';
 
-  let list = $state(null), err = $state(''), auth = $state({}), tests = $state({}), editing = $state(''), shown = $state(false);
+  let list = $state(null), err = $state(''), auth = $state({}), tests = $state({}), refreshes = $state({}), manualModel = $state(false), editing = $state(''), shown = $state(false);
   let presets = $state(null), presetErr = $state(''), presetId = $state(''), oauth = $state(null), oauthErr = $state(''), oauthOpen = $state(false);
   const blank = () => ({name: '', kind: 'hosted', protocol: 'openai', model: '', endpoint: '', auth: 'inline', apiKey: '', envVar: '', filePath: ''});
   let f = $state(blank());
@@ -54,6 +54,7 @@
   }
   function edit(p) {
     editing = p.id; shown = true; presetId = '';
+    manualModel = false;
     f = {name: p.name, kind: p.kind, protocol: protocolOf(p), model: p.model, endpoint: p.endpoint ?? '', auth: p.auth?.type === 'inline' ? 'keep' : p.auth?.type ?? 'none', apiKey: '', envVar: p.auth?.var ?? '', filePath: p.auth?.path ?? ''};
   }
   function reset() { editing = ''; f = blank(); presetId = ''; shown = false; }
@@ -61,13 +62,14 @@
   const save = () => submit(async () => {
     const body = providerPayload(f.auth === 'keep' ? {...f, auth: 'none'} : f);
     let msg = 'Provider created.';
-    if (!editing) await post('/providers', body);
+    const found = made => ('models' in (made ?? {}) ? (modelList(made).length ? ` ${modelList(made).length} ${modelList(made).length === 1 ? 'model was' : 'models were'} discovered.` : ' No models were discovered; the endpoint may not list them, so the model you chose is used.') : '');
+    if (!editing) msg += found(await post('/providers', body));
     else if (f.auth === 'inline') {
       // PUT cannot take a new key, so the record is created again and the old one removed. The id changes.
       const made = await post('/providers', body);
       if (current && !current.enabled) await put(`/providers/${enc(made.id)}`, {...made, enabled: false});
       await del(`/providers/${enc(editing)}`);
-      msg = 'Key replaced. A new provider record holds it and the old record was removed, so the id changed.';
+      msg = 'Key replaced. A new provider record holds it and the old record was removed, so the id changed.' + found(made);
     } else {
       await put(`/providers/${enc(editing)}`, {...body, auth: f.auth === 'keep' ? keepAuth(current?.auth) : body.auth, id: editing, enabled: current?.enabled ?? true});
       msg = 'Provider updated.';
@@ -76,6 +78,11 @@
   }, m => m, f.name.trim());
   const toggle = p => submit(async () => { await put(`/providers/${enc(p.id)}`, {...p, auth: keepAuth(p.auth), enabled: !p.enabled}); await load(); }, p.enabled ? 'Provider disabled.' : 'Provider enabled.', p.name);
   const remove = p => submit(async () => { await del(`/providers/${enc(p.id)}`); if (editing === p.id) reset(); delete tests[p.id]; await load(); }, 'Provider removed.', p.name);
+  async function refreshModels(p) {
+    refreshes[p.id] = {loading: true};
+    try { const r = await post(`/providers/${enc(p.id)}/models/refresh`, {}); refreshes[p.id] = {result: r}; await load(); }
+    catch (e) { refreshes[p.id] = {error: e.message}; }
+  }
   async function test(p) {
     tests[p.id] = {loading: true};
     try { tests[p.id] = {result: await post(`/providers/${enc(p.id)}/test`, {})}; await loadAuth(p); }
@@ -86,7 +93,7 @@
 <div class="stack">
   <div class="note info" role="note">
     <b>Secrets stay on the controller host.</b> A key you type here is sent once, encrypted by the controller and never shown again: afterwards this page shows only that a credential is present. You can also store the <i>name</i> of an environment variable or the <i>path</i> of a credential file on the controller host.
-    <b>Test</b> checks that the provider is enabled and that its credential is there. It does not call the model, so a passing test does not prove the endpoint or the key works.
+    <b>Test</b> sends a real authenticated request to the endpoint and shows the HTTP status, whether it worked, the controller's error and the models it listed. The credential is never shown. A controller older than live tests answers with a configuration check only, and the result says so.
   </div>
 
   <section class="panel" aria-labelledby="pv-h">
@@ -110,6 +117,7 @@
                 </span></div>
               <dl class="kv small-kv">
                 <dt>Model</dt><dd><code>{p.model}</code></dd>
+                <dt>Models</dt><dd data-models-line>{#if p.models?.length}<details class="disclosure inline"><summary>{p.models.length} discovered</summary><ul class="plain mem-models" aria-label="Discovered models of {p.name}">{#each p.models.slice(0, 80) as m (m)}<li><code>{m}</code></li>{/each}</ul>{#if p.models.length > 80}<p class="hint xs">{p.models.length - 80} more not listed.</p>{/if}</details>{:else if 'models' in p}<span class="muted">none discovered yet</span>{:else}<span class="muted">not reported by this controller</span>{/if}</dd>
                 <dt>Protocol</dt><dd><code data-protocol>{protocolOf(p)}</code>{#if !p.protocol} <span class="faint">not reported by the controller, so openai applies</span>{/if}</dd>
                 <dt>Endpoint</dt><dd>{#if p.endpoint}<code class="wrap-any">{redactText(p.endpoint)}</code>{:else}<span class="muted">none (local provider)</span>{/if}</dd>
                 <dt>Credential</dt><dd><code class="wrap-any" data-ref>{authRef(p.auth)}</code>{#if p.auth?.type === 'env' || p.auth?.type === 'file'} <span class="faint">on the controller host</span>{/if}</dd>
@@ -119,11 +127,22 @@
               <div class="cluster" style="margin-top:var(--s-2)">
                 <button class="btn small" disabled={ui.busy} onclick={() => edit(p)} aria-label="Edit provider {p.name}">Edit</button>
                 <button class="btn small" disabled={ui.busy} onclick={() => toggle(p)} aria-label="{p.enabled ? 'Disable' : 'Enable'} provider {p.name}">{p.enabled ? 'Disable' : 'Enable'}</button>
-                <button class="btn small" disabled={t?.loading} onclick={() => test(p)} aria-label="Test provider {p.name}" title="Checks enabled state and credential presence only">{t?.loading ? 'Testing...' : 'Test'}</button>
+                <button class="btn small" disabled={t?.loading} onclick={() => test(p)} aria-label="Test provider {p.name}" title="Sends a real authenticated request to the endpoint">{t?.loading ? 'Testing...' : 'Test'}</button>
+                <button class="btn small" disabled={refreshes[p.id]?.loading} onclick={() => refreshModels(p)} aria-label="Refresh the models of {p.name}" title="Asks the endpoint which models it offers">{refreshes[p.id]?.loading ? 'Refreshing...' : 'Refresh models'}</button>
                 <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy} onconfirm={() => remove(p)} />
               </div>
               {#if t?.error}<p class="note bad" role="alert">Test failed: {t.error}</p>
-              {:else if t?.result}{@const v = providerTestVerdict(t.result, p.enabled)}<p class="note {v.tone === 'ok' ? 'ok' : v.tone === 'bad' ? 'bad' : 'warn'}" role="status" data-test={p.id}><b>Configuration check:</b> {v.text}</p>{/if}
+              {:else if t?.result}{@const v = testOutcome(t.result, p.enabled)}
+                <div class="note {v.tone === 'ok' ? 'ok' : v.tone === 'bad' ? 'bad' : 'warn'}" role="status" data-test={p.id} data-live={v.live ? 'yes' : 'no'}>
+                  {#if v.live}<p><b>Live request:</b> <span data-test-status>{v.status ? `HTTP ${v.status}` : 'no HTTP response'}</span>, <span data-test-ok>{t.result.ok ? 'ok' : 'failed'}</span>. {v.text}</p>
+                    {#if v.error}<p data-test-error><b>Controller error:</b> {redactText(v.error)}</p>{/if}
+                    <p data-test-models>{v.models.length ? `${v.models.length} ${v.models.length === 1 ? 'model' : 'models'} discovered.` : 'No models were listed.'}</p>
+                    {#if v.models.length}<details class="disclosure inline"><summary>Show the models</summary><ul class="plain mem-models" aria-label="Models found by the test">{#each v.models.slice(0, 80) as m (m)}<li><code>{m}</code></li>{/each}</ul>{#if v.models.length > 80}<p class="hint xs">{v.models.length - 80} more not listed.</p>{/if}</details>{/if}
+                  {:else}<p><b>Configuration check:</b> {v.text}</p>{/if}
+                </div>{/if}
+              {#if refreshes[p.id]?.error}<p class="note bad" role="alert" data-refresh-error>Refreshing the models failed: {refreshes[p.id].error}</p>
+              {:else if refreshes[p.id]?.result}{@const r = refreshes[p.id].result}
+                <p class="note {r.ok ? 'ok' : 'bad'}" role="status" data-refresh={p.id}><b>Model refresh:</b> {r.status ? `HTTP ${r.status}` : 'no HTTP response'}, {r.ok ? 'ok' : 'failed'}. {modelList(r).length} {modelList(r).length === 1 ? 'model' : 'models'} found.{#if r.error} <span data-refresh-controller-error>{redactText(r.error)}</span>{/if}</p>{/if}
             </li>
           {/each}
         </ul>
@@ -159,7 +178,17 @@
           <div class="seg" role="group" aria-labelledby="pp-{uid}">
             {#each PROTOCOLS as pr (pr)}<button type="button" aria-pressed={f.protocol === pr} onclick={() => (f.protocol = pr)}>{protocolLabel(pr)}</button>{/each}</div></div>
         <p class="hint xs">How the controller talks to the endpoint. A preset sets it from its kind (an unlisted kind is OpenAI-compatible unless its address names anthropic). Change it here if the endpoint speaks the other protocol.</p>
-        <label class="field"><span>Model</span><input bind:value={f.model} required autocomplete="off" spellcheck="false" placeholder="model name"></label>
+        {#if editing && current?.models?.length && !manualModel}
+          <Combo label="Model (discovered from the endpoint)" bind:value={f.model} options={current.models.map(m => ({value: m, label: m}))} fallback={f.model ? `${f.model} (set on this record, not in the discovered list)` : ''} empty="No models were discovered." placeholder="Search models" />
+          <div class="cluster"><button type="button" class="btn small" onclick={() => (manualModel = true)}>Type a model name instead</button>
+            <button type="button" class="btn small" disabled={refreshes[editing]?.loading} onclick={() => current && refreshModels(current)}>{refreshes[editing]?.loading ? 'Refreshing...' : 'Refresh models'}</button>
+            <span class="faint xs">{current.models.length} discovered</span></div>
+        {:else}
+          <label class="field"><span>Model</span><input bind:value={f.model} required autocomplete="off" spellcheck="false" placeholder="model name"></label>
+          {#if editing}<div class="cluster">{#if current?.models?.length}<button type="button" class="btn small" onclick={() => (manualModel = false)}>Choose from the discovered models</button>{/if}
+            <button type="button" class="btn small" disabled={refreshes[editing]?.loading} onclick={() => current && refreshModels(current)}>{refreshes[editing]?.loading ? 'Refreshing...' : 'Refresh models'}</button>
+            {#if current && 'models' in current && !current.models.length}<span class="faint xs">No models discovered yet.</span>{/if}</div>{/if}
+        {/if}
         <label class="field"><span>Endpoint {f.kind === 'hosted' ? '(required)' : '(optional)'}</span>
           <input bind:value={f.endpoint} type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://host.example/v1" aria-invalid={f.endpoint && problems.endpoint ? 'true' : undefined} aria-describedby="pe-{uid}"></label>
         <p class="hint" id="pe-{uid}" class:bad-t={f.endpoint && problems.endpoint}>{(f.endpoint && problems.endpoint) || 'No user name, password or key in the address.'}</p>

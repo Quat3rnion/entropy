@@ -22,10 +22,12 @@ export const protocolOf = p => (p?.protocol === 'anthropic' ? 'anthropic' : 'ope
 export const providerOptions = list => (Array.isArray(list) ? list : []).map(p => ({value: p.id, label: p.name || p.id,
   sub: `${p.model || 'no model'} | ${protocolLabel(protocolOf(p))} | ${p.enabled ? 'enabled' : 'disabled'}`, keywords: `${p.model} ${p.kind} ${protocolOf(p)} ${p.enabled ? 'enabled' : 'disabled'}`}));
 
-// The models of a provider: the one on its record, plus a model a saved route already uses (marked) so an existing route can be opened and saved unchanged.
+// The models of a provider: the one on its record, the models the controller discovered from its endpoint (GET /api/providers, field models), plus a model a saved
+// route already uses (marked) so an existing route can be opened and saved unchanged.
 export function modelOptions(providers, providerId, saved = '') {
   const p = (providers ?? []).find(x => x.id === providerId); if (!p) return [];
   const out = p.model ? [{value: p.model, label: p.model, sub: 'the model of this provider record'}] : [];
+  for (const m of Array.isArray(p.models) ? p.models : []) if (typeof m === 'string' && m && !out.some(o => o.value === m)) out.push({value: m, label: m, sub: 'discovered from the provider endpoint'});
   if (saved && !out.some(o => o.value === saved)) out.push({value: saved, label: saved, sub: 'saved in this route, not on the provider record'});
   return out;
 }

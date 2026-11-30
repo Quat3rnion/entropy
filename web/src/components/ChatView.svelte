@@ -102,8 +102,6 @@
   <NoProject text="Chat talks to the orchestrator of one project." />
 {:else}
 <div class="stack">
-  <p class="note info slim" role="note"><b>The controller handles every message.</b> It parses <code>/commands</code>, <code>$skills</code> and <code>@tool {'{json}'}</code> and applies the actions itself; slash commands get fixed answers and no model is called. Any other message goes to the model chosen below, and each reply names the model that answered. If no model can answer, the controller says why and no reply is made up.</p>
-
   <section class="panel console" aria-labelledby="ch-h">
     <header class="c-head">
       <h2 id="ch-h">Chat</h2>

@@ -1,6 +1,6 @@
 // Remembered operator view state. Storage is injected so the logic is testable.
 const KEY = 'entropy.operator.v2';
-export const VIEWS = ['board', 'chat', 'queue', 'activity', 'files', 'knowledge', 'sessions', 'settings'];
+export const VIEWS = ['board', 'chat', 'queue', 'activity', 'files', 'knowledge', 'memory', 'sessions', 'settings'];
 export const BOARD_MODES = ['kanban', 'list', 'graph'];
 
 export const DEFAULTS = {

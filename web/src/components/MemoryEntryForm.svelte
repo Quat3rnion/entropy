@@ -1,0 +1,68 @@
+<script>
+  // Create or edit one memory entry (POST /api/memory/entries, PUT /api/memory/entries/:id). Scope owners and sources are chosen from loaded lists. When editing, the
+  // status, the superseded-by link and the access counters stay as the controller has them.
+  import Combo from './Combo.svelte';
+  import {ui, submit} from '../lib/store.svelte.js';
+  import {post, put, enc} from '../lib/api.js';
+  import {KINDS, SCOPE_TYPES, TITLE_MAX, BODY_MAX, EVIDENCE_MAX, blankEntry, entryToForm, entryProblem, formToEntry, kindOptions, tagWarning, tagsOf, KIND_HELP} from '../lib/memory.js';
+
+  let {entry = null, ownerOptions = {}, sourceOpts = [], onsaved, oncancel} = $props();
+  let f = $state(entry ? entryToForm(entry) : blankEntry()), err = $state('');
+  const uid = Math.random().toString(36).slice(2, 7);
+  const problem = $derived(entryProblem(f));
+  const warn = $derived(tagWarning(f));
+  const owners = $derived(f.scopeType === 'project' ? ownerOptions.projects ?? [] : f.scopeType === 'agent' ? ownerOptions.agents ?? [] : f.scopeType === 'session' ? ownerOptions.sessions ?? [] : []);
+  const withSaved = $derived([...sourceOpts, ...(f.source && !sourceOpts.some(o => o.value === f.source) ? [{value: f.source, label: f.source, sub: 'kept from the saved entry'}] : [])]);
+  const ownerLabel = $derived(f.scopeType === 'project' ? 'Project' : f.scopeType === 'agent' ? 'Agent' : 'Session');
+  const chars = (s, max) => `${[...s].length} of ${max}`;
+
+  function setType(t) { f.scopeType = t; f.scopeId = ''; }
+  const addEvidence = () => { f.evidence = [...f.evidence, {quote: '', source: ''}]; };
+  const dropEvidence = i => { f.evidence = f.evidence.filter((_, k) => k !== i); };
+  async function save() {
+    if (problem) return; err = '';
+    const body = formToEntry(f, entry);
+    const ok = await submit(async () => (entry ? put(`/memory/entries/${enc(entry.id)}`, body) : post('/memory/entries', body)), r => `Memory ${r.title} saved.`, f.title.trim());
+    if (!ok) { err = ui.failure; return; }
+    onsaved?.();
+  }
+</script>
+
+<form class="form" onsubmit={e => { e.preventDefault(); save(); }} aria-label={entry ? 'Edit memory entry' : 'New memory entry'}>
+  <label class="field"><span>Title <span class="faint xs" data-count="title">{chars(f.title, TITLE_MAX)}</span></span><input bind:value={f.title} required maxlength={TITLE_MAX + 20} autocomplete="off" aria-invalid={f.title && problem.startsWith('The title') ? 'true' : undefined}></label>
+  <label class="field"><span>Memory <span class="faint xs" data-count="body">{chars(f.body, BODY_MAX)}</span></span><textarea rows="5" bind:value={f.body} required></textarea></label>
+  <div class="split">
+    <Combo label="Kind of memory" bind:value={f.kind} options={kindOptions()} empty="No kinds." placeholder="Search kinds" />
+    <div class="field"><span id="ms-{uid}">Belongs to</span>
+      <div class="seg scroll" role="group" aria-labelledby="ms-{uid}">{#each SCOPE_TYPES as t (t)}<button type="button" aria-pressed={f.scopeType === t} onclick={() => setType(t)}>{t}</button>{/each}</div></div>
+  </div>
+  {#if f.scopeType !== 'global'}
+    <Combo label="{ownerLabel} this memory belongs to" bind:value={f.scopeId} options={owners} fallback={f.scopeId ? `${f.scopeType} ${f.scopeId} (not in the loaded list)` : ''}
+      empty="Nothing of this kind is loaded. {f.scopeType === 'session' ? 'Sessions are listed for the open project.' : ''}" placeholder="Search" />
+  {/if}
+  <p class="hint xs">{KIND_HELP[f.kind]}. Global memory is seen by every agent; the other scopes limit who recalls it.</p>
+  <div class="split">
+    <label class="field"><span>Salience {Math.round(f.salience * 100)}%</span><input type="range" min="0" max="1" step="0.05" bind:value={f.salience} aria-label="Salience, how useful for unrelated future work"></label>
+    <label class="field"><span>Confidence {Math.round(f.confidence * 100)}%</span><input type="range" min="0" max="1" step="0.05" bind:value={f.confidence} aria-label="Confidence, how strongly the claim is held"></label>
+  </div>
+  <label class="field"><span>Tags (separate with commas or spaces)</span><input bind:value={f.tags} autocomplete="off" spellcheck="false" placeholder="infra, deploy"></label>
+  {#if warn}<p class="hint warn-t" data-tag-warning>{warn}</p>{/if}
+  <label class="check"><input type="checkbox" bind:checked={f.pinned}> Pinned: recall ranks it higher</label>
+  <Combo label="Source (where this was learned)" bind:value={f.source} options={withSaved} clearable empty="No session or card is loaded for the open project. The source stays empty." placeholder="None" />
+
+  <fieldset class="field evid"><legend>Evidence <span class="faint xs">{f.evidence.length} of {EVIDENCE_MAX}</span></legend>
+    {#each f.evidence as x, i (i)}
+      <div class="item-card" data-evidence-form={i}>
+        <label class="field"><span>Quote {i + 1}</span><textarea rows="2" bind:value={x.quote}></textarea></label>
+        <Combo label="Evidence {i + 1} source" bind:value={x.source} options={sourceOpts} clearable fallback={x.source} empty="No session or card is loaded." placeholder="None" />
+        <div><button type="button" class="btn small" onclick={() => dropEvidence(i)} aria-label="Remove evidence {i + 1}">Remove evidence</button></div>
+      </div>
+    {/each}
+    <div><button type="button" class="btn small" onclick={addEvidence} disabled={f.evidence.length >= EVIDENCE_MAX}>Add evidence</button></div>
+  </fieldset>
+
+  {#if entry && entry.status !== 'active'}<p class="note warn" role="status">This entry is {entry.status}{entry.superseded_by ? ' (superseded by another entry)' : ''}. Saving keeps that status.</p>{/if}
+  <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem}>{entry ? 'Save changes' : 'Create entry'}</button><button type="button" class="btn" onclick={oncancel}>Cancel</button></div>
+  {#if problem}<p class="hint" data-problem>Not ready: {problem}</p>{/if}
+  {#if err}<p class="note bad" role="alert" data-form-error>{err}</p>{/if}
+</form>

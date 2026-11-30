@@ -58,3 +58,7 @@ test('a turn keeps model and error; an answer with a model is never an echo; an 
   const other = makeTurn('hi', {text: 'hello', model: null, error: null, commands: [], actions: []}); assert.equal(modelInfo(other).state, 'unknown'); assert.equal(modelInfo(makeTurn('/help', {text: 'x', commands: ['/help'], actions: []})).state, 'control');
   assert.equal(makeTurn('x', {text: 'y', model: '  ', error: ''}).model, null);
 });
+
+test('route model choices include the models the controller discovered, once, and mark them', () => {
+  const ps = [{id: 'p', name: 'P', model: 'm1', models: ['m1', 'm2', 'm3'], enabled: true}]; const o = modelOptions(ps, 'p'); assert.deepEqual(o.map(x => x.value), ['m1', 'm2', 'm3']); assert.match(o[1].sub, /discovered from the provider endpoint/); assert.deepEqual(modelOptions(ps, 'p', 'old').map(x => x.value), ['m1', 'm2', 'm3', 'old']); assert.deepEqual(modelOptions([{id: 'q', model: 'x'}], 'q').map(x => x.value), ['x']);
+});

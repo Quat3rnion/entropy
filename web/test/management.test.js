@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {envNameProblem, credentialPathProblem, endpointProblem, providerPayload, authInfo, authRef, providerTestVerdict, scopeKey, scopeLabel, splitExtensions, statusInfo, trustInfo, installProblem, extensionPayload, extensionFormProblem, listQuery, looksLikeSecret} from '../src/lib/management.js';
+import {envNameProblem, credentialPathProblem, endpointProblem, providerPayload, authInfo, authRef, providerTestVerdict, testOutcome, isLiveTest, modelList, scopeKey, scopeLabel, splitExtensions, statusInfo, trustInfo, installProblem, extensionPayload, extensionFormProblem, listQuery, looksLikeSecret} from '../src/lib/management.js';
 
 test('credential references refuse secret values and accept names and paths', () => {
   assert.equal(envNameProblem('MY_PROVIDER_KEY'), '');
@@ -82,4 +82,11 @@ test('presets: options show kind, base URL, verified flag and sign-in; defaults 
   assert.deepEqual(presetDefaults(list[0], {name: ''}), {name: 'OpenAI', kind: 'hosted', endpoint: 'https://api.openai.com', auth: 'inline'}); assert.equal(presetDefaults(list[0], {name: 'Mine'}).name, 'Mine');
   assert.deepEqual(presetDefaults(list[1], {name: '', endpoint: ''}), {name: 'Local server', kind: 'local', endpoint: '', auth: 'none'}); assert.equal(presetDefaults(list[2], {}).auth, 'none'); assert.deepEqual(presetDefaults(null), {});
   assert.equal(presetIsOAuth(list[2].auth), true); assert.equal(presetIsOAuth(list[0].auth), false); assert.equal(presetFlow('service_account'), 'service account');
+});
+
+test('a live provider test shows the HTTP status, ok or failure, the controller error and the models; an old answer stays a configuration check', () => {
+  const ok = testOutcome({id: 'p', ok: true, status: 200, auth: {status: 'present'}, models: ['a', 'b'], error: null}, true); assert.equal(ok.live, true); assert.equal(ok.tone, 'ok'); assert.equal(ok.status, 200); assert.deepEqual(ok.models, ['a', 'b']); assert.match(ok.text, /HTTP 200: the request worked/);
+  const bad = testOutcome({ok: false, status: 401, auth: {status: 'present'}, models: [], error: 'unauthorized'}, true); assert.equal(bad.tone, 'bad'); assert.match(bad.text, /HTTP 401: the request failed/); assert.equal(bad.error, 'unauthorized');
+  const none = testOutcome({ok: false, status: 0, auth: {status: 'not_required'}, models: [], error: 'no credential available from X'}, true); assert.equal(none.tone, 'bad'); assert.match(none.text, /No request was sent/); assert.equal(testOutcome({ok: false, status: 0, auth: {status: 'present'}, models: []}, false).tone, 'warn');
+  const old = testOutcome({ok: true, auth: {status: 'present'}}, true); assert.equal(old.live, false); assert.match(old.text, /configuration check/); assert.equal(isLiveTest({status: '200'}), false); assert.deepEqual(modelList({models: ['x', 3, null]}), ['x']); assert.deepEqual(modelList(null), []);
 });
