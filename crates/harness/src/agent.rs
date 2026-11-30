@@ -395,6 +395,11 @@ impl AgentLoop {
                 "\n\nMemory: save durable user preferences, corrections, environment facts, conventions and non-trivial lessons with the `memory` tool (target `user` or `memory`, operations add/patch/remove). Do not save ephemeral or easily retrievable detail. Call `dream` to preview consolidation; it writes only with apply=true and an operator can restore preimages.",
             );
         }
+        if ctx.services.schedules.is_some() {
+            system.push_str(
+                "\n\nScheduling: use the `schedule` tool to create, list, enable or delete recurring work in this project. A schedule targets a card or a raw prompt; due schedules run on the controller's next sweep.",
+            );
+        }
         if ctx.services.extensions.is_some() {
             system.push_str(
                 "\n\nSkills: record reusable workflows and failed-path lessons with `skill_manage` create/patch, and inspect them with `skills_list` and `skill_view`. Skills you create are proposals: an operator must trust and enable them before they are used.",

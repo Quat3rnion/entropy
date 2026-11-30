@@ -815,6 +815,7 @@ fn bugfix(dir: &PathBuf, adapter: &str, offline: bool) -> Result<(), String> {
         services: harness::tools::ToolServices {
             memory: Some(controller.memory.clone()),
             extensions: Some(controller.extensions.clone()),
+            schedules: Some(controller.schedules.clone()),
             agent: Some("cli-worker".to_string()),
             project: Some(card.project_id.clone()),
         },

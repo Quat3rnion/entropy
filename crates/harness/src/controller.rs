@@ -26,7 +26,7 @@ use crate::orchestrator::{self, OrchestratorAction};
 use crate::otlp::OtlpExporter;
 use crate::overrides::OverrideStore;
 use crate::provider_config::{AuthStatus, ProviderConfig, ProviderStore};
-use crate::scheduler::ScheduleStore;
+use crate::scheduler::{ScheduleStore, ScheduleTarget};
 use crate::secret_store::SecretStore;
 use crate::sections::SectionStore;
 use crate::sessions::SessionRegistry;
@@ -46,6 +46,15 @@ pub struct TickReport {
     pub reserved: Vec<String>,
     pub waiting: HashMap<String, String>,
     pub reconciled: Vec<RecoveryAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ScheduleRun {
+    pub schedule_id: String,
+    pub target: String,
+    pub ok: bool,
+    pub detail: String,
+    pub at: chrono::DateTime<chrono::Utc>,
 }
 
 pub struct Controller {
@@ -182,6 +191,84 @@ impl Controller {
             );
         }
         Ok(actions)
+    }
+
+    /// Execute one schedule now: ready and dispatch a card, or send a raw
+    /// prompt through orchestrator chat. The run is recorded even on failure.
+    pub fn run_schedule(&self, id: &str) -> Result<ScheduleRun, String> {
+        let schedule = self
+            .schedules
+            .get(id)?
+            .ok_or_else(|| format!("no schedule {id}"))?;
+        let now = chrono::Utc::now();
+        let (target, ok, detail) = match &schedule.target {
+            ScheduleTarget::Card { id: card_id } => {
+                let outcome = match self.board.ready(card_id) {
+                    Ok(_) => match self.tick(&schedule.project_id) {
+                        Ok(report) if report.reserved.contains(card_id) => {
+                            (true, format!("card {card_id} reserved for dispatch"))
+                        }
+                        Ok(report) => {
+                            let reason = report
+                                .waiting
+                                .get(card_id)
+                                .cloned()
+                                .unwrap_or_else(|| "not eligible".to_string());
+                            (
+                                false,
+                                format!("card {card_id} was not dispatched: {reason}"),
+                            )
+                        }
+                        Err(err) => (false, format!("dispatch failed: {err}")),
+                    },
+                    Err(err) => (false, err.to_string()),
+                };
+                (format!("card:{card_id}"), outcome.0, outcome.1)
+            }
+            ScheduleTarget::Prompt { text } => {
+                let outcome = match self.chat(&schedule.project_id, None, text, None, None) {
+                    Ok(response) => match response.error {
+                        Some(error) => (false, error),
+                        None => (true, response.text),
+                    },
+                    Err(error) => (false, error),
+                };
+                (
+                    format!("prompt:{}", text.chars().take(48).collect::<String>()),
+                    outcome.0,
+                    outcome.1,
+                )
+            }
+        };
+        self.schedules.mark_run(id, now)?;
+        let _ = self.notifications.append(
+            crate::notifications::NotificationKind::Dispatched,
+            if ok {
+                "Schedule ran"
+            } else {
+                "Schedule failed"
+            },
+            &format!("{target}: {detail}"),
+            None,
+            Some(id),
+        );
+        Ok(ScheduleRun {
+            schedule_id: id.to_string(),
+            target,
+            ok,
+            detail,
+            at: now,
+        })
+    }
+
+    /// Run every enabled schedule whose next time has passed.
+    pub fn run_due_schedules(&self) -> Result<Vec<ScheduleRun>, String> {
+        let due = self.schedules.due(chrono::Utc::now())?;
+        let mut runs = Vec::new();
+        for schedule in due {
+            runs.push(self.run_schedule(&schedule.id)?);
+        }
+        Ok(runs)
     }
 
     /// Dispatch eligible cards and record one intent per new attempt.
@@ -399,7 +486,7 @@ impl Controller {
             match self.chat_provider(project_id, provider_id, route_key) {
                 Some(provider) => {
                     let system = format!(
-                        "You are the Entropy orchestrator for software development and sysadmin work. Be concise and concrete. You can control the project with slash commands (/goal, /stop, /dispatch) and tools (@name {{json}}). Skills: {}. Tools: {}. Never invent project state; say plainly when information is missing. Use the memory tool for durable preferences, corrections and lessons, dream to preview consolidation, and skill_manage for reusable workflows; created skills need operator approval.\n{memory_context}",
+                        "You are the Entropy orchestrator for software development and sysadmin work. Be concise and concrete. You can control the project with slash commands (/goal, /stop, /dispatch) and tools (@name {{json}}). Skills: {}. Tools: {}. Never invent project state; say plainly when information is missing. Use the memory tool for durable preferences, corrections and lessons, dream to preview consolidation, and skill_manage for reusable workflows, and schedule for recurring card or prompt work; created skills need operator approval.\n{memory_context}",
                         skills.join(", "),
                         tools.join(", ")
                     );
@@ -499,6 +586,7 @@ impl Controller {
                         services: crate::tools::ToolServices {
                             memory: Some(self.memory.clone()),
                             extensions: Some(self.extensions.clone()),
+                            schedules: Some(self.schedules.clone()),
                             agent: Some("orchestrator".to_string()),
                             project: Some(project_id.to_string()),
                         },

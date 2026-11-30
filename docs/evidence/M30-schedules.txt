@@ -1,0 +1,13 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.46s
+     Running tests/m30_schedules.rs (/arboretum/entropy-m22-target/debug/deps/m30_schedules-d0a25fed877aef20)
+
+running 5 tests
+test prompt_schedules_are_stored_and_due ... ok
+test agents_can_create_and_manage_schedules ... ok
+test running_a_card_schedule_readies_and_dispatches_it ... ok
+test schedules_can_be_created_from_a_card_and_run_through_the_api ... ok
+test running_a_prompt_schedule_calls_the_model ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+

@@ -7,11 +7,19 @@ use std::path::Path;
 use std::sync::Mutex;
 use uuid::Uuid;
 
-const COLUMNS: &str =
-    "id, card_id, project_id, kind, enabled, next_seconds, next_nanos, last_seconds, last_nanos";
+const COLUMNS: &str = "id, card_id, project_id, target, kind, enabled, next_seconds, next_nanos, last_seconds, last_nanos";
+
+/// What a schedule executes when it is due. A card is readied and dispatched;
+/// a prompt is sent to orchestrator chat with the configured model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum ScheduleTarget {
+    Card { id: String },
+    Prompt { text: String },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(tag = "type", rename_all = "lowercase")]
 pub enum ScheduleKind {
     Interval { seconds: u64 },
     Daily { time: String },
@@ -22,6 +30,7 @@ pub struct Schedule {
     pub id: String,
     pub card_id: String,
     pub project_id: String,
+    pub target: ScheduleTarget,
     pub kind: ScheduleKind,
     pub enabled: bool,
     pub next_at: DateTime<Utc>,
@@ -42,6 +51,7 @@ impl ScheduleStore {
                  id TEXT PRIMARY KEY NOT NULL,
                  card_id TEXT NOT NULL,
                  project_id TEXT NOT NULL,
+                 target TEXT NOT NULL DEFAULT '',
                  kind TEXT NOT NULL,
                  enabled INTEGER NOT NULL,
                  next_seconds INTEGER NOT NULL,
@@ -53,6 +63,11 @@ impl ScheduleStore {
              ON schedules (next_seconds, next_nanos, id) WHERE enabled = 1;",
         )
         .map_err(|e| e.to_string())?;
+        // Older schedules targeted a card only.
+        let _ = conn.execute(
+            "ALTER TABLE schedules ADD COLUMN target TEXT NOT NULL DEFAULT ''",
+            [],
+        );
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -69,12 +84,52 @@ impl ScheduleStore {
         kind: ScheduleKind,
         from: DateTime<Utc>,
     ) -> Result<Schedule, String> {
+        self.create_target(
+            &ScheduleTarget::Card {
+                id: card_id.to_string(),
+            },
+            card_id,
+            project_id,
+            kind,
+            from,
+        )
+    }
+
+    /// Create a schedule that sends a raw prompt to orchestrator chat.
+    pub fn create_prompt(
+        &self,
+        project_id: &str,
+        text: &str,
+        kind: ScheduleKind,
+        from: DateTime<Utc>,
+    ) -> Result<Schedule, String> {
+        self.create_target(
+            &ScheduleTarget::Prompt {
+                text: text.to_string(),
+            },
+            "",
+            project_id,
+            kind,
+            from,
+        )
+    }
+
+    fn create_target(
+        &self,
+        target: &ScheduleTarget,
+        card_id: &str,
+        project_id: &str,
+        kind: ScheduleKind,
+        from: DateTime<Utc>,
+    ) -> Result<Schedule, String> {
         let next_at = next_occurrence(&kind, from, 0)?;
         let kind_json = serde_json::to_string(&kind).map_err(|e| e.to_string())?;
+        let target_json = serde_json::to_string(target).map_err(|e| e.to_string())?;
         let schedule = Schedule {
             id: format!("sch-{}", Uuid::new_v4()),
             card_id: card_id.to_string(),
             project_id: project_id.to_string(),
+            target: target.clone(),
             kind,
             enabled: true,
             next_at,
@@ -83,12 +138,13 @@ impl ScheduleStore {
         self.lock()?
             .execute(
                 "INSERT INTO schedules
-                 (id, card_id, project_id, kind, enabled, next_seconds, next_nanos)
-                 VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
+                 (id, card_id, project_id, target, kind, enabled, next_seconds, next_nanos)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)",
                 params![
                     schedule.id,
                     card_id,
                     project_id,
+                    target_json,
                     kind_json,
                     next_at.timestamp(),
                     next_at.timestamp_subsec_nanos()
@@ -105,6 +161,14 @@ impl ScheduleStore {
             ),
             [project_id],
         )
+    }
+
+    pub fn get(&self, id: &str) -> Result<Option<Schedule>, String> {
+        let rows = self.query(
+            &format!("SELECT {COLUMNS} FROM schedules WHERE id = ?1"),
+            params![id],
+        )?;
+        Ok(rows.into_iter().next())
     }
 
     pub fn due(&self, now: DateTime<Utc>) -> Result<Vec<Schedule>, String> {
@@ -178,20 +242,28 @@ impl ScheduleStore {
 }
 
 fn read_schedule(row: &Row<'_>) -> rusqlite::Result<Schedule> {
-    let kind_json: String = row.get(3)?;
+    let target_json: String = row.get(3)?;
+    let target = if target_json.trim().is_empty() {
+        ScheduleTarget::Card { id: row.get(1)? }
+    } else {
+        serde_json::from_str(&target_json)
+            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(3, Type::Text, Box::new(e)))?
+    };
+    let kind_json: String = row.get(4)?;
     let kind = serde_json::from_str(&kind_json)
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(3, Type::Text, Box::new(e)))?;
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(4, Type::Text, Box::new(e)))?;
     let last_at = row
-        .get::<_, Option<i64>>(7)?
-        .map(|seconds| read_timestamp(seconds, row.get(8)?, 7))
+        .get::<_, Option<i64>>(8)?
+        .map(|seconds| read_timestamp(seconds, row.get(9)?, 8))
         .transpose()?;
     Ok(Schedule {
         id: row.get(0)?,
         card_id: row.get(1)?,
         project_id: row.get(2)?,
+        target,
         kind,
-        enabled: row.get(4)?,
-        next_at: read_timestamp(row.get(5)?, row.get(6)?, 5)?,
+        enabled: row.get(5)?,
+        next_at: read_timestamp(row.get(6)?, row.get(7)?, 6)?,
         last_at,
     })
 }

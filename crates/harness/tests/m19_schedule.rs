@@ -26,7 +26,7 @@ fn creates_enabled_interval_from_the_given_instant() {
     assert_eq!(schedule.last_at, None);
     assert_eq!(
         serde_json::to_value(kind).unwrap(),
-        serde_json::json!({"interval": {"seconds": 42}})
+        serde_json::json!({"type": "interval", "seconds": 42})
     );
 }
 
@@ -49,7 +49,7 @@ fn creates_daily_at_the_next_utc_occurrence() {
     }
     assert_eq!(
         serde_json::to_value(kind).unwrap(),
-        serde_json::json!({"daily": {"time": "09:30"}})
+        serde_json::json!({"type": "daily", "time": "09:30"})
     );
 }
 

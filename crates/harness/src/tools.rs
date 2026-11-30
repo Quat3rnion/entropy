@@ -53,6 +53,7 @@ pub struct ToolResult {
 pub struct ToolServices {
     pub memory: Option<Arc<MemoryGraphStore>>,
     pub extensions: Option<Arc<ExtensionManager>>,
+    pub schedules: Option<Arc<crate::scheduler::ScheduleStore>>,
     pub agent: Option<String>,
     pub project: Option<String>,
 }
@@ -107,6 +108,7 @@ pub enum Builtin {
     SkillManage,
     SkillsList,
     SkillView,
+    Schedule,
 }
 
 impl Builtin {
@@ -132,6 +134,7 @@ impl Builtin {
             Self::SkillManage => "skill_manage",
             Self::SkillsList => "skills_list",
             Self::SkillView => "skill_view",
+            Self::Schedule => "schedule",
         }
     }
 
@@ -157,6 +160,7 @@ impl Builtin {
             Self::SkillManage,
             Self::SkillsList,
             Self::SkillView,
+            Self::Schedule,
         ]
     }
 
@@ -407,6 +411,7 @@ impl Builtin {
             Self::SkillManage => call_skill_manage(args, ctx),
             Self::SkillsList => call_skills_list(ctx),
             Self::SkillView => call_skill_view(args, ctx),
+            Self::Schedule => call_schedule(args, ctx),
         }
     }
 }
@@ -798,6 +803,98 @@ fn call_skill_view(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolEr
             "files": record.config["files"]
         })
         .to_string(),
+        log_handle: None,
+        revision: None,
+    })
+}
+
+fn call_schedule(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+    use crate::scheduler::{ScheduleKind, ScheduleTarget};
+
+    let store = ctx
+        .services
+        .schedules
+        .as_ref()
+        .ok_or_else(|| ToolError::Workspace("no schedule store".to_string()))?;
+    let action = string_arg(args, "action")?;
+    // An agent may only act inside its own project.
+    let project = match (ctx.services.project.as_deref(), args["project_id"].as_str()) {
+        (Some(owned), Some(requested)) if owned != requested => {
+            return Err(ToolError::BadArguments(
+                "project_id does not match the agent's project".to_string(),
+            ))
+        }
+        (Some(owned), _) => Some(owned),
+        (None, requested) => requested,
+    };
+    let output = match action {
+        "list" => {
+            let schedules = store.list(project).map_err(ToolError::Workspace)?;
+            serde_json::to_string(&schedules).unwrap_or_default()
+        }
+        "create" => {
+            let project = project.ok_or_else(|| {
+                ToolError::Workspace("schedules require a project scope".to_string())
+            })?;
+            let kind: ScheduleKind = serde_json::from_value(
+                args.get("kind")
+                    .cloned()
+                    .unwrap_or(json!({"type":"interval","seconds":86400})),
+            )
+            .map_err(|e| ToolError::BadArguments(e.to_string()))?;
+            let target: ScheduleTarget =
+                serde_json::from_value(args.get("target").cloned().unwrap_or(Value::Null))
+                    .map_err(|e| ToolError::BadArguments(e.to_string()))?;
+            let created = match target {
+                ScheduleTarget::Card { id } => store.create(&id, project, kind, Utc::now()),
+                ScheduleTarget::Prompt { text } => {
+                    if text.trim().is_empty() {
+                        return Err(ToolError::BadArguments(
+                            "a prompt schedule needs text".to_string(),
+                        ));
+                    }
+                    store.create_prompt(project, &text, kind, Utc::now())
+                }
+            }
+            .map_err(ToolError::Workspace)?;
+            serde_json::to_string(&created).unwrap_or_default()
+        }
+        "run" | "enable" | "delete" => {
+            let id = string_arg(args, "id")?;
+            if store.get(id).map_err(ToolError::Workspace)?.is_none() {
+                return Err(ToolError::Workspace(format!("no schedule '{id}'")));
+            }
+            match action {
+                "run" => {
+                    let schedule = store
+                        .mark_run(id, Utc::now())
+                        .map_err(ToolError::Workspace)?;
+                    json!({
+                        "id": schedule.id, "next_at": schedule.next_at,
+                        "note": "run recorded; the controller sweeps due schedules on its next pass"
+                    })
+                    .to_string()
+                }
+                "enable" => {
+                    let schedule = store
+                        .set_enabled(id, args["enabled"].as_bool().unwrap_or(true))
+                        .map_err(ToolError::Workspace)?;
+                    serde_json::to_string(&schedule).unwrap_or_default()
+                }
+                _ => {
+                    store.delete(id).map_err(ToolError::Workspace)?;
+                    json!({"id": id, "deleted": true}).to_string()
+                }
+            }
+        }
+        other => {
+            return Err(ToolError::BadArguments(format!(
+                "unknown schedule action '{other}'"
+            )))
+        }
+    };
+    Ok(ToolResult {
+        output,
         log_handle: None,
         revision: None,
     })

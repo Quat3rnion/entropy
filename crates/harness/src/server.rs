@@ -207,22 +207,69 @@ impl Api {
                     }
                 };
                 let from = chrono::Utc::now();
+                let project_id = payload["project_id"].as_str().unwrap_or("");
+                let created = if payload["target"]["type"].as_str() == Some("prompt") {
+                    self.controller.schedules.create_prompt(
+                        project_id,
+                        payload["target"]["text"].as_str().unwrap_or(""),
+                        kind,
+                        from,
+                    )
+                } else {
+                    self.controller.schedules.create(
+                        payload["card_id"].as_str().unwrap_or(""),
+                        project_id,
+                        kind,
+                        from,
+                    )
+                };
+                match created {
+                    Ok(schedule) => (201, serde_json::to_string(&schedule).unwrap_or_default()),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "schedules", "run-due"]) => {
+                match self.controller.run_due_schedules() {
+                    Ok(runs) => ok(json!(runs)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "cards", card_id, "schedule"]) => {
+                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                let kind = if payload["kind"]["type"].as_str() == Some("daily") {
+                    crate::scheduler::ScheduleKind::Daily {
+                        time: payload["kind"]["time"].as_str().unwrap_or("").to_string(),
+                    }
+                } else {
+                    crate::scheduler::ScheduleKind::Interval {
+                        seconds: payload["kind"]["seconds"].as_u64().unwrap_or(86400),
+                    }
+                };
+                let project = self
+                    .controller
+                    .board
+                    .card(card_id)
+                    .ok()
+                    .map(|card| card.project_id);
+                let project_id = payload["project_id"]
+                    .as_str()
+                    .map(str::to_string)
+                    .or(project)
+                    .unwrap_or_default();
                 match self.controller.schedules.create(
-                    payload["card_id"].as_str().unwrap_or(""),
-                    payload["project_id"].as_str().unwrap_or(""),
+                    card_id,
+                    &project_id,
                     kind,
-                    from,
+                    chrono::Utc::now(),
                 ) {
                     Ok(schedule) => (201, serde_json::to_string(&schedule).unwrap_or_default()),
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "schedules", id, "run"]) => {
-                match self.controller.schedules.mark_run(id, chrono::Utc::now()) {
-                    Ok(schedule) => ok(json!(schedule)),
-                    Err(err) => bad(&err),
-                }
-            }
+            ("POST", ["api", "schedules", id, "run"]) => match self.controller.run_schedule(id) {
+                Ok(run) => ok(json!(run)),
+                Err(err) => bad(&err),
+            },
             ("POST", ["api", "schedules", id, "enable"]) => {
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 match self
@@ -1680,8 +1727,19 @@ impl Api {
     /// Serve HTTP until the process is stopped. Used by the single-host
     /// deployment in M8.
     pub fn serve(&self, addr: &str) -> Result<(), String> {
+        // Due schedules are swept at most once a minute on the server loop.
+        // The controller is not Send, so this stays on the serving thread.
+        let mut last_sweep = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(60))
+            .unwrap_or_else(std::time::Instant::now);
         let server = tiny_http::Server::http(addr).map_err(|e| e.to_string())?;
         for mut request in server.incoming_requests() {
+            if last_sweep.elapsed() >= std::time::Duration::from_secs(60) {
+                last_sweep = std::time::Instant::now();
+                if let Err(err) = self.controller.run_due_schedules() {
+                    eprintln!("schedule sweep failed: {err}");
+                }
+            }
             let method = format!("{:?}", request.method()).to_uppercase();
             let path = request.url().to_string();
             let mut body = String::new();
