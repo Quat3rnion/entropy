@@ -67,8 +67,9 @@ fn join_url(base: &str, path: &str) -> String {
     )
 }
 
-fn status_error(status: u16, body: &str) -> ChatModelError {
-    ChatModelError::Http(format!("HTTP {status}: {}", TraceStore::redact(body)))
+fn status_error(status: u16, body: &str, secret: &str) -> ChatModelError {
+    let scrubbed = body.replace(secret, "[redacted]");
+    ChatModelError::Http(format!("HTTP {status}: {}", TraceStore::redact(&scrubbed)))
 }
 
 /// Send one completion request to the provider. `secret` is resolved by the
@@ -130,7 +131,7 @@ fn complete_openai(
     // value instead of `unknown` from a zero divisor.
     let latency_ms = (started.elapsed().as_millis() as u64).max(1);
     if status < 200 || status >= 300 {
-        return Err(status_error(status, &raw));
+        return Err(status_error(status, &raw, secret));
     }
     let parsed: Value =
         serde_json::from_str(&raw).map_err(|err| ChatModelError::Decode(err.to_string()))?;
@@ -193,7 +194,7 @@ fn complete_anthropic(
     // value instead of `unknown` from a zero divisor.
     let latency_ms = (started.elapsed().as_millis() as u64).max(1);
     if status < 200 || status >= 300 {
-        return Err(status_error(status, &raw));
+        return Err(status_error(status, &raw, secret));
     }
     let parsed: Value =
         serde_json::from_str(&raw).map_err(|err| ChatModelError::Decode(err.to_string()))?;

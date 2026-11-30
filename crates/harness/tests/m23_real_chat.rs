@@ -105,6 +105,31 @@ fn openai_and_anthropic_completions_parse_text_and_usage() {
 }
 
 #[test]
+fn errors_never_leak_the_credential() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    std::thread::spawn(move || {
+        let request = match server.recv() {
+            Ok(request) => request,
+            Err(_) => return,
+        };
+        let response = Response::from_string(r#"{"error":"bad key sk-leak-12345"}"#)
+            .with_status_code(StatusCode(401));
+        let _ = request.respond(response);
+    });
+    let error = chat_model::complete(
+        &provider(base, ProviderProtocol::OpenAI, AuthSource::None),
+        Some("sk-leak-12345"),
+        "system",
+        &[ChatMessage::user("hi")],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(!error.contains("sk-leak-12345"), "{error}");
+    assert!(error.contains("[redacted]"), "{error}");
+}
+
+#[test]
 fn provider_protocol_persists() {
     let store = ProviderStore::open_in_memory().unwrap();
     let record = store
