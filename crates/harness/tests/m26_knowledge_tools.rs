@@ -1,7 +1,8 @@
 //! Agent-callable memory, dream and skill tools.
 
 use harness::agent::{
-    AgentLoop, InferenceRouter, ModelResponse, ProjectPolicy, RunOptions, ScriptedModel, ToolCall,
+    AgentError, AgentLoop, InferenceRoute, InferenceRouter, ModelAdapter, ModelMessage,
+    ModelResponse, ProjectPolicy, RunOptions, ScriptedModel, ToolCall,
 };
 use harness::board::Board;
 use harness::controller::Controller;
@@ -16,6 +17,7 @@ use harness::memory_graph::{
 use harness::server::Api;
 use harness::tools::{arg_str, args, ToolContext, ToolEgress, ToolRegistry, ToolServices};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 fn context(repo: &DisposableRepo, services: ToolServices) -> ToolContext {
@@ -211,6 +213,67 @@ fn agent_loop_can_call_the_memory_tool() {
     let entries = store.list(&MemoryFilter::default()).unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].body, "loop wrote this");
+}
+
+struct RecordingModel {
+    seen: Arc<std::sync::Mutex<Vec<Vec<ModelMessage>>>>,
+    replies: std::sync::Mutex<VecDeque<ModelResponse>>,
+}
+
+impl ModelAdapter for RecordingModel {
+    fn route(&self) -> InferenceRoute {
+        InferenceRoute::Scripted
+    }
+    fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+        self.seen.lock().unwrap().push(messages.to_vec());
+        self.replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or(AgentError::ScriptExhausted)
+    }
+}
+
+#[test]
+fn system_prompt_teaches_memory_and_skill_tools() {
+    let repo = DisposableRepo::new("m26-prompt");
+    let ctx = context(
+        &repo,
+        ToolServices {
+            memory: Some(Arc::new(MemoryGraphStore::open_in_memory().unwrap())),
+            extensions: Some(Arc::new(ExtensionManager::open_in_memory().unwrap())),
+            ..ToolServices::default()
+        },
+    );
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let model = RecordingModel {
+        seen: seen.clone(),
+        replies: std::sync::Mutex::new(VecDeque::from(vec![ModelResponse::Text("done".into())])),
+    };
+    let loop_ = AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(model)]),
+        ToolRegistry::builtins(),
+    );
+    loop_
+        .run_with(
+            "goal",
+            ProjectPolicy::scripted(),
+            &ctx,
+            RunOptions::default(),
+        )
+        .unwrap();
+    let calls = seen.lock().unwrap();
+    let system = calls[0]
+        .iter()
+        .find_map(|message| match message {
+            ModelMessage::System(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(system.contains("`memory` tool"), "{system}");
+    assert!(system.contains("`dream`"), "{system}");
+    assert!(system.contains("`skill_manage`"), "{system}");
+    assert!(system.contains("operator must trust"), "{system}");
 }
 
 #[test]

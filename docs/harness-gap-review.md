@@ -209,3 +209,16 @@ graph traversal, so link types and depth rules are Entropy design decisions.
 Provider Test now sends a real authenticated models request and caches the
 discovered model IDs on create or refresh. No credential is returned or stored
 by the probe.
+
+## Agent knowledge tools (commit ec08299)
+
+Agents can call `memory` (add/patch/remove with scope control and invisible
+character scanning), `dream` and `skill_manage`/`skills_list`/`skill_view`;
+the agent and chat system prompts explain when to use them. Dreaming follows
+OpenClaw's documented Light/REM/Deep sweep: bounded candidate staging, theme
+grouping and deterministic consolidation, preview by default, `apply: true`
+to write, and exact preimages with an operator restore endpoint. OpenClaw's
+Deep phase uses a model completion for its decisions; Entropy's Deep phase is
+deterministic and does not call a model, so it cannot invent content. Skills
+follow Hermes' SKILL.md frontmatter shape and stay untrusted proposals until
+an operator trusts and enables them.

@@ -393,7 +393,7 @@ impl Controller {
             match self.chat_provider(project_id, provider_id, route_key) {
                 Some(provider) => {
                     let system = format!(
-                        "You are the Entropy orchestrator for software development and sysadmin work. Be concise and concrete. You can control the project with slash commands (/goal, /stop, /dispatch) and tools (@name {{json}}). Skills: {}. Tools: {}. Never invent project state; say plainly when information is missing.\n{memory_context}",
+                        "You are the Entropy orchestrator for software development and sysadmin work. Be concise and concrete. You can control the project with slash commands (/goal, /stop, /dispatch) and tools (@name {{json}}). Skills: {}. Tools: {}. Never invent project state; say plainly when information is missing. Use the memory tool for durable preferences, corrections and lessons, dream to preview consolidation, and skill_manage for reusable workflows; created skills need operator approval.\n{memory_context}",
                         skills.join(", "),
                         tools.join(", ")
                     );

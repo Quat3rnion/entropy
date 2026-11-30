@@ -386,10 +386,20 @@ impl AgentLoop {
             .unwrap_or_else(|| "worker".to_string());
         let attempt_id = format!("attempt-{}", uuid::Uuid::new_v4());
         let session_id = options.session_id.map(str::to_string);
-        let system = match options.agent {
+        let mut system = match options.agent {
             Some(agent) => format!("{}\n\n{}", agent.soul_md, agent.system_prompt),
             None => "You are a harness worker. Use tools, then finish with text.".to_string(),
         };
+        if ctx.services.memory.is_some() {
+            system.push_str(
+                "\n\nMemory: save durable user preferences, corrections, environment facts, conventions and non-trivial lessons with the `memory` tool (target `user` or `memory`, operations add/patch/remove). Do not save ephemeral or easily retrievable detail. Call `dream` to preview consolidation; it writes only with apply=true and an operator can restore preimages.",
+            );
+        }
+        if ctx.services.extensions.is_some() {
+            system.push_str(
+                "\n\nSkills: record reusable workflows and failed-path lessons with `skill_manage` create/patch, and inspect them with `skills_list` and `skill_view`. Skills you create are proposals: an operator must trust and enable them before they are used.",
+            );
+        }
         if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
             sessions
                 .append(id, "user", goal)
