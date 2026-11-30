@@ -5,6 +5,7 @@
   import JobStrip from './components/JobStrip.svelte';
   import HealthFooter from './components/HealthFooter.svelte';
   import BoardView from './components/BoardView.svelte';
+  import ChatView from './components/ChatView.svelte';
   import QueueView from './components/QueueView.svelte';
   import ActivityView from './components/ActivityView.svelte';
   import FilesView from './components/FilesView.svelte';
@@ -67,6 +68,7 @@
       </div>
       {#if ui.failure}<p class="note bad" role="alert"><b>Request failed.</b> {ui.failure} <button class="btn ghost small" onclick={() => (ui.failure = '')}>Dismiss</button></p>{/if}
       {#if ui.view === 'board'}<BoardView />
+      {:else if ui.view === 'chat'}<ChatView />
       {:else if ui.view === 'queue'}<QueueView />
       {:else if ui.view === 'activity'}<ActivityView />
       {:else if ui.view === 'files'}<FilesView />

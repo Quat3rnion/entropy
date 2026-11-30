@@ -2,52 +2,42 @@
   import {onMount} from 'svelte';
   import ExtensionsView from './ExtensionsView.svelte';
   import ProvidersView from './ProvidersView.svelte';
+  import AgentsView from './AgentsView.svelte';
+  import PermissionsView from './PermissionsView.svelte';
   import UsageRing from './UsageRing.svelte';
+  import UsageTiles from './UsageTiles.svelte';
+  import Combo from './Combo.svelte';
   import Receipts from './Receipts.svelte';
   import ProjectLocation from './ProjectLocation.svelte';
   import PathField from './PathField.svelte';
   import ProjectEnroll from './ProjectEnroll.svelte';
   import SshNote from './SshNote.svelte';
   import {ui, submit, refreshHealth, refreshUsage, refreshAgents, projectRows, projectLabel, locateProject} from '../lib/store.svelte.js';
-  import {api, post, put} from '../lib/api.js';
-  import {usageStats, pct, num, shortId, relTime, level, THRESHOLDS, REDACTION_RULES, redactText} from '../lib/format.js';
+  import {api, post, put, enc} from '../lib/api.js';
+  import {sessionOptions, usageStats, pct, num, shortId, relTime, level, THRESHOLDS, REDACTION_RULES, redactText} from '../lib/format.js';
 
   const POLICY = {patch_only: 'Export a local patch.', draft_pr_mr: 'Open a draft pull or merge request.', human_approval: 'Require human approval before merge.', auto_merge: 'Allow merge after required checks pass.'};
   const GROUPS = [
     ['Controller', [['health', 'Health'], ['security', 'Security'], ['receipts', 'Action receipts']]],
-    ['Workspace', [['location', 'Project location'], ['project', 'Publication policy'], ['agents', 'Agents'], ['providers', 'Providers'], ['extensions', 'Extensions']]],
+    ['Workspace', [['location', 'Project location'], ['project', 'Publication policy'], ['agents', 'Agents'], ['permissions', 'Tool permissions'], ['providers', 'Providers'], ['extensions', 'Extensions']]],
     ['Observability', [['usage', 'Usage']]],
     ['Interface', [['display', 'Display']]]
   ];
-  let agents = $state(null), global = $state(null), err = $state(''), probeText = $state('Authorization: Bearer abcd1234efgh5678 and token=hunter2 plus sk-abcdefghijkl');
-  let g = $state({name: '', soul_md: '', system_prompt: '', model: '', tools: ''});
-  let a = $state({name: '', soul_md: '', system_prompt: '', model: '', tools: '', scope: 'global'});
-  const scopeLabel = s => (typeof s === 'string' ? s : s?.project ? `project ${shortId(s.project)}` : 'unknown');
-  const toolsOf = text => text.split(',').map(x => x.trim()).filter(Boolean);
+  let usageSession = $state(''), scoped = $state(null), scopedErr = $state(''), allSessions = $state(null), allSessionsErr = $state('');
+  async function loadScoped() {
+    scoped = null; scopedErr = ''; const id = usageSession; if (!id) return;
+    try { const u = await api(`/usage?session=${enc(id)}`); if (id === usageSession) scoped = u; } catch (e) { if (id === usageSession) scopedErr = e.message; }
+  }
+  async function loadAllSessions() { try { allSessions = await api('/sessions'); allSessionsErr = ''; } catch (e) { allSessionsErr = e.message; } }
+  $effect(() => { usageSession; loadScoped(); });
+  let probeText = $state('Authorization: Bearer abcd1234efgh5678 and token=hunter2 plus sk-abcdefghijkl');
   const stats = $derived(usageStats(ui.usage));
   const current = $derived(projectRows().rows.find(r => r.id === ui.project));
   let relocate = $state('');
   const lat = $derived(ui.health?.error ? 'bad' : level(ui.health?.ms, THRESHOLDS.latencyMs));
   const plain = typeof location !== 'undefined' && location.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
 
-  async function loadAgents() {
-    try {
-      const r = await api('/agents'); agents = r.agents; global = r.global; err = ''; refreshAgents();
-      if (r.global) g = {name: r.global.name, soul_md: r.global.soul_md, system_prompt: r.global.system_prompt, model: r.global.model, tools: r.global.tool_allow.join(', ')};
-    } catch (e) { err = e.message; }
-  }
-  onMount(() => { refreshHealth(); refreshUsage(); loadAgents(); });
-
-  const saveGlobal = () => submit(async () => {
-    await put('/agents/global', {name: g.name.trim() || 'orchestrator', soul_md: g.soul_md, system_prompt: g.system_prompt, model: g.model.trim(), tool_allow: toolsOf(g.tools), scope: 'global'});
-    await loadAgents();
-  }, 'Default orchestrator saved.', 'orchestrator');
-  const saveAgent = () => submit(async () => {
-    await post('/agents', {name: a.name.trim(), soul_md: a.soul_md, system_prompt: a.system_prompt, model: a.model.trim(), tool_allow: toolsOf(a.tools),
-      scope: a.scope === 'project' ? {project: ui.project} : 'global'});
-    await loadAgents();
-  }, 'Agent saved.', a.name.trim());
-  const edit = d => { a = {name: d.name, soul_md: d.soul_md, system_prompt: d.system_prompt, model: d.model, tools: d.tool_allow.join(', '), scope: typeof d.scope === 'string' ? 'global' : 'project'}; };
+  onMount(() => { refreshHealth(); refreshUsage(); loadAllSessions(); });
 </script>
 
 <div class="stack">
@@ -151,42 +141,10 @@
       </section>
 
     {:else if ui.cc === 'agents'}
-      {#if err}<p class="note bad" role="alert">{err}</p>{/if}
-      <p class="note info">A SOUL.md and a system prompt shape identity. They do not grant permissions: the tool allowlist is enforced by the controller.</p>
-      <section class="panel" aria-labelledby="ao-h">
-        <header><h2 id="ao-h">Default orchestrator</h2></header>
-        {#if !global}<div class="body"><p class="hint">Loading...</p></div>{:else}
-          <form class="body form" onsubmit={e => { e.preventDefault(); saveGlobal(); }}>
-            <div class="split"><label class="field"><span>Name</span><input bind:value={g.name}></label><label class="field"><span>Model (empty leaves the choice to the caller)</span><input bind:value={g.model}></label></div>
-            <label class="field"><span>SOUL.md</span><textarea rows="5" bind:value={g.soul_md}></textarea></label>
-            <label class="field"><span>System prompt</span><textarea rows="5" bind:value={g.system_prompt}></textarea></label>
-            <label class="field"><span>Tool allowlist (comma-separated)</span><input bind:value={g.tools}></label>
-            <div><button class="btn primary" disabled={ui.busy}>Save orchestrator</button></div>
-          </form>
-        {/if}
-      </section>
-      <section class="panel" aria-labelledby="ad-h">
-        <header><h2 id="ad-h">Defined agents {#if agents}<span class="count">{agents.length}</span>{/if}</h2></header>
-        <div class="body">
-          {#if !agents}<p class="hint">Loading...</p>{:else if !agents.length}<p class="hint">No named agents are defined.</p>{/if}
-          {#each agents ?? [] as d (d.name)}
-            <article class="item-card"><div class="between"><b>{d.name}</b><span class="faint small">{scopeLabel(d.scope)} | model {d.model || 'caller decides'} | tools {d.tool_allow.length}</span>
-              <button class="btn small" onclick={() => edit(d)}>Edit</button></div></article>
-          {/each}
-        </div>
-      </section>
-      <section class="panel" aria-labelledby="au-h">
-        <header><h2 id="au-h">Define or update an agent</h2></header>
-        <form class="body form" onsubmit={e => { e.preventDefault(); saveAgent(); }}>
-          <div class="split"><label class="field"><span>Name (case-sensitive)</span><input required bind:value={a.name}></label>
-            <label class="field"><span>Scope</span><select bind:value={a.scope}><option value="global">Global</option><option value="project" disabled={!ui.project}>This project</option></select></label></div>
-          <label class="field"><span>Model</span><input bind:value={a.model}></label>
-          <label class="field"><span>SOUL.md</span><textarea rows="4" bind:value={a.soul_md}></textarea></label>
-          <label class="field"><span>System prompt</span><textarea rows="4" bind:value={a.system_prompt}></textarea></label>
-          <label class="field"><span>Tool allowlist (comma-separated)</span><input bind:value={a.tools}></label>
-          <div><button class="btn primary" disabled={ui.busy || !a.name.trim()}>Save agent</button></div>
-        </form>
-      </section>
+      <AgentsView />
+
+    {:else if ui.cc === 'permissions'}
+      <PermissionsView />
 
     {:else if ui.cc === 'providers'}
       <ProvidersView />
@@ -201,14 +159,21 @@
           {#if ui.usageError}<p class="note bad" role="alert">{ui.usageError}</p>{:else if !ui.usage}<p class="hint">Loading usage...</p>
           {:else}
             <div class="usage-cue"><UsageRing share={stats.cacheShare} /><p class="muted small">Ring: cache read share of input-side tokens. The API reports no context window size, so there is no "context used" gauge.</p></div>
+            <UsageTiles summary={ui.usage} label="Usage of all sessions" />
             <dl class="kv">
-              <dt>Records</dt><dd>{num(ui.usage.records)}</dd><dt>Input tokens</dt><dd>{num(ui.usage.input_tokens)}</dd><dt>Output tokens</dt><dd>{num(ui.usage.output_tokens)}</dd>
-              <dt>Cache read / write</dt><dd>{num(ui.usage.cache_read_tokens)} / {num(ui.usage.cache_write_tokens)}</dd>
+              <dt>Records</dt><dd>{num(ui.usage.records)}</dd>
               <dt>Cache read share</dt><dd>{pct(stats.cacheShare)} <span class="faint">cache read / (input + cache read + cache write)</span></dd>
-              <dt>Cost</dt><dd>{stats.cost === null ? 'not reported' : stats.cost.toFixed(4)}</dd><dt>Latency (sum)</dt><dd>{num(ui.usage.latency_ms)} ms</dd>
             </dl>
             {#if !ui.usage.records}<p class="note info">No usage has been recorded. Zero means nothing recorded.</p>{/if}
           {/if}
+        </div>
+      </section>
+      <section class="panel" aria-labelledby="us2-h">
+        <header><h2 id="us2-h">Usage of one session</h2></header>
+        <div class="body">
+          <Combo label="Session" bind:value={usageSession} options={sessionOptions(allSessions)} clearable loading={allSessions === null && !allSessionsErr} error={allSessionsErr}
+            empty="The controller has no sessions recorded." placeholder="Search sessions by goal, agent or status" hint="Choose a session to see its own usage. Leave it empty for the all-sessions figures above." />
+          {#if usageSession}<UsageTiles summary={scoped} error={scopedErr} label="Usage of the selected session" />{/if}
         </div>
       </section>
 

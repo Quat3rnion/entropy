@@ -1,15 +1,17 @@
 <script>
-  // Providers in Control Center. A provider stores WHERE the controller host finds a credential (an environment variable name or
-  // a file path), never the credential. There is no field here that takes a secret value.
+  // Providers in Control Center. A key typed here is sent once to the controller, which encrypts it (AES-256-GCM) and never returns it; this page
+  // then shows only that a credential is present. An environment variable NAME or a credential file PATH can be stored instead.
   import {onMount} from 'svelte';
   import ConfirmButton from './ConfirmButton.svelte';
+  import Combo from './Combo.svelte';
   import {ui, submit} from '../lib/store.svelte.js';
   import {api, post, put, del, enc} from '../lib/api.js';
   import {redactText, shortId} from '../lib/format.js';
-  import {envNameProblem, credentialPathProblem, endpointProblem, providerPayload, authRef, authInfo, providerTestVerdict} from '../lib/management.js';
+  import {envNameProblem, credentialPathProblem, endpointProblem, keyProblem, providerPayload, keepAuth, authRef, authInfo, providerTestVerdict, presetOptions, presetDefaults, presetFlow, presetIsOAuth} from '../lib/management.js';
 
   let list = $state(null), err = $state(''), auth = $state({}), tests = $state({}), editing = $state(''), shown = $state(false);
-  const blank = () => ({name: '', kind: 'hosted', model: '', endpoint: '', auth: 'none', envVar: '', filePath: ''});
+  let presets = $state(null), presetErr = $state(''), presetId = $state(''), oauth = $state(null), oauthErr = $state(''), oauthOpen = $state(false);
+  const blank = () => ({name: '', kind: 'hosted', model: '', endpoint: '', auth: 'inline', apiKey: '', envVar: '', filePath: ''});
   let f = $state(blank());
   const uid = Math.random().toString(36).slice(2, 7);
 
@@ -21,31 +23,57 @@
     try { list = await api('/providers'); err = ''; list.forEach(loadAuth); }
     catch (e) { err = e.message; }
   }
+  async function loadPresets() {
+    if (presets || presetErr) return;
+    try { presets = await api('/providers/presets'); } catch (e) { presetErr = e.message; }
+  }
+  async function loadOauth() {
+    if (oauth) return;
+    try { oauth = await api('/providers/presets/oauth'); oauthErr = ''; } catch (e) { oauthErr = e.message; }
+  }
   onMount(load);
+  $effect(() => { if (shown) loadPresets(); });
+  $effect(() => { if (oauthOpen) loadOauth(); });
 
+  const current = $derived((list ?? []).find(p => p.id === editing));
+  const preset = $derived((presets ?? []).find(p => p.id === presetId));
   const problems = $derived({
     name: f.name.trim() ? '' : 'Enter a name.',
     model: f.model.trim() ? '' : 'Enter the model name.',
     endpoint: endpointProblem(f.endpoint, f.kind),
-    ref: f.auth === 'env' ? envNameProblem(f.envVar) : f.auth === 'file' ? credentialPathProblem(f.filePath) : ''
+    ref: f.auth === 'inline' ? keyProblem(f.apiKey) : f.auth === 'env' ? envNameProblem(f.envVar) : f.auth === 'file' ? credentialPathProblem(f.filePath) : ''
   });
   const invalid = $derived(Object.values(problems).find(Boolean) ?? '');
   const missing = $derived(err && /\(404\)/.test(err));
+  const stored = $derived(current?.auth?.type === 'inline');
 
-  function edit(p) {
-    editing = p.id; shown = true;
-    f = {name: p.name, kind: p.kind, model: p.model, endpoint: p.endpoint ?? '', auth: p.auth?.type ?? 'none', envVar: p.auth?.var ?? '', filePath: p.auth?.path ?? ''};
+  function choose(id) {
+    presetId = id; const p = (presets ?? []).find(x => x.id === id); if (!p) return;
+    const d = presetDefaults(p, f); f.name = d.name; f.kind = d.kind; f.endpoint = d.endpoint; f.auth = d.auth;
   }
-  function reset() { editing = ''; f = blank(); shown = false; }
-  const current = $derived((list ?? []).find(p => p.id === editing));
+  function edit(p) {
+    editing = p.id; shown = true; presetId = '';
+    f = {name: p.name, kind: p.kind, model: p.model, endpoint: p.endpoint ?? '', auth: p.auth?.type === 'inline' ? 'keep' : p.auth?.type ?? 'none', apiKey: '', envVar: p.auth?.var ?? '', filePath: p.auth?.path ?? ''};
+  }
+  function reset() { editing = ''; f = blank(); presetId = ''; shown = false; }
 
   const save = () => submit(async () => {
-    const body = providerPayload(f);
-    if (editing) await put(`/providers/${enc(editing)}`, {...body, id: editing, enabled: current?.enabled ?? true});
-    else await post('/providers', body);
-    const was = editing; reset(); await load(); return was;
-  }, was => (was ? 'Provider updated.' : 'Provider created.'), f.name.trim());
-  const toggle = p => submit(async () => { await put(`/providers/${enc(p.id)}`, {...p, enabled: !p.enabled}); await load(); }, p.enabled ? 'Provider disabled.' : 'Provider enabled.', p.name);
+    const body = providerPayload(f.auth === 'keep' ? {...f, auth: 'none'} : f);
+    let msg = 'Provider created.';
+    if (!editing) await post('/providers', body);
+    else if (f.auth === 'inline') {
+      // PUT cannot take a new key, so the record is created again and the old one removed. The id changes.
+      const made = await post('/providers', body);
+      if (current && !current.enabled) await put(`/providers/${enc(made.id)}`, {...made, enabled: false});
+      await del(`/providers/${enc(editing)}`);
+      msg = 'Key replaced. A new provider record holds it and the old record was removed, so the id changed.';
+    } else {
+      await put(`/providers/${enc(editing)}`, {...body, auth: f.auth === 'keep' ? keepAuth(current?.auth) : body.auth, id: editing, enabled: current?.enabled ?? true});
+      msg = 'Provider updated.';
+    }
+    reset(); await load(); return msg;
+  }, m => m, f.name.trim());
+  const toggle = p => submit(async () => { await put(`/providers/${enc(p.id)}`, {...p, auth: keepAuth(p.auth), enabled: !p.enabled}); await load(); }, p.enabled ? 'Provider disabled.' : 'Provider enabled.', p.name);
   const remove = p => submit(async () => { await del(`/providers/${enc(p.id)}`); if (editing === p.id) reset(); delete tests[p.id]; await load(); }, 'Provider removed.', p.name);
   async function test(p) {
     tests[p.id] = {loading: true};
@@ -56,18 +84,18 @@
 
 <div class="stack">
   <div class="note info" role="note">
-    <b>Secrets stay on the controller host.</b> A provider holds a reference: the <i>name</i> of an environment variable or the <i>path</i> of a credential file on the controller host. This page cannot take, show or send a credential value.
-    <b>Test</b> checks that the provider is enabled and that the referenced credential exists. It does not call the model, so a passing test does not prove the endpoint or the key works.
+    <b>Secrets stay on the controller host.</b> A key you type here is sent once, encrypted by the controller and never shown again: afterwards this page shows only that a credential is present. You can also store the <i>name</i> of an environment variable or the <i>path</i> of a credential file on the controller host.
+    <b>Test</b> checks that the provider is enabled and that its credential is there. It does not call the model, so a passing test does not prove the endpoint or the key works.
   </div>
 
   <section class="panel" aria-labelledby="pv-h">
     <header><h2 id="pv-h">Providers {#if list}<span class="count">{list.length}</span>{/if}</h2>
       <div class="cluster"><button class="btn small" onclick={load}>Refresh</button>
-        <button class="btn small primary" aria-expanded={shown} aria-controls="pv-form" onclick={() => { if (shown && !editing) reset(); else { editing = ''; f = blank(); shown = true; } }}>{shown && !editing ? 'Close form' : 'Add provider'}</button></div></header>
+        <button class="btn small primary" aria-expanded={shown} aria-controls="pv-form" onclick={() => { if (shown && !editing) reset(); else { editing = ''; f = blank(); presetId = ''; shown = true; } }}>{shown && !editing ? 'Close form' : 'Add provider'}</button></div></header>
     <div class="body">
       {#if err}<p class="note bad" role="alert">{missing ? 'This controller has no provider endpoint (HTTP 404). It may be older than the management endpoints. ' : 'Providers could not be read. '}{err}</p>
       {:else if !list}<p class="hint">Loading providers...</p>
-      {:else if !list.length}<div class="empty left"><h3>No providers</h3><p>Add one to record which model endpoint the controller may use and where it finds the credential.</p></div>
+      {:else if !list.length}<div class="empty left"><h3>No providers</h3><p>Add one to record which model endpoint the controller may use and how it authenticates.</p></div>
       {:else}
         <ul class="plain stack tight" aria-label="Providers">
           {#each list as p (p.id)}
@@ -82,7 +110,7 @@
               <dl class="kv small-kv">
                 <dt>Model</dt><dd><code>{p.model}</code></dd>
                 <dt>Endpoint</dt><dd>{#if p.endpoint}<code class="wrap-any">{redactText(p.endpoint)}</code>{:else}<span class="muted">none (local provider)</span>{/if}</dd>
-                <dt>Credential reference</dt><dd><code class="wrap-any">{authRef(p.auth)}</code> <span class="faint">on the controller host</span></dd>
+                <dt>Credential</dt><dd><code class="wrap-any" data-ref>{authRef(p.auth)}</code>{#if p.auth?.type === 'env' || p.auth?.type === 'file'} <span class="faint">on the controller host</span>{/if}</dd>
                 <dt>Id</dt><dd><code class="faint">{shortId(p.id)}</code></dd>
               </dl>
               {#if a?.error}<p class="hint err">{a.error}</p>{/if}
@@ -93,7 +121,7 @@
                 <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy} onconfirm={() => remove(p)} />
               </div>
               {#if t?.error}<p class="note bad" role="alert">Test failed: {t.error}</p>
-              {:else if t?.result}{@const v = providerTestVerdict(t.result)}<p class="note {v.tone === 'ok' ? 'ok' : v.tone === 'bad' ? 'bad' : 'warn'}" role="status" data-test={p.id}><b>Configuration check:</b> {v.text}</p>{/if}
+              {:else if t?.result}{@const v = providerTestVerdict(t.result, p.enabled)}<p class="note {v.tone === 'ok' ? 'ok' : v.tone === 'bad' ? 'bad' : 'warn'}" role="status" data-test={p.id}><b>Configuration check:</b> {v.text}</p>{/if}
             </li>
           {/each}
         </ul>
@@ -104,7 +132,22 @@
   {#if shown}
     <section class="panel" id="pv-form" aria-labelledby="pf-h">
       <header><h2 id="pf-h">{editing ? `Edit provider ${current?.name ?? ''}` : 'Add provider'}</h2></header>
-      <form class="body form narrow" onsubmit={e => { e.preventDefault(); if (!invalid) save(); }}>
+      <form class="body form narrow" autocomplete="off" onsubmit={e => { e.preventDefault(); if (!invalid) save(); }}>
+        {#if !editing}
+          <Combo label="Start from a preset (optional)" bind:value={presetId} options={presetOptions(presets)} clearable loading={presets === null && !presetErr} error={presetErr}
+            empty="The controller lists no presets." placeholder="Search presets by name, protocol or URL" onchange={choose}
+            hint="Presets are inert catalog entries. Choosing one only fills this form; nothing is saved or contacted." />
+          {#if preset}
+            <dl class="kv small-kv" data-preset={preset.id}>
+              <dt>Protocol</dt><dd><code>{preset.kind}</code> <span class="faint">The provider record does not store the protocol.</span></dd>
+              <dt>Base URL</dt><dd>{#if preset.base_url}<code class="wrap-any">{preset.base_url}</code>{:else}<span class="muted">you enter it</span>{/if}</dd>
+              <dt>Sign-in</dt><dd>{presetFlow(preset.auth)}</dd>
+              <dt>Catalog status</dt><dd><span class="badge" data-tone={preset.verified ? 'ok' : 'warn'}><span class="shape" aria-hidden="true"></span>{preset.verified ? 'verified' : 'unverified'}</span> <span class="faint">Status from the catalog, not a live check.</span></dd>
+            </dl>
+            {#if presetIsOAuth(preset.auth)}<p class="note warn" role="status">This preset signs in with OAuth. This page cannot run an OAuth login, so choose an API key or a credential reference if the provider offers one.</p>{/if}
+            {#if preset.base_url.includes('<')}<p class="hint">The base URL has a placeholder in angle brackets. Replace it with your own value.</p>{/if}
+          {/if}
+        {/if}
         <label class="field"><span>Name</span><input bind:value={f.name} required autocomplete="off" aria-invalid={f.name && problems.name ? 'true' : undefined}></label>
         <div class="field"><span id="pk-{uid}">Kind</span>
           <div class="seg" role="group" aria-labelledby="pk-{uid}">
@@ -112,22 +155,31 @@
             <button type="button" aria-pressed={f.kind === 'local'} onclick={() => (f.kind = 'local')}>Local</button></div></div>
         <label class="field"><span>Model</span><input bind:value={f.model} required autocomplete="off" spellcheck="false" placeholder="model name"></label>
         <label class="field"><span>Endpoint {f.kind === 'hosted' ? '(required)' : '(optional)'}</span>
-          <input bind:value={f.endpoint} type="url" autocomplete="off" spellcheck="false" placeholder="https://host.example/v1" aria-invalid={f.endpoint && problems.endpoint ? 'true' : undefined} aria-describedby="pe-{uid}"></label>
+          <input bind:value={f.endpoint} type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://host.example/v1" aria-invalid={f.endpoint && problems.endpoint ? 'true' : undefined} aria-describedby="pe-{uid}"></label>
         <p class="hint" id="pe-{uid}" class:bad-t={f.endpoint && problems.endpoint}>{(f.endpoint && problems.endpoint) || 'No user name, password or key in the address.'}</p>
 
-        <div class="field"><span id="pa-{uid}">Credential reference</span>
-          <div class="seg" role="group" aria-labelledby="pa-{uid}">
-            <button type="button" aria-pressed={f.auth === 'none'} onclick={() => (f.auth = 'none')}>None</button>
+        <div class="field"><span id="pa-{uid}">Credential</span>
+          <div class="seg scroll" role="group" aria-labelledby="pa-{uid}">
+            {#if stored}<button type="button" aria-pressed={f.auth === 'keep'} onclick={() => (f.auth = 'keep')}>Keep stored key</button>{/if}
+            <button type="button" aria-pressed={f.auth === 'inline'} onclick={() => (f.auth = 'inline')}>{stored ? 'Replace key' : 'API key'}</button>
             <button type="button" aria-pressed={f.auth === 'env'} onclick={() => (f.auth = 'env')}>Environment variable</button>
-            <button type="button" aria-pressed={f.auth === 'file'} onclick={() => (f.auth = 'file')}>File</button></div></div>
-        {#if f.auth === 'env'}
+            <button type="button" aria-pressed={f.auth === 'file'} onclick={() => (f.auth = 'file')}>File</button>
+            <button type="button" aria-pressed={f.auth === 'none'} onclick={() => (f.auth = 'none')}>None</button></div></div>
+        {#if f.auth === 'inline'}
+          <label class="field"><span>API key (sent once, stored encrypted, never shown again)</span>
+            <input type="password" bind:value={f.apiKey} autocomplete="new-password" spellcheck="false" aria-invalid={f.apiKey && problems.ref ? 'true' : undefined} aria-describedby="pr-{uid}"></label>
+          <p class="hint" id="pr-{uid}" class:bad-t={f.apiKey && problems.ref}>{(f.apiKey && problems.ref) || (stored ? 'The stored key cannot be changed in place. The controller replaces it by creating the provider again, so its id changes.' : 'The controller encrypts the key with AES-256-GCM. This page never receives it back.')}</p>
+        {:else if f.auth === 'keep'}
+          <p class="hint" data-kept>A key is stored encrypted on the controller. It cannot be shown or read back. Choose Replace key to change it.</p>
+        {:else if f.auth === 'env'}
           <label class="field"><span>Environment variable NAME on the controller host</span>
             <input bind:value={f.envVar} autocomplete="off" spellcheck="false" placeholder="MY_PROVIDER_KEY" aria-invalid={f.envVar && problems.ref ? 'true' : undefined} aria-describedby="pr-{uid}"></label>
+          <p class="hint" id="pr-{uid}" class:bad-t={f.envVar && problems.ref}>{(f.envVar && problems.ref) || 'Enter the name of the variable, not its value. The controller reports only whether it is set.'}</p>
         {:else if f.auth === 'file'}
           <label class="field"><span>Credential file PATH on the controller host</span>
             <input bind:value={f.filePath} autocomplete="off" spellcheck="false" placeholder="/etc/entropy/provider.key" aria-invalid={f.filePath && problems.ref ? 'true' : undefined} aria-describedby="pr-{uid}"></label>
+          <p class="hint" id="pr-{uid}" class:bad-t={f.filePath && problems.ref}>{(f.filePath && problems.ref) || 'Enter the path of a file that holds the key, not the key. The controller reports only whether it exists.'}</p>
         {/if}
-        {#if f.auth !== 'none'}<p class="hint" id="pr-{uid}" class:bad-t={(f.envVar || f.filePath) && problems.ref}>{((f.auth === 'env' ? f.envVar : f.filePath) && problems.ref) || 'Enter where the controller finds the secret, not the secret. The controller reports only whether it is there.'}</p>{/if}
 
         <div class="cluster"><button class="btn primary" disabled={ui.busy || !!invalid}>{editing ? 'Save changes' : 'Create provider'}</button>
           <button type="button" class="btn" onclick={reset}>Cancel</button></div>
@@ -135,4 +187,34 @@
       </form>
     </section>
   {/if}
+
+  <section class="panel" aria-labelledby="po-h">
+    <header><h2 id="po-h">OAuth presets (reference only)</h2></header>
+    <div class="body">
+      <p class="hint">Some catalog entries sign in with OAuth. This page does not start an OAuth login, because the controller has no endpoint that runs the flow, so there is no sign-in button. The entries are listed so you can see what each one needs.</p>
+      <details class="disclosure" ontoggle={e => (oauthOpen = e.currentTarget.open)}>
+        <summary>Show the OAuth presets {#if oauth}<span class="count">{oauth.length}</span>{/if}</summary>
+        <div class="dbody">
+          {#if oauthErr}<p class="note bad" role="alert">OAuth presets could not be read. {oauthErr}</p>
+          {:else if !oauth}<p class="hint">Loading...</p>
+          {:else if !oauth.length}<p class="hint">The controller lists no OAuth presets.</p>
+          {:else}
+            <ul class="plain stack tight" aria-label="OAuth presets">
+              {#each oauth as o (o.id)}
+                {@const flow = o.auth?.oauth_device ?? o.auth?.oauth_pkce}
+                <li class="item-card" data-oauth={o.id}>
+                  <div class="between"><b>{o.name}</b><span class="badges"><span class="badge plain">{presetFlow(o.auth)}</span><span class="badge" data-tone={o.verified ? 'ok' : 'warn'}><span class="shape" aria-hidden="true"></span>{o.verified ? 'verified' : 'unverified'}</span></span></div>
+                  <dl class="kv small-kv"><dt>Protocol</dt><dd><code>{o.kind}</code></dd><dt>Base URL</dt><dd><code class="wrap-any">{o.base_url || 'custom'}</code></dd>
+                    {#if flow?.authorize}<dt>Authorize</dt><dd><code class="wrap-any">{flow.authorize}</code></dd>{/if}
+                    {#if flow?.device}<dt>Device</dt><dd><code class="wrap-any">{flow.device}</code></dd>{/if}
+                    {#if flow?.token}<dt>Token</dt><dd><code class="wrap-any">{flow.token}</code></dd>{/if}
+                    {#if flow?.scope}<dt>Scope</dt><dd><code class="wrap-any">{flow.scope}</code></dd>{/if}</dl>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
+      </details>
+    </div>
+  </section>
 </div>

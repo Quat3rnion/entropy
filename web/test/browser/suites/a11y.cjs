@@ -56,7 +56,7 @@ module.exports = suite('a11y', [
   }},
   {name: 'section tabs: arrow keys move and select; "/" focuses search; Ctrl+K opens the palette and Enter navigates', viewports: ['desktop'], needs: ['cards'], fn: async t => {
     await t.open(); await t.page.locator('#view-board').focus(); await t.page.keyboard.press('ArrowRight');
-    assert.equal(await t.page.evaluate(() => document.activeElement.id), 'view-queue'); assert.equal(await t.page.locator('#view-queue').getAttribute('aria-selected'), 'true');
+    assert.equal(await t.page.evaluate(() => document.activeElement.id), 'view-chat'); assert.equal(await t.page.locator('#view-chat').getAttribute('aria-selected'), 'true');
     await t.page.keyboard.press('ArrowLeft'); await t.page.locator('main').click({position: {x: 5, y: 5}}); await t.page.keyboard.press('/');
     assert.equal(await t.page.evaluate(() => document.activeElement.id), 'search');
     await t.page.keyboard.press('Control+k'); const pal = t.page.locator('.palette'); await pal.waitFor(); assert.equal(await t.page.evaluate(() => document.activeElement.getAttribute('role')), 'combobox', 'palette did not take focus');
@@ -80,7 +80,7 @@ module.exports = suite('a11y', [
     await t.open(); const check = async w => { const sw = await t.page.evaluate(() => document.documentElement.scrollWidth); assert.ok(sw <= 360, `${w}: scrollWidth ${sw}`); const e = await t.page.evaluate(escapes, 360); assert.deepEqual(e, [], `${w}: elements outside the viewport`); };
     await check('board'); for (const v of VIEWS.slice(1)) { await t.page.locator('#view-' + v).click(); await t.page.waitForTimeout(350); await check(v); }
     await t.page.locator('#view-sessions').click(); for (const id of ['traces', 'runs', 'broadcast']) { await t.page.locator('#st-' + id).click(); await t.page.waitForTimeout(250); await check('sessions/' + id); }
-    await t.page.locator('#view-settings').click(); for (const s of ['Security', 'Project location', 'Agents', 'Providers', 'Extensions', 'Usage']) { await t.page.locator('.cc-nav').getByRole('button', {name: s}).click(); await t.page.waitForTimeout(200); await check('settings/' + s); }
+    await t.page.locator('#view-settings').click(); for (const s of ['Security', 'Project location', 'Agents', 'Tool permissions', 'Providers', 'Extensions', 'Usage']) { await t.page.locator('.cc-nav').getByRole('button', {name: s}).click(); await t.page.waitForTimeout(200); await check('settings/' + s); }
   }},
   {name: 'no overflow at 360px with the rail open, the drawer open, a list open and the palette open', viewports: ['mobile'], needs: ['cards'], fn: async t => {
     await t.open(); const sw = async w => { assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth) <= 360, w + ' overflows'); };

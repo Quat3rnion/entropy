@@ -1,0 +1,426 @@
+// M7.9: provider presets and inline keys, tool permissions with approvals, the Chat view, and agent scopes (global, project, override, orchestrator).
+// Reads of the controller are MOCKED with small stateful fakes (page.route), so the read-only pass writes nothing and the suite also runs on a controller
+// without the M7.9 endpoints. Tests named WRITE use the real endpoints on a SCRATCH controller built from 991fd79 or later (ALLOW_WRITES=1).
+const {suite, assert, Skip, BASE, getJson, coveredShare} = require('../lib.cjs');
+const {json} = require('./_shared.cjs');
+
+const call = async (method, path, body) => {
+  const r = await fetch(BASE + 'api' + path, {method, headers: {'Content-Type': 'application/json'}, body: body ? JSON.stringify(body) : undefined});
+  const text = await r.text(); let j; try { j = JSON.parse(text); } catch { j = text; }
+  return {status: r.status, body: j};
+};
+const noOverflow = async t => { const w = await t.page.evaluate(() => document.documentElement.scrollWidth); assert.ok(w <= t.vp.width, 'page overflows horizontally: ' + w); };
+const cc = async (t, name) => { await t.open({view: 'settings'}); await t.page.locator('.cc-nav').getByRole('button', {name, exact: true}).click(); await t.page.waitForTimeout(250); };
+const panel = t => t.page.locator('#cc-panel');
+const at = new Date().toISOString();
+const uniq = p => `${p} ${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
+// A combo near the bottom of the page is scrolled into view first and given a moment, because a scroll event that arrives after the list opened closes it by design.
+const openCombo = async (t, name) => { const c = t.combo(name); await c.scrollIntoViewIfNeeded(); await t.page.waitForTimeout(200); await c.click(); await t.page.locator('ul[role=listbox]').waitFor(); await t.page.waitForTimeout(100); return c; };
+const pick = async (t, combo, text) => { await openCombo(t, combo); await t.page.locator('ul[role=listbox]').getByRole('option', {name: text}).first().click(); await t.page.waitForTimeout(250); };
+
+// ================= fakes =================
+const PRESETS = [
+  {id: 'openai', name: 'OpenAI', kind: 'openai', base_url: 'https://api.openai.com', auth: {api_key: {header: 'bearer'}}, verified: true},
+  {id: 'anthropic', name: 'Anthropic', kind: 'anthropic', base_url: 'https://api.anthropic.com', auth: {api_key: {header: 'x-api-key'}}, verified: true},
+  {id: 'azure', name: 'Azure OpenAI', kind: 'openai', base_url: 'https://<resource>.openai.azure.com/openai/v1', auth: {api_key: {header: 'api-key'}}, verified: true},
+  {id: 'local', name: 'Local server (custom URL)', kind: 'openai', base_url: '', auth: 'local', verified: true},
+  {id: 'maybe', name: 'Maybe Cloud', kind: 'cohere', base_url: 'https://maybe.example/v1', auth: {api_key: {header: 'bearer'}}, verified: false},
+  {id: 'gemini-cli', name: 'Gemini CLI', kind: 'gemini', base_url: 'https://cloudcode-pa.googleapis.com', auth: {oauth_pkce: {authorize: 'https://accounts.google.com/o/oauth2/v2/auth', token: 'https://oauth2.googleapis.com/token', scope: 'cloud-platform'}}, verified: false},
+  {id: 'codex', name: 'Codex', kind: 'openai', base_url: 'https://chatgpt.com/backend-api', auth: {oauth_device: {authorize: 'https://auth.example/a', device: 'https://auth.example/d', token: 'https://auth.example/t', scope: 'openid'}}, verified: true}
+];
+const BLOB = {algorithm: 'AES-256-GCM', nonce: 'nonce-aaaa1111', ciphertext: 'ciphertext-blob-9f8e7d6c5b4a'};
+const KEY = 'sk-live-0123456789abcdefghij';
+
+function fakeProviders(t, seed, {presets = PRESETS, presetStatus = 200, failCreate = ''} = {}) {
+  const st = {list: seed.map(p => ({...p})), calls: [], presetGets: 0};
+  t.page.route(/\/api\/providers(\/[^/?]+)?(\/(auth|test))?$/, async r => {
+    const req = r.request(), m = req.method(), u = new URL(req.url()), parts = u.pathname.split('/').filter(Boolean).slice(2), id = parts[0], sub = parts[1];
+    const body = req.postData() ? JSON.parse(req.postData()) : null; if (m !== 'GET') st.calls.push({m, path: u.pathname.replace('/api', ''), body});
+    if (!id && m === 'GET') return json(r, st.list);
+    if (!id && m === 'POST') {
+      if (failCreate) return json(r, {error: failCreate}, 400);
+      const a = body.auth.type === 'inline' ? {type: 'inline', secret: {...BLOB, ciphertext: BLOB.ciphertext + st.list.length}} : body.auth;
+      const p = {id: 'prv-' + (st.list.length + 10) + '-aaaa', enabled: true, ...body, auth: a}; st.list.push(p); return json(r, p, 201);
+    }
+    const p = st.list.find(x => x.id === id);
+    if (sub === 'auth') return json(r, !p ? {error: 'no provider'} : p.auth.type === 'none' ? {status: 'not_required'} : p.auth.type === 'inline' ? {status: 'present'} : {status: 'missing', source: 'env:' + (p.auth.var ?? 'X')}, p ? 200 : 400);
+    if (sub === 'test') { const a = p.auth.type === 'none' ? {status: 'not_required'} : p.auth.type === 'inline' ? {status: 'present'} : {status: 'missing', source: 'env:X'}; return json(r, {id, ok: p.enabled && a.status !== 'missing', auth: a}); }
+    if (m === 'PUT') { const i = st.list.findIndex(x => x.id === id); st.list[i] = body; return json(r, body); }
+    if (m === 'DELETE') { st.list = st.list.filter(x => x.id !== id); return json(r, {id, deleted: true}); }
+    return r.continue();
+  });
+  t.page.route(/\/api\/providers\/presets(\/oauth)?$/, r => { st.presetGets++; if (presetStatus !== 200) return json(r, {error: 'not found'}, presetStatus); return json(r, /oauth$/.test(r.request().url()) ? presets.filter(p => typeof p.auth === 'object' && !p.auth.api_key) : presets); });
+  return st;
+}
+const PV = [
+  {id: 'prv-1111-aaaa', name: 'Stored key provider', kind: 'hosted', model: 'big-1', endpoint: 'https://api.example/v1', auth: {type: 'inline', secret: BLOB}, enabled: true},
+  {id: 'prv-2222-bbbb', name: 'Env provider', kind: 'hosted', model: 'big-2', endpoint: 'https://env.example/v1', auth: {type: 'env', var: 'MAIN_KEY'}, enabled: false}
+];
+
+const defOrch = {name: 'orchestrator', soul_md: '# Orchestrator', system_prompt: 'You coordinate.', model: '', tool_allow: [], scope: 'global'};
+function fakeAgents(t, {globals = [], projects = {}, failGlobalPost = ''} = {}) {
+  const st = {globals: globals.map(x => ({...x})), projects: JSON.parse(JSON.stringify(projects)), calls: [], orch: {...defOrch}};
+  const merged = pid => { const own = st.projects[pid] ?? [], out = st.globals.map(g => own.find(o => o.name === g.name) ?? g); return [...out, ...own.filter(o => !st.globals.some(g => g.name === o.name))]; };
+  const all = () => [...st.globals, ...Object.values(st.projects).flat()];
+  t.page.route(/\/api\/agents(\/.*)?(\?.*)?$/, async r => {
+    const req = r.request(), m = req.method(), u = new URL(req.url()), path = u.pathname.replace('/api', ''), body = req.postData() ? JSON.parse(req.postData()) : null;
+    if (m !== 'GET') st.calls.push({m, path: path + u.search, body});
+    if (path === '/agents' && m === 'GET') return json(r, {agents: all(), global: st.orch});
+    if (path === '/agents/global') { if (m === 'PUT') { st.orch = body; return json(r, body); } return json(r, st.orch); }
+    if (path === '/agents/definitions/global') {
+      if (m === 'GET') return json(r, st.globals);
+      if (failGlobalPost) return json(r, {error: failGlobalPost}, 400);
+      if (st.globals.some(g => g.name === body.name)) return json(r, {error: `Global agent '${body.name}' already exists.`}, 400);
+      st.globals.push(body); return json(r, body, 201);
+    }
+    const del = /^\/agents\/([^/]+)$/.exec(path);
+    if (del && m === 'DELETE') { const name = decodeURIComponent(del[1]), scope = u.searchParams.get('scope'); if (scope === 'global') st.globals = st.globals.filter(g => g.name !== name); else st.projects[scope] = (st.projects[scope] ?? []).filter(x => x.name !== name); return json(r, {name, deleted: true}); }
+    return r.continue();
+  });
+  t.page.route(/\/api\/projects\/[^/]+\/agents$/, async r => {
+    const req = r.request(), pid = new URL(req.url()).pathname.split('/')[3], body = req.postData() ? JSON.parse(req.postData()) : null;
+    if (req.method() === 'POST') { st.calls.push({m: 'POST', path: `/projects/${pid}/agents`, body}); const d = {...body, scope: {project: pid}}; st.projects[pid] = [...(st.projects[pid] ?? []).filter(x => x.name !== d.name), d]; return json(r, d, 201); }
+    return json(r, merged(pid));
+  });
+  return st;
+}
+const AG = (name, model = '', tools = [], scope = 'global') => ({name, soul_md: `# ${name}`, system_prompt: `You are ${name}.`, model, tool_allow: tools, scope});
+
+function fakePerm(t, {sets = {}, pending = [], agents = ['reviewer', 'worker'], putError = '', pendingStatus = 200} = {}) {
+  const st = {sets: JSON.parse(JSON.stringify(sets)), pending: pending.map(x => ({...x})), calls: [], final: new Set(), gets: 0};
+  t.page.route(/\/api\/agents$/, r => r.request().method() === 'GET' ? json(r, {agents: agents.map(n => AG(n)), global: defOrch}) : r.continue());
+  t.page.route(/\/api\/permissions\/.*$/, async r => {
+    const req = r.request(), m = req.method(), u = new URL(req.url()), path = u.pathname.replace('/api/permissions/', ''), body = req.postData() ? JSON.parse(req.postData()) : null;
+    if (m !== 'GET') st.calls.push({m, path, body});
+    if (path === 'pending') { st.gets++; return pendingStatus !== 200 ? json(r, {error: 'not found'}, pendingStatus) : json(r, st.pending); }
+    const ap = /^approvals\/([^/]+)\/(approve|deny)$/.exec(path);
+    if (ap) { const i = st.pending.findIndex(x => x.id === ap[1]); if (i < 0 || st.final.has(ap[1])) return json(r, {error: `approval request ${ap[1]} does not exist or is already final`}, 400); const [x] = st.pending.splice(i, 1); return json(r, {...x, state: ap[2] === 'approve' ? 'approved' : 'denied'}); }
+    if (m === 'PUT') { if (putError) return json(r, {error: putError}, 400); st.sets[path] = body; return json(r, body); }
+    return json(r, st.sets[path] ?? {default: 'deny', rules: []});
+  });
+  return st;
+}
+const PEND = [
+  {id: 'ap-1111-aaaa', agent: 'reviewer', tool: 'bash', arguments_hash: 'sha256:aaaa1111', state: 'pending', created_at: at},
+  {id: 'ap-2222-bbbb', agent: 'worker', tool: 'write_file', arguments_hash: 'sha256:bbbb2222', state: 'pending', created_at: at},
+  {id: 'ap-3333-cccc', agent: 'reviewer', tool: 'bash', arguments_hash: 'sha256:cccc3333', state: 'pending', created_at: at}
+];
+
+// ---- chat ----
+const HELP = ['/goal: Set a persistent goal: /goal <text>', '/plan: Request a plan: /plan <text>', '/stop: Request a stop', '/status: Show session status', '/skills: List available skills', '/help: List slash commands'].join('\n');
+const SESS = (id, goal, status = 'running') => ({id, agent: 'orchestrator', project: 'P', goal, status, created_at: at, updated_at: at});
+const TOOLS = ['agent_message', 'ask_operator', 'bash_like', 'glob', 'grep', 'read', 'tests'];
+function fakeChat(t, {sessions = [], transcript = {}, skills = [], respond = {}, chatError = '', skillsStatus = 200, tools = TOOLS, toolsStatus = 200, usage = null} = {}) {
+  const st = {calls: [], gets: []};
+  const P = t.data.projectId;
+  t.page.route(/\/api\/chat$/, async r => {
+    const body = JSON.parse(r.request().postData() || '{}'); st.calls.push(body);
+    if (chatError && body.input !== '/help') return json(r, {error: chatError}, 400);
+    if (body.input === '/help') return json(r, {text: HELP, commands: ['/help'], skills: [], tool_calls: [], actions: [{type: 'none'}]});
+    const hit = respond[body.input]; if (hit) return json(r, typeof hit === 'function' ? hit(body) : hit);
+    return json(r, {text: body.input, commands: [], skills: [], tool_calls: [], actions: []});
+  });
+  t.page.route(/\/api\/sessions(\?.*)?$/, r => r.request().method() === 'GET' ? json(r, sessions.map(s => ({...s, project: P}))) : r.continue());
+  t.page.route(/\/api\/sessions\/[^/]+\/transcript$/, r => { const id = r.request().url().split('/').slice(-2)[0]; st.gets.push('transcript ' + id); return json(r, transcript[id] ?? []); });
+  t.page.route(/\/api\/extensions\?/, r => { st.gets.push(new URL(r.request().url()).search); return skillsStatus !== 200 ? json(r, {error: 'not found'}, skillsStatus) : json(r, skills); });
+  t.page.route(/\/api\/tools$/, r => { st.gets.push('tools'); return toolsStatus !== 200 ? json(r, {error: 'not found'}, toolsStatus) : json(r, tools); });
+  if (usage) t.page.route(/\/api\/usage(\?.*)?$/, r => { const q = new URL(r.request().url()).searchParams.get('session'); st.gets.push('usage' + (q ? ' ' + q : '')); const u = typeof usage === 'function' ? usage(q) : usage; return u.__status ? json(r, {error: u.error}, u.__status) : json(r, u); });
+  return st;
+}
+const SK = (name, source = 'git:x') => ({id: 'e-' + name, kind: 'skill', name, source, scope: {project: 'P'}, status: 'enabled', trusted: true, config: {instructions: 'x'}, note: 'ok', installed_at: at});
+const composer = t => t.page.getByRole('combobox', {name: 'Message to the orchestrator'});
+const conv = t => t.page.getByRole('list', {name: 'Conversation'});
+const chatOpen = async t => { await t.open({view: 'chat'}); await composer(t).waitFor(); await t.page.waitForTimeout(200); };
+// Enter while the previous request is still in flight is ignored by design, so wait until the composer has been cleared (the turn was accepted).
+const send = async (t, text) => { await composer(t).fill(text); await t.page.keyboard.press('Enter'); await t.page.waitForFunction(() => document.querySelector('textarea[role=combobox]')?.value === '', null, {timeout: 8000}); };
+const sugg = (t, name) => t.page.getByRole('listbox', {name});
+
+const SUITE = suite('orchestrator', [
+  // ================= Providers: presets and inline keys =================
+  {name: 'presets: the picker lists the controller presets with protocol, base URL, verified flag and sign-in; choosing one fills the form and shows its details', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    fakeProviders(t, PV); await cc(t, 'Providers'); await t.page.getByRole('button', {name: 'Add provider'}).click(); const c = await openCombo(t, 'Start from a preset (optional)');
+    const opts = await t.page.locator('ul[role=listbox] > li[role=option]').allInnerTexts(); assert.equal(opts.length, PRESETS.length); const flat = opts.map(x => x.replace(/\s+/g, ' '));
+    assert.match(flat[0], /OpenAI openai \| https:\/\/api\.openai\.com \| verified \| API key \(bearer header\)/); assert.match(flat[3], /custom URL/); assert.match(flat.find(x => /Maybe/.test(x)), /unverified/); assert.match(flat.find(x => /Gemini CLI/.test(x)), /OAuth PKCE/);
+    await c.fill('anthro'); assert.equal(await t.page.locator('ul[role=listbox] > li[role=option]').count(), 1); await t.page.locator('ul[role=listbox]').getByRole('option', {name: /Anthropic/}).click(); const form = t.page.locator('#pv-form');
+    assert.equal(await form.getByLabel('Name', {exact: true}).inputValue(), 'Anthropic'); assert.equal(await form.getByLabel(/^Endpoint/).inputValue(), 'https://api.anthropic.com'); assert.equal(await form.getByRole('button', {name: 'Hosted'}).getAttribute('aria-pressed'), 'true'); assert.equal(await form.getByRole('button', {name: 'API key'}).getAttribute('aria-pressed'), 'true');
+    const det = form.locator('[data-preset=anthropic]'); assert.match(await det.innerText(), /anthropic[\s\S]*https:\/\/api\.anthropic\.com[\s\S]*API key \(x-api-key header\)[\s\S]*verified[\s\S]*not a live check/); await t.shot(`or-preset-${t.vpName}.png`);
+    await pick(t, 'Start from a preset (optional)', /Local server/); assert.equal(await form.getByRole('button', {name: 'Local'}).getAttribute('aria-pressed'), 'true'); assert.equal(await form.getByRole('button', {name: 'None'}).getAttribute('aria-pressed'), 'true'); assert.equal(await form.getByLabel('Name', {exact: true}).inputValue(), 'Anthropic', 'a typed or chosen name was overwritten');
+    await noOverflow(t);
+  }},
+  {name: 'presets: an unverified preset says so; a placeholder URL blocks Create until replaced; an OAuth preset shows a note and no sign-in control', allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    fakeProviders(t, PV); await cc(t, 'Providers'); await t.page.getByRole('button', {name: 'Add provider'}).click(); const form = t.page.locator('#pv-form'), go = form.getByRole('button', {name: 'Create provider'});
+    await pick(t, 'Start from a preset (optional)', /Maybe Cloud/); assert.match(await form.locator('[data-preset=maybe]').innerText(), /unverified/); await form.getByLabel('Model').fill('m'); await form.getByLabel(/API key/).fill(KEY); assert.ok(!(await go.isDisabled()));
+    await pick(t, 'Start from a preset (optional)', /Azure/); assert.match(await form.innerText(), /placeholder in angle brackets/); assert.ok(await go.isDisabled(), 'Create enabled with a placeholder URL'); await form.getByLabel(/^Endpoint/).fill('https://acme.openai.azure.com/openai/v1'); assert.ok(!(await go.isDisabled()));
+    await pick(t, 'Start from a preset (optional)', /Gemini CLI/); const note = form.locator('.note.warn'); assert.match(await note.innerText(), /signs in with OAuth[\s\S]*cannot run an OAuth login/); assert.equal(await form.getByRole('button', {name: /sign in|log in|login|authorize|connect/i}).count(), 0);
+  }},
+  {name: 'presets: OAuth presets are listed as reference information only, with no sign-in button', allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    fakeProviders(t, PV); await cc(t, 'Providers'); const sec = t.page.locator('section[aria-labelledby=po-h]'); assert.match(await sec.innerText(), /does not start an OAuth login/); await sec.locator('summary').click(); await sec.locator('[data-oauth]').first().waitFor();
+    assert.deepEqual(await sec.locator('[data-oauth]').evaluateAll(es => es.map(e => e.dataset.oauth)), ['gemini-cli', 'codex']); assert.match(await sec.locator('[data-oauth=codex]').innerText(), /OAuth device code[\s\S]*Device[\s\S]*auth\.example\/d[\s\S]*openid/);
+    assert.equal(await sec.locator('button').filter({hasNotText: /Show the OAuth presets/}).count(), 0, 'a control in the OAuth reference'); assert.equal(await sec.getByRole('link').count(), 0); await t.shot('or-oauth.png');
+  }},
+  {name: 'presets: a failed or missing preset catalog is shown and manual entry still works (404 and 500, mocked)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    fakeProviders(t, PV, {presetStatus: 404}); await cc(t, 'Providers'); await t.page.getByRole('button', {name: 'Add provider'}).click(); const form = t.page.locator('#pv-form');
+    await t.page.waitForTimeout(300); assert.match(await form.innerText(), /Could not load: .*not found \(404\)/); assert.ok(await t.combo('Start from a preset (optional)').isDisabled());
+    await form.getByLabel('Name', {exact: true}).fill('Manual'); await form.getByLabel('Model').fill('m'); await form.getByLabel(/^Endpoint/).fill('https://m.example/v1'); await form.getByLabel(/API key/).fill(KEY); assert.ok(!(await form.getByRole('button', {name: 'Create provider'}).isDisabled()));
+  }},
+  {name: 'inline key: the key is typed in a password field, sent once as auth.inline, never displayed again; only presence is shown', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = fakeProviders(t, PV); await cc(t, 'Providers'); await t.page.getByRole('button', {name: 'Add provider'}).click(); const form = t.page.locator('#pv-form'), key = form.getByLabel(/^API key/);
+    assert.equal(await key.getAttribute('type'), 'password'); assert.equal(await key.getAttribute('autocomplete'), 'new-password'); await pick(t, 'Start from a preset (optional)', /OpenAI/); await form.getByLabel('Model').fill('gpt-x'); const go = form.getByRole('button', {name: 'Create provider'});
+    assert.ok(await go.isDisabled()); await key.fill(' ' + KEY); assert.ok(await go.isDisabled(), 'a key with edge spaces was accepted'); await key.fill(KEY); assert.ok(!(await go.isDisabled())); await t.shot(`or-key-form-${t.vpName}.png`); await go.click(); await t.page.locator('.note.ok', {hasText: 'Provider created.'}).waitFor();
+    const sent = st.calls.at(-1); assert.equal(sent.m, 'POST'); assert.equal(sent.path, '/providers'); assert.deepEqual(sent.body.auth, {type: 'inline', value: KEY}); assert.equal(sent.body.name, 'OpenAI');
+    assert.equal(await t.page.locator('input[type=password]').count(), 0, 'the form stayed open with the key'); const dump = await t.page.evaluate(() => document.documentElement.outerHTML + JSON.stringify({...localStorage}) + [...document.querySelectorAll('input,textarea')].map(e => e.value).join('|'));
+    assert.ok(!dump.includes(KEY), 'the key is still in the page'); assert.ok(!dump.includes(BLOB.ciphertext), 'the encrypted blob is displayed'); assert.ok(!dump.includes(BLOB.nonce));
+    const card = t.page.locator('[data-provider]', {hasText: 'OpenAI'}); assert.match(await card.locator('[data-ref]').innerText(), /key stored encrypted on the controller \(never shown\)/); await card.locator('[data-auth][data-tone=ok]').waitFor(); assert.match(await card.locator('[data-auth]').innerText(), /credential present/);
+    await t.page.locator('#view-settings').click(); await t.page.locator('.cc-nav').getByRole('button', {name: /Action receipts/}).click(); assert.ok(!(await t.page.locator('#cc-panel').innerText()).includes(KEY), 'the key reached the receipts'); await noOverflow(t);
+  }},
+  {name: 'inline key: a refused create shows the controller error, does not echo the key and keeps nothing in the list (mocked 400)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = fakeProviders(t, PV, {failCreate: 'invalid provider: hosted providers require an endpoint'}); await cc(t, 'Providers'); await t.page.locator('[data-provider]').nth(1).waitFor(); await t.page.getByRole('button', {name: 'Add provider'}).click(); const form = t.page.locator('#pv-form');
+    await form.getByLabel('Name', {exact: true}).fill('X'); await form.getByLabel('Model').fill('m'); await form.getByLabel(/^Endpoint/).fill('https://x.example'); await form.getByLabel(/^API key/).fill(KEY); await form.getByRole('button', {name: 'Create provider'}).click();
+    const bad = t.page.locator('.note.bad[role=alert]'); await bad.first().waitFor(); assert.match(await bad.first().innerText(), /hosted providers require an endpoint/); assert.ok(!(await t.page.locator('main').innerText()).includes(KEY)); assert.equal(await t.page.locator('[data-provider]').count(), 2); assert.equal(st.calls.length, 1);
+  }},
+  {name: 'inline key: Edit offers Keep and Replace; keeping sends the stored blob back untouched and never a value; the blob is not displayed', allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = fakeProviders(t, PV); await cc(t, 'Providers'); await t.page.locator('[data-provider]').nth(1).waitFor(); await t.page.getByRole('button', {name: 'Edit provider Stored key provider'}).click(); const form = t.page.locator('#pv-form');
+    assert.equal(await form.getByRole('button', {name: 'Keep stored key'}).getAttribute('aria-pressed'), 'true'); assert.equal(await form.locator('input[type=password]').count(), 0); assert.match(await form.locator('[data-kept]').innerText(), /cannot be shown or read back/); assert.ok(!(await form.innerText()).includes(BLOB.ciphertext));
+    await form.getByLabel('Model').fill('big-1b'); await form.getByRole('button', {name: 'Save changes'}).click(); await t.page.locator('.note.ok', {hasText: 'Provider updated.'}).waitFor(); const put = st.calls.at(-1); assert.equal(put.m, 'PUT'); assert.equal(put.path, '/providers/prv-1111-aaaa'); assert.deepEqual(put.body.auth, {type: 'inline', secret: BLOB}); assert.ok(!JSON.stringify(put.body).includes('"value"')); assert.equal(put.body.model, 'big-1b');
+    await t.page.getByRole('button', {name: 'Disable provider Stored key provider'}).click(); await t.page.locator('.note.ok', {hasText: 'Provider disabled.'}).waitFor(); assert.deepEqual(st.calls.at(-1).body.auth, {type: 'inline', secret: BLOB}); assert.equal(st.calls.at(-1).body.enabled, false);
+  }},
+  {name: 'inline key: Replace key creates the provider again and removes the old record, and says the id changed (fake controller)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = fakeProviders(t, PV); await cc(t, 'Providers'); await t.page.locator('[data-provider]').nth(1).waitFor(); await t.page.getByRole('button', {name: 'Edit provider Stored key provider'}).click(); const form = t.page.locator('#pv-form'); await form.getByRole('button', {name: 'Replace key'}).click();
+    const key = form.getByLabel(/^API key/); assert.match(await form.innerText(), /id changes/); assert.ok(await form.getByRole('button', {name: 'Save changes'}).isDisabled()); await key.fill('sk-new-0123456789abcdefgh'); await form.getByRole('button', {name: 'Save changes'}).click();
+    await t.page.locator('.note.ok', {hasText: 'Key replaced.'}).waitFor(); assert.deepEqual(st.calls.map(c => c.m + ' ' + c.path), ['POST /providers', 'DELETE /providers/prv-1111-aaaa']); assert.deepEqual(st.calls[0].body.auth, {type: 'inline', value: 'sk-new-0123456789abcdefgh'});
+    assert.equal(await t.page.locator('[data-provider]').count(), 2); assert.ok(!(await t.page.locator('main').innerText()).includes('sk-new-0123456789abcdefgh'));
+  }},
+  {name: 'inline key: switching an inline provider to an environment variable reference sends a reference and no blob (fake controller)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = fakeProviders(t, PV); await cc(t, 'Providers'); await t.page.locator('[data-provider]').nth(1).waitFor(); await t.page.getByRole('button', {name: 'Edit provider Stored key provider'}).click(); const form = t.page.locator('#pv-form');
+    await form.getByRole('button', {name: 'Environment variable'}).click(); await form.getByLabel(/Environment variable NAME/).fill('MY_KEY'); await form.getByRole('button', {name: 'Save changes'}).click(); await t.page.locator('.note.ok', {hasText: 'Provider updated.'}).waitFor(); assert.deepEqual(st.calls.at(-1).body.auth, {type: 'env', var: 'MY_KEY'});
+  }},
+  {name: 'WRITE inline key on the real controller: created from a preset, presence reported, the key and the blob never shown, Test passes as a configuration check', writes: true, needs: ['m79'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const name = uniq('Scratch inline'), bodies = []; t.page.on('request', r => { if (r.method() !== 'GET' && /\/api\/providers/.test(r.url())) bodies.push(r.postData() ?? ''); });
+    await cc(t, 'Providers'); await t.page.getByRole('button', {name: 'Add provider'}).click(); const form = t.page.locator('#pv-form'); await pick(t, 'Start from a preset (optional)', /^OpenAI openai/);
+    assert.equal(await form.getByLabel(/^Endpoint/).inputValue(), 'https://api.openai.com'); await form.getByLabel('Name', {exact: true}).fill(name); await form.getByLabel('Model').fill('scratch-model'); await form.getByLabel(/^API key/).fill(KEY); await form.getByRole('button', {name: 'Create provider'}).click();
+    const item = t.page.locator('[data-provider]', {hasText: name}); await item.waitFor(); await item.locator('[data-auth][data-tone=ok]').waitFor(); assert.match(await item.locator('[data-ref]').innerText(), /never shown/);
+    const rec = (await call('GET', '/providers')).body.find(p => p.name === name); assert.equal(rec.auth.type, 'inline'); assert.ok(!JSON.stringify(rec).includes(KEY), 'the controller returned the plaintext key'); assert.deepEqual((await call('GET', `/providers/${rec.id}/auth`)).body, {status: 'present'});
+    const dump = await t.page.evaluate(() => document.documentElement.outerHTML + JSON.stringify({...localStorage})); assert.ok(!dump.includes(KEY)); assert.ok(!dump.includes(rec.auth.secret.ciphertext), 'the encrypted blob is displayed');
+    await item.getByRole('button', {name: /^Test provider/}).click(); const v = item.locator('[data-test]'); await v.waitFor(); assert.match(await v.innerText(), /Enabled and credential present\. This is a configuration check; no request was sent to the model/); assert.equal(bodies.filter(b => b.includes(KEY)).length, 1, 'the key was sent exactly once');
+    await t.shot('or-key-real.png'); await item.getByRole('button', {name: 'Delete'}).click(); await item.getByRole('button', {name: 'Confirm delete'}).click(); await t.page.locator('.note.ok', {hasText: 'Provider removed.'}).waitFor();
+  }},
+  // ================= Tool permissions =================
+  {name: 'permissions: the agent select is loaded from the controller; the policy, rules and the longest-pattern explanation are shown', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    fakePerm(t, {sets: {reviewer: {default: 'ask', rules: [{pattern: 'read*', permission: 'allow'}, {pattern: 'read_file', permission: 'deny'}]}}, pending: PEND}); await cc(t, 'Tool permissions');
+    assert.match(await panel(t).innerText(), /controller enforces tool permissions/); assert.match(await panel(t).innerText(), /Choose an agent to read and edit/); await openCombo(t, 'Agent'); const opts = await t.page.locator('ul[role=listbox] > li[role=option]').allInnerTexts(); assert.deepEqual(opts.map(x => x.split('\n')[0]), ['orchestrator', 'reviewer', 'worker']); await t.page.locator('ul[role=listbox]').getByRole('option', {name: /reviewer/}).click();
+    const ex = panel(t).locator('[data-explain]'); await ex.waitFor(); const txt = await ex.innerText(); assert.match(txt, /exact name wins[\s\S]*longest prefix wins[\s\S]*first rule wins[\s\S]*default applies/i); assert.match(txt, /Only a trailing/);
+    assert.equal(await panel(t).getByLabel('Default when no rule matches').inputValue(), 'ask'); assert.deepEqual(await panel(t).locator('.rule input').evaluateAll(es => es.map(e => e.value)), ['read*', 'read_file']); assert.deepEqual(await panel(t).locator('.rule select').evaluateAll(es => es.map(e => e.value)), ['allow', 'deny']);
+    await noOverflow(t); await t.shot(`or-perm-${t.vpName}.png`);
+  }},
+  {name: 'permissions: an agent with no saved policy shows default deny (the controller wraps it in Ok) and the page says it cannot tell it from a saved deny-all', allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    fakePerm(t); await cc(t, 'Tool permissions'); await pick(t, 'Agent', /worker/); assert.equal(await panel(t).getByLabel('Default when no rule matches').inputValue(), 'deny'); assert.match(await panel(t).innerText(), /No rules\. Every tool gets the default/); assert.match(await panel(t).innerText(), /cannot tell them apart/);
+  }},
+  {name: 'permissions: add, reorder and remove rules; patterns are validated like the controller; Save sends exactly the edited policy', allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = fakePerm(t, {sets: {reviewer: {default: 'deny', rules: []}}}); await cc(t, 'Tool permissions'); await pick(t, 'Agent', /reviewer/); const save = panel(t).getByRole('button', {name: 'Save policy'}); assert.ok(await save.isDisabled(), 'Save is enabled without a change');
+    await panel(t).getByLabel('Default when no rule matches').selectOption('ask'); assert.ok(!(await save.isDisabled())); assert.match(await panel(t).innerText(), /Unsaved changes/);
+    await panel(t).getByRole('button', {name: 'Add rule'}).click(); await panel(t).getByRole('button', {name: 'Add rule'}).click(); const rows = panel(t).locator('.rule');
+    await rows.nth(0).getByLabel('Tool pattern').fill('re*ad'); assert.ok(await save.isDisabled(), 'saved with a pattern that has * in the middle'); assert.match(await rows.nth(0).innerText(), /only at the end/); await rows.nth(0).getByLabel('Tool pattern').fill('read*'); await rows.nth(0).getByLabel('Permission').selectOption('allow');
+    await rows.nth(1).getByLabel('Tool pattern').fill('read*'); assert.match(await panel(t).innerText(), /repeats the pattern of rule 1/); assert.ok(await save.isDisabled()); await rows.nth(1).getByLabel('Tool pattern').fill('read_file'); await rows.nth(1).getByLabel('Permission').selectOption('deny');
+    await rows.nth(1).getByRole('button', {name: 'Move rule 2 up'}).click(); assert.deepEqual(await panel(t).locator('.rule input').evaluateAll(es => es.map(e => e.value)), ['read_file', 'read*']); assert.ok(await panel(t).getByRole('button', {name: 'Move rule 1 up'}).isDisabled());
+    await save.click(); await t.page.locator('.note.ok', {hasText: 'Permissions saved for reviewer.'}).waitFor(); assert.deepEqual(st.calls.at(-1), {m: 'PUT', path: 'reviewer', body: {default: 'ask', rules: [{pattern: 'read_file', permission: 'deny'}, {pattern: 'read*', permission: 'allow'}]}});
+    assert.ok(await save.isDisabled(), 'still dirty after saving'); await panel(t).getByRole('button', {name: 'Remove rule 2'}).click(); assert.ok(!(await save.isDisabled())); await panel(t).getByRole('button', {name: 'Discard changes'}).click(); await panel(t).locator('.rule').nth(1).waitFor(); assert.equal(await panel(t).locator('.rule').count(), 2);
+  }},
+  {name: 'permissions: the preview picks the winning rule exactly like the controller: exact, longest prefix, first of equals, default', allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    fakePerm(t, {sets: {reviewer: {default: 'ask', rules: [{pattern: 'read*', permission: 'allow'}, {pattern: 'read_file', permission: 'deny'}, {pattern: 'read_f*', permission: 'ask'}, {pattern: 'bash*', permission: 'deny'}, {pattern: 'bash*', permission: 'allow'}]}}}); await cc(t, 'Tool permissions'); await pick(t, 'Agent', /reviewer/);
+    const probe = panel(t).getByLabel('Tool name'), v = panel(t).locator('[data-verdict]'); const check = async (name, re) => { await probe.fill(name); assert.match(await v.innerText(), re, name); };
+    await check('read_file', /^deny: exact rule 2 \(read_file\)/); await check('read_files', /^ask: longest matching prefix, rule 3 \(read_f\*\)/); await check('reader', /^allow: longest matching prefix, rule 1/); await check('bash_run', /^deny: .*rule 4/); await check('other', /^ask: no rule matches, so the default applies/); await t.shot('or-perm-preview.png');
+  }},
+  {name: 'permissions: a refused save shows the controller error and keeps the edits (mocked 400); a failed read shows the error', allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    fakePerm(t, {sets: {reviewer: {default: 'deny', rules: []}}, putError: 'unknown variant `bogus`, expected one of `allow`, `ask`, `deny`'}); await cc(t, 'Tool permissions'); await pick(t, 'Agent', /reviewer/); await panel(t).getByLabel('Default when no rule matches').selectOption('allow'); await panel(t).getByRole('button', {name: 'Save policy'}).click();
+    const bad = t.page.locator('.note.bad[role=alert]'); await bad.first().waitFor(); assert.match(await bad.first().innerText(), /unknown variant/); assert.equal(await panel(t).getByLabel('Default when no rule matches').inputValue(), 'allow', 'the edit was lost'); assert.equal(await t.page.locator('.note.ok').count(), 0);
+    await t.page.unroute(/\/api\/permissions\/.*$/); await t.page.route(/\/api\/permissions\/(?!pending).*$/, r => json(r, {error: 'policy store is locked'}, 400)); await pick(t, 'Agent', /worker/); await t.page.waitForTimeout(250); assert.match(await panel(t).innerText(), /Could not read the policy for worker: .*policy store is locked/);
+  }},
+  {name: 'approvals: pending requests list agent, tool, arguments hash and age; Approve needs a second click, both decisions use their endpoints and refresh the list', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = fakePerm(t, {pending: PEND}); await cc(t, 'Tool permissions'); const items = t.page.locator('[data-approval]'); await items.nth(2).waitFor(); assert.equal(await items.count(), 3); assert.match(await items.nth(0).innerText(), /pending[\s\S]*reviewer[\s\S]*asks to run[\s\S]*bash[\s\S]*sha256:aaaa1111/); await t.shot(`or-approvals-${t.vpName}.png`);
+    const a = items.nth(0); await a.getByRole('button', {name: 'Approve'}).click(); assert.equal(st.calls.length, 0, 'approved on the first click'); await a.getByRole('button', {name: 'Confirm approve'}).click(); await t.page.locator('.note.ok', {hasText: 'Approved bash for reviewer.'}).waitFor();
+    assert.deepEqual(st.calls.at(-1), {m: 'POST', path: 'approvals/ap-1111-aaaa/approve', body: {}}); assert.equal(await t.page.locator('[data-approval]').count(), 2); assert.equal(await t.page.locator('[data-approval="ap-1111-aaaa"]').count(), 0);
+    await t.page.getByRole('button', {name: 'Deny write_file for worker'}).click(); await t.page.locator('.note.ok', {hasText: 'Denied write_file for worker.'}).waitFor(); assert.equal(st.calls.at(-1).path, 'approvals/ap-2222-bbbb/deny'); assert.equal(await t.page.locator('[data-approval]').count(), 1);
+    await t.page.getByRole('button', {name: 'Deny bash for reviewer'}).click(); await t.page.getByRole('heading', {name: 'Nothing is waiting'}).waitFor(); await noOverflow(t);
+  }},
+  {name: 'approvals: a decision the controller refuses shows its error and the list is read again (already final, mocked)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = fakePerm(t, {pending: PEND}); await cc(t, 'Tool permissions'); await t.page.locator('[data-approval]').nth(2).waitFor(); st.final.add('ap-2222-bbbb'); const before = st.gets;
+    await t.page.locator('[data-approval="ap-2222-bbbb"]').getByRole('button', {name: /^Deny/}).click(); const err = t.page.locator('[data-decide-error]'); await err.waitFor(); assert.match(await err.innerText(), /does not exist or is already final/); assert.ok(st.gets > before, 'the list was not read again'); assert.equal(await t.page.locator('.note.ok').count(), 0);
+  }},
+  {name: 'approvals: the agent filter narrows the list; an old controller (404) and a failed read are visible (mocked)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    fakePerm(t, {pending: PEND}); await cc(t, 'Tool permissions'); await t.page.locator('[data-approval]').nth(2).waitFor(); await t.page.getByLabel('Show agent').selectOption('worker'); assert.equal(await t.page.locator('[data-approval]').count(), 1); await t.page.getByLabel('Show agent').selectOption('all');
+    await t.page.unroute(/\/api\/permissions\/.*$/); await t.page.route(/\/api\/permissions\/pending/, r => json(r, {error: 'not found'}, 404)); await t.page.getByRole('button', {name: 'Refresh'}).click(); await t.page.waitForTimeout(250); assert.match(await t.page.locator('[aria-labelledby=pa-h] .note.bad').innerText(), /no approvals endpoint \(HTTP 404\)/);
+    await t.page.unroute(/\/api\/permissions\/pending/); await t.page.route(/\/api\/permissions\/pending/, r => json(r, {error: 'database is locked'}, 500)); await t.page.getByRole('button', {name: 'Refresh'}).click(); await t.page.waitForTimeout(250); assert.match(await t.page.locator('[aria-labelledby=pa-h] .note.bad').innerText(), /could not be read[\s\S]*database is locked/);
+  }},
+  {name: 'permissions: the rule rows are reachable and operable by keyboard alone', allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = fakePerm(t, {sets: {reviewer: {default: 'deny', rules: []}}}); await cc(t, 'Tool permissions'); await t.combo('Agent').focus(); await t.page.keyboard.press('ArrowDown'); await t.page.keyboard.press('ArrowDown'); await t.page.keyboard.press('Enter'); await t.page.getByLabel('Default when no rule matches').waitFor();
+    await t.page.getByRole('button', {name: 'Add rule'}).focus(); await t.page.keyboard.press('Enter'); await t.page.getByLabel('Tool pattern').focus(); await t.page.keyboard.type('bash*'); await t.page.keyboard.press('Tab'); await t.page.keyboard.press('Space'); await t.page.keyboard.press('Escape');
+    await t.page.locator('.rule select').selectOption('allow'); await t.page.getByRole('button', {name: 'Save policy'}).focus(); await t.page.keyboard.press('Enter'); await t.page.locator('.note.ok', {hasText: 'Permissions saved'}).waitFor(); assert.deepEqual(st.calls.at(-1).body.rules, [{pattern: 'bash*', permission: 'allow'}]);
+  }},
+  {name: 'WRITE permissions and approvals on the real controller: a saved policy reads back, a pending request is approved and another denied', writes: true, needs: ['m79'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const agent = uniq('perm-agent').replace(/\s/g, '-'); await call('POST', '/agents/definitions/global', AG(agent)); await call('PUT', `/permissions/${agent}`, {default: 'ask', rules: []});
+    const r1 = (await call('POST', `/permissions/${agent}/request`, {tool: 'bash', arguments_hash: 'sha256:' + Date.now()})).body, r2 = (await call('POST', `/permissions/${agent}/request`, {tool: 'write_file', arguments_hash: 'sha256:x' + Date.now()})).body;
+    await cc(t, 'Tool permissions'); await pick(t, 'Agent', new RegExp('^' + agent)); await panel(t).getByRole('button', {name: 'Add rule'}).click(); await panel(t).getByLabel('Tool pattern').fill('read*'); await panel(t).locator('.rule select').selectOption('allow'); await panel(t).getByRole('button', {name: 'Save policy'}).click(); await t.page.locator('.note.ok', {hasText: 'Permissions saved'}).waitFor();
+    const read = (await call('GET', `/permissions/${agent}`)).body; assert.deepEqual(read.Ok ?? read, {default: 'ask', rules: [{pattern: 'read*', permission: 'allow'}]});
+    const a = t.page.locator(`[data-approval="${r1.id}"]`); await a.waitFor(); await a.getByRole('button', {name: 'Approve'}).click(); await a.getByRole('button', {name: 'Confirm approve'}).click(); await t.page.locator('.note.ok', {hasText: 'Approved bash'}).waitFor(); assert.equal(await t.page.locator(`[data-approval="${r1.id}"]`).count(), 0);
+    await t.page.locator(`[data-approval="${r2.id}"]`).getByRole('button', {name: /^Deny/}).click(); await t.page.locator('.note.ok', {hasText: 'Denied write_file'}).waitFor(); const left = (await call('GET', `/permissions/pending?agent=${agent}`)).body; assert.deepEqual(left, []);
+    await t.page.locator(`[data-approval="${r1.id}"]`).count(); const again = await call('POST', `/permissions/approvals/${r1.id}/approve`); assert.equal(again.status, 400); assert.match(again.body.error, /already final/); await t.shot('or-approvals-real.png'); await call('DELETE', `/agents/${agent}?scope=global`);
+  }},
+  // ================= Chat =================
+  {name: 'chat: Chat is in the main navigation; opening it only reads; messages need a project', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
+    const st = fakeChat(t, {skills: [SK('review')]}); await chatOpen(t); assert.equal(await t.page.locator('#view-chat').getAttribute('aria-selected'), 'true'); assert.deepEqual(await t.page.locator('[role=tablist][aria-label=Views] [role=tab]').allInnerTexts().then(x => x.slice(0, 3)), ['Board', 'Chat', 'Queue']);
+    assert.equal(st.calls.length, 0, 'opening the view sent a chat request'); assert.match(await t.page.getByRole('heading', {name: /^Chat/}).first().innerText(), /Chat/); assert.match(await t.page.locator('main').innerText(), /does not call a model/); assert.match(await conv(t).innerText(), /No messages yet/); await noOverflow(t); await t.shot(`ch-empty-${t.vpName}.png`);
+  }},
+  {name: 'chat: with no project the view says so and links to the project list', allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    await t.page.route('**/api/projects', r => r.request().method() === 'GET' ? json(r, []) : r.continue()); await t.open({project: '', view: 'chat'}); await t.page.getByRole('heading', {name: 'No project open'}).waitFor(); assert.equal(await composer(t).count(), 0);
+  }},
+  {name: 'chat: a plain message goes to the controller as {project_id, input}; the answer is shown as it came, marked as an echo, never invented', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
+    const st = fakeChat(t); await chatOpen(t); await send(t, 'hello **there**'); await conv(t).locator('.msg[data-role=assistant]').waitFor(); assert.deepEqual(st.calls.at(-1), {project_id: t.data.projectId, input: 'hello **there**'});
+    assert.equal(await conv(t).locator('.msg[data-role=user]').innerText().then(x => x.includes('hello **there**')), true, 'the user message is plain text'); const a = conv(t).locator('.msg[data-role=assistant]'); assert.equal(await a.locator('strong').innerText(), 'there'); assert.equal(await a.locator('[data-echo]').count(), 1);
+    assert.equal(await conv(t).locator('.msg').count(), 2, 'extra messages appeared'); assert.equal(await composer(t).inputValue(), ''); assert.equal(await t.page.evaluate(() => document.activeElement.getAttribute('role')), 'combobox', 'focus left the composer'); await noOverflow(t); await t.shot(`ch-echo-${t.vpName}.png`);
+  }},
+  {name: 'chat: the four roles are shown: user, assistant, tool and system (actions); a tool result is its own message with the tool name and bounded output', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
+    const long = 'x'.repeat(3000);
+    const st = fakeChat(t, {respond: {
+      '@read {"path":"a"}': {text: '@read {"path":"a"}\nread succeeded: first line of the file\nsecond line', commands: [], skills: [], tool_calls: ['read'], actions: [{type: 'run_tool', data: {name: 'read', arguments: {path: 'a'}}}]},
+      '@read {"path":"big"}': {text: '@read {"path":"big"}\nread succeeded: ' + long, commands: [], skills: [], tool_calls: ['read'], actions: [{type: 'run_tool', data: {name: 'read', arguments: {path: 'big'}}}]}}});
+    await chatOpen(t); await send(t, '@read {"path":"a"}'); const tool = conv(t).locator('.msg[data-role=tool]'); await tool.waitFor(); assert.equal(await tool.getAttribute('data-tool'), 'read'); assert.match(await tool.innerText(), /tool[\s\S]*@read[\s\S]*succeeded[\s\S]*first line of the file\s*second line/i); assert.equal(await tool.locator('[data-tool-status]').innerText(), 'succeeded');
+    assert.equal(await conv(t).locator('.msg[data-role=assistant]').count(), 1); assert.doesNotMatch(await conv(t).locator('.msg[data-role=assistant]').innerText(), /first line of the file/, 'the tool output stayed in the assistant text');
+    const sys = conv(t).locator('.msg[data-role=system]'); await sys.waitFor(); assert.match(await sys.innerText(), /actions[\s\S]*applied by the controller[\s\S]*Run tool[\s\S]*@read \{"path":"a"\}/i);
+    await send(t, '@read {"path":"big"}'); await conv(t).locator('.msg[data-role=tool]').nth(1).waitFor(); const big = conv(t).locator('.msg[data-role=tool]').nth(1); assert.ok((await big.locator('[data-tool-output]').innerText()).length <= 1300, 'output not bounded'); assert.match(await big.locator('[data-cut]').innerText(), /Shown 1200 characters; 1800 more were cut/);
+    assert.deepEqual(await conv(t).locator('.msg').evaluateAll(es => [...new Set(es.map(e => e.dataset.role))].sort()), ['assistant', 'system', 'tool', 'user']); await t.shot(`ch-tool-${t.vpName}.png`); await noOverflow(t);
+  }},
+  {name: 'chat: orchestrator actions are inspectable cards: goal, dispatch, create card, unknown command and an approval request each show what the controller said', needs: ['project'], allowResourceErrors: true, fn: async t => {
+    fakeChat(t, {respond: {'/goal ship it': {text: 'Goal update requested: ship it', commands: ['/goal'], skills: [], tool_calls: [], actions: [{type: 'set_goal', data: 'ship it'}]},
+      'multi': {text: 'multi', commands: [], skills: [], tool_calls: [], actions: [{type: 'dispatch'}, {type: 'create_card', data: {title: 'New idea', body: 'b', priority: 3}}, {type: 'ready_card', data: 'card-abcdef123456'}, {type: 'ask_approval', data: {id: 'ap-9999-zzzz'}}, {type: 'cancel'}, {type: 'none'}]},
+      '/nope': {text: 'Unknown slash command "/nope".\nCommand /nope was not executed', commands: [], skills: [], tool_calls: [], actions: [{type: 'unknown_command', data: '/nope'}]}}});
+    await chatOpen(t); await send(t, '/goal ship it'); const g = conv(t).locator('[data-action=set_goal]'); await g.waitFor(); assert.match(await g.innerText(), /Set goal[\s\S]*requested, outcome not reported[\s\S]*ship it/); assert.equal(await conv(t).locator('.msg[data-role=assistant] [data-command]').innerText(), '/goal');
+    await g.locator('summary').click(); assert.match(await g.locator('pre').innerText(), /"type": "set_goal"[\s\S]*"data": "ship it"/); assert.match(await g.innerText(), /does not report whether it worked/);
+    await send(t, 'multi'); await conv(t).locator('[data-action=dispatch]').waitFor(); assert.deepEqual(await conv(t).locator('.msg.actions').last().locator('[data-action]').evaluateAll(es => es.map(e => e.dataset.action)), ['dispatch', 'create_card', 'ready_card', 'ask_approval', 'cancel'], 'none must be hidden and the others kept in order');
+    assert.match(await conv(t).locator('[data-action=create_card]').innerText(), /New idea \(priority 3\)/); await send(t, '/nope'); const u = conv(t).locator('[data-action=unknown_command]'); await u.waitFor(); assert.match(await u.innerText(), /Unknown command[\s\S]*not executed[\s\S]*\/nope was not executed/);
+    const ap = conv(t).locator('[data-action=ask_approval]'); await ap.locator('summary').click(); await ap.getByRole('button', {name: 'Open tool permissions'}).click(); await t.page.getByRole('heading', {name: 'Tool permissions'}).first().waitFor(); assert.equal(await t.page.locator('#view-settings').getAttribute('aria-selected'), 'true');
+  }},
+  {name: 'chat: Markdown in assistant and tool text is rendered and sanitised; hostile HTML never runs', needs: ['project'], allowResourceErrors: true, fn: async t => {
+    const evil = '## Result\n\n- **bold** item\n\n```sh\nmake check\n```\n\n<script>window.__pwned = 1</script><img src=x onerror="window.__pwned = 2">\n\n[bad](javascript:window.__pwned=3) [ok](https://example.com/a b)';
+    fakeChat(t, {respond: {'go': {text: evil + '\nread succeeded: ## tool **md** <img src=x onerror="window.__pwned = 4">', commands: [], skills: [], tool_calls: ['read'], actions: [{type: 'run_tool', data: {name: 'read', arguments: {}}}]}}}); await chatOpen(t); await send(t, 'go');
+    const a = conv(t).locator('.msg[data-role=assistant]'); await a.locator('.md').waitFor(); assert.equal(await a.locator('h4').first().innerText(), 'Result'); assert.equal(await a.locator('figcaption').innerText(), 'sh'); assert.equal(await a.locator('script, img, iframe').count(), 0); assert.deepEqual(await a.locator('a').evaluateAll(es => es.map(e => e.getAttribute('href'))), ['https://example.com/a'], 'only the plain autolinked address may be a link'); assert.equal(await a.locator('.md-badlink').count(), 1);
+    const tool = conv(t).locator('.msg[data-role=tool]'); assert.match(await tool.locator('.md-plain').innerText(), /## tool \*\*md\*\*/, 'tool output starts as exact source'); await tool.getByRole('button', {name: 'Rendered'}).click(); assert.equal(await tool.locator('strong').innerText(), 'md'); assert.equal(await tool.locator('img').count(), 0); await t.page.waitForTimeout(300); assert.equal(await t.page.evaluate(() => window.__pwned), undefined);
+  }},
+  {name: 'chat: a refused message shows the controller error as a system message; no assistant reply is made up', needs: ['project'], allowResourceErrors: true, fn: async t => {
+    fakeChat(t, {chatError: 'project prj-x does not exist'}); await chatOpen(t); await composer(t).fill('anything'); await t.page.keyboard.press('Enter'); const e = conv(t).locator('[data-chat-error]'); await e.waitFor(); assert.match(await e.innerText(), /refused this message: .*project prj-x does not exist \(400\)/); assert.equal(await conv(t).locator('.msg[data-role=assistant]').count(), 0); assert.equal(await conv(t).locator('.msg[data-role=user]').count(), 1); assert.equal(await composer(t).inputValue(), 'anything', 'a refused message was dropped from the composer');
+  }},
+  {name: 'chat: slash commands are loaded from the controller the first time "/" is typed, listed with their descriptions, and accepted with the keyboard', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
+    const st = fakeChat(t, {skills: [SK('review')]}); await chatOpen(t); assert.equal(st.calls.length, 0); const box = composer(t); await box.click(); await box.fill('/'); const list = sugg(t, 'Slash commands'); await list.waitFor(); assert.deepEqual(st.calls, [{project_id: t.data.projectId, input: '/help'}], 'the catalog request must have no session and nothing to record');
+    assert.deepEqual(await list.getByRole('option').evaluateAll(es => es.map(e => e.querySelector('b').textContent)), ['/goal', '/plan', '/stop', '/status', '/skills', '/help']); assert.match(await list.getByRole('option').first().innerText(), /Set a persistent goal/); assert.equal(await box.getAttribute('aria-expanded'), 'true'); await t.shot(`ch-suggest-${t.vpName}.png`);
+    const cov = await t.page.evaluate(coveredShare, '.suggest'); assert.equal(cov.ok, cov.total, 'the list is covered by ' + cov.bad.join(', ')); await box.fill('/s'); assert.deepEqual(await list.getByRole('option').evaluateAll(es => es.map(e => e.querySelector('b').textContent)), ['/stop', '/status', '/skills']);
+    await t.page.keyboard.press('ArrowDown'); assert.equal(await list.getByRole('option').nth(1).getAttribute('aria-selected'), 'true'); assert.equal(await box.getAttribute('aria-activedescendant'), await list.getByRole('option').nth(1).getAttribute('id')); await t.page.keyboard.press('Enter');
+    assert.equal(await box.inputValue(), '/status '); assert.equal(await sugg(t, 'Slash commands').count(), 0); assert.equal(st.calls.length, 1, 'Enter accepted the suggestion and also sent the message'); await box.fill('/go'); await t.page.keyboard.press('Tab'); assert.equal(await box.inputValue(), '/goal ');
+    assert.equal(await sugg(t, 'Slash commands').count(), 0, 'a suggestion list opened for the argument'); await box.fill('say /go'); assert.equal(await sugg(t, 'Slash commands').count(), 0, 'commands are only suggested at the start');
+  }},
+  {name: 'chat: Escape closes the suggestion list and keeps the text; Enter sends; Shift+Enter adds a line; a click chooses a suggestion', needs: ['project'], allowResourceErrors: true, fn: async t => {
+    const st = fakeChat(t); await chatOpen(t); const box = composer(t); await box.fill('/pl'); await sugg(t, 'Slash commands').waitFor(); await t.page.keyboard.press('Escape'); assert.equal(await sugg(t, 'Slash commands').count(), 0); assert.equal(await box.inputValue(), '/pl'); assert.equal(await t.page.locator('#view-chat').getAttribute('aria-selected'), 'true');
+    await box.fill('/p'); await sugg(t, 'Slash commands').waitFor(); await sugg(t, 'Slash commands').getByRole('option', {name: /\/plan/}).click(); assert.equal(await box.inputValue(), '/plan '); await box.fill('a'); await t.page.keyboard.press('Shift+Enter'); await t.page.keyboard.type('b'); assert.equal(await box.inputValue(), 'a\nb'); assert.equal(st.calls.filter(c => c.input !== '/help').length, 0);
+    await t.page.keyboard.press('Enter'); await conv(t).locator('.msg[data-role=user]').waitFor(); assert.deepEqual(st.calls.at(-1).input, 'a\nb'); await box.fill('   '); assert.ok(await t.page.getByRole('button', {name: 'Send'}).isDisabled(), 'Send is enabled for a blank message');
+  }},
+  {name: 'chat: $skill suggestions come from the project skill catalog (GET /api/extensions) plus the built-in orchestrator skill', needs: ['project'], allowResourceErrors: true, fn: async t => {
+    const st = fakeChat(t, {skills: [SK('review-notes'), SK('release'), {...SK('docs'), kind: 'mcp'}]}); await chatOpen(t); assert.ok(st.gets.some(g => g === `?kind=skill&scope=project:${t.data.projectId}`), JSON.stringify(st.gets)); const box = composer(t); await box.fill('use $re'); const list = sugg(t, 'Skills'); await list.waitFor();
+    assert.deepEqual(await list.getByRole('option').evaluateAll(es => es.map(e => e.querySelector('b').textContent)), ['$release', '$review-notes']); await box.fill('use $'); assert.deepEqual(await list.getByRole('option').evaluateAll(es => es.map(e => e.querySelector('b').textContent)), ['$orchestrator', '$release', '$review-notes']);
+    await t.page.keyboard.press('ArrowDown'); await t.page.keyboard.press('Enter'); assert.equal(await box.inputValue(), 'use $release '); await box.fill('price$5'); assert.equal(await sugg(t, 'Skills').count(), 0, 'a $ inside a word opened the list'); assert.match(await t.page.locator('[data-catalog]').innerText(), /3 skills and 7 tools from the controller/);
+  }},
+  {name: 'chat: a failed skill or command catalog is said so and chat still works (404 and 500, mocked)', needs: ['project'], allowResourceErrors: true, fn: async t => {
+    fakeChat(t, {skillsStatus: 404}); await chatOpen(t); assert.match(await t.page.locator('main').innerText(), /Skills could not be loaded, so only the built-in skill is suggested/); await composer(t).fill('$'); assert.deepEqual(await sugg(t, 'Skills').getByRole('option').evaluateAll(es => es.map(e => e.querySelector('b').textContent)), ['$orchestrator']);
+    await t.page.unroute(/\/api\/chat$/); await t.page.route(/\/api\/chat$/, r => json(r, {error: 'chat is unavailable'}, 500)); await composer(t).fill('/'); await t.page.waitForTimeout(300); assert.match(await t.page.locator('main').innerText(), /Slash commands could not be loaded, so they are not suggested: .*chat is unavailable/); assert.equal(await sugg(t, 'Slash commands').count(), 0);
+    await composer(t).fill('plain text'); assert.ok(!(await t.page.getByRole('button', {name: 'Send'}).isDisabled()));
+  }},
+  {name: 'chat: a recorded session is chosen from the loaded sessions; its transcript is read from the controller with user, assistant and system roles; the request carries session_id', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
+    const s1 = SESS('ses-chat-1', 'Operator chat'), tr = {'ses-chat-1': [{role: 'user', text: 'hello', at}, {role: 'assistant', text: 'hello', at}, {role: 'user', text: '/goal ship', at}, {role: 'assistant', text: 'Goal update requested: ship', at}, {role: 'system', text: 'goal: ship', at}]};
+    const st = fakeChat(t, {sessions: [s1, SESS('ses-chat-2', 'Other')], transcript: tr}); await chatOpen(t); assert.match(await conv(t).innerText(), /No messages yet/); await openCombo(t, 'Record in session'); assert.deepEqual((await t.page.locator('ul[role=listbox] > li[role=option]').allInnerTexts()).map(x => x.split('\n')[0]), ['Operator chat', 'Other']); await t.page.locator('ul[role=listbox]').getByRole('option', {name: /Operator chat/}).click();
+    await conv(t).locator('.msg[data-source=transcript]').first().waitFor(); assert.deepEqual(await conv(t).locator('.msg').evaluateAll(es => es.map(e => e.dataset.role)), ['user', 'assistant', 'user', 'assistant', 'system']); assert.equal(await conv(t).locator('.msg[data-role=assistant]').first().locator('[data-echo]').count(), 1); assert.equal(await conv(t).locator('.msg[data-role=assistant]').nth(1).locator('[data-echo]').count(), 0);
+    assert.ok(st.gets.includes('transcript ses-chat-1')); await send(t, 'next'); await conv(t).locator('.msg[data-source=turn][data-role=user]').waitFor(); assert.deepEqual(st.calls.at(-1), {project_id: t.data.projectId, session_id: 'ses-chat-1', input: 'next'}); assert.equal(await conv(t).locator('.msg').count(), 7);
+    await t.shot(`ch-session-${t.vpName}.png`); await noOverflow(t);
+  }},
+  {name: 'chat: Start recorded session creates an orchestrator session through the sessions endpoint and selects it (fake)', needs: ['project'], allowResourceErrors: true, fn: async t => {
+    const st = fakeChat(t, {sessions: []}); let made = null; await t.page.route(/\/api\/sessions$/, async r => { if (r.request().method() !== 'POST') return r.fallback(); made = JSON.parse(r.request().postData()); st.sessions = [SESS('ses-new-1', 'Operator chat')]; return json(r, SESS('ses-new-1', 'Operator chat'), 201); });
+    await chatOpen(t); await t.page.getByRole('button', {name: 'Start recorded session'}).click(); await t.page.waitForTimeout(400); assert.deepEqual(made, {agent: 'orchestrator', project: t.data.projectId, goal: 'Operator chat'});
+  }},
+  {name: 'chat: switching project clears the conversation and the selected session', needs: ['project'], allowResourceErrors: true, fn: async t => {
+    fakeChat(t); await t.page.route('**/api/projects', r => r.request().method() === 'GET' ? json(r, [...t.data.projects, {id: 'prj-zzzzzzzz-9999-4999-8999-zzzzzzzzzzzz', name: 'Other project', created_at: at, directory: null, git_url: null, default_branch: null}]) : r.continue());
+    await chatOpen(t); await send(t, 'in first project'); await conv(t).locator('.msg').first().waitFor(); await t.openRail(); await t.rail().locator('.proj-item', {hasText: 'Other project'}).click(); await t.page.waitForTimeout(400); assert.match(await conv(t).innerText(), /No messages yet/);
+  }},
+  {name: 'chat at 360px: long unbroken tool output, a long message and the suggestion list stay inside the viewport', viewports: ['mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
+    const wide = 'W'.repeat(400);
+    fakeChat(t, {respond: {[wide]: {text: wide + '\nread succeeded: ' + wide, commands: [], skills: [], tool_calls: ['read'], actions: [{type: 'run_tool', data: {name: 'read', arguments: {path: wide}}}]}}}); await chatOpen(t); await send(t, wide); await conv(t).locator('.msg[data-role=tool]').waitFor(); await noOverflow(t); await composer(t).fill('/'); await sugg(t, 'Slash commands').waitFor(); await noOverflow(t);
+    const m = await t.page.evaluate(() => { const c = document.querySelector('.chat'), r = c.getBoundingClientRect(); return {w: c.scrollWidth - c.clientWidth, right: r.right}; }); assert.ok(m.w <= 1 && m.right <= 361, JSON.stringify(m)); await t.shot('ch-mobile-wide.png');
+  }},
+  {name: 'WRITE chat on the real controller: a recorded session records the turn; /goal, /help, an unknown command, a skill and a tool run are answered by the controller and shown', writes: true, needs: ['m79', 'project'], allowResourceErrors: true, fn: async t => {
+    await chatOpen(t); await t.page.getByRole('button', {name: 'Start recorded session'}).click(); await t.page.waitForTimeout(800); assert.equal(await t.combo('Record in session').inputValue(), 'Operator chat', 'the new session was not selected');
+    await send(t, 'hello controller'); await conv(t).locator('.msg[data-role=assistant]').waitFor(); assert.equal(await conv(t).locator('.msg[data-role=assistant] [data-echo]').count(), 1);
+    await send(t, '/goal ship the release'); await conv(t).locator('[data-action=set_goal]').waitFor(); await send(t, '/help'); await conv(t).locator('.msg[data-role=assistant]').nth(2).waitFor(); assert.match(await conv(t).locator('.msg[data-role=assistant]').nth(2).innerText(), /\/goal[\s\S]*\/help/);
+    await send(t, '/nope'); await conv(t).locator('[data-action=unknown_command]').waitFor(); await send(t, 'use $orchestrator and $missing'); await conv(t).locator('.msg[data-role=assistant]').nth(4).waitFor(); assert.match(await conv(t).locator('.msg[data-role=assistant]').nth(4).innerText(), /Skill \$missing is unavailable/); assert.equal(await conv(t).locator('[data-skill]').innerText(), '$orchestrator');
+    await send(t, '@read {"path":"does-not-exist-' + Date.now() + '"}'); const tool = conv(t).locator('.msg[data-role=tool]'); await tool.waitFor(); assert.match(await tool.innerText(), /@read[\s\S]*failed[\s\S]*tool error[\s\S]*No such file/); assert.equal(await tool.getAttribute('data-ok'), 'false'); await t.shot('ch-real.png');
+    const sess = (await call('GET', `/sessions?project=${encodeURIComponent(t.data.projectId)}`)).body.find(s => s.goal === 'Operator chat' && s.agent === 'orchestrator'); assert.ok(sess, 'the session was not created'); const tr = (await call('GET', `/sessions/${sess.id}/transcript`)).body;
+    assert.ok(tr.some(m => m.role === 'user' && m.text === 'hello controller')); assert.ok(tr.some(m => m.role === 'system' && m.text === 'goal: ship the release'), 'the goal was not recorded as a system message'); assert.ok(tr.filter(m => m.role === 'user').length >= 6);
+    await t.page.reload(); await t.page.locator('.topbar').waitFor(); await t.page.waitForTimeout(500); await t.page.locator('#view-chat').click(); await composer(t).waitFor(); assert.match(await conv(t).innerText(), /No messages yet/, 'turns survive a reload only through a recorded session that is selected again');
+  }},
+  // ================= Agents =================
+  {name: 'agents: the orchestrator is a separate singleton; global agents, project agents and inherited agents are three separate lists', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    fakeAgents(t, {globals: [AG('auditor', 'a-model', ['read']), AG('planner')], projects: {[t.data.projectId]: [AG('auditor', 'project-model', ['read', 'write'], {project: t.data.projectId}), AG('local-helper', '', [], {project: t.data.projectId})]}}); await cc(t, 'Agents');
+    const orch = panel(t).locator('section[aria-labelledby=ao-h]'); await orch.getByRole('form', {name: 'Orchestrator'}).waitFor(); assert.match(await orch.innerText(), /single, not a named agent[\s\S]*not in the global or project lists/); assert.equal(await orch.locator('[data-agent]').count(), 0);
+    const glob = panel(t).locator('section[aria-labelledby=ag-h]'); await glob.locator('[data-agent]').first().waitFor(); assert.deepEqual(await glob.locator('[data-agent]').evaluateAll(es => es.map(e => e.dataset.agent)), ['auditor', 'planner']);
+    const proj = panel(t).locator('section[aria-labelledby=ap-h]'); await proj.locator('[data-agent]').first().waitFor(); assert.deepEqual(await proj.getByRole('list', {name: 'Project agents'}).locator('[data-agent]').evaluateAll(es => es.map(e => e.dataset.agent + ':' + e.dataset.kind)), ['auditor:override', 'local-helper:project']); assert.deepEqual(await proj.getByRole('list', {name: 'Inherited agents'}).locator('[data-agent]').evaluateAll(es => es.map(e => e.dataset.agent)), ['planner']);
+    assert.match(await proj.locator('[data-agent=auditor][data-kind=override]').innerText(), /overrides global[\s\S]*model project-model/); assert.equal(await proj.locator('[data-kind=project] [data-override]').count(), 0, 'a project-only agent is marked as an override'); assert.equal(await proj.getByRole('list', {name: 'Inherited agents'}).getByRole('button').count(), 0, 'inherited agents are editable here');
+    assert.match(await proj.getByRole('list', {name: 'Inherited agents'}).innerText(), /Edit it under Global agents/); await noOverflow(t); await t.shot(`or-agents-${t.vpName}.png`);
+  }},
+  {name: 'agents: the project is chosen from the loaded projects; switching it reloads that project\'s agents (project ids are never typed)', needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const other = 'prj-oooooooo-1111-4111-8111-oooooooooooo'; await t.page.route('**/api/projects', r => r.request().method() === 'GET' ? json(r, [...t.data.projects, {id: other, name: 'Other project', created_at: at, directory: null, git_url: null, default_branch: null}]) : r.continue());
+    fakeAgents(t, {globals: [AG('auditor')], projects: {[t.data.projectId]: [AG('mine', '', [], {project: t.data.projectId})], [other]: [AG('theirs', '', [], {project: other})]}}); await cc(t, 'Agents'); const proj = panel(t).locator('section[aria-labelledby=ap-h]'); await proj.locator('[data-agent=mine]').waitFor();
+    assert.equal(await proj.locator('input:not([role=combobox])').count(), 0, 'a typed project field exists'); await pick(t, 'Project', /Other project/); await proj.locator('[data-agent=theirs]').waitFor(); assert.equal(await proj.locator('[data-agent=mine]').count(), 0);
+  }},
+  {name: 'agents: add a global agent; a duplicate name is refused before sending; edit removes and registers it again; delete needs a second click and is verified', allowResourceErrors: true, noWaitRows: true, needs: ['project'], fn: async t => {
+    const st = fakeAgents(t, {globals: [AG('auditor', 'm1', ['read'])]}); await cc(t, 'Agents'); const glob = panel(t).locator('section[aria-labelledby=ag-h]'); await glob.locator('[data-agent=auditor]').waitFor();
+    await glob.getByRole('button', {name: 'Add global agent'}).click(); const form = t.page.getByRole('form', {name: 'Agent definition'}); await form.getByLabel(/^Name/).fill('auditor'); assert.match(await form.innerText(), /A global agent with this name exists/); assert.ok(await form.getByRole('button', {name: 'Create agent'}).isDisabled());
+    await form.getByLabel(/^Name/).fill('bad name'); assert.match(await form.innerText(), /Use letters, digits/); assert.ok(await form.getByRole('button', {name: 'Create agent'}).isDisabled()); await form.getByLabel(/^Name/).fill('writer'); await form.getByLabel(/^Model/).fill('w-1'); await form.getByLabel('SOUL.md').fill('# Writer'); await form.getByLabel(/^System prompt/).fill('Write.'); await form.getByLabel(/Tool allowlist/).fill('read, write');
+    await form.getByRole('button', {name: 'Create agent'}).click(); await t.page.locator('.note.ok', {hasText: 'Global agent writer saved.'}).waitFor(); assert.deepEqual(st.calls.at(-1), {m: 'POST', path: '/agents/definitions/global', body: {name: 'writer', soul_md: '# Writer', system_prompt: 'Write.', model: 'w-1', tool_allow: ['read', 'write'], scope: 'global'}});
+    await glob.getByRole('button', {name: 'Edit global agent auditor'}).click(); const f2 = t.page.getByRole('form', {name: 'Agent definition'}); assert.equal(await f2.getByLabel(/^Name/).getAttribute('aria-readonly'), 'true'); assert.match(await f2.innerText(), /removes it and registers it again/); await f2.getByLabel(/^Model/).fill('m2'); await f2.getByRole('button', {name: 'Save changes'}).click(); await t.page.locator('.note.ok', {hasText: 'Global agent auditor saved.'}).waitFor();
+    assert.deepEqual(st.calls.slice(-2).map(c => c.m + ' ' + c.path), ['DELETE /agents/auditor?scope=global', 'POST /agents/definitions/global']); assert.equal(st.globals.find(g => g.name === 'auditor').model, 'm2');
+    const card = glob.locator('[data-agent=writer]'); await card.getByRole('button', {name: 'Delete'}).click(); assert.equal(st.calls.filter(c => c.m === 'DELETE').length, 1, 'deleted without the second click'); await card.getByRole('button', {name: 'Confirm delete'}).click(); await t.page.locator('.note.ok', {hasText: 'Global agent writer removed.'}).waitFor(); assert.equal(await glob.locator('[data-agent=writer]').count(), 0);
+  }},
+  {name: 'agents: a failed global edit puts the old definition back and shows the controller error (mocked refusal)', allowResourceErrors: true, noWaitRows: true, needs: ['project'], fn: async t => {
+    const st = fakeAgents(t, {globals: [AG('auditor', 'keep-me', ['read'])]}); await cc(t, 'Agents'); const glob = panel(t).locator('section[aria-labelledby=ag-h]'); await glob.locator('[data-agent=auditor]').waitFor();
+    let n = 0; await t.page.route(/\/api\/agents\/definitions\/global$/, r => { if (r.request().method() === 'POST' && n++ === 0) return json(r, {error: 'invalid agent definition'}, 400); return r.fallback(); });
+    await glob.getByRole('button', {name: 'Edit global agent auditor'}).click(); const af = t.page.getByRole('form', {name: 'Agent definition'}); await af.getByLabel(/^Model/).fill('new'); await af.getByRole('button', {name: 'Save changes'}).click(); const bad = t.page.locator('.note.bad[role=alert]'); await bad.first().waitFor(); assert.match(await bad.first().innerText(), /invalid agent definition/);
+    await t.page.waitForTimeout(300); assert.equal(st.globals.find(g => g.name === 'auditor')?.model, 'keep-me', 'the old definition was not restored');
+  }},
+  {name: 'agents: a project agent with a global name is announced as an override before saving and marked after; deleting the override makes the global agent apply again', allowResourceErrors: true, noWaitRows: true, needs: ['project'], fn: async t => {
+    const P = t.data.projectId, st = fakeAgents(t, {globals: [AG('auditor', 'g-model', ['read'])], projects: {[P]: []}}); await cc(t, 'Agents'); const proj = panel(t).locator('section[aria-labelledby=ap-h]'); await proj.getByRole('list', {name: 'Inherited agents'}).locator('[data-agent=auditor]').waitFor();
+    await proj.getByRole('button', {name: 'Add project agent'}).click(); const form = t.page.getByRole('form', {name: 'Agent definition'}); await form.getByLabel(/^Name/).fill('auditor'); await form.locator('[data-will-override]').waitFor(); assert.match(await form.locator('[data-will-override]').innerText(), /override it in this project only/); await form.getByLabel(/^Model/).fill('p-model'); assert.ok(await form.getByRole('button', {name: 'Create agent'}).isDisabled(), 'created without a system prompt'); assert.match(await form.innerText(), /Not ready: Enter a system prompt/); await form.getByLabel(/^System prompt/).fill('Audit.');
+    await form.getByRole('button', {name: 'Create agent'}).click(); await t.page.locator('.note.ok', {hasText: 'Project agent auditor saved.'}).waitFor(); assert.deepEqual(st.calls.at(-1), {m: 'POST', path: `/projects/${P}/agents`, body: {name: 'auditor', soul_md: '', system_prompt: 'Audit.', model: 'p-model', tool_allow: [], scope: {project: P}}});
+    const ov = proj.locator('[data-agent=auditor][data-kind=override]'); await ov.waitFor(); assert.equal(await proj.getByRole('list', {name: 'Inherited agents'}).locator('[data-agent=auditor]').count(), 0, 'the overridden global agent is still listed as inherited'); assert.match(await proj.innerText(), /Every global agent is overridden in this project/); await t.shot('or-override.png');
+    await ov.getByRole('button', {name: 'Delete'}).click(); await ov.getByRole('button', {name: 'Confirm delete'}).click(); await t.page.locator('.note.ok', {hasText: 'Project agent auditor removed.'}).waitFor(); assert.equal(st.calls.at(-1).path, `/agents/auditor?scope=${P}`); await proj.getByRole('list', {name: 'Inherited agents'}).locator('[data-agent=auditor]').waitFor();
+  }},
+  {name: 'agents: editing a project agent keeps its name and replaces its definition; the orchestrator form saves through PUT /agents/global', allowResourceErrors: true, noWaitRows: true, needs: ['project'], fn: async t => {
+    const P = t.data.projectId, st = fakeAgents(t, {globals: [], projects: {[P]: [AG('local-helper', 'old', [], {project: P})]}}); await cc(t, 'Agents'); const proj = panel(t).locator('section[aria-labelledby=ap-h]'); await proj.locator('[data-agent=local-helper]').waitFor();
+    await proj.getByRole('button', {name: 'Edit project agent local-helper'}).click(); const f = t.page.getByRole('form', {name: 'Agent definition'}); assert.equal(await f.getByLabel(/^Model/).inputValue(), 'old'); await f.getByLabel(/^Model/).fill('new'); await f.getByRole('button', {name: 'Save changes'}).click(); await t.page.locator('.note.ok', {hasText: 'Project agent local-helper saved.'}).waitFor(); assert.equal(st.projects[P][0].model, 'new'); assert.equal(st.calls.filter(c => c.m === 'DELETE').length, 0);
+    const o = panel(t).getByRole('form', {name: 'Orchestrator'}); await o.getByLabel(/^Model/).fill('orch-model'); await o.getByRole('button', {name: 'Save orchestrator'}).click(); await t.page.locator('.note.ok', {hasText: 'Orchestrator saved.'}).waitFor(); assert.deepEqual(st.calls.at(-1), {m: 'PUT', path: '/agents/global', body: {...defOrch, model: 'orch-model', tool_allow: []}});
+  }},
+  {name: 'agents: failed reads are visible per section; an old controller (404) is named (mocked)', allowResourceErrors: true, noWaitRows: true, needs: ['project'], fn: async t => {
+    await t.page.route(/\/api\/agents\/definitions\/global$/, r => json(r, {error: 'not found'}, 404)); await t.page.route(/\/api\/projects\/[^/]+\/agents$/, r => json(r, {error: 'database is locked'}, 500)); await cc(t, 'Agents');
+    await t.page.locator('section[aria-labelledby=ag-h] .note.bad').waitFor(); assert.match(await t.page.locator('section[aria-labelledby=ag-h] .note.bad').innerText(), /no global agent endpoint \(HTTP 404\)/); await t.page.locator('section[aria-labelledby=ap-h] .note.bad').waitFor(); assert.match(await t.page.locator('section[aria-labelledby=ap-h] .note.bad').innerText(), /could not be read[\s\S]*database is locked/);
+  }},
+  {name: 'agents on the real controller: the seeded global agent, its project override, the project-only agent and the inherited one are grouped correctly', needs: ['m79', 'seed79', 'project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    await cc(t, 'Agents'); const glob = panel(t).locator('section[aria-labelledby=ag-h]'); await glob.locator('[data-agent]').first().waitFor(); const names = await glob.locator('[data-agent]').evaluateAll(es => es.map(e => e.dataset.agent)); assert.ok(names.includes('auditor') && names.includes('planner'), names.join());
+    const proj = panel(t).locator('section[aria-labelledby=ap-h]'); await proj.locator('[data-agent]').first().waitFor(); const own = await proj.getByRole('list', {name: 'Project agents'}).locator('[data-agent]').evaluateAll(es => es.map(e => e.dataset.agent + ':' + e.dataset.kind)); assert.ok(own.includes('auditor:override') && own.includes('local-helper:project'), own.join());
+    assert.match(await proj.locator('[data-agent=auditor][data-kind=override]').innerText(), /project-audit-model/); assert.ok((await proj.getByRole('list', {name: 'Inherited agents'}).locator('[data-agent]').evaluateAll(es => es.map(e => e.dataset.agent))).includes('planner')); await t.shot('or-agents-real.png');
+  }},
+  {name: 'WRITE agents on the real controller: create global, override in a project, delete the override, edit the global agent, delete both', writes: true, needs: ['m79', 'project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const name = uniq('scope-agent').replace(/\s/g, '-'), P = t.data.projectId; await cc(t, 'Agents'); const glob = panel(t).locator('section[aria-labelledby=ag-h]'), proj = panel(t).locator('section[aria-labelledby=ap-h]');
+    await glob.getByRole('button', {name: 'Add global agent'}).click(); let f = t.page.getByRole('form', {name: 'Agent definition'}); await f.getByLabel(/^Name/).fill(name); await f.getByLabel(/^Model/).fill('g-model'); await f.getByLabel(/^System prompt/).fill('You are ' + name); await f.getByRole('button', {name: 'Create agent'}).click(); await t.page.locator('.note.ok', {hasText: 'Global agent'}).waitFor(); await glob.locator(`[data-agent="${name}"]`).waitFor();
+    await proj.getByRole('list', {name: 'Inherited agents'}).locator(`[data-agent="${name}"]`).waitFor(); await proj.getByRole('button', {name: 'Add project agent'}).click(); f = t.page.getByRole('form', {name: 'Agent definition'}); await f.getByLabel(/^Name/).fill(name); await f.getByLabel(/^Model/).fill('p-model'); await f.getByLabel(/^System prompt/).fill('Override ' + name); await f.locator('[data-will-override]').waitFor(); await f.getByRole('button', {name: 'Create agent'}).click();
+    const ov = proj.locator(`[data-agent="${name}"][data-kind=override]`); await ov.waitFor(); assert.match(await ov.innerText(), /p-model/); assert.equal((await call('GET', `/projects/${P}/agents`)).body.find(a => a.name === name).scope.project, P, 'the server did not force project scope');
+    await t.shot('or-override-real.png'); await ov.getByRole('button', {name: 'Delete'}).click(); await ov.getByRole('button', {name: 'Confirm delete'}).click(); await t.page.locator('.note.ok', {hasText: 'Project agent'}).waitFor(); await proj.getByRole('list', {name: 'Inherited agents'}).locator(`[data-agent="${name}"]`).waitFor();
+    await glob.getByRole('button', {name: `Edit global agent ${name}`}).click(); f = t.page.getByRole('form', {name: 'Agent definition'}); await f.getByLabel(/^Model/).fill('g-model-2'); await f.getByRole('button', {name: 'Save changes'}).click(); await t.page.locator('.note.ok', {hasText: 'Global agent'}).first().waitFor(); await t.page.waitForTimeout(300);
+    assert.equal((await call('GET', '/agents/definitions/global')).body.find(a => a.name === name).model, 'g-model-2'); const card = glob.locator(`[data-agent="${name}"]`); await card.getByRole('button', {name: 'Delete'}).click(); await card.getByRole('button', {name: 'Confirm delete'}).click(); await t.page.locator('.note.ok', {hasText: 'removed'}).first().waitFor();
+    assert.equal((await call('GET', '/agents/definitions/global')).body.some(a => a.name === name), false);
+  }}
+]);
+SUITE.helpers = {fakeChat, fakePerm, SESS, SK, TOOLS, composer, conv, chatOpen, send, sugg, openCombo, pick, noOverflow, cc, panel, call, HELP};
+module.exports = SUITE;

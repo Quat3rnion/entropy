@@ -158,6 +158,32 @@ export function usageStats(u) {
   };
 }
 
+// Output tokens per second. The controller sends `output_tokens_per_second` (null when timing or tokens are unknown). If a controller does not send the
+// field at all, the same ratio the controller uses (output tokens / summed latency) is derived and marked as derived; nothing else is ever filled in.
+export function outputSpeed(u) {
+  if (!u) return {state: 'loading', value: null, source: 'none', text: 'loading', why: 'Usage is loading.'};
+  const has = Object.prototype.hasOwnProperty.call(u, 'output_tokens_per_second');
+  if (has && typeof u.output_tokens_per_second === 'number' && Number.isFinite(u.output_tokens_per_second)) return {state: 'known', value: u.output_tokens_per_second, source: 'controller', text: speedText(u.output_tokens_per_second), why: 'Reported by the controller: output tokens / summed latency.'};
+  if (has) return {state: 'unknown', value: null, source: 'controller', text: 'unknown', why: u.records ? 'The controller reports no timing for these records.' : 'No usage has been recorded yet.'};
+  if (u.records > 0 && u.latency_ms > 0 && typeof u.output_tokens === 'number') { const v = u.output_tokens / (u.latency_ms / 1000); return {state: 'known', value: v, source: 'derived', text: speedText(v), why: 'Derived in this page: output tokens / summed latency. This controller does not report the figure.'}; }
+  return {state: 'unknown', value: null, source: 'none', text: 'unknown', why: u.records ? 'No timing is recorded.' : 'No usage has been recorded yet.'};
+}
+export const speedText = v => (v >= 1000 ? Math.round(v).toLocaleString('en-US') : v >= 100 ? v.toFixed(0) : v.toFixed(1));
+
+// The cells of a usage strip, in reading order. Missing values stay "unknown" or "not reported"; none is estimated.
+export function usageTiles(u) {
+  if (!u) return [];
+  const sp = outputSpeed(u), n = v => (typeof v === 'number' ? v.toLocaleString('en-US') : 'unknown');
+  return [
+    {key: 'speed', label: 'Output speed', value: sp.state === 'known' ? speedText(sp.value) : 'unknown', unit: sp.state === 'known' ? 'tok/s' : '', tone: sp.state === 'known' ? 'ok' : 'unknown', note: sp.why, source: sp.source},
+    {key: 'output', label: 'Output tokens', value: n(u.output_tokens), unit: '', tone: 'info'},
+    {key: 'input', label: 'Input tokens', value: n(u.input_tokens), unit: '', tone: 'info'},
+    {key: 'cache', label: 'Cache read / write', value: `${n(u.cache_read_tokens)} / ${n(u.cache_write_tokens)}`, unit: '', tone: 'info'},
+    {key: 'cost', label: 'Cost', value: typeof u.cost === 'number' ? u.cost.toFixed(4) : 'not reported', unit: '', tone: 'info'},
+    {key: 'latency', label: 'Latency (sum)', value: typeof u.latency_ms === 'number' ? u.latency_ms.toLocaleString('en-US') : 'unknown', unit: typeof u.latency_ms === 'number' ? 'ms' : '', tone: 'info'}
+  ];
+}
+
 export const pct = v => (v === null || v === undefined ? 'n/a' : `${(v * 100).toFixed(1)}%`);
 export const num = v => (typeof v === 'number' ? v.toLocaleString('en-US') : 'n/a');
 

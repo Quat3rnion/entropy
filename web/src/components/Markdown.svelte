@@ -3,8 +3,8 @@
   // the original text is shown as plain text, so nothing is lost.
   import {renderMarkdown} from '../lib/markdown.js';
   import {redactText} from '../lib/format.js';
-  let {text = '', redact = true, toggle = false, source = undefined, compact = false, label = 'Text'} = $props();
-  let view = $state('rendered');
+  let {text = '', redact = true, toggle = false, source = undefined, compact = false, label = 'Text', start = 'rendered'} = $props();
+  let view = $state(start);
   const shown = $derived(redact ? redactText(text) : String(text ?? ''));
   const showSource = $derived(source ?? view === 'source');
   const r = $derived(showSource ? null : renderMarkdown(shown));

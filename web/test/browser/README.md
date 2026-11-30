@@ -82,9 +82,22 @@ writes nothing. Two `WRITE` tests use the real endpoints on a scratch controller
 suite covers the M7.8 fixes: link spaces and entity decoding, Source mode of JSON output, and focus with no project list. On the live host
 (older controller) `/api/providers` and `/api/extensions` answer 404; the harness ignores only those 404 console lines and the UI shows the error.
 
+## Orchestrator tests
+
+`suites/orchestrator.cjs` covers provider presets and inline keys, tool permissions and approvals, the Chat view and agent scopes. Controller answers are mocked with small stateful fakes
+(`page.route`), so the read-only pass writes nothing; opening Chat only reads (`POST /api/chat` is sent only when the operator sends a message or first types `/`). The `WRITE` tests and the
+two real-data reads (`needs m79`, `needs seed79`) need a scratch controller built from 991fd79 or later; `seed.cjs` adds a global agent with a project override, a tool policy and pending approvals.
+Combos that sit low on the page are scrolled into view and given a moment before they are opened, because a scroll event that arrives after the list opened closes it by design.
+
+## Console tests
+
+`suites/console.cjs` covers the Chat console surfaces and header, tool and action cards, the activity rail, `@tool` completion, output speed (tok/s) in Chat, Usage and the footer, and the 360px layout. Controller answers are
+mocked (it reuses the fakes exported by `suites/orchestrator.cjs`); the `needs tools` tests and the WRITE test use the real controller (5938ccc or later). The `send` helper waits until the composer is
+cleared, because Enter while a request is in flight is ignored by design.
+
 ## Layout
 
 `lib.cjs` harness and geometry helpers, `run.cjs` entry, `seed.cjs`, `scratch.sh`, and `suites/`:
 `stacking` (rectangles, topmost sampling, z-order, `--chrome-h`), `picker`, `ids`, `evidence`
 (`not_run`, unavailable, visible errors), `views`, `a11y` (keyboard, focus, reduced motion, 360px),
-`enrollment`, `workflow`, `explorer`, `markdown`, `navigation`, `management`. The z-index scale is documented at the top of `src/style.css`.
+`enrollment`, `workflow`, `explorer`, `markdown`, `navigation`, `management`, `orchestrator`, `console`. The z-index scale is documented at the top of `src/style.css`.

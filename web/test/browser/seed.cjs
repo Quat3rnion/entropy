@@ -58,5 +58,14 @@ const stamp = '2026-11-29T08:00:00Z';
   await call('POST', `/knowledge/plans/${plan}/review`, {status: 'approved', reviewer: 'operator', rationale: 'Scope is small and the invariant is testable.', revision});
   const plan2 = (await call('POST', '/knowledge/plans', {project_id: P, title: 'Retire shared-tree workspace mode', markdown: '## Steps\n- [ ] Inventory callers\n'})).id;
   await call('POST', `/knowledge/plans/${plan2}/review`, {status: 'proposed'});
+  // M7.9 data: inheritable global agents, a project override and a project-only agent, a tool policy and pending approvals. Needs a controller from 991fd79.
+  const def = (name, scope = 'global') => ({name, soul_md: `# ${name}`, system_prompt: `You are ${name}.`, model: name === 'auditor' ? 'audit-model' : '', tool_allow: ['read'], scope});
+  try {
+    await call('POST', '/agents/definitions/global', def('auditor')); await call('POST', '/agents/definitions/global', def('planner'));
+    await call('POST', `/projects/${P}/agents`, {...def('auditor'), model: 'project-audit-model'}); await call('POST', `/projects/${P}/agents`, def('local-helper'));
+    await call('PUT', '/permissions/reviewer', {default: 'ask', rules: [{pattern: 'read*', permission: 'allow'}, {pattern: 'read_file', permission: 'deny'}, {pattern: 'bash*', permission: 'deny'}]});
+    await call('POST', '/permissions/reviewer/request', {tool: 'bash', arguments_hash: 'sha256:aaaa1111'}); await call('POST', '/permissions/reviewer/request', {tool: 'write_file', arguments_hash: 'sha256:bbbb2222'});
+    await call('POST', '/permissions/builder/request', {tool: 'bash', arguments_hash: 'sha256:cccc3333'});
+  } catch (e) { console.log('# M7.9 seed skipped: ' + e.message); }
   console.log(`seeded project ${P}`);
 })().catch(e => { console.error('seed failed:', e.message); process.exit(1); });

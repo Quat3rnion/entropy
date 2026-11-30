@@ -29,8 +29,17 @@ function fakeProviders(t, seed, {authFor = {}, failAuth = false, status = 200} =
     if (m === 'DELETE') { st.list = st.list.filter(p => p.id !== id); return json(r, {id, deleted: true}); }
     return r.continue();
   });
+  t.page.route(/\/api\/providers\/presets(\/oauth)?$/, r => json(r, /oauth$/.test(r.request().url()) ? PRESETS.filter(p => typeof p.auth === 'object' && !p.auth.api_key) : PRESETS));
   return st;
 }
+const PRESETS = [
+  {id: 'openai', name: 'OpenAI', kind: 'openai', base_url: 'https://api.openai.com', auth: {api_key: {header: 'bearer'}}, verified: true},
+  {id: 'anthropic', name: 'Anthropic', kind: 'anthropic', base_url: 'https://api.anthropic.com', auth: {api_key: {header: 'x-api-key'}}, verified: true},
+  {id: 'azure', name: 'Azure OpenAI', kind: 'openai', base_url: 'https://<resource>.openai.azure.com/openai/v1', auth: {api_key: {header: 'api-key'}}, verified: true},
+  {id: 'local', name: 'Local server (custom URL)', kind: 'openai', base_url: '', auth: 'local', verified: true},
+  {id: 'gemini-cli', name: 'Gemini CLI', kind: 'gemini', base_url: 'https://cloudcode-pa.googleapis.com', auth: {oauth_pkce: {authorize: 'https://accounts.google.com/o/oauth2/v2/auth', token: 'https://oauth2.googleapis.com/token', scope: 'cloud-platform'}}, verified: false},
+  {id: 'codex', name: 'Codex', kind: 'openai', base_url: 'https://chatgpt.com/backend-api', auth: {oauth_device: {authorize: 'https://auth.example/a', device: 'https://auth.example/d', token: 'https://auth.example/t', scope: 'openid'}}, verified: true}
+];
 const PV = [
   {id: 'prv-1111-aaaa', name: 'Hosted main', kind: 'hosted', model: 'big-model-1', endpoint: 'https://api.example/v1', auth: {type: 'env', var: 'MAIN_KEY'}, enabled: true},
   {id: 'prv-2222-bbbb', name: 'Local llama', kind: 'local', model: 'llama-8b', endpoint: null, auth: {type: 'none'}, enabled: false},
@@ -83,10 +92,10 @@ module.exports = suite('management', [
     assert.match(await b.innerText(), /local[\s\S]*disabled[\s\S]*no credential needed[\s\S]*none \(local provider\)/i); assert.equal(await c.locator('[data-auth]').getAttribute('data-tone'), 'bad'); assert.match(await c.innerText(), /credential missing \(file:\/etc\/entropy\/backup\.key\)/);
     assert.match(await panel(t).innerText(), /Secrets stay on the controller host/); assert.match(await panel(t).innerText(), /does not call the model/); await noOverflow(t); await t.shot(`mg-providers-${t.vpName}.png`);
   }},
-  {name: 'Providers: there is no field that accepts a credential value (no password input, only a variable NAME or a file PATH)', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+  {name: 'Providers: references refuse secret-shaped text (variable NAME, file PATH, endpoint); the only secret field is the key input in key mode', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeProviders(t, PV, {authFor: PV_AUTH}); await cc(t, 'Providers'); await t.page.getByRole('button', {name: 'Add provider'}).click(); const form = t.page.locator('#pv-form');
-    assert.equal(await form.locator('input[type=password], textarea').count(), 0); await form.getByRole('button', {name: 'Environment variable'}).click();
-    const labels = await form.locator('label.field > span').allInnerTexts(); assert.deepEqual(labels.map(x => x.replace(/\s+/g, ' ')), ['Name', 'Model', 'Endpoint (required)', 'Environment variable NAME on the controller host']);
+    assert.equal(await form.locator('input[type=password]').count(), 1, 'key mode has one password input'); assert.equal(await form.locator('textarea').count(), 0); await form.getByRole('button', {name: 'Environment variable'}).click(); assert.equal(await form.locator('input[type=password]').count(), 0, 'a password input is shown outside key mode');
+    const labels = await form.locator('label.field > span').allInnerTexts(); assert.deepEqual(labels.map(x => x.replace(/\s+/g, ' ')), ['Start from a preset (optional)', 'Name', 'Model', 'Endpoint (required)', 'Environment variable NAME on the controller host']);
     await form.getByLabel('Name', {exact: true}).fill('P'); await form.getByLabel('Model').fill('m'); await form.getByLabel(/^Endpoint/).fill('https://x.example/v1'); const env = form.getByLabel(/Environment variable NAME/), go = form.getByRole('button', {name: 'Create provider'});
     for (const secret of ['sk-abcdefghijklmnop1234', 'ghp_abcdefghijklmnop1234', 'KEY=abc123', 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789']) { await env.fill(secret); assert.ok(await go.isDisabled(), 'Create enabled for a secret-shaped value: ' + secret); assert.match(await form.locator('.hint.bad-t').innerText(), /secret|NAME|equals/i); }
     await env.fill('MY_KEY'); assert.ok(!(await go.isDisabled())); await form.getByRole('button', {name: 'File', exact: true}).click(); const file = form.getByLabel(/Credential file PATH/); await file.fill('sk-abcdefghijklmnop1234'); assert.ok(await go.isDisabled()); await file.fill('relative.key'); assert.ok(await go.isDisabled()); await file.fill('/etc/entropy/p.key'); assert.ok(!(await go.isDisabled()));
@@ -176,8 +185,8 @@ module.exports = suite('management', [
     await t.page.unroute(/\/api\/extensions\?/); await t.page.route(/\/api\/extensions\?/, r => json(r, {error: 'not found'}, 404)); await t.page.getByLabel('Type').selectOption('skill'); await t.page.locator('#cc-panel .note[role=alert]').waitFor(); assert.match(await t.page.locator('#cc-panel .note[role=alert]').innerText(), /no extension endpoint \(HTTP 404\)/);
     await t.page.unroute(/\/api\/extensions\?/); await t.page.route(/\/api\/extensions\?/, r => json(r, {error: 'disk full'}, 500)); await t.page.getByLabel('Type').selectOption('mcp'); await t.page.waitForTimeout(250); assert.match(await t.page.locator('#cc-panel .note.bad[role=alert]').innerText(), /could not be read[\s\S]*disk full/); await t.shot('mg-ext-error.png');
   }},
-  {name: 'Control Center lists Providers beside Agents and Extensions, and both pages reach 360px without overflow', viewports: ['mobile'], allowResourceErrors: true, needs: ['project'], fn: async t => {
-    fakeProviders(t, PV, {authFor: PV_AUTH}); fakeExt(t, seedEx(t)); await t.open({view: 'settings'}); const names = await t.page.locator('.cc-nav button').allInnerTexts(); assert.ok(names.findIndex(n => /^Providers/.test(n)) === names.findIndex(n => /^Agents/.test(n)) + 1 && names.some(n => /^Extensions/.test(n)), names.join('|'));
+  {name: 'Control Center lists Providers between Agents and Extensions, and both pages reach 360px without overflow', viewports: ['mobile'], allowResourceErrors: true, needs: ['project'], fn: async t => {
+    fakeProviders(t, PV, {authFor: PV_AUTH}); fakeExt(t, seedEx(t)); await t.open({view: 'settings'}); const names = await t.page.locator('.cc-nav button').allInnerTexts(); const ix = x => names.findIndex(n => new RegExp('^' + x).test(n)); assert.ok(ix('Agents') >= 0 && ix('Agents') < ix('Providers') && ix('Providers') + 1 === ix('Extensions'), names.join('|'));
     for (const n of ['Providers', 'Extensions']) { await t.page.locator('.cc-nav').getByRole('button', {name: n, exact: true}).click(); await t.page.waitForTimeout(300); await noOverflow(t); }
   }},
   // ================= WRITE (scratch controller) =================

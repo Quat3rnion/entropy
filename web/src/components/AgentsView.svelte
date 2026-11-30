@@ -1,0 +1,161 @@
+<script>
+  // Agents in Control Center, in three separate places: the orchestrator (a singleton), global agents (inherited by every project) and the agents of one
+  // project. A project agent with the name of a global agent overrides it in that project. The controller stores and resolves them; names are scoped.
+  import {onMount} from 'svelte';
+  import Combo from './Combo.svelte';
+  import ConfirmButton from './ConfirmButton.svelte';
+  import {ui, submit, refreshAgents, projectRows, projectLabel} from '../lib/store.svelte.js';
+  import {api, post, put, del, enc} from '../lib/api.js';
+  import {projectOptions} from '../lib/format.js';
+  import {agentGroups, agentPayload, agentToForm, agentProblem, promptProblem, toolsOf} from '../lib/orchestrator.js';
+
+  let orch = $state(null), orchErr = $state(''), o = $state({name: '', soul_md: '', system_prompt: '', model: '', tools: ''});
+  let globals = $state(null), globalErr = $state(''), pid = $state(ui.project), proj = $state(null), projErr = $state('');
+  let ed = $state(null), a = $state({name: '', soul_md: '', system_prompt: '', model: '', tools: ''});
+  const blank = () => ({name: '', soul_md: '', system_prompt: '', model: '', tools: ''});
+  const rows = $derived(projectRows().rows);
+  const groups = $derived(agentGroups(globals, proj));
+  const globalNames = $derived(new Set((globals ?? []).map(g => g.name)));
+  const formProblem = $derived(ed ? (ed.name ? promptProblem(a) : agentProblem(a)) : '');
+  const nameClash = $derived(ed && !ed.name && ed.scope === 'global' && globalNames.has(a.name.trim()));
+  const willOverride = $derived(ed && !ed.name && ed.scope === 'project' && globalNames.has(a.name.trim()));
+  const projClash = $derived(ed && !ed.name && ed.scope === 'project' && (proj ?? []).some(x => typeof x.scope === 'object' && x.name === a.name.trim()));
+  const model = d => d.model || 'caller decides';
+
+  async function loadOrch() {
+    try { orch = await api('/agents/global'); orchErr = ''; o = {name: orch.name, soul_md: orch.soul_md, system_prompt: orch.system_prompt, model: orch.model, tools: orch.tool_allow.join(', ')}; }
+    catch (e) { orchErr = e.message; }
+  }
+  async function loadGlobals() { try { globals = await api('/agents/definitions/global'); globalErr = ''; } catch (e) { globalErr = e.message; } }
+  async function loadProject() {
+    proj = null; projErr = ''; if (!pid) return; const id = pid;
+    try { const r = await api(`/projects/${enc(id)}/agents`); if (id === pid) proj = r; } catch (e) { if (id === pid) projErr = e.message; }
+  }
+  const reloadAll = async () => { await Promise.all([loadGlobals(), loadProject()]); refreshAgents(); };
+  onMount(() => { loadOrch(); loadGlobals(); refreshAgents(); });
+  $effect(() => { pid; ed = null; loadProject(); });
+  $effect(() => { if (!pid && ui.project) pid = ui.project; });
+
+  const open = (scope, d) => { ed = {scope, name: d?.name ?? ''}; a = d ? agentToForm(d) : blank(); };
+  const close = () => { ed = null; a = blank(); };
+
+  const saveOrch = () => submit(async () => { await put('/agents/global', {name: o.name.trim() || 'orchestrator', soul_md: o.soul_md, system_prompt: o.system_prompt, model: o.model.trim(), tool_allow: toolsOf(o.tools), scope: 'global'}); await loadOrch(); refreshAgents(); }, 'Orchestrator saved.', 'orchestrator');
+
+  // A name the controller cannot address in a URL is not removed, and it still answers "deleted". Read the list again to be sure.
+  async function removeChecked(name, scope) {
+    await del(`/agents/${enc(name)}?scope=${scope}`);
+    const left = scope === 'global' ? await api('/agents/definitions/global') : (await api(`/projects/${enc(scope)}/agents`)).filter(x => typeof x.scope === 'object');
+    if (left.some(x => x.name === name)) throw new Error(`The controller answered but "${name}" is still listed. Names with special characters cannot be addressed.`);
+  }
+  const save = () => { const nm = a.name.trim(); return submit(async () => {
+    const scope = ed.scope, editing = ed.name;
+    if (scope === 'project') { await post(`/projects/${enc(pid)}/agents`, agentPayload(a, {project: pid})); }
+    else if (!editing) { await post('/agents/definitions/global', agentPayload(a, 'global')); }
+    else {
+      // The controller refuses to overwrite a registered global agent, so an edit removes it and registers it again. The old definition is put back if that fails.
+      const old = (globals ?? []).find(x => x.name === editing);
+      await removeChecked(editing, 'global');
+      try { await post('/agents/definitions/global', agentPayload(a, 'global')); }
+      catch (e) { if (old) await post('/agents/definitions/global', old).catch(() => {}); throw e; }
+    }
+    close(); await reloadAll(); return scope;
+  }, s => `${s === 'global' ? 'Global' : 'Project'} agent ${nm} saved.`, nm); };
+  const remove = (d, scope) => submit(async () => { await removeChecked(d.name, scope === 'global' ? 'global' : pid); if (ed?.name === d.name && ed.scope === (scope === 'global' ? 'global' : 'project')) close(); await reloadAll(); },
+    scope === 'global' ? `Global agent ${d.name} removed.` : `Project agent ${d.name} removed.`, d.name);
+</script>
+
+{#snippet card(d, scope, kind)}
+  <li class="item-card" data-agent={d.name} data-scope={scope} data-kind={kind}>
+    <div class="between"><b>{d.name}</b>
+      <span class="badges">
+        <span class="badge plain">{scope === 'global' ? 'global' : 'project'}</span>
+        {#if kind === 'override'}<span class="badge" data-tone="warn" data-override><span class="shape" aria-hidden="true"></span>overrides global</span>{/if}
+        {#if kind === 'inherited'}<span class="badge" data-tone="info"><span class="shape" aria-hidden="true"></span>inherited</span>{/if}
+      </span></div>
+    <p class="sub">model {model(d)} | tools {d.tool_allow.length}{d.tool_allow.length ? ': ' + d.tool_allow.join(', ') : ''}</p>
+    {#if kind !== 'inherited'}
+      <div class="cluster" style="margin-top:var(--s-2)">
+        <button class="btn small" disabled={ui.busy} onclick={() => open(scope, d)} aria-label="Edit {scope} agent {d.name}">Edit</button>
+        <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy} onconfirm={() => remove(d, scope)} />
+      </div>
+      {#if kind === 'override'}<p class="hint">Deleting this override makes the global agent apply again in this project.</p>{/if}
+    {:else}<p class="hint">Defined globally. Edit it under Global agents, or add a project agent with the same name to override it here.</p>{/if}
+  </li>
+{/snippet}
+
+<div class="stack">
+  <p class="note info">A SOUL.md and a system prompt shape identity. They do not grant permissions: the tool allowlist and the Tool permissions policy are enforced by the controller.</p>
+
+  <section class="panel" aria-labelledby="ao-h">
+    <header><h2 id="ao-h">Orchestrator</h2><span class="badge plain">single, not a named agent</span></header>
+    <div class="body">
+      <p class="hint">The default orchestrator is one record. It is not in the global or project lists below and has no scope.</p>
+      {#if orchErr}<p class="note bad" role="alert">{orchErr}</p>
+      {:else if !orch}<p class="hint">Loading...</p>
+      {:else}
+        <form class="form" onsubmit={e => { e.preventDefault(); saveOrch(); }} aria-label="Orchestrator">
+          <div class="split"><label class="field"><span>Name</span><input bind:value={o.name}></label><label class="field"><span>Model (empty leaves the choice to the caller)</span><input bind:value={o.model}></label></div>
+          <label class="field"><span>SOUL.md</span><textarea rows="4" bind:value={o.soul_md}></textarea></label>
+          <label class="field"><span>System prompt</span><textarea rows="4" bind:value={o.system_prompt}></textarea></label>
+          <label class="field"><span>Tool allowlist (comma-separated)</span><input bind:value={o.tools}></label>
+          <div><button class="btn primary" disabled={ui.busy}>Save orchestrator</button></div>
+        </form>
+      {/if}
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="ag-h">
+    <header><h2 id="ag-h">Global agents {#if globals}<span class="count">{globals.length}</span>{/if}</h2>
+      <button class="btn small primary" onclick={() => open('global')} aria-label="Add global agent">Add global agent</button></header>
+    <div class="body">
+      <p class="hint">Global agents are inherited by every project.</p>
+      {#if globalErr}<p class="note bad" role="alert">{globalErr.includes('(404)') ? 'This controller has no global agent endpoint (HTTP 404). ' : 'Global agents could not be read. '}{globalErr}</p>
+      {:else if !globals}<p class="hint">Loading...</p>
+      {:else if !globals.length}<div class="empty left"><h3>No global agents</h3><p>Add one so every project can use it.</p></div>
+      {:else}<ul class="plain stack tight" aria-label="Global agents">{#each globals as d (d.name)}{@render card(d, 'global', 'global')}{/each}</ul>{/if}
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="ap-h">
+    <header><h2 id="ap-h">Project agents</h2>
+      <button class="btn small primary" disabled={!pid} onclick={() => open('project')} aria-label="Add project agent">Add project agent</button></header>
+    <div class="body">
+      <Combo label="Project" bind:value={pid} options={projectOptions(rows)} loading={ui.projects === null && !ui.projectsError} error={ui.projectsError && !rows.length ? ui.projectsError : ''}
+        empty="The controller has no projects. Create one from the Projects panel in the sidebar." placeholder="Search projects" />
+      {#if !pid}<p class="hint">Choose a project to see its agents.</p>
+      {:else if projErr}<p class="note bad" role="alert">Project agents could not be read. {projErr}</p>
+      {:else if !proj}<p class="hint">Loading...</p>
+      {:else}
+        <h3 class="eyebrow">Defined in {projectLabel(pid)} {#if groups.overrides.length + groups.projectOnly.length}<span class="count">{groups.overrides.length + groups.projectOnly.length}</span>{/if}</h3>
+        {#if !groups.overrides.length && !groups.projectOnly.length}<p class="hint">This project defines no agent of its own.</p>{/if}
+        <ul class="plain stack tight" aria-label="Project agents">
+          {#each groups.overrides as d (d.name)}{@render card(d, 'project', 'override')}{/each}
+          {#each groups.projectOnly as d (d.name)}{@render card(d, 'project', 'project')}{/each}
+        </ul>
+        <h3 class="eyebrow">Inherited from global {#if groups.inherited.length}<span class="count">{groups.inherited.length}</span>{/if}</h3>
+        {#if !groups.inherited.length}<p class="hint">{groups.overridden.length ? 'Every global agent is overridden in this project.' : 'No global agent is inherited.'}</p>{/if}
+        <ul class="plain stack tight" aria-label="Inherited agents">{#each groups.inherited as d (d.name)}{@render card(d, 'global', 'inherited')}{/each}</ul>
+      {/if}
+    </div>
+  </section>
+
+  {#if ed}
+    <section class="panel" id="ag-form" aria-labelledby="af-h">
+      <header><h2 id="af-h">{ed.name ? 'Edit' : 'Add'} {ed.scope === 'global' ? 'global' : 'project'} agent{ed.scope === 'project' ? ` in ${projectLabel(pid)}` : ''}</h2></header>
+      <form class="body form narrow" onsubmit={e => { e.preventDefault(); if (!formProblem && !nameClash && !projClash) save(); }} aria-label="Agent definition">
+        <label class="field"><span>Name (case-sensitive)</span><input bind:value={a.name} required readonly={!!ed.name} aria-readonly={ed.name ? 'true' : undefined} autocomplete="off" spellcheck="false"></label>
+        
+        {#if nameClash}<p class="hint bad-t">A global agent with this name exists. Edit it from the list; the controller refuses to overwrite it here.</p>{/if}
+        {#if projClash}<p class="hint bad-t">This project already has an agent with this name. Edit it from the list.</p>{/if}
+        {#if willOverride}<p class="note warn" role="status" data-will-override>This name matches a global agent, so this project agent will <b>override</b> it in this project only.</p>{/if}
+        <label class="field"><span>Model (empty leaves the choice to the caller)</span><input bind:value={a.model}></label>
+        <label class="field"><span>SOUL.md</span><textarea rows="4" bind:value={a.soul_md}></textarea></label>
+        <label class="field"><span>System prompt (required)</span><textarea rows="4" bind:value={a.system_prompt} required></textarea></label>
+        <label class="field"><span>Tool allowlist (comma-separated)</span><input bind:value={a.tools}></label>
+        {#if ed.scope === 'global' && ed.name}<p class="hint">The controller does not overwrite a registered global agent, so saving removes it and registers it again. The old definition is put back if that fails.</p>{/if}
+        <div class="cluster"><button class="btn primary" disabled={ui.busy || !!formProblem || nameClash || projClash}>{ed.name ? 'Save changes' : 'Create agent'}</button><button type="button" class="btn" onclick={close}>Cancel</button></div>
+        {#if formProblem && (a.name || ed.name)}<p class="hint" class:bad-t={a.name && !ed.name && /Use letters/.test(formProblem)}>Not ready: {formProblem}</p>{/if}
+      </form>
+    </section>
+  {/if}
+</div>

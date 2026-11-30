@@ -42,14 +42,38 @@ export function endpointProblem(text, kind) {
   return '';
 }
 
-// The request body for POST and PUT /api/providers. Only references are sent.
+// The request body for POST /api/providers. A typed key goes out once as auth.inline.value (the controller encrypts it and never returns it);
+// everything else is a reference. PUT /api/providers/:id takes the stored auth object back as the controller returned it (see keepAuth).
 export function providerPayload(f) {
-  const auth = f.auth === 'env' ? {type: 'env', var: f.envVar.trim()} : f.auth === 'file' ? {type: 'file', path: f.filePath.trim()} : {type: 'none'};
+  const auth = f.auth === 'inline' ? {type: 'inline', value: f.apiKey} : f.auth === 'env' ? {type: 'env', var: f.envVar.trim()} : f.auth === 'file' ? {type: 'file', path: f.filePath.trim()} : {type: 'none'};
   return {name: f.name.trim(), kind: f.kind, model: f.model.trim(), endpoint: f.endpoint.trim() ? f.endpoint.trim() : null, auth};
 }
 
-export const authRef = auth => (!auth || auth.type === 'none' ? 'none' : auth.type === 'env' ? `env ${auth.var}` : auth.type === 'file' ? `file ${auth.path}` : 'unknown');
+// An auth object that PUT may send: references and the encrypted blob the controller handed out. Never a plaintext value.
+export const keepAuth = a => (a?.type === 'inline' && a.secret ? {type: 'inline', secret: a.secret} : a?.type === 'env' ? {type: 'env', var: a.var} : a?.type === 'file' ? {type: 'file', path: a.path} : {type: 'none'});
 
+export const authRef = auth => (!auth || auth.type === 'none' ? 'none' : auth.type === 'env' ? `env ${auth.var}` : auth.type === 'file' ? `file ${auth.path}` : auth.type === 'inline' ? 'key stored encrypted on the controller (never shown)' : 'unknown');
+
+export const keyProblem = text => {
+  const s = String(text ?? '');
+  if (!s.trim()) return 'Enter the API key.';
+  if (/[\u0000-\u001f\u007f]/.test(s)) return 'A key has no control characters or line breaks.';
+  if (s !== s.trim()) return 'Remove the spaces before and after the key.';
+  return '';
+};
+
+// ---- Provider presets (GET /api/providers/presets): inert catalog entries, not configured providers ----
+export const presetFlow = a => (a === 'local' ? 'local server, no key' : a === 'service_account' ? 'service account' : a?.api_key ? `API key (${a.api_key.header} header)` : a?.oauth_device ? 'OAuth device code' : a?.oauth_pkce ? 'OAuth PKCE' : 'unknown');
+export const presetIsOAuth = a => !!(a?.oauth_device || a?.oauth_pkce);
+export const presetOptions = list => (Array.isArray(list) ? list : []).map(p => ({value: p.id, label: p.name,
+  sub: `${p.kind}${p.base_url ? ' | ' + p.base_url : ' | custom URL'} | ${p.verified ? 'verified' : 'unverified'} | ${presetFlow(p.auth)}`, keywords: `${p.id} ${p.kind} ${p.base_url} ${presetFlow(p.auth)}`}));
+// What choosing a preset fills in. It never overwrites a name the operator already typed.
+export function presetDefaults(p, current = {}) {
+  if (!p) return {};
+  const local = p.auth === 'local';
+  return {name: current.name?.trim() ? current.name : p.name, kind: local ? 'local' : 'hosted', endpoint: p.base_url || current.endpoint || '',
+    auth: presetIsOAuth(p.auth) ? 'none' : local ? 'none' : p.auth === 'service_account' ? 'file' : 'inline'};
+}
 // GET /api/providers/:id/auth -> label and tone. Anything not reported stays "unknown", never "ok".
 export function authInfo(s) {
   switch (s?.status) {
@@ -61,12 +85,14 @@ export function authInfo(s) {
   }
 }
 
-// POST /api/providers/:id/test answers {ok, auth}. ok only says "enabled", so the verdict also needs the credential state.
-export function providerTestVerdict(r) {
+// POST /api/providers/:id/test answers {ok, auth}. The verdict is derived from the credential state and the enabled flag, so it is right for older
+// controllers (ok meant only "enabled") and newer ones (ok means enabled and credential usable).
+export function providerTestVerdict(r, enabled) {
   if (!r || typeof r !== 'object') return {tone: 'unknown', text: 'No result.'};
   const a = authInfo(r.auth), usable = r.auth?.status === 'present' || r.auth?.status === 'not_required';
-  if (!r.ok) return {tone: 'warn', text: `The provider is disabled. Credential: ${a.label}. Nothing was called.`};
-  if (!usable) return {tone: 'bad', text: `Enabled, but the credential check failed: ${a.label}. Nothing was called.`};
+  if (enabled === false) return {tone: 'warn', text: `The provider is disabled. Credential: ${a.label}. Nothing was called.`};
+  if (!usable) return {tone: 'bad', text: `The credential check failed: ${a.label}. Nothing was called.`};
+  if (!r.ok) return {tone: 'warn', text: `The controller reports this provider as not ready (disabled or unusable). Credential: ${a.label}. Nothing was called.`};
   return {tone: 'ok', text: `Enabled and ${a.label}. This is a configuration check; no request was sent to the model.`};
 }
 

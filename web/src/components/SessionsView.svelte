@@ -4,6 +4,7 @@
   import ConfirmButton from './ConfirmButton.svelte';
   import {ui, submit, togglePin, toggleArchive, refreshAgents} from '../lib/store.svelte.js';
   import UsageRing from './UsageRing.svelte';
+  import UsageTiles from './UsageTiles.svelte';
   import Combo from './Combo.svelte';
   import Markdown from './Markdown.svelte';
   import {api, post, enc} from '../lib/api.js';
@@ -252,13 +253,10 @@
             <div class="body">
               {#if usageErr}<p class="note bad" role="alert">{usageErr}</p>{/if}
               {#if usage}
+                <UsageTiles summary={usage} label="Usage of this session" />
                 <dl class="kv">
                   <dt>Records</dt><dd>{num(usage.records)}</dd>
-                  <dt>Input tokens</dt><dd>{num(usage.input_tokens)}</dd><dt>Output tokens</dt><dd>{num(usage.output_tokens)}</dd>
-                  <dt>Cache read / write</dt><dd>{num(usage.cache_read_tokens)} / {num(usage.cache_write_tokens)}</dd>
                   <dt>Cache read share</dt><dd>{pct(stats.cacheShare)} <span class="faint">cache read / (input + cache read + cache write)</span></dd>
-                  <dt>Cost</dt><dd>{stats.cost === null ? 'not reported' : stats.cost.toFixed(4)}</dd>
-                  <dt>Latency (sum)</dt><dd>{num(usage.latency_ms)} ms</dd>
                 </dl>
                 {#if !usage.records}<p class="hint">No usage has been recorded for this session. Zero here means nothing recorded, not zero use.</p>{/if}
               {:else if !usageErr}<p class="hint">Loading usage...</p>{/if}

@@ -16,16 +16,20 @@ test('endpoint: http(s) only, no userinfo, no key in the query; hosted needs one
 });
 
 test('payload carries references only; there is no key for a credential value', () => {
-  const p = providerPayload({name: ' A ', kind: 'hosted', model: ' m ', endpoint: ' https://x.example ', auth: 'env', envVar: ' VAR ', filePath: 'ignored'});
+  const p = providerPayload({name: ' A ', kind: 'hosted', model: ' m ', endpoint: ' https://x.example ', auth: 'env', envVar: ' VAR ', filePath: 'ignored', apiKey: 'ignored'});
   assert.deepEqual(p, {name: 'A', kind: 'hosted', model: 'm', endpoint: 'https://x.example', auth: {type: 'env', var: 'VAR'}});
   assert.deepEqual(providerPayload({name: 'a', kind: 'local', model: 'm', endpoint: '', auth: 'none', envVar: '', filePath: ''}).auth, {type: 'none'});
   assert.deepEqual(providerPayload({name: 'a', kind: 'local', model: 'm', endpoint: '', auth: 'file', envVar: '', filePath: '/k'}).auth, {type: 'file', path: '/k'});
   assert.equal(authRef({type: 'file', path: '/k'}), 'file /k'); assert.equal(authRef({type: 'none'}), 'none');
+  assert.deepEqual(providerPayload({name: 'a', kind: 'hosted', model: 'm', endpoint: '', auth: 'inline', envVar: '', filePath: '', apiKey: 'sk-live-0123456789abcdef'}).auth, {type: 'inline', value: 'sk-live-0123456789abcdef'});
+  assert.doesNotMatch(authRef({type: 'inline', secret: {algorithm: 'AES-256-GCM', nonce: 'aa', ciphertext: 'bb'}}), /aa|bb|AES/); assert.match(authRef({type: 'inline', secret: {}}), /never shown/);
 });
 
 test('auth state and test verdict never read as success without evidence', () => {
   assert.equal(authInfo({status: 'present'}).tone, 'ok'); assert.equal(authInfo({status: 'missing', source: 'env:X'}).tone, 'bad'); assert.equal(authInfo(null).label, 'not checked'); assert.equal(authInfo({status: 'weird'}).tone, 'unknown');
-  assert.equal(providerTestVerdict({ok: true, auth: {status: 'missing', source: 'env:X'}}).tone, 'bad');
+  assert.equal(providerTestVerdict({ok: true, auth: {status: 'missing', source: 'env:X'}}, true).tone, 'bad');
+  assert.equal(providerTestVerdict({ok: false, auth: {status: 'present'}}, false).tone, 'warn'); assert.match(providerTestVerdict({ok: false, auth: {status: 'present'}}, false).text, /disabled/);
+  assert.equal(providerTestVerdict({ok: false, auth: {status: 'missing', source: 'env:X'}}, true).tone, 'bad', 'new controller: ok false for a missing credential');
   assert.equal(providerTestVerdict({ok: false, auth: {status: 'present'}}).tone, 'warn');
   const ok = providerTestVerdict({ok: true, auth: {status: 'present'}}); assert.equal(ok.tone, 'ok'); assert.match(ok.text, /no request was sent to the model/);
   assert.equal(providerTestVerdict(null).tone, 'unknown');
@@ -63,4 +67,19 @@ test('prefixed variable assignments are redacted; plain counters are not', () =>
   assert.equal(redactText('API_TOKEN=hunter2hunter2 and MY_DB_PASSWORD: abc'), 'API_TOKEN=[redacted] and MY_DB_PASSWORD: [redacted]');
   assert.equal(redactText('input_tokens=1200 REGION=eu'), 'input_tokens=1200 REGION=eu');
   assert.equal(envNameProblem('ENTROPY_UI_TEST_MISSING_MOHW3K9Q'), '');
+});
+
+import {keyProblem, keepAuth, presetOptions, presetDefaults, presetFlow, presetIsOAuth} from '../src/lib/management.js';
+test('inline key: any non-blank key without control characters or edge spaces is accepted; it is never echoed into a payload for PUT', () => {
+  assert.equal(keyProblem('sk-live-0123456789abcdef'), ''); for (const bad of ['', '   ', ' key', 'key ', 'a\nb']) assert.notEqual(keyProblem(bad), '', JSON.stringify(bad));
+  assert.deepEqual(keepAuth({type: 'inline', secret: {algorithm: 'AES-256-GCM', nonce: 'n', ciphertext: 'c'}, value: 'leak'}), {type: 'inline', secret: {algorithm: 'AES-256-GCM', nonce: 'n', ciphertext: 'c'}});
+  assert.deepEqual(keepAuth({type: 'env', var: 'X', value: 'leak'}), {type: 'env', var: 'X'}); assert.deepEqual(keepAuth(undefined), {type: 'none'});
+});
+test('presets: options show kind, base URL, verified flag and sign-in; defaults never overwrite a typed name', () => {
+  const list = [{id: 'openai', name: 'OpenAI', kind: 'openai', base_url: 'https://api.openai.com', auth: {api_key: {header: 'bearer'}}, verified: true}, {id: 'local', name: 'Local server', kind: 'openai', base_url: '', auth: 'local', verified: true},
+    {id: 'cli', name: 'CLI', kind: 'gemini', base_url: 'https://x', auth: {oauth_pkce: {authorize: 'a', token: 't', scope: 's'}}, verified: false}, {id: 'azure', name: 'Azure', kind: 'openai', base_url: 'https://<resource>.openai.azure.com/openai/v1', auth: {api_key: {header: 'api-key'}}, verified: true}];
+  const o = presetOptions(list); assert.match(o[0].sub, /openai \| https:\/\/api\.openai\.com \| verified \| API key \(bearer header\)/); assert.match(o[1].sub, /custom URL/); assert.match(o[2].sub, /unverified \| OAuth PKCE/);
+  assert.deepEqual(presetDefaults(list[0], {name: ''}), {name: 'OpenAI', kind: 'hosted', endpoint: 'https://api.openai.com', auth: 'inline'}); assert.equal(presetDefaults(list[0], {name: 'Mine'}).name, 'Mine');
+  assert.deepEqual(presetDefaults(list[1], {name: '', endpoint: ''}), {name: 'Local server', kind: 'local', endpoint: '', auth: 'none'}); assert.equal(presetDefaults(list[2], {}).auth, 'none'); assert.deepEqual(presetDefaults(null), {});
+  assert.equal(presetIsOAuth(list[2].auth), true); assert.equal(presetIsOAuth(list[0].auth), false); assert.equal(presetFlow('service_account'), 'service account');
 });

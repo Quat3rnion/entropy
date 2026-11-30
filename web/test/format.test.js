@@ -89,3 +89,19 @@ test('short ids drop the kind prefix', () => {
   assert.equal(shortId('deadbeef-0000-0000'), 'deadbeef');
   assert.equal(shortId(''), '');
 });
+
+import {outputSpeed, speedText, usageTiles} from '../src/lib/format.js';
+test('output speed: the controller value wins; null is unknown; a missing field is derived and marked; nothing else is invented', () => {
+  const u = {input_tokens: 100, output_tokens: 500, cache_read_tokens: 10, cache_write_tokens: 0, cost: null, latency_ms: 10000, records: 2};
+  assert.deepEqual([outputSpeed({...u, output_tokens_per_second: 42.5}).state, outputSpeed({...u, output_tokens_per_second: 42.5}).source, outputSpeed({...u, output_tokens_per_second: 42.5}).text], ['known', 'controller', '42.5']);
+  const n = outputSpeed({...u, output_tokens_per_second: null}); assert.deepEqual([n.state, n.text, n.value], ['unknown', 'unknown', null]); assert.match(n.why, /no timing/);
+  assert.match(outputSpeed({...u, records: 0, output_tokens_per_second: null}).why, /No usage has been recorded/);
+  const d = outputSpeed(u); assert.deepEqual([d.state, d.source, d.text], ['known', 'derived', '50.0']); assert.match(d.why, /Derived in this page/);
+  assert.equal(outputSpeed({...u, latency_ms: 0}).state, 'unknown'); assert.equal(outputSpeed({...u, records: 0}).state, 'unknown'); assert.equal(outputSpeed(null).state, 'loading'); assert.equal(outputSpeed({...u, output_tokens_per_second: 'fast'}).state, 'unknown', 'a non-number is unknown, not derived');
+  assert.equal(speedText(7.234), '7.2'); assert.equal(speedText(123.4), '123'); assert.equal(speedText(12345.6), '12,346');
+});
+test('usage tiles lead with speed and keep unknown values unknown', () => {
+  const tiles = usageTiles({input_tokens: 1, output_tokens: 2, cache_read_tokens: 3, cache_write_tokens: 4, cost: null, latency_ms: 5, records: 1, output_tokens_per_second: null});
+  assert.deepEqual(tiles.map(x => x.key), ['speed', 'output', 'input', 'cache', 'cost', 'latency']); assert.deepEqual([tiles[0].value, tiles[0].unit, tiles[0].tone], ['unknown', '', 'unknown']); assert.equal(tiles[4].value, 'not reported'); assert.equal(tiles[3].value, '3 / 4');
+  const k = usageTiles({input_tokens: 1, output_tokens: 2, cache_read_tokens: 0, cache_write_tokens: 0, cost: 0.5, latency_ms: 2000, records: 1, output_tokens_per_second: 1}); assert.deepEqual([k[0].value, k[0].unit, k[4].value], ['1.0', 'tok/s', '0.5000']); assert.deepEqual(usageTiles(null), []);
+});

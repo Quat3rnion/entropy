@@ -1,0 +1,127 @@
+<script>
+  // Per-agent tool permissions (GET and PUT /api/permissions/:agent) and the approvals waiting for an operator decision.
+  // The controller evaluates and enforces the rules. The preview below only mirrors its rule so the operator can see which rule would win.
+  import {onMount} from 'svelte';
+  import Combo from './Combo.svelte';
+  import ConfirmButton from './ConfirmButton.svelte';
+  import {ui, submit, refreshAgents} from '../lib/store.svelte.js';
+  import {api, put, post, enc} from '../lib/api.js';
+  import {relTime, clock, shortId} from '../lib/format.js';
+  import {PERMISSIONS, permissionSet, patternProblem, rulesProblem, evaluatePermission, permissionPayload, sameSet, permissionAgents} from '../lib/orchestrator.js';
+
+  let agent = $state(''), saved = $state(null), setErr = $state(''), def = $state('deny'), rules = $state([]), loading = $state(false);
+  let pending = $state(null), pendErr = $state(''), decideErr = $state(''), filter = $state('all'), probe = $state('');
+  const choices = $derived(permissionAgents({orchestrator: ui.agentsGlobal?.name ?? 'orchestrator', agents: ui.agents ?? []}));
+  const draft = $derived({default: def, rules});
+  const dirty = $derived(!!saved && !sameSet(saved, {default: def, rules: rules.map(r => ({pattern: r.pattern.trim(), permission: r.permission}))}));
+  const problem = $derived(rulesProblem(rules));
+  const preview = $derived(probe.trim() ? evaluatePermission(draft, probe.trim()) : null);
+  const shown = $derived((pending ?? []).filter(r => filter === 'all' || r.agent === filter));
+  const agentsInPending = $derived([...new Set((pending ?? []).map(r => r.agent))].sort());
+
+  async function loadSet() {
+    saved = null; setErr = ''; if (!agent) return;
+    const id = agent; loading = true;
+    try { const s = permissionSet(await api(`/permissions/${enc(id)}`)); if (id !== agent) return; saved = s; def = s.default; rules = s.rules.map(r => ({...r})); }
+    catch (e) { if (id === agent) setErr = e.message; } finally { loading = false; }
+  }
+  async function loadPending() {
+    try { pending = await api('/permissions/pending'); pendErr = ''; } catch (e) { pendErr = e.message; }
+  }
+  onMount(() => { refreshAgents(); loadPending(); const t = setInterval(() => !document.hidden && !ui.busy && loadPending(), 5000); return () => clearInterval(t); });
+  $effect(() => { agent; loadSet(); });
+
+  const save = () => submit(async () => { const r = await put(`/permissions/${enc(agent)}`, permissionPayload(def, rules)); await loadSet(); return r; }, `Permissions saved for ${agent}.`, agent);
+  const decide = (r, verb) => submit(async () => { await post(`/permissions/approvals/${enc(r.id)}/${verb}`, {}); }, `${verb === 'approve' ? 'Approved' : 'Denied'} ${r.tool} for ${r.agent}.`, r.agent).then(async ok => { decideErr = ok ? '' : ui.failure; await loadPending(); return ok; });
+  const addRule = () => (rules = [...rules, {pattern: '', permission: 'ask'}]);
+  const dropRule = i => (rules = rules.filter((_, j) => j !== i));
+  const move = (i, d) => { const j = i + d; if (j < 0 || j >= rules.length) return; const x = [...rules]; [x[i], x[j]] = [x[j], x[i]]; rules = x; };
+  const tone = p => (p === 'allow' ? 'ok' : p === 'ask' ? 'warn' : 'bad');
+</script>
+
+<div class="stack">
+  <div class="note info" role="note"><b>The controller enforces tool permissions.</b> This page edits the policy and records your decisions. An agent that has no saved policy is denied everything, and a saved policy that denies everything reads the same, so the page cannot tell them apart.</div>
+
+  <section class="panel" aria-labelledby="tp-h">
+    <header><h2 id="tp-h">Tool permissions</h2></header>
+    <div class="body">
+      <Combo label="Agent" bind:value={agent} options={choices} loading={ui.agents === null && !ui.agentsError} error={ui.agentsError}
+        empty="No agent is defined. Define one in Agents first." placeholder="Search agents by name" hint="Permissions are kept per agent name. The list shows the orchestrator and every defined agent." />
+      {#if !agent}<p class="hint">Choose an agent to read and edit its tool policy.</p>
+      {:else if setErr}<p class="note bad" role="alert">Could not read the policy for {agent}: {setErr}</p>
+      {:else if loading || !saved}<p class="hint">Loading the policy...</p>
+      {:else}
+        <div class="rule-explain item-card" data-explain>
+          <h3 class="eyebrow">How a rule is chosen</h3>
+          <ol class="plain steps-list">
+            <li><b>An exact name wins.</b> The rule <code>read_file</code> beats <code>read*</code> for the tool <code>read_file</code>.</li>
+            <li><b>Otherwise the longest prefix wins.</b> A pattern ending in <code>*</code> is a prefix. <code>read_f*</code> beats <code>read*</code>. Only a trailing <code>*</code> is a wildcard.</li>
+            <li><b>Equal prefixes: the first rule wins.</b> Order matters only here, so a repeated pattern does nothing.</li>
+            <li><b>No rule matches: the default applies.</b></li>
+          </ol>
+        </div>
+        <form class="form" onsubmit={e => { e.preventDefault(); if (!problem && dirty) save(); }} aria-label="Policy for {agent}">
+          <label class="field narrow"><span>Default when no rule matches</span>
+            <select bind:value={def}>{#each PERMISSIONS as p (p)}<option value={p}>{p}</option>{/each}</select></label>
+          <h3 class="eyebrow">Rules {rules.length ? `(${rules.length})` : ''}</h3>
+          {#if !rules.length}<p class="hint">No rules. Every tool gets the default.</p>{/if}
+          <ol class="plain rules" aria-label="Rules for {agent}">
+            {#each rules as r, i (i)}
+              {@const bad = patternProblem(r.pattern)}
+              <li class="rule" data-rule={i}>
+                <label class="field grow"><span>Tool pattern</span>
+                  <input bind:value={r.pattern} autocomplete="off" spellcheck="false" placeholder="read* or read_file" aria-invalid={r.pattern !== '' && bad ? 'true' : undefined}></label>
+                <label class="field"><span>Permission</span>
+                  <select bind:value={r.permission}>{#each PERMISSIONS as p (p)}<option value={p}>{p}</option>{/each}</select></label>
+                <span class="cluster rule-acts">
+                  <button type="button" class="btn small ghost" disabled={i === 0} onclick={() => move(i, -1)} aria-label="Move rule {i + 1} up">Up</button>
+                  <button type="button" class="btn small ghost" disabled={i === rules.length - 1} onclick={() => move(i, 1)} aria-label="Move rule {i + 1} down">Down</button>
+                  <button type="button" class="btn small" onclick={() => dropRule(i)} aria-label="Remove rule {i + 1}">Remove</button></span>
+                {#if r.pattern !== '' && bad}<p class="hint bad-t">{bad}</p>{/if}
+              </li>
+            {/each}
+          </ol>
+          <div class="cluster"><button type="button" class="btn small" onclick={addRule}>Add rule</button></div>
+          {#if problem}<p class="hint bad-t" role="status">{problem}</p>{/if}
+          <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem || !dirty}>Save policy</button>
+            <button type="button" class="btn" disabled={!dirty} onclick={loadSet}>Discard changes</button>
+            {#if dirty}<span class="faint small">Unsaved changes</span>{/if}</div>
+        </form>
+
+        <div class="item-card" data-preview>
+          <h3 class="eyebrow">Check a tool name</h3>
+          <label class="field narrow"><span>Tool name</span><input bind:value={probe} autocomplete="off" spellcheck="false" placeholder="read_file"></label>
+          {#if preview}<p class="note {tone(preview.permission) === 'ok' ? 'ok' : tone(preview.permission) === 'bad' ? 'bad' : 'warn'}" role="status" data-verdict><b>{preview.permission}</b>: {preview.why}. This uses the policy as edited above, not yet saved.</p>{/if}
+        </div>
+      {/if}
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="pa-h">
+    <header><h2 id="pa-h">Pending approvals {#if pending}<span class="count">{pending.length}</span>{/if}</h2>
+      <div class="cluster">
+        {#if agentsInPending.length > 1}<label class="sel"><span class="sr">Show agent</span><select bind:value={filter}><option value="all">All agents</option>{#each agentsInPending as a (a)}<option value={a}>{a}</option>{/each}</select></label>{/if}
+        <button class="btn small" onclick={loadPending}>Refresh</button></div></header>
+    <div class="body">
+      {#if pendErr}<p class="note bad" role="alert">{pendErr.includes('(404)') ? 'This controller has no approvals endpoint (HTTP 404). ' : 'Approvals could not be read. '}{pendErr}</p>
+      {:else if !pending}<p class="hint">Loading approvals...</p>
+      {:else if !pending.length}<div class="empty left"><h3>Nothing is waiting</h3><p>An agent asks here when its policy says <code>ask</code> for a tool. Approved and denied requests leave this list.</p></div>
+      {:else if !shown.length}<p class="hint">No pending approval for this agent.</p>
+      {:else}
+        <ul class="plain stack tight" aria-label="Pending approvals, oldest first">
+          {#each shown as r (r.id)}
+            <li class="item-card" data-approval={r.id}>
+              <div class="between"><span class="cluster"><span class="badge" data-tone="warn"><span class="shape" aria-hidden="true"></span>pending</span><b>{r.agent}</b> asks to run <code>{r.tool}</code></span>
+                <time class="faint xs" datetime={r.created_at} title={clock(r.created_at)}>{relTime(r.created_at, ui.now)}</time></div>
+              <dl class="kv small-kv"><dt>Arguments hash</dt><dd><code class="wrap-any">{r.arguments_hash || 'none'}</code></dd><dt>Request</dt><dd><code class="faint">{shortId(r.id)}</code></dd></dl>
+              <div class="cluster">
+                <ConfirmButton small danger={false} label="Approve" confirmLabel="Confirm approve" disabled={ui.busy} onconfirm={() => decide(r, 'approve')} />
+                <button class="btn small danger" disabled={ui.busy} onclick={() => decide(r, 'deny')} aria-label="Deny {r.tool} for {r.agent}">Deny</button></div>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+      {#if decideErr}<p class="note bad" role="alert" data-decide-error>The decision was not recorded: {decideErr}</p>{/if}
+    </div>
+  </section>
+</div>
