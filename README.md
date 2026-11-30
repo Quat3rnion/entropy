@@ -35,6 +35,8 @@ directory. Entropy does not need an external database service.
 - Providers with encrypted inline credentials, presets and live model
   discovery.
 - Schedules that run cards or prompts, including schedules created by agents.
+- GitLab integration: browse and import issues and merge requests as cards,
+  link cards to items and report completion back to the forge.
 - Skills and MCP servers with skills.sh and MCP registry indexing, operator
   trust, real MCP connections and read-only tool classification.
 - Sandboxed Lua plugins with capability grants and lifecycle hooks.
@@ -44,6 +46,7 @@ directory. Entropy does not need an external database service.
 
 - `docs/plugin-api.md` - plugin SDK, events, grants and examples.
 - `docs/skills-and-mcp.md` - skills, MCP servers, registry indexing and trust.
+- `docs/git-and-gitlab.md` - GitLab issues, merge requests and card links.
 - `docs/memory.md` - linked memory, recall and dreaming.
 - `docs/agents-and-models.md` - agents, routes, permissions and skills.
 - `docs/providers.md` - credentials, presets and model discovery.

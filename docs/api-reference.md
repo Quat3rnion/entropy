@@ -116,6 +116,21 @@ See `docs/plugin-api.md` for the plugin SDK and payload shapes.
 | POST | `/api/extensions/:id/{install,enable,test}` | Trust, enable and test. |
 | DELETE | `/api/extensions/:id` | Remove. |
 
+## Git and GitLab
+
+See `docs/git-and-gitlab.md` for setup and the trust model.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET, PUT | `/api/projects/:id/forge` | Project forge settings; save verifies the token. |
+| GET | `/api/forge/whoami?project=` | Token identity. |
+| GET | `/api/forge/projects`, `/api/forge/issues`, `/api/forge/merge_requests`, `/api/forge/branches`, `/api/forge/comments` | Paged GitLab listings. |
+| POST | `/api/cards/:id/forge/link` | Link a card to an issue or merge request. |
+| POST | `/api/cards/:id/forge/import` | Create a card from an item and link it. |
+| GET | `/api/cards/:id/forge`, `/api/projects/:id/forge/links` | Links. |
+| DELETE | `/api/forge/links/:id` | Unlink. |
+| POST | `/api/projects/:id/forge/sync` | Refresh link states and post completion comments. |
+
 ## Skills, MCP servers and registry index
 
 See `docs/skills-and-mcp.md` for the trust model.
