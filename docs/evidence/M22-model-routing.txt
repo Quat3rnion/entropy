@@ -1,0 +1,20 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+warning: unused import: `json`
+  --> crates/harness/tests/m22_model_routing.rs:15:18
+   |
+15 | use serde_json::{json, Value};
+   |                  ^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `harness` (test "m22_model_routing") generated 1 warning (run `cargo fix --test "m22_model_routing" -p harness` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.13s
+     Running tests/m22_model_routing.rs (/arboretum/entropy-m22-target/debug/deps/m22_model_routing-d22a16e245587dfb)
+
+running 3 tests
+test route_resolution_falls_back_and_reports_exhaustion ... ok
+test agent_loop_uses_the_resolved_fallback ... ok
+test model_route_endpoints_work ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+

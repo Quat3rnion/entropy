@@ -35,6 +35,12 @@ pub struct ChatResponse {
     pub skills: Vec<String>,
     pub tool_calls: Vec<String>,
     pub actions: Vec<OrchestratorAction>,
+    /// Provider/model that produced `text`, when a model answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Controller-side failure, such as no configured model or a failed call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Prepare an operator message. The controller must authorize and apply any intents.
@@ -49,6 +55,8 @@ pub fn prepare(
         skills: Vec::new(),
         tool_calls: Vec::new(),
         actions: Vec::new(),
+        model: None,
+        error: None,
     };
 
     let command = input.trim_start();

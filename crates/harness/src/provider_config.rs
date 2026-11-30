@@ -20,6 +20,16 @@ pub enum ProviderKind {
     Local,
 }
 
+/// Wire protocol used for inference. OpenAI covers every OpenAI-compatible
+/// endpoint; Anthropic covers the Messages API and its compatible services.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderProtocol {
+    #[default]
+    OpenAI,
+    Anthropic,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AuthSource {
@@ -45,6 +55,9 @@ pub struct ProviderConfig {
     pub model: String,
     pub endpoint: Option<String>,
     pub auth: AuthSource,
+    /// Defaults to OpenAI-compatible when omitted by older clients.
+    #[serde(default)]
+    pub protocol: ProviderProtocol,
     pub enabled: bool,
 }
 
@@ -96,6 +109,11 @@ impl ProviderStore {
              );",
         )
         .map_err(|e| ProviderError::Io(e.to_string()))?;
+        // Older databases predate the protocol column. Keep them readable.
+        let _ = conn.execute(
+            "ALTER TABLE providers ADD COLUMN protocol TEXT NOT NULL DEFAULT 'openai'",
+            [],
+        );
         Ok(Self {
             conn: Mutex::new(conn),
             secrets: None,
@@ -147,11 +165,11 @@ impl ProviderStore {
         let auth =
             serde_json::to_string(&config.auth).map_err(|e| ProviderError::Io(e.to_string()))?;
         conn.execute(
-            "INSERT INTO providers (id, name, kind, model, endpoint, auth, enabled)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO providers (id, name, kind, model, endpoint, auth, protocol, enabled)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind,
                model=excluded.model, endpoint=excluded.endpoint, auth=excluded.auth,
-               enabled=excluded.enabled",
+               protocol=excluded.protocol, enabled=excluded.enabled",
             params![
                 config.id,
                 config.name,
@@ -162,6 +180,10 @@ impl ProviderStore {
                 config.model,
                 config.endpoint,
                 auth,
+                match config.protocol {
+                    ProviderProtocol::OpenAI => "openai",
+                    ProviderProtocol::Anthropic => "anthropic",
+                },
                 config.enabled as i64
             ],
         )
@@ -177,6 +199,18 @@ impl ProviderStore {
         endpoint: Option<&str>,
         auth: AuthSource,
     ) -> Result<ProviderConfig, ProviderError> {
+        self.create_with_protocol(name, kind, model, endpoint, auth, ProviderProtocol::OpenAI)
+    }
+
+    pub fn create_with_protocol(
+        &self,
+        name: &str,
+        kind: ProviderKind,
+        model: &str,
+        endpoint: Option<&str>,
+        auth: AuthSource,
+        protocol: ProviderProtocol,
+    ) -> Result<ProviderConfig, ProviderError> {
         self.upsert(&ProviderConfig {
             id: format!("prv-{}", Uuid::new_v4()),
             name: name.to_string(),
@@ -184,6 +218,7 @@ impl ProviderStore {
             model: model.to_string(),
             endpoint: endpoint.map(str::to_string),
             auth,
+            protocol,
             enabled: true,
         })
     }
@@ -191,13 +226,14 @@ impl ProviderStore {
     pub fn list(&self) -> Result<Vec<ProviderConfig>, ProviderError> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare("SELECT id, name, kind, model, endpoint, auth, enabled FROM providers ORDER BY name")
+            .prepare("SELECT id, name, kind, model, endpoint, auth, protocol, enabled FROM providers ORDER BY name")
             .map_err(|e| ProviderError::Io(e.to_string()))?;
         let rows = stmt
             .query_map([], |row| {
                 let kind: String = row.get(2)?;
                 let auth: String = row.get(5)?;
-                let enabled: i64 = row.get(6)?;
+                let protocol: String = row.get(6)?;
+                let enabled: i64 = row.get(7)?;
                 Ok(ProviderConfig {
                     id: row.get(0)?,
                     name: row.get(1)?,
@@ -209,6 +245,11 @@ impl ProviderStore {
                     model: row.get(3)?,
                     endpoint: row.get(4)?,
                     auth: serde_json::from_str(&auth).map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    protocol: if protocol == "anthropic" {
+                        ProviderProtocol::Anthropic
+                    } else {
+                        ProviderProtocol::OpenAI
+                    },
                     enabled: enabled != 0,
                 })
             })

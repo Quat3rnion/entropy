@@ -7,6 +7,7 @@
 use crate::agents::AgentDefinition;
 use crate::effect::{effect_key, EffectLedger, EffectStatus};
 use crate::lifecycle::{Lifecycle, TerminalKind};
+use crate::model_routing::{ModelRouteStore, ModelTarget};
 use crate::provider_config::{AuthStatus, ProviderKind, ProviderStore};
 use crate::sessions::{InjectionKind, SessionRegistry, SessionStatus};
 use crate::tool_permissions::{PermissionStore, ToolPermission};
@@ -244,6 +245,8 @@ pub struct RunOptions<'a> {
     pub providers: Option<&'a ProviderStore>,
     pub provider_id: Option<&'a str>,
     pub permissions: Option<&'a PermissionStore>,
+    pub routes: Option<&'a ModelRouteStore>,
+    pub route_key: Option<&'a str>,
 }
 
 impl Default for RunOptions<'_> {
@@ -260,6 +263,8 @@ impl Default for RunOptions<'_> {
             providers: None,
             provider_id: None,
             permissions: None,
+            routes: None,
+            route_key: None,
         }
     }
 }
@@ -313,8 +318,33 @@ impl AgentLoop {
         options: RunOptions<'a>,
     ) -> Result<Vec<Step>, AgentError> {
         let adapter = self.router.select(policy)?;
+        let mut selected_model: Option<ModelTarget> = None;
+        let mut effective_provider_id = options.provider_id.map(str::to_string);
+        if let (Some(routes), Some(key)) = (options.routes, options.route_key) {
+            let providers = options.providers.ok_or_else(|| {
+                AgentError::Tool("model route requires a provider store".to_string())
+            })?;
+            let target = routes
+                .resolve(key, |target| {
+                    providers
+                        .get(&target.provider_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|provider| {
+                            provider.enabled
+                                && matches!(
+                                    providers.auth_status(&target.provider_id),
+                                    Ok(crate::provider_config::AuthStatus::Present)
+                                        | Ok(crate::provider_config::AuthStatus::NotRequired)
+                                )
+                        })
+                })
+                .map_err(|err| AgentError::Tool(err.to_string()))?;
+            effective_provider_id = Some(target.provider_id.clone());
+            selected_model = Some(target);
+        }
         let mut selected_provider: Option<crate::provider_config::ProviderConfig> = None;
-        if let (Some(store), Some(id)) = (options.providers, options.provider_id) {
+        if let (Some(store), Some(id)) = (options.providers, effective_provider_id.as_deref()) {
             let provider = store
                 .get(id)
                 .map_err(|err| AgentError::Tool(err.to_string()))?
@@ -369,6 +399,17 @@ impl AgentLoop {
             .traces
             .and_then(|store| store.start(&agent_name, goal).ok());
         let trace_id = trace_session.as_ref().map(|trace| trace.id.clone());
+        if let Some(target) = &selected_model {
+            emit_trace(
+                options.traces,
+                &trace_id,
+                &attempt_id,
+                &agent_name,
+                "model.route",
+                &format!("{} {}", target.provider_id, target.model),
+                None,
+            );
+        }
         if let Some(provider) = &selected_provider {
             emit_trace(
                 options.traces,

@@ -1,0 +1,13 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.89s
+     Running tests/m23_real_chat.rs (/arboretum/entropy-m22-target/debug/deps/m23_real_chat-53285d337c9de5f3)
+
+running 5 tests
+test provider_protocol_persists ... ok
+test openai_and_anthropic_completions_parse_text_and_usage ... ok
+test chat_without_a_model_reports_an_error_instead_of_echoing ... ok
+test slash_commands_stay_deterministic_even_with_a_model_configured ... ok
+test chat_uses_the_model_records_usage_and_is_not_an_echo ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+

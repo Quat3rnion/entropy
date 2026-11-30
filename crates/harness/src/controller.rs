@@ -10,6 +10,7 @@ use crate::board::Board;
 use crate::boards::BoardRegistry;
 use crate::budget::{Budget, BudgetLedger};
 use crate::chat_attachments::AttachmentStore;
+use crate::chat_model::{self, ChatMessage};
 use crate::dispatch::{Decision, Dispatcher, WaitReason};
 use crate::effect::EffectLedger;
 use crate::extension_catalog::ExtensionManager;
@@ -18,11 +19,12 @@ use crate::journal::{Intent, Journal, RecoveryAction};
 use crate::knowledge::KnowledgeStore;
 use crate::lifecycle::{Lifecycle, RunState, TerminalKind};
 use crate::messaging::Messaging;
+use crate::model_routing::ModelRouteStore;
 use crate::notifications::{NotificationKind, NotificationStore};
 use crate::orchestrator::{self, OrchestratorAction};
 use crate::otlp::OtlpExporter;
 use crate::overrides::OverrideStore;
-use crate::provider_config::ProviderStore;
+use crate::provider_config::{AuthStatus, ProviderConfig, ProviderStore};
 use crate::scheduler::ScheduleStore;
 use crate::secret_store::SecretStore;
 use crate::sections::SectionStore;
@@ -31,7 +33,7 @@ use crate::tool_permissions::PermissionStore;
 use crate::tools::{ToolContext, ToolEgress, ToolRegistry};
 use crate::traces::TraceStore;
 use crate::types::{scratch_root, Revision};
-use crate::usage::UsageLedger;
+use crate::usage::{UsageLedger, UsageRecord};
 use crate::workspace::Workspace;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -70,6 +72,7 @@ pub struct Controller {
     pub schedules: Arc<ScheduleStore>,
     pub permissions: Arc<PermissionStore>,
     pub attachments: Arc<AttachmentStore>,
+    pub routes: Arc<ModelRouteStore>,
     pub otlp: Option<OtlpExporter>,
     pub dir: PathBuf,
 }
@@ -134,6 +137,9 @@ impl Controller {
                 PermissionStore::open(&dir.join("permissions.db")).map_err(|e| e.to_string())?,
             ),
             attachments: Arc::new(AttachmentStore::open(dir).map_err(|e| e.to_string())?),
+            routes: Arc::new(
+                ModelRouteStore::open(&dir.join("routes.db")).map_err(|e| e.to_string())?,
+            ),
             otlp: std::env::var("ENTROPY_OTLP_ENDPOINT")
                 .ok()
                 .map(|endpoint| {
@@ -232,13 +238,60 @@ impl Controller {
         })
     }
 
-    /// Prepare and apply operator chat intents for a project. Runtime data is
-    /// read from the controller; preparation never fabricates a result.
+    /// Pick the provider that should answer operator chat. An explicit
+    /// provider wins; otherwise the orchestrator and project model routes are
+    /// tried in order. A route's target model overrides the provider default.
+    fn chat_provider(
+        &self,
+        project_id: &str,
+        provider_id: Option<&str>,
+        route_key: Option<&str>,
+    ) -> Option<ProviderConfig> {
+        let usable = |provider: &ProviderConfig| -> bool {
+            provider.enabled
+                && matches!(
+                    self.providers.auth_status(&provider.id),
+                    Ok(AuthStatus::Present) | Ok(AuthStatus::NotRequired)
+                )
+        };
+        if let Some(id) = provider_id {
+            return self.providers.get(id).ok().flatten().filter(&usable);
+        }
+        let mut keys: Vec<String> = Vec::new();
+        if let Some(key) = route_key {
+            keys.push(key.to_string());
+        }
+        keys.push("orchestrator".to_string());
+        keys.push(project_id.to_string());
+        for key in keys {
+            let target = match self.routes.resolve(&key, |target| {
+                self.providers
+                    .get(&target.provider_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|provider| usable(&provider))
+            }) {
+                Ok(target) => target,
+                Err(_) => continue,
+            };
+            if let Ok(Some(mut provider)) = self.providers.get(&target.provider_id) {
+                provider.model = target.model;
+                return Some(provider);
+            }
+        }
+        None
+    }
+
+    /// Prepare and apply operator chat intents for a project. When a usable
+    /// model is configured, conversational turns are answered by the model;
+    /// slash commands keep their deterministic control response.
     pub fn chat(
         &self,
         project_id: &str,
         session_id: Option<&str>,
         input: &str,
+        provider_id: Option<&str>,
+        route_key: Option<&str>,
     ) -> Result<orchestrator::ChatResponse, String> {
         let mut skills: Vec<String> = self
             .extensions
@@ -257,9 +310,77 @@ impl Controller {
             .map(str::to_string)
             .collect::<Vec<_>>();
         let mut response = orchestrator::prepare(input, &skills, &tools);
+        let is_command = input.trim_start().starts_with('/');
+
+        let mut history: Vec<ChatMessage> = Vec::new();
+        if let Some(id) = session_id {
+            if let Ok(entries) = self.sessions.transcript(id) {
+                for entry in entries {
+                    match entry.role.as_str() {
+                        "assistant" => history.push(ChatMessage::assistant(entry.text)),
+                        "user" => history.push(ChatMessage::user(entry.text)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        history.push(ChatMessage::user(input));
 
         if let Some(id) = session_id {
             let _ = self.sessions.append(id, "user", input);
+        }
+
+        if !is_command {
+            match self.chat_provider(project_id, provider_id, route_key) {
+                Some(provider) => {
+                    let system = format!(
+                        "You are the Entropy orchestrator for software development and sysadmin work. Be concise and concrete. You can control the project with slash commands (/goal, /stop, /dispatch) and tools (@name {{json}}). Skills: {}. Tools: {}. Never invent project state; say plainly when information is missing.",
+                        skills.join(", "),
+                        tools.join(", ")
+                    );
+                    match self.providers.resolve_secret(&provider.id) {
+                        Ok(secret) => {
+                            let label = format!("{}:{}", provider.name, provider.model);
+                            match chat_model::complete(
+                                &provider,
+                                secret.as_deref(),
+                                &system,
+                                &history,
+                            ) {
+                                Ok(completion) => {
+                                    response.text = completion.text;
+                                    response.model = Some(label.clone());
+                                    let _ = self.usage.record(&UsageRecord {
+                                        id: format!("use-{}", Uuid::new_v4()),
+                                        session_id: session_id.unwrap_or("chat").to_string(),
+                                        attempt_id: format!("chat-{}", Uuid::new_v4()),
+                                        agent: "orchestrator".to_string(),
+                                        model: label,
+                                        sample: completion.sample,
+                                        recorded_at: chrono::Utc::now(),
+                                    });
+                                }
+                                Err(err) => {
+                                    response.error = Some(err.to_string());
+                                    response.text = format!("Model call failed: {err}");
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            response.error = Some(err.to_string());
+                            response.text = format!("Credential could not be resolved: {err}");
+                        }
+                    }
+                }
+                None => {
+                    let message = "No usable model is configured for chat. Add a provider and a model route with key \"orchestrator\" in Control Center.".to_string();
+                    response.error = Some(message.clone());
+                    response.text = message;
+                }
+            }
+        }
+
+        if let Some(id) = session_id {
             let _ = self.sessions.append(id, "assistant", &response.text);
         }
         for action in &response.actions {

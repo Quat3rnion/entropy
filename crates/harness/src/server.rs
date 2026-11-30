@@ -251,6 +251,32 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            ("GET", ["api", "model-routes"]) => {
+                let project = query_param(path, "project");
+                match self.controller.routes.list(project.as_deref()) {
+                    Ok(routes) => ok(json!(routes)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "model-routes"]) => {
+                let route: crate::model_routing::ModelRoute = match serde_json::from_str(body) {
+                    Ok(route) => route,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self.controller.routes.upsert(&route) {
+                    Ok(saved) => (201, serde_json::to_string(&saved).unwrap_or_default()),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("GET", ["api", "model-routes", key]) => match self.controller.routes.get(key) {
+                Ok(Some(route)) => ok(json!(route)),
+                Ok(None) => not_found(key),
+                Err(err) => bad(&err.to_string()),
+            },
+            ("DELETE", ["api", "model-routes", key]) => match self.controller.routes.delete(key) {
+                Ok(()) => ok(json!({"key": key, "deleted": true})),
+                Err(err) => bad(&err.to_string()),
+            },
             ("GET", ["api", "chat", "attachments"]) => {
                 let session = query_param(path, "session");
                 match self.controller.attachments.list(session.as_deref()) {
@@ -343,6 +369,8 @@ impl Api {
                     payload["project_id"].as_str().unwrap_or(""),
                     payload["session_id"].as_str(),
                     payload["input"].as_str().unwrap_or(""),
+                    payload["provider_id"].as_str(),
+                    payload["route_key"].as_str(),
                 ) {
                     Ok(response) => ok(json!(response)),
                     Err(err) => bad(&err),
@@ -413,12 +441,18 @@ impl Api {
                 } else {
                     crate::provider_config::ProviderKind::Hosted
                 };
-                match self.controller.providers.create(
+                let protocol = if payload["protocol"].as_str() == Some("anthropic") {
+                    crate::provider_config::ProviderProtocol::Anthropic
+                } else {
+                    crate::provider_config::ProviderProtocol::OpenAI
+                };
+                match self.controller.providers.create_with_protocol(
                     payload["name"].as_str().unwrap_or(""),
                     kind,
                     payload["model"].as_str().unwrap_or(""),
                     payload["endpoint"].as_str(),
                     auth,
+                    protocol,
                 ) {
                     Ok(provider) => (201, serde_json::to_string(&provider).unwrap_or_default()),
                     Err(err) => bad(&err.to_string()),
