@@ -1,0 +1,15 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 10.61s
+     Running tests/m32_registry_mcp.rs (/arboretum/entropy-plugin-target/debug/deps/m32_registry_mcp-4e4831aea413f23d)
+
+running 7 tests
+test http_mcp_transport_negotiates_and_lists_tools ... ok
+test mcp_market_is_listed_from_its_sitemap_and_detail_is_on_demand ... ok
+test readiness_slash_commands_and_permission_state_report_real_data ... ok
+test mcp_registry_is_indexed_and_imported_without_running_anything ... ok
+test skills_sh_sitemap_is_indexed_previewed_and_imported_untrusted ... ok
+test an_approved_skill_is_loaded_into_chat_only_when_named ... ok
+test stdio_mcp_requires_trust_then_connects_and_agents_call_only_read_only_tools ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.57s
+

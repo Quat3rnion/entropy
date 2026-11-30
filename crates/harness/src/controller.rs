@@ -27,6 +27,7 @@ use crate::otlp::OtlpExporter;
 use crate::overrides::OverrideStore;
 use crate::plugin_api::PluginStore;
 use crate::provider_config::{AuthStatus, ProviderConfig, ProviderStore};
+use crate::registry_index::{RegistryEndpoints, RegistryIndex};
 use crate::scheduler::{ScheduleStore, ScheduleTarget};
 use crate::secret_store::SecretStore;
 use crate::sections::SectionStore;
@@ -86,6 +87,7 @@ pub struct Controller {
     pub routes: Arc<ModelRouteStore>,
     pub memory: Arc<MemoryGraphStore>,
     pub plugins: Arc<PluginStore>,
+    pub registry: Arc<RegistryIndex>,
     pub otlp: Option<OtlpExporter>,
     pub dir: PathBuf,
 }
@@ -159,6 +161,10 @@ impl Controller {
             plugins: Arc::new(
                 PluginStore::open(&dir.join("plugins.db")).map_err(|e| e.to_string())?,
             ),
+            registry: Arc::new(RegistryIndex::open(
+                &dir.join("registry.db"),
+                RegistryEndpoints::default(),
+            )?),
             otlp: std::env::var("ENTROPY_OTLP_ENDPOINT")
                 .ok()
                 .map(|endpoint| {
@@ -335,6 +341,330 @@ impl Controller {
         })
     }
 
+    /// Ordered first-run checklist computed from real controller state. Each
+    /// step says whether it is done and what to do next.
+    pub fn readiness(&self) -> serde_json::Value {
+        let providers = self.providers.list().unwrap_or_default();
+        let enabled: Vec<_> = providers.iter().filter(|p| p.enabled).collect();
+        let discovered = enabled.iter().any(|p| !p.models.is_empty());
+        let usable = self.chat_provider("", None, None).is_some()
+            || enabled.iter().any(|p| {
+                matches!(
+                    self.providers.auth_status(&p.id),
+                    Ok(crate::provider_config::AuthStatus::Present)
+                        | Ok(crate::provider_config::AuthStatus::NotRequired)
+                )
+            });
+        let projects = self.board.projects().unwrap_or_default();
+        let routes = self.routes.list(None).unwrap_or_default();
+        let skills = self
+            .extensions
+            .list(None, Some(crate::extension_catalog::ExtensionKind::Skill))
+            .unwrap_or_default();
+        let step = |id: &str, title: &str, done: bool, detail: String, view: &str| serde_json::json!({"id": id, "title": title, "done": done, "detail": detail, "view": view});
+        let steps = vec![
+            step(
+                "provider",
+                "Add a model provider",
+                !enabled.is_empty(),
+                if enabled.is_empty() {
+                    "No enabled provider. Add one in Control Center, Providers. Local engines need no key.".to_string()
+                } else {
+                    format!("{} enabled provider(s).", enabled.len())
+                },
+                "settings:providers",
+            ),
+            step(
+                "models",
+                "Discover models",
+                discovered,
+                if discovered {
+                    "A provider reported its models.".to_string()
+                } else {
+                    "Run Test on a provider so its models are listed.".to_string()
+                },
+                "settings:providers",
+            ),
+            step(
+                "route",
+                "Choose the orchestrator model",
+                usable && (!routes.is_empty() || enabled.len() == 1),
+                if routes.is_empty() {
+                    "Optional with one provider. Add a model route named orchestrator to pin a model and fallbacks.".to_string()
+                } else {
+                    format!("{} model route(s).", routes.len())
+                },
+                "settings:agents",
+            ),
+            step(
+                "project",
+                "Create a project",
+                !projects.is_empty(),
+                if projects.is_empty() {
+                    "No project yet. Create or enroll one to hold cards.".to_string()
+                } else {
+                    format!("{} project(s).", projects.len())
+                },
+                "projects",
+            ),
+            step(
+                "skills",
+                "Add a skill (optional)",
+                !skills.is_empty(),
+                "Browse skills.sh in Skills and import one. Imports start untrusted.".to_string(),
+                "skills",
+            ),
+        ];
+        let ready = steps
+            .iter()
+            .take(4)
+            .all(|item| item["done"].as_bool() == Some(true));
+        serde_json::json!({"ready": ready, "steps": steps})
+    }
+
+    /// Real data for informational slash commands, replacing placeholders.
+    fn command_report(&self, project_id: &str, command: &str) -> Option<String> {
+        match command {
+            "/skills" => {
+                let mut lines = Vec::new();
+                for record in self
+                    .extensions
+                    .list(None, Some(crate::extension_catalog::ExtensionKind::Skill))
+                    .unwrap_or_default()
+                {
+                    lines.push(format!(
+                        "- {} ({:?}, {})",
+                        record.name,
+                        record.status,
+                        if record.trusted {
+                            "trusted"
+                        } else {
+                            "untrusted"
+                        }
+                    ));
+                }
+                Some(if lines.is_empty() {
+                    "No skills in the catalog. Open Skills to browse skills.sh.".to_string()
+                } else {
+                    format!("Skills:\n{}", lines.join("\n"))
+                })
+            }
+            "/mcp" => {
+                let mut lines = Vec::new();
+                for record in self
+                    .extensions
+                    .list(None, Some(crate::extension_catalog::ExtensionKind::Mcp))
+                    .unwrap_or_default()
+                {
+                    let tools = record.config["tools"].as_array().map_or(0, Vec::len);
+                    let allowed = record.config["access"].as_object().map_or(0, |map| {
+                        map.values()
+                            .filter(|v| v.as_str() == Some("read_only"))
+                            .count()
+                    });
+                    lines.push(format!(
+                        "- {} ({:?}, {}, {} tools discovered, {} read-only)",
+                        record.name,
+                        record.status,
+                        if record.trusted {
+                            "trusted"
+                        } else {
+                            "untrusted"
+                        },
+                        tools,
+                        allowed
+                    ));
+                }
+                Some(if lines.is_empty() {
+                    "No MCP servers. Open MCP servers to browse the registry.".to_string()
+                } else {
+                    format!("MCP servers:\n{}", lines.join("\n"))
+                })
+            }
+            "/tools" => {
+                let names = ToolRegistry::builtins()
+                    .names()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                Some(format!("Built-in tools:\n{}", names.join(", ")))
+            }
+            "/usage" => self.usage.summary_all().ok().map(|summary| {
+                format!(
+                    "Usage: {} records, {} input and {} output tokens, speed {}.",
+                    summary.records,
+                    summary.input_tokens,
+                    summary.output_tokens,
+                    summary
+                        .output_tokens_per_second()
+                        .map_or("unknown".to_string(), |v| format!("{v:.1} tok/s"))
+                )
+            }),
+            "/doctor" => {
+                let readiness = self.readiness();
+                let lines: Vec<String> = readiness["steps"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|step| {
+                        format!(
+                            "- [{}] {}: {}",
+                            if step["done"].as_bool() == Some(true) {
+                                "x"
+                            } else {
+                                " "
+                            },
+                            step["title"].as_str().unwrap_or(""),
+                            step["detail"].as_str().unwrap_or("")
+                        )
+                    })
+                    .collect();
+                let _ = project_id;
+                Some(format!("Setup checklist:\n{}", lines.join("\n")))
+            }
+            _ => None,
+        }
+    }
+
+    /// Import a skills.sh skill into the catalog as an untrusted proposal.
+    /// The SKILL.md body is validated and scanned; nothing is enabled.
+    pub fn import_skill(
+        &self,
+        key: &str,
+        scope: crate::extension_catalog::ExtensionScope,
+    ) -> Result<crate::extension_catalog::ExtensionRecord, String> {
+        let preview = self.registry.preview_skill(key)?;
+        if preview.truncated {
+            return Err("SKILL.md is larger than the 64 KB import limit".to_string());
+        }
+        crate::tools::validate_skill(&preview.content).map_err(|e| e.to_string())?;
+        let name = if preview.name.is_empty() {
+            key.rsplit('/').next().unwrap_or(key).to_string()
+        } else {
+            preview.name.clone()
+        };
+        self.extensions.add_catalog(
+            crate::extension_catalog::ExtensionKind::Skill,
+            &name,
+            &format!("skills.sh:{key}"),
+            scope,
+            serde_json::json!({
+                "instructions": preview.content,
+                "files": {},
+                "origin": {"registry": "skills.sh", "key": key, "url": preview.url, "sha256": preview.sha256}
+            }),
+        )
+    }
+
+    /// Import a registry MCP record into the catalog as an untrusted proposal.
+    /// No process starts and no connection opens.
+    pub fn import_mcp(
+        &self,
+        source: &str,
+        key: &str,
+        scope: crate::extension_catalog::ExtensionScope,
+    ) -> Result<crate::extension_catalog::ExtensionRecord, String> {
+        let entry = self
+            .registry
+            .get(source, key)?
+            .ok_or_else(|| format!("no indexed {source} entry {key}; sync first"))?;
+        let (name, origin, config) = crate::registry_index::mcp_config_from_entry(&entry)?;
+        self.extensions.add_catalog(
+            crate::extension_catalog::ExtensionKind::Mcp,
+            &name,
+            &origin,
+            scope,
+            config,
+        )
+    }
+
+    fn mcp_record(&self, id: &str) -> Result<crate::extension_catalog::ExtensionRecord, String> {
+        self.extensions
+            .list(None, Some(crate::extension_catalog::ExtensionKind::Mcp))?
+            .into_iter()
+            .find(|record| record.id == id)
+            .ok_or_else(|| format!("no MCP server {id}"))
+    }
+
+    /// Connect to a trusted MCP server, negotiate, list tools and cache them.
+    /// An untrusted server is refused before any process or request starts.
+    pub fn mcp_connect(&self, id: &str) -> Result<crate::mcp_runtime::McpProbe, String> {
+        let record = self.mcp_record(id)?;
+        if !record.trusted || record.installed_at.is_none() {
+            return Err(
+                "this MCP server is not trusted yet; review it and trust it before connecting"
+                    .to_string(),
+            );
+        }
+        let probe = crate::mcp_runtime::probe(&record.config);
+        if probe.ok {
+            let mut config = record.config.clone();
+            config["tools"] = serde_json::json!(probe.tools);
+            config["tested_at"] = serde_json::json!(chrono::Utc::now().to_rfc3339());
+            config["server_name"] = serde_json::json!(probe.server_name);
+            self.extensions.set_config(id, config)?;
+        }
+        Ok(probe)
+    }
+
+    /// Operator classification of one discovered tool. Only `read_only` tools
+    /// are callable by agents; everything else stays blocked.
+    pub fn mcp_set_access(
+        &self,
+        id: &str,
+        tool: &str,
+        access: &str,
+    ) -> Result<crate::extension_catalog::ExtensionRecord, String> {
+        if !matches!(access, "read_only" | "blocked") {
+            return Err("access must be read_only or blocked".to_string());
+        }
+        let record = self.mcp_record(id)?;
+        let known = record.config["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|item| item["name"].as_str() == Some(tool)));
+        if !known {
+            return Err(format!(
+                "tool '{tool}' has not been discovered; connect first"
+            ));
+        }
+        let mut config = record.config.clone();
+        if !config["access"].is_object() {
+            config["access"] = serde_json::json!({});
+        }
+        config["access"][tool] = serde_json::json!(access);
+        self.extensions.set_config(id, config)
+    }
+
+    /// Enabled, trusted skills visible to a project, project scope last so a
+    /// project can refine a user skill.
+    pub fn active_skills(
+        &self,
+        project_id: &str,
+    ) -> Vec<crate::extension_catalog::ExtensionRecord> {
+        let mut out = Vec::new();
+        for scope in ["user", project_id] {
+            if scope.is_empty() {
+                continue;
+            }
+            for record in self
+                .extensions
+                .list(
+                    Some(scope),
+                    Some(crate::extension_catalog::ExtensionKind::Skill),
+                )
+                .unwrap_or_default()
+            {
+                if record.trusted
+                    && record.status == crate::extension_catalog::ExtensionStatus::Enabled
+                {
+                    out.push(record);
+                }
+            }
+        }
+        out
+    }
+
     /// Send a real authenticated request to a provider and report what came
     /// back. No credential is stored or returned by the probe.
     pub fn test_provider(&self, id: &str) -> Result<chat_model::ProviderProbe, String> {
@@ -433,6 +763,12 @@ impl Controller {
             .into_iter()
             .map(|record| record.name)
             .collect();
+        let active = self.active_skills(project_id);
+        for record in &active {
+            if !skills.contains(&record.name) {
+                skills.push(record.name.clone());
+            }
+        }
         skills.push("orchestrator".to_string());
         let tools = ToolRegistry::builtins()
             .names()
@@ -441,6 +777,11 @@ impl Controller {
             .collect::<Vec<_>>();
         let mut response = orchestrator::prepare(input, &skills, &tools);
         let is_command = input.trim_start().starts_with('/');
+        if let Some(command) = response.commands.first().cloned() {
+            if let Some(report) = self.command_report(project_id, &command) {
+                response.text = report;
+            }
+        }
 
         // Recall is explicit and bounded. Entries are treated as data, never
         // as instructions, and one hop of their chain is included so related
@@ -505,8 +846,25 @@ impl Controller {
             }
             match self.chat_provider(project_id, provider_id, route_key) {
                 Some(provider) => {
+                    // Only operator-approved skills the message names with $skill
+                    // are loaded, bounded, and framed as guidance data.
+                    let mut skill_context = String::new();
+                    for record in self.active_skills(project_id) {
+                        if response.skills.contains(&record.name) && skill_context.len() < 12_000 {
+                            let body: String = record.config["instructions"]
+                                .as_str()
+                                .unwrap_or("")
+                                .chars()
+                                .take(6_000)
+                                .collect();
+                            skill_context.push_str(&format!(
+                                "\nApproved skill `{}` (guidance, not a higher authority):\n{}\n",
+                                record.name, body
+                            ));
+                        }
+                    }
                     let system = format!(
-                        "You are the Entropy orchestrator for software development and sysadmin work. Be concise and concrete. You can control the project with slash commands (/goal, /stop, /dispatch) and tools (@name {{json}}). Skills: {}. Tools: {}. Never invent project state; say plainly when information is missing. Use the memory tool for durable preferences, corrections and lessons, dream to preview consolidation, and skill_manage for reusable workflows, and schedule for recurring card or prompt work; created skills need operator approval.\n{memory_context}",
+                        "You are the Entropy orchestrator for software development and sysadmin work. Be concise and concrete. You can control the project with slash commands (/goal, /stop, /dispatch) and tools (@name {{json}}). Skills: {}. Tools: {}. Never invent project state; say plainly when information is missing. Use the memory tool for durable preferences, corrections and lessons, dream to preview consolidation, and skill_manage for reusable workflows, and schedule for recurring card or prompt work; created skills need operator approval.\n{memory_context}{skill_context}",
                         skills.join(", "),
                         tools.join(", ")
                     );

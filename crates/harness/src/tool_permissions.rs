@@ -115,6 +115,21 @@ impl PermissionStore {
         Ok(())
     }
 
+    /// True when an operator saved a policy. Without one, `get` reports the
+    /// built-in deny-all default, which a human must be able to tell apart.
+    pub fn saved(&self, agent: &str) -> Result<bool, String> {
+        let found: Option<i64> = self
+            .lock()?
+            .query_row(
+                "SELECT 1 FROM tool_permission_sets WHERE agent = ?1",
+                [agent],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        Ok(found.is_some())
+    }
+
     pub fn get(&self, agent: &str) -> Result<PermissionSet, String> {
         let policy_json: Option<String> = self
             .lock()?

@@ -464,6 +464,128 @@ impl Api {
                 Ok(None) => not_found(id),
                 Err(err) => bad(&err.to_string()),
             },
+            ("GET", ["api", "readiness"]) => ok(self.controller.readiness()),
+            ("GET", ["api", "permissions", agent, "saved"]) => {
+                match self.controller.permissions.saved(agent) {
+                    Ok(saved) => ok(json!({"agent": agent, "saved": saved})),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "skills"]) => match self
+                .controller
+                .extensions
+                .list(None, Some(crate::extension_catalog::ExtensionKind::Skill))
+            {
+                Ok(records) => ok(json!(records)),
+                Err(err) => bad(&err),
+            },
+            ("GET", ["api", "mcp"]) => match self
+                .controller
+                .extensions
+                .list(None, Some(crate::extension_catalog::ExtensionKind::Mcp))
+            {
+                Ok(records) => ok(json!(records)),
+                Err(err) => bad(&err),
+            },
+            ("POST", ["api", "mcp", id, "connect"]) => match self.controller.mcp_connect(id) {
+                Ok(probe) => ok(json!(probe)),
+                Err(err) => bad(&err),
+            },
+            ("PUT", ["api", "mcp", id, "access"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self.controller.mcp_set_access(
+                    id,
+                    payload["tool"].as_str().unwrap_or(""),
+                    payload["access"].as_str().unwrap_or(""),
+                ) {
+                    Ok(record) => ok(json!(record)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "registry", "stats"]) => match self.controller.registry.stats() {
+                Ok(stats) => ok(json!(stats)),
+                Err(err) => bad(&err),
+            },
+            ("GET", ["api", "registry", "search"]) => {
+                let limit = query_param(path, "limit")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(30);
+                let offset = query_param(path, "offset")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0);
+                match self.controller.registry.search(
+                    query_param(path, "q").as_deref().unwrap_or(""),
+                    query_param(path, "source").as_deref(),
+                    query_param(path, "kind").as_deref(),
+                    limit,
+                    offset,
+                ) {
+                    Ok(entries) => ok(json!(entries)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "registry", "sync"]) => {
+                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                let offset = payload["offset"].as_u64().unwrap_or(0) as usize;
+                let files = payload["files"].as_u64().unwrap_or(1) as usize;
+                let report = match payload["source"].as_str().unwrap_or("") {
+                    "skills.sh" => self.controller.registry.sync_skills(offset, files),
+                    "mcp-registry" => self.controller.registry.sync_mcp_registry(
+                        payload["search"].as_str(),
+                        payload["cursor"].as_str(),
+                        payload["limit"].as_u64().unwrap_or(50) as usize,
+                    ),
+                    "mcpmarket" => self.controller.registry.sync_mcp_market(offset, files),
+                    _ => return bad("source must be skills.sh, mcp-registry or mcpmarket"),
+                };
+                ok(json!(report))
+            }
+            ("GET", ["api", "registry", "skills", "preview"]) => {
+                match self
+                    .controller
+                    .registry
+                    .preview_skill(query_param(path, "key").as_deref().unwrap_or(""))
+                {
+                    Ok(preview) => ok(json!(preview)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "registry", "skills", "import"]) => {
+                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                let scope = parse_extension_scope(payload["scope"].as_str().unwrap_or("user"));
+                match self
+                    .controller
+                    .import_skill(payload["key"].as_str().unwrap_or(""), scope)
+                {
+                    Ok(record) => (201, serde_json::to_string(&record).unwrap_or_default()),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "registry", "mcp", "detail"]) => {
+                match self
+                    .controller
+                    .registry
+                    .mcp_market_detail(query_param(path, "key").as_deref().unwrap_or(""))
+                {
+                    Ok(entry) => ok(json!(entry)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "registry", "mcp", "import"]) => {
+                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                let scope = parse_extension_scope(payload["scope"].as_str().unwrap_or("user"));
+                match self.controller.import_mcp(
+                    payload["source"].as_str().unwrap_or(""),
+                    payload["key"].as_str().unwrap_or(""),
+                    scope,
+                ) {
+                    Ok(record) => (201, serde_json::to_string(&record).unwrap_or_default()),
+                    Err(err) => bad(&err),
+                }
+            }
             ("GET", ["api", "plugins"]) => match self.controller.plugins.list() {
                 Ok(records) => ok(json!(records)),
                 Err(err) => bad(&err.to_string()),
