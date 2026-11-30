@@ -33,7 +33,44 @@ const cc = async (t, name) => { await t.open({view: 'settings'}); await t.page.l
 const PANELS = ['Health', 'Security', 'Authentication', 'Schedules', 'Notifications', "This tab's action log", 'Project location', 'Publication policy', 'Agents', 'Tool permissions', 'Providers', 'Usage', 'Runtime', 'Display'];
 const VP = ['desktop', 'tablet', 'mobile'];
 
+// M7.16 layout audit. Fails when a control, chip or field sticks out of the card, note or panel that holds it; when a box that is not meant to scroll sideways
+// scrolls sideways (a stray scrollbar); when badges in one row differ in height or vertical centre; or when the Get started steps do not share one column.
+const layoutAudit = () => {
+  const out = [], vis = e => { const r = e.getBoundingClientRect(), cs = getComputedStyle(e); return r.width > 2 && r.height > 2 && cs.visibility !== 'hidden' && cs.display !== 'none' && !e.closest('[hidden], .sr, dialog:not([open])'); };
+  const nm = e => `${e.tagName.toLowerCase()}.${String(e.className).trim().split(/\s+/).slice(0, 2).join('.')}[${(e.getAttribute('aria-label') || e.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 24)}]`;
+  for (const e of document.querySelectorAll('.btn, .badge, .seg, input, select, textarea, .combo')) {
+    if (!vis(e)) continue; const box = e.parentElement?.closest('.gs, .item-card, .note, .panel, .tool-row, .k-card, .dialog'); if (!box) continue;
+    const a = e.getBoundingClientRect(), b = box.getBoundingClientRect(); if (a.right <= b.right + 0.5 && a.left >= b.left - 0.5) continue;
+    let sc = false; for (let p = e.parentElement; p && p !== box; p = p.parentElement) if (/(auto|scroll|hidden)/.test(getComputedStyle(p).overflowX)) sc = true; if (!sc) out.push(`${nm(e)} sticks out of ${nm(box)}`);
+  }
+  const ALLOW = '.seg.scroll, .kanban, .table-wrap, .jobs .chips, pre, .c-strip, .md table, .mem-scroll, .graph-box, .pk-crumbs, .tree, textarea, input, select, .nav';
+  for (const e of document.querySelectorAll('main *, .rail *, dialog *, .drawer *')) { if (!vis(e) || e.matches(ALLOW)) continue; if (/(auto|scroll)/.test(getComputedStyle(e).overflowX) && e.scrollWidth > e.clientWidth + 1) out.push(`${nm(e)} scrolls sideways by ${e.scrollWidth - e.clientWidth}px`); }
+  for (const e of document.querySelectorAll('.seg.scroll:not(.nav)')) if (vis(e) && e.scrollWidth > e.clientWidth && e.scrollWidth - e.clientWidth <= 14) out.push(`${nm(e)} scrolls for only ${e.scrollWidth - e.clientWidth}px`);
+  for (const row of document.querySelectorAll('.badges, .between, .cluster, .k-meta')) {
+    if (!vis(row)) continue; const bs = [...row.children].filter(vis).filter(k => k.matches('.badge, .pill, .prio')); if (bs.length < 2) continue; const a = bs[0].getBoundingClientRect();
+    for (const x of bs.slice(1)) { const b = x.getBoundingClientRect(); if (Math.abs(a.top - b.top) > a.height) continue; if (Math.abs(a.height - b.height) > 2 || Math.abs((a.top + a.bottom) / 2 - (b.top + b.bottom) / 2) > 1.5) out.push(`${nm(bs[0])} and ${nm(x)} are not on one baseline`); }
+  }
+  for (const gs of document.querySelectorAll('.gs')) { const steps = [...gs.querySelectorAll('[data-ready-step] > .gs-t')].filter(vis).map(e => Math.round(e.getBoundingClientRect().left)); if (new Set(steps).size > 1) out.push('Get started step titles start at ' + [...new Set(steps)].join(', ')); }
+  return [...new Set(out)];
+};
+const layoutOk = async (t, where) => { const r = await t.page.evaluate(layoutAudit); assert.deepEqual(r, [], `${where}: layout defects`); };
+const READY = {ready: false, steps: [{id: 'provider', title: 'Add a model provider', done: true, detail: 'x', view: 'settings:providers'}, {id: 'models', title: 'Discover models', done: false, detail: 'Run Test on a provider.', view: 'settings:providers'}, {id: 'agent', title: 'Choose the orchestrator model', done: false, detail: 'x', view: 'settings:agents'}, {id: 'project', title: 'Create a project', done: true, detail: 'x', view: 'projects'}, {id: 'skills', title: 'Add a skill (optional)', done: true, detail: 'x', view: 'skills'}]};
+
 module.exports = suite('alignment', [
+  {name: 'layout: on every page and Control Center panel no control sticks out of its card, no box scrolls sideways by accident, badges in a row share a baseline, and the Get started steps share one column', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    await t.page.route(/\/api\/readiness$/, r => json(r, READY)); await t.page.addInitScript(() => localStorage.removeItem('entropy.readiness.dismissed')); await t.open(); if (t.vp.width <= 760) { await t.page.getByRole('button', {name: 'Open navigation'}).click(); await t.page.waitForTimeout(350); await layoutOk(t, 'rail'); await t.page.keyboard.press('Escape'); }
+    for (const v of ['board', 'chat', 'queue', 'activity', 'files', 'knowledge', 'memory', 'skills', 'mcp', 'plugins', 'sessions']) { await t.page.locator('#view-' + v).click(); await t.page.waitForTimeout(450); await layoutOk(t, v); await noOverflow(t); }
+    await t.page.locator('#view-memory').click(); await t.page.locator('#mp-dreams').click(); await t.page.waitForTimeout(350); await layoutOk(t, 'memory/dreams');
+    for (const [v, id] of [['skills', '#sk-browse'], ['mcp', '#mc-browse']]) { await t.page.locator('#view-' + v).click(); await t.page.waitForTimeout(300); await t.page.locator(id).click(); await t.page.waitForTimeout(400); await layoutOk(t, v + '/browse'); }
+    await t.page.locator('#view-settings').click(); for (const p of PANELS) { await t.page.locator('.cc-nav').getByRole('button', {name: new RegExp('^' + p + '( \\d+)?$')}).click(); await t.page.waitForTimeout(300); await layoutOk(t, 'settings/' + p); }
+    await t.shot(`al-layout-${t.vpName}.png`);
+  }},
+  {name: 'layout: panel headers share one minimum height, so headers with and without a button line up; item cards space their children by one gap token', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    await t.open({view: 'plugins'}); await t.page.waitForTimeout(400); const m = await t.page.evaluate(() => { const root = getComputedStyle(document.documentElement), heads = [...document.querySelectorAll('main .panel > header')].filter(h => h.offsetParent).map(h => Math.round(h.getBoundingClientRect().height));
+      const probe = document.createElement('div'); probe.className = 'item-card'; probe.innerHTML = '<p>a</p><p>b</p>'; document.querySelector('main').append(probe); const gap = getComputedStyle(probe.children[1]).marginTop; probe.remove();
+      return {heads, want: parseFloat(root.getPropertyValue('--ctl')) + 17, gap, tok: root.getPropertyValue('--gap-in').trim()}; });
+    assert.ok(m.heads.length >= 2, 'fewer than two panel headers'); for (const h of m.heads) assert.ok(h >= m.want - 1, `a panel header is ${h}px, below the ${m.want}px minimum: ${m.heads}`); assert.equal(m.gap, '8px'); assert.ok(['8px', 'var(--s-2)'].includes(m.tok), m.tok);
+  }},
   {name: 'alignment: control heights come from one token set per breakpoint: 34/28/32 on desktop and tablet, 40/34/40 at 360px, for buttons, fields, selects, header combos and segmented buttons', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await t.open(); const m = await t.page.evaluate(() => { const h = sel => { const e = document.querySelector(sel); return e ? Math.round(e.getBoundingClientRect().height) : null; }; const root = getComputedStyle(document.documentElement);
       return {ctl: root.getPropertyValue('--ctl').trim(), sm: root.getPropertyValue('--ctl-sm').trim(), bar: root.getPropertyValue('--ctl-bar').trim(), dense: root.getPropertyValue('--ctl-dense').trim(), combo: h('.topbar .combo-box input'), picker: h('.picker select'), btn: h('.rail .btn:not(.small):not(.ghost)'), small: h('.rail .btn.small:not(.ghost)'), seg: h('.seg > button')}; });

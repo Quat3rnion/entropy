@@ -28,7 +28,7 @@
   </div>
   <span class="grow"></span>
   <span class="conn hide-s" data-tone={conn.tone} title={ui.health?.error ? ui.health.error : 'Measured by this browser: GET /api/health'}>
-    <span class="shape" aria-hidden="true"></span><span>{conn.text}</span>{#if ui.health?.ms != null && !ui.health.error}<span class="faint num hide-s">{ui.health.ms} ms</span>{/if}
+    <span class="shape" aria-hidden="true"></span><span class="conn-t">{conn.text}</span>{#if ui.health?.ms != null && !ui.health.error}<span class="faint num hide-s">{ui.health.ms} ms</span>{/if}
   </span>
   <div class="seg hide-s" role="group" aria-label="Theme">
     <button aria-pressed={ui.theme === 'dark'} onclick={() => (ui.theme = 'dark')}>Dark</button>
