@@ -5,7 +5,8 @@
 - `docs/plan.md` is the agreed milestone plan; `docs/product-scope.md` fixes the domain (development and sysadmin work).
 - `README.md` is still the GitLab starter template and still says `entrpoy`; the project is `Entropy`. Trust `Cargo.toml`, `web/package.json`, `scripts/` and the docs over the README.
 - Research and direction: `docs/harness-gap-review.md`, `docs/kanban-workflow.md`, `docs/ui-research.md`, `docs/commands-and-extensions-research.md`, `docs/visual-direction.md`.
-- GitLab project is `quaternion/Entropy`. The API often times out; if an issue cannot be created, say so on the kanban card instead of retrying repeatedly.
+- GitLab remote is `git@git.lumina.software:Quaternion/entropy.git` (project `Quaternion/entropy`). The API often times out; if an issue cannot be created, say so on the kanban card instead of retrying repeatedly.
+- Commit and push every completed task before moving on. Subagents must leave their work unstaged and report it; the parent commits it after verification. Generated `web/dist` output is tracked here, so refresh it when the web build changes.
 
 ## Layout
 
