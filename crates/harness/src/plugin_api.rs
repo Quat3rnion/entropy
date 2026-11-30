@@ -550,16 +550,17 @@ impl PluginStore {
                     .map_err(|e| PluginError::Runtime(e.to_string()))?;
             }
         }
-        let handlers: Rc<RefCell<Vec<(String, RegistryKey)>>> = Rc::new(RefCell::new(Vec::new()));
+        let handlers: Rc<RefCell<Vec<(String, RegistryKey, bool)>>> =
+            Rc::new(RefCell::new(Vec::new()));
         let registrations: Rc<RefCell<Vec<PluginRegistration>>> = Rc::new(RefCell::new(Vec::new()));
         let logs: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let sdk = lua
             .create_table()
             .map_err(|e| PluginError::Runtime(e.to_string()))?;
 
-        let sink = handlers.clone();
-        let on = lua
-            .create_function(move |lua, args: LuaValue| {
+        let make_registrar = |control: bool| {
+            let sink = handlers.clone();
+            lua.create_function(move |lua, args: LuaValue| {
                 let table = match args {
                     LuaValue::Table(table) => table,
                     _ => return Ok(()),
@@ -567,13 +568,15 @@ impl PluginStore {
                 let name: String = table.get("event").unwrap_or_default();
                 let function: Function = table.get("handler")?;
                 let value = lua.create_registry_value(function)?;
-                sink.borrow_mut().push((name, value));
+                sink.borrow_mut().push((name, value, control));
                 Ok(())
             })
+        };
+        let on = make_registrar(false).map_err(|e| PluginError::Runtime(e.to_string()))?;
+        let before = make_registrar(true).map_err(|e| PluginError::Runtime(e.to_string()))?;
+        sdk.set("on", on)
             .map_err(|e| PluginError::Runtime(e.to_string()))?;
-        sdk.set("on", on.clone())
-            .map_err(|e| PluginError::Runtime(e.to_string()))?;
-        sdk.set("before", on)
+        sdk.set("before", before)
             .map_err(|e| PluginError::Runtime(e.to_string()))?;
 
         let reg = registrations.clone();
@@ -688,8 +691,8 @@ impl PluginStore {
         let payload_value = lua
             .to_value(&payload)
             .map_err(|e| PluginError::Runtime(e.to_string()))?;
-        for (name, reference) in handlers.borrow().iter() {
-            if name != event {
+        for (name, reference, registered_control) in handlers.borrow().iter() {
+            if name != event || *registered_control != control {
                 continue;
             }
             let function: Function = lua
@@ -751,7 +754,7 @@ impl PluginStore {
         );
         // Lua 5.5 has no manual GC step here; dropping the registry values and
         // Lua state releases the plugin for this invocation.
-        for (_, reference) in handlers.borrow_mut().drain(..) {
+        for (_, reference, _) in handlers.borrow_mut().drain(..) {
             let _ = lua.remove_registry_value(reference);
         }
         Ok(result)
