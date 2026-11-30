@@ -165,6 +165,16 @@ impl ExtensionManager {
         })
     }
 
+    /// Replace an extension's configuration after validation. Used by the
+    /// skill_manage tool; it never changes trust or enabled status.
+    pub fn set_config(&self, id: &str, config: Value) -> Result<ExtensionRecord, String> {
+        self.update(id, |record| {
+            record.config = config;
+            check_config(record).map_err(|error| error.to_string())?;
+            Ok(())
+        })
+    }
+
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<ExtensionRecord, String> {
         self.update(id, |record| {
             if !record.trusted || record.installed_at.is_none() {

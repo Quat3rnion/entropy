@@ -812,6 +812,12 @@ fn bugfix(dir: &PathBuf, adapter: &str, offline: bool) -> Result<(), String> {
         workspace: workspace.clone(),
         card_id: card.id.clone(),
         owner: "cli-worker".to_string(),
+        services: harness::tools::ToolServices {
+            memory: Some(controller.memory.clone()),
+            extensions: Some(controller.extensions.clone()),
+            agent: Some("cli-worker".to_string()),
+            project: Some(card.project_id.clone()),
+        },
         board: Some(controller.board.clone()),
         journal: Some(journal.clone()),
     };

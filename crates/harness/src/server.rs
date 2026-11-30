@@ -266,6 +266,38 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
+            ("GET", ["api", "memory", "dreams"]) => {
+                let limit = query_param(path, "limit")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(20);
+                match self.controller.memory.dreams(limit) {
+                    Ok(runs) => ok(json!(runs)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "memory", "dreams", id, "restore"]) => {
+                let runs = match self.controller.memory.dreams(0) {
+                    Ok(runs) => runs,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let Some(run) = runs.into_iter().find(|run| run.id == *id) else {
+                    return not_found(id);
+                };
+                if !run.applied {
+                    return bad("dream run was only a preview");
+                }
+                for entry in &run.preimages {
+                    let _ = self.controller.memory.upsert(entry);
+                }
+                for created in &run.created {
+                    let _ = self.controller.memory.retract(created);
+                }
+                ok(json!({
+                    "id": id,
+                    "restored": run.preimages.len(),
+                    "retracted": run.created.len()
+                }))
+            }
             ("GET", ["api", "memory", "stats"]) => match self.controller.memory.stats() {
                 Ok(stats) => ok(json!(stats)),
                 Err(err) => bad(&err.to_string()),

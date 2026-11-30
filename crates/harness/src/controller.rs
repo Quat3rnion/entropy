@@ -490,6 +490,12 @@ impl Controller {
                         workspace: Arc::new(workspace),
                         card_id: session_id.unwrap_or("chat").to_string(),
                         owner: "orchestrator".to_string(),
+                        services: crate::tools::ToolServices {
+                            memory: Some(self.memory.clone()),
+                            extensions: Some(self.extensions.clone()),
+                            agent: Some("orchestrator".to_string()),
+                            project: Some(project_id.to_string()),
+                        },
                         board: Some(self.board.clone()),
                         journal: Some(Arc::new(
                             Journal::open(&self.dir.join("journal.db")).unwrap_or_else(|_| {

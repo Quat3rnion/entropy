@@ -17,6 +17,7 @@ fn context(repo: &DisposableRepo) -> ToolContext {
         workspace: Arc::new(harness::workspace::Workspace::new(repo.root.clone())),
         card_id: "card-1".to_string(),
         owner: "A".to_string(),
+        services: Default::default(),
         board: Some(Arc::new(Board::open_in_memory().unwrap())),
         journal: Some(Arc::new(Journal::open_in_memory().unwrap())),
     }

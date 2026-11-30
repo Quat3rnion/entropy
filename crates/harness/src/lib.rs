@@ -20,6 +20,7 @@ pub mod controller;
 pub mod delegation;
 pub mod discord;
 pub mod dispatch;
+pub mod dream;
 pub mod effect;
 pub mod execution;
 pub mod extension_catalog;

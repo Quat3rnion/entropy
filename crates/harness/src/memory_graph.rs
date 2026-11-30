@@ -153,6 +153,50 @@ pub struct MemoryExplanation {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum DreamAction {
+    Link {
+        from: String,
+        to: String,
+        kind: LinkKind,
+    },
+    Consolidate {
+        sources: Vec<String>,
+        title: String,
+        body: String,
+    },
+    Supersede {
+        old: Vec<String>,
+        by: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DreamProposal {
+    pub id: String,
+    pub action: DreamAction,
+    pub score: f64,
+    pub reason: String,
+    pub sources: Vec<String>,
+}
+
+/// Audit record for one bounded consolidation pass. Preimages preserve the
+/// exact entries that an applied pass changed, so an operator can restore them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DreamRun {
+    pub id: String,
+    pub scope: MemoryScope,
+    pub phase: String,
+    pub sources: Vec<String>,
+    pub created: Vec<String>,
+    pub proposals: Vec<DreamProposal>,
+    pub preimages: Vec<MemoryEntry>,
+    pub applied: bool,
+    pub summary: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryStats {
     pub total: usize,
     pub active: usize,
@@ -216,7 +260,13 @@ impl MemoryGraphStore {
                  PRIMARY KEY (from_id, to_id, kind)
              );
              CREATE INDEX IF NOT EXISTS memory_links_from ON memory_links (from_id);
-             CREATE INDEX IF NOT EXISTS memory_links_to ON memory_links (to_id);",
+             CREATE INDEX IF NOT EXISTS memory_links_to ON memory_links (to_id);
+             CREATE TABLE IF NOT EXISTS dream_runs (
+                 id TEXT PRIMARY KEY, scope TEXT NOT NULL, phase TEXT NOT NULL,
+                 sources TEXT NOT NULL, created TEXT NOT NULL, proposals TEXT NOT NULL,
+                 preimages TEXT NOT NULL, applied INTEGER NOT NULL,
+                 summary TEXT NOT NULL, created_at TEXT NOT NULL
+             );",
         )
         .map_err(|e| MemoryError::Io(e.to_string()))?;
         Ok(Self {
@@ -793,6 +843,71 @@ impl MemoryGraphStore {
             outgoing: self.links(id, LinkDirection::Outgoing)?,
             supersession,
         })
+    }
+
+    pub fn record_dream(&self, run: &DreamRun) -> Result<(), MemoryError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO dream_runs (id, scope, phase, sources, created, proposals, preimages, applied, summary, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                run.id,
+                serde_json::to_string(&run.scope).map_err(|e| MemoryError::Io(e.to_string()))?,
+                run.phase,
+                serde_json::to_string(&run.sources).map_err(|e| MemoryError::Io(e.to_string()))?,
+                serde_json::to_string(&run.created).map_err(|e| MemoryError::Io(e.to_string()))?,
+                serde_json::to_string(&run.proposals).map_err(|e| MemoryError::Io(e.to_string()))?,
+                serde_json::to_string(&run.preimages).map_err(|e| MemoryError::Io(e.to_string()))?,
+                run.applied as i64,
+                run.summary,
+                run.created_at.to_rfc3339()
+            ],
+        )
+        .map_err(|e| MemoryError::Io(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn dreams(&self, limit: usize) -> Result<Vec<DreamRun>, MemoryError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT id, scope, phase, sources, created, proposals, preimages, applied, summary, created_at FROM dream_runs ORDER BY created_at DESC")
+            .map_err(|e| MemoryError::Io(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let scope: String = row.get(1)?;
+                let sources: String = row.get(3)?;
+                let created: String = row.get(4)?;
+                let proposals: String = row.get(5)?;
+                let preimages: String = row.get(6)?;
+                let applied: i64 = row.get(7)?;
+                let at: String = row.get(9)?;
+                Ok(DreamRun {
+                    id: row.get(0)?,
+                    scope: serde_json::from_str(&scope)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    phase: row.get(2)?,
+                    sources: serde_json::from_str(&sources)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    created: serde_json::from_str(&created)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    proposals: serde_json::from_str(&proposals)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    preimages: serde_json::from_str(&preimages)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    applied: applied != 0,
+                    summary: row.get(8)?,
+                    created_at: at.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                })
+            })
+            .map_err(|e| MemoryError::Io(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| MemoryError::Io(e.to_string()))?);
+            if limit > 0 && out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     pub fn stats(&self) -> Result<MemoryStats, MemoryError> {

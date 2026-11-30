@@ -78,6 +78,7 @@ impl Fixture {
             workspace: Arc::new(Workspace::new(repo.root.clone())),
             card_id: card.id,
             owner: "worker-a".into(),
+            services: Default::default(),
             board: Some(board),
             journal: None,
         };

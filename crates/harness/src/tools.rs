@@ -4,9 +4,14 @@
 use crate::attribution::AttributionError;
 use crate::board::Board;
 use crate::execution::{Isolation, ManagedProcess};
+use crate::extension_catalog::{ExtensionKind, ExtensionManager, ExtensionScope};
 use crate::journal::Journal;
+use crate::memory_graph::{
+    MemoryEntry, MemoryEvidence, MemoryGraphStore, MemoryKind, MemoryScope, MemoryStatus,
+};
 use crate::types::Revision;
 use crate::workspace::Workspace;
+use chrono::Utc;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fmt;
@@ -42,11 +47,22 @@ pub struct ToolResult {
     pub revision: Option<Revision>,
 }
 
+/// Optional controller services available to knowledge tools. The tools fail
+/// explicitly when a service is missing; they never fabricate a result.
+#[derive(Default)]
+pub struct ToolServices {
+    pub memory: Option<Arc<MemoryGraphStore>>,
+    pub extensions: Option<Arc<ExtensionManager>>,
+    pub agent: Option<String>,
+    pub project: Option<String>,
+}
+
 pub struct ToolContext {
     pub root: PathBuf,
     pub workspace: Arc<Workspace>,
     pub card_id: String,
     pub owner: String,
+    pub services: ToolServices,
     pub board: Option<Arc<Board>>,
     pub journal: Option<Arc<Journal>>,
 }
@@ -86,6 +102,11 @@ pub enum Builtin {
     BoardInspect,
     SessionRecover,
     AgentMessage,
+    Memory,
+    Dream,
+    SkillManage,
+    SkillsList,
+    SkillView,
 }
 
 impl Builtin {
@@ -106,6 +127,11 @@ impl Builtin {
             Self::BoardInspect => "board_inspect",
             Self::SessionRecover => "session_recover",
             Self::AgentMessage => "agent_message",
+            Self::Memory => "memory",
+            Self::Dream => "dream",
+            Self::SkillManage => "skill_manage",
+            Self::SkillsList => "skills_list",
+            Self::SkillView => "skill_view",
         }
     }
 
@@ -126,6 +152,11 @@ impl Builtin {
             Self::BoardInspect,
             Self::SessionRecover,
             Self::AgentMessage,
+            Self::Memory,
+            Self::Dream,
+            Self::SkillManage,
+            Self::SkillsList,
+            Self::SkillView,
         ]
     }
 
@@ -371,8 +402,412 @@ impl Builtin {
                     revision: None,
                 })
             }
+            Self::Memory => call_memory(args, ctx),
+            Self::Dream => call_dream(args, ctx),
+            Self::SkillManage => call_skill_manage(args, ctx),
+            Self::SkillsList => call_skills_list(ctx),
+            Self::SkillView => call_skill_view(args, ctx),
         }
     }
+}
+
+fn knowledge_scope(ctx: &ToolContext, target: &str) -> Result<MemoryScope, ToolError> {
+    match target {
+        "user" => Ok(MemoryScope::Global),
+        "memory" | "project" => match &ctx.services.project {
+            Some(id) => Ok(MemoryScope::Project { id: id.clone() }),
+            None => match &ctx.services.agent {
+                Some(id) => Ok(MemoryScope::Agent { id: id.clone() }),
+                None => Ok(MemoryScope::Global),
+            },
+        },
+        "agent" => ctx
+            .services
+            .agent
+            .as_ref()
+            .map(|id| MemoryScope::Agent { id: id.clone() })
+            .ok_or_else(|| ToolError::Workspace("no agent scope".to_string())),
+        "session" => Ok(MemoryScope::Session {
+            id: ctx.card_id.clone(),
+        }),
+        other => Err(ToolError::BadArguments(format!(
+            "unknown memory target '{other}'"
+        ))),
+    }
+}
+
+/// Reject invisible Unicode and control characters that could carry hidden
+/// instructions. This is a guard, not a general-purpose injection detector.
+fn scan_content(text: &str) -> Result<(), ToolError> {
+    if text.chars().any(|ch| {
+        ch.is_control() && !matches!(ch, '\n' | '\t')
+            || matches!(ch as u32, 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFEFF)
+    }) {
+        return Err(ToolError::BadArguments(
+            "content contains invisible or control characters".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn call_memory(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+    let store = ctx
+        .services
+        .memory
+        .as_ref()
+        .ok_or_else(|| ToolError::Workspace("no memory store".to_string()))?;
+    let target = string_arg(args, "target")?;
+    let scope = knowledge_scope(ctx, target)?;
+    let operations = args
+        .get("operations")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ToolError::BadArguments("missing operations array".to_string()))?;
+    if operations.len() > 32 {
+        return Err(ToolError::BadArguments(
+            "at most 32 operations per call".to_string(),
+        ));
+    }
+    let mut added = Vec::new();
+    let mut patched = Vec::new();
+    let mut removed = Vec::new();
+    for operation in operations {
+        let action = string_arg(operation, "action")?;
+        match action {
+            "add" => {
+                let content = string_arg(operation, "content")?;
+                scan_content(content)?;
+                let title = operation["title"].as_str().unwrap_or(content);
+                let title = title.lines().next().unwrap_or(title);
+                let kind: MemoryKind =
+                    serde_json::from_value(json!(operation["kind"].as_str().unwrap_or("fact")))
+                        .map_err(|e| ToolError::BadArguments(e.to_string()))?;
+                let mut tags: Vec<String> =
+                    serde_json::from_value(operation.get("tags").cloned().unwrap_or(json!([])))
+                        .map_err(|e| ToolError::BadArguments(e.to_string()))?;
+                tags.truncate(16);
+                let now = Utc::now();
+                let mut entry = MemoryEntry {
+                    id: String::new(),
+                    title: title.chars().take(60).collect(),
+                    body: content.to_string(),
+                    kind,
+                    scope: scope.clone(),
+                    tags,
+                    source: format!("agent:{}/session:{}", ctx.owner, ctx.card_id),
+                    evidence: vec![MemoryEvidence {
+                        quote: content.to_string(),
+                        source: format!("tool:memory:{}", ctx.card_id),
+                    }],
+                    salience: operation["salience"].as_f64().unwrap_or(0.7),
+                    confidence: operation["confidence"].as_f64().unwrap_or(0.7),
+                    status: MemoryStatus::Active,
+                    superseded_by: None,
+                    pinned: false,
+                    access_count: 0,
+                    created_at: now,
+                    updated_at: now,
+                    last_accessed: None,
+                };
+                let saved = store
+                    .upsert(&entry)
+                    .map_err(|e| ToolError::Workspace(e.to_string()))?;
+                entry.id = saved.id.clone();
+                added.push(saved.id);
+            }
+            "patch" | "remove" => {
+                let old = string_arg(operation, "old_text")?;
+                let filter = crate::memory_graph::MemoryFilter {
+                    scope: Some(scope.clone()),
+                    include_inactive: false,
+                    limit: 0,
+                    ..Default::default()
+                };
+                let matches: Vec<MemoryEntry> = store
+                    .list(&filter)
+                    .map_err(|e| ToolError::Workspace(e.to_string()))?
+                    .into_iter()
+                    .filter(|entry| entry.body.contains(old))
+                    .collect();
+                if matches.len() != 1 {
+                    return Err(ToolError::BadArguments(format!(
+                        "'old_text' matched {} entries; it must match exactly one",
+                        matches.len()
+                    )));
+                }
+                let mut entry = matches.into_iter().next().unwrap();
+                if action == "patch" {
+                    let content = string_arg(operation, "content")?;
+                    scan_content(content)?;
+                    entry.body = entry.body.replacen(old, content, 1);
+                    store
+                        .upsert(&entry)
+                        .map_err(|e| ToolError::Workspace(e.to_string()))?;
+                    patched.push(entry.id);
+                } else {
+                    store
+                        .retract(&entry.id)
+                        .map_err(|e| ToolError::Workspace(e.to_string()))?;
+                    removed.push(entry.id);
+                }
+            }
+            other => {
+                return Err(ToolError::BadArguments(format!(
+                    "unknown memory action '{other}'"
+                )))
+            }
+        }
+    }
+    Ok(ToolResult {
+        output: serde_json::to_string(&json!({
+            "target": target, "scope": scope, "added": added,
+            "patched": patched, "removed": removed
+        }))
+        .unwrap_or_default(),
+        log_handle: None,
+        revision: None,
+    })
+}
+
+fn call_dream(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+    let store = ctx
+        .services
+        .memory
+        .as_ref()
+        .ok_or_else(|| ToolError::Workspace("no memory store".to_string()))?;
+    let options = crate::dream::DreamOptions {
+        scope: match args["scope"].as_str().unwrap_or("memory") {
+            "user" => Some(MemoryScope::Global),
+            "project" => ctx
+                .services
+                .project
+                .as_ref()
+                .map(|id| MemoryScope::Project { id: id.clone() }),
+            "agent" => ctx
+                .services
+                .agent
+                .as_ref()
+                .map(|id| MemoryScope::Agent { id: id.clone() }),
+            _ => None,
+        },
+        limit: args["limit"].as_u64().unwrap_or(20) as usize,
+        min_score: args["min_score"].as_f64().unwrap_or(0.75),
+        min_recall: args["min_recall"].as_u64().unwrap_or(2),
+        max_age_days: args["max_age_days"].as_i64().unwrap_or(30),
+        apply: args["apply"].as_bool().unwrap_or(false),
+    };
+    let report = crate::dream::sweep(store, &options).map_err(ToolError::Workspace)?;
+    Ok(ToolResult {
+        output: serde_json::to_string(&report).unwrap_or_default(),
+        log_handle: None,
+        revision: None,
+    })
+}
+
+fn skill_scope(ctx: &ToolContext, requested: Option<&str>) -> Result<ExtensionScope, ToolError> {
+    match requested.unwrap_or("project") {
+        "user" | "global" => Ok(ExtensionScope::User),
+        "project" => ctx
+            .services
+            .project
+            .as_ref()
+            .map(|id| ExtensionScope::Project(id.clone()))
+            .ok_or_else(|| ToolError::Workspace("no project scope".to_string())),
+        other => Ok(ExtensionScope::Project(other.to_string())),
+    }
+}
+
+fn find_skill(
+    manager: &ExtensionManager,
+    name: &str,
+    scope: &ExtensionScope,
+) -> Result<crate::extension_catalog::ExtensionRecord, ToolError> {
+    let filter = match scope {
+        ExtensionScope::User => Some("user".to_string()),
+        ExtensionScope::Project(id) => Some(id.clone()),
+    };
+    manager
+        .list(filter.as_deref(), Some(ExtensionKind::Skill))
+        .map_err(ToolError::Workspace)?
+        .into_iter()
+        .find(|record| record.name == name)
+        .ok_or_else(|| ToolError::Workspace(format!("no skill named '{name}' in this scope")))
+}
+
+fn validate_skill(content: &str) -> Result<(), ToolError> {
+    let trimmed = content.trim_start();
+    if !trimmed.starts_with("---") {
+        return Err(ToolError::BadArguments(
+            "SKILL.md must start with YAML frontmatter".to_string(),
+        ));
+    }
+    let end = trimmed[3..]
+        .find("\n---")
+        .ok_or_else(|| ToolError::BadArguments("SKILL.md frontmatter is not closed".to_string()))?;
+    let front = &trimmed[3..3 + end];
+    for field in ["name:", "description:"] {
+        let found = front.lines().any(|line| {
+            line.trim_start().starts_with(field)
+                && line.trim_start()[field.len()..].trim().len() > 0
+        });
+        if !found {
+            return Err(ToolError::BadArguments(format!(
+                "SKILL.md frontmatter requires '{field}'"
+            )));
+        }
+    }
+    scan_content(content)?;
+    Ok(())
+}
+
+fn call_skill_manage(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+    let manager = ctx
+        .services
+        .extensions
+        .as_ref()
+        .ok_or_else(|| ToolError::Workspace("no extension manager".to_string()))?;
+    let action = string_arg(args, "action")?;
+    let name = string_arg(args, "name")?;
+    let scope = skill_scope(ctx, args["scope"].as_str())?;
+    let source = format!("agent:{}/session:{}", ctx.owner, ctx.card_id);
+    match action {
+        "create" => {
+            let content = string_arg(args, "content")?;
+            validate_skill(content)?;
+            let config = json!({"instructions": content, "files": {}});
+            let record = manager
+                .add_catalog(ExtensionKind::Skill, name, &source, scope, config)
+                .map_err(ToolError::Workspace)?;
+            Ok(ToolResult {
+                output: json!({
+                    "id": record.id, "name": record.name, "status": record.status,
+                    "trusted": record.trusted,
+                    "note": "Skill is proposed only. An operator must trust and enable it before agents can use it."
+                })
+                .to_string(),
+                log_handle: None,
+                revision: None,
+            })
+        }
+        "patch" => {
+            let record = find_skill(manager, name, &scope)?;
+            let old = string_arg(args, "old_string")?;
+            let instructions = record.config["instructions"]
+                .as_str()
+                .ok_or_else(|| ToolError::Workspace("skill has no instructions".to_string()))?;
+            if instructions.matches(old).count() != 1 {
+                return Err(ToolError::BadArguments(
+                    "old_string must match exactly once".to_string(),
+                ));
+            }
+            let replacement = string_arg(args, "new_string")?;
+            let updated = instructions.replacen(old, replacement, 1);
+            validate_skill(&updated)?;
+            let mut config = record.config.clone();
+            config["instructions"] = json!(updated);
+            let saved = manager
+                .set_config(&record.id, config)
+                .map_err(ToolError::Workspace)?;
+            Ok(ToolResult {
+                output: json!({"id": saved.id, "name": saved.name, "patched": true}).to_string(),
+                log_handle: None,
+                revision: None,
+            })
+        }
+        "delete" => {
+            let record = find_skill(manager, name, &scope)?;
+            manager.remove(&record.id).map_err(ToolError::Workspace)?;
+            Ok(ToolResult {
+                output: json!({"name": name, "deleted": true}).to_string(),
+                log_handle: None,
+                revision: None,
+            })
+        }
+        "write_file" | "remove_file" => {
+            let record = find_skill(manager, name, &scope)?;
+            let path = string_arg(args, "file_path")?;
+            if path.starts_with('/') || path.split('/').any(|part| part == ".." || part.is_empty())
+            {
+                return Err(ToolError::BadArguments(
+                    "file_path must be a relative path inside the skill".to_string(),
+                ));
+            }
+            let mut config = record.config.clone();
+            let mut files = config["files"].as_object().cloned().unwrap_or_default();
+            if action == "write_file" {
+                let content = string_arg(args, "file_content")?;
+                scan_content(content)?;
+                files.insert(path.to_string(), json!(content));
+            } else if files.remove(path).is_none() {
+                return Err(ToolError::BadArguments(format!("no file '{path}'")));
+            }
+            config["files"] = json!(files);
+            manager
+                .set_config(&record.id, config)
+                .map_err(ToolError::Workspace)?;
+            Ok(ToolResult {
+                output: json!({"name": name, "file": path, "action": action}).to_string(),
+                log_handle: None,
+                revision: None,
+            })
+        }
+        other => Err(ToolError::BadArguments(format!(
+            "unknown skill_manage action '{other}'"
+        ))),
+    }
+}
+
+fn call_skills_list(ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+    let manager = ctx
+        .services
+        .extensions
+        .as_ref()
+        .ok_or_else(|| ToolError::Workspace("no extension manager".to_string()))?;
+    let records = manager
+        .list(None, Some(ExtensionKind::Skill))
+        .map_err(ToolError::Workspace)?;
+    let summary: Vec<Value> = records
+        .into_iter()
+        .map(|record| {
+            json!({
+                "id": record.id, "name": record.name, "scope": record.scope,
+                "status": record.status, "trusted": record.trusted
+            })
+        })
+        .collect();
+    Ok(ToolResult {
+        output: serde_json::to_string(&summary).unwrap_or_default(),
+        log_handle: None,
+        revision: None,
+    })
+}
+
+fn call_skill_view(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+    let manager = ctx
+        .services
+        .extensions
+        .as_ref()
+        .ok_or_else(|| ToolError::Workspace("no extension manager".to_string()))?;
+    let name = string_arg(args, "name")?;
+    let scope = skill_scope(ctx, args["scope"].as_str())?;
+    let record = find_skill(manager, name, &scope)?;
+    Ok(ToolResult {
+        output: json!({
+            "id": record.id, "name": record.name, "scope": record.scope,
+            "status": record.status, "trusted": record.trusted,
+            "instructions": record.config["instructions"],
+            "files": record.config["files"]
+        })
+        .to_string(),
+        log_handle: None,
+        revision: None,
+    })
+}
+
+fn string_arg<'a>(value: &'a Value, key: &str) -> Result<&'a str, ToolError> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| ToolError::BadArguments(format!("missing string '{key}'")))
 }
 
 fn walk(root: &PathBuf) -> Vec<PathBuf> {

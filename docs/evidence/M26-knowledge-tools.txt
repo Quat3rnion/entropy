@@ -1,0 +1,15 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.02s
+     Running tests/m26_knowledge_tools.rs (/arboretum/entropy-m22-target/debug/deps/m26_knowledge_tools-82fc644adb14c844)
+
+running 7 tests
+test tool_names_include_knowledge_tools ... ok
+test dream_previews_then_applies_with_preimages_and_restore ... ok
+test agent_loop_can_call_the_memory_tool ... ok
+test skill_manage_creates_proposes_patches_and_deletes ... ok
+test memory_tool_rejects_invisible_text_and_ambiguous_patches ... ok
+test memory_tool_adds_patches_and_removes_entries ... ok
+test dream_endpoints_expose_runs_and_restore ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.02s
+

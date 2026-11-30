@@ -27,6 +27,7 @@ fn messaging_is_exposed_through_the_tool_registry() {
         workspace: Arc::new(repo.workspace()),
         card_id: "card-1".to_string(),
         owner: "A".to_string(),
+        services: Default::default(),
         board: Some(Arc::new(Board::open_in_memory().unwrap())),
         journal: Some(Arc::new(Journal::open_in_memory().unwrap())),
     };
