@@ -179,3 +179,19 @@ prompts, not a fixed built-in set. Some Hermes features are specific to the
 dashboard, Bot Mode or Desktop rather than the standalone CLI. No claims here
 are statements that Entropy implements a feature: status is based on the
 current source and the agreed plan, both of which can change.
+
+## Status after M23 (commit 15fda75)
+
+Provider management now accepts inline AES-256-GCM credentials, exposes 38
+inert presets with OAuth metadata, and persists the wire protocol. Per-agent
+tool permissions are enforced inside the agent loop with an approval queue.
+Operator chat calls real OpenAI-compatible and Anthropic Messages endpoints,
+records token and latency usage, and reports an error instead of echoing when
+no model is configured; slash commands keep deterministic control responses.
+Model routes assign a primary and ordered fallbacks to agents and chat. Global
+and per-project agent definitions inherit with explicit overrides.
+
+Still open: one automatic controller flow that runs the agent loop, verifier
+and publisher from a tick; extension content materialisation and in-place
+update; M8.4 live forge and Discord evidence; GitLab issue creation while the
+API is unavailable.
