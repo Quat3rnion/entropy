@@ -1,0 +1,46 @@
+   Compiling syn v3.0.10
+    Checking utf8parse v0.2.2
+    Checking is_terminal_polyfill v1.70.2
+    Checking colorchoice v1.0.5
+    Checking anstyle-query v1.1.5
+    Checking anstyle v1.0.14
+    Checking clap_lex v1.1.2
+    Checking strsim v0.11.1
+   Compiling heck v0.5.0
+    Checking anstyle-parse v1.0.0
+    Checking anstream v1.0.0
+    Checking clap_builder v4.6.10
+   Compiling synstructure v0.14.0
+   Compiling zerofrom-derive v0.1.8
+   Compiling yoke-derive v0.8.4
+   Compiling zerovec-derive v0.11.7
+   Compiling displaydoc v0.2.7
+   Compiling serde_derive v1.0.229
+   Compiling thiserror-impl v2.0.21
+   Compiling clap_derive v4.6.9
+    Checking zerofrom v0.1.8
+    Checking yoke v0.8.4
+    Checking thiserror v2.0.21
+    Checking zerovec v0.11.9
+    Checking zerotrie v0.2.5
+    Checking clap v4.6.10
+    Checking tinystr v0.8.5
+    Checking potential_utf v0.1.6
+    Checking icu_collections v2.4.0
+    Checking icu_locale_core v2.4.0
+    Checking icu_provider v2.4.0
+    Checking serde v1.0.229
+    Checking icu_properties v2.4.0
+    Checking icu_normalizer v2.4.0
+    Checking serde-value v0.7.0
+    Checking chrono v0.4.45
+    Checking mlua v0.12.3
+    Checking idna_adapter v1.2.2
+    Checking idna v1.1.0
+    Checking url v2.5.9
+    Checking tower-http v0.6.11
+    Checking reqwest v0.13.5
+    Checking harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Checking entropy-cli v0.1.0 (/home/quaternion/Projects/Entropy/crates/cli)
+    Checking entropy-server v0.1.0 (/home/quaternion/Projects/Entropy/crates/server)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.87s

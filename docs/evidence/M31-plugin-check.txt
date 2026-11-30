@@ -1,0 +1,2 @@
+    Checking harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.84s

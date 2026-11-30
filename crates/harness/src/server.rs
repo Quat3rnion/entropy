@@ -216,12 +216,13 @@ impl Api {
                         from,
                     )
                 } else {
-                    self.controller.schedules.create(
-                        payload["card_id"].as_str().unwrap_or(""),
-                        project_id,
-                        kind,
-                        from,
-                    )
+                    let card_id = payload["target"]["id"]
+                        .as_str()
+                        .or_else(|| payload["card_id"].as_str())
+                        .unwrap_or("");
+                    self.controller
+                        .schedules
+                        .create(card_id, project_id, kind, from)
                 };
                 match created {
                     Ok(schedule) => (201, serde_json::to_string(&schedule).unwrap_or_default()),
@@ -463,6 +464,97 @@ impl Api {
                 Ok(None) => not_found(id),
                 Err(err) => bad(&err.to_string()),
             },
+            ("GET", ["api", "plugins"]) => match self.controller.plugins.list() {
+                Ok(records) => ok(json!(records)),
+                Err(err) => bad(&err.to_string()),
+            },
+            ("POST", ["api", "plugins"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let manifest: crate::plugin_api::PluginManifest =
+                    match serde_json::from_value(payload["manifest"].clone()) {
+                        Ok(manifest) => manifest,
+                        Err(err) => return bad(&err.to_string()),
+                    };
+                match self.controller.plugins.upsert(
+                    &manifest,
+                    payload["source"].as_str().unwrap_or(""),
+                    &payload.get("config").cloned().unwrap_or(json!({})),
+                ) {
+                    Ok(record) => (201, serde_json::to_string(&record).unwrap_or_default()),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "plugins", id, "enable"]) => {
+                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                let granted: Vec<String> =
+                    serde_json::from_value(payload["capabilities"].clone()).unwrap_or_default();
+                match self.controller.plugins.enable(
+                    id,
+                    payload["trusted"].as_bool().unwrap_or(false),
+                    &granted,
+                ) {
+                    Ok(record) => ok(json!(record)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "plugins", id, "disable"]) => {
+                match self.controller.plugins.set_enabled(id, false) {
+                    Ok(record) => ok(json!(record)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("PUT", ["api", "plugins", id, "config"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self.controller.plugins.set_config(id, &payload["config"]) {
+                    Ok(record) => ok(json!(record)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("DELETE", ["api", "plugins", id]) => match self.controller.plugins.delete(id) {
+                Ok(()) => ok(json!({"id": id, "deleted": true})),
+                Err(err) => bad(&err.to_string()),
+            },
+            ("GET", ["api", "plugins", id, "receipts"]) => {
+                let limit = query_param(path, "limit")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(50);
+                match self.controller.plugins.receipts(Some(id), limit) {
+                    Ok(receipts) => ok(json!(receipts)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("GET", ["api", "plugins", "receipts"]) => {
+                let limit = query_param(path, "limit")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(50);
+                match self.controller.plugins.receipts(None, limit) {
+                    Ok(receipts) => ok(json!(receipts)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "plugins", "emit"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let event = payload["event"].as_str().unwrap_or("");
+                if !crate::plugin_api::known_event(event) {
+                    return bad(&format!("unknown plugin event '{event}'"));
+                }
+                let control = crate::plugin_api::CONTROL_EVENTS.contains(&event);
+                let envelope = crate::plugin_api::envelope(
+                    event,
+                    payload.get("data").cloned().unwrap_or(json!({})),
+                );
+                let outcome = self.controller.plugins.emit(event, &envelope, control);
+                ok(json!(outcome))
+            }
             ("GET", ["api", "model-routes"]) => {
                 let project = query_param(path, "project");
                 match self.controller.routes.list(project.as_deref()) {

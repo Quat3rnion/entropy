@@ -1,0 +1,13 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.27s
+     Running tests/m31_plugins.rs (/arboretum/entropy-plugin-target/debug/deps/m31_plugins-13f749f44734bc71)
+
+running 5 tests
+test plugins_start_untrusted_and_require_explicit_grants ... ok
+test control_hooks_can_block_and_registrations_are_reported ... ok
+test observer_hooks_log_and_fail_open ... ok
+test plugin_storage_persists_across_invocations_and_sandbox_has_no_os ... ok
+test plugin_api_routes_work ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+

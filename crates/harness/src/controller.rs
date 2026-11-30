@@ -25,6 +25,7 @@ use crate::notifications::{NotificationKind, NotificationStore};
 use crate::orchestrator::{self, OrchestratorAction};
 use crate::otlp::OtlpExporter;
 use crate::overrides::OverrideStore;
+use crate::plugin_api::PluginStore;
 use crate::provider_config::{AuthStatus, ProviderConfig, ProviderStore};
 use crate::scheduler::{ScheduleStore, ScheduleTarget};
 use crate::secret_store::SecretStore;
@@ -84,6 +85,7 @@ pub struct Controller {
     pub attachments: Arc<AttachmentStore>,
     pub routes: Arc<ModelRouteStore>,
     pub memory: Arc<MemoryGraphStore>,
+    pub plugins: Arc<PluginStore>,
     pub otlp: Option<OtlpExporter>,
     pub dir: PathBuf,
 }
@@ -153,6 +155,9 @@ impl Controller {
             ),
             memory: Arc::new(
                 MemoryGraphStore::open(&dir.join("memory.db")).map_err(|e| e.to_string())?,
+            ),
+            plugins: Arc::new(
+                PluginStore::open(&dir.join("plugins.db")).map_err(|e| e.to_string())?,
             ),
             otlp: std::env::var("ENTROPY_OTLP_ENDPOINT")
                 .ok()
@@ -483,6 +488,21 @@ impl Controller {
         }
 
         if !is_command {
+            let request_event = crate::plugin_api::envelope(
+                "model_request",
+                serde_json::json!({
+                    "project_id": project_id, "session_id": session_id, "input": input
+                }),
+            );
+            if let Some(reason) = self
+                .plugins
+                .emit("model_request", &request_event, true)
+                .blocked
+            {
+                response.error = Some(reason.clone());
+                response.text = format!("Model request blocked by plugin: {reason}");
+                return Ok(response);
+            }
             match self.chat_provider(project_id, provider_id, route_key) {
                 Some(provider) => {
                     let system = format!(
@@ -502,6 +522,18 @@ impl Controller {
                                 Ok(completion) => {
                                     response.text = completion.text;
                                     response.model = Some(label.clone());
+                                    self.plugins.emit(
+                                        "model_response",
+                                        &crate::plugin_api::envelope(
+                                            "model_response",
+                                            serde_json::json!({
+                                                "project_id": project_id,
+                                                "model": label,
+                                                "text": response.text
+                                            }),
+                                        ),
+                                        false,
+                                    );
                                     let _ = self.usage.record(&UsageRecord {
                                         id: format!("use-{}", Uuid::new_v4()),
                                         session_id: session_id.unwrap_or("chat").to_string(),

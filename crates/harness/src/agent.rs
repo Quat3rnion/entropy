@@ -20,6 +20,24 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Mutex;
 
+/// Dispatch one plugin event. Observer failures never change control flow;
+/// a control hook may return a block reason, which the caller must honor.
+fn plugin_event(
+    plugins: Option<&crate::plugin_api::PluginStore>,
+    event: &str,
+    payload: Value,
+    control: bool,
+) -> Option<String> {
+    let store = plugins?;
+    let payload = crate::plugin_api::envelope(event, payload);
+    let outcome = store.emit(event, &payload, control);
+    if control {
+        outcome.blocked
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InferenceRoute {
     Scripted,
@@ -247,6 +265,7 @@ pub struct RunOptions<'a> {
     pub permissions: Option<&'a PermissionStore>,
     pub routes: Option<&'a ModelRouteStore>,
     pub route_key: Option<&'a str>,
+    pub plugins: Option<&'a crate::plugin_api::PluginStore>,
 }
 
 impl Default for RunOptions<'_> {
@@ -265,6 +284,7 @@ impl Default for RunOptions<'_> {
             permissions: None,
             routes: None,
             route_key: None,
+            plugins: None,
         }
     }
 }
@@ -405,6 +425,22 @@ impl AgentLoop {
                 "\n\nSkills: record reusable workflows and failed-path lessons with `skill_manage` create/patch, and inspect them with `skills_list` and `skill_view`. Skills you create are proposals: an operator must trust and enable them before they are used.",
             );
         }
+        plugin_event(
+            options.plugins,
+            "session_start",
+            serde_json::json!({
+                "session_id": session_id, "agent": agent_name, "card_id": ctx.card_id
+            }),
+            false,
+        );
+        plugin_event(
+            options.plugins,
+            "agent_start",
+            serde_json::json!({
+                "session_id": session_id, "agent": agent_name, "goal": goal
+            }),
+            false,
+        );
         if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
             sessions
                 .append(id, "user", goal)
@@ -502,6 +538,24 @@ impl AgentLoop {
                 let response = adapter.infer(&messages)?;
                 match response {
                     ModelResponse::Text(text) => {
+                        plugin_event(
+                            options.plugins,
+                            "model_response",
+                            serde_json::json!({"agent": agent_name, "text": text}),
+                            false,
+                        );
+                        plugin_event(
+                            options.plugins,
+                            "agent_end",
+                            serde_json::json!({"agent": agent_name, "session_id": session_id}),
+                            false,
+                        );
+                        plugin_event(
+                            options.plugins,
+                            "session_end",
+                            serde_json::json!({"agent": agent_name, "session_id": session_id}),
+                            false,
+                        );
                         messages.push(ModelMessage::User(format!("final: {text}")));
                         if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
                             sessions
@@ -533,6 +587,33 @@ impl AgentLoop {
                                         call.name, agent.name
                                     )));
                                 }
+                            }
+                            if let Some(reason) = plugin_event(
+                                options.plugins,
+                                "tool_call",
+                                serde_json::json!({
+                                    "tool": call.name, "arguments": call.arguments,
+                                    "agent": agent_name, "card_id": ctx.card_id
+                                }),
+                                true,
+                            ) {
+                                let result = ToolResult {
+                                    output: format!(
+                                        "tool {} blocked by plugin: {reason}",
+                                        call.name
+                                    ),
+                                    log_handle: None,
+                                    revision: None,
+                                };
+                                messages.push(ModelMessage::ToolResult {
+                                    id: call.id,
+                                    output: result.output.clone(),
+                                });
+                                steps.push(Step {
+                                    tool: Some(call.name),
+                                    result,
+                                });
+                                continue;
                             }
                             let arguments_hash =
                                 crate::types::revision_of(call.arguments.to_string().as_bytes());
@@ -666,6 +747,15 @@ impl AgentLoop {
                                 }
                                 executed
                             };
+                            plugin_event(
+                                options.plugins,
+                                "tool_result",
+                                serde_json::json!({
+                                    "tool": call.name, "output": result.output,
+                                    "agent": agent_name
+                                }),
+                                false,
+                            );
                             messages.push(ModelMessage::ToolResult {
                                 id: call.id,
                                 output: result.output.clone(),
