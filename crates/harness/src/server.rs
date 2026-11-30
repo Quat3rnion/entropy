@@ -464,6 +464,191 @@ impl Api {
                 Ok(None) => not_found(id),
                 Err(err) => bad(&err.to_string()),
             },
+            ("GET", ["api", "projects", project_id, "forge"]) => {
+                match self.controller.forge_settings(project_id) {
+                    Ok(settings) => ok(json!(settings)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("PUT", ["api", "projects", project_id, "forge"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let current = match self.controller.forge_settings(project_id) {
+                    Ok(current) => current,
+                    Err(err) => return bad(&err),
+                };
+                let settings = crate::forge_store::ForgeSettings {
+                    project_id: project_id.to_string(),
+                    gitlab_project: payload["gitlab_project"].as_str().map(str::to_string),
+                    token_var: payload["token_var"].as_str().map(str::to_string),
+                    account: current.account,
+                    default_branch: payload["default_branch"].as_str().map(str::to_string),
+                    updated_at: current.updated_at,
+                };
+                match self.controller.save_forge_settings(&settings) {
+                    Ok(saved) => ok(json!(saved)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "forge", "whoami"]) => {
+                let project = query_param(path, "project").unwrap_or_default();
+                match self.controller.forge.client(&project) {
+                    Ok(client) => match client.whoami() {
+                        Ok(identity) => ok(json!(identity)),
+                        Err(err) => bad(&err.to_string()),
+                    },
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "forge", "projects"]) => {
+                let project = query_param(path, "project").unwrap_or_default();
+                let page = query_param(path, "page")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1);
+                let search = query_param(path, "search");
+                match self.controller.forge.client(&project) {
+                    Ok(client) => match client.projects(search.as_deref(), page) {
+                        Ok((items, next)) => ok(json!({"items": items, "next": next})),
+                        Err(err) => bad(&err.to_string()),
+                    },
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "forge", "issues"]) => {
+                let project = query_param(path, "project").unwrap_or_default();
+                let gitlab = query_param(path, "gitlab_project").unwrap_or_default();
+                let page = query_param(path, "page")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1);
+                let state = query_param(path, "state").unwrap_or_else(|| "all".into());
+                let labels = query_param(path, "labels");
+                match self.controller.forge.client(&project) {
+                    Ok(client) => match client.issues(&gitlab, &state, labels.as_deref(), page) {
+                        Ok((items, next)) => ok(json!({"items": items, "next": next})),
+                        Err(err) => bad(&err.to_string()),
+                    },
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "forge", "merge_requests"]) => {
+                let project = query_param(path, "project").unwrap_or_default();
+                let gitlab = query_param(path, "gitlab_project").unwrap_or_default();
+                let page = query_param(path, "page")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1);
+                let state = query_param(path, "state").unwrap_or_else(|| "all".into());
+                match self.controller.forge.client(&project) {
+                    Ok(client) => match client.merge_requests(&gitlab, &state, page) {
+                        Ok((items, next)) => ok(json!({"items": items, "next": next})),
+                        Err(err) => bad(&err.to_string()),
+                    },
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "forge", "comments"]) => {
+                let project = query_param(path, "project").unwrap_or_default();
+                let gitlab = query_param(path, "gitlab_project").unwrap_or_default();
+                let page = query_param(path, "page")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1);
+                let kind = query_param(path, "kind").unwrap_or_else(|| "issue".into());
+                let iid: u64 = match query_param(path, "iid").and_then(|v| v.parse().ok()) {
+                    Some(value) => value,
+                    None => return bad("iid must be a number"),
+                };
+                let Some(kind) = crate::forge_store::ForgeLinkKind::parse(&kind) else {
+                    return bad("kind must be issue or merge_request");
+                };
+                match self.controller.forge.client(&project) {
+                    Ok(client) => {
+                        let item = match kind {
+                            crate::forge_store::ForgeLinkKind::Issue => {
+                                crate::gitlab::ForgeItem::Issue
+                            }
+                            crate::forge_store::ForgeLinkKind::MergeRequest => {
+                                crate::gitlab::ForgeItem::MergeRequest
+                            }
+                        };
+                        match client.comments(&gitlab, item, iid, page) {
+                            Ok((items, next)) => ok(json!({"items": items, "next": next})),
+                            Err(err) => bad(&err.to_string()),
+                        }
+                    }
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "forge", "branches"]) => {
+                let project = query_param(path, "project").unwrap_or_default();
+                let gitlab = query_param(path, "gitlab_project").unwrap_or_default();
+                let page = query_param(path, "page")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1);
+                match self.controller.forge.client(&project) {
+                    Ok(client) => match client.branches(&gitlab, page) {
+                        Ok((items, next)) => ok(json!({"items": items, "next": next})),
+                        Err(err) => bad(&err.to_string()),
+                    },
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "cards", card_id, "forge", "link"]) => {
+                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                let Some(kind) = crate::forge_store::ForgeLinkKind::parse(
+                    payload["kind"].as_str().unwrap_or(""),
+                ) else {
+                    return bad("kind must be issue or merge_request");
+                };
+                match self.controller.forge_link(
+                    card_id,
+                    kind,
+                    payload["gitlab_project"].as_str().unwrap_or(""),
+                    payload["iid"].as_u64().unwrap_or(0),
+                ) {
+                    Ok(link) => (201, serde_json::to_string(&link).unwrap_or_default()),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "cards", _card_id, "forge", "import"]) => {
+                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                let Some(kind) = crate::forge_store::ForgeLinkKind::parse(
+                    payload["kind"].as_str().unwrap_or(""),
+                ) else {
+                    return bad("kind must be issue or merge_request");
+                };
+                match self.controller.forge_import(
+                    payload["project_id"].as_str().unwrap_or(""),
+                    kind,
+                    payload["gitlab_project"].as_str().unwrap_or(""),
+                    payload["iid"].as_u64().unwrap_or(0),
+                ) {
+                    Ok((card, link)) => (201, json!({"card": card, "link": link}).to_string()),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "cards", card_id, "forge"]) => {
+                match self.controller.forge_links_for_card(card_id) {
+                    Ok(links) => ok(json!(links)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "projects", project_id, "forge", "links"]) => {
+                match self.controller.forge_links_for_project(project_id) {
+                    Ok(links) => ok(json!(links)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("DELETE", ["api", "forge", "links", id]) => match self.controller.forge_unlink(id) {
+                Ok(()) => ok(json!({"id": id, "deleted": true})),
+                Err(err) => bad(&err),
+            },
+            ("POST", ["api", "projects", project_id, "forge", "sync"]) => {
+                match self.controller.forge_sync(project_id) {
+                    Ok(rows) => ok(json!(rows)),
+                    Err(err) => bad(&err),
+                }
+            }
             ("GET", ["api", "readiness"]) => ok(self.controller.readiness()),
             ("GET", ["api", "permissions", agent, "saved"]) => {
                 match self.controller.permissions.saved(agent) {

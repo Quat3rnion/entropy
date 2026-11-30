@@ -1,0 +1,346 @@
+//! Forge links: the durable join between cards and GitLab items, and project
+//! forge settings. Tokens stay in the controller environment; the store keeps
+//! only the variable NAME.
+
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::Path;
+use std::sync::Mutex;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeLinkKind {
+    Issue,
+    MergeRequest,
+}
+
+impl ForgeLinkKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Issue => "issue",
+            Self::MergeRequest => "merge_request",
+        }
+    }
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "issue" => Some(Self::Issue),
+            "merge_request" => Some(Self::MergeRequest),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForgeLink {
+    pub id: String,
+    pub card_id: String,
+    pub project_id: String,
+    pub kind: ForgeLinkKind,
+    pub gitlab_project: String,
+    pub iid: u64,
+    pub web_url: String,
+    pub title: String,
+    pub state: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForgeSettings {
+    pub project_id: String,
+    /// GitLab project id or URL-encoded path.
+    pub gitlab_project: Option<String>,
+    /// Environment variable that holds the token. Never the value.
+    pub token_var: Option<String>,
+    /// The username the token belongs to, cached from a successful whoami.
+    pub account: Option<String>,
+    /// Default branch used when opening merge requests from cards.
+    pub default_branch: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug)]
+pub struct ForgeStore {
+    conn: Mutex<Connection>,
+}
+
+impl ForgeStore {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let conn = Connection::open(path).map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE IF NOT EXISTS forge_links (
+                 id TEXT PRIMARY KEY, card_id TEXT NOT NULL, project_id TEXT NOT NULL,
+                 kind TEXT NOT NULL, gitlab_project TEXT NOT NULL, iid INTEGER NOT NULL,
+                 web_url TEXT NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL,
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                 UNIQUE (card_id, gitlab_project, kind, iid)
+             );
+             CREATE INDEX IF NOT EXISTS forge_links_card ON forge_links (card_id);
+             CREATE TABLE IF NOT EXISTS forge_settings (
+                 project_id TEXT PRIMARY KEY, gitlab_project TEXT, token_var TEXT,
+                 account TEXT, default_branch TEXT, updated_at TEXT NOT NULL
+             );",
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn open_in_memory() -> Result<Self, String> {
+        Self::open(Path::new(":memory:"))
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+        self.conn.lock().map_err(|e| format!("lock: {e}"))
+    }
+
+    pub fn link(&self, link: &ForgeLink) -> Result<ForgeLink, String> {
+        let now = Utc::now();
+        let mut stored = link.clone();
+        stored.created_at = now;
+        stored.updated_at = now;
+        if stored.id.trim().is_empty() {
+            stored.id = format!("flnk-{}", Uuid::new_v4());
+        }
+        self.lock()?
+            .execute(
+                "INSERT INTO forge_links (id, card_id, project_id, kind, gitlab_project, iid, web_url, title, state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(card_id, gitlab_project, kind, iid) DO UPDATE SET
+                   web_url=excluded.web_url, title=excluded.title, state=excluded.state,
+                   updated_at=excluded.updated_at",
+                params![
+                    stored.id,
+                    stored.card_id,
+                    stored.project_id,
+                    stored.kind.as_str(),
+                    stored.gitlab_project,
+                    stored.iid as i64,
+                    stored.web_url,
+                    stored.title,
+                    stored.state,
+                    stored.created_at.to_rfc3339(),
+                    stored.updated_at.to_rfc3339()
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(stored)
+    }
+
+    fn parse(row: &rusqlite::Row<'_>) -> Result<ForgeLink, rusqlite::Error> {
+        let kind: String = row.get(3)?;
+        let created: String = row.get(9)?;
+        let updated: String = row.get(10)?;
+        Ok(ForgeLink {
+            id: row.get(0)?,
+            card_id: row.get(1)?,
+            project_id: row.get(2)?,
+            kind: ForgeLinkKind::parse(&kind).ok_or(rusqlite::Error::InvalidQuery)?,
+            gitlab_project: row.get(4)?,
+            iid: row.get::<_, i64>(5)? as u64,
+            web_url: row.get(6)?,
+            title: row.get(7)?,
+            state: row.get(8)?,
+            created_at: created.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+            updated_at: updated.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+        })
+    }
+
+    pub fn links_for_card(&self, card_id: &str) -> Result<Vec<ForgeLink>, String> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, card_id, project_id, kind, gitlab_project, iid, web_url, title, state, created_at, updated_at
+                 FROM forge_links WHERE card_id = ?1 ORDER BY created_at",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![card_id], Self::parse)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn links_for_project(&self, project_id: &str) -> Result<Vec<ForgeLink>, String> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, card_id, project_id, kind, gitlab_project, iid, web_url, title, state, created_at, updated_at
+                 FROM forge_links WHERE project_id = ?1 ORDER BY updated_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![project_id], Self::parse)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn unlink(&self, id: &str) -> Result<(), String> {
+        self.lock()?
+            .execute("DELETE FROM forge_links WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn settings(&self, project_id: &str) -> Result<ForgeSettings, String> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT gitlab_project, token_var, account, default_branch, updated_at FROM forge_settings WHERE project_id = ?1",
+            params![project_id],
+            |row| {
+                let at: String = row.get(4)?;
+                Ok(ForgeSettings {
+                    project_id: project_id.to_string(),
+                    gitlab_project: row.get(0)?,
+                    token_var: row.get(1)?,
+                    account: row.get(2)?,
+                    default_branch: row.get(3)?,
+                    updated_at: at.parse().unwrap_or_else(|_| Utc::now()),
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .map(Ok)
+        .unwrap_or_else(|| {
+            Ok(ForgeSettings {
+                project_id: project_id.to_string(),
+                gitlab_project: None,
+                token_var: None,
+                account: None,
+                default_branch: None,
+                updated_at: Utc::now(),
+            })
+        })
+    }
+
+    pub fn save_settings(&self, settings: &ForgeSettings) -> Result<ForgeSettings, String> {
+        let mut stored = settings.clone();
+        stored.updated_at = Utc::now();
+        if let Some(var) = stored.token_var.as_deref() {
+            let clean = var.trim();
+            if clean.is_empty()
+                || !clean
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit())
+            {
+                return Err(
+                    "token_var must be an environment variable name like GITLAB_TOKEN".into(),
+                );
+            }
+            stored.token_var = Some(clean.to_string());
+        }
+        self.lock()?
+            .execute(
+                "INSERT INTO forge_settings (project_id, gitlab_project, token_var, account, default_branch, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(project_id) DO UPDATE SET gitlab_project=excluded.gitlab_project,
+                   token_var=excluded.token_var, account=excluded.account,
+                   default_branch=excluded.default_branch, updated_at=excluded.updated_at",
+                params![
+                    stored.project_id,
+                    stored.gitlab_project,
+                    stored.token_var,
+                    stored.account,
+                    stored.default_branch,
+                    stored.updated_at.to_rfc3339()
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(stored)
+    }
+
+    /// Resolve a client from saved settings, or the conventional variable.
+    pub fn client(&self, project_id: &str) -> Result<crate::gitlab::GitLab, String> {
+        let settings = self.settings(project_id)?;
+        let var = settings
+            .token_var
+            .clone()
+            .unwrap_or_else(|| "GITLAB_TOKEN".to_string());
+        crate::gitlab::GitLab::from_env(&var, crate::gitlab::GitLab::endpoints_from_env())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Card body template when importing a GitLab item. Untrusted remote text is
+/// quoted with its source; nothing else is copied.
+pub fn import_body(kind: ForgeLinkKind, item: &Value) -> String {
+    let state = item["state"].as_str().unwrap_or("unknown");
+    let author = item["author"]["username"]
+        .as_str()
+        .or_else(|| item["author"].as_str())
+        .unwrap_or("unknown");
+    let url = item["web_url"].as_str().unwrap_or("");
+    let description = item["description"].as_str().unwrap_or("");
+    let mut body = String::new();
+    body.push_str(&format!(
+        "Imported from GitLab {} !{} by {author}, state {state}.\nSource: {url}\n\n---\n",
+        kind.as_str(),
+        item["iid"].as_u64().unwrap_or(0)
+    ));
+    if description.trim().is_empty() {
+        body.push_str("(no description was provided upstream)");
+    } else {
+        body.push_str(description.trim());
+    }
+    body.chars().take(12_000).collect()
+}
+
+pub fn labels_of(item: &Value) -> Vec<String> {
+    item["labels"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn link_payload(
+    card_id: &str,
+    project_id: &str,
+    kind: ForgeLinkKind,
+    gitlab_project: &str,
+    item: &Value,
+) -> ForgeLink {
+    ForgeLink {
+        id: String::new(),
+        card_id: card_id.to_string(),
+        project_id: project_id.to_string(),
+        kind,
+        gitlab_project: gitlab_project.to_string(),
+        iid: item["iid"].as_u64().unwrap_or(0),
+        web_url: item["web_url"].as_str().unwrap_or("").to_string(),
+        title: item["title"].as_str().unwrap_or("").to_string(),
+        state: item["state"].as_str().unwrap_or("unknown").to_string(),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    }
+}
+
+/// Status comment posted back to GitLab when a card completes. Plain facts
+/// only; no invented results.
+pub fn completion_comment(card_id: &str, ok: bool, detail: &str) -> String {
+    let verdict = if ok { "completed" } else { "failed" };
+    format!(
+        "Entropy card `{card_id}` {verdict}. {detail}\n\n_This comment was posted by the Entropy harness._"
+    )
+}
+
+/// Compact JSON for API responses: a link row without timestamps.
+pub fn link_view(link: &ForgeLink) -> Value {
+    json!({
+        "id": link.id, "card_id": link.card_id, "project_id": link.project_id,
+        "kind": link.kind.as_str(), "gitlab_project": link.gitlab_project,
+        "iid": link.iid, "web_url": link.web_url, "title": link.title,
+        "state": link.state, "updated_at": link.updated_at.to_rfc3339()
+    })
+}

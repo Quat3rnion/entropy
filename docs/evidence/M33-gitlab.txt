@@ -1,0 +1,24 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+warning: field `seen` is never read
+  --> crates/harness/tests/m33_gitlab.rs:20:5
+   |
+19 | struct MockForge {
+   |        --------- field in this struct
+20 |     seen: Arc<Mutex<Vec<String>>>,
+   |     ^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `harness` (test "m33_gitlab") generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.54s
+     Running tests/m33_gitlab.rs (/arboretum/entropy-plugin-target/debug/deps/m33_gitlab-799846fe49f52a67)
+
+running 5 tests
+test forge_store_persists_links_and_settings_without_secrets ... ok
+test url_parsing_and_worktree_status_read_local_state ... ok
+test comments_post_and_issue_state_updates ... ok
+test whoami_projects_issues_and_merge_requests_round_trip ... ok
+test forge_api_endpoints_link_import_and_sync ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
