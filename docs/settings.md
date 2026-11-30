@@ -1,0 +1,49 @@
+# Settings and Control Center
+
+Control Center holds operator configuration. Board-specific filters and card
+budgets stay with their views because they are not global settings.
+
+## Panels
+
+| Panel | What it controls |
+| --- | --- |
+| Health | Read-only controller status, latency, polling and thresholds. |
+| Security | Read-only connection and trust information, plus a local redaction preview. |
+| Authentication | Set a principal's password and role (`viewer`, `operator`, `admin`, `owner`). Passwords are write-only. When `ENTROPY_REQUIRE_AUTH` is on, credential changes require an owner session. The controller does not expose a principal list. |
+| Project location | Enroll, replace, create or clone a project. |
+| Publication policy | Read-only; no mutation endpoint exists. |
+| Agents | Orchestrator singleton, global and project definitions, and model routes with ordered fallbacks. |
+| Tool permissions | Per-agent default, ordered rules and approval decisions. |
+| Providers | Provider fields, auth source, protocol, test, discovered models and enabled state. |
+| Extensions | Catalog, trust and install, enable/disable, configuration and removal. Editing config does not change trust. |
+| Schedules | Card and prompt targets, interval and daily cadence, run now, run all due, enable and delete. Agents' schedules appear here. |
+| Notifications | List and mark read. This is an action surface, not configuration. |
+| Usage | All-session and selected-session token, cost, latency and decode speed. |
+| Runtime | Read-only status for process-start values and host-side secrets. No endpoint reports the values themselves. |
+| Display | Theme, row density and the reviewer name used by Knowledge. |
+
+## Host-side configuration
+
+These values are set when the controller process starts. The web UI cannot
+change them and never displays secret values:
+
+- `ENTROPY_STATE_DIR` - directory of SQLite state files.
+- `ENTROPY_LISTEN` - HTTP listen address.
+- `ENTROPY_CAPACITY` - worker slots.
+- `ENTROPY_REQUIRE_AUTH` - whether a session token is required.
+- `ENTROPY_SECRET_KEY` - key for inline credentials; otherwise a generated
+  `secret.key` is used.
+- `ENTROPY_OTLP_ENDPOINT` - OTLP export destination.
+- Filesystem roots and scratch root.
+
+Where no endpoint exposes a value, the Runtime panel says so instead of
+showing a guessed number.
+
+## Keyboard and layout
+
+All settings controls use loaded selects for identifiers. No ID is typed. The
+Control Center navigation keeps its groups on narrow screens by wrapping
+instead of becoming an ungrouped scroller. Label and control columns share a
+grid so rows align; action buttons beside fields share the field height at
+each breakpoint. At 360px the panels stack and the page does not overflow
+sideways.

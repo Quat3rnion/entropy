@@ -1,0 +1,75 @@
+# Providers and credentials
+
+A provider records where inference runs and how the controller obtains a
+credential. It never stores a plaintext credential in the provider row.
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Generated `prv-...` identifier. |
+| `name` | Display name. |
+| `kind` | `hosted` or `local`. |
+| `model` | Default model id. |
+| `endpoint` | Base URL for hosted or local inference. |
+| `auth` | `none`, `env:{var}`, `file:{path}` or encrypted `inline`. |
+| `protocol` | `openai` (default) or `anthropic`. |
+| `models` | Model ids discovered from the provider. |
+| `enabled` | Whether inference may use it. |
+
+## Credentials
+
+- `none` is correct for most local inference engines and open endpoints. No
+  auth header is sent.
+- `env` reads an environment variable on the controller host.
+- `file` reads a file on the controller host.
+- `inline` accepts a value once in the web UI. The controller encrypts it with
+  AES-256-GCM using `ENTROPY_SECRET_KEY` or a generated `secret.key` with mode
+  0600. Losing that key makes stored inline credentials unreadable.
+
+No API response, trace or log returns a credential value. Errors echoing a
+credential are redacted before they are reported to the UI.
+
+## Presets
+
+`/api/providers/presets` lists inert provider metadata: id, name, wire kind,
+base URL, auth flow and a `verified` flag. `/api/providers/presets/oauth` lists
+the OAuth entries. Presets do not configure providers and make no network
+calls. The web preset picker fills the form, including the wire protocol.
+ChatGPT device metadata and the legacy Codex OAuth flow are marked unverified
+because the source material is inconsistent or deprecated.
+
+## Test and model discovery
+
+`POST /api/providers/:id/test` sends a real authenticated request to the
+provider's models endpoint. For OpenAI-compatible providers that is
+`/v1/models`; for endpoints that already contain a `/v1` segment it is
+`/models`. Anthropic-compatible providers receive the `x-api-key` and
+`anthropic-version` headers. The result reports `ok`, HTTP `status`, discovered
+`models`, an `auth` status and a redacted `error`. A failure is a real result,
+not a page error.
+
+Creating a provider runs the same probe and caches the discovered model list.
+`POST /api/providers/:id/models/refresh` repeats it. If discovery succeeds and
+the configured model is not in the list, refresh adopts the first discovered
+id. `GET /api/providers/:id/models` returns the cached ids.
+
+## Chat inference
+
+`POST /api/chat` accepts optional `provider_id` and `route_key`. A conversational
+message is sent to the resolved provider with remembered context in the system
+prompt. The response reports the answering `model` and records token and
+latency usage. A missing or failed model produces a non-null `error`; it never
+produces a fabricated reply. Slash commands keep deterministic control
+responses and report no model.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/providers` | List providers, redacted. |
+| POST | `/api/providers` | Create and probe. |
+| PUT | `/api/providers/:id` | Update fields. |
+| DELETE | `/api/providers/:id` | Delete. |
+| GET | `/api/providers/:id/auth` | Presence only. |
+| GET | `/api/providers/:id/models` | Cached model ids. |
+| POST | `/api/providers/:id/models/refresh` | Probe and refresh. |
+| POST | `/api/providers/:id/test` | Real request and report. |
+| GET | `/api/providers/presets` | Inert preset catalog. |
+| GET | `/api/providers/presets/oauth` | OAuth preset metadata. |

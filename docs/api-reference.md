@@ -1,0 +1,165 @@
+# HTTP API reference
+
+The controller serves `/api` only. A static host serves `web/dist` and proxies
+`/api` to the controller. All responses are JSON. Mutating requests take a JSON
+body unless noted. Identifiers in request bodies come from loaded lists in the
+UI; no manually typed ID is required.
+
+A path with braces, such as `/api/cards/:id/{triage,specify}`, is shorthand
+for several routes that share the pattern. `:id` marks a path parameter.
+
+Authentication is off by default. With `ENTROPY_REQUIRE_AUTH=1`, every route
+except `/api/health`, `/api/auth/login` and `/api/auth/session` needs a session
+token. `/api/auth/password` additionally needs an owner session.
+
+## Projects, cards and board
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET, POST | `/api/projects` | List or create projects. |
+| GET | `/api/boards`, `/api/boards/current` | Boards. |
+| POST | `/api/boards`, `/api/boards/slug/current`, `/api/boards/slug/tenant` | Board and tenant control. |
+| GET | `/api/projects/:id/cards` | Cards in a project. |
+| POST | `/api/projects/:id/cards` | Create a card. |
+| GET | `/api/cards/:id` | Read a card. |
+| POST | `/api/cards/:id/inspect` | Inspection record. |
+| GET | `/api/cards/:id/events`, `/api/cards/:id/attempts` | History. |
+| GET, PUT | `/api/cards/:id/execution` | Execution settings. |
+| GET | `/api/cards/:id/workspace`, `/api/cards/:id/budget`, `/api/cards/:id/patch`, `/api/cards/:id/execution` | Card views. |
+| GET | `/api/checks/:id` | Verification checks. |
+| POST | `/api/cards/:id/move`, `/api/cards/:id/action` | Movement and lifecycle actions. |
+| POST | `/api/cards/:id/{triage,specify,block,unblock,changes,reopen-review,archive,complete,contract,link,unlink}` | Card workflow. |
+| POST | `/api/tick` | Dispatch eligible cards and reconcile intents. |
+| GET | `/api/board` | Full board state. |
+| GET | `/api/projects/:id/settings` | Project settings. |
+| GET | `/api/projects/:id/sections` | Sections. |
+| POST | `/api/projects/:id/sections` | Create a section. |
+| DELETE | `/api/sections/:id` | Delete a section. |
+
+## Filesystem and cloning
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/fs/roots`, `/api/fs/browse`, `/api/fs/project`, `/api/fs/read` | Browse enrolled roots. |
+| POST | `/api/projects/clone` | Clone a repository. |
+| POST | `/api/projects/:id/location` | Set the project directory. |
+
+## Agents, models and tools
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET, POST | `/api/agents` | Worker agents. |
+| GET | `/api/agents/global` | Orchestrator singleton. |
+| PUT | `/api/agents/global` | Update the singleton. |
+| GET, POST | `/api/agents/definitions/global` | Global definitions. |
+| GET, POST | `/api/projects/:id/agents` | Effective project definitions. |
+| DELETE | `/api/agents/:name?scope=` | Delete a definition. |
+| GET, POST, DELETE | `/api/model-routes`, `/api/model-routes/:key` | Model routes with fallbacks. |
+| GET, PUT | `/api/permissions/:agent` | Permission policy. |
+| POST | `/api/permissions/:agent/request` | Create an approval request. |
+| GET | `/api/permissions/pending?agent=` | Pending approvals. |
+| POST | `/api/permissions/approvals/:id/{approve,deny}` | Decide. |
+| GET | `/api/tools` | Built-in tool names. |
+
+## Providers
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET, POST | `/api/providers` | List or create providers. |
+| PUT, DELETE | `/api/providers/:id` | Update or delete. |
+| GET | `/api/providers/:id/auth` | Credential presence only. |
+| GET | `/api/providers/:id/models` | Discovered model ids. |
+| POST | `/api/providers/:id/models/refresh` | Probe and refresh. |
+| POST | `/api/providers/:id/test` | Real authenticated probe. |
+| GET | `/api/providers/presets`, `/api/providers/presets/oauth` | Inert preset metadata. |
+
+## Chat and commands
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/api/chat` | Chat; optional `provider_id`, `route_key`, `session_id`. |
+| GET | `/api/commands/catalog` | Slash command catalog. |
+| POST | `/api/commands/parse` | Parse a command without applying it. |
+| POST | `/api/compaction`, `/api/compaction/shake` | Context compaction. |
+| GET, POST, DELETE | `/api/chat/attachments`, `/api/chat/attachments/:id` | Chat file uploads. |
+
+## Memory and dreaming
+
+See `docs/memory.md` for payload shapes.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/memory/graph`, `/api/memory/stats` | Graph and counts. |
+| GET | `/api/memory/recall` | Ranked recall for `q`. |
+| GET | `/api/memory/explain/:id`, `/api/memory/chain/:id` | Explanation and path. |
+| GET | `/api/memory/links` | Links for one entry. |
+| GET, POST, PUT, DELETE | `/api/memory/entries`, `/api/memory/entries/:id` | Entry CRUD. |
+| POST | `/api/memory/entries/:id/retract` | Retract. |
+| POST | `/api/memory/links`, `/api/memory/links/remove` | Link CRUD. |
+| GET | `/api/memory/dreams` | Dream runs. |
+| POST | `/api/memory/dreams/:id/restore` | Restore preimages. |
+
+## Plugins and extensions
+
+See `docs/plugin-api.md` for the plugin SDK and payload shapes.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET, POST | `/api/plugins` | List or install plugins. |
+| POST | `/api/plugins/:id/{enable,disable}` | Grant or stop. |
+| PUT | `/api/plugins/:id/config` | Update config. |
+| DELETE | `/api/plugins/:id` | Delete. |
+| GET | `/api/plugins/receipts`, `/api/plugins/:id/receipts` | Receipts. |
+| POST | `/api/plugins/emit` | Dispatch one event. |
+| GET, POST | `/api/extensions` | Extension metadata catalog. |
+| PUT | `/api/extensions/:id/config` | Update config without granting trust. |
+| POST | `/api/extensions/:id/{install,enable,test}` | Trust, enable and test. |
+| DELETE | `/api/extensions/:id` | Remove. |
+
+## Schedules
+
+See `docs/schedules.md` for target and cadence shapes.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET, POST | `/api/schedules` | List or create. |
+| POST | `/api/schedules/run-due` | Execute all due schedules. |
+| POST | `/api/cards/:id/schedule` | Create a card target from a card. |
+| POST | `/api/schedules/:id/run` | Execute one schedule. |
+| POST | `/api/schedules/:id/enable` | Enable or disable. |
+| DELETE | `/api/schedules/:id` | Delete. |
+
+## Sessions, runs and messaging
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET, POST | `/api/sessions` | List or create sessions. |
+| GET | `/api/sessions/search`, `/api/sessions/:id`, `/api/sessions/:id/transcript`, `/api/sessions/:id/injections` | Session views. |
+| POST | `/api/sessions/:id/{inject,stop,reconcile}` | Session control. |
+| POST | `/api/messages/broadcast` | Broadcast a message. |
+| GET | `/api/runs`, `/api/runs/:id` | Worker runs. |
+| POST | `/api/runs/:id/heartbeat`, `/api/runs/:id/terminal`, `/api/runs/reclaim` | Run lifecycle. |
+| GET | `/api/effects/:key` | Effect ledger. |
+
+## Knowledge, usage and traces
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET, POST | `/api/knowledge/notes`, `/api/knowledge/todos`, `/api/knowledge/plans`, `/api/knowledge/artifacts` | Knowledge objects. |
+| POST | `/api/knowledge/plans/:id/{review,edit}` | Plan actions. |
+| POST | `/api/knowledge/pin` | Pin an entry. |
+| GET | `/api/knowledge/pinned`, `/api/knowledge/search` | Pins and search. |
+| GET | `/api/usage`, `/api/usage/export` | Usage summary and records. |
+| GET | `/api/traces`, `/api/traces/:id`, `/api/traces/:id/export/:format` | Traces. |
+| GET, POST | `/api/notifications`, `/api/notifications/:id/read` | Notification inbox. |
+| POST | `/api/otlp/export` | Force an OTLP export. |
+
+## Authentication
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/api/auth/password` | Set a principal's password and role. Owner only when auth is required. |
+| POST | `/api/auth/login` | Exchange credentials for a session token. |
+| GET | `/api/auth/session?token=` | Resolve a token. |
+| POST | `/api/auth/revoke` | Revoke a token. |
+| GET | `/api/health` | Public health check. |
