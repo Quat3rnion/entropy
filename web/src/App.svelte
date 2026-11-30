@@ -11,6 +11,9 @@
   import FilesView from './components/FilesView.svelte';
   import KnowledgeView from './components/KnowledgeView.svelte';
   import MemoryView from './components/MemoryView.svelte';
+  import SkillsView from './components/SkillsView.svelte';
+  import McpView from './components/McpView.svelte';
+  import PluginsView from './components/PluginsView.svelte';
   import SessionsView from './components/SessionsView.svelte';
   import SettingsView from './components/SettingsView.svelte';
   import Inspector from './components/Inspector.svelte';
@@ -75,6 +78,9 @@
       {:else if ui.view === 'files'}<FilesView />
       {:else if ui.view === 'knowledge'}<KnowledgeView />
       {:else if ui.view === 'memory'}<MemoryView />
+      {:else if ui.view === 'skills'}<SkillsView />
+      {:else if ui.view === 'mcp'}<McpView />
+      {:else if ui.view === 'plugins'}<PluginsView />
       {:else if ui.view === 'sessions'}<SessionsView />
       {:else}<SettingsView />{/if}
     </div>

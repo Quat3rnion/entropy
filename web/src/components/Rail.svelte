@@ -1,6 +1,7 @@
 <script>
   import ProjectLocation from './ProjectLocation.svelte';
   import ProjectEnroll from './ProjectEnroll.svelte';
+  import Readiness from './Readiness.svelte';
   import {ui, cards, dispatchTick, projectFocusTarget, openProject, closeProject, selectCard, projectRows} from '../lib/store.svelte.js';
   import {tick} from 'svelte';
   import {shortId, relTime, liveSession, shortPath, remoteLabel, filterProjects} from '../lib/format.js';
@@ -33,11 +34,14 @@
   });
   // First install: the controller answered and has no project, so the create form is the thing to do.
   $effect(() => { if (Array.isArray(ui.projects) && !ui.projects.length) createOpen = true; });
+  // The one place that creates projects can be opened from anywhere (the Get started list and Control Center link here).
+  $effect(() => { if (ui.createOpen) { createOpen = true; ui.createOpen = false; } });
   function openWork(id) { ui.view = 'board'; selectCard(id); ui.rail = false; }
   function openSession(id) { ui.view = 'sessions'; ui.session = id; ui.rail = false; }
 </script>
 
 <nav class="rail" id="workspace" class:open={ui.rail} aria-label="Workspace" bind:this={railEl}>
+  <Readiness variant="card" />
   <section class="panel" aria-labelledby="rail-projects">
     <header><h2 id="rail-projects" class="eyebrow">Projects {#if plist.rows.length}<span class="count">{pq.trim() ? `${shownProjects.length} of ${plist.rows.length}` : plist.rows.length}</span>{/if}</h2></header>
     <div class="body">

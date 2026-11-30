@@ -1,5 +1,6 @@
 <script>
   import NoProject from './NoProject.svelte';
+  import Readiness from './Readiness.svelte';
   import StatusMark from './StatusMark.svelte';
   import FilterBar from './FilterBar.svelte';
   import Combo from './Combo.svelte';
@@ -69,7 +70,7 @@
     <FilterBar showGroup={ui.boardMode === 'list'} shown={shown.length} />
     <div class="body flush">
       {#if !ui.board}<p class="hint" style="padding: var(--s-4)">Loading board...</p>
-      {:else if !all.length}<div class="empty"><h2>No cards yet</h2><p>Create a card to start.</p></div>
+      {:else if !all.length}<div class="empty"><h2>No cards yet</h2><p>Create a card to start.</p></div><div class="pad"><Readiness variant="inline" why="While you have no cards, these steps get the controller ready to run them." /></div>
       {:else if !shown.length && ui.boardMode !== 'kanban'}<div class="empty"><h2>No cards match the filters</h2><p>{all.length} cards hidden. Clear the filters above.</p></div>
       {:else if ui.boardMode === 'kanban'}<KanbanBoard cards={shown} {byId} />
       {:else if ui.boardMode === 'graph'}<GraphView cards={shown} {all} />

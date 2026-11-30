@@ -55,7 +55,7 @@ module.exports = suite('evidence', [
     await t.open(); await t.page.getByRole('button', {name: 'Dispatch', exact: true}).click(); await t.page.locator('.note.bad[role=alert]').waitFor();
     const bad = await t.page.locator('.note.bad[role=alert]').innerText(); assert.match(bad, /Request failed/); assert.match(bad, /no capacity.*409/); assert.equal(await t.page.locator('.note.ok').count(), 0);
     ok = true; await t.page.getByRole('button', {name: 'Dispatch', exact: true}).click(); await t.page.locator('.note.ok').waitFor(); assert.match(await t.page.locator('.note.ok').innerText(), /Accepted\. Dispatch tick complete/);
-    await t.page.locator('#view-settings').click(); await t.page.locator('.cc-nav').getByRole('button', {name: /Action receipts/}).click();
+    await t.page.locator('#view-settings').click(); await t.page.locator('.cc-nav').getByRole('button', {name: /action log/}).click();
     const rc = await t.page.locator('#cc-panel').innerText(); assert.match(rc, /rejected/); assert.match(rc, /accepted/);
   }},
   {name: 'health: a failing /api/health shows "Controller unreachable" in header and footer (mocked 500)', allowResourceErrors: true, noWaitRows: true, fn: async t => {

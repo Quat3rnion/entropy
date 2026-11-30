@@ -86,7 +86,7 @@ function fakeAgents(t, {globals = [], projects = {}, failGlobalPost = ''} = {}) 
 }
 const AG = (name, model = '', tools = [], scope = 'global') => ({name, soul_md: `# ${name}`, system_prompt: `You are ${name}.`, model, tool_allow: tools, scope});
 
-function fakePerm(t, {sets = {}, pending = [], agents = ['reviewer', 'worker'], putError = '', pendingStatus = 200} = {}) {
+function fakePerm(t, {sets = {}, pending = [], agents = ['reviewer', 'worker'], putError = '', pendingStatus = 200, saved = {}} = {}) {
   const st = {sets: JSON.parse(JSON.stringify(sets)), pending: pending.map(x => ({...x})), calls: [], final: new Set(), gets: 0};
   t.page.route(/\/api\/agents$/, r => r.request().method() === 'GET' ? json(r, {agents: agents.map(n => AG(n)), global: defOrch}) : r.continue());
   t.page.route(/\/api\/permissions\/.*$/, async r => {
@@ -95,6 +95,7 @@ function fakePerm(t, {sets = {}, pending = [], agents = ['reviewer', 'worker'], 
     if (path === 'pending') { st.gets++; return pendingStatus !== 200 ? json(r, {error: 'not found'}, pendingStatus) : json(r, st.pending); }
     const ap = /^approvals\/([^/]+)\/(approve|deny)$/.exec(path);
     if (ap) { const i = st.pending.findIndex(x => x.id === ap[1]); if (i < 0 || st.final.has(ap[1])) return json(r, {error: `approval request ${ap[1]} does not exist or is already final`}, 400); const [x] = st.pending.splice(i, 1); return json(r, {...x, state: ap[2] === 'approve' ? 'approved' : 'denied'}); }
+    const sv = /^([^/]+)\/saved$/.exec(path); if (sv) return json(r, {agent: sv[1], saved: saved[sv[1]] ?? true});
     if (m === 'PUT') { if (putError) return json(r, {error: putError}, 400); st.sets[path] = body; return json(r, body); }
     return json(r, st.sets[path] ?? {default: 'deny', rules: []});
   });
@@ -171,7 +172,7 @@ const SUITE = suite('orchestrator', [
     assert.equal(await t.page.locator('input[type=password]').count(), 0, 'the form stayed open with the key'); const dump = await t.page.evaluate(() => document.documentElement.outerHTML + JSON.stringify({...localStorage}) + [...document.querySelectorAll('input,textarea')].map(e => e.value).join('|'));
     assert.ok(!dump.includes(KEY), 'the key is still in the page'); assert.ok(!dump.includes(BLOB.ciphertext), 'the encrypted blob is displayed'); assert.ok(!dump.includes(BLOB.nonce));
     const card = t.page.locator('[data-provider]', {has: t.page.locator('b', {hasText: /^OpenAI$/})}); assert.match(await card.locator('[data-ref]').innerText(), /key stored encrypted on the controller \(never shown\)/); await card.locator('[data-auth][data-tone=ok]').waitFor(); assert.match(await card.locator('[data-auth]').innerText(), /credential present/);
-    await t.page.locator('#view-settings').click(); await t.page.locator('.cc-nav').getByRole('button', {name: /Action receipts/}).click(); assert.ok(!(await t.page.locator('#cc-panel').innerText()).includes(KEY), 'the key reached the receipts'); await noOverflow(t);
+    await t.page.locator('#view-settings').click(); await t.page.locator('.cc-nav').getByRole('button', {name: /action log/}).click(); assert.ok(!(await t.page.locator('#cc-panel').innerText()).includes(KEY), 'the key reached the receipts'); await noOverflow(t);
   }},
   {name: 'inline key: a refused create shows the controller error, does not echo the key and keeps nothing in the list (mocked 400)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeProviders(t, PV, {failCreate: 'invalid provider: hosted providers require an endpoint'}); await cc(t, 'Providers'); await t.page.locator('[data-provider]').nth(1).waitFor(); await t.page.getByRole('button', {name: 'Add provider'}).click(); const form = t.page.locator('#pv-form');
@@ -213,7 +214,7 @@ const SUITE = suite('orchestrator', [
     await noOverflow(t); await t.shot(`or-perm-${t.vpName}.png`);
   }},
   {name: 'permissions: an agent with no saved policy shows default deny (the controller wraps it in Ok) and the page says it cannot tell it from a saved deny-all', allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    fakePerm(t); await cc(t, 'Tool permissions'); await pick(t, 'Agent', /worker/); assert.equal(await panel(t).getByLabel('Default when no rule matches').inputValue(), 'deny'); assert.match(await panel(t).innerText(), /No rules\. Every tool gets the default/); assert.match(await panel(t).innerText(), /cannot tell them apart/);
+    fakePerm(t); await cc(t, 'Tool permissions'); await pick(t, 'Agent', /worker/); assert.equal(await panel(t).getByLabel('Default when no rule matches').inputValue(), 'deny'); assert.match(await panel(t).innerText(), /No rules\. Every tool gets the default/); assert.match(await panel(t).innerText(), /asks the controller which one it is/);
   }},
   {name: 'permissions: add, reorder and remove rules; patterns are validated like the controller; Save sends exactly the edited policy', allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakePerm(t, {sets: {reviewer: {default: 'deny', rules: []}}}); await cc(t, 'Tool permissions'); await pick(t, 'Agent', /reviewer/); const save = panel(t).getByRole('button', {name: 'Save policy'}); assert.ok(await save.isDisabled(), 'Save is enabled without a change');

@@ -172,7 +172,7 @@ module.exports = suite('explorer', [
     const c = readyCard(t); await mockMove(t, r => json(r, {error: 'invalid transition Ready -> Running'}, 400)); await t.open(); await card(t, c.id).waitFor(); await dragTo(t, c.id, 'running');
     const bad = t.page.locator('.note.bad[role=alert]', {hasText: 'invalid transition'}); await bad.waitFor(); const txt = await bad.innerText(); assert.match(txt, /invalid transition Ready -> Running/); assert.match(txt, /400/); assert.equal(await t.page.locator('.note.ok').count(), 0);
     await t.page.waitForFunction(id => !!document.querySelector(`.k-col[data-status="ready"] [data-card="${id}"]`), c.id, {timeout: 4000}); assert.equal(await col(t, 'running').locator(`[data-card="${c.id}"]`).count(), 0);
-    await t.shot('ex-kanban-rollback.png'); await t.page.locator('#view-settings').click(); await t.page.locator('.cc-nav').getByRole('button', {name: /Action receipts/}).click(); assert.match(await t.page.locator('#cc-panel').innerText(), /rejected[\s\S]*invalid transition Ready -> Running/);
+    await t.shot('ex-kanban-rollback.png'); await t.page.locator('#view-settings').click(); await t.page.locator('.cc-nav').getByRole('button', {name: /action log/}).click(); assert.match(await t.page.locator('#cc-panel').innerText(), /rejected[\s\S]*invalid transition Ready -> Running/);
   }},
   {name: 'kanban drag: dropping on the same status sends nothing', boardMode: 'kanban', needs: ['cards'], fn: async t => {
     const c = readyCard(t), reqs = moveReq(t); await t.open(); await card(t, c.id).waitFor(); await dragTo(t, c.id, 'ready'); await t.page.waitForTimeout(400); assert.equal(reqs.length, 0); assert.match(await t.page.locator('.note.ok, .note.info').first().innerText().catch(() => ''), /already in ready|^$/);

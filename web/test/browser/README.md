@@ -77,7 +77,7 @@ has none, so they are `SKIP` there.
 
 ## Management tests
 
-`suites/management.cjs` drives Providers and Extensions against a small stateful fake of the controller installed with `page.route`, so the read-only pass
+`suites/management.cjs` drives Providers against a small stateful fake of the controller installed with `page.route`, so the read-only pass
 writes nothing. Two `WRITE` tests use the real endpoints on a scratch controller (the controller must be built from efc303c or later). The same
 suite covers the M7.8 fixes: link spaces and entity decoding, Source mode of JSON output, and focus with no project list. On the live host
 (older controller) `/api/providers` and `/api/extensions` answer 404; the harness ignores only those 404 console lines and the UI shows the error.
@@ -101,3 +101,10 @@ cleared, because Enter while a request is in flight is ignored by design.
 `stacking` (rectangles, topmost sampling, z-order, `--chrome-h`), `picker`, `ids`, `evidence`
 (`not_run`, unavailable, visible errors), `views`, `a11y` (keyboard, focus, reduced motion, 360px),
 `enrollment`, `workflow`, `explorer`, `markdown`, `navigation`, `management`, `orchestrator`, `console`, `uploads`, `routing`, `memory`, `settings`, `alignment`. The z-index scale is documented at the top of `src/style.css`.
+
+## Skills, MCP servers, Plugins and coherence (M7.15)
+
+`suites/catalog.cjs` covers the Skills and MCP servers pages (Installed and Browse), the consent copy, the untrusted-import flow, connect failure and success, per-tool access and the naming of the product.
+`suites/coherence.cjs` covers Plugins (grant dialog, receipts, emit), Memory dream restore, the Get started checklist, saved and unsaved permissions, and the Control Center scope badges.
+Both mock the controller with `page.route` (registry calls never reach a third-party site), so the read-only pass writes nothing. WRITE tests need a scratch controller built from 1b1ce71 or later; the MCP one starts
+`fixtures/fake-mcp.cjs` as a real stdio server. The live pass (`BASE_URL`) only reads: it checks the index status against `/api/registry/stats` and that the pages load.

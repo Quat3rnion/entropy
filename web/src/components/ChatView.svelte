@@ -8,7 +8,9 @@
   import Markdown from './Markdown.svelte';
   import NoProject from './NoProject.svelte';
   import ChatComposer from './ChatComposer.svelte';
-  import {ui, projectLabel} from '../lib/store.svelte.js';
+  import Readiness from './Readiness.svelte';
+  import {ui, projectLabel, goTo} from '../lib/store.svelte.js';
+  import {readinessView, modelStep} from '../lib/catalog.js';
   import {api, post, enc} from '../lib/api.js';
   import {relTime, clock, sessionOptions, redactText, shortId, liveSession} from '../lib/format.js';
   import {chatModelOptions, chatModelFields, modelInfo} from '../lib/routing.js';
@@ -24,6 +26,7 @@
   const modelOpts = $derived(chatModelOptions((routes ?? []).filter(r => !r.project_id || r.project_id === ui.project), providers));
   const modelSel = $derived(ui.chatModel[ui.project] ?? '');
   const disabledCount = $derived((providers ?? []).filter(p => !p.enabled).length);
+  const ready = $derived(readinessView(ui.readiness));
   const sessionChoices = $derived(sessionOptions(sessions));
   const sel = $derived((sessions ?? []).find(s => s.id === sid));
   const orchestrator = $derived(ui.agentsGlobal?.name ?? 'orchestrator');
@@ -102,6 +105,7 @@
   <NoProject text="Chat talks to the orchestrator of one project." />
 {:else}
 <div class="stack">
+  <Readiness variant="inline" compact why="Chat answers with a model. Until a provider is added, the controller can only reply with an error." />
   <section class="panel console" aria-labelledby="ch-h">
     <header class="c-head">
       <h2 id="ch-h">Chat</h2>
@@ -169,6 +173,8 @@
                   {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>
                 <div class="m-body"><p class="note bad" role="alert" data-chat-model-error><b>No model answered.</b> {redactText(t.modelError)}</p>
                   <p class="hint xs">The controller made no reply, so none is shown. Choose another model or route above, or check Providers and Model routes in Control Center.</p>
+                  <div class="cluster" data-model-help>{#if ready.known && modelStep(ready) && !modelStep(ready).done}<button class="btn small primary" onclick={() => goTo('settings:providers')}>Add a model provider</button>{:else}<button class="btn small" onclick={() => goTo('settings:agents')}>Open Control Center, Agents</button>{/if}
+                    <button class="btn small" onclick={() => goTo('settings:providers')}>Open Control Center, Providers</button></div>
                   {#if t.text.trim() && t.text.trim() !== t.modelError.trim()}<details class="disclosure"><summary>Text the controller sent with the error</summary><div class="dbody"><pre aria-label="Controller text">{redactText(t.text)}</pre></div></details>{/if}</div>
               </div>
             {:else if t.text.trim()}

@@ -1,6 +1,5 @@
 <script>
   import {onMount} from 'svelte';
-  import ExtensionsView from './ExtensionsView.svelte';
   import AuthPanel from './AuthPanel.svelte';
   import SchedulesPanel from './SchedulesPanel.svelte';
   import NotificationsPanel from './NotificationsPanel.svelte';
@@ -14,18 +13,18 @@
   import Receipts from './Receipts.svelte';
   import ProjectLocation from './ProjectLocation.svelte';
   import PathField from './PathField.svelte';
-  import ProjectEnroll from './ProjectEnroll.svelte';
   import SshNote from './SshNote.svelte';
-  import {ui, submit, refreshHealth, refreshUsage, refreshAgents, projectRows, projectLabel, locateProject} from '../lib/store.svelte.js';
+  import {ui, submit, refreshHealth, refreshUsage, refreshAgents, projectRows, projectLabel, locateProject, goTo} from '../lib/store.svelte.js';
   import {api, post, put, enc} from '../lib/api.js';
   import {sessionOptions, usageStats, pct, num, shortId, relTime, level, THRESHOLDS, REDACTION_RULES, redactText} from '../lib/format.js';
 
   const POLICY = {patch_only: 'Export a local patch.', draft_pr_mr: 'Open a draft pull or merge request.', human_approval: 'Require human approval before merge.', auto_merge: 'Allow merge after required checks pass.'};
+  // Every group says whose setting it is. Skills, MCP servers and Plugins are pages of their own in the main navigation, not settings.
   const GROUPS = [
-    ['Controller', [['health', 'Health'], ['security', 'Security'], ['auth', 'Authentication'], ['schedules', 'Schedules'], ['notifications', 'Notifications'], ['receipts', 'Action receipts']]],
-    ['Workspace', [['location', 'Project location'], ['project', 'Publication policy'], ['agents', 'Agents'], ['permissions', 'Tool permissions'], ['providers', 'Providers'], ['extensions', 'Extensions']]],
-    ['Observability', [['usage', 'Usage'], ['runtime', 'Runtime']]],
-    ['Interface', [['display', 'Display']]]
+    ['Controller', 'Global', 'These settings belong to the controller and apply to every project.', [['health', 'Health'], ['security', 'Security'], ['auth', 'Authentication'], ['notifications', 'Notifications'], ['usage', 'Usage'], ['runtime', 'Runtime']]],
+    ['Models and agents', 'Global and project', 'Providers and tool permissions are global. Agents are global, and a project can override one by name.', [['providers', 'Providers'], ['agents', 'Agents'], ['permissions', 'Tool permissions']]],
+    ['Project', 'Project', 'These settings belong to the open project.', [['location', 'Project location'], ['project', 'Publication policy'], ['schedules', 'Schedules']]],
+    ['This browser', 'Browser only', 'These live in this browser or this tab. The controller does not keep them.', [['display', 'Display'], ['receipts', "This tab's action log"]]]
   ];
   let unread = $state(null);
   async function countUnread() { try { unread = (await api('/notifications?unread=1')).length; } catch { unread = null; } }
@@ -50,8 +49,8 @@
   <div class="view-head"><h1 style="font-size:var(--fs-lg)">Control Center</h1><span class="faint">Controller, workspace and interface settings in one place. Read-only unless a form is shown.</span></div>
   <div class="cc">
     <nav class="cc-nav" aria-label="Control Center sections">
-      {#each GROUPS as [name, items] (name)}
-        <div class="group"><span class="eyebrow">{name}</span>
+      {#each GROUPS as [name, scope, why, items] (name)}
+        <div class="group" data-group={name}><div class="gh"><span class="eyebrow">{name}</span><span class="badge plain scope-badge" data-scope-badge title={why}>{scope}</span></div>
           {#each items as [id, label] (id)}
             <button aria-current={ui.cc === id ? 'page' : undefined} onclick={() => (ui.cc = id)}>{label}{#if id === 'receipts' && ui.receipts.length}<span class="count">{ui.receipts.length}</span>{:else if id === 'notifications' && unread}<span class="count" data-unread>{unread}</span>{/if}</button>
           {/each}
@@ -118,8 +117,8 @@
 
     {:else if ui.cc === 'receipts'}
       <section class="panel" aria-labelledby="r-h">
-        <header><h2 id="r-h">Action receipts {#if ui.receipts.length}<span class="count">{ui.receipts.length}</span>{/if}</h2></header>
-        <div class="body flush"><div style="padding: var(--s-3) var(--s-4)"><p class="hint">Each row is an action this browser tab sent, with the controller's answer. Receipts live in memory and clear on reload. The controller's own event log is authoritative.</p></div>
+        <header><h2 id="r-h">This tab's action log {#if ui.receipts.length}<span class="count">{ui.receipts.length}</span>{/if}</h2><span class="badge plain">browser only</span></header>
+        <div class="body flush"><div style="padding: var(--s-3) var(--s-4)"><p class="hint" data-log-note>Each row is an action this browser tab sent, with the controller's answer. It lives in memory and clears on reload. It is <b>not</b> the controller's event log, not the durable receipts that plugins leave (see Plugins), and not the delivery status of a message.</p></div>
           <Receipts limit={50} /></div>
       </section>
 
@@ -140,8 +139,9 @@
         </div>
       </section>
       <section class="panel" aria-labelledby="pe-h">
-        <header><h2 id="pe-h">Create, enroll or clone a project</h2></header>
-        <div class="body"><ProjectEnroll wide /></div>
+        <header><h2 id="pe-h">Creating a project</h2></header>
+        <div class="body"><p class="hint" data-create-elsewhere>Projects are created, enrolled and cloned in one place: the <b>Projects panel</b> in the left sidebar. This page only changes where the open project's checkout is.</p>
+          <div><button class="btn small primary" onclick={() => goTo('projects')}>Open the Projects panel</button></div></div>
       </section>
       <SshNote />
 
@@ -166,9 +166,6 @@
 
     {:else if ui.cc === 'providers'}
       <ProvidersView />
-
-    {:else if ui.cc === 'extensions'}
-      <ExtensionsView />
 
     {:else if ui.cc === 'usage'}
       <section class="panel" aria-labelledby="u-h">

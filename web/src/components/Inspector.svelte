@@ -102,7 +102,7 @@
             </ul>
           {/if}
           <CardSchedule {card} />
-          <h3>Action receipts</h3>
+          <h3>Action log (this tab)</h3>
           <Receipts target={card.title} limit={5} />
         {:else if ui.tab === 'workspace'}
           <dl class="kv">

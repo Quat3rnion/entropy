@@ -8,7 +8,7 @@
 {#if !list.length}
   <p class="hint">{target ? 'No action was taken on this card in this browser tab.' : 'No action has been taken in this browser tab yet.'}</p>
 {:else}
-  <ul class="rows" aria-label="Action receipts">
+  <ul class="rows" aria-label="Action log of this tab">
     {#each list as r (r.at + r.text)}
       <li class="between" style="padding: var(--s-2) var(--s-4)">
         <span class="cluster">

@@ -7,12 +7,15 @@
   import {ui, submit, refreshAgents} from '../lib/store.svelte.js';
   import {api, put, post, enc} from '../lib/api.js';
   import {relTime, clock, shortId} from '../lib/format.js';
+  import {savedState} from '../lib/catalog.js';
   import {PERMISSIONS, permissionSet, patternProblem, rulesProblem, evaluatePermission, permissionPayload, sameSet, permissionAgents} from '../lib/orchestrator.js';
 
   let agent = $state(''), saved = $state(null), setErr = $state(''), def = $state('deny'), rules = $state([]), loading = $state(false);
+  let savedFlag = $state('unknown'), savedErr = $state(''), defSel = $state();
   let pending = $state(null), pendErr = $state(''), decideErr = $state(''), filter = $state('all'), probe = $state('');
   const choices = $derived(permissionAgents({orchestrator: ui.agentsGlobal?.name ?? 'orchestrator', agents: ui.agents ?? []}));
   const draft = $derived({default: def, rules});
+  const firstSave = $derived(savedFlag === 'unsaved');
   const dirty = $derived(!!saved && !sameSet(saved, {default: def, rules: rules.map(r => ({pattern: r.pattern.trim(), permission: r.permission}))}));
   const problem = $derived(rulesProblem(rules));
   const preview = $derived(probe.trim() ? evaluatePermission(draft, probe.trim()) : null);
@@ -22,8 +25,11 @@
   async function loadSet() {
     saved = null; setErr = ''; if (!agent) return;
     const id = agent; loading = true;
+    savedFlag = 'unknown'; savedErr = '';
     try { const s = permissionSet(await api(`/permissions/${enc(id)}`)); if (id !== agent) return; saved = s; def = s.default; rules = s.rules.map(r => ({...r})); }
     catch (e) { if (id === agent) setErr = e.message; } finally { loading = false; }
+    // The policy answer is the same for "never saved" and "saved on purpose as deny-all". This asks which one it is.
+    try { const r = await api(`/permissions/${enc(id)}/saved`); if (id === agent) savedFlag = savedState(r); } catch (e) { if (id === agent) { savedFlag = 'unknown'; savedErr = e.message; } }
   }
   async function loadPending() {
     try { pending = await api('/permissions/pending'); pendErr = ''; } catch (e) { pendErr = e.message; }
@@ -40,7 +46,7 @@
 </script>
 
 <div class="stack">
-  <div class="note info" role="note"><b>The controller enforces tool permissions.</b> This page edits the policy and records your decisions. An agent that has no saved policy is denied everything, and a saved policy that denies everything reads the same, so the page cannot tell them apart.</div>
+  <div class="note info" role="note"><b>The controller enforces tool permissions.</b> This page edits the policy and records your decisions. An agent that has no saved policy is denied everything, and a saved policy that denies everything denies the same way, so this page asks the controller which one it is.</div>
 
   <section class="panel" aria-labelledby="tp-h">
     <header><h2 id="tp-h">Tool permissions</h2></header>
@@ -51,6 +57,12 @@
       {:else if setErr}<p class="note bad" role="alert">Could not read the policy for {agent}: {setErr}</p>
       {:else if loading || !saved}<p class="hint">Loading the policy...</p>
       {:else}
+        {#if savedFlag === 'unsaved'}
+          <div class="note warn" role="status" data-saved-state="unsaved"><b>No saved policy for {agent}: deny-all default.</b> Nothing was ever saved for this agent, so the controller denies every tool. That is the default, not a choice someone made.
+            <div class="cluster" style="margin-top:var(--s-2)"><button type="button" class="btn small primary" onclick={() => defSel?.focus()} data-create-policy>Create a policy</button><span class="faint xs">Choose a default and add rules below, then press Create policy.</span></div></div>
+        {:else if savedFlag === 'saved'}
+          <p class="note info" role="status" data-saved-state="saved"><b>Saved policy.</b> A policy was saved for {agent}{saved?.default === 'deny' && !saved?.rules.length ? ', and it deliberately denies everything' : ''}.</p>
+        {:else if savedErr}<p class="note warn" role="status" data-saved-state="unknown">Whether a policy was saved for {agent} could not be read ({savedErr}), so the page does not say which it is.</p>{/if}
         <div class="rule-explain item-card" data-explain>
           <h3 class="eyebrow">How a rule is chosen</h3>
           <ol class="plain steps-list">
@@ -60,9 +72,9 @@
             <li><b>No rule matches: the default applies.</b></li>
           </ol>
         </div>
-        <form class="form" onsubmit={e => { e.preventDefault(); if (!problem && dirty) save(); }} aria-label="Policy for {agent}">
+        <form class="form" onsubmit={e => { e.preventDefault(); if (!problem && (dirty || firstSave)) save(); }} aria-label="Policy for {agent}">
           <label class="field narrow"><span>Default when no rule matches</span>
-            <select bind:value={def}>{#each PERMISSIONS as p (p)}<option value={p}>{p}</option>{/each}</select></label>
+            <select bind:value={def} bind:this={defSel}>{#each PERMISSIONS as p (p)}<option value={p}>{p}</option>{/each}</select></label>
           <h3 class="eyebrow">Rules {rules.length ? `(${rules.length})` : ''}</h3>
           {#if !rules.length}<p class="hint">No rules. Every tool gets the default.</p>{/if}
           <ol class="plain rules" aria-label="Rules for {agent}">
@@ -83,7 +95,7 @@
           </ol>
           <div class="cluster"><button type="button" class="btn small" onclick={addRule}>Add rule</button></div>
           {#if problem}<p class="hint bad-t" role="status">{problem}</p>{/if}
-          <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem || !dirty}>Save policy</button>
+          <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem || !(dirty || firstSave)} data-save>{firstSave ? 'Create policy' : 'Save policy'}</button>
             <button type="button" class="btn" disabled={!dirty} onclick={loadSet}>Discard changes</button>
             {#if dirty}<span class="faint small">Unsaved changes</span>{/if}</div>
         </form>

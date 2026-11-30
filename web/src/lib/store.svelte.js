@@ -1,11 +1,14 @@
 import {api, post, del, readAll, enc} from './api.js';
 import * as prefs from './prefs.js';
 import {shortId, makeReceipt, pushReceipt, toggleIn} from './format.js';
+import {readinessTarget} from './catalog.js';
 
 const storage = typeof localStorage !== 'undefined' ? localStorage : null;
 const initial = prefs.load(storage);
 // The reviewer name is a browser-only preference. It keeps the key the Knowledge view always used, so an earlier choice survives.
-const REVIEWER_KEY = 'entropy.reviewer';
+const REVIEWER_KEY = 'entropy.reviewer', READY_KEY = 'entropy.readiness.dismissed';
+// The "Get started" card in the rail can be dismissed in this browser. It comes back when a required step becomes undone again.
+const readDismissed = () => { try { return storage?.getItem(READY_KEY) ?? ''; } catch { return ''; } };
 initial.reviewer = (() => { try { return storage?.getItem(REVIEWER_KEY) ?? ''; } catch { return ''; } })();
 const urlProject = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('project') : '';
 if (urlProject) initial.project = urlProject.trim();
@@ -23,7 +26,7 @@ export const ui = $state({
   sections: null, sectionsError: '', moving: {}, chat: {}, chatHistory: [], chatModel: {},
   cardList: null, cardsError: '', agents: null, agentsGlobal: null, agentsError: '',
   health: null, usage: null, usageError: '', runs: null, now: Date.now(),
-  receipts: [], lastTick: null,
+  receipts: [], lastTick: null, readiness: null, readinessError: '', readyDismissed: readDismissed(), createOpen: false,
   busy: false, notice: '', failure: ''
 });
 
@@ -357,6 +360,19 @@ export async function refreshHealth() {
   } catch (e) { ui.health = {status: 'unreachable', ms: null, at: Date.now(), error: e.message}; }
 }
 
+// GET /api/readiness answers {ready, steps:[{id, title, done, detail, view}]}. A controller without it shows no checklist rather than an invented one.
+export async function refreshReadiness() {
+  try { ui.readiness = await api('/readiness'); ui.readinessError = ''; } catch (e) { ui.readinessError = e.message; }
+}
+// The dismissal is stored with the list of steps that were open, so a step that becomes undone brings the card back.
+export function dismissReadiness(openIds) { ui.readyDismissed = [...openIds].sort().join(','); try { storage?.setItem(READY_KEY, ui.readyDismissed); } catch { /* ignore */ } }
+// Go where a readiness step points: a view, a Control Center page, or the one place that creates projects (the Projects panel in the sidebar).
+export function goTo(view) {
+  const t = readinessTarget(view); if (!t) return false;
+  if (t.view === 'projects') { ui.rail = true; ui.createOpen = true; setTimeout(() => document.getElementById('rail-create-summary')?.focus(), 250); return true; }
+  ui.view = t.view; if (t.cc) ui.cc = t.cc; ui.rail = false; return true;
+}
+
 export async function refreshUsage() {
   try { ui.usage = await api('/usage'); ui.usageError = ''; } catch (e) { ui.usageError = e.message; }
 }
@@ -369,13 +385,13 @@ let timer, clockTimer;
 export function startPolling() {
   stopPolling();
   const loop = async () => {
-    if (!document.hidden && !ui.busy) await Promise.all([refreshHealth(), refreshBoard(), refreshDetail(), refreshSessions(), refreshProjects(), refreshUsage(), refreshRuns(), refreshAgents()]);
+    if (!document.hidden && !ui.busy) await Promise.all([refreshHealth(), refreshBoard(), refreshDetail(), refreshSessions(), refreshProjects(), refreshUsage(), refreshRuns(), refreshAgents(), refreshReadiness()]);
     timer = setTimeout(loop, 5000);
   };
   timer = setTimeout(loop, 5000);
   clockTimer = setInterval(() => { ui.now = Date.now(); }, 2000);
   if (ui.project) refreshBoard();
-  refreshHealth(); refreshSessions(); refreshProjects(); refreshUsage(); refreshRuns(); refreshAgents();
+  refreshHealth(); refreshSessions(); refreshProjects(); refreshUsage(); refreshRuns(); refreshAgents(); refreshReadiness();
   return stopPolling;
 }
 export function stopPolling() { clearTimeout(timer); clearInterval(clockTimer); }

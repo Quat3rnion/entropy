@@ -8,6 +8,7 @@
   import MemoryMap from './MemoryMap.svelte';
   import MemoryDetail from './MemoryDetail.svelte';
   import MemoryEntryForm from './MemoryEntryForm.svelte';
+  import DreamHistory from './DreamHistory.svelte';
   import {ui, cardChoices, projectRows, refreshAgents} from '../lib/store.svelte.js';
   import {api, enc} from '../lib/api.js';
   import {shortId} from '../lib/format.js';
@@ -35,7 +36,7 @@
   const hlEdges = $derived(panel === 'chain' && chain ? chainLinkKeys(chain.view) : null);
   const limitHit = $derived(graph && f.limit > 0 && graph.nodes.length >= f.limit);
   const filtered = $derived(!!(f.scope || f.kind || f.tag || f.status !== 'active'));
-  const tabs = $derived([{id: 'detail', label: 'Entry'}, {id: 'chain', label: 'Chain'}, {id: 'recall', label: 'Recall'}, {id: 'entry', label: editing ? 'Edit' : 'New entry'}]);
+  const tabs = $derived([{id: 'detail', label: 'Entry'}, {id: 'chain', label: 'Chain'}, {id: 'recall', label: 'Recall'}, {id: 'dreams', label: 'Dreams'}, {id: 'entry', label: editing ? 'Edit' : 'New entry'}]);
 
   async function loadGraph() {
     const my = ++gtoken; loading = true;
@@ -184,6 +185,8 @@
                 <ul class="plain stack tight" aria-label="Links in reach">{#each v.links as l (linkKey(l))}<li class="xs" data-reach-link={l.kind}>{titleOf(l.from) ?? shortId(l.from.replace(/^mem-/, ''))} <b>{linkLabel(l.kind)}</b> {titleOf(l.to) ?? shortId(l.to.replace(/^mem-/, ''))} <span class="faint">weight {l.weight}</span></li>{/each}</ul>
               {/if}
             {/if}
+          {:else if panel === 'dreams'}
+            <DreamHistory nodes={graph?.nodes ?? []} {ctx} onrestored={reload} />
           {:else if panel === 'recall'}
             <p class="hint xs">Recall ranks active entries by words, salience, confidence, pinning and recency, the way an agent would. <b>The controller counts each recall as an access</b> of the entries it returns, so it runs only when you press the button. It matches letters and digits of two or more characters.</p>
             <form class="form" onsubmit={e => { e.preventDefault(); runRecall(); }} aria-label="Recall">
