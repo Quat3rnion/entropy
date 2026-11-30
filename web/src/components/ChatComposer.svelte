@@ -1,0 +1,265 @@
+<script>
+  // The chat composer: a text area with inline attachment chips, a + menu, file upload (picker, drag and drop, pasted images) through
+  // POST /api/chat/attachments, /command, $skill and @tool completion, send and history keys, and a small floating decode-speed indicator above it.
+  // Uploads need a recorded session (the endpoint stores files per session id; an id is never typed or invented). The controller never returns stored bytes,
+  // so a preview shows the bytes this page still holds from the upload and otherwise only the record. Nothing here reads a file's content on the controller.
+  import {tick} from 'svelte';
+  import ConfirmButton from './ConfirmButton.svelte';
+  import Dialog from './Dialog.svelte';
+  import {ui, cardChoices, projectRows} from '../lib/store.svelte.js';
+  import {api, post, del, enc} from '../lib/api.js';
+  import {humanSize, relTime, outputSpeed, cardOptions, filterOptions, redactText, shortId} from '../lib/format.js';
+  import {tokenAt, suggest, applySuggestion} from '../lib/orchestrator.js';
+  import {MAX_LABEL, fileProblem, officeKind, imageFileName, isImage, tokenFor, chipsInText, removeToken, insertToken, serializeInput, isSendKey, pickerStep, pickerAccept, pushHistory, historyKey, recall, joinAbs, isAbs, cardRef} from '../lib/attachments.js';
+
+  let {text = $bindable(''), sid = '', project = '', commands = null, skills = null, tools = null, sending = false, usage = null, usageErr = '', usageScope = 'all',
+    onsend, onslash, onstart, cmdErr = '', cmdLoading = false, skillErr = '', toolErr = '', catalogLine = ''} = $props();
+
+  let caret = $state(0), dismissed = $state(false), active = $state(0), area = $state(), fileInput = $state();
+  let chips = $state([]), undo = $state(null), records = $state(null), recErr = $state(''), uploading = $state([]), uploadErr = $state(''), dragOver = $state(false);
+  let menu = $state(false), menuEl = $state(), plus = $state(), preview = $state(null), office = $state(null), refKind = $state(''), refList = $state(null), refErr = $state('');
+  let hist = $state({index: null, draft: ''}), refQ = $state('');
+  const local = new Map();
+  const uid = Math.random().toString(36).slice(2, 7);
+
+  const token = $derived(dismissed ? null : tokenAt(text, caret));
+  const items = $derived(suggest(token, commands ?? [], skills ?? [], 8, tools ?? []));
+  const open = $derived(items.length > 0);
+  const live = $derived(chipsInText(text, chips));
+  const sp = $derived(outputSpeed(usage));
+  const dir = $derived(projectRows().rows.find(r => r.id === project)?.directory ?? '');
+
+  async function loadRecords() {
+    if (!sid) { records = null; recErr = ''; return; } const id = sid;
+    try { const r = await api(`/chat/attachments?session=${enc(id)}`); if (id === sid) { records = r; recErr = ''; } } catch (e) { if (id === sid) recErr = e.message; }
+  }
+  $effect(() => { sid; chips = []; undo = null; uploadErr = ''; local.forEach(v => v.url && URL.revokeObjectURL(v.url)); local.clear(); records = null; loadRecords(); });
+  $effect(() => () => local.forEach(v => v.url && URL.revokeObjectURL(v.url)));
+
+  const sync = () => { caret = area?.selectionStart ?? text.length; };
+  function oninput() { dismissed = false; active = 0; hist = {index: null, draft: ''}; undo = null; sync(); }
+  async function put(next, at) { text = next; await tick(); area?.focus(); area?.setSelectionRange(at, at); caret = at; }
+
+  function accept(i = active) {
+    const item = items[i]; if (!item || !token) return;
+    const r = applySuggestion(text, token, item); dismissed = false; active = 0; put(r.text, r.caret);
+  }
+  $effect(() => { if (token?.kind === 'command' && !commands && !cmdErr) onslash?.(); });
+
+  // ---- keys ----
+  function keydown(e) {
+    if (open) {
+      const step = pickerStep(e);
+      if (step) { e.preventDefault(); active = (active + step + items.length) % items.length; return; }
+      if (pickerAccept(e)) { e.preventDefault(); accept(); return; }
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); dismissed = true; return; }
+    }
+    const h = historyKey(e, area, hist);
+    if (h) { const r = recall(ui.chatHistory, hist, h, text); if (r.text !== text || r.state !== hist) { e.preventDefault(); hist = r.state; put(r.text, r.text.length); } return; }
+    if (isSendKey(e)) { e.preventDefault(); send(); }
+  }
+
+  async function send() {
+    if (sending || !text.trim() || !project) return;
+    const r = serializeInput(text, chips, records ?? []);
+    if (r.missing.length) { uploadErr = `${r.missing.map(c => c.name).join(', ')} is not in the controller's attachment list any more, so it was not sent. Remove it from the message or attach it again.`; return; }
+    uploadErr = '';
+    const ok = await onsend(r.input);
+    if (ok) { ui.chatHistory = pushHistory(ui.chatHistory, text); hist = {index: null, draft: ''}; text = ''; caret = 0; chips = chips.filter(c => !r.sent.some(x => x.id === c.id)); undo = null; }
+    await tick(); area?.focus();
+  }
+
+  // ---- upload ----
+  const toBase64 = file => new Promise((res, rej) => { const fr = new FileReader(); fr.onerror = () => rej(new Error('The file could not be read.')); fr.onload = () => res(String(fr.result).split(',')[1] ?? ''); fr.readAsDataURL(file); });
+  function addFiles(files) {
+    uploadErr = ''; const list = [...(files ?? [])];
+    if (!list.length) return;
+    if (!sid) { uploadErr = 'Files are stored per recorded session. Start a recorded session first, then attach.'; return; }
+    const queue = []; for (const f of list) { const p = fileProblem(f); if (p) { uploadErr = p; continue; } queue.push(f); }
+    const first = queue.find(f => officeKind(f.name, f.type));
+    if (first) { office = {file: first, rest: queue.filter(f => f !== first)}; return; }
+    queue.forEach(upload);
+  }
+  async function upload(file) {
+    const key = uid + Math.random();
+    uploading = [...uploading, {key, name: file.name}];
+    try {
+      const data = await toBase64(file), mime = file.type || 'application/octet-stream';
+      const rec = await post('/chat/attachments', {session_id: sid, name: file.name || imageFileName(mime), mime, data}, 120000);
+      local.set(rec.id, {file, url: isImage(mime) ? URL.createObjectURL(file) : ''});
+      attach(rec);
+      await loadRecords();
+    } catch (e) { uploadErr = `${file.name}: ${e.message}`; }
+    finally { uploading = uploading.filter(u => u.key !== key); }
+  }
+  function attach(rec, atCaret = true) {
+    const t = tokenFor(rec.name, chips.map(c => c.token)); chips = [...chips.filter(c => c.id !== rec.id), {id: rec.id, token: t, name: rec.name}];
+    const r = insertToken(text, t, atCaret ? area?.selectionStart ?? text.length : text.length); put(r.text, r.caret);
+  }
+  function picked(e) { addFiles(e.currentTarget.files); e.currentTarget.value = ''; }
+  function paste(e) {
+    const files = [...(e.clipboardData?.files ?? [])]; if (!files.length) return;
+    e.preventDefault(); addFiles(files.map(f => (f.name ? f : new File([f], imageFileName(f.type), {type: f.type}))));
+  }
+  const hasFiles = e => [...(e.dataTransfer?.types ?? [])].includes('Files');
+  const dragover = e => { if (!hasFiles(e)) return; e.preventDefault(); dragOver = true; };
+  const drop = e => { if (!hasFiles(e)) return; e.preventDefault(); dragOver = false; addFiles(e.dataTransfer.files); };
+
+  // ---- chips ----
+  function removeChip(c) { const r = removeToken(text, c.token); undo = {chip: c, at: r.at}; text = r.text; tick().then(() => area?.focus()); }
+  function undoRemove() { if (!undo) return; const r = insertToken(text, undo.chip.token, undo.at); undo = null; put(r.text, r.caret); }
+  const record = id => (records ?? []).find(r => r.id === id);
+  function show(c) { const rec = record(c.id); preview = {id: c.id, name: c.name, rec, local: local.get(c.id) ?? null, text: null}; const l = local.get(c.id); if (l && /^text\/|json|xml|javascript|yaml|csv|markdown/i.test(l.file.type) || (l && /\.(txt|md|log|json|ya?ml|toml|csv|rs|js|ts|py|sh|css|html)$/i.test(l.file.name))) l.file.slice(0, 4000).text().then(t => { if (preview?.id === c.id) preview = {...preview, text: t}; }); }
+  async function removeRecord(rec) {
+    try { await del(`/chat/attachments/${enc(rec.id)}`); const c = chips.find(x => x.id === rec.id); if (c) { text = removeToken(text, c.token).text; chips = chips.filter(x => x.id !== rec.id); } local.get(rec.id)?.url && URL.revokeObjectURL(local.get(rec.id).url); local.delete(rec.id); uploadErr = ''; }
+    catch (e) { uploadErr = `${rec.name}: ${e.message}`; }
+    await loadRecords();
+  }
+
+  // ---- + menu ----
+  function openMenu() { menu = true; tick().then(() => menuEl?.querySelector('[role=menuitem]:not([aria-disabled=true])')?.focus()); }
+  function closeMenu(back = true) { menu = false; if (back) plus?.focus(); }
+  function menuKey(e) {
+    const its = [...menuEl.querySelectorAll('[role=menuitem]')], i = its.indexOf(document.activeElement);
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeMenu(); }
+    else if (pickerStep(e)) { e.preventDefault(); its[(i + pickerStep(e) + its.length) % its.length]?.focus(); }
+    else if (e.key === 'Home') { e.preventDefault(); its[0]?.focus(); } else if (e.key === 'End') { e.preventDefault(); its.at(-1)?.focus(); }
+    else if (e.key === 'Tab') closeMenu(false);
+  }
+  const pickFile = () => { closeMenu(false); fileInput?.click(); };
+  async function openRef(kind) {
+    closeMenu(false); refKind = kind; refQ = ''; refList = null; refErr = '';
+    if (kind === 'file') { try { refList = await api(`/fs/project?project=${enc(project)}&path=`); } catch (e) { refErr = e.message; refList = []; } }
+  }
+  const refOptions = $derived(refKind === 'file' ? (refList ?? []).map(e => ({value: e.path, label: e.name, sub: `${e.kind === 'directory' ? 'directory' : humanSize(e.size ?? 0)} | ${joinAbs(dir, e.path)}`})) : cardOptions(cardChoices()));
+  const refShown = $derived(filterOptions(refOptions, refQ).slice(0, 40));
+  function refKey(e) { if (e.key === 'ArrowDown') { e.preventDefault(); e.currentTarget.closest('.dialog-body').querySelector('.pk-row')?.focus(); } }
+  function insertRef(value) {
+    let t = ''; if (refKind === 'file') { const e = (refList ?? []).find(x => x.path === value); if (e && isAbs(joinAbs(dir, e.path))) t = joinAbs(dir, e.path); } else { const c = cardChoices().find(x => x.id === value); if (c) t = cardRef(c); }
+    refKind = ''; if (!t) return; const r = insertToken(text, t, area?.selectionStart ?? text.length); put(r.text, r.caret);
+  }
+  const usageNote = $derived(usageErr ? 'usage unavailable' : usageScope === 'session' ? 'this session' : 'all sessions');
+</script>
+
+<form class="composer" class:drag={dragOver} onsubmit={e => { e.preventDefault(); send(); }} aria-label="Message composer" ondragover={dragover} ondragleave={() => (dragOver = false)} ondrop={drop}>
+  <div class="speed-float" role="status" aria-label="Decode speed" data-speed data-state={sp.state} data-source={sp.source} title={usageErr ? usageErr : `${sp.why} Scope: ${usageNote}.`}>
+    <span class="sf-k">decode</span>
+    {#if usageErr}<span class="sf-v unk">unavailable</span>
+    {:else if sp.state === 'known'}<span class="sf-v">{sp.text}</span><span class="sf-u">tok/s</span>
+    {:else if sp.state === 'loading'}<span class="sf-v unk">...</span>
+    {:else}<span class="sf-v unk">unknown</span><span class="sf-u">tok/s</span>{/if}
+    <span class="sf-s">{usageNote}</span>
+    <button type="button" class="sf-b" onclick={() => { ui.view = 'settings'; ui.cc = 'usage'; }} aria-label="Open the detailed usage breakdown in Control Center">details</button>
+  </div>
+
+  {#if live.length || undo}
+    <ul class="att-chips plain" aria-label="Attachments in this message">
+      {#each live as c (c.id)}
+        <li class="att-chip" data-chip={c.name}>
+          <button type="button" class="ac-open" onclick={() => show(c)} aria-label="Preview {c.name}"><span class="ac-ico" aria-hidden="true">{isImage(record(c.id)?.mime) ? 'img' : 'file'}</span><span class="ac-n truncate">{c.name}</span>{#if record(c.id)}<span class="faint xs">{humanSize(record(c.id).size)}</span>{/if}</button>
+          <button type="button" class="ac-x" onclick={() => removeChip(c)} aria-label="Remove {c.name} from the message">x</button>
+        </li>
+      {/each}
+      {#if undo}<li class="att-undo" role="status"><span class="xs">Removed {undo.chip.name} from the message.</span> <button type="button" class="link xs" onclick={undoRemove}>Undo</button></li>{/if}
+    </ul>
+  {/if}
+  {#if uploading.length}<p class="hint xs" role="status" data-uploading>Uploading {uploading.map(u => u.name).join(', ')}...</p>{/if}
+
+  <div class="composer-box">
+    {#if open}
+      <ul class="suggest" id="sug-{uid}" role="listbox" aria-label={token?.kind === 'command' ? 'Slash commands' : token?.kind === 'tool' ? 'Tools' : 'Skills'}>
+        {#each items as it, i (it.name)}
+          <!-- svelte-ignore a11y_click_events_have_key_events -->
+          <li id="sug-{uid}-{i}" role="option" aria-selected={i === active} class:on={i === active} onmousedown={e => { e.preventDefault(); accept(i); }}>
+            <b>{it.insert}</b>{#if it.description}<span class="faint xs">{it.description}</span>{/if}</li>
+        {/each}
+      </ul>
+    {/if}
+    <label class="field"><span class="sr">Message to the orchestrator</span>
+      <textarea bind:this={area} bind:value={text} rows="2" role="combobox" aria-label="Message to the orchestrator" aria-autocomplete="list" aria-expanded={open} aria-controls={open ? `sug-${uid}` : undefined}
+        aria-activedescendant={open ? `sug-${uid}-${active}` : undefined} aria-haspopup="listbox" spellcheck="false"
+        placeholder="Message the orchestrator. / commands, $ skills, @ tools, + attach" oninput={oninput} onkeydown={keydown} onkeyup={sync} onclick={sync} onselect={sync} onpaste={paste}></textarea></label>
+    {#if dragOver}<div class="drop-hint" aria-hidden="true">Drop files to attach</div>{/if}
+  </div>
+
+  <div class="c-bar">
+    <div class="plus-wrap">
+      <button type="button" class="btn small" bind:this={plus} aria-haspopup="menu" aria-expanded={menu} aria-label="Attach or reference" onclick={() => (menu ? closeMenu() : openMenu())}>+</button>
+      {#if menu}
+        <!-- svelte-ignore a11y_interactive_supports_focus -->
+        <div class="plus-menu" role="menu" aria-label="Attach or reference" bind:this={menuEl} onkeydown={menuKey}>
+          <button type="button" role="menuitem" aria-disabled={!sid} tabindex="-1" onclick={() => (sid ? pickFile() : null)}>Attach a local file...<span class="faint xs">up to {MAX_LABEL}</span></button>
+          <button type="button" role="menuitem" aria-disabled={!dir} tabindex="-1" onclick={() => (dir ? openRef('file') : null)}>Reference a project file...<span class="faint xs">{dir ? 'inserts its absolute path' : 'the project has no directory'}</span></button>
+          <button type="button" role="menuitem" aria-disabled={!cardChoices().length} tabindex="-1" onclick={() => (cardChoices().length ? openRef('card') : null)}>Reference a card...<span class="faint xs">{cardChoices().length ? 'inserts its title and short id' : 'the project has no cards'}</span></button>
+          {#if !sid}<p class="pm-note xs">Files are stored per recorded session. <button type="button" class="link xs" role="menuitem" tabindex="-1" onclick={() => { closeMenu(false); onstart?.(); }}>Start a recorded session</button></p>{/if}
+        </div>
+      {/if}
+      <input type="file" multiple hidden bind:this={fileInput} onchange={picked} aria-label="Choose files to attach" data-file-input>
+    </div>
+    <button class="btn primary small" disabled={sending || !text.trim()}>{sending ? 'Sending...' : 'Send'}</button>
+    <span class="faint xs c-keys">Enter sends. Shift+Enter adds a line. Up and Down recall earlier messages.</span>
+  </div>
+  <p class="hint xs c-limit" data-limit>Files up to {MAX_LABEL}. Attached file content may be sent to the providers you configured. Drop files here, paste an image, or use +.</p>
+  {#if uploadErr}<p class="note bad" role="alert" data-upload-error>{uploadErr}</p>{/if}
+  {#if cmdErr}<p class="hint err">Slash commands could not be loaded, so they are not suggested: {cmdErr}</p>{:else if cmdLoading}<p class="hint xs" role="status">Loading slash commands from the controller...</p>{/if}
+  {#if skillErr}<p class="hint err">Skills could not be loaded, so only the built-in skill is suggested: {skillErr}</p>{/if}
+  {#if toolErr}<p class="hint err">Tools could not be loaded, so they are not suggested: {toolErr}</p>{/if}
+  {#if catalogLine}<p class="hint xs c-cat" data-catalog>{catalogLine}</p>{/if}
+
+  {#if sid}
+    <details class="up-list">
+      <summary>Uploaded in this session {#if records}<span class="count">{records.length}</span>{/if}</summary>
+      {#if recErr}<p class="note bad" role="alert">The attachment list could not be read: {recErr}</p>
+      {:else if !records}<p class="hint xs">Loading...</p>
+      {:else if !records.length}<p class="hint xs">Nothing uploaded in this session.</p>
+      {:else}
+        <ul class="plain stack tight" aria-label="Uploaded files">
+          {#each records as r (r.id)}
+            <li class="item-card up-item" data-attachment={r.name}>
+              <div class="between"><b class="truncate">{r.name}</b><span class="faint xs">{humanSize(r.size)} | {r.mime} | <time datetime={r.created_at}>{relTime(r.created_at, ui.now)}</time></span></div>
+              <p class="xs faint wrap-any">sha256 <code>{r.sha256.slice(0, 12)}</code> | stored on the controller host at <code>{r.path}</code></p>
+              <div class="cluster"><button type="button" class="btn small" onclick={() => attach(r, false)} aria-label="Insert {r.name} into the message">Insert</button>
+                <button type="button" class="btn small" onclick={() => show({id: r.id, name: r.name})} aria-label="Details of {r.name}">Details</button>
+                <ConfirmButton small label="Delete" confirmLabel="Confirm delete" onconfirm={() => removeRecord(r)} /></div>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </details>
+  {/if}
+</form>
+
+{#if preview}
+  <Dialog title="Attachment: {preview.name}" onclose={() => (preview = null)} label="Close the attachment preview">
+    {@const rec = preview.rec ?? record(preview.id)}
+    {#if rec}<dl class="kv small-kv" data-preview-meta><dt>Name</dt><dd>{rec.name}</dd><dt>Type</dt><dd>{rec.mime}</dd><dt>Size</dt><dd>{humanSize(rec.size)} ({rec.size} bytes)</dd><dt>SHA-256</dt><dd><code class="wrap-any">{rec.sha256}</code></dd><dt>Stored at</dt><dd><code class="wrap-any">{rec.path}</code> <span class="faint xs">on the controller host</span></dd></dl>
+    {:else}<p class="note warn">This attachment is not in the controller's list any more.</p>{/if}
+    {#if preview.local?.url}<img class="att-img" src={preview.local.url} alt="Preview of {preview.name}">
+    {:else if preview.text !== null && preview.local}<pre class="md-plain" aria-label="First 4000 characters of {preview.name}">{redactText(preview.text)}</pre>
+    {:else}<p class="hint" data-no-preview>{preview.local ? 'No preview is shown for this type of file.' : 'The controller does not return stored bytes, so there is no content preview after the page was reloaded.'}</p>{/if}
+  </Dialog>
+{/if}
+
+{#if office}
+  <Dialog title="Attach {office.file.name}" onclose={() => (office = null)} label="Cancel attaching this document">
+    {@const k = officeKind(office.file.name, office.file.type)}
+    <p><b>{k?.label ?? 'Document'}</b>, {humanSize(office.file.size)}. Choose what to attach.</p>
+    <div class="item-card"><b>Attach the original</b><p class="xs">Uploads the file as it is. The controller stores the bytes. A model can only use it if a tool or the provider can read this format.</p>
+      <button type="button" class="btn primary small" data-autofocus onclick={() => { const o = office; office = null; upload(o.file); o.rest.forEach(upload); }}>Attach original</button></div>
+    <div class="item-card"><b>Convert to text</b><p class="xs" data-no-convert>Not available. This page cannot extract text from {k?.label ?? 'this document'}, and the controller has no converter, so nothing would be produced. Only the original can be attached.</p>
+      <button type="button" class="btn small" disabled>Convert to text</button></div>
+  </Dialog>
+{/if}
+
+{#if refKind}
+  <Dialog title={refKind === 'file' ? 'Reference a project file' : 'Reference a card'} onclose={() => (refKind = '')} label="Close the reference picker">
+    {#if refErr}<p class="note bad" role="alert">The project files could not be listed: {refErr}</p>{/if}
+    <label class="field"><span>{refKind === 'file' ? 'Search the project root' : 'Search cards'}</span><input data-autofocus bind:value={refQ} autocomplete="off" spellcheck="false" onkeydown={refKey}></label>
+    <p class="hint xs">{refKind === 'file' ? 'Lists the top level of the enrolled directory. The text inserted is the absolute path on the controller host.' : 'Inserts the card title and its short id.'}</p>
+    {#if refKind === 'file' && refList === null && !refErr}<p class="hint">Loading...</p>
+    {:else if !refShown.length}<p class="hint">{refOptions.length ? 'Nothing matches.' : refKind === 'file' ? 'The project root has no entries.' : 'This project has no cards.'}</p>
+    {:else}<ul class="plain pk-list" aria-label={refKind === 'file' ? 'Project files' : 'Cards'}>
+      {#each refShown as o, i (o.value)}<li><button type="button" class="pk-row" data-ref={o.label} onclick={() => insertRef(o.value)}><span class="grow"><span class="truncate block">{o.label}</span><span class="faint xs truncate block">{o.sub}</span></span></button></li>{/each}
+    </ul>{/if}
+  </Dialog>
+{/if}

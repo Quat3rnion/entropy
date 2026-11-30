@@ -1,5 +1,5 @@
 <script>
-  import {ui, dispatchTick, focusProjects, projectLabel} from '../lib/store.svelte.js';
+  import {ui, focusProjects, projectLabel} from '../lib/store.svelte.js';
   import {connection, shortId} from '../lib/format.js';
   import {NAV} from '../lib/nav.js';
   const pname = $derived(ui.project ? projectLabel(ui.project) : '');
@@ -34,6 +34,4 @@
     <button aria-pressed={ui.theme === 'dark'} onclick={() => (ui.theme = 'dark')}>Dark</button>
     <button aria-pressed={ui.theme === 'light'} onclick={() => (ui.theme = 'light')}>Light</button>
   </div>
-  <button class="btn hide-s" onclick={() => (ui.palette = true)} aria-label="Open command palette" aria-keyshortcuts="Control+K"><kbd>Ctrl K</kbd></button>
-  <button class="btn primary" disabled={ui.busy || !ui.project} onclick={dispatchTick} title="Ask the controller to reserve work for ready cards in this project">Dispatch</button>
 </header>

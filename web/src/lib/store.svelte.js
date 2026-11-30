@@ -17,7 +17,7 @@ export const ui = $state({
   board: null, settings: null, boardErrors: [], meta: {}, detail: null, loadedAt: 0,
   sessions: null, sessionsError: '', session: '',
   projects: null, projectsError: '',
-  sections: null, sectionsError: '', moving: {}, chat: {},
+  sections: null, sectionsError: '', moving: {}, chat: {}, chatHistory: [],
   cardList: null, cardsError: '', agents: null, agentsGlobal: null, agentsError: '',
   health: null, usage: null, usageError: '', runs: null, now: Date.now(),
   receipts: [], lastTick: null,

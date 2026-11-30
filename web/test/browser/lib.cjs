@@ -55,6 +55,7 @@ async function discover() {
   // M7.9 endpoints (controller 991fd79 or later). The seed adds a global agent "auditor" with a project override.
   await safe('m79', BASE + 'api/agents/definitions/global', v => { d.m79 = Array.isArray(v); d.globalAgents = v; });
   await safe('presets', BASE + 'api/providers/presets', v => { d.presets = v; });
+  await safe('att', BASE + 'api/chat/attachments?session=none', v => { d.att = Array.isArray(v); });
   await safe('tools', BASE + 'api/tools', v => { d.tools = Array.isArray(v) ? v : []; });
   d.running = d.cards.filter(c => c.status === 'running').length;
   d.live = d.runs.filter(r => r.state !== 'terminated' && !r.terminal).length;
@@ -72,7 +73,7 @@ async function runTest(browser, data, def, vpName) {
   const missing = need.filter(n => !({
     project: !!data.projectId, cards: data.cards.length > 0, running: data.running > 0, sessions: data.sessions.length > 0,
     runs: data.runs.length > 0, agents: data.agents.length > 0 || !!data.global, multiproject: data.projects.length > 1, fs: Array.isArray(data.fsRoots) && data.fsRoots.length > 0, directory: !!data.directory,
-    m79: !!data.m79 && Array.isArray(data.presets) && data.presets.length > 0, seed79: !!data.globalAgents?.some(a => a.name === 'auditor'), tools: Array.isArray(data.tools) && data.tools.length > 0
+    m79: !!data.m79 && Array.isArray(data.presets) && data.presets.length > 0, seed79: !!data.globalAgents?.some(a => a.name === 'auditor'), tools: Array.isArray(data.tools) && data.tools.length > 0, att: !!data.att
   })[n]);
   if (missing.length) { rec.status = 'skip'; rec.note = `needs ${missing.join(', ')}`; results.push(rec); return rec; }
   const ctx = await browser.newContext({viewport: vp, reducedMotion: def.reducedMotion ? 'reduce' : 'no-preference'});
@@ -84,7 +85,7 @@ async function runTest(browser, data, def, vpName) {
   // /api/skills and /api/mcp are probed on purpose and answer 404 (the controller has no such endpoint). Chromium logs
   // every failed resource as a console error, so those two documented probes are ignored. Any other 4xx/5xx is a failure.
   // GET sections (M7.6), /api/providers and /api/extensions (M7.8) answer 404 on an older controller; the UI then shows the default columns and says why.
-  const probe = m => /\/api\/(skills|mcp)(\?.*)?$/.test(m.location().url || '') || (/\/api\/(projects\/[^/]+\/sections|providers(\/[^/]+\/auth|\/presets(\/oauth)?)?|tools|extensions|permissions\/pending|agents\/definitions\/global)(\?.*)?$/.test(m.location().url || '') && /status of 404/.test(m.text()));
+  const probe = m => /\/api\/(skills|mcp)(\?.*)?$/.test(m.location().url || '') || (/\/api\/(projects\/[^/]+\/sections|providers(\/[^/]+\/auth|\/presets(\/oauth)?)?|tools|chat\/attachments|extensions|permissions\/pending|agents\/definitions\/global)(\?.*)?$/.test(m.location().url || '') && /status of 404/.test(m.text()));
   page.on('console', m => { if (m.type() === 'error' && !probe(m) && !(def.allowResourceErrors && /Failed to load resource|status of/.test(m.text()))) errors.push('console: ' + m.text() + (m.location().url ? ' @ ' + m.location().url : '')); });
   await ctx.route('**/api/**', route => {
     const m = route.request().method();

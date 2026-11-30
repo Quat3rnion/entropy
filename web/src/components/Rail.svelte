@@ -1,7 +1,7 @@
 <script>
   import ProjectLocation from './ProjectLocation.svelte';
   import ProjectEnroll from './ProjectEnroll.svelte';
-  import {ui, cards, projectFocusTarget, openProject, closeProject, selectCard, projectRows} from '../lib/store.svelte.js';
+  import {ui, cards, dispatchTick, projectFocusTarget, openProject, closeProject, selectCard, projectRows} from '../lib/store.svelte.js';
   import {tick} from 'svelte';
   import {shortId, relTime, liveSession, shortPath, remoteLabel, filterProjects} from '../lib/format.js';
   const inWork = $derived(cards().filter(c => ['running', 'review', 'blocked', 'paused'].includes(c.status)));
@@ -74,7 +74,8 @@
   {/if}
 
   <section class="panel" aria-labelledby="rail-work">
-    <header><h2 id="rail-work" class="eyebrow">In work {#if ui.project}<span class="count">{inWork.length}</span>{/if}</h2></header>
+    <header><h2 id="rail-work" class="eyebrow">In work {#if ui.project}<span class="count">{inWork.length}</span>{/if}</h2>
+      <button class="btn small primary" disabled={ui.busy || !ui.project} onclick={() => { dispatchTick(); ui.rail = false; }} title="Ask the controller to reserve work for ready cards in this project">Dispatch</button></header>
     <div class="body">
       {#if !ui.project}<p class="hint" style="padding: var(--s-2)">Open a project to see running cards.</p>
       {:else if !ui.board}<p class="hint" style="padding: var(--s-2)">Loading...</p>
@@ -115,7 +116,9 @@
       <button aria-pressed={ui.theme === 'dark'} onclick={() => (ui.theme = 'dark')}>Dark</button>
       <button aria-pressed={ui.theme === 'light'} onclick={() => (ui.theme = 'light')}>Light</button>
     </div>
-    <button class="btn small" onclick={() => { ui.rail = false; ui.palette = true; }}>Commands</button>
   </div>
-  {#if ui.project}<div><button class="btn small ghost" onclick={closeProject}>Close project</button></div>{/if}
+  <div class="cluster rail-foot">
+    <button class="btn small ghost" onclick={() => { ui.rail = false; ui.palette = true; }} aria-keyshortcuts="Control+K" title="Open the command palette (Ctrl+K)">Commands <kbd>Ctrl K</kbd></button>
+    {#if ui.project}<button class="btn small ghost" onclick={closeProject}>Close project</button>{/if}
+  </div>
 </nav>
