@@ -9,6 +9,7 @@ use crate::auth::AuthStore;
 use crate::board::Board;
 use crate::boards::BoardRegistry;
 use crate::budget::{Budget, BudgetLedger};
+use crate::chat_attachments::AttachmentStore;
 use crate::dispatch::{Decision, Dispatcher, WaitReason};
 use crate::effect::EffectLedger;
 use crate::extension_catalog::ExtensionManager;
@@ -68,6 +69,7 @@ pub struct Controller {
     pub boards: Arc<BoardRegistry>,
     pub schedules: Arc<ScheduleStore>,
     pub permissions: Arc<PermissionStore>,
+    pub attachments: Arc<AttachmentStore>,
     pub otlp: Option<OtlpExporter>,
     pub dir: PathBuf,
 }
@@ -131,6 +133,7 @@ impl Controller {
             permissions: Arc::new(
                 PermissionStore::open(&dir.join("permissions.db")).map_err(|e| e.to_string())?,
             ),
+            attachments: Arc::new(AttachmentStore::open(dir).map_err(|e| e.to_string())?),
             otlp: std::env::var("ENTROPY_OTLP_ENDPOINT")
                 .ok()
                 .map(|endpoint| {

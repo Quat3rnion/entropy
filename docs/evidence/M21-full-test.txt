@@ -1,0 +1,50 @@
+   Compiling syn v3.0.10
+   Compiling utf8parse v0.2.2
+   Compiling colorchoice v1.0.5
+   Compiling anstyle v1.0.14
+   Compiling is_terminal_polyfill v1.70.2
+   Compiling anstyle-query v1.1.5
+   Compiling heck v0.5.0
+   Compiling strsim v0.11.1
+   Compiling clap_lex v1.1.2
+   Compiling anstyle-parse v1.0.0
+   Compiling anstream v1.0.0
+   Compiling clap_builder v4.6.10
+   Compiling serde_derive v1.0.229
+   Compiling thiserror-impl v2.0.21
+   Compiling clap_derive v4.6.9
+   Compiling thiserror v2.0.21
+   Compiling clap v4.6.10
+   Compiling serde v1.0.229
+   Compiling chrono v0.4.45
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+   Compiling entropy-server v0.1.0 (/home/quaternion/Projects/Entropy/crates/server)
+   Compiling entropy-cli v0.1.0 (/home/quaternion/Projects/Entropy/crates/cli)
+error: could not parse/generate dep info at: /arboretum/entropy-m21-target/debug/deps/m18_extensions-f7124951cb68aa62.d
+
+Caused by:
+  failed to write `/arboretum/entropy-m21-target/debug/.fingerprint/harness-f7124951cb68aa62/dep-test-integration-test-m18_extensions`
+
+Caused by:
+  No space left on device (os error 28)
+warning: build failed, waiting for other jobs to finish...
+rustc-LLVM ERROR: rustc-LLVM ERROR: IO failure on output stream: No space left on deviceIO failure on output stream: No space left on device
+rustc-LLVM ERROR: IO failure on output stream: No space left on device
+rustc-LLVM ERROR: IO failure on output stream: No space left on device
+error: failed to write work product index to `/arboretum/entropy-m21-target/debug/incremental/m9_api-0lznkw1wrbrid/s-homomgtvvp-1ci64ku-working/work-products.bin`: No space left on device (os error 28)
+
+error: could not compile `harness` (test "m9_api") due to 1 previous error
+error: could not compile `harness` (test "m20_permissions")
+
+Caused by:
+  No space left on device (os error 28)
+
+Caused by:
+  failed to parse process output: `/home/quaternion/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustc --crate-name m20_permissions --edition=2021 crates/harness/tests/m20_permissions.rs --error-format=json --json=diagnostic-rendered-ansi,artifacts,future-incompat --emit=dep-info,link -C embed-bitcode=no -C debuginfo=2 --test --check-cfg 'cfg(docsrs,test)' --check-cfg 'cfg(feature, values())' -C metadata=14a7131f728d35a0 -C extra-filename=-796ff8502c482f20 --out-dir /arboretum/entropy-m21-target/debug/deps -C incremental=/arboretum/entropy-m21-target/debug/incremental -L dependency=/arboretum/entropy-m21-target/debug/deps --extern aes_gcm=/arboretum/entropy-m21-target/debug/deps/libaes_gcm-bf140d8558685700.rlib --extern argon2=/arboretum/entropy-m21-target/debug/deps/libargon2-4c304fb15779a853.rlib --extern base64=/arboretum/entropy-m21-target/debug/deps/libbase64-b22401ed08f770e5.rlib --extern chrono=/arboretum/entropy-m21-target/debug/deps/libchrono-0642b5a937747545.rlib --extern harness=/arboretum/entropy-m21-target/debug/deps/libharness-d48d19a716cab520.rlib --extern rusqlite=/arboretum/entropy-m21-target/debug/deps/librusqlite-f1d759c4e0fe2028.rlib --extern serde=/arboretum/entropy-m21-target/debug/deps/libserde-33e4a032eeaf489c.rlib --extern serde_json=/arboretum/entropy-m21-target/debug/deps/libserde_json-437e85d965e0a8f5.rlib --extern sha2=/arboretum/entropy-m21-target/debug/deps/libsha2-b7a8bc14e6aa4194.rlib --extern thiserror=/arboretum/entropy-m21-target/debug/deps/libthiserror-2e31aea2d8c01c2d.rlib --extern tiny_http=/arboretum/entropy-m21-target/debug/deps/libtiny_http-2002bac1d3813062.rlib --extern uuid=/arboretum/entropy-m21-target/debug/deps/libuuid-6ae9bafdeac1f976.rlib -L native=/arboretum/entropy-m21-target/debug/build/libsqlite3-sys-14f71a4425024301/out` (exit status: 101)
+error: could not compile `harness` (test "m14_clone_rollback")
+
+Caused by:
+  No space left on device (os error 28)
+
+Caused by:
+  failed to parse process output: `/home/quaternion/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustc --crate-name m14_clone_rollback --edition=2021 crates/harness/tests/m14_clone_rollback.rs --error-format=json --json=diagnostic-r

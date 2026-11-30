@@ -12,6 +12,7 @@ pub mod auth;
 pub mod board;
 pub mod boards;
 pub mod budget;
+pub mod chat_attachments;
 pub mod command;
 pub mod compaction;
 pub mod controller;

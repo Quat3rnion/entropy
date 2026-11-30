@@ -251,6 +251,36 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            ("GET", ["api", "chat", "attachments"]) => {
+                let session = query_param(path, "session");
+                match self.controller.attachments.list(session.as_deref()) {
+                    Ok(records) => ok(json!(records)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "chat", "attachments"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self.controller.attachments.attach(
+                    payload["session_id"].as_str().unwrap_or("chat"),
+                    payload["name"].as_str().unwrap_or(""),
+                    payload["mime"]
+                        .as_str()
+                        .unwrap_or("application/octet-stream"),
+                    payload["data"].as_str().unwrap_or(""),
+                ) {
+                    Ok(record) => (201, serde_json::to_string(&record).unwrap_or_default()),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("DELETE", ["api", "chat", "attachments", id]) => {
+                match self.controller.attachments.remove(id) {
+                    Ok(()) => ok(json!({"id": id, "deleted": true})),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
             ("GET", ["api", "providers", "presets"]) => {
                 ok(json!(crate::provider_presets::presets()))
             }
