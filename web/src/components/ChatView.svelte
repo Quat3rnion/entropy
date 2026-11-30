@@ -1,7 +1,8 @@
 <script>
   // Operator console for the orchestrator, over POST /api/chat. The controller parses slash commands, $skills and @tools, applies the actions and answers with
   // {text, commands, skills, tool_calls, actions}. Everything shown comes from those answers, from a session transcript or from /api/usage and /api/tools.
-  // This page writes no reply of its own. The endpoint does not call a model, so a plain message comes back as an echo.
+  // This page writes no reply of its own. A plain message goes to the model chosen in the selector (a model route or a direct provider, sent as route_key or
+  // provider_id); the answer carries `model` (who answered) and `error` (why there is no reply). A controller that reports no model is shown as such, never guessed.
   import {onMount, tick} from 'svelte';
   import Combo from './Combo.svelte';
   import Markdown from './Markdown.svelte';
@@ -10,23 +11,31 @@
   import {ui, projectLabel} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
   import {relTime, clock, sessionOptions, redactText, shortId, liveSession} from '../lib/format.js';
+  import {chatModelOptions, chatModelFields, modelInfo} from '../lib/routing.js';
   import {parseHelp, skillCatalog, makeTurn, actionInfo, actionStatus, visibleActions, bound} from '../lib/orchestrator.js';
 
   let sessions = $state(null), sessErr = $state(''), sid = $state(''), history = $state(null), histErr = $state('');
   let commands = $state(null), cmdErr = $state(''), cmdLoading = $state(false), skills = $state(null), skillErr = $state(''), tools = $state(null), toolErr = $state('');
-  let usage = $state(null), usageErr = $state('');
+  let usage = $state(null), usageErr = $state(''), routes = $state(null), providers = $state(null), modelErr = $state(''), noRoutes = $state(false);
   let text = $state(''), sending = $state(false), listEl = $state(), starting = $state(false);
   const key = $derived(`${ui.project}|${sid}`);
   const turns = $derived(ui.chat[key] ?? []);
   const catalogLine = $derived(skills ? `${commands ? `${commands.length} commands` : 'Commands load the first time you type /'}, ${skills.length} skills${tools && !toolErr ? ` and ${tools.length} tools` : ''} from the controller. Chat recognises the skills of this project's catalog, not user-scope ones.` : '');
+  const modelOpts = $derived(chatModelOptions((routes ?? []).filter(r => !r.project_id || r.project_id === ui.project), providers));
+  const modelSel = $derived(ui.chatModel[ui.project] ?? '');
+  const disabledCount = $derived((providers ?? []).filter(p => !p.enabled).length);
   const sessionChoices = $derived(sessionOptions(sessions));
   const sel = $derived((sessions ?? []).find(s => s.id === sid));
   const orchestrator = $derived(ui.agentsGlobal?.name ?? 'orchestrator');
   const uid = Math.random().toString(36).slice(2, 7);
   // Every action of this tab, newest first, for the activity rail.
-  const recent = $derived(turns.flatMap((t, ti) => (t.error ? [{id: t.id + 'e', turn: t.id, n: ti + 1, title: 'Message refused', status: {label: 'refused', tone: 'bad'}, at: t.at}]
-    : visibleActions(t.actions).map((a, k) => { let ri = 0; for (let j = 0; j < k; j++) if (visibleActions(t.actions)[j].type === 'run_tool') ri++; const info = actionInfo(a);
-      return {id: t.id + k, turn: t.id, n: ti + 1, title: info.type === 'run_tool' ? `@${a.data?.name}` : info.title, status: actionStatus(a, t.tools, ri), at: t.at}; }))).reverse().slice(0, 8));
+  // A message the controller refused has no actions. A reply that failed for lack of a model keeps its actions (a tool can still have run), so the no-reply row sits before them.
+  const recent = $derived(turns.flatMap((t, ti) => {
+    if (t.error) return [{id: t.id + 'e', turn: t.id, n: ti + 1, title: 'Message refused', status: {label: 'refused', tone: 'bad'}, at: t.at}];
+    const acts = visibleActions(t.actions).map((a, k) => { let ri = 0; for (let j = 0; j < k; j++) if (visibleActions(t.actions)[j].type === 'run_tool') ri++; const info = actionInfo(a);
+      return {id: t.id + k, turn: t.id, n: ti + 1, title: info.type === 'run_tool' ? `@${a.data?.name}` : info.title, status: actionStatus(a, t.tools, ri), at: t.at}; });
+    return t.modelError ? [{id: t.id + 'm', turn: t.id, n: ti + 1, title: 'No model reply', status: {label: 'no reply', tone: 'bad'}, at: t.at}, ...acts] : acts;
+  }).reverse().slice(0, 8));
 
   async function loadSessions() {
     if (!ui.project) return;
@@ -52,8 +61,15 @@
     const s = sid;
     try { const u = await api(s ? `/usage?session=${enc(s)}` : '/usage'); if (sid === s) { usage = u; usageErr = ''; } } catch (e) { usage = null; usageErr = e.message; }
   }
+  // Routes and providers are read when the view opens. A missing endpoint is said so; it is not an empty list.
+  async function loadModels() {
+    routes = null; providers = null; modelErr = ''; noRoutes = false; if (!ui.project) return; const p = ui.project, errs = [];
+    try { const r = await api('/model-routes'); if (p === ui.project) routes = r; } catch (e) { routes = []; if (/\(404\)/.test(e.message)) noRoutes = true; else errs.push(`Model routes: ${e.message}`); }
+    try { const r = await api('/providers'); if (p === ui.project) providers = r; } catch (e) { providers = []; errs.push(`Providers: ${e.message}`); }
+    if (p === ui.project) modelErr = errs.join(' ');
+  }
   onMount(loadSessions);
-  $effect(() => { ui.project; sid = ''; commands = null; cmdErr = ''; loadSessions(); loadCatalogs(); });
+  $effect(() => { ui.project; sid = ''; commands = null; cmdErr = ''; loadSessions(); loadCatalogs(); loadModels(); });
   $effect(() => { sid; loadHistory(); });
   $effect(() => { sid; usage = null; loadUsage(); });
 
@@ -62,7 +78,7 @@
     if (!input || sending || !ui.project) return false;
     sending = true; const k = key, at = new Date().toISOString(); let okay = false;
     try {
-      const r = await post('/chat', {project_id: ui.project, ...(sid ? {session_id: sid} : {}), input});
+      const r = await post('/chat', {project_id: ui.project, ...(sid ? {session_id: sid} : {}), ...chatModelFields(modelSel, modelOpts), input}, 120000);
       ui.chat[k] = [...(ui.chat[k] ?? []), {...makeTurn(input, r, at), id: at + (ui.chat[k]?.length ?? 0)}]; okay = true;
       if (sid) loadSessions();
     } catch (e) { ui.chat[k] = [...(ui.chat[k] ?? []), {id: at + 'e', at, input, error: e.message, actions: [], tools: [], text: ''}]; }
@@ -86,7 +102,7 @@
   <NoProject text="Chat talks to the orchestrator of one project." />
 {:else}
 <div class="stack">
-  <p class="note info slim" role="note"><b>The controller handles every message.</b> It parses <code>/commands</code>, <code>$skills</code> and <code>@tool {'{json}'}</code> and applies the actions itself. This chat does not call a model, so a plain message comes back as an echo.</p>
+  <p class="note info slim" role="note"><b>The controller handles every message.</b> It parses <code>/commands</code>, <code>$skills</code> and <code>@tool {'{json}'}</code> and applies the actions itself; slash commands get fixed answers and no model is called. Any other message goes to the model chosen below, and each reply names the model that answered. If no model can answer, the controller says why and no reply is made up.</p>
 
   <section class="panel console" aria-labelledby="ch-h">
     <header class="c-head">
@@ -97,6 +113,12 @@
         empty="This project has no sessions. Start a recorded session, or chat without recording." placeholder="Record in a session (none selected)" /></div>
       <button class="btn small" disabled={starting} onclick={startSession}>Start recorded session</button>
     </header>
+
+    {#if modelErr}<p class="note bad slim" role="alert" data-model-error>The model choices could not be fully loaded. {modelErr}</p>{/if}
+    <div class="c-modelbar"><span class="eyebrow">Model</span>
+      <div class="c-model" data-model-select><Combo label="Model for this chat" hideLabel bind:value={() => modelSel, v => (ui.chatModel[ui.project] = v)} options={modelOpts} clearable loading={routes === null && providers === null && !modelErr}
+        empty="No model route and no enabled provider is loaded. The controller decides, and says if it has no model." placeholder="Model: controller default" /></div>
+    <p class="hint xs c-modelnote" data-model-note>{modelSel ? (modelSel.startsWith('route:') ? 'Sent as route_key: the controller uses the first usable target of the route.' : 'Sent as provider_id: this provider answers directly, with no fallback.') : 'No model chosen: the controller picks one itself. With none configured it answers with an error.'}{#if noRoutes}{' '}This controller has no model routes (HTTP 404), so only direct providers are listed.{/if}{#if disabledCount}{' '}{disabledCount} disabled {disabledCount === 1 ? 'provider is' : 'providers are'} not listed.{/if}</p></div>
 
     <aside class="c-strip" aria-label="Recent actions">
       <span class="eyebrow">Recent actions {#if recent.length}<span class="count">{recent.length}</span>{/if}</span>
@@ -143,10 +165,20 @@
               <div class="m-body"><p class="note bad" role="alert" data-chat-error>The controller refused this message: {t.error}</p></div>
             </div>
           {:else}
-            {#if t.text.trim()}
+            {#if t.modelError}
+              <div class="msg" data-role="system" data-source="turn" data-model-failed>
+                <div class="m-head"><span class="m-role">system</span><span class="badge" data-tone="bad" data-model-state="error"><span class="shape" aria-hidden="true"></span>no reply</span>
+                  {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>
+                <div class="m-body"><p class="note bad" role="alert" data-chat-model-error><b>No model answered.</b> {redactText(t.modelError)}</p>
+                  <p class="hint xs">The controller made no reply, so none is shown. Choose another model or route above, or check Providers and Model routes in Control Center.</p>
+                  {#if t.text.trim() && t.text.trim() !== t.modelError.trim()}<details class="disclosure"><summary>Text the controller sent with the error</summary><div class="dbody"><pre aria-label="Controller text">{redactText(t.text)}</pre></div></details>{/if}</div>
+              </div>
+            {:else if t.text.trim()}
+              {@const mi = modelInfo(t)}
               <div class="msg" data-role="assistant" data-source="turn">
                 <div class="m-head"><span class="m-role">assistant</span>
-                  {#if t.echo}<span class="badge plain" data-echo title="The controller repeated the message: no model reply was generated">echo</span>{/if}
+                  {#if mi.state === 'echo'}<span class="badge plain" data-echo data-model-state="echo" title={mi.text}>echo</span>
+                  {:else}<span class="badge" data-tone={mi.state === 'model' ? 'ok' : 'unknown'} data-model-state={mi.state} data-model title={mi.text}><span class="shape" aria-hidden="true"></span>{mi.state === 'model' ? 'model ' : mi.state === 'unknown' ? 'model ' : ''}{mi.label}</span>{/if}
                   {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>
                 <div class="m-body"><Markdown text={t.text} label="assistant message" /></div>
               </div>

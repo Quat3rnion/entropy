@@ -4,6 +4,7 @@
   import {onMount} from 'svelte';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
+  import ModelRoutes from './ModelRoutes.svelte';
   import {ui, submit, refreshAgents, projectRows, projectLabel} from '../lib/store.svelte.js';
   import {api, post, put, del, enc} from '../lib/api.js';
   import {projectOptions} from '../lib/format.js';
@@ -103,6 +104,8 @@
       {/if}
     </div>
   </section>
+
+  <ModelRoutes {globals} projectAgents={proj} {pid} />
 
   <section class="panel" aria-labelledby="ag-h">
     <header><h2 id="ag-h">Global agents {#if globals}<span class="count">{globals.length}</span>{/if}</h2>

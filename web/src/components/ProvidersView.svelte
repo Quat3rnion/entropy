@@ -7,11 +7,12 @@
   import {ui, submit} from '../lib/store.svelte.js';
   import {api, post, put, del, enc} from '../lib/api.js';
   import {redactText, shortId} from '../lib/format.js';
+  import {presetProtocol, protocolLabel, protocolOf, PROTOCOLS} from '../lib/routing.js';
   import {envNameProblem, credentialPathProblem, endpointProblem, keyProblem, providerPayload, keepAuth, authRef, authInfo, providerTestVerdict, presetOptions, presetDefaults, presetFlow, presetIsOAuth} from '../lib/management.js';
 
   let list = $state(null), err = $state(''), auth = $state({}), tests = $state({}), editing = $state(''), shown = $state(false);
   let presets = $state(null), presetErr = $state(''), presetId = $state(''), oauth = $state(null), oauthErr = $state(''), oauthOpen = $state(false);
-  const blank = () => ({name: '', kind: 'hosted', model: '', endpoint: '', auth: 'inline', apiKey: '', envVar: '', filePath: ''});
+  const blank = () => ({name: '', kind: 'hosted', protocol: 'openai', model: '', endpoint: '', auth: 'inline', apiKey: '', envVar: '', filePath: ''});
   let f = $state(blank());
   const uid = Math.random().toString(36).slice(2, 7);
 
@@ -49,11 +50,11 @@
 
   function choose(id) {
     presetId = id; const p = (presets ?? []).find(x => x.id === id); if (!p) return;
-    const d = presetDefaults(p, f); f.name = d.name; f.kind = d.kind; f.endpoint = d.endpoint; f.auth = d.auth;
+    const d = presetDefaults(p, f); f.name = d.name; f.kind = d.kind; f.endpoint = d.endpoint; f.auth = d.auth; f.protocol = presetProtocol(p);
   }
   function edit(p) {
     editing = p.id; shown = true; presetId = '';
-    f = {name: p.name, kind: p.kind, model: p.model, endpoint: p.endpoint ?? '', auth: p.auth?.type === 'inline' ? 'keep' : p.auth?.type ?? 'none', apiKey: '', envVar: p.auth?.var ?? '', filePath: p.auth?.path ?? ''};
+    f = {name: p.name, kind: p.kind, protocol: protocolOf(p), model: p.model, endpoint: p.endpoint ?? '', auth: p.auth?.type === 'inline' ? 'keep' : p.auth?.type ?? 'none', apiKey: '', envVar: p.auth?.var ?? '', filePath: p.auth?.path ?? ''};
   }
   function reset() { editing = ''; f = blank(); presetId = ''; shown = false; }
 
@@ -109,6 +110,7 @@
                 </span></div>
               <dl class="kv small-kv">
                 <dt>Model</dt><dd><code>{p.model}</code></dd>
+                <dt>Protocol</dt><dd><code data-protocol>{protocolOf(p)}</code>{#if !p.protocol} <span class="faint">not reported by the controller, so openai applies</span>{/if}</dd>
                 <dt>Endpoint</dt><dd>{#if p.endpoint}<code class="wrap-any">{redactText(p.endpoint)}</code>{:else}<span class="muted">none (local provider)</span>{/if}</dd>
                 <dt>Credential</dt><dd><code class="wrap-any" data-ref>{authRef(p.auth)}</code>{#if p.auth?.type === 'env' || p.auth?.type === 'file'} <span class="faint">on the controller host</span>{/if}</dd>
                 <dt>Id</dt><dd><code class="faint">{shortId(p.id)}</code></dd>
@@ -139,7 +141,7 @@
             hint="Presets are inert catalog entries. Choosing one only fills this form; nothing is saved or contacted." />
           {#if preset}
             <dl class="kv small-kv" data-preset={preset.id}>
-              <dt>Protocol</dt><dd><code>{preset.kind}</code> <span class="faint">The provider record does not store the protocol.</span></dd>
+              <dt>Protocol</dt><dd><code>{preset.kind}</code> <span class="faint">The provider is saved with protocol <b data-preset-protocol>{presetProtocol(preset)}</b> ({protocolLabel(presetProtocol(preset))}).</span></dd>
               <dt>Base URL</dt><dd>{#if preset.base_url}<code class="wrap-any">{preset.base_url}</code>{:else}<span class="muted">you enter it</span>{/if}</dd>
               <dt>Sign-in</dt><dd>{presetFlow(preset.auth)}</dd>
               <dt>Catalog status</dt><dd><span class="badge" data-tone={preset.verified ? 'ok' : 'warn'}><span class="shape" aria-hidden="true"></span>{preset.verified ? 'verified' : 'unverified'}</span> <span class="faint">Status from the catalog, not a live check.</span></dd>
@@ -153,6 +155,10 @@
           <div class="seg" role="group" aria-labelledby="pk-{uid}">
             <button type="button" aria-pressed={f.kind === 'hosted'} onclick={() => (f.kind = 'hosted')}>Hosted</button>
             <button type="button" aria-pressed={f.kind === 'local'} onclick={() => (f.kind = 'local')}>Local</button></div></div>
+        <div class="field"><span id="pp-{uid}">Protocol</span>
+          <div class="seg" role="group" aria-labelledby="pp-{uid}">
+            {#each PROTOCOLS as pr (pr)}<button type="button" aria-pressed={f.protocol === pr} onclick={() => (f.protocol = pr)}>{protocolLabel(pr)}</button>{/each}</div></div>
+        <p class="hint xs">How the controller talks to the endpoint. A preset sets it from its kind (an unlisted kind is OpenAI-compatible unless its address names anthropic). Change it here if the endpoint speaks the other protocol.</p>
         <label class="field"><span>Model</span><input bind:value={f.model} required autocomplete="off" spellcheck="false" placeholder="model name"></label>
         <label class="field"><span>Endpoint {f.kind === 'hosted' ? '(required)' : '(optional)'}</span>
           <input bind:value={f.endpoint} type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://host.example/v1" aria-invalid={f.endpoint && problems.endpoint ? 'true' : undefined} aria-describedby="pe-{uid}"></label>

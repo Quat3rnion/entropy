@@ -694,3 +694,21 @@ dialog.dialog::backdrop { background: rgba(8, 5, 14, 0.6); }
 .ac-ico, .ac-open .faint { white-space: nowrap; flex: none; } .ac-open .ac-n { flex: 0 1 auto; min-width: 0; }
 .composer { padding-top: calc(var(--s-3) + 10px); }
 @media (max-width: 760px) { .composer { padding-top: calc(var(--s-2) + 12px); } }
+
+/* Model routes and the chat model selector (M7.12) */
+.c-modelbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1) var(--s-3); padding: 4px var(--s-4); border-bottom: 1px solid var(--line-soft); background: var(--surface); min-width: 0; }
+.c-model { flex: 0 1 320px; min-width: 200px; } .c-modelbar .combo-box input { min-height: 30px; font-size: var(--fs-sm); }
+.c-modelnote { margin: 0; flex: 1 1 240px; min-width: 0; }
+.rt-t .faint { margin-left: var(--s-2); }
+.msg[data-model-failed] { border-left-color: var(--bad); background: var(--crit-bg); }
+.rt-list { display: grid; gap: var(--s-1); margin: var(--s-2) 0 0; padding: 0; list-style: none; }
+.rt { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; align-items: center; gap: var(--s-2); padding: var(--s-1) var(--s-2); border: 1px solid var(--line-soft); border-left: 3px solid var(--line-strong); border-radius: var(--r-sm); background: var(--bg); min-width: 0; }
+.rt:first-child { border-left-color: var(--accent); }
+.rt-n { color: var(--muted); text-align: center; } .rt-b { display: grid; min-width: 0; } .rt-t { min-width: 0; overflow-wrap: anywhere; }
+.rt .badge { max-width: 100%; white-space: normal; }
+.targets { display: grid; gap: var(--s-3); margin: 0; padding: var(--s-3); border: 1px solid var(--line-soft); border-radius: var(--r-md); min-width: 0; }
+.targets legend { padding: 0 var(--s-2); font-weight: 600; }
+.tgt { display: grid; gap: var(--s-2); padding: var(--s-2) var(--s-3); border-left: 3px solid var(--line-strong); background: var(--surface-2); min-width: 0; }
+.tgt[data-form-target='0'] { border-left-color: var(--accent); }
+.kvline { display: flex; flex-wrap: wrap; gap: var(--s-2); align-items: baseline; margin: 0; }
+@media (max-width: 760px) { .c-model { flex-basis: 100%; } .c-modelbar { padding: 4px var(--s-3); } .rt { grid-template-columns: 24px minmax(0, 1fr); } .rt .badge { grid-column: 2; justify-self: start; } }

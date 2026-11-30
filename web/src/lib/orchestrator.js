@@ -107,8 +107,10 @@ export const visibleActions = actions => (Array.isArray(actions) ? actions : [])
 // One turn of this page, built only from what the controller returned.
 export function makeTurn(input, response, at = new Date().toISOString()) {
   const r = response ?? {}, split = splitToolLines(r.text, r.actions);
-  return {at, input, text: split.text, tools: split.tools, actions: Array.isArray(r.actions) ? r.actions : [], commands: r.commands ?? [], skills: r.skills ?? [], toolCalls: r.tool_calls ?? [],
-    echo: split.text.trim() === String(input).trim() && !(r.commands ?? []).length};
+  const model = typeof r.model === 'string' && r.model.trim() ? r.model : null, modelError = typeof r.error === 'string' && r.error.trim() ? r.error : null;
+  // model is the provider/model that answered and error a controller error, both nullable. With either set the text is not an echo.
+  return {at, input, text: split.text, tools: split.tools, actions: Array.isArray(r.actions) ? r.actions : [], commands: r.commands ?? [], skills: r.skills ?? [], toolCalls: r.tool_calls ?? [], model, modelError,
+    echo: !model && !modelError && split.text.trim() === String(input).trim() && !(r.commands ?? []).length};
 }
 
 // ================= Tool permissions =================

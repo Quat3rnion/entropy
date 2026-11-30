@@ -1,0 +1,116 @@
+// Pure helpers for model routes (M7.12). No network, no DOM.
+// A route (GET/POST /api/model-routes) binds a key to a primary target and ordered fallbacks: {key, project_id, primary:{provider_id, model}, fallbacks:[...]}.
+// The key is an agent name, or "orchestrator" for chat. project_id is null for a global route. The controller takes the first usable target; if none is usable the call is an error.
+// Nothing here invents an id: provider ids come from GET /api/providers, models from the provider record, keys from the loaded agents.
+
+export const ROUTE_ORCHESTRATOR = 'orchestrator';
+
+// ---- protocol (providers carry "openai" or "anthropic") ----
+export const PROTOCOLS = ['openai', 'anthropic'];
+export const protocolLabel = p => (p === 'anthropic' ? 'Anthropic Messages' : p === 'openai' ? 'OpenAI-compatible' : 'unknown');
+// Derived from the preset: kind "openai" -> openai, kind "anthropic" -> anthropic, any other kind is sent as openai-compatible unless the endpoint names anthropic.
+export function presetProtocol(preset) {
+  if (!preset) return 'openai';
+  if (preset.kind === 'anthropic') return 'anthropic';
+  if (preset.kind === 'openai') return 'openai';
+  return /anthropic/i.test(String(preset.base_url ?? '')) ? 'anthropic' : 'openai';
+}
+// A provider record from an older controller has no protocol: it behaves as openai.
+export const protocolOf = p => (p?.protocol === 'anthropic' ? 'anthropic' : 'openai');
+
+// ---- options built from loaded data ----
+export const providerOptions = list => (Array.isArray(list) ? list : []).map(p => ({value: p.id, label: p.name || p.id,
+  sub: `${p.model || 'no model'} | ${protocolLabel(protocolOf(p))} | ${p.enabled ? 'enabled' : 'disabled'}`, keywords: `${p.model} ${p.kind} ${protocolOf(p)} ${p.enabled ? 'enabled' : 'disabled'}`}));
+
+// The models of a provider: the one on its record, plus a model a saved route already uses (marked) so an existing route can be opened and saved unchanged.
+export function modelOptions(providers, providerId, saved = '') {
+  const p = (providers ?? []).find(x => x.id === providerId); if (!p) return [];
+  const out = p.model ? [{value: p.model, label: p.model, sub: 'the model of this provider record'}] : [];
+  if (saved && !out.some(o => o.value === saved)) out.push({value: saved, label: saved, sub: 'saved in this route, not on the provider record'});
+  return out;
+}
+
+// Agent keys offered for a route: the orchestrator, the global agents and the agents of the chosen project, then keys that already have a route.
+export function keyOptions({globals = [], projectAgents = [], routes = []} = {}) {
+  const seen = new Set(), out = [];
+  const add = (value, sub) => { if (!value || seen.has(value)) return; seen.add(value); out.push({value, label: value, sub}); };
+  add(ROUTE_ORCHESTRATOR, 'chat and the orchestrator');
+  for (const g of globals) add(g.name, 'global agent');
+  for (const a of projectAgents) add(a.name, 'project agent');
+  for (const r of routes) add(r.key, 'has a route');
+  return out;
+}
+
+// Which agent a route applies to, from the loaded agent lists. Never guessed: a key that is not a loaded agent is said so.
+export function routeApplies(route, {globals = [], projectAgents = [], orchestrator = ROUTE_ORCHESTRATOR} = {}) {
+  const key = route?.key, pid = route?.project_id ?? null;
+  if (key === ROUTE_ORCHESTRATOR || key === orchestrator) return {kind: 'orchestrator', text: pid ? 'orchestrator (chat) in this project' : 'orchestrator (chat) in every project'};
+  const inProject = pid && (projectAgents ?? []).some(a => a.name === key), inGlobal = (globals ?? []).some(a => a.name === key);
+  if (pid) return inProject || inGlobal ? {kind: 'agent', text: `agent ${key} in this project`} : {kind: 'unknown', text: `no loaded agent is named ${key}`};
+  return inGlobal ? {kind: 'agent', text: `global agent ${key}`} : {kind: 'unknown', text: `no loaded global agent is named ${key}`};
+}
+
+// ---- grouping ----
+export function splitRoutes(list) {
+  const rows = Array.isArray(list) ? list : [];
+  return {global: rows.filter(r => !r.project_id), project: rows.filter(r => !!r.project_id)};
+}
+// Routes that apply in a project: its own and the global ones (a project route with the same key wins in the list only because keys are unique on the controller).
+export const routesFor = (list, projectId) => (Array.isArray(list) ? list : []).filter(r => !r.project_id || r.project_id === projectId);
+
+// ---- form ----
+export const blankTarget = () => ({provider_id: '', model: ''});
+export const blankRoute = () => ({key: '', scope: 'global', project_id: '', primary: blankTarget(), fallbacks: []});
+export function routeToForm(r) {
+  return {key: r.key, scope: r.project_id ? 'project' : 'global', project_id: r.project_id ?? '', primary: {...r.primary}, fallbacks: (r.fallbacks ?? []).map(x => ({...x}))};
+}
+export function routePayload(f) {
+  const t = x => ({provider_id: x.provider_id, model: x.model.trim()});
+  return {key: f.key.trim(), project_id: f.scope === 'project' ? f.project_id : null, primary: t(f.primary), fallbacks: f.fallbacks.map(t)};
+}
+export const targetText = (t, providers) => `${(providers ?? []).find(p => p.id === t?.provider_id)?.name ?? 'unknown provider'} / ${t?.model ?? ''}`;
+
+// The first problem that blocks Save, or ''. Provider ids must be in the loaded list; this page types none of them.
+export function routeProblem(f, providers) {
+  if (!f.key.trim()) return 'Choose the agent this route is for.';
+  if (f.scope === 'project' && !f.project_id) return 'Choose the project, or make the route global.';
+  const all = [['The primary target', f.primary], ...f.fallbacks.map((x, i) => [`Fallback ${i + 1}`, x])];
+  for (const [name, t] of all) {
+    if (!t.provider_id) return `${name} needs a provider.`;
+    if (!(providers ?? []).some(p => p.id === t.provider_id)) return `${name} uses a provider the controller does not list. Choose another.`;
+    if (!t.model.trim()) return `${name} needs a model.`;
+  }
+  const seen = new Set();
+  for (const [name, t] of all) { const k = t.provider_id + '\u0000' + t.model.trim(); if (seen.has(k)) return `${name} repeats an earlier target. A repeated target can never be the first usable one.`; seen.add(k); }
+  return '';
+}
+
+export function moveItem(list, from, to) {
+  if (from === to || from < 0 || to < 0 || from >= list.length || to >= list.length) return list;
+  const next = [...list]; const [x] = next.splice(from, 1); next.splice(to, 0, x); return next;
+}
+
+// ---- chat selector: one value, "route:<key>" or "provider:<id>" or "" (the controller decides) ----
+export const CHAT_NONE = '';
+export function chatModelOptions(routes, providers) {
+  const out = [];
+  for (const r of routes ?? []) out.push({value: `route:${r.key}`, label: `Route ${r.key}`, sub: `${r.project_id ? 'project route' : 'global route'} | ${r.primary.model}${r.fallbacks?.length ? ` +${r.fallbacks.length} ${r.fallbacks.length === 1 ? 'fallback' : 'fallbacks'}` : ''}`, keywords: `route ${r.key} ${r.primary.model}`});
+  for (const p of providers ?? []) if (p.enabled) out.push({value: `provider:${p.id}`, label: `${p.name} / ${p.model}`, sub: `direct provider | ${protocolLabel(protocolOf(p))}`, keywords: `provider direct ${p.name} ${p.model}`});
+  return out;
+}
+// The fields POST /api/chat accepts for the choice. A choice that is not in the loaded options sends nothing.
+export function chatModelFields(value, options) {
+  if (!value || !(options ?? []).some(o => o.value === value)) return {};
+  const [kind, ...rest] = value.split(':'), id = rest.join(':');
+  return kind === 'route' ? {route_key: id} : kind === 'provider' ? {provider_id: id} : {};
+}
+
+// ---- the answering model on a turn ----
+// response.model is the provider/model that answered (nullable). response.error is a controller error (nullable): no reply was produced.
+export function modelInfo(turn) {
+  if (turn?.modelError) return {state: 'error', label: 'no reply', text: turn.modelError};
+  if (turn?.model) return {state: 'model', label: String(turn.model), text: `Answered by ${turn.model}.`};
+  if (turn?.commands?.length) return {state: 'control', label: 'control response', text: 'A slash command. The controller answered it itself; no model was called.'};
+  if (turn?.echo) return {state: 'echo', label: 'echo', text: 'The controller repeated the message. No model answered.'};
+  return {state: 'unknown', label: 'unknown', text: 'The controller did not report which model answered.'};
+}

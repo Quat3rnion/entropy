@@ -46,7 +46,7 @@ export function endpointProblem(text, kind) {
 // everything else is a reference. PUT /api/providers/:id takes the stored auth object back as the controller returned it (see keepAuth).
 export function providerPayload(f) {
   const auth = f.auth === 'inline' ? {type: 'inline', value: f.apiKey} : f.auth === 'env' ? {type: 'env', var: f.envVar.trim()} : f.auth === 'file' ? {type: 'file', path: f.filePath.trim()} : {type: 'none'};
-  return {name: f.name.trim(), kind: f.kind, model: f.model.trim(), endpoint: f.endpoint.trim() ? f.endpoint.trim() : null, auth};
+  return {name: f.name.trim(), kind: f.kind, model: f.model.trim(), endpoint: f.endpoint.trim() ? f.endpoint.trim() : null, auth, ...(f.protocol ? {protocol: f.protocol} : {})};
 }
 
 // An auth object that PUT may send: references and the encrypted blob the controller handed out. Never a plaintext value.
