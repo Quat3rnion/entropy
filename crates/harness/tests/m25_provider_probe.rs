@@ -76,6 +76,51 @@ fn probe_uses_a_real_models_request_and_discovers_ids() {
 }
 
 #[test]
+fn refresh_adopts_a_discovered_model_when_the_configured_one_is_stale() {
+    let (base, _) = serve_models(MODELS, 200);
+    let controller = Controller::open(&Controller::scratch("m25-stale-model"), 1).unwrap();
+    let provider = controller
+        .providers
+        .create_with_protocol(
+            "local",
+            ProviderKind::Local,
+            "old/model",
+            Some(&base),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    let probe = controller.refresh_provider_models(&provider.id).unwrap();
+    assert!(probe.ok);
+    let saved = controller.providers.get(&provider.id).unwrap().unwrap();
+    assert_eq!(saved.model, "model-a");
+    assert_eq!(saved.models, vec!["model-a", "model-b"]);
+}
+
+#[test]
+fn local_providers_probe_and_complete_without_a_credential() {
+    let (base, seen) = serve_models(MODELS, 200);
+    let local = config(&base, ProviderProtocol::OpenAI, AuthSource::None);
+    let probe = chat_model::probe(&local, None);
+    assert!(probe.ok, "{:?}", probe.error);
+    assert_eq!(probe.models, vec!["model-a", "model-b"]);
+    assert!(
+        seen.lock().unwrap()[0].contains("/v1/models"),
+        "no auth header should be needed"
+    );
+
+    let (base, _) = serve_models(MODELS, 200);
+    let local = config(&base, ProviderProtocol::OpenAI, AuthSource::None);
+    let completion = chat_model::complete(
+        &local,
+        None,
+        "system",
+        &[chat_model::ChatMessage::user("hello")],
+    );
+    assert!(completion.is_ok(), "{completion:?}");
+}
+
+#[test]
 fn probe_reports_http_failures_without_leaking_credentials() {
     let (base, _) = serve_models(r#"{"error":"bad key sk-probe-leak"}"#, 401);
     let probe = chat_model::probe(

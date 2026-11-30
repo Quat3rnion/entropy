@@ -264,6 +264,12 @@ impl Controller {
         if probe.ok {
             if let Ok(Some(mut provider)) = self.providers.get(id) {
                 provider.models = probe.models.clone();
+                // A stale or prefixed name may be refused by the engine. When
+                // discovery returns real IDs, prefer the first one unless the
+                // configured model is already in the list.
+                if !probe.models.is_empty() && !probe.models.contains(&provider.model) {
+                    provider.model = probe.models[0].clone();
+                }
                 let _ = self.providers.upsert(&provider);
             }
         }

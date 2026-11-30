@@ -1,0 +1,714 @@
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+   Compiling entropy-server v0.1.0 (/home/quaternion/Projects/Entropy/crates/server)
+   Compiling entropy-cli v0.1.0 (/home/quaternion/Projects/Entropy/crates/cli)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.97s
+     Running unittests src/main.rs (/arboretum/entropy-m22-target/debug/deps/entropy_cli-7d73b5c353536a65)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (/arboretum/entropy-m22-target/debug/deps/entropy_server-9f3ab2a902a1e964)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (/arboretum/entropy-m22-target/debug/deps/harness-c04efec861dd2a7a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/integration_wiring.rs (/arboretum/entropy-m22-target/debug/deps/integration_wiring-f11d03fd985d65c7)
+
+running 2 tests
+test publisher_rejects_actors_without_delegation_authority ... ok
+test messaging_is_exposed_through_the_tool_registry ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/m10_agent_integration.rs (/arboretum/entropy-m22-target/debug/deps/m10_agent_integration-9f18cd3dd0ee224b)
+
+running 3 tests
+test failed_run_hands_off_as_blocked ... ok
+test duplicate_tool_effects_are_not_replayed ... ok
+test worker_run_gets_heartbeats_and_a_terminal_handoff ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m10_effect.rs (/arboretum/entropy-m22-target/debug/deps/m10_effect-6ea3b95dd4231016)
+
+running 6 tests
+test effect_keys_are_stable_and_preserve_part_boundaries ... ok
+test duplicate_begin_returns_the_existing_effect ... ok
+test effects_without_a_downstream_reference_stay_pending ... ok
+test complete_keeps_the_first_downstream_reference ... ok
+test reconciles_a_pending_effect_from_a_downstream_observation ... ok
+test preserves_pending_and_terminal_effects_across_reopen ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m10_execution.rs (/arboretum/entropy-m22-target/debug/deps/m10_execution-3dcc84e22b56def3)
+
+running 2 tests
+test bubblewrap_blocks_unclaimed_writes_before_they_happen ... ok
+test confined_process_detects_and_reverts_nested_writes ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m10_leases.rs (/arboretum/entropy-m22-target/debug/deps/m10_leases-ecdbd6a8fb9c261f)
+
+running 2 tests
+test active_lease_survives_reopen ... ok
+test durable_handoff_requires_a_dead_writer_and_its_fence ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m10_lifecycle.rs (/arboretum/entropy-m22-target/debug/deps/m10_lifecycle-eff246c0fb705e06)
+
+running 3 tests
+test terminal_handoff_is_required_and_final ... ok
+test heartbeat_keeps_a_run_active_and_missing_heartbeat_marks_it_stale ... ok
+test failures_park_the_card_after_the_limit_and_state_survives_restart ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m11_api.rs (/arboretum/entropy-m22-target/debug/deps/m11_api-abb0b8c01d0539d7)
+
+running 1 test
+test knowledge_notes_todos_plans_artifacts_and_review_api ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/m11_knowledge.rs (/arboretum/entropy-m22-target/debug/deps/m11_knowledge-2583869ccae3ff51)
+
+running 7 tests
+test pins_are_idempotent_and_session_scoped ... ok
+test artifacts_are_immutable_and_listed_by_project_and_owner ... ok
+test search_matches_across_sections_in_one_project ... ok
+test ready_todos_require_completed_dependencies_in_the_same_plan ... ok
+test plan_review_binds_approval_and_execution_to_the_current_revision ... ok
+test note_updates_require_current_revision_and_survive_reopen ... ok
+test only_one_writer_can_replace_a_note_at_the_same_revision ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m12_overrides.rs (/arboretum/entropy-m22-target/debug/deps/m12_overrides-d1e1dc4b2f90e970)
+
+running 2 tests
+test overrides_pin_model_narrow_tools_and_reject_widening ... ok
+test execution_override_is_exposed_through_the_api ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/m13_observability.rs (/arboretum/entropy-m22-target/debug/deps/m13_observability-026aeaff2b3455bc)
+
+running 3 tests
+test unknown_sessions_require_explicit_reconciliation_and_are_searchable ... ok
+test notifications_persist_and_can_be_marked_read ... ok
+test notification_and_search_are_reachable_through_the_api ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/m14_clone_rollback.rs (/arboretum/entropy-m22-target/debug/deps/m14_clone_rollback-8da5d758fb9cf7b3)
+
+running 1 test
+test failed_clone_removes_the_temporary_project ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m14_projects.rs (/arboretum/entropy-m22-target/debug/deps/m14_projects-bc1b97031c1bfbd4)
+
+running 2 tests
+test ssh_urls_are_validated_without_shell_metacharacters_or_passwords ... ok
+test project_directory_and_remote_survive_reopen_and_api_reads ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/m15_api.rs (/arboretum/entropy-m22-target/debug/deps/m15_api-e7495453b7b46518)
+
+running 2 tests
+test legacy_card_actions_still_work ... ok
+test typed_workflow_actions_are_reachable ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running tests/m15_dispatch.rs (/arboretum/entropy-m22-target/debug/deps/m15_dispatch-d785e1d7a9e8ed49)
+
+running 8 tests
+test expiry_requires_both_excessive_runtime_and_old_heartbeat ... ok
+test terminal_provider_failure_blocks_immediately ... ok
+test active_and_stale_runs_need_a_handoff_but_terminal_runs_are_final ... ok
+test transient_failure_requeues_without_counting_against_spawn_limit ... ok
+test spawn_limit_is_configurable_and_protocol_violations_block_at_three ... ok
+test controller_claim_rejects_a_changed_capacity_and_replayed_reservation ... ok
+test plan_promotes_unblocked_todo_and_keeps_priority_then_age_order ... ok
+test concurrent_previews_yield_one_claim_across_independent_connections ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m15_workflow.rs (/arboretum/entropy-m22-target/debug/deps/m15_workflow-291745a9d6a8c523)
+
+running 8 tests
+test completion_contract_checks_apply_to_both_completion_paths ... ok
+test a_second_same_cause_block_after_unblock_requires_triage ... ok
+test triage_requires_specification_before_promotion ... ok
+test links_demote_and_unlinks_release_but_running_children_reject_new_edges ... ok
+test decomposition_waits_for_every_parent_before_automatic_promotion ... ok
+test dependency_blocks_wait_and_unblock_respects_open_parents ... ok
+test review_can_be_reopened_or_returned_for_changes_without_reopening_done ... ok
+test workflow_state_and_events_survive_migration_and_reopen ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/m16_fs.rs (/arboretum/entropy-m22-target/debug/deps/m16_fs-059a843a809b2268)
+
+running 2 tests
+test project_browsing_is_contained_and_previews_are_redacted ... ok
+test filesystem_endpoints_expose_the_explorer ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/m17_sections.rs (/arboretum/entropy-m22-target/debug/deps/m17_sections-b061f05578e064ce)
+
+running 2 tests
+test sections_persist_and_can_be_deleted ... ok
+test section_and_move_endpoints_work ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/m18_extensions.rs (/arboretum/entropy-m22-target/debug/deps/m18_extensions-c4f5a004881e4cc9)
+
+running 4 tests
+test catalog_entry_requires_trust_before_install_and_keeps_config_when_disabled ... ok
+test test_checks_configuration_without_loading_or_connecting ... ok
+test test_reports_invalid_shapes_and_shell_metacharacters ... ok
+test names_are_unique_per_scope_and_kind_and_records_survive_reopen ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m18_providers.rs (/arboretum/entropy-m22-target/debug/deps/m18_providers-e8781ae2b4169172)
+
+running 2 tests
+test provider_store_never_persists_secret_values ... ok
+test provider_api_never_returns_secret_values ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/m19_api.rs (/arboretum/entropy-m22-target/debug/deps/m19_api-2266f48d1d28a552)
+
+running 1 test
+test auth_commands_compaction_boards_and_schedules_are_exposed ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s
+
+     Running tests/m19_auth.rs (/arboretum/entropy-m22-target/debug/deps/m19_auth-49ff76a0c08cd66c)
+
+running 4 tests
+test roles_are_ordered_and_revocation_removes_only_the_named_session ... ok
+test valid_credentials_issue_distinct_sessions ... ok
+test credentials_and_sessions_persist_without_storing_plaintext ... ok
+test setting_the_same_name_updates_one_principal_and_invalidates_old_sessions ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.08s
+
+     Running tests/m19_boards.rs (/arboretum/entropy-m22-target/debug/deps/m19_boards-c0c489523db5d60c)
+
+running 3 tests
+test persists_tenants_and_applies_soft_visibility ... ok
+test creates_lists_and_gets_unique_boards_with_valid_slugs ... ok
+test persists_the_registry_and_current_selection_across_reopen ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/m19_commands.rs (/arboretum/entropy-m22-target/debug/deps/m19_commands-b184025829f85e5e)
+
+running 6 tests
+test arguments_are_trimmed_and_defaults_are_normalized ... ok
+test all_catalog_commands_parse ... ok
+test evaluate_returns_actions_and_describes_requests_not_completion ... ok
+test invalid_commands_return_useful_errors ... ok
+test evaluating_commands_does_not_apply_their_actions ... ok
+test informational_commands_defer_to_controller_and_help_lists_commands ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m19_compaction.rs (/arboretum/entropy-m22-target/debug/deps/m19_compaction-5e78a7207916c44f)
+
+running 7 tests
+test handoff_separates_explicit_goals_decisions_progress_and_next_steps ... ok
+test remote_and_snapcompact_keep_context_until_external_work_is_available ... ok
+test token_estimates_account_for_characters_and_words ... ok
+test dispatch_order_and_fallback_routes_are_distinct ... ok
+test image_and_thinking_shakes_remove_only_the_requested_unprotected_blocks ... ok
+test soft_keeps_the_last_four_unprotected_messages_and_all_protected_messages ... ok
+test elide_keeps_tool_pairs_and_protected_messages_in_place ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m19_otlp.rs (/arboretum/entropy-m22-target/debug/deps/m19_otlp-323b7cdf5db32ad3)
+
+running 3 tests
+test validates_endpoint_and_builds_curl_args_without_credentials ... ok
+test serializes_otlp_span_attributes_and_parent_link ... ok
+test export_uses_fake_curl_without_leaking_credentials ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m19_provider_loop.rs (/arboretum/entropy-m22-target/debug/deps/m19_provider_loop-0c4041cfd74f8ef5)
+
+running 1 test
+test hosted_provider_requires_a_usable_credential ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/m19_schedule.rs (/arboretum/entropy-m22-target/debug/deps/m19_schedule-2181bf7378315340)
+
+running 7 tests
+test rejects_times_not_written_as_hh_mm_in_range ... ok
+test creates_enabled_interval_from_the_given_instant ... ok
+test creates_daily_at_the_next_utc_occurrence ... ok
+test disabling_keeps_the_schedule_configured_but_hides_it_from_due_work ... ok
+test lists_by_project_and_finds_due_schedules_in_time_order ... ok
+test mark_run_advances_from_the_actual_run_time ... ok
+test persists_config_and_run_state_and_does_not_restore_deleted_entries ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/m1_1_claims.rs (/arboretum/entropy-m22-target/debug/deps/m1_1_claims-b5dc14d391e6640c)
+
+running 3 tests
+test distinct_files_can_be_claimed_concurrently ... ok
+test same_file_concurrent_claims_allow_exactly_one_owner ... ok
+test fixture_has_committed_baseline_and_uncommitted_maintainer_edit ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m1_2_claims.rs (/arboretum/entropy-m22-target/debug/deps/m1_2_claims-61d58d62552c0359)
+
+running 6 tests
+test distinct_files_can_be_claimed_at_the_same_time ... ok
+test stale_generation_is_rejected_on_handoff ... ok
+test eight_workers_claiming_one_file_produce_exactly_one_owner ... ok
+test handoff_takes_a_fresh_read_of_the_file ... ok
+test sqlite_store_guards_same_path_inserts ... ok
+test sqlite_store_keeps_claims_across_reopen ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/m1_3_attribution.rs (/arboretum/entropy-m22-target/debug/deps/m1_3_attribution-22734244db9aedc4)
+
+running 3 tests
+test handoff_produces_a_fresh_base_for_the_successor ... ok
+test stale_base_and_ambiguous_edits_are_reported ... ok
+test two_cards_reconstruct_independently_and_keep_the_human_edit ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m1_4_execution.rs (/arboretum/entropy-m22-target/debug/deps/m1_4_execution-6e7ddddeb38f5348)
+
+running 5 tests
+test shared_tree_is_the_default ... ok
+test confined_process_applies_only_claimed_paths_and_keeps_human_edit ... ok
+test exclusive_window_uses_the_same_confinement ... ok
+test card_worktree_is_created_from_the_same_revision_and_removed ... ok
+test broad_writer_runs_in_an_isolated_worktree ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m1_5_kill_handoff.rs (/arboretum/entropy-m22-target/debug/deps/m1_5_kill_handoff-bcb293d0ecfd7c06)
+
+running 1 test
+test dead_owner_hands_off_without_a_stale_write ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+
+     Running tests/m20_agent_scope.rs (/arboretum/entropy-m22-target/debug/deps/m20_agent_scope-b8f0694c66bddb90)
+
+running 6 tests
+test rejects_duplicate_global_registration_and_invalid_scopes ... ok
+test named_global_agent_is_inherited_by_two_projects ... ok
+test removes_only_the_requested_scope ... ok
+test project_overrides_replace_globals_without_crossing_projects ... ok
+test opens_a_legacy_database_without_losing_definitions ... ok
+test singleton_and_named_orchestrator_stay_separate_across_reopen ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m20_api.rs (/arboretum/entropy-m22-target/debug/deps/m20_api-fed0dd672cb6fc0f)
+
+running 1 test
+test inline_credentials_presets_permissions_chat_and_agent_scopes ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running tests/m20_orchestrator.rs (/arboretum/entropy-m22-target/debug/deps/m20_orchestrator-590f9bcd803ba377)
+
+running 9 tests
+test filters_multiple_skill_and_tool_references ... ok
+test does_not_replace_a_malformed_tool_object_with_defaults ... ok
+test informational_commands_defer_to_the_controller_or_show_local_help ... ok
+test parses_each_tool_object_and_keeps_references_in_values_inert ... ok
+test plain_text_is_echoed_without_actions ... ok
+test prepares_references_in_valid_slash_inputs ... ok
+test prepares_slash_actions_without_claiming_execution ... ok
+test slash_errors_never_prepare_tool_calls ... ok
+test serializes_actions_with_lowercase_tags ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m20_permission_loop.rs (/arboretum/entropy-m22-target/debug/deps/m20_permission_loop-6bd3d7d2da5765ad)
+
+running 1 test
+test deny_blocks_and_ask_defers_a_tool ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m20_permissions.rs (/arboretum/entropy-m22-target/debug/deps/m20_permissions-58692925042efc91)
+
+running 7 tests
+test most_specific_rule_wins_or_default_applies ... ok
+test stores_policy_per_agent_and_denies_when_unset ... ok
+test pending_lists_only_unresolved_requests_for_the_selected_agent ... ok
+test requests_are_deduplicated_and_only_pending_requests_can_change ... ok
+test decisions_are_cached_only_for_the_exact_finalized_call ... ok
+test concurrent_connections_share_one_request_and_one_final_decision ... ok
+test policies_and_approval_records_survive_reopen ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m20_presets.rs (/arboretum/entropy-m22-target/debug/deps/m20_presets-69bbbd204507dcb2)
+
+running 5 tests
+test lookup_is_exact_and_returns_an_owned_preset ... ok
+test oauth_lists_the_device_and_pkce_presets ... ok
+test wire_kinds_use_lowercase_serde_names ... ok
+test roster_has_unique_ids_and_exact_verified_base_urls ... ok
+test catalog_fields_contain_metadata_only ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m20_secret_store.rs (/arboretum/entropy-m22-target/debug/deps/m20_secret_store-c20f2aa668688a53)
+
+running 7 tests
+test redacts_all_but_the_last_four_characters ... ok
+test encrypts_repeated_plaintext_with_distinct_nonces ... ok
+test encrypts_and_decrypts_inline_credentials ... ok
+test rejects_tampered_and_malformed_records ... ok
+test concurrent_openers_use_the_same_new_key ... ok
+test reopens_private_key_file_without_persisting_plaintext ... ok
+test accepts_hex_and_base64_environment_keys_without_writing_a_file ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m21_attachments.rs (/arboretum/entropy-m22-target/debug/deps/m21_attachments-7604e0bc7c259676)
+
+running 2 tests
+test attachments_are_stored_with_generated_ids_and_reject_unsafe_names ... ok
+test attachment_endpoints_work ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/m22_model_routing.rs (/arboretum/entropy-m22-target/debug/deps/m22_model_routing-2dd5f7ca2d883247)
+
+running 3 tests
+test route_resolution_falls_back_and_reports_exhaustion ... ok
+test agent_loop_uses_the_resolved_fallback ... ok
+test model_route_endpoints_work ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/m23_real_chat.rs (/arboretum/entropy-m22-target/debug/deps/m23_real_chat-69a11695ec419420)
+
+running 6 tests
+test provider_protocol_persists ... ok
+test errors_never_leak_the_credential ... ok
+test openai_and_anthropic_completions_parse_text_and_usage ... ok
+test slash_commands_stay_deterministic_even_with_a_model_configured ... ok
+test chat_without_a_model_reports_an_error_instead_of_echoing ... ok
+test chat_uses_the_model_records_usage_and_is_not_an_echo ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running tests/m24_memory_graph.rs (/arboretum/entropy-m22-target/debug/deps/m24_memory_graph-c78d1f0403241883)
+
+running 7 tests
+test entries_validate_and_preserve_provenance_counters ... ok
+test explain_shows_links_and_supersession ... ok
+test recall_ranks_relevant_entries_and_records_access ... ok
+test typed_links_form_a_filterable_graph ... ok
+test chains_find_a_path_and_bound_cycles ... ok
+test memory_api_round_trips_entries_links_and_chains ... ok
+test recalled_memory_is_injected_into_the_model_prompt ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running tests/m25_provider_probe.rs (/arboretum/entropy-m22-target/debug/deps/m25_provider_probe-b63683bbcc4a4fa1)
+
+running 5 tests
+test probe_uses_a_real_models_request_and_discovers_ids ... ok
+test probe_reports_http_failures_without_leaking_credentials ... ok
+test local_providers_probe_and_complete_without_a_credential ... ok
+test refresh_adopts_a_discovered_model_when_the_configured_one_is_stale ... ok
+test provider_test_and_models_discovery_work_through_the_api ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running tests/m26_knowledge_tools.rs (/arboretum/entropy-m22-target/debug/deps/m26_knowledge_tools-5a50a231f565b934)
+
+running 8 tests
+test tool_names_include_knowledge_tools ... ok
+test dream_previews_then_applies_with_preimages_and_restore ... ok
+test system_prompt_teaches_memory_and_skill_tools ... ok
+test skill_manage_creates_proposes_patches_and_deletes ... ok
+test memory_tool_adds_patches_and_removes_entries ... ok
+test memory_tool_rejects_invisible_text_and_ambiguous_patches ... ok
+test agent_loop_can_call_the_memory_tool ... ok
+test dream_endpoints_expose_runs_and_restore ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/m27_settings_api.rs (/arboretum/entropy-m22-target/debug/deps/m27_settings_api-24d460f3b65e16ca)
+
+running 2 tests
+test extension_config_can_be_updated_from_settings ... ok
+test credential_changes_require_an_owner_session ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.21s
+
+     Running tests/m2_1_board.rs (/arboretum/entropy-m22-target/debug/deps/m2_1_board-4fbcdd1cc2be8aee)
+
+running 4 tests
+test create_and_inspect_never_start_a_card ... ok
+test pause_cancel_resume_and_review_follow_the_state_machine ... ok
+test lifecycle_transitions_and_events_are_ordered ... ok
+test board_state_survives_reopen ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m2_2_dispatch.rs (/arboretum/entropy-m22-target/debug/deps/m2_2_dispatch-5d6844ee340c803d)
+
+running 2 tests
+test dependency_cycles_are_rejected ... ok
+test dispatch_ordering_and_wait_reasons_are_deterministic ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/m2_3_journal.rs (/arboretum/entropy-m22-target/debug/deps/m2_3_journal-36c5f71c4952224b)
+
+running 2 tests
+test recovery_returns_patch_checks_unread_question_and_next_action ... ok
+test three_crash_points_are_reconciled_without_duplicate_effects ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/m2_4_budget.rs (/arboretum/entropy-m22-target/debug/deps/m2_4_budget-9d93fee928b2e153)
+
+running 2 tests
+test boundless_run_has_no_hidden_cap_and_releases_capacity_on_blocker ... ok
+test bounded_run_pauses_at_the_limit_across_restart ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/m2_5_gate.rs (/arboretum/entropy-m22-target/debug/deps/m2_5_gate-190437d0dc941090)
+
+running 1 test
+test dispatch_and_recovery_gate ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+     Running tests/m3_3_logs_questions.rs (/arboretum/entropy-m22-target/debug/deps/m3_3_logs_questions-f22e206973901f1e)
+
+running 2 tests
+test headless_question_releases_capacity_and_resumes_with_context ... ok
+test full_output_is_persisted_and_excerpt_is_bounded ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/m3_4_verifier.rs (/arboretum/entropy-m22-target/debug/deps/m3_4_verifier-82c524e292719ecb)
+
+running 2 tests
+test verifier_distinguishes_base_candidate_and_not_run ... ok
+test unrelated_dirty_changes_cannot_fake_a_green_candidate ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/m3_agent.rs (/arboretum/entropy-m22-target/debug/deps/m3_agent-2a101fa664a00a64)
+
+running 4 tests
+test inference_routing_refuses_hosted_fallback_and_offline_access ... ok
+test builtin_registry_exposes_all_tools_and_reports_missing_ones ... ok
+test scripted_loop_executes_a_tool_then_finishes ... ok
+test core_tools_work_through_the_registry ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/m4_assembler.rs (/arboretum/entropy-m22-target/debug/deps/m4_assembler-bc3752129add4bf1)
+
+running 1 test
+test parent_reports_dependencies_and_cross_card_conflicts_without_blocking_unrelated_checks ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/m4_delegation.rs (/arboretum/entropy-m22-target/debug/deps/m4_delegation-1cb30897b4bd02e4)
+
+running 1 test
+test child_inherits_limits_and_cannot_publish_or_accept_contracts ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/m4_gate.rs (/arboretum/entropy-m22-target/debug/deps/m4_gate-2df279f32b3f9ba1)
+
+running 1 test
+test two_green_children_can_make_a_red_parent_until_the_offline_handoff_is_replayed ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.67s
+
+     Running tests/m4_messaging.rs (/arboretum/entropy-m22-target/debug/deps/m4_messaging-0c047d22f7e9285c)
+
+running 2 tests
+test channel_membership_project_scope_and_wake_limit_do_not_drop_mail ... ok
+test restart_recovers_question_and_commits_only_one_correlated_reply ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m5_publish.rs (/arboretum/entropy-m22-target/debug/deps/m5_publish-5d32eeb2f7fb0ffd)
+
+running 8 tests
+test gitlab_denies_wrong_project_and_draft_only_merge_credentials ... ok
+test card_can_tighten_auto_merge_to_patch_only ... ok
+test patch_only_and_draft_policies_cannot_be_weakened ... ok
+test github_rejects_advance_at_merge ... ok
+test gitlab_rejects_already_advanced_target ... ok
+test gitlab_review_retry_return_and_merge ... ok
+test governing_edit_needs_human_under_prior_policy_and_all_prior_checks ... ok
+test github_review_retry_return_and_merge ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+
+     Running tests/m6_gate.rs (/arboretum/entropy-m22-target/debug/deps/m6_gate-655de908ff7b428f)
+
+running 5 tests
+test m3_style_tool_loop_works_without_extensions ... ok
+test plugin_runs_only_in_worker_without_mcp ... ok
+test opted_in_mcp_worker_discovers_and_calls_only_read_only_tools ... ok
+test skill_text_cannot_override_project_network_policy ... ok
+test actual_model_context_excludes_project_b_and_reflects_skill_rollback ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m6_memory.rs (/arboretum/entropy-m22-target/debug/deps/m6_memory-f7c07933232b9286)
+
+running 2 tests
+test compare_and_swap_between_connections_then_forget ... ok
+test isolates_scope_and_history_across_restarts ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m6_skills.rs (/arboretum/entropy-m22-target/debug/deps/m6_skills-2929cea613b1edf6)
+
+running 1 test
+test later_cards_load_automatic_and_requested_revisions ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m7_4_gate.rs (/arboretum/entropy-m22-target/debug/deps/m7_4_gate-da23b33f21535c79)
+
+running 1 test
+test discord_and_board_operator_gate ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+
+     Running tests/m7_api.rs (/arboretum/entropy-m22-target/debug/deps/m7_api-cc0d68933a7f0f3a)
+
+running 2 tests
+test missing_check_never_displays_as_passed ... ok
+test web_api_matches_cli_board_operations ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+
+     Running tests/m7_discord.rs (/arboretum/entropy-m22-target/debug/deps/m7_discord-8a232168b460741b)
+
+running 3 tests
+test private_context_and_approvals_stay_off_the_channel ... ok
+test delivery_failure_is_recoverable_and_thread_can_be_locked ... ok
+test two_threads_route_to_two_sessions_without_cross_delivery ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m8_3_privacy.rs (/arboretum/entropy-m22-target/debug/deps/m8_3_privacy-bb1f073ce7eb86e7)
+
+running 2 tests
+test seeded_secret_never_reaches_an_operator_surface ... ok
+test cancel_during_a_long_command_releases_capacity ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+
+     Running tests/m9_agent_integration.rs (/arboretum/entropy-m22-target/debug/deps/m9_agent_integration-6d3821472fffb37c)
+
+running 3 tests
+test agent_tool_allowlist_is_enforced_by_the_loop ... ok
+test run_records_trace_transcript_and_usage ... ok
+test steering_and_stop_are_delivered_before_inference ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m9_agents.rs (/arboretum/entropy-m22-target/debug/deps/m9_agents-c0e5628fa9add8b7)
+
+running 4 tests
+test orchestrator_defaults_to_builtin_and_accepts_only_valid_global_overrides ... ok
+test stores_distinct_named_identities_and_replaces_by_name ... ok
+test rejects_blank_names_and_system_prompts ... ok
+test preserves_named_and_orchestrator_definitions_across_reopen ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m9_api.rs (/arboretum/entropy-m22-target/debug/deps/m9_api-1fa125c74b764751)
+
+running 1 test
+test agent_usage_trace_session_and_broadcast_api ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+
+     Running tests/m9_messaging_broadcast.rs (/arboretum/entropy-m22-target/debug/deps/m9_messaging_broadcast-2f31909444778c44)
+
+running 2 tests
+test broadcast_rejects_empty_recipients ... ok
+test broadcast_deduplicates_and_returns_one_receipt_per_recipient ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m9_sessions.rs (/arboretum/entropy-m22-target/debug/deps/m9_sessions-055b74235b1c6afb)
+
+running 2 tests
+test queue_and_stop_are_distinct_from_steer ... ok
+test session_transcript_and_injection_survive_restart ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m9_traces.rs (/arboretum/entropy-m22-target/debug/deps/m9_traces-af548dc027ab8454)
+
+running 3 tests
+test exports_a_session_header_and_ordered_events ... ok
+test captures_only_redacted_bounded_sensitive_detail ... ok
+test preserves_append_order_and_outcomes_across_reopen ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m9_usage.rs (/arboretum/entropy-m22-target/debug/deps/m9_usage-390795e4de9bb58c)
+
+running 4 tests
+test combines_samples_without_inventing_cost ... ok
+test scopes_summaries_and_distinguishes_zero_from_unknown_cost ... ok
+test summarizes_multiple_records_and_cache_rate ... ok
+test exports_records_with_dimensions_and_cost_after_reopen ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+   Doc-tests harness
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

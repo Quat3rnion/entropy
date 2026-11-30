@@ -1,11 +1,13 @@
    Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.33s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.24s
      Running tests/m25_provider_probe.rs (/arboretum/entropy-m22-target/debug/deps/m25_provider_probe-d1bab6ef673b9605)
 
-running 3 tests
+running 5 tests
 test probe_reports_http_failures_without_leaking_credentials ... ok
 test probe_uses_a_real_models_request_and_discovers_ids ... ok
+test local_providers_probe_and_complete_without_a_credential ... ok
+test refresh_adopts_a_discovered_model_when_the_configured_one_is_stale ... ok
 test provider_test_and_models_discovery_work_through_the_api ... ok
 
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
 

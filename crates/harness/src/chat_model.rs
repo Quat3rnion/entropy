@@ -87,8 +87,9 @@ fn models_path(endpoint: &str) -> &'static str {
     }
 }
 
-/// Probe a provider with a real authenticated models request. This verifies
-/// the endpoint and credential and discovers the available model IDs.
+/// Probe a provider with a real models request. Local and unauthenticated
+/// engines need no credential; if one is configured, it is sent in the
+/// protocol's header. This verifies the endpoint and discovers model IDs.
 pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
     let Some(endpoint) = provider
         .endpoint
@@ -100,14 +101,6 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
             status: 0,
             models: Vec::new(),
             error: Some("provider has no endpoint".to_string()),
-        };
-    };
-    let Some(secret) = secret else {
-        return ProviderProbe {
-            ok: false,
-            status: 0,
-            models: Vec::new(),
-            error: Some(format!("no credential available from {}", provider.name)),
         };
     };
     let client = match reqwest::blocking::Client::builder()
@@ -125,12 +118,15 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
         }
     };
     let mut request = client.get(join_url(endpoint, models_path(endpoint)));
-    request = match provider.protocol {
-        ProviderProtocol::OpenAI => request.bearer_auth(secret),
-        ProviderProtocol::Anthropic => request
-            .header("x-api-key", secret)
-            .header("anthropic-version", "2023-06-01"),
-    };
+    if provider.protocol == ProviderProtocol::Anthropic {
+        request = request.header("anthropic-version", "2023-06-01");
+    }
+    if let Some(secret) = secret {
+        request = match provider.protocol {
+            ProviderProtocol::OpenAI => request.bearer_auth(secret),
+            ProviderProtocol::Anthropic => request.header("x-api-key", secret),
+        };
+    }
     let response = match request.send() {
         Ok(response) => response,
         Err(err) => {
@@ -189,8 +185,11 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
     }
 }
 
-fn status_error(status: u16, body: &str, secret: &str) -> ChatModelError {
-    let scrubbed = body.replace(secret, "[redacted]");
+fn status_error(status: u16, body: &str, secret: Option<&str>) -> ChatModelError {
+    let scrubbed = match secret {
+        Some(secret) => body.replace(secret, "[redacted]"),
+        None => body.to_string(),
+    };
     ChatModelError::Http(format!("HTTP {status}: {}", TraceStore::redact(&scrubbed)))
 }
 
@@ -207,7 +206,9 @@ pub fn complete(
         .as_deref()
         .filter(|value| !value.trim().is_empty())
         .ok_or(ChatModelError::MissingEndpoint)?;
-    let secret = secret.ok_or_else(|| ChatModelError::NoCredential(provider.name.clone()))?;
+    // Local and unauthenticated providers need no credential. When one is
+    // configured but missing, the endpoint decides: a real 401 is more honest
+    // than a locally invented "no credential" failure.
     match provider.protocol {
         ProviderProtocol::OpenAI => complete_openai(provider, endpoint, secret, system, messages),
         ProviderProtocol::Anthropic => {
@@ -219,7 +220,7 @@ pub fn complete(
 fn complete_openai(
     provider: &ProviderConfig,
     endpoint: &str,
-    secret: &str,
+    secret: Option<&str>,
     system: &str,
     messages: &[ChatMessage],
 ) -> Result<Completion, ChatModelError> {
@@ -239,9 +240,11 @@ fn complete_openai(
         .build()
         .map_err(|err| ChatModelError::Http(err.to_string()))?;
     let started = Instant::now();
-    let response = client
-        .post(join_url(endpoint, "chat/completions"))
-        .bearer_auth(secret)
+    let mut request = client.post(join_url(endpoint, "chat/completions"));
+    if let Some(secret) = secret {
+        request = request.bearer_auth(secret);
+    }
+    let response = request
         .json(&body)
         .send()
         .map_err(|err| ChatModelError::Http(err.to_string()))?;
@@ -281,7 +284,7 @@ fn complete_openai(
 fn complete_anthropic(
     provider: &ProviderConfig,
     endpoint: &str,
-    secret: &str,
+    secret: Option<&str>,
     system: &str,
     messages: &[ChatMessage],
 ) -> Result<Completion, ChatModelError> {
@@ -301,10 +304,13 @@ fn complete_anthropic(
         .build()
         .map_err(|err| ChatModelError::Http(err.to_string()))?;
     let started = Instant::now();
-    let response = client
+    let mut request = client
         .post(join_url(endpoint, "v1/messages"))
-        .header("x-api-key", secret)
-        .header("anthropic-version", "2023-06-01")
+        .header("anthropic-version", "2023-06-01");
+    if let Some(secret) = secret {
+        request = request.header("x-api-key", secret);
+    }
+    let response = request
         .json(&body)
         .send()
         .map_err(|err| ChatModelError::Http(err.to_string()))?;
