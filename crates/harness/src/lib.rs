@@ -6,6 +6,7 @@
 
 pub mod agent;
 pub mod agents;
+pub mod antigravity;
 pub mod assembler;
 pub mod attribution;
 pub mod auth;
@@ -35,6 +36,7 @@ pub mod journal;
 pub mod knowledge;
 pub mod leases;
 pub mod lifecycle;
+pub mod lsp;
 pub mod mcp_runtime;
 pub mod memory;
 pub mod memory_graph;

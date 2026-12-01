@@ -15,7 +15,8 @@ Set `ENTROPY_CONTROLLER` to the address of the running controller. Vite forwards
 
 The look follows the Model Brewery workbench (`docs/visual-direction.md`): IBM Plex Sans (self-hosted through `@fontsource-variable/ibm-plex-sans`), a purple-tinted dark palette with a light theme of the same geometry, flat bordered panels, no general shadows, and `--s-1..--s-6` and `--r-sm..--r-pill` tokens in `src/style.css`.
 
-- Sticky translucent header: brand mark, project picker, horizontally scrollable section tabs (Board, Chat, Queue, Activity, Files, Knowledge, Sessions, Control Center), a text connection status measured from `GET /api/health`, and a Dark or Light segmented control, all in one row (M7.11). **Dispatch** and **Commands** (`Ctrl K` still works) moved to the left sidebar. When cards are running or sessions are live, an active-job strip sits under the header.
+- Sticky translucent header, one row at every width: Menu (760px or less), brand mark, the current project, the current view's name, a text connection status measured from `GET /api/health`, and a Dark or Light segmented control, all in one row (M7.11). **Dispatch** and **Commands** (`Ctrl K` still works) moved to the left sidebar. When cards are running or sessions are live, an active-job strip sits under the header. It holds no view tabs and never scrolls sideways (M7.18).
+- Left rail navigation (M7.18, `RailNav.svelte`): every view in four groups (Work, Code, Intelligence, Ops; `NAV_GROUPS` in `src/lib/nav.js`). The current view has `aria-current="page"`. The nav is one tab stop: arrows move, and Enter opens a view. At 760px or less it is in the rail drawer that Menu opens. The palette lists the same views. See `../DESIGN.md`, Navigation.
 - Left rail: the project switcher (searchable list with name, short id, Current marker, directory and remote hints, arrow-key navigation, Enter opens; create, enroll and clone sit in the same panel), cards in work, sessions (pinned first). The header shows only the current project and moves focus to the rail search. The view is in the address (`?view=`), so Back and Forward move between views; switching project does not add history entries. Central work area: a vertical stack of `.panel` sections with dense tables that reflow to labelled blocks at 640px. Right drawer: card inspector with Overview, Workspace, Patch, Checks, Activity, Delegation, Publish and Knowledge tabs. On narrow screens the rail is a slide-over and the drawer is a full-screen sheet.
 - Health footer: controller round trip, board read age, visible error count, live sessions and cache read share, with green, amber and red thresholds (`THRESHOLDS` in `src/lib/format.js`). These are interface thresholds, not controller policy.
 - Control Center keeps configuration only, in four groups with a scope badge each: Controller (Global), Models and agents (Global and project), Project, and This browser (Browser only, including this tab's action log). Skills, MCP servers and Plugins are pages of their own in the main navigation. Security shows connection state, that the page holds no credential, that the controller enforces trust, and the log redaction policy.
@@ -68,6 +69,7 @@ Ids are never typed. Projects, cards, sessions, runs, agents, recipients, plans,
 | Plugins | `GET/POST /api/plugins`, `POST /api/plugins/:id/{enable,disable}`, `PUT /api/plugins/:id/config`, `GET /api/plugins/{receipts,:id/receipts}`, `POST /api/plugins/emit` |
 | Memory dreams | `GET /api/memory/dreams`, `POST /api/memory/dreams/:id/restore` |
 | GitLab | `GET/PUT /api/projects/:id/forge`, `GET /api/forge/{whoami,projects,branches,issues,merge_requests,comments}`, `GET /api/projects/:id/forge/links`, `POST /api/projects/:id/forge/sync`, `GET /api/cards/:id/forge`, `POST /api/cards/:id/forge/{link,import}`, `DELETE /api/forge/links/:id` |
+| Git | `GET /api/git/{overview,timeline,commit,file_history,branches,stashes}`, `POST /api/git/branches`, `POST /api/git/stashes`, `GET/DELETE /api/cards/:id/worktree`, `GET/PUT /api/cards/:id/execution` |
 | Onboarding, permissions | `GET /api/readiness`, `GET /api/permissions/:agent/saved` |
 
 Dependencies and dependent work link cards by ID. These links describe prerequisites; they do not establish delegated ownership.
@@ -81,3 +83,21 @@ GitLab (M7.17). The **GitLab** view (`GitLabView.svelte`, after Files in the nav
 **Links** (`ForgeLinksTab.svelte`) lists every link with its card and has **Sync**: per row, it shows "completion comment posted" or the controller's suggestion. Sync rows are matched to links by card and remote item, because the controller answers with new link ids. Close, reopen, label and merge are supported by the controller client, but no route exposes them, so the page has no buttons for them and says so.
 
 The card inspector's Links tab has a GitLab section (`ForgeCardLinks.svelte`). Board cards and list rows show a badge per link (`ForgeBadges.svelte`). These read `GET /api/projects/:id/forge/links` once per board refresh (`ui.forgeLinks`), never once per card. In browser tests, the forge routes are mocked. The scratch runner points the controller at a local fake GitLab (`ENTROPY_GITLAB_API`), so no test contacts a real forge. Evidence: `docs/evidence/M7.17-git-forge.md`.
+
+Git (M7.18). The page system is documented in `../DESIGN.md`: layout, tokens, components, interaction rules, the testing contract, and a new page checklist. The **Git** view (`GitView.svelte`, between Files and GitLab) reads the enrolled checkout of the open project. Without a directory, it shows the controller's error and links to Project location.
+
+- **Timeline** (`GitTimeline.svelte`): commit rows and graph lanes (`GitGraphCell.svelte`; lanes from `layoutGraph()` in `lib/git.js`).
+  - First parent is on by default, and the page explains it. The branch filter is a loaded select, and you can choose 20, 40 or 100 per page.
+  - Load more uses the controller's `since` cursor only with first parent on and the current branch, where the cursor is exact. Otherwise it asks again with a bigger limit, up to 200.
+  - A row opens the commit (`GitCommit.svelte`): the files table and the bounded unified diff (`GitDiff.svelte`, text in `pre.udiff`). Each file links to its history.
+- **Branches** (`GitBranches.svelte`): local and remote-tracking groups, inferred from upstream names. Create (the name is checked like the controller checks it), create and switch, switch (a dialog warns about uncommitted changes), and delete (two steps; git's refusal of an unmerged branch is shown). Reset, clean, rebase and force-push are not offered, and the page says so.
+- **Stashes** (`GitStashes.svelte`): push, apply (the default), pop (a dialog asks first) and drop (two steps). Actions use the list position as the stash index, because the controller reports index 0 for every stash.
+
+The card inspector's Workspace tab has a **Worktree** section (`CardWorktree.svelte`).
+- It finds an existing worktree read-only in the branch list, because `GET /api/cards/:id/worktree` provisions one.
+- Provisioning happens only on request. The section shows the path, branch and base.
+- Remove is two steps, and a dirty refusal is explained. No forced removal is offered.
+- The run settings (worktree on or off, and the base branch from a loaded select) are saved with `PUT /api/cards/:id/execution`. The other override fields are sent back unchanged.
+- The board shows no worktree badge, because the board data has no worktree field.
+
+`scratch.sh` gives the fixture checkout a real history: 28 commits, a merged and an unmerged branch, and a tag. Evidence: `docs/evidence/M7.18-git-ui.md`.

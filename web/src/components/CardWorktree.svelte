@@ -1,0 +1,77 @@
+<script>
+  // The card's own git worktree. GET /api/cards/:id/worktree PROVISIONS one on its first call (branch entropy/<card id>, from the base branch),
+  // so this section first looks for an existing one read-only, in the branch list (GET /api/git/branches), and calls GET only on request.
+  // Base branch and the worktree switch are the card's execution override (GET/PUT /api/cards/:id/execution). Remove (DELETE) refuses while
+  // the worktree has uncommitted files; this page offers no forced removal.
+  import {untrack} from 'svelte';
+  import Combo from './Combo.svelte';
+  import ConfirmButton from './ConfirmButton.svelte';
+  import {ui, submit, projectRows} from '../lib/store.svelte.js';
+  import {api, put, del, enc} from '../lib/api.js';
+  import {gitQuery, groupBranches, branchOptions, worktreeBranch, overridePayload, dirtyRefusal, isNoDirectory, enrolledDirectory, NO_DIRECTORY} from '../lib/git.js';
+  let {card} = $props();
+  const uid = Math.random().toString(36).slice(2, 7);
+  let branches = $state(null), brErr = $state(''), wt = $state(null), wtErr = $state(''), loading = $state(false), removeErr = $state(''), removed = $state(false), gonePath = $state('');
+  let ov = $state(null), ovErr = $state(''), useWt = $state(false), base = $state(''), ovSaved = $state(''), ovSaveErr = $state('');
+  const mine = $derived((branches ?? []).find(b => b.name === worktreeBranch(card.id)));
+  const known = $derived(wt ?? (mine?.worktree && mine.worktree !== gonePath ? {path: mine.worktree, branch: mine.name, base_branch: '', existing: true, fromList: true} : null));
+  const bOpts = $derived(branchOptions(groupBranches(branches ?? []).local, {exclude: [worktreeBranch(card.id)]}));
+  const dirty = $derived(dirtyRefusal(removeErr));
+  const dirtyForm = $derived(!!ov && (useWt !== !!ov.worktree || (base || '') !== (ov.base_branch || '')));
+  async function loadBranches() { if (enrolledDirectory(projectRows().rows, card.project_id || ui.project) === '') { brErr = NO_DIRECTORY; branches = []; return; } try { branches = await api('/git/branches' + gitQuery({project: card.project_id || ui.project})); brErr = ''; } catch (e) { brErr = e.message; branches = []; } }
+  async function loadOverride() { try { ov = await api(`/cards/${enc(card.id)}/execution`); ovErr = ''; useWt = !!ov.worktree; base = ov.base_branch ?? ''; } catch (e) { ovErr = e.message; } }
+  $effect(() => { void card.id; wt = null; wtErr = ''; removeErr = ''; removed = false; gonePath = ''; untrack(() => { loadBranches(); loadOverride(); }); });
+  async function show() {
+    loading = true; wtErr = ''; removeErr = ''; removed = false;
+    try { wt = await api(`/cards/${enc(card.id)}/worktree`, {timeout: 30000}); await loadBranches(); } catch (e) { wtErr = e.message; } finally { loading = false; }
+  }
+  async function remove() {
+    removeErr = '';
+    const ok = await submit(async () => { const p = known?.path ?? ''; await del(`/cards/${enc(card.id)}/worktree`); wt = null; removed = true; gonePath = p; await loadBranches(); }, 'Worktree removed.', card.title);
+    if (!ok) removeErr = ui.failure;
+  }
+  async function saveOverride() {
+    ovSaved = ''; ovSaveErr = '';
+    const ok = await submit(async () => { const r = await put(`/cards/${enc(card.id)}/execution`, overridePayload(ov, {worktree: useWt, base})); ov = r; useWt = !!r.worktree; base = r.base_branch ?? ''; ovSaved = 'Saved.'; return r; }, 'Execution settings saved.', card.title);
+    if (!ok) ovSaveErr = ui.failure;
+  }
+  const fallback = $derived(base && !bOpts.some(o => o.value === base) ? `${base} (not a local branch now)` : '');
+</script>
+
+<section class="stack tight" aria-labelledby="cw-h-{uid}" data-card-worktree>
+  <h3 id="cw-h-{uid}">Worktree</h3>
+  <p class="hint xs">A separate checkout of this card on its own branch, <code>{worktreeBranch(card.id)}</code>, so its changes stay apart from the project checkout. The board does not show worktrees: the board data has no worktree field, so it is shown only here.</p>
+  {#if brErr && isNoDirectory(brErr)}<p class="note warn" role="status" data-worktree-nodir>This project has no enrolled directory, so it cannot have worktrees. Enroll one in Control Center, Project location.</p>
+  {:else}
+    {#if brErr}<p class="note bad" role="alert">The branch list could not be read, so an existing worktree is not detected: {brErr}</p>{/if}
+    {#if known}
+      <div class="item-card" data-worktree>
+        <dl class="kv small-kv"><dt>Path</dt><dd><code class="wrap-any" data-worktree-path>{known.path}</code></dd>
+          <dt>Branch</dt><dd><code>{known.branch}</code></dd>
+          <dt>Base</dt><dd>{#if known.base_branch}<code data-worktree-base>{known.base_branch}</code>{:else}<span class="muted">not read yet</span>{/if}</dd>
+          <dt>State</dt><dd data-worktree-state>{known.fromList ? 'listed by git for this card\'s branch (Show details asks the controller)' : known.existing ? 'existed already' : 'just provisioned'}</dd></dl>
+        <div class="cluster row-acts">{#if known.fromList}<button class="btn small" disabled={loading} onclick={show} data-worktree-show>Show details</button>{/if}
+          <ConfirmButton small label="Remove worktree" confirmLabel="Confirm remove" disabled={ui.busy} onconfirm={remove} /></div>
+        {#if removeErr}<p class="note bad" role="alert" data-worktree-remove-error><b>Not removed.</b> {removeErr}{#if dirty} <span class="block xs">Commit or stash the {dirty} {dirty === 1 ? 'file' : 'files'} in the worktree first. This page does not force a removal, because that would discard them.</span>{/if}</p>{/if}
+      </div>
+    {:else if branches === null && !brErr}<p class="hint">Looking for a worktree...</p>
+    {:else}
+      <p class="hint" data-no-worktree>{removed ? 'The worktree was removed.' : 'This card has no worktree.'} Provisioning creates the branch from the base branch below and checks it out in a new directory on the controller host.</p>
+      <div><button class="btn small primary" disabled={loading || ui.busy} onclick={show} data-worktree-provision>{loading ? 'Provisioning...' : 'Provision worktree'}</button></div>
+    {/if}
+    {#if wtErr}<p class="note bad" role="alert" data-worktree-error>{wtErr}</p>{/if}
+
+    <form class="form" aria-label="Worktree settings of this card" onsubmit={e => { e.preventDefault(); saveOverride(); }} data-override-form>
+      <h4>Run settings</h4>
+      {#if ovErr}<p class="note bad" role="alert" data-override-error>The execution settings could not be read: {ovErr}</p>
+      {:else if !ov}<p class="hint">Reading the execution settings...</p>
+      {:else}
+        <label class="check"><input type="checkbox" bind:checked={useWt} data-override-worktree> Run this card in its worktree</label>
+        <Combo label="Base branch" bind:value={base} options={bOpts} clearable {fallback} loading={branches === null && !brErr} error={brErr} empty="No local branches." placeholder="main, or the current HEAD" hint="Used when the worktree is provisioned. Empty: main, else master, else the current HEAD." />
+        <div class="cluster"><button class="btn small" disabled={ui.busy || !dirtyForm} data-override-save>Save run settings</button>{#if ovSaved && !dirtyForm}<span class="faint xs" role="status">{ovSaved}</span>{/if}</div>
+        <p class="hint xs">Only these two fields change; the card's model, provider, skills and tool settings are sent back as they were. A base branch applies to the next provisioning, not to a worktree that exists.</p>
+        {#if ovSaveErr}<p class="note bad" role="alert" data-override-save-error>{ovSaveErr}</p>{/if}
+      {/if}
+    </form>
+  {/if}
+</section>

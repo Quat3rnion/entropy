@@ -112,3 +112,7 @@ Both mock the controller with `page.route` (registry calls never reach a third-p
 ## GitLab (M7.17)
 
 `suites/forge.cjs` covers the GitLab view, the GitLab section of the card inspector and the board forge badges. It mocks the controller's forge routes with `page.route`, so the read-only pass writes nothing and never contacts GitLab. `scratch.sh` starts the controller with `ENTROPY_GITLAB_API` pointed at `127.0.0.1:${GITLAB_MOCK_PORT:-18094}` and a scratch-only token in `ENTROPY_SCRATCH_GITLAB_TOKEN`. The WRITE test starts a fake GitLab on that port and drives settings, import, link, comments and sync end to end. The live pass reads the real settings and links and shows Test connection exactly as the controller answers it.
+
+## Git (M7.18)
+
+`suites/git.cjs` reads the scratch controller's real fixture checkout (`scratch.sh` commits a history with fixed dates). Mocks are used only for states that a read-only pass cannot make: remote branches, a dirty switch, an unmerged refusal, a conflicted stash, and a dirty worktree. The `WRITE git` test changes the real checkout end to end: branch create, switch and delete, stashes, and a card worktree. It leaves the checkout clean. The alignment layout guard also opens a commit, the branches and the stashes at every viewport.

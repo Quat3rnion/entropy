@@ -129,7 +129,20 @@ fn parse_refs(field: &str) -> Vec<CommitRef> {
             "head"
         } else if part.starts_with("tag: ") {
             "tag"
-        } else if part.contains('/') {
+        } else if part.starts_with("origin/")
+            || part.starts_with("upstream/")
+            || part.contains('/')
+                && part
+                    .split('/')
+                    .next()
+                    .map(|prefix| {
+                        // A remote-tracking ref's first path component is a remote
+                        // name; a local branch like feature/x has no remote prefix in
+                        // %D output. "remotes/" appears with --decorate=full.
+                        prefix == "remotes"
+                    })
+                    .unwrap_or(false)
+        {
             "remote"
         } else {
             "branch"
@@ -370,12 +383,14 @@ pub fn stashes(directory: &Path) -> Result<Vec<StashRow>, GitViewError> {
         if fields.len() < 4 {
             continue;
         }
-        // `stash@{0}` and `On main: message`
+        // `stash@{0}` and `On main: message`. Newer git prints
+        // `stash@{0}` only when `--format` includes %gd; some builds
+        // abbreviate it, so fall back to the line position.
         let index = fields[0]
             .trim_start_matches("stash@{")
             .trim_end_matches('}')
             .parse()
-            .unwrap_or(0);
+            .unwrap_or(out.len() as u64);
         let message = fields[2]
             .split_once(": ")
             .map(|(_, message)| message.to_string())

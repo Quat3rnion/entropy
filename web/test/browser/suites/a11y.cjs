@@ -43,7 +43,7 @@ module.exports = suite('a11y', [
     await t.shot(`after-focus-${t.vpName}.png`);
   }},
   {name: 'no positive tabindex; every button and control has an accessible name', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
-    await t.open(); for (const v of VIEWS) { await t.page.locator('#view-' + v).click(); await t.page.waitForTimeout(150);
+    await t.open(); for (const v of VIEWS) { await t.go(v); await t.page.waitForTimeout(150);
       const r = await t.page.evaluate(() => ({pos: [...document.querySelectorAll('[tabindex]')].filter(e => Number(e.getAttribute('tabindex')) > 0).length,
         unnamed: [...document.querySelectorAll('button, [role=tab], [role=combobox], input:not([type=hidden]), select, textarea, a[href]')].filter(e => e.offsetParent !== null || getComputedStyle(e).position === 'fixed')
           .filter(e => { const l = e.labels && [...e.labels].map(x => x.textContent).join(''); return !(e.getAttribute('aria-label') || e.getAttribute('aria-labelledby') || e.getAttribute('title') || l?.trim() || e.textContent.trim() || e.placeholder); }).map(e => `${e.tagName}.${e.className}`)}));
@@ -52,16 +52,16 @@ module.exports = suite('a11y', [
   {name: 'landmarks: one main, a banner, a labelled workspace nav, a labelled footer', viewports: ['desktop'], fn: async t => {
     await t.open(); assert.equal(await t.page.getByRole('main').count(), 1); assert.equal(await t.page.getByRole('banner').count(), 1);
     assert.equal(await t.page.getByRole('navigation', {name: 'Workspace'}).count(), 1); assert.equal(await t.page.getByRole('contentinfo', {name: 'Health'}).count(), 1);
-    assert.equal(await t.page.getByRole('tablist', {name: 'Views'}).count(), 1);
+    assert.equal(await t.page.getByRole('navigation', {name: 'Views'}).count(), 1, 'the view navigation is not one labelled nav'); assert.equal(await t.page.locator('.topbar [role=tab], .topbar [data-view]').count(), 0, 'view tabs are still in the header');
   }},
-  {name: 'section tabs: arrow keys move and select; "/" focuses search; Ctrl+K opens the palette and Enter navigates', viewports: ['desktop'], needs: ['cards'], fn: async t => {
-    await t.open(); await t.page.locator('#view-board').focus(); await t.page.keyboard.press('ArrowRight');
-    assert.equal(await t.page.evaluate(() => document.activeElement.id), 'view-chat'); assert.equal(await t.page.locator('#view-chat').getAttribute('aria-selected'), 'true');
-    await t.page.keyboard.press('ArrowLeft'); await t.page.locator('main').click({position: {x: 5, y: 5}}); await t.page.keyboard.press('/');
+  {name: 'rail navigation: arrow keys move focus and Enter opens a view; "/" focuses search; Ctrl+K opens the palette and Enter navigates', viewports: ['desktop'], needs: ['cards'], fn: async t => {
+    await t.open(); await t.page.locator('#view-board').focus(); await t.page.keyboard.press('ArrowDown');
+    assert.equal(await t.page.evaluate(() => document.activeElement.id), 'view-chat'); assert.equal(await t.page.locator('#view-chat').getAttribute('aria-current'), null, 'an arrow opened the view'); await t.page.keyboard.press('Enter');
+    assert.equal(await t.page.locator('#view-chat').getAttribute('aria-current'), 'page'); await t.page.keyboard.press('ArrowUp'); await t.page.keyboard.press('Enter'); await t.page.locator('main').click({position: {x: 5, y: 5}}); await t.page.keyboard.press('/');
     assert.equal(await t.page.evaluate(() => document.activeElement.id), 'search');
     await t.page.keyboard.press('Control+k'); const pal = t.page.locator('.palette'); await pal.waitFor(); assert.equal(await t.page.evaluate(() => document.activeElement.getAttribute('role')), 'combobox', 'palette did not take focus');
     await t.page.keyboard.press('Tab'); assert.ok(await pal.evaluate(e => e.contains(document.activeElement)), 'focus escaped the palette'); await t.page.keyboard.type('queue'); await t.page.keyboard.press('Enter');
-    await pal.waitFor({state: 'detached'}); assert.equal(await t.page.locator('#view-queue').getAttribute('aria-selected'), 'true');
+    await pal.waitFor({state: 'detached'}); assert.equal(await t.page.locator('#view-queue').getAttribute('aria-current'), 'page');
   }},
   {name: 'Escape closes the palette first, then the rail, then the drawer', viewports: ['desktop'], needs: ['cards'], fn: async t => {
     await t.open(); await t.openDrawer(); await t.page.keyboard.press('Control+k'); await t.page.locator('.palette').waitFor();
@@ -78,9 +78,9 @@ module.exports = suite('a11y', [
   }},
   {name: 'no horizontal overflow and nothing escapes the viewport in any view at 360px', viewports: ['mobile'], needs: ['project'], fn: async t => {
     await t.open(); const check = async w => { const sw = await t.page.evaluate(() => document.documentElement.scrollWidth); assert.ok(sw <= 360, `${w}: scrollWidth ${sw}`); const e = await t.page.evaluate(escapes, 360); assert.deepEqual(e, [], `${w}: elements outside the viewport`); };
-    await check('board'); for (const v of VIEWS.slice(1)) { await t.page.locator('#view-' + v).click(); await t.page.waitForTimeout(350); await check(v); }
-    await t.page.locator('#view-sessions').click(); for (const id of ['traces', 'runs', 'broadcast']) { await t.page.locator('#st-' + id).click(); await t.page.waitForTimeout(250); await check('sessions/' + id); }
-    await t.page.locator('#view-settings').click(); for (const s of ['Security', 'Project location', 'Agents', 'Tool permissions', 'Providers', 'Usage']) { await t.page.locator('.cc-nav').getByRole('button', {name: s}).click(); await t.page.waitForTimeout(200); await check('settings/' + s); }
+    await check('board'); for (const v of VIEWS.slice(1)) { await t.go(v); await t.page.waitForTimeout(350); await check(v); }
+    await t.go('sessions'); for (const id of ['traces', 'runs', 'broadcast']) { await t.page.locator('#st-' + id).click(); await t.page.waitForTimeout(250); await check('sessions/' + id); }
+    await t.go('settings'); for (const s of ['Security', 'Project location', 'Agents', 'Tool permissions', 'Providers', 'Usage']) { await t.page.locator('.cc-nav').getByRole('button', {name: s}).click(); await t.page.waitForTimeout(200); await check('settings/' + s); }
   }},
   {name: 'no overflow at 360px with the rail open, the drawer open, a list open and the palette open', viewports: ['mobile'], needs: ['cards'], fn: async t => {
     await t.open(); const sw = async w => { assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth) <= 360, w + ' overflows'); };

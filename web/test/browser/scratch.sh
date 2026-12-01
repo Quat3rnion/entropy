@@ -24,6 +24,19 @@ printf '# Notes\n\n- first\n- second\n' > "$CHECKOUT/docs/notes.md"
 printf 'API_KEY=sk-test-abcdefghijklmnop1234567890\npassword=hunter2hunter2\nREGION=eu\n' > "$CHECKOUT/settings.conf"
 : > "$CHECKOUT/empty.txt"; head -c 90000 /dev/zero | tr '\0' 'x' | fold -w 80 > "$CHECKOUT/big.log"
 printf 'bin\000ary\000data' > "$CHECKOUT/data.bin"; printf 'name with a space\n' > "$CHECKOUT/my file.txt"; printf 'x\n' > "$CHECKOUT/my dir/in.txt"
+# A real history for the Git view (M7.18): 26 commits on the main line, a merged feature branch (one merge commit), an unmerged branch,
+# a tag, and a file with several revisions. Dates are fixed so the order is stable. The checkout ends clean on the default branch.
+G() { git -C "$CHECKOUT" -c user.name="Fixture Bot" -c user.email=fixture@example.invalid -c commit.gpgsign=false "$@" >/dev/null; }
+GD() { GIT_AUTHOR_DATE="2026-01-01T00:00:$1Z" GIT_COMMITTER_DATE="2026-01-01T00:00:$1Z" G "${@:2}"; }
+G add -A; GD 00 commit -q -m "Initial fixture"
+DEF="$(git -C "$CHECKOUT" rev-parse --abbrev-ref HEAD)"
+for n in $(seq 1 12); do printf 'step %s\n' "$n" >> "$CHECKOUT/CHANGES.md"; G add CHANGES.md; GD "$(printf %02d "$n")" commit -q -m "Change log step $n"; done
+G switch -q -c feature/merged; printf 'feature\n' > "$CHECKOUT/src/feature.rs"; G add -A; GD 20 commit -q -m "Add the feature module"
+printf 'feature two\n' >> "$CHECKOUT/src/feature.rs"; G add -A; GD 21 commit -q -m "Extend the feature module"
+G switch -q "$DEF"; GD 22 merge -q --no-ff -m "Merge branch feature/merged" feature/merged; G tag v0.1
+for n in $(seq 23 34); do printf 'step %s\n' "$n" >> "$CHECKOUT/CHANGES.md"; G add CHANGES.md; GD "$n" commit -q -m "Change log step $n"; done
+G switch -q -c feature/unmerged; printf 'wip\n' > "$CHECKOUT/docs/wip.md"; G add -A; GD 40 commit -q -m "Work in progress"; G switch -q "$DEF"
+G switch -q -c feature/old "$DEF~3"; G switch -q "$DEF"
 PIDS=()
 cleanup() { for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done; }
 trap cleanup EXIT

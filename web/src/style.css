@@ -413,7 +413,6 @@ details.disclosure.flat > summary { padding-left: 14px; }
   .topbar .picker { order: 0; }
   .main { padding: var(--s-3); }
   .topbar { padding: var(--s-2) var(--s-3); }
-  .topbar .nav { order: 9; flex: 1 1 100%; }
   .picker { flex: 1 1 90px; } .picker select { width: 100%; max-width: none; }
   .foot { padding: 6px var(--s-3); } .foot .lead { margin-left: 0; }
   .jobs { padding: 6px var(--s-3); }
@@ -694,10 +693,10 @@ form.install { margin-top: var(--s-2); padding-top: var(--s-2); border-top: 1px 
 @container (max-width: 560px) { .rule { grid-template-columns: minmax(0, 1fr); } .rule-acts { width: 100%; justify-content: stretch; } .rule-acts .btn { flex: 1 1 0; } }
 .steps-list { padding-left: 1.2em; list-style: decimal; display: grid; gap: var(--s-1); font-size: var(--fs-sm); }
 
-/* Slim header (M7.11): one row on wide screens: brand, project, view tabs, connection and theme */
+/* Slim header (M7.11, M7.18): one row: brand, project, current view name, connection and theme. The views are in the rail (RailNav). */
 @media (min-width: 761px) {
   .topbar { flex-wrap: nowrap; gap: var(--s-2) var(--s-3); padding-top: 6px; padding-bottom: 6px; }
-  .topbar .nav { flex: 0 1 auto; min-width: 0; } .topbar .conn, .topbar .seg[aria-label='Theme'] { flex: none; }
+  .topbar .conn, .topbar .seg[aria-label='Theme'] { flex: none; }
   .topbar .proj-now { flex: 0 1 200px; }
 }
 @media (min-width: 761px) and (max-width: 1280px) { .topbar .conn .num { display: none; } .brand > span { display: none; } }
@@ -824,12 +823,6 @@ dialog.dialog::backdrop { background: rgba(8, 5, 14, 0.6); }
 /* Layout cleanup (M7.16) */
 /* Single-column grid lists: an implicit grid column grows to the widest row, so a long title pushed rows past a narrow panel. One explicit shrinkable column fixes that. */
 :is(.mem-list, .entry-list, .rt-list, .pk-list, .proj-list, .evid, .mem-chain, .rules, .import-box, .mem-panel, .mem-detail, .mem-side .body, .md-wrap, .form, .dialog-body, .enroll, .enroll form, .rail form, .feed .fbody, .card-sched, .mem-meters, .trace-events, .m-body, .composer, .targets, .tgt, details.disclosure > .dbody, .rail-acts) { grid-template-columns: minmax(0, 1fr); }
-/* Header, 761px to 1600px: thirteen views must fit beside the project and theme controls. Tabs take the small inset, the connection label hides while the
-   controller is reachable (the footer repeats it; a problem state still shows its words), and the project button keeps its name, not its id. */
-@media (min-width: 761px) and (max-width: 1600px) {
-  .topbar .nav > button { padding: 0 var(--s-2); }
-  .conn[data-tone='ok'] .conn-t { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
-}
 @media (min-width: 761px) and (max-width: 1280px) { .proj-now code { display: none; } .proj-now .pn { flex: 1 1 auto; } }
 /* Capability rows in the plugin grant dialog: the id never breaks inside a word; the label wraps as a whole. */
 .cap .check { flex-wrap: wrap; row-gap: var(--s-1); } .cap .check code { white-space: nowrap; overflow-wrap: normal; }
@@ -877,3 +870,52 @@ dialog.dialog::backdrop { background: rgba(8, 5, 14, 0.6); }
 .links-table td .fr-title { display: block; }
 .sync-row { font-size: var(--fs-xs); }
 .forge-cell { margin-top: var(--s-1); }
+
+/* Git (M7.18): status, timeline with graph lanes, commit diff, branches and stashes */
+[data-git] { container-type: inline-size; container-name: git; }
+.git-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: var(--gap-section); align-items: start; min-width: 0; }
+@container git (max-width: 960px) { .git-grid { grid-template-columns: minmax(0, 1fr); } }
+.git-filters { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--gap-block); align-items: end; }
+.git-filters > .check { min-height: var(--ctl); }
+@container git (max-width: 640px) { .git-filters { grid-template-columns: minmax(0, 1fr); } }
+.git-list { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; padding: 0; list-style: none; border: 1px solid var(--line-soft); border-radius: var(--r-tile); overflow: hidden; }
+.git-row { display: flex; align-items: stretch; min-width: 0; border-bottom: 1px solid var(--line-soft); border-left: 3px solid transparent; }
+.git-row:last-child { border-bottom: 0; }
+.git-row.sel { background: var(--accent-soft); border-left-color: var(--accent); }
+.git-open { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; flex: 1 1 auto; min-width: 0; padding: 6px var(--s-3) 6px var(--s-2); border: 0; background: transparent; color: var(--text); text-align: left; font: inherit; cursor: pointer; }
+.git-open:hover { background: var(--surface-2); }
+.git-open:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.git-line { display: flex; align-items: baseline; gap: var(--s-2); min-width: 0; font-weight: 600; }
+.git-sha { flex: none; color: var(--text-2); font-weight: 500; }
+.git-ins { color: var(--ok); } .git-del { color: var(--bad); }
+.gg { position: relative; flex: none; align-self: stretch; margin-left: var(--s-2); }
+.gg svg { display: block; overflow: visible; }
+.gg line { stroke: var(--accent); stroke-width: 1.6; stroke-linecap: round; }
+.gg-bot { position: absolute; left: 0; top: 15px; bottom: 0; height: calc(100% - 15px); }
+.gg-node { position: absolute; width: 8px; height: 8px; border-radius: 50%; background: var(--surface); border: 2px solid var(--accent); }
+.gg-node.merge { background: var(--accent); } .gg-node.root { border-style: dashed; }
+.udiff { white-space: pre; overflow-wrap: normal; max-height: 520px; padding: var(--s-2) 0; }
+.udiff .dl { display: block; padding: 0 var(--s-3) 0 calc(var(--s-3) - 3px); min-width: max-content; border-left: 3px solid transparent; }
+.udiff .dl[data-k='add'] { background: var(--ok-bg); color: var(--text); border-left-color: var(--ok); }
+.udiff .dl[data-k='del'] { background: var(--crit-bg); color: var(--text); border-left-color: var(--bad); }
+.udiff .dl[data-k='hunk'] { background: var(--info-bg); color: var(--info); }
+.udiff .dl[data-k='meta'] { color: var(--muted); }
+.diff figcaption .link { margin-left: auto; }
+.git-new { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: var(--s-2); align-items: end; }
+@media (max-width: 760px) { .git-new { grid-template-columns: minmax(0, 1fr); } .git-new > .btn { justify-self: start; } }
+.git-bname { font-weight: 600; }
+.git-last { min-width: 0; }
+
+/* Rail navigation (M7.18). The left rail is the one navigation surface: grouped views above the projects. One row per view, the current one
+   marked with aria-current="page" (tint and a left border, no shadow). The header carries no view tabs, so it never scrolls sideways. */
+.rail-nav { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-2); padding: 0 0 var(--s-1); }
+.rn-group { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; min-width: 0; }
+.rn-h { padding: 0 var(--s-2); }
+.rn-group ul { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; }
+.rn-item { display: flex; align-items: center; width: 100%; min-height: var(--ctl-sm); padding: 0 var(--s-2); border: 1px solid transparent; border-left: 3px solid transparent; border-radius: var(--r-sm); background: transparent; color: var(--text-2); font-size: var(--fs-sm); font-weight: 500; text-align: left; cursor: pointer; }
+.rn-item:hover { background: var(--surface-2); color: var(--text); }
+.rn-item[aria-current='page'] { background: var(--accent-soft); color: var(--text); border-left-color: var(--accent); font-weight: 600; }
+.rn-item:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+/* The header shows the current view's name: the page's own h1 is for screen readers (sr). */
+.view-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: var(--text-2); }
+@media (max-width: 760px) { .topbar { flex-wrap: nowrap; } .view-name { font-size: var(--fs-sm); } .menu { flex: none; } }

@@ -48,14 +48,14 @@ module.exports = suite('evidence', [
     await t.open({view: 'sessions'}); assert.match(await t.page.locator('#st-panel').innerText(), /sessions down/);
     await t.page.locator('#st-runs').click(); await t.page.locator('#st-panel .note.bad[role=alert]').first().waitFor(); assert.match(await t.page.locator('#st-panel').innerText(), /store down/);
     await t.page.locator('#st-traces').click(); await t.page.locator('#st-panel .note.bad[role=alert]').first().waitFor(); assert.match(await t.page.locator('#st-panel').innerText(), /store down/);
-    await t.page.locator('#view-knowledge').click(); await t.page.locator('main .note.bad[role=alert]').first().waitFor(); assert.match(await t.page.locator('main').innerText(), /store down/);
+    await t.go('knowledge'); await t.page.locator('main .note.bad[role=alert]').first().waitFor(); assert.match(await t.page.locator('main').innerText(), /store down/);
   }},
   {name: 'a rejected action shows the controller error and no success; an accepted one shows Accepted (mocked POST /api/tick)', needs: ['project'], allowResourceErrors: true, fn: async t => {
     let ok = false; await t.page.route('**/api/tick', r => ok ? json(r, {reserved: []}) : json(r, {error: 'no capacity'}, 409));
     await t.open(); await t.page.getByRole('button', {name: 'Dispatch', exact: true}).click(); await t.page.locator('.note.bad[role=alert]').waitFor();
     const bad = await t.page.locator('.note.bad[role=alert]').innerText(); assert.match(bad, /Request failed/); assert.match(bad, /no capacity.*409/); assert.equal(await t.page.locator('.note.ok').count(), 0);
     ok = true; await t.page.getByRole('button', {name: 'Dispatch', exact: true}).click(); await t.page.locator('.note.ok').waitFor(); assert.match(await t.page.locator('.note.ok').innerText(), /Accepted\. Dispatch tick complete/);
-    await t.page.locator('#view-settings').click(); await t.page.locator('.cc-nav').getByRole('button', {name: /action log/}).click();
+    await t.go('settings'); await t.page.locator('.cc-nav').getByRole('button', {name: /action log/}).click();
     const rc = await t.page.locator('#cc-panel').innerText(); assert.match(rc, /rejected/); assert.match(rc, /accepted/);
   }},
   {name: 'health: a failing /api/health shows "Controller unreachable" in header and footer (mocked 500)', allowResourceErrors: true, noWaitRows: true, fn: async t => {

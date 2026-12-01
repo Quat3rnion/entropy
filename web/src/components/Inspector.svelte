@@ -10,6 +10,7 @@
   import WorkflowTab from './WorkflowTab.svelte';
   import LinksTab from './LinksTab.svelte';
   import ForgeCardLinks from './ForgeCardLinks.svelte';
+  import CardWorktree from './CardWorktree.svelte';
   import Markdown from './Markdown.svelte';
   import ContractPanel from './ContractPanel.svelte';
   import CardSchedule from './CardSchedule.svelte';
@@ -112,6 +113,7 @@
             <dt>Budget</dt><dd>{d.budget?.status ?? 'Unavailable'}</dd>
           </dl>
           <p class="hint">Values are what the controller reports. Claims and budgets are enforced by the controller, not by this page.</p>
+          <CardWorktree {card} />
         {:else if ui.tab === 'patch'}
           {#if !d.patch}<p class="hint err">Patch unavailable.</p>
           {:else if !d.patch.length}<p class="hint">No recorded changes.</p>

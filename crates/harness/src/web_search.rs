@@ -12,7 +12,6 @@ use std::time::Duration;
 const TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_RESULTS: usize = 10;
 const MAX_TEXT_PER_RESULT: usize = 400;
-const HTTP_CAP: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
@@ -250,7 +249,7 @@ fn tavily(key: &str, query: &str, count: usize, options: &Value) -> Result<Searc
 }
 
 /// Exa: POST https://api.exa.ai/search with x-api-key.
-fn exa(key: &str, query: &str, count: usize, options: &Value) -> Result<SearchOutcome, String> {
+fn exa(key: &str, query: &str, count: usize, _options: &Value) -> Result<SearchOutcome, String> {
     let body = json!({
         "query": query,
         "numResults": count.min(MAX_RESULTS),

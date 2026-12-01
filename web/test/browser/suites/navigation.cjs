@@ -83,16 +83,16 @@ module.exports = suite('navigation', [
     let o = await outline(); assert.ok(o.w >= 2 && o.s !== 'none', 'header display: ' + JSON.stringify(o));
     await search(t).focus(); await t.page.keyboard.press('ArrowDown'); o = await outline(); assert.ok(o.w >= 2 && o.s !== 'none', 'project item: ' + JSON.stringify(o)); await t.shot('sw-focus.png');
   }},
-  {name: 'slide-over rail (<= 760px): sits above its scrim, moves focus in, and Escape closes it and returns focus to Menu', viewports: ['mobile'], needs: ['project'], fn: async t => {
+  {name: 'slide-over rail (<= 760px): sits above its scrim, moves focus to the current view in its navigation, and Escape closes it and returns focus to Menu', viewports: ['mobile'], needs: ['project'], fn: async t => {
     await t.open(); const menu = t.page.getByRole('button', {name: 'Open navigation'}); await menu.click(); await t.page.waitForTimeout(450);
-    assert.equal(await active(t), 'rail-project-search', 'focus did not move into the rail'); const cov = await t.page.evaluate(coveredShare, '.rail'); assert.ok(cov.ok >= cov.total - 1, 'rail covered by ' + cov.bad.join(', '));
+    assert.equal(await active(t), 'view-' + (urlView(t) || 'board'), 'focus did not move to the current view in the rail'); const cov = await t.page.evaluate(coveredShare, '.rail'); assert.ok(cov.ok >= cov.total - 1, 'rail covered by ' + cov.bad.join(', '));
     assert.equal(await t.page.evaluate(() => getComputedStyle(document.querySelector('.rail-scrim')).display !== 'none'), true); await t.page.keyboard.press('Escape'); await t.page.waitForTimeout(300);
     assert.equal(await menu.getAttribute('aria-expanded'), 'false'); assert.equal(await t.page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Open navigation', 'focus did not return to Menu');
   }},
   // ================= Navigation and layout audit =================
   {name: 'landmarks: one banner, one main, one footer, labelled navigation, unique landmark names, one h1 per view and both skip links', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
     await t.open(); for (const v of VIEWS) {
-      await t.page.locator('#view-' + v).click(); await t.page.waitForTimeout(250);
+      await t.go(v); await t.page.waitForTimeout(250);
       const m = await t.page.evaluate(() => { const lm = [...document.querySelectorAll('header, nav, main, aside, footer, [role=navigation], [role=main], [role=complementary], [role=banner], [role=contentinfo], [role=region]')];
         const role = e => e.getAttribute('role') ?? ({HEADER: 'banner', NAV: 'navigation', MAIN: 'main', ASIDE: 'complementary', FOOTER: 'contentinfo'})[e.tagName];
         const name = e => e.getAttribute('aria-label') ?? (e.getAttribute('aria-labelledby') ? document.getElementById(e.getAttribute('aria-labelledby'))?.innerText : '');
@@ -104,7 +104,7 @@ module.exports = suite('navigation', [
   }},
   {name: 'headings: levels never jump by more than one inside the main area of every view (rendered Markdown excluded)', needs: ['project'], fn: async t => {
     await t.open(); for (const v of VIEWS) {
-      await t.page.locator('#view-' + v).click(); await t.page.waitForTimeout(300);
+      await t.go(v); await t.page.waitForTimeout(300);
       const hs = await t.page.evaluate(() => [...document.querySelectorAll('main h1, main h2, main h3, main h4, main h5, main h6')].filter(h => !h.closest('.md') && getComputedStyle(h).display !== 'none').map(h => ({l: +h.tagName[1], t: h.innerText.trim().slice(0, 30)})));
       let prev = 0; for (const h of hs) { assert.ok(h.l <= prev + 1, `${v}: "${h.t}" is h${h.l} after h${prev}`); prev = h.l; }
     }
@@ -122,14 +122,14 @@ module.exports = suite('navigation', [
     const seq = tabs.filter((x, i) => x !== tabs[i - 1]); const rank = ['skip', 'header', 'jobs', 'rail', 'main', 'drawer', 'footer']; const idx = seq.map(x => rank.indexOf(x)); assert.ok(idx.every(i => i >= 0), 'unknown region ' + seq); assert.deepEqual(idx, [...idx].sort((a, b) => a - b), 'tab order leaves the visual order: ' + seq);
   }},
   {name: 'Back and Forward move between views; the view is in the address and survives a reload', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
-    await t.open(); assert.equal(urlView(t), 'board'); await t.page.locator('#view-files').click(); await t.page.locator('#view-knowledge').click(); assert.equal(urlView(t), 'knowledge'); assert.equal(urlProject(t), t.data.projectId);
-    await t.page.goBack(); await t.page.waitForTimeout(250); assert.equal(await t.page.locator('#view-files').getAttribute('aria-selected'), 'true'); assert.equal(urlView(t), 'files'); await t.page.goBack(); await t.page.waitForTimeout(250); assert.equal(await t.page.locator('#view-board').getAttribute('aria-selected'), 'true');
-    await t.page.goForward(); await t.page.waitForTimeout(250); assert.equal(await t.page.locator('#view-files').getAttribute('aria-selected'), 'true'); await t.page.reload(); await t.page.locator('.topbar').waitFor(); await t.page.waitForTimeout(400); assert.equal(await t.page.locator('#view-files').getAttribute('aria-selected'), 'true');
+    await t.open(); assert.equal(urlView(t), 'board'); await t.go('files'); await t.go('knowledge'); assert.equal(urlView(t), 'knowledge'); assert.equal(urlProject(t), t.data.projectId);
+    await t.page.goBack(); await t.page.waitForTimeout(250); assert.equal(await t.page.locator('#view-files').getAttribute('aria-current'), 'page'); assert.equal(urlView(t), 'files'); await t.page.goBack(); await t.page.waitForTimeout(250); assert.equal(await t.page.locator('#view-board').getAttribute('aria-current'), 'page');
+    await t.page.goForward(); await t.page.waitForTimeout(250); assert.equal(await t.page.locator('#view-files').getAttribute('aria-current'), 'page'); await t.page.reload(); await t.page.locator('.topbar').waitFor(); await t.page.waitForTimeout(400); assert.equal(await t.page.locator('#view-files').getAttribute('aria-current'), 'page');
     assert.equal(urlProject(t), t.data.projectId, 'the project left the address');
   }},
   {name: 'switching project adds no history entry; Back still leaves the view, not the project', needs: ['project'], allowResourceErrors: true, fn: async t => {
-    await mockProjects(t); await t.open(); await t.page.locator('#view-queue').click(); const before = await t.page.evaluate(() => history.length); await items(t).filter({hasText: 'Beta docs'}).click(); await t.page.waitForTimeout(250);
-    assert.equal(await t.page.evaluate(() => history.length), before, 'a project switch pushed history'); assert.equal(urlProject(t), extra[1].id); await t.page.goBack(); await t.page.waitForTimeout(250); assert.equal(await t.page.locator('#view-board').getAttribute('aria-selected'), 'true'); assert.equal(urlProject(t), extra[1].id);
+    await mockProjects(t); await t.open(); await t.go('queue'); const before = await t.page.evaluate(() => history.length); await items(t).filter({hasText: 'Beta docs'}).click(); await t.page.waitForTimeout(250);
+    assert.equal(await t.page.evaluate(() => history.length), before, 'a project switch pushed history'); assert.equal(urlProject(t), extra[1].id); await t.page.goBack(); await t.page.waitForTimeout(250); assert.equal(await t.page.locator('#view-board').getAttribute('aria-current'), 'page'); assert.equal(urlProject(t), extra[1].id);
   }},
   {name: 'Escape closes one layer at a time: the rail first (mobile), then the card inspector', viewports: ['mobile'], needs: ['project', 'cards'], fn: async t => {
     await t.open(); await t.page.locator(firstCard).first().click(); const drawer = t.page.getByRole('complementary', {name: 'Card inspector'}); await drawer.waitFor();
@@ -148,8 +148,8 @@ module.exports = suite('navigation', [
     assert.equal(await t.page.getByRole('searchbox', {name: 'Search projects'}).count(), 1); assert.equal(await t.page.locator('.topbar select, .topbar [role=combobox]').count(), 0, 'a second project picker in the header');
   }},
   {name: 'every view, with the rail list and the drawer, has no horizontal overflow at 360px', viewports: ['mobile'], needs: ['project'], fn: async t => {
-    await mockProjects(t); await t.open(); for (const v of VIEWS) { await t.page.locator('#view-' + v).click(); await t.page.waitForTimeout(250); await noOverflow(t); }
-    await t.openRail(); await noOverflow(t); await t.page.keyboard.press('Escape'); await t.page.locator('#view-board').click(); await t.page.waitForTimeout(200);
+    await mockProjects(t); await t.open(); for (const v of VIEWS) { await t.go(v); await t.page.waitForTimeout(250); await noOverflow(t); }
+    await t.openRail(); await noOverflow(t); await t.page.keyboard.press('Escape'); await t.go('board'); await t.page.waitForTimeout(200);
     if (t.data.cards.length) { await t.page.locator(firstCard).first().click(); await t.page.getByRole('complementary', {name: 'Card inspector'}).waitFor(); await noOverflow(t); await t.shot('nav-drawer-mobile.png'); }
   }},
   {name: 'board: one tool disclosure (New card) above the cards; the layout switch, filters and board follow in reading order; Sections sit under the kanban', boardMode: 'kanban', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], fn: async t => {

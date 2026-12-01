@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {parseHelp, skillCatalog, tokenAt, suggest, applySuggestion, splitToolLines, actionInfo, visibleActions, makeTurn, bound, permissionSet, actionStatus, patternProblem, rulesProblem, evaluatePermission, permissionPayload, sameSet, permissionAgents, agentGroups, agentPayload, agentProblem, promptProblem} from '../src/lib/orchestrator.js';
+import {parseHelp, skillCatalog, tokenAt, suggest, applySuggestion, splitToolLines, actionInfo, visibleActions, makeTurn, bound, permissionSet, actionStatus, patternProblem, rulesProblem, evaluatePermission, permissionPayload, sameSet, permissionAgents, agentGroups, agentPayload, agentProblem, promptProblem, toolNames} from '../src/lib/orchestrator.js';
 
 const HELP = '/goal: Set a persistent goal: /goal <text>\n/plan: Request a plan: /plan <text>\n/stop: Request a stop\n/skills: List available skills\nnot a command line';
 test('the command catalog is read from the controller /help answer', () => {
@@ -79,3 +79,5 @@ test('agent groups: overrides, project-only and inherited are separate', () => {
   assert.deepEqual(agentPayload({name: ' a ', soul_md: 's', system_prompt: 'p', model: ' m ', tools: 'x, y,,'}, 'global'), {name: 'a', soul_md: 's', system_prompt: 'p', model: 'm', tool_allow: ['x', 'y'], scope: 'global'});
   assert.equal(agentProblem({name: 'ok-name_1.2', system_prompt: 'p'}), ''); for (const bad of ['', 'a b', '-x', 'a/b', 'é']) assert.notEqual(agentProblem({name: bad, system_prompt: 'p'}), '', bad); assert.match(agentProblem({name: 'fine', system_prompt: '  '}), /system prompt/); assert.equal(promptProblem({system_prompt: 'x'}), '');
 });
+
+test('tool names come from strings or records, sorted and unique', () => { assert.deepEqual(toolNames(['b', 'a']), ['a', 'b']); assert.deepEqual(toolNames([{name: 'read', description: 'x'}, {name: 'bash'}, 'read', {}, null]), ['bash', 'read']); assert.deepEqual(toolNames({}), []); });

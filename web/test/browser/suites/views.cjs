@@ -1,14 +1,14 @@
 const {suite, assert, VIEWS} = require('../lib.cjs');
 
 const SETTINGS = ['Health', 'Security', 'Project location', 'Publication policy', 'Agents', 'Tool permissions', 'Providers', 'Usage', 'Display', "This tab's action log", 'Authentication', 'Schedules', 'Notifications', 'Runtime'];
-const heading = {board: 'Cards', chat: 'Chat', queue: 'Dispatch plan', activity: 'Event feed', gitlab: 'GitLab', knowledge: 'Project knowledge', memory: 'Agent memory', skills: 'Skills', mcp: 'MCP servers', plugins: 'Plugins', sessions: 'Sessions', settings: 'Control Center'};
+const heading = {board: 'Cards', chat: 'Chat', queue: 'Dispatch plan', activity: 'Event feed', git: 'Git', gitlab: 'GitLab', knowledge: 'Project knowledge', memory: 'Agent memory', skills: 'Skills', mcp: 'MCP servers', plugins: 'Plugins', sessions: 'Sessions', settings: 'Control Center'};
 
 module.exports = suite('views', [
   {name: 'every view loads, has its heading and raises no console or page errors', viewports: ['desktop', 'tablet', 'mobile'], needs: ['project'], fn: async t => {
     await t.open();
     for (const v of VIEWS) {
-      await t.page.locator('#view-' + v).click(); await t.page.waitForLoadState('networkidle').catch(() => {}); await t.page.waitForTimeout(300);
-      assert.equal(await t.page.locator('#view-' + v).getAttribute('aria-selected'), 'true', v + ' tab not selected');
+      await t.go(v); await t.page.waitForLoadState('networkidle').catch(() => {}); await t.page.waitForTimeout(300);
+      assert.equal(await t.page.locator('#view-' + v).getAttribute('aria-current'), 'page', v + ' tab not selected');
       assert.ok(await t.page.getByRole('heading', {name: heading[v]}).first().isVisible(), `${v}: heading "${heading[v]}" not visible`);
       assert.equal(await t.page.locator('main .note.bad[role=alert]').count(), 0, `${v}: unexpected error banner: ${await t.page.locator('main .note.bad[role=alert]').allInnerTexts()}`);
       await t.shot(`after-view-${v}-${t.vpName}.png`);
@@ -16,8 +16,8 @@ module.exports = suite('views', [
   }},
   {name: 'sub-tabs of sessions, knowledge and Control Center load without errors', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
     await t.open({view: 'sessions'}); for (const id of ['traces', 'runs', 'broadcast', 'sessions']) { await t.page.locator('#st-' + id).click(); await t.page.waitForTimeout(250); assert.equal(await t.page.locator('#st-' + id).getAttribute('aria-selected'), 'true'); }
-    await t.page.locator('#view-knowledge').click(); for (const id of ['notes', 'todos', 'plans', 'artifacts']) { await t.page.locator('#kn-' + id).click(); await t.page.waitForTimeout(200); assert.equal(await t.page.locator('#kn-' + id).getAttribute('aria-selected') ?? await t.page.locator('#kn-' + id).getAttribute('aria-current'), 'true'); }
-    await t.page.locator('#view-settings').click(); for (const s of SETTINGS) { await t.page.locator('.cc-nav').getByRole('button', {name: new RegExp('^' + s)}).click(); await t.page.waitForTimeout(150); assert.ok((await t.page.locator('#cc-panel').innerText()).length > 20, s + ' panel is empty'); }
+    await t.go('knowledge'); for (const id of ['notes', 'todos', 'plans', 'artifacts']) { await t.page.locator('#kn-' + id).click(); await t.page.waitForTimeout(200); assert.equal(await t.page.locator('#kn-' + id).getAttribute('aria-selected') ?? await t.page.locator('#kn-' + id).getAttribute('aria-current'), 'true'); }
+    await t.go('settings'); for (const s of SETTINGS) { await t.page.locator('.cc-nav').getByRole('button', {name: new RegExp('^' + s)}).click(); await t.page.waitForTimeout(150); assert.ok((await t.page.locator('#cc-panel').innerText()).length > 20, s + ' panel is empty'); }
   }},
   {name: 'Control Center security panel states trust, no login and redaction; redaction tester masks secrets', viewports: ['desktop'], fn: async t => {
     await t.open({view: 'settings'}); await t.page.locator('.cc-nav').getByRole('button', {name: 'Security'}).click();

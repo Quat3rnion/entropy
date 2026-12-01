@@ -17,7 +17,7 @@ const VIEWPORTS = {
   desktop: {width: 1440, height: 900}, laptop: {width: 1181, height: 800}, tablet: {width: 1024, height: 768},
   portrait: {width: 768, height: 1024}, mobile: {width: 360, height: 800}
 };
-const VIEWS = ['board', 'chat', 'queue', 'activity', 'gitlab', 'knowledge', 'memory', 'skills', 'mcp', 'plugins', 'sessions', 'settings'];
+const VIEWS = ['board', 'chat', 'queue', 'activity', 'git', 'gitlab', 'knowledge', 'memory', 'skills', 'mcp', 'plugins', 'sessions', 'settings'];
 
 function chromiumPath() {
   if (process.env.CHROMIUM_PATH) return process.env.CHROMIUM_PATH;
@@ -104,11 +104,13 @@ async function runTest(browser, data, def, vpName) {
       await page.waitForTimeout(120);
       if (data.cards.length && project === data.projectId && !def.noWaitRows) await page.locator({kanban: '.k-card', graph: '.graph .node'}[def.boardMode] ?? 'table.data tbody tr').first().waitFor({timeout: 15000});
       else await page.waitForLoadState('networkidle').catch(() => {});
-      if (view && view !== 'board') { await page.locator('#view-' + view).click(); await page.waitForLoadState('networkidle').catch(() => {}); await page.waitForTimeout(250); }
+      if (view && view !== 'board') await t.go(view);
     },
     async shot(file) { if (SHOT_DIR) { fs.mkdirSync(SHOT_DIR, {recursive: true}); await page.screenshot({path: path.join(SHOT_DIR, file)}); } },
     combo: name => page.getByRole('combobox', {name, exact: true}),
     rail: () => page.getByRole('navigation', {name: 'Workspace'}),
+    // Views are in the left rail (M7.18). Below 761px the rail is a slide-over, so open it first; choosing a view closes it again.
+    async go(view) { await t.openRail(); await page.locator('#view-' + view).click(); await page.waitForLoadState('networkidle').catch(() => {}); await page.waitForTimeout(250); },
     async openRail() { if (vp.width <= 760 && await page.getByRole('button', {name: 'Open navigation'}).getAttribute('aria-expanded') !== 'true') { await page.getByRole('button', {name: 'Open navigation'}).click(); await page.waitForTimeout(260); } },
     async openCreateForm() { await t.openRail(); const d = t.rail().locator('details.mini'); if (await d.getAttribute('open') === null) await d.locator('summary').click(); },
     async openDrawer(title) {

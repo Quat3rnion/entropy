@@ -14,7 +14,7 @@
   import {api, post, enc} from '../lib/api.js';
   import {relTime, clock, sessionOptions, redactText, shortId, liveSession} from '../lib/format.js';
   import {chatModelOptions, chatModelFields, modelInfo} from '../lib/routing.js';
-  import {parseHelp, skillCatalog, makeTurn, actionInfo, actionStatus, visibleActions, bound} from '../lib/orchestrator.js';
+  import {parseHelp, skillCatalog, makeTurn, actionInfo, actionStatus, visibleActions, bound, toolNames} from '../lib/orchestrator.js';
 
   let sessions = $state(null), sessErr = $state(''), sid = $state(''), history = $state(null), histErr = $state('');
   let commands = $state(null), cmdErr = $state(''), cmdLoading = $state(false), skills = $state(null), skillErr = $state(''), tools = $state(null), toolErr = $state('');
@@ -52,7 +52,7 @@
   async function loadCatalogs() {
     skills = null; skillErr = ''; tools = null; toolErr = ''; if (!ui.project) return; const p = ui.project;
     try { const r = await api(`/extensions?kind=skill&scope=project:${p}`); if (p === ui.project) skills = skillCatalog(r); } catch (e) { skillErr = e.message; skills = skillCatalog([]); }
-    try { const r = await api('/tools'); if (p === ui.project) tools = Array.isArray(r) ? r.filter(x => typeof x === 'string').sort() : []; } catch (e) { toolErr = e.message; tools = []; }
+    try { const r = await api('/tools'); if (p === ui.project) tools = toolNames(r); } catch (e) { toolErr = e.message; tools = []; }
   }
   // The command catalog is the controller's own /help answer. It is asked for the first time a "/" is typed, so opening this view only reads. With no
   // session id the controller records nothing for it.

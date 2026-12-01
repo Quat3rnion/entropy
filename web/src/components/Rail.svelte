@@ -2,6 +2,7 @@
   import ProjectLocation from './ProjectLocation.svelte';
   import ProjectEnroll from './ProjectEnroll.svelte';
   import Readiness from './Readiness.svelte';
+  import RailNav from './RailNav.svelte';
   import {ui, cards, dispatchTick, projectFocusTarget, openProject, closeProject, selectCard, projectRows} from '../lib/store.svelte.js';
   import {tick} from 'svelte';
   import {shortId, relTime, liveSession, shortPath, remoteLabel, filterProjects} from '../lib/format.js';
@@ -27,9 +28,9 @@
     else if (e.key === 'Enter' && shownProjects.length) { e.preventDefault(); const r = shownProjects[0]; openProject(r.id, r.name); }
     else if (e.key === 'Escape' && pq) { e.preventDefault(); e.stopPropagation(); pq = ''; }
   }
-  // Below 761px the rail is a slide-over: move focus into it when it opens and give focus back to the Menu button when it closes.
+  // Below 761px the rail is a slide-over: move focus into it (to the current view in the nav) when it opens, and give focus back to the Menu button when it closes.
   $effect(() => {
-    if (ui.rail) { opened = true; tick().then(() => setTimeout(() => { if (ui.rail && !railEl?.contains(document.activeElement)) projectFocusTarget()?.focus(); }, 200)); }
+    if (ui.rail) { opened = true; tick().then(() => setTimeout(() => { if (ui.rail && !railEl?.contains(document.activeElement)) (document.getElementById('view-' + ui.view) ?? projectFocusTarget())?.focus(); }, 200)); }
     else if (opened) { opened = false; if (railEl?.contains(document.activeElement) || document.activeElement === document.body) document.querySelector('.topbar .menu')?.focus(); }
   });
   // First install: the controller answered and has no project, so the create form is the thing to do.
@@ -41,6 +42,7 @@
 </script>
 
 <nav class="rail" id="workspace" class:open={ui.rail} aria-label="Workspace" bind:this={railEl}>
+  <RailNav />
   <Readiness variant="card" />
   <section class="panel" aria-labelledby="rail-projects">
     <header><h2 id="rail-projects" class="eyebrow">Projects {#if plist.rows.length}<span class="count">{pq.trim() ? `${shownProjects.length} of ${plist.rows.length}` : plist.rows.length}</span>{/if}</h2></header>

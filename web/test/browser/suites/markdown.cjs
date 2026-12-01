@@ -155,7 +155,7 @@ module.exports = suite('markdown', [
     const plans = await getJson(`${BASE}api/knowledge/plans?project=${encodeURIComponent(t.data.projectId)}`); if (!plans.length) throw new Skip('no plan to own artifacts');
     await openKnowledge(t, 'artifacts', {artifacts: art}); await t.page.getByRole('combobox', {name: 'Plan', exact: true}).click(); await t.page.keyboard.press('ArrowDown'); await t.page.keyboard.press('Enter');
     await t.page.locator('.art .md-wrap').first().waitFor(); assert.equal(await t.page.locator('.art strong').first().innerText(), '12 tests'); assert.equal(await t.page.locator('.art script').count(), 0);
-    await t.page.locator('#view-board').click(); await t.page.locator('table.data tbody tr, .k-card').first().waitFor(); await t.openDrawer(); await t.page.getByRole('tablist', {name: 'Card detail'}).getByRole('tab', {name: 'Knowledge'}).click();
+    await t.go('board'); await t.page.locator('table.data tbody tr, .k-card').first().waitFor(); await t.openDrawer(); await t.page.getByRole('tablist', {name: 'Card detail'}).getByRole('tab', {name: 'Knowledge'}).click();
     await t.page.getByRole('complementary', {name: 'Card inspector'}).locator('.art strong').first().waitFor(); assert.equal(await t.page.evaluate(() => window.__pwned), undefined);
   }},
   {name: 'rendered text cannot change evidence: a summary that says "all checks passed" leaves a card with no check at not_run', needs: ['cards'], fn: async t => {

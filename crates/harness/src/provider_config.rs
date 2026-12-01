@@ -45,6 +45,12 @@ pub enum AuthSource {
     Inline {
         secret: crate::secret_store::EncryptedSecret,
     },
+    /// Antigravity (Gemini Code Assist) OAuth: a stored
+    /// `refresh_token|project_id` pair. The access token is refreshed
+    /// on demand and never persisted.
+    Antigravity {
+        refresh_pair: crate::secret_store::EncryptedSecret,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +163,8 @@ impl ProviderStore {
             AuthSource::Env { var } if !var.trim().is_empty() && !var.contains('=') => {}
             AuthSource::File { path } if !path.trim().is_empty() => {}
             AuthSource::Inline { secret } if secret.algorithm == "AES-256-GCM" => {}
+            AuthSource::Antigravity { refresh_pair } if refresh_pair.algorithm == "AES-256-GCM" => {
+            }
             _ => {
                 return Err(ProviderError::Invalid(
                     "invalid authentication reference".to_string(),
@@ -308,6 +316,7 @@ impl ProviderStore {
                 },
             },
             AuthSource::Inline { .. } => AuthStatus::Present,
+            AuthSource::Antigravity { .. } => AuthStatus::Present,
         })
     }
 
@@ -332,6 +341,19 @@ impl ProviderStore {
                     .decrypt(&secret)
                     .map(Some)
                     .map_err(|err| ProviderError::Io(err))
+            }
+            AuthSource::Antigravity { refresh_pair } => {
+                let store = self.secrets.as_ref().ok_or_else(|| {
+                    ProviderError::Io("inline credential store is not configured".to_string())
+                })?;
+                let pair = store
+                    .decrypt(&refresh_pair)
+                    .map_err(|err| ProviderError::Io(err))?;
+                // The refresh pair is the credential: exchange it for a fresh
+                // access token on every use.
+                crate::antigravity::refresh(&pair)
+                    .map(|session| Some(session.access_token))
+                    .map_err(|err| ProviderError::Io(err.to_string()))
             }
         }
     }

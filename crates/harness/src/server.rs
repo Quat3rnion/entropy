@@ -1120,6 +1120,58 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
+            ("GET", ["api", "providers", "antigravity", "start"]) => {
+                let project_id = query_param(path, "project").unwrap_or_default();
+                let start = crate::antigravity::authorization_start(&project_id);
+                // The verifier is bound to the state parameter Google returns,
+                // so it does not need server-side storage.
+                ok(json!(start))
+            }
+            ("POST", ["api", "providers", "antigravity", "exchange"]) => {
+                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                let code = payload["code"].as_str().unwrap_or("");
+                let state = payload["state"].as_str().unwrap_or("");
+                if code.trim().is_empty() || state.trim().is_empty() {
+                    return bad("code and state are required");
+                }
+                match crate::antigravity::exchange_code(code, state) {
+                    Ok(session) => ok(json!({
+                        "refresh_pair": session.refresh_pair,
+                        "project_id": session.project_id,
+                        "email": session.email,
+                        "expires_at": session.expires_at,
+                    })),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "providers", id, "antigravity", "refresh"]) => {
+                let Some(secret) = self
+                    .controller
+                    .providers
+                    .get(id)
+                    .ok()
+                    .flatten()
+                    .map(|provider| provider.auth)
+                else {
+                    return not_found(id);
+                };
+                let crate::provider_config::AuthSource::Antigravity { refresh_pair } = secret
+                else {
+                    return bad("the provider is not an Antigravity provider");
+                };
+                let pair = match self.controller.secrets.decrypt(&refresh_pair) {
+                    Ok(pair) => pair,
+                    Err(err) => return bad(&err),
+                };
+                match crate::antigravity::refresh(&pair) {
+                    Ok(session) => ok(json!({
+                        "project_id": session.project_id,
+                        "expires_at": session.expires_at,
+                        "email_hint": if session.email.is_empty() { json!(Value::Null) } else { json!(session.email) },
+                    })),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
             ("GET", ["api", "providers", "presets"]) => {
                 ok(json!(crate::provider_presets::presets()))
             }
@@ -2439,6 +2491,17 @@ fn parse_auth_source(
             } else {
                 Ok(AuthSource::File { path })
             }
+        }
+        "antigravity" => {
+            let store = secrets.ok_or_else(|| "the credential store is unavailable".to_string())?;
+            let pair = value["refresh_pair"].as_str().unwrap_or("");
+            if pair.trim().is_empty() {
+                return Err("antigravity requires refresh_pair from the OAuth callback".to_string());
+            }
+            let secret = store.encrypt(pair).map_err(|err| err.to_string())?;
+            Ok(AuthSource::Antigravity {
+                refresh_pair: secret,
+            })
         }
         "inline" => {
             let store =

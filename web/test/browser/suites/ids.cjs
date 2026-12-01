@@ -12,11 +12,11 @@ module.exports = suite('ids', [
   {name: 'no free-text field in any view, tab or rail mode asks for an id', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
     const seen = new Set(), add = async where => { for (const f of await textFields(t.page)) seen.add(`${where}: ${f.label || '(unlabelled)'} [${f.type}]`); };
     await t.open(); await add('board');
-    for (const v of VIEWS) { await t.page.locator('#view-' + v).click(); await t.page.waitForTimeout(250); await add(v); }
-    await t.page.locator('#view-sessions').click(); for (const id of ['traces', 'runs', 'broadcast', 'sessions']) { await t.page.locator('#st-' + id).click(); await t.page.waitForTimeout(150); await add('sessions/' + id); }
-    await t.page.locator('#view-knowledge').click(); for (const id of ['notes', 'todos', 'plans', 'artifacts']) { await t.page.locator('#kn-' + id).click(); await t.page.waitForTimeout(150); await add('knowledge/' + id); }
-    await t.page.locator('#view-settings').click(); for (const s of ['Health', 'Security', 'Project location', 'Publication policy', 'Agents', 'Tool permissions', 'Providers', 'Usage', 'Display', 'Authentication', 'Schedules', 'Notifications', 'Runtime']) { await t.page.locator('.cc-nav').getByRole('button', {name: s}).click(); await t.page.waitForTimeout(100); await add('settings/' + s); }
-    await t.page.locator('#view-board').click(); await t.openCreateForm(); for (const m of ['Create empty project', 'Enroll existing checkout', 'Clone from SSH remote']) { await t.rail().getByRole('button', {name: m}).click(); await add('rail/' + m); }
+    for (const v of VIEWS) { await t.go(v); await t.page.waitForTimeout(250); await add(v); }
+    await t.go('sessions'); for (const id of ['traces', 'runs', 'broadcast', 'sessions']) { await t.page.locator('#st-' + id).click(); await t.page.waitForTimeout(150); await add('sessions/' + id); }
+    await t.go('knowledge'); for (const id of ['notes', 'todos', 'plans', 'artifacts']) { await t.page.locator('#kn-' + id).click(); await t.page.waitForTimeout(150); await add('knowledge/' + id); }
+    await t.go('settings'); for (const s of ['Health', 'Security', 'Project location', 'Publication policy', 'Agents', 'Tool permissions', 'Providers', 'Usage', 'Display', 'Authentication', 'Schedules', 'Notifications', 'Runtime']) { await t.page.locator('.cc-nav').getByRole('button', {name: s}).click(); await t.page.waitForTimeout(100); await add('settings/' + s); }
+    await t.go('board'); await t.openCreateForm(); for (const m of ['Create empty project', 'Enroll existing checkout', 'Clone from SSH remote']) { await t.rail().getByRole('button', {name: m}).click(); await add('rail/' + m); }
     const unl = [...seen].filter(x => /\(unlabelled\)/.test(x)); assert.deepEqual(unl, [], 'unlabelled text fields');
     const bad = [...seen].filter(x => ID_WORDS.test(x.split(': ').slice(1).join(': '))); assert.deepEqual(bad, [], 'id-like text fields');
     assert.equal(await t.page.getByText(/Open (an existing project )?by (project )?ID/i).count(), 0);

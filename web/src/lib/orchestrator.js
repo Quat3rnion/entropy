@@ -35,6 +35,8 @@ export function tokenAt(text, caret = String(text ?? '').length) {
   return null;
 }
 
+// GET /api/tools answers names (older controllers) or {name, description, input_schema} records (e9503d7 and later). Only the names are used here.
+export const toolNames = r => (Array.isArray(r) ? [...new Set(r.map(x => (typeof x === 'string' ? x : x && typeof x.name === 'string' ? x.name : '')).filter(Boolean))].sort() : []);
 export function suggest(token, commands, skills, limit = 8, tools = []) {
   if (!token) return [];
   const q = token.query.toLowerCase(), list = token.kind === 'command' ? commands : token.kind === 'tool' ? (tools ?? []).map(n => ({name: n, description: 'built-in tool'})) : skills;

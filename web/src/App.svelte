@@ -12,6 +12,7 @@
   import KnowledgeView from './components/KnowledgeView.svelte';
   import MemoryView from './components/MemoryView.svelte';
   import GitLabView from './components/GitLabView.svelte';
+  import GitView from './components/GitView.svelte';
   import SkillsView from './components/SkillsView.svelte';
   import McpView from './components/McpView.svelte';
   import PluginsView from './components/PluginsView.svelte';
@@ -20,8 +21,8 @@
   import Inspector from './components/Inspector.svelte';
   import Palette from './components/Palette.svelte';
   import {ui, startPolling, selectCard, focusProjects, projectLabel} from './lib/store.svelte.js';
-  import {NAV} from './lib/nav.js';
-  const viewName = $derived(NAV.find(n => n[0] === ui.view)?.[1] ?? '');
+  import {viewLabel} from './lib/nav.js';
+  const viewName = $derived(viewLabel(ui.view));
 
   onMount(() => startPolling());
   const drawerOpen = $derived(!!ui.selected && ['board', 'queue', 'activity'].includes(ui.view));
@@ -65,7 +66,7 @@
   {#if ui.rail}<!-- svelte-ignore a11y_click_events_have_key_events -->
     <div class="scrim rail-scrim" role="presentation" onclick={() => (ui.rail = false)}></div>{/if}
   <main id="main" class="main" tabindex="-1">
-    <div class="stack" id="view-panel" role="tabpanel" aria-labelledby="view-{ui.view}">
+    <div class="stack" id="view-panel">
       {#if ui.view !== 'settings'}<h1 class="sr" id="page-title">{viewName}{ui.project ? `: ${projectLabel(ui.project)}` : ''}</h1>{/if}
       <div class="live" aria-live="polite" role="status">
         {#if ui.busy}<p class="note info">Sending request...</p>
@@ -77,6 +78,7 @@
       {:else if ui.view === 'queue'}<QueueView />
       {:else if ui.view === 'activity'}<ActivityView />
       {:else if ui.view === 'files'}<FilesView />
+      {:else if ui.view === 'git'}<GitView />
       {:else if ui.view === 'gitlab'}<GitLabView />
       {:else if ui.view === 'knowledge'}<KnowledgeView />
       {:else if ui.view === 'memory'}<MemoryView />

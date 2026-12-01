@@ -1,0 +1,491 @@
+# Entropy UI design system
+
+This is the single source of truth for building an Entropy operator page. The
+code is `web/` (Svelte 5 + Vite). The tokens and classes named here exist in
+`web/src/style.css`. The visual brief is `docs/visual-direction.md` (Model
+Brewery workbench language). If this file and `style.css` disagree, the CSS is
+correct, and this file must be fixed.
+
+Contents: 1 Layout, 2 Tokens, 3 Components, 4 Interaction rules, 5 Testing
+contract, 6 New page checklist.
+
+## 1. Layout
+
+### Page shell
+
+```
+.chrome (sticky, --z-chrome)
+  header.topbar   .menu (<= 760px) | brand | .proj-now | .view-name | .grow | .conn | Theme .seg
+  .jobs           active-job strip (.chip per running card)
+.app (grid: --rail-w | main | optional --drawer-w)
+  nav.rail        "Workspace": RailNav (nav "Views", grouped) | Get started | Projects | Location | In work | Sessions
+  main.main       the view (padding --s-4, 12px at <= 760px; isolation: isolate)
+  .drawer         card inspector (floats from 1180px down, full sheet at 760px)
+footer.foot       health line (sticky bottom, --z-foot)
+```
+
+- Views are registered in three places: `web/src/lib/nav.js` (`NAV_GROUPS`;
+  `NAV` is the flat list in rail order), `web/src/lib/prefs.js` (`VIEWS`, so
+  a stored view survives a reload) and `web/src/App.svelte` (the
+  `{#if ui.view === ...}` switch). The browser harness mirrors `VIEWS` in
+  `web/test/browser/lib.cjs`.
+- The command palette builds "Go to ..." entries from `NAV`, so a new view
+  appears there without extra work. The palette and the rail always list the
+  same views in the same order.
+- The header holds no navigation: Menu (760px or less), brand, the current
+  project (`.proj-now`, goes to the project list), the current view's name
+  (`.view-name`; the page's `h1` is screen-reader only), the connection
+  state and the theme switch. It is one row at every width, and nothing in
+  it scrolls.
+
+### Navigation (the left rail)
+
+The left rail (`Rail.svelte`, `nav.rail` "Workspace") is the one navigation
+surface. Its first section is `RailNav.svelte`, `<nav aria-label="Views">`:
+
+- Views are grouped, with an `.eyebrow` heading per group (`.rn-group`,
+  `.rn-h`). Each view is a `button.rn-item` with `id="view-<id>"` and
+  `data-view`. The current view has `aria-current="page"` (tint and a left
+  border).
+- Keyboard: the nav is **one tab stop** (the current view has
+  `tabindex="0"`, the others `-1`). Up, Down, Left and Right move focus,
+  Home and End jump, and Enter or Space opens a view. Arrows never open a view
+  by themselves. The roving logic is `navMove()` in `lib/nav.js`.
+- 760px or less: the rail is a slide-over drawer (`ui.rail`, `.rail.open`,
+  `.rail-scrim`, `--z-rail`). The header's Menu button
+  (`aria-controls="workspace"`) opens it, and focus moves to the current view
+  in the nav. Opening a view, Escape or the scrim closes it, and focus
+  returns to Menu. "Skip to projects" and the header project button open it
+  at the project search instead.
+
+Groups, and where a new view goes:
+
+| Group | Views | A new view goes here when it is about... |
+| --- | --- | --- |
+| Work | Board, Chat, Queue, Activity | Cards and their flow: planning, dispatching, talking to the orchestrator, watching events |
+| Code | Files, Git, GitLab | The project's checkout, its history and its forge |
+| Intelligence | Knowledge, Memory, Skills, MCP servers, Plugins | What agents know and what they can use |
+| Ops | Sessions, Control Center | Running sessions, and configuration of the controller and the browser |
+
+- Within a group, order views from the most used to the least used. Control
+  Center stays last.
+- A group has two to five views. A sixth view in a group means the group
+  should be split: propose the split and update this table.
+- A setting is not a view. It goes into a Control Center panel (`ui.cc`).
+
+### Page header
+
+Every view starts with one header line. The single `h1` of the page is in the
+shell, so a view heading is an `h2` with the large size:
+
+```svelte
+<div class="stack">
+  <div class="view-head"><h2 style="font-size:var(--fs-lg)">Git</h2>
+    <span class="faint">One sentence: what this page is and who decides.</span></div>
+  ...panels...
+</div>
+```
+
+If the view needs a project, render `<NoProject text="..." />` when
+`!ui.project`. It shows the Get started checklist and the project picker hint.
+
+### Primitives
+
+| Class | Use |
+| --- | --- |
+| `.stack` | Vertical flow of panels, gap `--gap-section` (16px). `.stack.tight` uses `--gap-in` (8px). |
+| `.cluster` | Wrapping row of inline things (buttons, chips), gap 8px, centred. |
+| `.between` | Row with space-between (title left, actions right), wraps. |
+| `.grid-2`, `.grid-2.wide-r`, `.grid-2.wide-l`, `.grid-3` | Two- or three-column page grids. They become one column at 900px and below (with the rail) and at 760px and below. |
+| `.split` | Auto-fit columns of at least 190px, for form fields side by side. |
+| `.grow` | Flex child that takes the free space (`min-width: 0`). |
+| `.form` | Grid of form rows, gap 12px. `.form.narrow` (with `.narrow`) caps at 64ch. |
+| `.inline-form` | Wrapping row of fields that align at the bottom. |
+
+A single-column grid list must set `grid-template-columns: minmax(0, 1fr)`
+(or be in the M7.16 list in `style.css`). Otherwise a long title widens the
+implicit column past the panel.
+
+### Panel
+
+```svelte
+<section class="panel" aria-labelledby="x-h">
+  <header><h2 id="x-h">Title <span class="count">3</span></h2>
+    <span class="cluster"><button class="btn small">Refresh</button><button class="btn small primary">Add</button></span></header>
+  <div class="toolbar">optional filters</div>   <!-- .panel > .toolbar: tinted strip -->
+  <div class="body">...</div>                   <!-- .body.flush for tables -->
+</section>
+```
+
+- `.panel > header` has a minimum height `--head-h`, so headers with and
+  without a button line up side by side. Children of `.panel > .body` are
+  spaced by `--gap-block`.
+- Panels are never nested. Inside a panel use `.item-card` rows, `.note`
+  tiles or `details.disclosure`.
+
+### Two-column pages and collapse
+
+- A list with a detail pane uses a page-local grid, for example
+  `.forge-grid` or `.browse-grid`: `minmax(0, 1fr) minmax(0, 1.2fr)`.
+- Prefer a container query on the view root, so the collapse follows the
+  real width (rail and drawer included):
+  `[data-gitlab] { container-type: inline-size; container-name: gitlab; }` and
+  `@container gitlab (max-width: 900px) { ... one column ... }`.
+- The breakpoints in use:
+
+| Width | What changes |
+| --- | --- |
+| 1600, 1280, 1500 | Header text compaction |
+| 1180 | The drawer floats over main |
+| 900 | Two-column grids and the Control Center nav collapse |
+| 760 | Phone layout, rail sheet, bigger control tokens |
+| 640 | Tables reflow to labelled rows; `.kv` becomes one column |
+
+### 360px rules
+
+- Nothing may overflow the document sideways, and the header never scrolls.
+  Only these scroll sideways inside themselves: `.seg.scroll`, `.kanban`, `.table-wrap`, `.jobs .chips`,
+  `pre`, `.c-strip`, `.md table`, `.mem-scroll`, `.graph-box`, `.pk-crumbs`,
+  `.tree`.
+- Controls grow to `--ctl` 40px (touch). Row actions (`.row-acts`) fill the
+  row.
+- Every `table.data` cell carries `data-label`. Below 640px the header row is
+  hidden, and each cell shows its label above the value.
+- Text that can be long (paths, refs, shas, remote titles) uses
+  `overflow-wrap: anywhere` (`.wrap-any`, `.fr-title`) or `.truncate` with a
+  `title`.
+
+## 2. Tokens
+
+All tokens are on `:root` in `style.css`. Never write a raw pixel value where
+a token exists.
+
+### Spacing and rhythm
+
+| Token | Value | Use |
+| --- | --- | --- |
+| `--s-1` .. `--s-6` | 4, 8, 12, 16, 24, 32px | Base scale |
+| `--gap-in` | 8px | Between children of one card or row; between cards in a list |
+| `--gap-block` | 12px | Between blocks in a panel body |
+| `--gap-section` | 16px | Between panels (`.stack`) |
+| `--pad-card` | 12px | Inside `.item-card`, `.note`, `.gs` |
+| `--pad-panel` | 16px, 12px at 760px or less | Panel header, body and toolbar inset |
+| `--row-py` | 8px (12px with `data-density='comfortable'`) | Row buttons in lists |
+
+`.item-card > * + *` already applies `--gap-in`. Do not add margins inside
+cards.
+
+### Type
+
+`--font-sans` (IBM Plex Sans) and `--font-mono` (system mono). Sizes:
+`--fs-xs` 0.75rem, `--fs-sm` 0.8125rem, `--fs-md` 0.875rem (body),
+`--fs-title` 0.9375rem (`h2`), `--fs-lg` 1.125rem (view title). Helpers:
+`.xs`, `.small`, `.muted` (text-2), `.faint` (muted), `.eyebrow`
+(uppercase label), `.hint` (secondary sentence), `.num` (tabular figures),
+`.truncate`, `.nowrap`, `.block`.
+
+### Radii
+
+`--r-sm` 4px (code, chips in lists), `--r-md` 6px (buttons, inputs),
+`--r-tile` 8px (item cards, notes, disclosures), `--r-card` 10px (panels,
+dialogs), `--r-pill` 999px (badges, counts).
+
+### Control heights
+
+| Token | Desktop | 760px or less | Use |
+| --- | --- | --- | --- |
+| `--ctl` | 34px | 40px | Field, select, `.btn` |
+| `--ctl-sm` | 28px | 34px | `.btn.small`, segmented buttons |
+| `--ctl-bar` | 32px | 40px | Header and toolbar controls |
+| `--ctl-dense` | 30px | 40px | A combo in a dense console header |
+| `--chip-h` | 20px | 20px | Every `.badge`, `.pill`, `.prio`, `.env-name` |
+| `--head-h`, `--head-h-sm` | `--ctl`+17, `--ctl-sm`+17 | same formula | Panel header minimum height (main, rail) |
+
+Companion rule (M7.14): a `.btn` in the same row as a field, select, combo or
+`.field` takes `--ctl`. This is automatic for `.cluster`, `.toolbar`,
+`.between`, `.c-bar`, `.form > div` and `header`, through the `:has()` rule.
+Inside `.row-acts`, buttons are `--ctl-sm`.
+
+### Z-index scale (never a raw z-index)
+
+| Token | Value | Layer |
+| --- | --- | --- |
+| `--z-sticky` | 2 | Sticky table headers and composer, inside `.main` |
+| `--z-side` | 10 | Rail and drawer in flow |
+| `--z-foot` | 20 | Footer |
+| `--z-chrome` | 30 | Header and job strip |
+| `--z-drawer` | 35 | Drawer as a floating sheet (1180px or less) |
+| `--z-drawer-sheet` | 42 | Drawer as a full sheet (760px or less) |
+| `--z-scrim` | 44 | Rail scrim |
+| `--z-rail` | 45 | Rail slide-over |
+| `--z-popover` | 60 | Combo lists, portaled to `<body>` |
+| `--z-modal-scrim` | 70 | Palette scrim |
+| `--z-modal` | 71 | Palette and `.dialog` |
+| `--z-skip` | 100 | Skip link |
+
+`.main` is isolated, and the header and footer have `backdrop-filter`, so a
+popover inside them is clipped. Popovers portal to `<body>` (see `Combo`).
+Modal dialogs use native `<dialog>` (top layer).
+
+### Theme
+
+Dark first. The palette lives in `:root, :root[data-theme='dark']`, with
+overrides in `:root[data-theme='light']`. The store sets
+`document.documentElement.dataset.theme` and `.dataset.density` from
+`ui.theme` and `ui.density`, and `prefs.js` stores them in localStorage
+(`entropy.operator.v2`). Use only the semantic variables:
+
+- Surfaces: `--bg`, `--surface`, `--surface-2`
+- Lines: `--line`, `--line-soft`, `--line-strong`
+- Text: `--text`, `--text-2`, `--muted`
+- Accent: `--accent`, `--accent-text`, `--accent-soft`, `--focus`
+- Status: `--ok`, `--warn`, `--bad`, `--info`, `--review`, with the tints
+  `--ok-bg`/`--ok-line`, `--warn-bg`/`--warn-line`, `--crit-bg`/`--crit-line`
+  and `--info-bg`/`--info-line`
+
+No colour literals in components. **No shadows.** The older rules have a few
+`box-shadow` values: inset accent bars on selected rows, and the running
+pulse. After the `/* Companion controls (M7.14)` marker, `box-shadow` and
+`drop-shadow` are forbidden, and `test/settings.test.js` fails on them. To
+mark a selected or added row, use `border-left: 3px solid` and a tint.
+
+## 3. Components
+
+Svelte components are in `web/src/components/`. Pure helpers are in
+`web/src/lib/*.js`, with node tests.
+
+**Item card.** One record in a list.
+
+```svelte
+<ul class="plain stack tight"><li class="item-card" data-x={id}>
+  <div class="between"><b>{name}</b><span class="badges"><span class="badge" data-tone="ok"><span class="shape" aria-hidden="true"></span>enabled</span></span></div>
+  <dl class="kv small-kv"><dt>Origin</dt><dd>...</dd></dl>
+  <div class="cluster row-acts"><button class="btn small">Edit</button><ConfirmButton small label="Delete" confirmLabel="Confirm delete" onconfirm={del} /></div>
+</li></ul>
+```
+
+**Table.** Dense data with sortable meaning.
+
+```svelte
+<div class="table-wrap"><table class="data"><thead><tr><th>Card</th><th class="num">Files</th></tr></thead>
+<tbody><tr><td data-label="Card" class="wrap"><button class="cell-title">{t}</button><span class="cell-sub">{id}</span></td><td data-label="Files" class="num">3</td></tr></tbody></table></div>
+```
+
+`.table-wrap.free` removes the height cap. `tr.grp th` is a group header.
+`tr[aria-selected='true']` is the selected row.
+
+**Tabs.** `<Tabs {tabs} bind:value={tab} label="Git views" idPrefix="git" />`,
+where `tabs` is `[{id, label, count?}]`. Render the panel as
+`<div id="git-panel" role="tabpanel" aria-labelledby="git-{tab}">`. Roving
+tabindex: Left, Right, Home, End. Put the tabs in
+`<div class="toolbar">` outside a panel.
+
+**Segmented filter.** For a small set of exclusive choices:
+`<div class="field"><span id="s-x">State</span><div class="seg" role="group" aria-labelledby="s-x"><button type="button" aria-pressed={v === 'a'}>a</button>...</div></div>`.
+Use `.seg.scroll` when it may not fit.
+
+**Toolbar and filter bar.** A row of filters uses a page-local grid, for
+example `.forge-filters` (`auto minmax(0,1fr) auto`, `align-items: end`), so
+the labels sit above and the controls share one bottom line. Use
+`.catalog-filters` for three equal columns. Board-style filters use
+`FilterBar.svelte`.
+
+**Chips and badges.**
+- `.badge` (with `.shape`) carries a status. Its tone comes from
+  `data-tone="ok|warn|bad|info|unknown|accent"` or `data-status=<card
+  status>`. The shape varies, so colour is never the only cue.
+- `.badge.plain` is a neutral label. `.badge.wrap` may wrap.
+- `.count` is a number beside a heading. `.pill` is a plan state. `.prio` is a
+  card priority. `.chip` is a job strip item.
+- Groups of chips go in `.badges`.
+- A badge that carries a name (a branch, ref, path or remote title) is
+  `.badge.wrap`, so a long name breaks instead of pushing the row past
+  360px.
+
+**Empty state.** Say what is empty and what to do:
+`<div class="empty left"><h3>No stashes</h3><p>...</p></div>` inside a panel
+body (`.empty` centred, for a whole panel). A missing endpoint (HTTP 404) is a
+`.note.warn` with `role="status"`, not an error.
+
+**Notes.** `.note` plus `.ok`, `.warn`, `.bad` or `.info`. Errors use
+`.note.bad` with `role="alert"`. Results use `role="status"`. `.note.slim` is
+a compact note.
+
+**Dialog.** `Dialog.svelte` (native modal `<dialog>`, top layer, traps Tab,
+Escape closes, focus returns to the opener):
+
+```svelte
+{#if open}<Dialog title="Restore this run?" onclose={() => (open = false)} label="Cancel the restore">
+  <p>What will happen.</p>
+  {#snippet foot()}<button class="btn primary" onclick={go}>Restore</button><button class="btn" onclick={() => (open = false)}>Cancel</button>{/snippet}
+</Dialog>{/if}
+```
+
+Put the actions in `foot`, so they stay visible when the body scrolls.
+`data-autofocus` marks the element that gets the first focus.
+
+**Detail panel.** A `.panel` beside the list. Its header has the title and a
+`btn small ghost` Close. The body holds `.kv` facts, then sections with `h3`.
+A selected list row gets `.sel` or `aria-pressed="true"`.
+
+**Disclosure.** `<details class="disclosure"><summary>Lua source</summary><div class="dbody">...</div></details>`.
+Use it for secondary detail. `details.disclosure.flat` is a borderless
+variant, and `.inline` is for a compact disclosure in a row.
+
+**Code and diff.** Code is text, never HTML:
+`<figure class="diff"><figcaption>path and stats</figcaption><pre tabindex="0">...</pre></figure>`,
+with `.ln` for line numbers. `pre` caps at 420px and scrolls. A unified diff uses
+`<GitDiff patch truncated />`: a `pre.udiff` with one `.dl` per line and
+`data-k="add|del|hunk|meta|ctx"`. Added and removed lines are marked by a tint
+and a left border, not by colour alone.
+
+**Graph lanes.** A commit list with a graph uses `GitGraphCell` beside each
+row (`.git-list > .git-row`, `.gg`). Lanes come from `layoutGraph()` in
+`lib/git.js`. The node sits a fixed 15px below the row top, so rows of any
+height line up: the upper SVG has a fixed height, and the lower one stretches
+with non-scaling strokes.
+
+**Markdown.** `<Markdown text={s} label="..." toggle compact />`. It
+sanitises with DOMPurify (no script, no `javascript:` links) and redacts
+secrets first. Every remote or agent-written text goes through it, or through
+`redactText` when shown as plain text.
+
+**Composer.** `ChatComposer.svelte` (`.composer`, sticky above the footer,
+`.speed-float`, `.att-chips`, `.plus-menu`, `.suggest`). Reuse the component;
+do not copy its CSS.
+
+**Form rows.**
+- A field: `<label class="field"><span>Name</span><input ...></label>`. A
+  group: `<fieldset class="field"><legend>`. A checkbox: `.check`.
+- Show the validation problem as `<p class="hint bad-t" data-problem>`, and
+  disable the submit button until it is empty.
+- Pure validators live in `lib/*.js` (for example `envNameProblem`,
+  `branchNameProblem`).
+
+**Loaded select.**
+- Every ID choice is a `Combo.svelte` fed by data the controller returned:
+  `<Combo label="Branch" bind:value={b} options={opts} loading={...}
+  error={...} empty="No branches." placeholder="Search branches" />`.
+- Options are `{value, label, sub?, keywords?}`. Typed text is never a value.
+- A saved value that is not in the list shows through `fallback`.
+- With no options, the control is disabled and the reason is shown.
+
+**Two-step confirm.** `ConfirmButton` (`label`, `confirmLabel`, `onconfirm`,
+`small`, `danger`). The first click arms it, and it disarms after 5s or on
+blur. Use it for every destructive action. Use a `Dialog` when the operator
+must read what will change first.
+
+## 4. Interaction rules
+
+- **Keyboard.** Every view is reachable from the rail nav by keyboard (one
+  tab stop, arrows, Enter); at 360px through Menu. Every action is a `button` or a link. Rows that open detail
+  are buttons with `aria-pressed`. Tabs use `Tabs.svelte`. Combos support
+  Up, Down, Enter and Escape. Focus is visible (`:focus-visible` outline
+  2px `--focus`), and it is never clipped: give a scroller padding, or use
+  `outline-offset: -2px`.
+- **Focus.** After an action that removes the focused element, move focus to
+  a stable neighbour. Dialogs return focus to the opener. Drawers and sheets
+  close on Escape.
+- **Writes go through `submit(fn, okMessage, target)`** in
+  `lib/store.svelte.js`. It sets `ui.busy`, records the result in this tab's
+  action log, and shows the notice or failure. Disable action buttons while
+  `ui.busy`. Show the controller's error text unchanged, near the row that
+  caused it (`data-row-error`), not only in the global notice.
+- **Errors are visible.**
+  - A failed read is a `.note.bad` with `role="alert"` that contains the
+    controller message (`api()` throws `path: error (status)`).
+  - A 404 from an older controller is a status note.
+  - A partial result keeps what loaded (`readAll`).
+- **No fake data.** Never invent rows, counts or defaults the controller did
+  not send. A missing check renders `not_run` (`.state.not_run`), never
+  passed. Unknown is shown as unknown.
+- **No typed IDs.** Card, project, session, branch, item and iid choices come
+  from loaded lists or rows. Query values go out raw (the controller does not
+  percent-decode); send only values that pass the page's raw-safety check.
+- **Untrusted text.** Remote, agent and git content is data. Render it as
+  sanitised Markdown or as text in `pre` or `code`. Never use `{@html}` on it.
+  Open external URLs only through `safeUrl` links with
+  `rel="noopener noreferrer"`.
+- **Destructive actions** need two steps (`ConfirmButton`) or a dialog that
+  states the effect. Say plainly what the UI will not do, and why.
+- **Z-index** only from the scale. **No shadows.** **Motion** respects
+  `prefers-reduced-motion` (global rule).
+- **Polling:** the store polls every 5s (`startPolling`). Page data that is
+  not in that loop loads on mount, and on a project change through a guarded
+  `$effect` plus `untrack`. Every async read keeps a token, so a late answer
+  for another project or filter is dropped.
+
+## 5. Testing contract
+
+- **Unit (node).** `npm test` runs `node --test test/*.test.js`. Every pure
+  helper in `src/lib/*.js` has tests in `test/<name>.test.js`. No DOM.
+- **Browser.** `npm run test:browser` runs `test/browser/run.cjs`. Suites
+  are in `test/browser/suites/*.cjs` and are registered in `run.cjs`. Each
+  test is
+  `{name, viewports: ['desktop','tablet','mobile'], needs: ['project','cards'], writes, allowResourceErrors, noWaitRows, boardMode, fn}`.
+  - Viewports: desktop 1440x900, laptop 1181, tablet 1024x768, portrait
+    768x1024, mobile 360x800.
+  - Non-GET `/api` requests are aborted, and the test fails unless
+    `ALLOW_WRITES=1`. Tests named `WRITE ...` with `writes: true` run only on
+    a scratch controller (`test/browser/scratch.sh` with `WITH_WRITES=1`).
+  - Mock the controller with `page.route` (the `json` helper is in
+    `_shared.cjs`) for success paths that a scratch controller cannot
+    produce. Prefer real scratch data when it is practical.
+- **Guards (`suites/alignment.cjs`).**
+  - Companion controls share a height (`checkRows`).
+  - Table cells carry `data-label`.
+  - `layoutAudit`: nothing sticks out of its card, no box scrolls sideways by
+    accident, badges in a row share a baseline, and Get started steps share
+    a column.
+  - Panel headers share `--head-h`.
+  - No document overflow at any viewport (`noOverflow`).
+
+  - Rail navigation: the header has no view tabs and never scrolls sideways
+    at 360, 600, 768, 1024 and 1440. The rail groups match `NAV_GROUPS`, with
+    one current view and one tab stop. Every view is reachable by keyboard,
+    through Menu at 360px.
+
+  Add every new view to the view lists there, and to `VIEWS` in `lib.cjs`.
+  Tests open views with `t.go(view)` (it opens the rail drawer on mobile),
+  never by clicking `#view-<id>` directly.
+- **Screenshots.** `t.shot('<prefix>-<what>-<vpName>.png')` writes to
+  `SHOT_DIR` (for example `/arboretum/entropy-<task>/`). The prefix is short
+  and per suite (`gl-`, `co-`, `git-`). Failures are saved as `FAIL-*.png`.
+- **Evidence.** `docs/evidence/M<x>-<topic>.md` contains: what was built (a
+  table), backend facts the UI follows, the exact commands with real output
+  (npm ci, npm test, npm run build, the scratch run with both passes, the
+  read-only live run), test coverage, screenshot paths, files, and caveats.
+  Do not round or invent numbers.
+
+## 6. New page checklist
+
+1. Choose the view's group from the table in "Navigation", then add it to
+   `NAV_GROUPS` (`lib/nav.js`), `VIEWS` (`lib/prefs.js` and
+   `test/browser/lib.cjs`), and the `App.svelte` switch. Add the heading to
+   `suites/views.cjs`, and the view to the `alignment.cjs` view lists.
+2. Put pure logic (query building, validation, view models) in
+   `lib/<page>.js`, with `test/<page>.test.js`.
+3. The root is `<div class="stack" data-<page>>` with a `.view-head`. Use
+   `NoProject` when the view needs a project. Add a container (`[data-<page>]
+   { container-type: inline-size }`) if it has a list and detail.
+4. Build each section as a `.panel` with `header` and `.body`. Lists are
+   `.item-card`, `table.data` (with `data-label`) or a page-local grid list
+   with `minmax(0, 1fr)`.
+5. Every read has loading, empty, error and 404 states. Every write goes
+   through `submit` and shows its error in the row. Destructive actions use
+   `ConfirmButton` or a `Dialog`.
+6. ID choices use `Combo` from loaded data. Remote text uses `Markdown` or
+   plain `pre`/`code`.
+7. New CSS goes in one commented block at the end of `style.css`, under the
+   milestone name. It uses tokens only: no raw z-index, colour or shadow. Add
+   any sideways scroller to the allow list in `layoutAudit`.
+8. Tests:
+   - a suite `suites/<page>.cjs`, registered in `run.cjs`;
+   - mocks for read and success paths;
+   - error and empty states;
+   - a `noOverflow` check at mobile;
+   - screenshots at desktop and mobile;
+   - a `live read-only` test;
+   - `WRITE` tests for real writes.
+9. Run `npm test`, `npm run build`, the scratch battery (both passes) and the
+   live read-only run. Write the evidence file. Update `web/README.md`.

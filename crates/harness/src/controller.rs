@@ -615,10 +615,22 @@ impl Controller {
             }
         }
         if let Some(parent) = std::path::Path::new(&path).parent() {
-            let _ = std::process::Command::new("git")
-                .args(["worktree", "remove", if force { "--force" } else { "" }])
-                .current_dir(parent)
-                .output();
+            let mut removal = std::process::Command::new("git");
+            removal.args(["worktree", "remove"]);
+            if force {
+                removal.arg("--force");
+            }
+            removal.arg(&path).current_dir(parent);
+            let _ = removal.output();
+            // The worktree carries its own branch entropy/<card>; delete it
+            // too, or re-provisioning the same card fails with "branch
+            // already exists".
+            if let Some((_, branch, _, _)) = self.forge.worktree_get(card_id)? {
+                let _ = std::process::Command::new("git")
+                    .args(["branch", "-D", &branch])
+                    .current_dir(parent)
+                    .output();
+            }
         }
         let _ = std::fs::remove_dir_all(&path);
         self.forge

@@ -83,11 +83,11 @@ module.exports = suite('console', [
   }},
   {name: '@tool: an @ inside a word is not a tool; Escape closes the list; a failed or missing tool catalog is said so', needs: ['project'], allowResourceErrors: true, fn: async t => {
     fakeChat(t, {toolsStatus: 404}); await chatOpen(t); assert.match(await t.page.locator('.composer').innerText(), /Tools could not be loaded, so they are not suggested: .*not found \(404\)/); await composer(t).fill('@'); assert.equal(await sugg(t, 'Tools').count(), 0); assert.equal(await t.page.locator('[data-context=tools]').count(), 0, 'a tool count was shown without a catalog');
-    await t.page.unroute(/\/api\/tools$/); await t.page.route(/\/api\/tools$/, r => json(r, TOOLS)); await t.page.reload(); await t.page.locator('#view-chat').waitFor(); await t.page.locator('#view-chat').click(); await composer(t).waitFor(); await t.page.waitForTimeout(300);
+    await t.page.unroute(/\/api\/tools$/); await t.page.route(/\/api\/tools$/, r => json(r, TOOLS)); await t.page.reload(); await t.page.locator('#view-chat').waitFor({state: 'attached'}); await t.go('chat'); await composer(t).waitFor(); await t.page.waitForTimeout(300);
     await composer(t).fill('mail@re'); assert.equal(await sugg(t, 'Tools').count(), 0); await composer(t).fill('@gl'); await sugg(t, 'Tools').waitFor(); await t.page.keyboard.press('Escape'); assert.equal(await sugg(t, 'Tools').count(), 0); assert.equal(await composer(t).inputValue(), '@gl');
   }},
   {name: '@tool on the real controller: the header count and the suggestions equal GET /api/tools', needs: ['tools', 'project'], allowResourceErrors: true, fn: async t => {
-    const real = await getJson(BASE + 'api/tools'); await chatOpen(t); await t.page.locator('[data-context=tools]').waitFor(); assert.equal(await t.page.locator('[data-context=tools]').innerText(), `${real.length} tools`); await composer(t).fill('@'); const list = sugg(t, 'Tools'); await list.waitFor();
+    const real = (await getJson(BASE + 'api/tools')).map(x => (typeof x === 'string' ? x : x.name)); await chatOpen(t); await t.page.locator('[data-context=tools]').waitFor(); assert.equal(await t.page.locator('[data-context=tools]').innerText(), `${real.length} tools`); await composer(t).fill('@'); const list = sugg(t, 'Tools'); await list.waitFor();
     assert.deepEqual(await list.getByRole('option').evaluateAll(es => es.map(e => e.querySelector('b').textContent.slice(1))), [...real].sort().slice(0, 8)); await composer(t).fill('@re'); assert.ok((await list.getByRole('option').allInnerTexts()).some(x => x.startsWith('@read')));
   }},
   // ================= Token generation speed =================

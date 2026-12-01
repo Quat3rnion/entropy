@@ -66,8 +66,8 @@ const issues = n => Array.from({length: n}, (_, i) => ISSUE(n - i, {labels: i % 
 
 module.exports = suite('forge', [
   // ================= navigation and the empty state =================
-  {name: 'gitlab: GitLab is a main view after Files; with nothing saved it explains exactly what to do: a token variable on the controller host, then save here', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    fakeForge(t); await gl(t); const tabs = await t.page.locator('[role=tablist][aria-label=Views] [role=tab]').allInnerTexts(); assert.equal(tabs[tabs.indexOf('Files') + 1], 'GitLab'); assert.match(t.page.url(), /view=gitlab|project=/);
+  {name: 'gitlab: GitLab is a main view after Git; with nothing saved it explains exactly what to do: a token variable on the controller host, then save here', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    fakeForge(t); await gl(t); const tabs = await t.page.locator('nav[aria-label=Views] [data-view]').evaluateAll(es => es.map(e => e.textContent.trim())); assert.equal(tabs[tabs.indexOf('Git') + 1], 'GitLab'); assert.match(t.page.url(), /view=gitlab|project=/);
     const e = t.page.locator('[data-forge-empty]'); await e.waitFor(); assert.match(await e.innerText(), /not set up[\s\S]*controller host[\s\S]*GITLAB_TOKEN[\s\S]*restart[\s\S]*variable name[\s\S]*asks GitLab who the token belongs to/);
     assert.equal(await t.page.locator('[data-conn-state]').innerText(), 'not configured'); assert.match(await t.page.locator('[data-lists-wait]').innerText(), /once a token works/); assert.ok(await t.page.locator('[data-choose-project]').isVisible());
     await t.shot(`gl-empty-${t.vpName}.png`); await noOverflow(t);
