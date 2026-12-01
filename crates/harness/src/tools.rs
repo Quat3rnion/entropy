@@ -56,6 +56,7 @@ pub struct ToolServices {
     pub extensions: Option<Arc<ExtensionManager>>,
     pub schedules: Option<Arc<crate::scheduler::ScheduleStore>>,
     pub plugins: Option<Arc<crate::plugin_api::PluginStore>>,
+    pub lsp: Option<Arc<crate::lsp::LspSettings>>,
     pub agent: Option<String>,
     pub project: Option<String>,
 }
@@ -421,6 +422,31 @@ impl Builtin {
                 })
             }
             Self::Diagnostics => {
+                // LSP-backed when the tool call names a path and an LSP
+                // server is configured for its language; falls back to
+                // cargo check for whole-workspace Rust diagnostics.
+                if let Some(path) = args["path"]
+                    .as_str()
+                    .filter(|value| !value.trim().is_empty())
+                {
+                    let Some(settings) = ctx.services.lsp.as_ref() else {
+                        return Err(ToolError::Workspace(
+                            "no LSP settings; LSP support is not configured".to_string(),
+                        ));
+                    };
+                    let text = args["text"].as_str();
+                    let report = crate::lsp::diagnose(settings, &ctx.root, path, text)
+                        .map_err(|err| ToolError::Workspace(err.to_string()))?;
+                    let rendered = crate::lsp::render_report(&report);
+                    return Ok(ToolResult {
+                        output: rendered,
+                        log_handle: Some(format!(
+                            "lsp-{}",
+                            crate::types::revision_of(report.path.as_bytes())
+                        )),
+                        revision: None,
+                    });
+                }
                 let out = std::process::Command::new("cargo")
                     .args(["check", "--quiet"])
                     .current_dir(&ctx.root)
@@ -1634,8 +1660,12 @@ pub fn schema(name: &str) -> Option<Value> {
             json!(["command"]),
         ),
         "diagnostics" => (
-            "Run cargo check and return compiler diagnostics.",
-            json!({}),
+            "Get real compiler/language-server diagnostics. With a path: runs the LSP server for that file's language and returns its diagnostics (error/warning/info/hint) after opening the file. Without a path: runs cargo check for whole-workspace Rust diagnostics.",
+            json!({
+                "path": {"type": "string", "description": "Relative file path for LSP diagnostics"},
+                "text": {"type": "string", "description": "Optional buffer text; defaults to the file on disk"},
+                "command": {"type": "string", "description": "Override the workspace command (cargo check mode)"}
+            }),
             json!([]),
         ),
         "tests" => (

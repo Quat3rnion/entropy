@@ -19,6 +19,7 @@ use crate::fs::FileExplorer;
 use crate::journal::{Intent, Journal, RecoveryAction};
 use crate::knowledge::KnowledgeStore;
 use crate::lifecycle::{Lifecycle, RunState, TerminalKind};
+use crate::lsp::LspSettings;
 use crate::memory_graph::{MemoryFilter, MemoryGraphStore};
 use crate::messaging::Messaging;
 use crate::model_routing::ModelRouteStore;
@@ -88,6 +89,7 @@ pub struct Controller {
     pub routes: Arc<ModelRouteStore>,
     pub memory: Arc<MemoryGraphStore>,
     pub plugins: Arc<PluginStore>,
+    pub lsp: Arc<LspSettings>,
     pub registry: Arc<RegistryIndex>,
     pub forge: Arc<ForgeStore>,
     pub otlp: Option<OtlpExporter>,
@@ -165,6 +167,7 @@ impl Controller {
                 MemoryGraphStore::open(&dir.join("memory.db")).map_err(|e| e.to_string())?,
             ),
             plugins: Arc::new(plugin_store),
+            lsp: Arc::new(LspSettings::open(&dir.join("lsp.db")).map_err(|e| e.to_string())?),
             registry: Arc::new(RegistryIndex::open(
                 &dir.join("registry.db"),
                 RegistryEndpoints::default(),
@@ -1294,6 +1297,7 @@ impl Controller {
                         services: crate::tools::ToolServices {
                             memory: Some(self.memory.clone()),
                             plugins: Some(self.plugins.clone()),
+                            lsp: Some(self.lsp.clone()),
                             extensions: Some(self.extensions.clone()),
                             schedules: Some(self.schedules.clone()),
                             agent: Some("orchestrator".to_string()),

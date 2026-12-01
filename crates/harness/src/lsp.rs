@@ -175,6 +175,10 @@ impl LspSettings {
         })
     }
 
+    pub fn open_in_memory() -> Result<Self, String> {
+        Self::open(Path::new(":memory:"))
+    }
+
     pub fn overrides(&self) -> Result<Vec<LanguageOverride>, String> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
@@ -570,7 +574,13 @@ pub fn diagnose(
     relative_path: &str,
     text: Option<&str>,
 ) -> Result<DiagnosticReport, LspError> {
-    let absolute = root.join(relative_path.trim_start_matches('/'));
+    let clean = relative_path.trim_start_matches('/');
+    if clean.contains("..") {
+        return Err(LspError::Protocol(format!(
+            "path '{relative_path}' escapes the workspace"
+        )));
+    }
+    let absolute = root.join(clean);
     if !absolute.is_file() {
         return Err(LspError::Protocol(format!(
             "no such file in the workspace: {relative_path}"
@@ -632,23 +642,26 @@ pub fn diagnose(
             },
         }),
     )?;
+    // Servers often publish an empty set first and real diagnostics after
+    // analysis; keep polling until something non-empty arrives or the wait
+    // expires, then report the last known set.
     let deadline = Instant::now() + DIAGNOSTIC_WAIT;
     let mut received = false;
     let mut rows = Vec::new();
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if Instant::now() >= deadline {
             break;
         }
         if let Ok(guard) = cache.lock() {
             if let Some(cached) = guard.get(uri.as_str()) {
                 received = true;
                 rows = cached.clone();
-                break;
+                if !cached.is_empty() {
+                    break;
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(100));
-        let _ = &mut process.reader; // reader thread continues on its own
     }
     let _ = DidChangeTextDocumentParams {
         text_document: VersionedTextDocumentIdentifier {
@@ -708,4 +721,40 @@ pub fn installed_status(settings: &LspSettings) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+/// Render a diagnostic report for a tool result: bounded, severity-tagged,
+/// with honest status when nothing arrived.
+pub fn render_report(report: &DiagnosticReport) -> String {
+    let mut out = format!(
+        "diagnostics for {} via {}: status: {}",
+        report.path, report.server, report.status
+    );
+    if let Some(error) = &report.error {
+        out.push_str(&format!("\nerror: {error}"));
+    }
+    if let Some(hint) = &report.hint {
+        out.push_str(&format!("\n{hint}"));
+    }
+    if report.diagnostics.is_empty() && report.status == "ok" {
+        out.push_str("\nno diagnostics reported");
+        return out;
+    }
+    for row in &report.diagnostics {
+        out.push_str(&format!(
+            "\n{}:{}:{} [{}] {}{}",
+            row.line,
+            row.column,
+            row.severity,
+            row.source.as_deref().unwrap_or("server"),
+            row.message,
+            ""
+        ));
+    }
+    if report.diagnostics.len() >= MAX_DIAGNOSTICS {
+        out.push_str(&format!(
+            "\n[stopped at {MAX_DIAGNOSTICS} diagnostics; fix the first ones and re-run]"
+        ));
+    }
+    out
 }

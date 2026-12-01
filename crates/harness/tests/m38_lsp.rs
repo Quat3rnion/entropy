@@ -1,0 +1,358 @@
+//! LSP diagnostics for agents: real server lifecycle, bounded waits, honest
+//! states, settings API and agent tool use.
+
+use harness::agent::{
+    AgentLoop, InferenceRouter, ModelResponse, ProjectPolicy, RunOptions, ScriptedModel, ToolCall,
+};
+use harness::board::Board;
+use harness::controller::Controller;
+use harness::fixture::DisposableRepo;
+use harness::journal::Journal;
+use harness::lsp::{self, LanguageOverride, LspSettings};
+use harness::server::Api;
+use harness::tools::{ToolContext, ToolEgress, ToolRegistry, ToolServices};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+fn parsed(body: &str) -> Value {
+    serde_json::from_str(body).unwrap_or(Value::Null)
+}
+
+fn context(repo: &DisposableRepo, controller: &Arc<Controller>) -> ToolContext {
+    ToolContext {
+        root: repo.root.clone(),
+        workspace: Arc::new(harness::workspace::Workspace::new(repo.root.clone())),
+        card_id: "card-1".to_string(),
+        owner: "A".to_string(),
+        services: ToolServices {
+            lsp: Some(controller.lsp.clone()),
+            ..ToolServices::default()
+        },
+        board: Some(Arc::new(Board::open_in_memory().unwrap())),
+        journal: Some(Arc::new(Journal::open_in_memory().unwrap())),
+    }
+}
+
+fn context_without_lsp(repo: &DisposableRepo) -> ToolContext {
+    ToolContext {
+        root: repo.root.clone(),
+        workspace: Arc::new(harness::workspace::Workspace::new(repo.root.clone())),
+        card_id: "card-1".to_string(),
+        owner: "A".to_string(),
+        services: ToolServices::default(),
+        board: None,
+        journal: None,
+    }
+}
+
+#[test]
+fn settings_api_lists_servers_with_install_status_and_overrides() {
+    let controller = Arc::new(Controller::open(&Controller::scratch("m38-lsp-api"), 1).unwrap());
+    let api = Api::new(controller.clone());
+
+    let (status, body) = api.handle("GET", "/api/lsp", "");
+    assert_eq!(status, 200, "{body}");
+    let servers = parsed(&body)["servers"].as_array().unwrap().clone();
+    assert!(!servers.is_empty());
+    let rust = servers
+        .iter()
+        .find(|row| row["language"] == "rust")
+        .expect("rust is in the registry");
+    assert_eq!(rust["command"], "rust-analyzer");
+    // install_hint is present only when the server is missing.
+    assert_eq!(rust["installed"], true, "{rust}");
+    assert!(rust["prerequisite"].as_str().unwrap().contains("toolchain"));
+    // This host has rust-analyzer installed; the resolved path must exist.
+    assert_eq!(rust["installed"], true);
+    assert!(
+        std::path::Path::new(rust["resolved_path"].as_str().unwrap_or("")).exists(),
+        "rust-analyzer resolved path should exist: {rust}"
+    );
+
+    let ts = servers
+        .iter()
+        .find(|row| row["language"] == "typescript")
+        .unwrap();
+    if ts["installed"] == false {
+        assert!(ts["install_hint"].as_str().unwrap().contains("npm"));
+    }
+
+    // An override changes the command and disables a language.
+    let (status, body) = api.handle(
+        "PUT",
+        "/api/lsp/rust",
+        &json!({"command": "/usr/lib/rustup/bin/rust-analyzer", "enabled": true}).to_string(),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (_, body) = api.handle("GET", "/api/lsp", "");
+    let overrides = parsed(&body)["overrides"].as_array().unwrap().clone();
+    assert!(overrides
+        .iter()
+        .any(|row| row["language"] == "rust" && row["enabled"] == true));
+
+    let (status, _) = api.handle(
+        "PUT",
+        "/api/lsp/brainfuck",
+        &json!({"enabled": true}).to_string(),
+    );
+    assert_eq!(status, 400, "unknown languages are refused");
+
+    // Disabling hides the server from resolution.
+    controller
+        .lsp
+        .set_override(&LanguageOverride {
+            language: "cpp".to_string(),
+            command: None,
+            enabled: false,
+        })
+        .unwrap();
+    assert!(controller.lsp.effective("cpp").is_none());
+    assert!(controller.lsp.effective("c").is_some());
+}
+
+#[test]
+fn lsp_diagnostics_report_real_errors_from_rust_analyzer() {
+    let repo = DisposableRepo::new("m38-lsp");
+    // A minimal cargo project so rust-analyzer has crate context; files
+    // outside a crate are never analysed.
+    std::fs::create_dir_all(repo.root.join("src")).unwrap();
+    std::fs::write(
+        repo.root.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(repo.root.join("src/lib.rs"), "mod broken;\nmod clean;\n").unwrap();
+    std::fs::write(
+        repo.root.join("src/broken.rs"),
+        "pub fn broken() -> i32 { \"not a number\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.root.join("src/clean.rs"),
+        "pub fn fine() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    let controller = Arc::new(Controller::open(&Controller::scratch("m38-lsp-run"), 1).unwrap());
+    let ctx = context(&repo, &controller);
+    let registry = ToolRegistry::builtins();
+
+    let result = registry
+        .call(
+            "diagnostics",
+            &json!({"path": "src/broken.rs"}),
+            &ctx,
+            &ToolEgress {
+                policy: harness::tools::NetworkPolicy::Offline,
+            },
+        )
+        .expect("rust-analyzer is installed on this host");
+    let output = &result.output;
+    assert!(output.contains("src/broken.rs"), "{output}");
+    assert!(
+        output.contains("status: ok"),
+        "rust-analyzer should diagnose a crate member: {output}"
+    );
+    assert!(
+        output.contains("expected") && output.contains("error [rustc]"),
+        "a real type error must be reported: {output}"
+    );
+
+    // A clean file reports no diagnostics when the server answers.
+
+    let result = registry
+        .call(
+            "diagnostics",
+            &json!({"path": "src/clean.rs"}),
+            &ctx,
+            &ToolEgress {
+                policy: harness::tools::NetworkPolicy::Offline,
+            },
+        )
+        .unwrap();
+    let output = &result.output;
+    assert!(output.contains("src/clean.rs"), "{output}");
+    assert!(
+        output.contains("status: ok") && output.contains("no diagnostics reported"),
+        "a valid file should come back clean: {output}"
+    );
+}
+
+#[test]
+fn unavailable_states_are_honest_not_fake_clean() {
+    let repo = DisposableRepo::new("m38-unavailable");
+    std::fs::write(
+        repo.root.join("server.ts"),
+        "const x: number = \"wrong\";\n",
+    )
+    .unwrap();
+    let controller = Arc::new(Controller::open(&Controller::scratch("m38-unavail"), 1).unwrap());
+    // Force the TypeScript server to a path that does not exist.
+    controller
+        .lsp
+        .set_override(&LanguageOverride {
+            language: "typescript".to_string(),
+            command: Some("/definitely/not/installed/ts-server".to_string()),
+            enabled: true,
+        })
+        .unwrap();
+    let ctx = context(&repo, &controller);
+    let registry = ToolRegistry::builtins();
+
+    let err = registry
+        .call(
+            "diagnostics",
+            &json!({"path": "server.ts"}),
+            &ctx,
+            &ToolEgress {
+                policy: harness::tools::NetworkPolicy::Offline,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not installed"), "{err}");
+    assert!(
+        err.contains("npm install -g typescript-language-server"),
+        "{err}"
+    );
+
+    // Disabling the language reports unavailability, not an error.
+    controller
+        .lsp
+        .set_override(&LanguageOverride {
+            language: "typescript".to_string(),
+            command: None,
+            enabled: false,
+        })
+        .unwrap();
+    let err = registry
+        .call(
+            "diagnostics",
+            &json!({"path": "server.ts"}),
+            &ctx,
+            &ToolEgress {
+                policy: harness::tools::NetworkPolicy::Offline,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no language server"), "{err}");
+
+    // Unknown extensions have no language at all.
+    std::fs::write(repo.root.join("data.weird"), "?").unwrap();
+    let err = registry
+        .call(
+            "diagnostics",
+            &json!({"path": "data.weird"}),
+            &ctx,
+            &ToolEgress {
+                policy: harness::tools::NetworkPolicy::Offline,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no language server"), "{err}");
+
+    // Paths cannot escape the workspace.
+    let err = registry
+        .call(
+            "diagnostics",
+            &json!({"path": "../../etc/passwd"}),
+            &ctx,
+            &ToolEgress {
+                policy: harness::tools::NetworkPolicy::Offline,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("escapes the workspace") || err.contains("no such file"),
+        "{err}"
+    );
+}
+
+#[test]
+fn without_lsp_settings_the_tool_says_so() {
+    let repo = DisposableRepo::new("m38-nolsp");
+    std::fs::write(repo.root.join("app.rs"), "fn main() {}\n").unwrap();
+    let ctx = context_without_lsp(&repo);
+    let err = ToolRegistry::builtins()
+        .call(
+            "diagnostics",
+            &json!({"path": "app.rs"}),
+            &ctx,
+            &ToolEgress {
+                policy: harness::tools::NetworkPolicy::Offline,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no LSP settings"), "{err}");
+}
+
+#[test]
+fn the_agent_loop_sees_lsp_diagnostics_after_an_edit() {
+    let repo = DisposableRepo::new("m38-loop");
+    std::fs::create_dir_all(repo.root.join("src")).unwrap();
+    std::fs::write(
+        repo.root.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(repo.root.join("src/lib.rs"), "pub fn old() -> i32 { 1 }\n").unwrap();
+    let ws = Arc::new(harness::workspace::Workspace::new(repo.root.clone()));
+    ws.claim("src/lib.rs", "A").unwrap();
+    let controller = Arc::new(Controller::open(&Controller::scratch("m38-loop-ctl"), 1).unwrap());
+    let ctx = ToolContext {
+        root: repo.root.clone(),
+        workspace: ws,
+        card_id: "card-1".to_string(),
+        owner: "A".to_string(),
+        services: ToolServices {
+            lsp: Some(controller.lsp.clone()),
+            ..ToolServices::default()
+        },
+        board: Some(Arc::new(Board::open_in_memory().unwrap())),
+        journal: Some(Arc::new(Journal::open_in_memory().unwrap())),
+    };
+    let loop_ = AgentLoop::new(
+        InferenceRouter::new(vec![Box::new(ScriptedModel::new(vec![
+            ModelResponse::ToolCalls(vec![
+                ToolCall {
+                    id: "c1".to_string(),
+                    name: "attributed_edit".to_string(),
+                    arguments: json!({
+                        "path": "src/lib.rs",
+                        "old_string": "pub fn old() -> i32 { 1 }",
+                        "new_string": "pub fn old() -> i32 { \"not a number\" }"
+                    }),
+                },
+                ToolCall {
+                    id: "c2".to_string(),
+                    name: "diagnostics".to_string(),
+                    arguments: json!({"path": "src/lib.rs"}),
+                },
+            ]),
+            ModelResponse::Text("done".to_string()),
+        ]))]),
+        ToolRegistry::builtins(),
+    );
+    let steps = loop_
+        .run_with(
+            "change the return type",
+            ProjectPolicy::scripted(),
+            &ctx,
+            RunOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(steps.len(), 2);
+    let diagnostics = &steps[1].result.output;
+    assert!(diagnostics.contains("src/lib.rs"), "{}", diagnostics);
+    assert!(
+        diagnostics.contains("status: ok")
+            && diagnostics.contains("expected")
+            && diagnostics.contains("error [rustc]"),
+        "the edit introduced a type error the agent can see: {diagnostics}"
+    );
+    let _ = LspSettings::open_in_memory;
+}

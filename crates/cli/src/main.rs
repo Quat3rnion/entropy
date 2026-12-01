@@ -817,6 +817,7 @@ fn bugfix(dir: &PathBuf, adapter: &str, offline: bool) -> Result<(), String> {
             extensions: Some(controller.extensions.clone()),
             schedules: Some(controller.schedules.clone()),
             plugins: Some(controller.plugins.clone()),
+            lsp: Some(controller.lsp.clone()),
             agent: Some("cli-worker".to_string()),
             project: Some(card.project_id.clone()),
         },

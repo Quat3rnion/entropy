@@ -1120,6 +1120,23 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
+            ("GET", ["api", "lsp"]) => {
+                let rows = crate::lsp::installed_status(&self.controller.lsp);
+                let overrides = self.controller.lsp.overrides().unwrap_or_default();
+                ok(json!({"servers": rows, "overrides": overrides}))
+            }
+            ("PUT", ["api", "lsp", language]) => {
+                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                let value = crate::lsp::LanguageOverride {
+                    language: language.to_string(),
+                    command: payload["command"].as_str().map(str::to_string),
+                    enabled: payload["enabled"].as_bool().unwrap_or(true),
+                };
+                match self.controller.lsp.set_override(&value) {
+                    Ok(()) => ok(json!(value)),
+                    Err(err) => bad(&err),
+                }
+            }
             ("GET", ["api", "providers", "antigravity", "start"]) => {
                 let project_id = query_param(path, "project").unwrap_or_default();
                 let start = crate::antigravity::authorization_start(&project_id);

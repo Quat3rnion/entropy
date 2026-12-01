@@ -1,5 +1,5 @@
 # M2.5 dispatch and crash-recovery gate
 
 Ordering: high priority reserved first, tied cards ordered oldest first, blocked card waited on its dependency.
-TICK 1 reserved card-524af5b8-68b5-458d-a43f-e489b534f07a; TICK 2 after crash reserved nothing; TICK 3 after cancel reserved card-cd1d907d-d375-4281-9a07-e58578887c06.
+TICK 1 reserved card-18044d2b-5c78-478f-a621-a77efeed0c2d; TICK 2 after crash reserved nothing; TICK 3 after cancel reserved card-0632bc6d-86e9-429c-ad88-bdf3b6d2d12a.
 Attempts for the first claim: 1. Dispatch events: 2. The client disconnected before TICK 2; no duplicate run or side effect occurred.
