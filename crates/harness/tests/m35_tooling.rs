@@ -358,22 +358,22 @@ fn agent_loop_uses_the_new_tool_surface_end_to_end() {
     };
     let loop_ = AgentLoop::new(
         InferenceRouter::new(vec![Box::new(ScriptedModel::new(vec![
-            ModelResponse::ToolCalls(vec![
-                ToolCall {
-                    id: "c1".to_string(),
-                    name: "grep".to_string(),
-                    arguments: json!({"pattern": "fn stale", "mode": "files_with_matches"}),
-                },
-                ToolCall {
-                    id: "c2".to_string(),
-                    name: "attributed_edit".to_string(),
-                    arguments: json!({
-                        "path": "app.rs",
-                        "old_string": "pub fn stale() -> i32 { 1 }",
-                        "new_string": "pub fn fresh() -> i32 { 2 }"
-                    }),
-                },
-            ]),
+            // Turn 1: locate. Turn 2: edit using what turn 1 found. Dependent
+            // calls belong in separate turns; same-turn calls run in parallel.
+            ModelResponse::ToolCalls(vec![ToolCall {
+                id: "c1".to_string(),
+                name: "grep".to_string(),
+                arguments: json!({"pattern": "fn stale", "mode": "files_with_matches"}),
+            }]),
+            ModelResponse::ToolCalls(vec![ToolCall {
+                id: "c2".to_string(),
+                name: "attributed_edit".to_string(),
+                arguments: json!({
+                    "path": "app.rs",
+                    "old_string": "pub fn stale() -> i32 { 1 }",
+                    "new_string": "pub fn fresh() -> i32 { 2 }"
+                }),
+            }]),
             ModelResponse::Text("done".to_string()),
         ]))]),
         registry(),

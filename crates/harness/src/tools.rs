@@ -80,6 +80,7 @@ pub enum NetworkPolicy {
     Offline,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ToolEgress {
     pub policy: NetworkPolicy,
 }
@@ -1696,7 +1697,7 @@ fn glob_match(pattern: &str, value: &str) -> bool {
     pattern == value || value.ends_with(pattern)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ToolRegistry {
     known: HashMap<String, Builtin>,
 }

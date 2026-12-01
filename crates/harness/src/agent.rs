@@ -11,6 +11,7 @@ use crate::model_routing::{ModelRouteStore, ModelTarget};
 use crate::provider_config::{AuthStatus, ProviderKind, ProviderStore};
 use crate::sessions::{InjectionKind, SessionRegistry, SessionStatus};
 use crate::tool_permissions::{PermissionStore, ToolPermission};
+use crate::tools::ToolServices;
 use crate::tools::{ToolContext, ToolEgress, ToolRegistry, ToolResult};
 use crate::traces::{TraceEvent, TraceOutcome, TraceStore};
 use crate::usage::{UsageLedger, UsageRecord, UsageSample};
@@ -583,6 +584,82 @@ impl AgentLoop {
                     ModelResponse::ToolCalls(calls) => {
                         if calls.is_empty() {
                             return Ok(steps);
+                        }
+                        // Multiple independent calls run in parallel when
+                        // none is Ask-gated (approvals are interactive and
+                        // serialize naturally). Results keep call order.
+                        // Without a permission store, tools are ungated and
+                        // parallel is safe.
+                        let parallel = calls.len() > 1
+                            && calls.iter().all(|call| {
+                                options.permissions.is_none()
+                                    || options.permissions.and_then(|store| {
+                                        store.get(&agent_name).ok().map(|set| {
+                                            set.evaluate(&call.name) != ToolPermission::Ask
+                                        })
+                                    }) == Some(true)
+                            });
+                        eprintln!(
+                            "PARALLEL PATH taken={parallel} calls={} perms={:?}",
+                            calls.len(),
+                            options.permissions.map(|store| store.get(&agent_name).ok())
+                        );
+                        if parallel {
+                            let handles: Vec<_> = calls
+                                .iter()
+                                .cloned()
+                                .map(|call| {
+                                    // Threads get only Sync data: the registry
+                                    // is stateless and the context is rebuilt
+                                    // from the workspace root. Observability
+                                    // and effects stay in the parent, which
+                                    // records them after the join.
+                                    let registry = self.tools.clone();
+                                    let egress = egress.clone();
+                                    let root = ctx.root.clone();
+                                    let workspace = ctx.workspace.clone();
+                                    let card_id = ctx.card_id.clone();
+                                    let owner = ctx.owner.clone();
+                                    std::thread::spawn(move || -> Result<Step, AgentError> {
+                                        let thread_ctx = ToolContext {
+                                            root: root.clone(),
+                                            workspace: workspace.clone(),
+                                            card_id: card_id.clone(),
+                                            owner: owner.clone(),
+                                            services: ToolServices::default(),
+                                            board: None,
+                                            journal: None,
+                                        };
+                                        let result = registry
+                                            .call(&call.name, &call.arguments, &thread_ctx, &egress)
+                                            .map_err(|e| AgentError::Tool(e.to_string()))?;
+                                        Ok(Step {
+                                            tool: Some(call.name.clone()),
+                                            result,
+                                        })
+                                    })
+                                })
+                                .collect();
+                            for (call, handle) in calls.iter().zip(handles) {
+                                let step = handle.join().map_err(|_| {
+                                    AgentError::Tool("tool thread panicked".to_string())
+                                })??;
+                                messages.push(ModelMessage::ToolResult {
+                                    id: call.id.clone(),
+                                    output: step.result.output.clone(),
+                                });
+                                emit_trace(
+                                    options.traces,
+                                    &trace_id,
+                                    &attempt_id,
+                                    &agent_name,
+                                    "tool.completed",
+                                    &call.name,
+                                    None,
+                                );
+                                steps.push(step);
+                            }
+                            continue;
                         }
                         for call in calls {
                             if let Some(agent) = options.agent {

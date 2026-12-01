@@ -342,22 +342,21 @@ fn the_agent_loop_sees_lsp_diagnostics_after_an_edit() {
     };
     let loop_ = AgentLoop::new(
         InferenceRouter::new(vec![Box::new(ScriptedModel::new(vec![
-            ModelResponse::ToolCalls(vec![
-                ToolCall {
-                    id: "c1".to_string(),
-                    name: "attributed_edit".to_string(),
-                    arguments: json!({
-                        "path": "src/lib.rs",
-                        "old_string": "pub fn old() -> i32 { 1 }",
-                        "new_string": "pub fn old() -> i32 { \"not a number\" }"
-                    }),
-                },
-                ToolCall {
-                    id: "c2".to_string(),
-                    name: "diagnostics".to_string(),
-                    arguments: json!({"path": "src/lib.rs"}),
-                },
-            ]),
+            ModelResponse::ToolCalls(vec![ToolCall {
+                id: "c1".to_string(),
+                name: "attributed_edit".to_string(),
+                arguments: json!({
+                    "path": "src/lib.rs",
+                    "old_string": "pub fn old() -> i32 { 1 }",
+                    "new_string": "pub fn old() -> i32 { \"not a number\" }"
+                }),
+            }]),
+            // Diagnostics depend on the edit, so they belong to the next turn.
+            ModelResponse::ToolCalls(vec![ToolCall {
+                id: "c2".to_string(),
+                name: "diagnostics".to_string(),
+                arguments: json!({"path": "src/lib.rs"}),
+            }]),
             ModelResponse::Text("done".to_string()),
         ]))]),
         ToolRegistry::builtins(),

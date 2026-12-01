@@ -1,0 +1,56 @@
+warning: unused variable: `name`
+   --> crates/harness/src/controller.rs:996:22
+    |
+996 |         let apply = |name: &str, conn: &rusqlite::Connection, table: &str, column: &str| -> u64 {
+    |                      ^^^^ help: if this is intentional, prefix it with an underscore: `_name`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `options`
+   --> crates/harness/src/web_search.rs:391:5
+    |
+391 |     options: &Value,
+    |     ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_options`
+
+warning: `harness` (lib) generated 2 warnings (run `cargo fix --lib -p harness` to apply 2 suggestions)
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+warning: unused import: `std::path::PathBuf`
+  --> crates/harness/tests/m44_parallel_tools.rs:13:5
+   |
+13 | use std::path::PathBuf;
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `Mutex`
+  --> crates/harness/tests/m44_parallel_tools.rs:14:22
+   |
+14 | use std::sync::{Arc, Mutex};
+   |                      ^^^^^
+
+warning: hiding a lifetime that's elided elsewhere is confusing
+  --> crates/harness/tests/m44_parallel_tools.rs:17:18
+   |
+17 | fn context(repo: &DisposableRepo) -> ToolContext {
+   |                  ^^^^^^^^^^^^^^^     ^^^^^^^^^^^ the same lifetime is hidden here
+   |                  |
+   |                  the lifetime is elided here
+   |
+   = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+   = note: `#[warn(mismatched_lifetime_syntaxes)]` on by default
+help: use `'_` for type paths
+   |
+17 | fn context(repo: &DisposableRepo) -> ToolContext<'_> {
+   |                                                 ++++
+
+warning: `harness` (test "m44_parallel_tools") generated 3 warnings (run `cargo fix --test "m44_parallel_tools" -p harness` to apply 3 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.22s
+     Running tests/m44_parallel_tools.rs (/arboretum/entropy-plugin-target/debug/deps/m44_parallel_tools-f994fc8e31927f0f)
+
+running 3 tests
+test parallel_edits_to_different_files_both_apply ... ok
+test ask_gated_calls_stay_serial ... ok
+test independent_tool_calls_run_concurrently_and_keep_order ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.55s
+
