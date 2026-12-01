@@ -109,3 +109,16 @@ Language servers (M7.19). Control Center, Controller group, **Language servers**
 - **Disabled** comes from the override list, because a disabled language also reads as not installed in the server list.
 - **Writes:** Enable/Disable and the command override both send `PUT /api/lsp/:language` with both fields. A toggle keeps the saved command, and an emptied command field is sent as `null`, which clears the override; the controller would store an empty string as a command that never resolves. Helpers are `lspRows`, `lspPayload` and `lspCommandProblem` in `lib/settings.js`.
 - Evidence: `docs/evidence/M7.19-lsp-settings.md`.
+
+Provider capabilities and Google sign-in (M7.20).
+- **Capabilities** (`ProviderCapabilities.svelte`, `lib/capabilities.js`): each Gemini or OpenAI-compatible provider card has checkboxes for the capabilities its protocol supports. Gemini supports web search, image generation and image editing. OpenAI-compatible supports image generation and image editing. Anthropic supports none, so its card has no section.
+- **Markers:** the checkboxes are the literal `capability:<key>` markers in the provider's `models` list. Save PUTs the whole record with the stored auth handed back. The markers are never shown or offered as models (provider cards, the model Combo, model routes).
+- **Credential grant:** a warning note says that a capability is a credential grant. The effect line says which tools agents can call, or why they cannot yet.
+- **Refresh drops the markers:** the controller's model refresh replaces the list, so the page puts the markings back with one PUT and says so.
+- **Edit keeps more now:** editing a provider keeps its models, a Gemini protocol and a Google sign-in. `keepAuth` handles `antigravity`.
+- **Sign in with Google (Antigravity)** (`AntigravitySignIn.svelte`):
+  - The page gets the Google URL from the controller, then opens it in a new tab (with a fallback link). It refuses a non-Google address.
+  - You paste the `localhost:51121/oauth-callback` address; only `code` and `state` are read.
+  - The exchange always sends `name`, `endpoint` and `model`, so the controller creates the Gemini provider and keeps the refresh pair encrypted.
+  - A legacy answer that carries a refresh pair is discarded, with a warning.
+- Evidence: `docs/evidence/M7.20-capabilities.md`.

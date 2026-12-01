@@ -925,5 +925,12 @@ dialog.dialog::backdrop { background: rgba(8, 5, 14, 0.6); }
 .lsp-install { user-select: all; }
 .lsp-acts { display: flex; flex-wrap: wrap; align-items: end; gap: var(--s-2); min-width: 0; }
 .lsp-cmd { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s-2); align-items: end; flex: 1 1 220px; min-width: 0; }
-.lsp-cmd input { min-height: var(--ctl-sm); }
+/* The Save button sits beside a field, so it takes the field height (M7.14 companion rule); the toggle in the same row matches it. */
+.lsp-acts .btn { min-height: var(--ctl); }
 .lsp-table th[scope='row'] { white-space: nowrap; }
+
+/* Provider capabilities (M7.20): a fieldset inside the provider card. The grant warning is warning-toned, not an error. */
+.caps { margin-top: var(--s-2); padding-top: var(--s-2); border-top: 1px solid var(--line-soft); }
+.caps > legend { padding: 0; font-size: var(--fs-sm); font-weight: 600; color: var(--text); }
+.caps-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-1); }
+.caps-list .check { align-items: baseline; flex-wrap: wrap; column-gap: var(--s-2); }

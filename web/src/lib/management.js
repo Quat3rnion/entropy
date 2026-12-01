@@ -50,9 +50,10 @@ export function providerPayload(f) {
 }
 
 // An auth object that PUT may send: references and the encrypted blob the controller handed out. Never a plaintext value.
-export const keepAuth = a => (a?.type === 'inline' && a.secret ? {type: 'inline', secret: a.secret} : a?.type === 'env' ? {type: 'env', var: a.var} : a?.type === 'file' ? {type: 'file', path: a.path} : {type: 'none'});
+// Antigravity (Google sign-in) holds an encrypted refresh pair; it goes back exactly as read, or the PUT would drop the sign-in.
+export const keepAuth = a => (a?.type === 'inline' && a.secret ? {type: 'inline', secret: a.secret} : a?.type === 'antigravity' && a.refresh_pair ? {type: 'antigravity', refresh_pair: a.refresh_pair} : a?.type === 'env' ? {type: 'env', var: a.var} : a?.type === 'file' ? {type: 'file', path: a.path} : {type: 'none'});
 
-export const authRef = auth => (!auth || auth.type === 'none' ? 'none' : auth.type === 'env' ? `env ${auth.var}` : auth.type === 'file' ? `file ${auth.path}` : auth.type === 'inline' ? 'key stored encrypted on the controller (never shown)' : 'unknown');
+export const authRef = auth => (!auth || auth.type === 'none' ? 'none' : auth.type === 'env' ? `env ${auth.var}` : auth.type === 'file' ? `file ${auth.path}` : auth.type === 'inline' ? 'key stored encrypted on the controller (never shown)' : auth.type === 'antigravity' ? 'Google sign-in (Antigravity), stored encrypted on the controller (never shown)' : 'unknown');
 
 export const keyProblem = text => {
   const s = String(text ?? '');

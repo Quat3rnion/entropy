@@ -28,7 +28,10 @@
   <div class="toolbar"><Tabs {tabs} bind:value={tab} label="GitLab views" idPrefix="gl" /></div>
   <div id="gl-panel" role="tabpanel" aria-labelledby="gl-{tab}">
     {#if tab === 'links'}<ForgeLinksTab project={ui.project} />
-    {:else if !settings}<p class="hint">{err ? 'The settings could not be read, so the lists are not loaded.' : 'Reading the GitLab settings...'}</p>
+    {:else if !settings && err && !/\(404\)/.test(err)}<div class="note bad" role="alert" data-gl-lists-error><b>The lists are not loaded.</b> They need the GitLab settings, and reading them failed: {err}
+        <div class="cluster" style="margin-top:var(--s-2)"><button class="btn small" onclick={load} data-gl-retry>Retry</button></div></div>
+    {:else if !settings && err}<p class="note warn" role="status" data-gl-lists-error>The lists are not available: this controller has no GitLab endpoint.</p>
+    {:else if !settings}<p class="hint">Reading the GitLab settings...</p>
     {:else if !v.gitlab}<div class="empty left" data-choose-project><h3>Choose the GitLab project first</h3><p>{tab === 'issues' ? 'Issues' : 'Merge requests'} are listed for the GitLab project saved in the settings above. Save a working token variable, then choose the project.</p></div>
     {:else}{#key `${tab}|${v.gitlab}`}<ForgeItems kind={tab === 'issues' ? 'issue' : 'merge_request'} project={ui.project} gitlab={v.gitlab} />{/key}{/if}
   </div>

@@ -1,0 +1,39 @@
+<script>
+  // Capabilities of one provider: the "capability:<key>" markers in its models list (PUT /api/providers/:id with the whole record).
+  // A marking is a credential grant: any agent may then call the capability tool, and the call runs with THIS provider's credential.
+  import {ui, submit} from '../lib/store.svelte.js';
+  import {put, enc} from '../lib/api.js';
+  import {supportedCaps, markedKeys, capabilityPayload, sameKeys, capabilityEffect, CAPABILITIES, capProtocol} from '../lib/capabilities.js';
+  import {protocolLabel} from '../lib/routing.js';
+  let {provider, auth = null, onsaved} = $props();
+  const uid = Math.random().toString(36).slice(2, 7);
+  const supported = $derived(supportedCaps(provider));
+  const saved = $derived(markedKeys(provider.models));
+  let keys = $state([]), err = $state(''), forId = '', forSaved = '';
+  $effect(() => { const s = saved.join(','); if (provider.id !== forId || s !== forSaved) { forId = provider.id; forSaved = s; keys = [...saved]; err = ''; } });
+  const dirty = $derived(!sameKeys(keys, saved));
+  const effect = $derived(capabilityEffect(provider, saved, auth));
+  const unsupported = $derived(CAPABILITIES.filter(c => !supported.some(s => s.key === c.key)));
+  const toggle = k => { keys = keys.includes(k) ? keys.filter(x => x !== k) : [...keys, k]; };
+  async function save() {
+    err = '';
+    const ok = await submit(async () => { const r = await put(`/providers/${enc(provider.id)}`, capabilityPayload(provider, keys)); await onsaved?.(); return r; }, `Capabilities of ${provider.name} saved.`, provider.name);
+    if (!ok) err = ui.failure;
+  }
+</script>
+
+<fieldset class="field caps" data-caps={provider.id}>
+  <legend>Capabilities for agents</legend>
+  <p class="note warn slim" role="note" data-caps-grant><b>A capability is a credential grant.</b> Once marked, any agent can call the tool, and the call runs against this provider's endpoint with its credential.</p>
+  <div class="caps-list" role="group" aria-labelledby="cl-{uid}"><span class="sr" id="cl-{uid}">Capabilities of {provider.name}</span>
+    {#each supported as c (c.key)}
+      <label class="check" data-cap={c.key}><input type="checkbox" checked={keys.includes(c.key)} onchange={() => toggle(c.key)} disabled={ui.busy}> {c.label} <span class="faint xs">{c.what}; tool <code>{c.tool}</code></span></label>
+    {/each}
+  </div>
+  {#if unsupported.length}<p class="hint xs" data-caps-unsupported>{protocolLabel(capProtocol(provider))} providers cannot do {unsupported.map(c => c.label.toLowerCase()).join(' or ')}, so {unsupported.length === 1 ? 'it is' : 'they are'} not offered.</p>{/if}
+  <p class="xs" data-caps-effect>{#if !effect.tools.length}No capability is marked: agents cannot use this provider for search or images.
+    {:else if effect.live}Agents can call {#each effect.tools as t, i (t)}<code>{t}</code>{i < effect.tools.length - 1 ? ', ' : ''}{/each} with this provider now.
+    {:else}Marked for {#each effect.tools as t, i (t)}<code>{t}</code>{i < effect.tools.length - 1 ? ', ' : ''}{/each}, but agents cannot use it yet: {effect.blockers.join(', ')}.{/if}</p>
+  <div class="cluster"><button type="button" class="btn small" disabled={ui.busy || !dirty} onclick={save} data-caps-save>Save capabilities</button>{#if dirty}<span class="faint xs">Unsaved changes</span>{/if}</div>
+  {#if err}<p class="note bad" role="alert" data-caps-error>{err}</p>{/if}
+</fieldset>

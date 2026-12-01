@@ -396,6 +396,18 @@ must read what will change first.
     controller message (`api()` throws `path: error (status)`).
   - A 404 from an older controller is a status note.
   - A partial result keeps what loaded (`readAll`).
+- **Prerequisites are actionable.** When a view needs data from another
+  surface to work (a token, an enrolled directory, a provider, an installed
+  server), it says what is missing and renders an actionable link to that
+  surface. Examples: the Git view's "Open Project location" button
+  (`goTo('settings:location')`), the GitLab lists' Retry, and the Language
+  servers empty state with its install command. A bare "unavailable" hint is
+  not enough. A failed read that blocks a section is a `.note.bad` with
+  `role="alert"` and a Retry button; a missing endpoint (HTTP 404) stays a
+  `.note.warn` status note.
+- **Credential grants are warnings.** A setting that lets agents use a
+  credential (a provider capability, a plugin capability, a trusted MCP
+  server) carries a `.note.warn` that says so, near the control.
 - **No fake data.** Never invent rows, counts or defaults the controller did
   not send. A missing check renders `not_run` (`.state.not_run`), never
   passed. Unknown is shown as unknown.

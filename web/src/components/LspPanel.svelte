@@ -33,7 +33,7 @@
       <p class="hint xs" data-lsp-host>The controller looks each server up on its own host (its PATH, or the path you set). It never runs an install command: install a server on the controller host yourself, then press Refresh.</p>
       {#if err}<p class="note {missing ? 'warn' : 'bad'}" role={missing ? 'status' : 'alert'} data-lsp-error>{missing ? 'This controller has no language server endpoint (HTTP 404). ' : 'The language servers could not be read. '}{err}</p>
       {:else if !data}<p class="hint">Reading language servers...</p>
-      {:else if !rows.length}<p class="hint" data-lsp-empty>The controller lists no language.</p>
+      {:else if !rows.length}<div class="empty left" data-lsp-empty><h3>No language servers are configured for this controller</h3><p>The controller declares no language. Install a server on the controller host, for example <code>rustup component add rust-analyzer</code>, update the controller if it is older than language server support, then press Refresh.</p></div>
       {:else}
         <div class="table-wrap free">
           <table class="data lsp-table">

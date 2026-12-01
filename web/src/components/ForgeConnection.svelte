@@ -60,7 +60,8 @@
     <span class="cluster"><span class="badge" data-tone={conn.tone} data-conn-state><span class="shape" aria-hidden="true"></span>{conn.label}</span>
       <button class="btn small" disabled={testing || !settings} onclick={test} data-test-connection>{testing ? 'Testing...' : 'Test connection'}</button></span></header>
   <div class="body">
-    {#if error}<p class="note {missing ? 'warn' : 'bad'}" role={missing ? 'status' : 'alert'} data-settings-error>{missing ? 'This controller has no GitLab endpoint (HTTP 404). ' : 'The GitLab settings could not be read. '}{error}</p>
+    {#if error}<div class="note {missing ? 'warn' : 'bad'}" role={missing ? 'status' : 'alert'} data-settings-error>{missing ? 'This controller has no GitLab endpoint (HTTP 404). ' : 'The GitLab settings could not be read. '}{error}
+      {#if !missing}<div class="cluster" style="margin-top:var(--s-2)"><button class="btn small" onclick={() => onsaved?.()} data-settings-retry>Retry</button></div>{/if}</div>
     {:else if !settings}<p class="hint">Reading the GitLab settings...</p>
     {:else}
       {#if who?.error}<p class="note bad" role="alert" data-whoami-error><b>Test failed.</b> {who.error}</p>

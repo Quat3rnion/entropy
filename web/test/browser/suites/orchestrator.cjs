@@ -154,8 +154,8 @@ const SUITE = suite('orchestrator', [
     await pick(t, 'Start from a preset (optional)', /Azure/); assert.match(await form.innerText(), /placeholder in angle brackets/); assert.ok(await go.isDisabled(), 'Create enabled with a placeholder URL'); await form.getByLabel(/^Endpoint/).fill('https://acme.openai.azure.com/openai/v1'); assert.ok(!(await go.isDisabled()));
     await pick(t, 'Start from a preset (optional)', /Gemini CLI/); const note = form.locator('.note.warn'); assert.match(await note.innerText(), /signs in with OAuth[\s\S]*cannot run an OAuth login/); assert.equal(await form.getByRole('button', {name: /sign in|log in|login|authorize|connect/i}).count(), 0);
   }},
-  {name: 'presets: OAuth presets are listed as reference information only, with no sign-in button', allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    fakeProviders(t, PV); await cc(t, 'Providers'); const sec = t.page.locator('section[aria-labelledby=po-h]'); assert.match(await sec.innerText(), /does not start an OAuth login/); await sec.locator('summary').click(); await sec.locator('[data-oauth]').first().waitFor();
+  {name: 'presets: OAuth presets are listed as reference information only, with no sign-in button inside the list (Google sign-in is its own panel)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    fakeProviders(t, PV); await cc(t, 'Providers'); const sec = t.page.locator('section[aria-labelledby=po-h]'); assert.match(await sec.innerText(), /runs one OAuth sign-in today: Google \(Antigravity\), above[\s\S]*listed only/); await sec.locator('summary').click(); await sec.locator('[data-oauth]').first().waitFor();
     assert.deepEqual(await sec.locator('[data-oauth]').evaluateAll(es => es.map(e => e.dataset.oauth)), ['gemini-cli', 'codex']); assert.match(await sec.locator('[data-oauth=codex]').innerText(), /OAuth device code[\s\S]*Device[\s\S]*auth\.example\/d[\s\S]*openid/);
     assert.equal(await sec.locator('button').filter({hasNotText: /Show the OAuth presets/}).count(), 0, 'a control in the OAuth reference'); assert.equal(await sec.getByRole('link').count(), 0); await t.shot('or-oauth.png');
   }},

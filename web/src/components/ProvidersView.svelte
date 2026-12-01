@@ -4,6 +4,9 @@
   import {onMount} from 'svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import Combo from './Combo.svelte';
+  import ProviderCapabilities from './ProviderCapabilities.svelte';
+  import AntigravitySignIn from './AntigravitySignIn.svelte';
+  import {hasCapabilities, discoveredModels, markersLost, markedKeys, capabilityPayload} from '../lib/capabilities.js';
   import {ui, submit} from '../lib/store.svelte.js';
   import {api, post, put, del, enc} from '../lib/api.js';
   import {redactText, shortId} from '../lib/format.js';
@@ -46,7 +49,10 @@
   });
   const invalid = $derived(Object.values(problems).find(Boolean) ?? '');
   const missing = $derived(err && /\(404\)/.test(err));
-  const stored = $derived(current?.auth?.type === 'inline');
+  const stored = $derived(current?.auth?.type === 'inline' || current?.auth?.type === 'antigravity');
+  const google = $derived(current?.auth?.type === 'antigravity');
+  // A Gemini provider (made by the Google sign-in) keeps its protocol on edit; the create form offers only the two protocols POST accepts.
+  const protocols = $derived(f.protocol === 'gemini' ? [...PROTOCOLS, 'gemini'] : PROTOCOLS);
 
   function choose(id) {
     presetId = id; const p = (presets ?? []).find(x => x.id === id); if (!p) return;
@@ -55,7 +61,7 @@
   function edit(p) {
     editing = p.id; shown = true; presetId = '';
     manualModel = false;
-    f = {name: p.name, kind: p.kind, protocol: protocolOf(p), model: p.model, endpoint: p.endpoint ?? '', auth: p.auth?.type === 'inline' ? 'keep' : p.auth?.type ?? 'none', apiKey: '', envVar: p.auth?.var ?? '', filePath: p.auth?.path ?? ''};
+    f = {name: p.name, kind: p.kind, protocol: protocolOf(p), model: p.model, endpoint: p.endpoint ?? '', auth: p.auth?.type === 'inline' || p.auth?.type === 'antigravity' ? 'keep' : p.auth?.type ?? 'none', apiKey: '', envVar: p.auth?.var ?? '', filePath: p.auth?.path ?? ''};
   }
   function reset() { editing = ''; f = blank(); presetId = ''; shown = false; }
 
@@ -71,16 +77,24 @@
       await del(`/providers/${enc(editing)}`);
       msg = 'Key replaced. A new provider record holds it and the old record was removed, so the id changed.' + found(made);
     } else {
-      await put(`/providers/${enc(editing)}`, {...body, auth: f.auth === 'keep' ? keepAuth(current?.auth) : body.auth, id: editing, enabled: current?.enabled ?? true});
+      await put(`/providers/${enc(editing)}`, {...body, auth: f.auth === 'keep' ? keepAuth(current?.auth) : body.auth, id: editing, enabled: current?.enabled ?? true, models: current?.models ?? []});
       msg = 'Provider updated.';
     }
     reset(); await load(); return msg;
   }, m => m, f.name.trim());
   const toggle = p => submit(async () => { await put(`/providers/${enc(p.id)}`, {...p, auth: keepAuth(p.auth), enabled: !p.enabled}); await load(); }, p.enabled ? 'Provider disabled.' : 'Provider enabled.', p.name);
   const remove = p => submit(async () => { await del(`/providers/${enc(p.id)}`); if (editing === p.id) reset(); delete tests[p.id]; await load(); }, 'Provider removed.', p.name);
+  // The controller's refresh REPLACES the models list with what the endpoint reports, which drops the capability markers. When that
+  // happens the page puts the markings back with one PUT and says so; if that PUT fails, the loss is shown, not hidden.
   async function refreshModels(p) {
     refreshes[p.id] = {loading: true};
-    try { const r = await post(`/providers/${enc(p.id)}/models/refresh`, {}); refreshes[p.id] = {result: r}; await load(); }
+    try {
+      const r = await post(`/providers/${enc(p.id)}/models/refresh`, {}); await load();
+      const after = (list ?? []).find(x => x.id === p.id), lost = after ? markersLost(p, after) : [];
+      let restored = null, restoreErr = '';
+      if (after && lost.length) { try { await put(`/providers/${enc(p.id)}`, capabilityPayload(after, markedKeys(p.models))); restored = lost; await load(); } catch (e) { restoreErr = e.message; } }
+      refreshes[p.id] = {result: r, restored, lost: restoreErr ? lost : null, restoreErr};
+    }
     catch (e) { refreshes[p.id] = {error: e.message}; }
   }
   async function test(p) {
@@ -107,7 +121,7 @@
       {:else}
         <ul class="plain stack tight" aria-label="Providers">
           {#each list as p (p.id)}
-            {@const a = auth[p.id]}{@const info = a?.status ? authInfo(a.status) : null}{@const t = tests[p.id]}
+            {@const a = auth[p.id]}{@const dm = discoveredModels(p.models)}{@const info = a?.status ? authInfo(a.status) : null}{@const t = tests[p.id]}
             <li class="item-card" data-provider={p.id}>
               <div class="between"><b>{p.name}</b>
                 <span class="badges">
@@ -117,7 +131,7 @@
                 </span></div>
               <dl class="kv small-kv">
                 <dt>Model</dt><dd><code>{p.model}</code></dd>
-                <dt>Models</dt><dd data-models-line>{#if p.models?.length}<details class="disclosure inline"><summary>{p.models.length} discovered</summary><ul class="plain mem-models" aria-label="Discovered models of {p.name}">{#each p.models.slice(0, 80) as m (m)}<li><code>{m}</code></li>{/each}</ul>{#if p.models.length > 80}<p class="hint xs">{p.models.length - 80} more not listed.</p>{/if}</details>{:else if 'models' in p}<span class="muted">none discovered yet</span>{:else}<span class="muted">not reported by this controller</span>{/if}</dd>
+                <dt>Models</dt><dd data-models-line>{#if dm.length}<details class="disclosure inline"><summary>{dm.length} discovered</summary><ul class="plain mem-models" aria-label="Discovered models of {p.name}">{#each dm.slice(0, 80) as m (m)}<li><code>{m}</code></li>{/each}</ul>{#if p.models.length > 80}<p class="hint xs">{p.models.length - 80} more not listed.</p>{/if}</details>{:else if 'models' in p}<span class="muted">none discovered yet</span>{:else}<span class="muted">not reported by this controller</span>{/if}</dd>
                 <dt>Protocol</dt><dd><code data-protocol>{protocolOf(p)}</code>{#if !p.protocol} <span class="faint">not reported by the controller, so openai applies</span>{/if}</dd>
                 <dt>Endpoint</dt><dd>{#if p.endpoint}<code class="wrap-any">{redactText(p.endpoint)}</code>{:else}<span class="muted">none (local provider)</span>{/if}</dd>
                 <dt>Credential</dt><dd><code class="wrap-any" data-ref>{authRef(p.auth)}</code>{#if p.auth?.type === 'env' || p.auth?.type === 'file'} <span class="faint">on the controller host</span>{/if}</dd>
@@ -143,12 +157,17 @@
               {#if refreshes[p.id]?.error}<p class="note bad" role="alert" data-refresh-error>Refreshing the models failed: {refreshes[p.id].error}</p>
               {:else if refreshes[p.id]?.result}{@const r = refreshes[p.id].result}
                 <p class="note {r.ok ? 'ok' : 'bad'}" role="status" data-refresh={p.id}><b>Model refresh:</b> {r.status ? `HTTP ${r.status}` : 'no HTTP response'}, {r.ok ? 'ok' : 'failed'}. {modelList(r).length} {modelList(r).length === 1 ? 'model' : 'models'} found.{#if r.error} <span data-refresh-controller-error>{redactText(r.error)}</span>{/if}</p>{/if}
+              {#if refreshes[p.id]?.restored}<p class="note warn slim" role="status" data-caps-restored>The refresh replaced the model list and dropped the capability markings ({refreshes[p.id].restored.join(', ')}). They were put back.</p>
+              {:else if refreshes[p.id]?.lost}<p class="note bad" role="alert" data-caps-lost>The refresh dropped the capability markings ({refreshes[p.id].lost.join(', ')}) and putting them back failed: {refreshes[p.id].restoreErr}. Mark them again below.</p>{/if}
+              {#if hasCapabilities(p)}<ProviderCapabilities provider={p} auth={a?.status ?? null} onsaved={load} />{/if}
             </li>
           {/each}
         </ul>
       {/if}
     </div>
   </section>
+
+  <AntigravitySignIn onCreated={load} />
 
   {#if shown}
     <section class="panel" id="pv-form" aria-labelledby="pf-h">
@@ -176,13 +195,13 @@
             <button type="button" aria-pressed={f.kind === 'local'} onclick={() => (f.kind = 'local')}>Local</button></div></div>
         <div class="field"><span id="pp-{uid}">Protocol</span>
           <div class="seg" role="group" aria-labelledby="pp-{uid}">
-            {#each PROTOCOLS as pr (pr)}<button type="button" aria-pressed={f.protocol === pr} onclick={() => (f.protocol = pr)}>{protocolLabel(pr)}</button>{/each}</div></div>
+            {#each protocols as pr (pr)}<button type="button" aria-pressed={f.protocol === pr} onclick={() => (f.protocol = pr)}>{protocolLabel(pr)}</button>{/each}</div></div>
         <p class="hint xs">How the controller talks to the endpoint. A preset sets it from its kind (an unlisted kind is OpenAI-compatible unless its address names anthropic). Change it here if the endpoint speaks the other protocol.</p>
-        {#if editing && current?.models?.length && !manualModel}
-          <Combo label="Model (discovered from the endpoint)" bind:value={f.model} options={current.models.map(m => ({value: m, label: m}))} fallback={f.model ? `${f.model} (set on this record, not in the discovered list)` : ''} empty="No models were discovered." placeholder="Search models" />
+        {#if editing && discoveredModels(current?.models).length && !manualModel}
+          <Combo label="Model (discovered from the endpoint)" bind:value={f.model} options={discoveredModels(current.models).map(m => ({value: m, label: m}))} fallback={f.model ? `${f.model} (set on this record, not in the discovered list)` : ''} empty="No models were discovered." placeholder="Search models" />
           <div class="cluster"><button type="button" class="btn small" onclick={() => (manualModel = true)}>Type a model name instead</button>
             <button type="button" class="btn small" disabled={refreshes[editing]?.loading} onclick={() => current && refreshModels(current)}>{refreshes[editing]?.loading ? 'Refreshing...' : 'Refresh models'}</button>
-            <span class="faint xs">{current.models.length} discovered</span></div>
+            <span class="faint xs">{discoveredModels(current.models).length} discovered</span></div>
         {:else}
           <label class="field"><span>Model</span><input bind:value={f.model} required autocomplete="off" spellcheck="false" placeholder="model name"></label>
           {#if editing}<div class="cluster">{#if current?.models?.length}<button type="button" class="btn small" onclick={() => (manualModel = false)}>Choose from the discovered models</button>{/if}
@@ -195,17 +214,17 @@
 
         <div class="field"><span id="pa-{uid}">Credential</span>
           <div class="seg scroll" role="group" aria-labelledby="pa-{uid}">
-            {#if stored}<button type="button" aria-pressed={f.auth === 'keep'} onclick={() => (f.auth = 'keep')}>Keep stored key</button>{/if}
-            <button type="button" aria-pressed={f.auth === 'inline'} onclick={() => (f.auth = 'inline')}>{stored ? 'Replace key' : 'API key'}</button>
+            {#if stored}<button type="button" aria-pressed={f.auth === 'keep'} onclick={() => (f.auth = 'keep')}>{google ? 'Keep Google sign-in' : 'Keep stored key'}</button>{/if}
+            {#if !google}<button type="button" aria-pressed={f.auth === 'inline'} onclick={() => (f.auth = 'inline')}>{stored ? 'Replace key' : 'API key'}</button>
             <button type="button" aria-pressed={f.auth === 'env'} onclick={() => (f.auth = 'env')}>Environment variable</button>
             <button type="button" aria-pressed={f.auth === 'file'} onclick={() => (f.auth = 'file')}>File</button>
-            <button type="button" aria-pressed={f.auth === 'none'} onclick={() => (f.auth = 'none')}>None</button></div></div>
+            <button type="button" aria-pressed={f.auth === 'none'} onclick={() => (f.auth = 'none')}>None</button>{/if}</div></div>
         {#if f.auth === 'inline'}
           <label class="field"><span>API key (sent once, stored encrypted, never shown again)</span>
             <input type="password" bind:value={f.apiKey} autocomplete="new-password" spellcheck="false" aria-invalid={f.apiKey && problems.ref ? 'true' : undefined} aria-describedby="pr-{uid}"></label>
           <p class="hint" id="pr-{uid}" class:bad-t={f.apiKey && problems.ref}>{(f.apiKey && problems.ref) || (stored ? 'The stored key cannot be changed in place. The controller replaces it by creating the provider again, so its id changes.' : 'The controller encrypts the key with AES-256-GCM. This page never receives it back.')}</p>
         {:else if f.auth === 'keep'}
-          <p class="hint" data-kept>A key is stored encrypted on the controller. It cannot be shown or read back. Choose Replace key to change it.</p>
+          <p class="hint" data-kept>{google ? 'The Google sign-in is stored encrypted on the controller and cannot be read back. To change the account, sign in with Google again: that creates a new provider.' : 'A key is stored encrypted on the controller. It cannot be shown or read back. Choose Replace key to change it.'}</p>
         {:else if f.auth === 'env'}
           <label class="field"><span>Environment variable NAME on the controller host</span>
             <input bind:value={f.envVar} autocomplete="off" spellcheck="false" placeholder="MY_PROVIDER_KEY" aria-invalid={f.envVar && problems.ref ? 'true' : undefined} aria-describedby="pr-{uid}"></label>
@@ -226,7 +245,7 @@
   <section class="panel" aria-labelledby="po-h">
     <header><h2 id="po-h">OAuth presets (reference only)</h2></header>
     <div class="body">
-      <p class="hint">Some catalog entries sign in with OAuth. This page does not start an OAuth login, because the controller has no endpoint that runs the flow, so there is no sign-in button. The entries are listed so you can see what each one needs.</p>
+      <p class="hint">Some catalog entries sign in with OAuth. The controller runs one OAuth sign-in today: Google (Antigravity), above. For the others it has no sign-in endpoint, so they are listed only so you can see what each one needs.</p>
       <details class="disclosure" ontoggle={e => (oauthOpen = e.currentTarget.open)}>
         <summary>Show the OAuth presets {#if oauth}<span class="count">{oauth.length}</span>{/if}</summary>
         <div class="dbody">
