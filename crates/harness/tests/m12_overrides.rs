@@ -35,6 +35,8 @@ fn overrides_pin_model_narrow_tools_and_reject_widening() {
             skills: vec!["review".to_string()],
             tool_allow: Some(vec!["read".to_string()]),
             credential_scope: Some("publisher-narrow".to_string()),
+            worktree: false,
+            base_branch: None,
             revision: 0,
         };
         let saved = store.set(&proposed, 0, &baseline).unwrap();

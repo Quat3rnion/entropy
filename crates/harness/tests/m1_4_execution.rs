@@ -78,7 +78,7 @@ fn exclusive_window_uses_the_same_confinement() {
 #[test]
 fn card_worktree_is_created_from_the_same_revision_and_removed() {
     let repo = DisposableRepo::new("m1-4-worktree");
-    let guard = WorktreeGuard::create(&repo.root, "demo", "card-1").unwrap();
+    let guard = WorktreeGuard::create(&repo.root, "demo", "card-1", None).unwrap();
     assert!(guard.root.join("app.rs").exists());
     let head = std::process::Command::new("git")
         .args(["rev-parse", "HEAD"])

@@ -93,11 +93,11 @@ pub struct Timeline {
     pub branch: String,
 }
 
-/// Parse `--pretty=format:%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%D%x1f%s%x1e`
+/// Parse `--pretty=tformat:...%s%x00`: NUL-terminated records, unit-separated fields.
 /// output. Unit-separator fields, record-separator rows.
 fn parse_log(raw: &str) -> Vec<(Vec<String>, String)> {
     let mut rows = Vec::new();
-    for record in raw.split('\x1e') {
+    for record in raw.split('\0') {
         let record = record.trim_start_matches('\n');
         if record.trim().is_empty() {
             continue;
@@ -143,7 +143,7 @@ fn parse_refs(field: &str) -> Vec<CommitRef> {
 }
 
 fn numstat(directory: &Path, sha: &str) -> (u64, u64, u64) {
-    let out = match run(directory, &["show", "--numstat", "--format=", "--", sha]) {
+    let out = match run(directory, &["show", "--numstat", "--format=", sha]) {
         Ok(text) => text,
         Err(_) => return (0, 0, 0),
     };
@@ -174,28 +174,60 @@ pub fn timeline(
     since: Option<&str>,
 ) -> Result<Timeline, GitViewError> {
     let limit = limit.clamp(1, 200);
-    let range = match since.filter(|value| !value.trim().is_empty()) {
-        Some(since) => format!("{since}.."),
-        None => String::new(),
-    };
-    let mut args = vec![
+    let mut args: Vec<&str> = vec![
         "log",
-        &range,
-        "--pretty=format:%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%D%x1f%s",
+        "--pretty=tformat:%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%D%x1f%s%x00",
         "--date=iso-strict",
         "--decorate=short",
     ];
-    let fp = if first_parent {
-        "--first-parent"
-    } else {
-        "--all"
-    };
-    args.push(fp);
+    if !first_parent {
+        args.push("--all");
+    }
     if let Some(branch) = branch.filter(|value| !value.trim().is_empty()) {
         args.push(branch);
     }
-    args.push("-n");
+    // Stable topological order makes --skip pagination deterministic.
+    args.push("--topo-order");
+    // The cursor is exclusive: skip everything at or before it.
+    // rev-list --count <cursor> already includes the cursor itself, so
+    // skipping that many resumes exactly after it.
+    // Position of the cursor in the same ordering the log uses:
+    // total commits minus the cursor's own ancestor chain gives the number
+    // of newer commits, which is exactly what --skip must pass over.
+    let skip = match since.filter(|value| !value.trim().is_empty()) {
+        Some(since) => {
+            let mut total_args = vec!["rev-list", "--count"];
+            let mut cursor_args = vec!["rev-list", "--count"];
+            if first_parent {
+                total_args.push("--first-parent");
+                cursor_args.push("--first-parent");
+            } else {
+                total_args.push("--all");
+            }
+            let head = "HEAD".to_string();
+            total_args.push(&head);
+            cursor_args.push(since);
+            let total = run(directory, &total_args)?
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(0);
+            let up_to = run(directory, &cursor_args)?
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(0);
+            // The cursor's position in this order is total - up_to; page 2
+            // starts after it.
+            total.saturating_sub(up_to) + 1
+        }
+        None => 0,
+    };
+    let skip_str = skip.to_string();
     let limit_str = (limit + 1).to_string();
+    if skip > 0 {
+        args.push("--skip");
+        args.push(&skip_str);
+    }
+    args.push("-n");
     args.push(&limit_str);
     let raw = run(directory, &args)?;
     let rows = parse_log(&raw);
@@ -370,7 +402,7 @@ pub fn commit_diff(directory: &Path, sha: &str) -> Result<(Value, String), GitVi
     if !sha.chars().all(|c| c.is_ascii_alphanumeric()) || sha.len() < 4 || sha.len() > 64 {
         return Err(GitViewError::Invalid("sha must be a git object id".into()));
     }
-    let raw = run(directory, &["show", "--format=", "--numstat", "--", sha])?;
+    let raw = run(directory, &["show", "--format=", "--numstat", sha])?;
     let mut files: Vec<Value> = Vec::new();
     for line in raw.lines() {
         let mut parts = line.split('\t');
@@ -385,7 +417,7 @@ pub fn commit_diff(directory: &Path, sha: &str) -> Result<(Value, String), GitVi
             }));
         }
     }
-    let full = run(directory, &["show", "--format=", "--patch", "--", sha])?;
+    let full = run(directory, &["show", "--format=", "--patch", sha])?;
     let truncated = full.len() > MAX_DIFF_BYTES;
     let patch: String = if truncated {
         full.chars().take(MAX_DIFF_BYTES).collect()
@@ -417,7 +449,7 @@ pub fn file_history(
         directory,
         &[
             "log",
-            "--pretty=format:%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%D%x1f%s",
+            "--pretty=tformat:%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%D%x1f%s%x00",
             "--date=iso-strict",
             "--decorate=short",
             "-n",

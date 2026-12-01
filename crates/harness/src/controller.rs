@@ -530,6 +530,100 @@ impl Controller {
         }
     }
 
+    /// Provision an isolated git worktree for a card, based on the card's
+    /// execution override (base branch, default main). The worktree gets its
+    /// own branch `entropy/<card>`; commits there never move the base.
+    /// Re-provisioning returns the existing record when the path still exists.
+    pub fn card_worktree(&self, card_id: &str) -> Result<serde_json::Value, String> {
+        let card = self.board.card(card_id).map_err(|err| err.to_string())?;
+        if let Some((path, branch, base, _)) = self.forge.worktree_get(card_id)? {
+            if std::path::Path::new(&path).is_dir() {
+                return Ok(serde_json::json!({
+                    "card_id": card_id, "path": path, "branch": branch,
+                    "base_branch": base, "existing": true
+                }));
+            }
+            self.forge.worktree_delete(card_id)?;
+        }
+        let project_dir = self
+            .board
+            .project(&card.project_id)
+            .map_err(|err| err.to_string())?
+            .directory
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_dir())
+            .ok_or_else(|| "the project has no enrolled directory".to_string())?;
+        let override_ = self.overrides.get(card_id).map_err(|err| err.to_string())?;
+        let base = override_
+            .as_ref()
+            .and_then(|o| o.base_branch.clone())
+            .filter(|branch| !branch.trim().is_empty())
+            .unwrap_or_else(|| {
+                // Prefer main, then master, then HEAD.
+                ["main", "master"]
+                    .into_iter()
+                    .find(|branch| {
+                        std::process::Command::new("git")
+                            .args(["rev-parse", "--verify", "--quiet", branch])
+                            .current_dir(&project_dir)
+                            .output()
+                            .is_ok_and(|out| out.status.success())
+                    })
+                    .unwrap_or("HEAD")
+                    .to_string()
+            });
+        let guard = crate::execution::WorktreeGuard::create(
+            &project_dir,
+            &card.project_id,
+            card_id,
+            Some(&base),
+        )
+        .map_err(|err| err.to_string())?;
+        let path = guard.root.to_string_lossy().to_string();
+        // The branch name follows the guard's convention.
+        let branch = format!("entropy/{card_id}");
+        self.forge
+            .worktree_put(card_id, &card.project_id, &path, &branch, &base)
+            .map_err(|err| err.to_string())?;
+        // The guard intentionally leaks (keeps the worktree alive): it is the
+        // card's working directory, not a scoped run. Removal goes through
+        // card_worktree_remove.
+        std::mem::forget(guard);
+        Ok(serde_json::json!({
+            "card_id": card_id, "path": path, "branch": branch,
+            "base_branch": base, "existing": false
+        }))
+    }
+
+    /// Remove a card worktree and its branch after merge or abandonment.
+    /// Refuses when the worktree has uncommitted changes.
+    pub fn card_worktree_remove(&self, card_id: &str, force: bool) -> Result<(), String> {
+        let Some((path, _branch, _base, _)) = self.forge.worktree_get(card_id)? else {
+            return Err(format!("card {card_id} has no worktree"));
+        };
+        let root = std::path::PathBuf::from(&path);
+        if root.is_dir() && !force {
+            let dirty = crate::gitlab::worktree_status(&root)
+                .map(|status| status.dirty_files)
+                .unwrap_or(0);
+            if dirty > 0 {
+                return Err(format!(
+                    "the worktree has {dirty} uncommitted file(s); commit or stash them, or pass force"
+                ));
+            }
+        }
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            let _ = std::process::Command::new("git")
+                .args(["worktree", "remove", if force { "--force" } else { "" }])
+                .current_dir(parent)
+                .output();
+        }
+        let _ = std::fs::remove_dir_all(&path);
+        self.forge
+            .worktree_delete(card_id)
+            .map_err(|err| err.to_string())
+    }
+
     /// Save forge settings for a project. The token variable name is stored;
     /// the token itself stays in the controller environment.
     pub fn forge_settings(&self, project_id: &str) -> Result<ForgeSettings, String> {
