@@ -236,3 +236,34 @@ fn slash_commands_stay_deterministic_even_with_a_model_configured() {
     assert_eq!(value["actions"][0]["type"], "set_goal", "{body}");
     assert!(value["model"].is_null());
 }
+
+/// With an enabled provider but no model route, chat answers through that
+/// provider (the UI promises "the controller picks a provider itself").
+#[test]
+fn chat_without_a_route_uses_the_only_usable_provider() {
+    let (base, seen) = serve_once(OPENAI_BODY);
+    let controller = Arc::new(Controller::open(&Controller::scratch("m23-no-route"), 1).unwrap());
+    let project = controller.board.create_project("demo").unwrap();
+    controller
+        .providers
+        .create_with_protocol(
+            "halogen",
+            ProviderKind::Hosted,
+            "model-x",
+            Some(&base),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    let api = Api::new(controller);
+    let (status, body) = api.handle(
+        "POST",
+        "/api/chat",
+        &json!({"project_id": project.id, "input": "hello"}).to_string(),
+    );
+    assert_eq!(status, 200, "{body}");
+    let value = parsed(&body);
+    assert!(value["error"].is_null(), "{body}");
+    assert_eq!(value["text"], "Hello from the model", "{body}");
+    assert!(!seen.lock().unwrap().is_empty(), "the provider was called");
+}

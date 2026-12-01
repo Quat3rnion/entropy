@@ -1321,7 +1321,14 @@ impl Controller {
                 return Some(provider);
             }
         }
-        None
+        // No route: the controller picks a provider itself, as the UI says.
+        // The first enabled, authenticated provider with a default model wins;
+        // a route is only needed to choose between several.
+        self.providers
+            .list()
+            .ok()?
+            .into_iter()
+            .find(|provider| usable(provider) && !provider.model.trim().is_empty())
     }
 
     /// Prepare and apply operator chat intents for a project. When a usable
