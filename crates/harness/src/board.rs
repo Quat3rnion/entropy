@@ -746,6 +746,57 @@ impl Board {
         Ok(card)
     }
 
+    /// Record a terminal block from the circuit breaker, whatever phase the
+    /// card sits in (a recurring failure can have triaged it). Unlike
+    /// block_card this never demotes to Triage: the breaker's block is the
+    /// card's resting state until the operator unblocks it.
+    pub fn force_block(&self, id: &str, kind: BlockKind, reason: &str) -> Result<Card, BoardError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        let mut card = Self::card_in(&tx, id)?;
+        let previous: Option<u32> = tx
+            .query_row(
+                "SELECT count FROM blocks WHERE card_id = ?1 AND kind = ?2 AND reason = ?3",
+                params![id, kind.as_str(), reason],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(board_io)?;
+        let block = Block {
+            card_id: id.to_string(),
+            kind,
+            reason: reason.to_string(),
+            count: previous.unwrap_or(0).saturating_add(1),
+            source_phase: card.status,
+            created_at: Utc::now(),
+        };
+        let detail =
+            serde_json::to_string(&block).map_err(|e| BoardError::Corrupt(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO blocks (card_id, kind, reason, count, source_phase, created_at, active)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)
+             ON CONFLICT(card_id, kind, reason) DO UPDATE SET
+                 count=excluded.count, source_phase=excluded.source_phase,
+                 created_at=excluded.created_at, active=1",
+            params![
+                id,
+                kind.as_str(),
+                reason,
+                block.count,
+                block.source_phase.as_str(),
+                block.created_at.to_rfc3339(),
+            ],
+        )
+        .map_err(board_io)?;
+        if card.status != CardStatus::Blocked {
+            Self::move_card(&tx, &mut card, CardStatus::Blocked, "card.blocked", &detail)?;
+        }
+        tx.commit().map_err(board_io)?;
+        Ok(card)
+    }
+
     pub fn unblock_card(&self, id: &str) -> Result<Card, BoardError> {
         let mut conn = self.lock()?;
         let tx = conn
@@ -1187,6 +1238,70 @@ impl Board {
         .map_err(|e| BoardError::Io(format!("insert attempt: {e}")))?;
         Self::event(&conn, &attempt.card_id, "attempt.reserved", &attempt.id)?;
         Ok(())
+    }
+
+    /// Recorded blocks for a card, oldest first. The count field of an
+    /// identical recurring block is how the circuit breaker bounds retries.
+    pub fn blocks(&self, card_id: &str) -> Result<Vec<Block>, BoardError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT kind, reason, count, source_phase, created_at
+                 FROM blocks WHERE card_id = ?1 ORDER BY created_at, kind",
+            )
+            .map_err(|e| BoardError::Io(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![card_id], |row| {
+                Ok(Block {
+                    card_id: card_id.to_string(),
+                    kind: row.get::<_, String>(0).and_then(|k| match k.as_str() {
+                        "dependency" => Ok(BlockKind::Dependency),
+                        "needs_input" => Ok(BlockKind::NeedsInput),
+                        "capability" => Ok(BlockKind::Capability),
+                        "transient" => Ok(BlockKind::Transient),
+                        other => Err(rusqlite::Error::InvalidColumnType(
+                            0,
+                            "kind".into(),
+                            rusqlite::types::Type::Text,
+                        )),
+                    })?,
+                    reason: row.get(1)?,
+                    count: row.get(2)?,
+                    source_phase: {
+                        let phase: String = row.get(3)?;
+                        [
+                            CardStatus::Draft,
+                            CardStatus::Ready,
+                            CardStatus::Running,
+                            CardStatus::Paused,
+                            CardStatus::Blocked,
+                            CardStatus::Review,
+                            CardStatus::Done,
+                            CardStatus::Canceled,
+                            CardStatus::Triage,
+                            CardStatus::Todo,
+                            CardStatus::Archived,
+                        ]
+                        .into_iter()
+                        .find(|status| status.as_str() == phase)
+                        .ok_or(rusqlite::Error::InvalidColumnType(
+                            3,
+                            "source_phase".into(),
+                            rusqlite::types::Type::Text,
+                        ))?
+                    },
+                    created_at: row.get::<_, String>(4)?.parse().map_err(|_| {
+                        rusqlite::Error::InvalidColumnType(
+                            4,
+                            "created_at".into(),
+                            rusqlite::types::Type::Text,
+                        )
+                    })?,
+                })
+            })
+            .map_err(|e| BoardError::Io(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| BoardError::Io(e.to_string()))
     }
 
     pub fn attempts(&self, card_id: &str) -> Result<Vec<Attempt>, BoardError> {

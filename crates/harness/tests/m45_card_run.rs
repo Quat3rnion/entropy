@@ -194,3 +194,49 @@ fn auto_run_route_reports_the_outcome() {
     assert_eq!(parsed["card_state"], "blocked");
     assert!(parsed["error"].as_str().unwrap_or("").contains("scripted"));
 }
+
+#[test]
+fn circuit_breaker_blocks_after_repeated_failures_and_notifies() {
+    let repo = repo_fixture("m45-breaker", 0);
+    let controller = Arc::new(Controller::open(&Controller::scratch("m45-breaker"), 1).unwrap());
+    let project = project_with_repo(&controller, &repo);
+    let card = controller
+        .board
+        .create_card(&project, "breaker", "will fail", 3, &[])
+        .unwrap();
+
+    // Default policy: scripted with no responses -> every run fails.
+    let outcome = controller.auto_run_card(&card.id, 3).unwrap();
+    assert_eq!(outcome.status, "failed", "{outcome:?}");
+    let outcome = controller.auto_run_card(&card.id, 3).unwrap();
+    assert_eq!(outcome.status, "failed", "{outcome:?}");
+    // The board's recurrence policy triaged the card after the second
+    // identical block; specify and promote it back so the third attempt
+    // can run.
+    controller
+        .board
+        .specify_card(&card.id, "goal", "approach", "acceptance")
+        .unwrap();
+    controller.board.promote_ready(&project).unwrap();
+    let outcome = controller.auto_run_card(&card.id, 3).unwrap();
+    assert_eq!(outcome.status, "circuit_broken", "{outcome:?}");
+    assert!(outcome
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("circuit breaker"));
+    // The card is blocked and the operator was notified.
+    assert_eq!(
+        controller.board.card(&card.id).unwrap().status,
+        harness::board::CardStatus::Blocked
+    );
+    let notes = controller.notifications.list(false).unwrap();
+    assert!(
+        notes.iter().any(|note| note.title == "Circuit breaker"
+            && note.card_id.as_deref() == Some(card.id.as_str())),
+        "operator notified: {notes:?}"
+    );
+
+    // Unblocking lets the operator retry; a success resets the count.
+    controller.board.unblock_card(&card.id).unwrap();
+}

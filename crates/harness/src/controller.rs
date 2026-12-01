@@ -340,46 +340,38 @@ impl Controller {
             crate::card_run::run_card(self, card_id, &crate::card_run::CardRunPolicy::default())?;
         // Count recent failed automatic runs from the card's event log; the
         // failure records land here from run_card's block_card call.
+        // Consecutive failures: the board's blocks table counts identical
+        // failure blocks; a run that fails re-records the block and bumps
+        // the count. Count all failure blocks recorded for this card.
         let failures = self
             .board
-            .events(card_id)
-            .map_err(|e| e.to_string())?
-            .iter()
-            .filter(|event| {
-                let text = event.detail.to_ascii_lowercase();
-                (text.contains("verification did not pass")
-                    || text.contains("dispatch failed")
-                    || text.contains("run failed"))
-                    // Only count events since the last successful run, so a
-                    // breaker counts consecutive failures.
-                    && !text.contains("landed on review")
-            })
-            .count() as u32;
-        let _ = failures;
-        if outcome.status == "failed" || outcome.status == "blocked" {
-            if failures >= max_attempts {
-                let _ = self.board.block_card(
-                    card_id,
-                    crate::board::BlockKind::Transient,
-                    &format!("circuit breaker: {max_attempts} consecutive failed runs"),
-                );
-                let _ = self.notifications.append(
-                    crate::notifications::NotificationKind::Dispatched,
-                    "Circuit breaker",
-                    &format!("card {card_id} blocked after {max_attempts} failed runs"),
-                    Some(card_id),
-                    None,
-                );
-                return Ok(crate::card_run::CardRunOutcome {
-                    card_id: outcome.card_id,
-                    status: "circuit_broken".to_string(),
-                    card_state: outcome.card_state,
-                    steps: outcome.steps,
-                    checks: outcome.checks,
-                    error: Some(format!("blocked after {max_attempts} failed runs")),
-                    steps_summary: outcome.steps_summary,
-                });
-            }
+            .blocks(card_id)
+            .map(|blocks| blocks.iter().map(|block| block.count).sum())
+            .unwrap_or(0u32);
+        if (outcome.status == "failed" || outcome.status == "blocked") && failures >= max_attempts {
+            let reason = format!("circuit breaker: {failures} consecutive failed runs");
+            // Record the breaker's block so the card ends Blocked with the
+            // reason (a recurrence-triaged card would otherwise sit in
+            // Triage with no active block).
+            let _ = self
+                .board
+                .force_block(card_id, crate::board::BlockKind::Capability, &reason);
+            let _ = self.notifications.append(
+                crate::notifications::NotificationKind::Blocked,
+                "Circuit breaker",
+                &format!("card {card_id} {reason}"),
+                Some(card_id),
+                None,
+            );
+            return Ok(crate::card_run::CardRunOutcome {
+                card_id: outcome.card_id,
+                status: "circuit_broken".to_string(),
+                card_state: outcome.card_state,
+                steps: outcome.steps,
+                checks: outcome.checks,
+                error: Some(reason),
+                steps_summary: outcome.steps_summary,
+            });
         }
         Ok(outcome)
     }

@@ -98,6 +98,17 @@ fn tool_context<'a>(
 /// Run one card end to end. The card must be in Triage/Ready/Todo; the
 /// controller readies it, reserves it via tick, runs the loop, verifies and
 /// lands it. A card already running is reported unchanged.
+/// Finish any open attempt on the card so the next dispatch is not refused
+/// with "already running". The circuit breaker counts these finished failed
+/// attempts from the event log.
+fn release_open_attempt(controller: &crate::controller::Controller, card_id: &str) {
+    if let Ok(attempts) = controller.board.attempts(card_id) {
+        for attempt in attempts.iter().filter(|a| a.finished_at.is_none()) {
+            let _ = controller.board.retry_attempt(&attempt.id);
+        }
+    }
+}
+
 pub fn run_card(
     controller: &crate::controller::Controller,
     card_id: &str,
@@ -141,7 +152,11 @@ pub fn run_card(
     };
 
     // Readied then reserved through the same dispatch path a worker uses.
-    controller.board.ready(card_id).map_err(|e| e.to_string())?;
+    // A card already Ready (or triaged back and re-promoted) stays as is.
+    let current = controller.board.card(card_id).map_err(|e| e.to_string())?;
+    if current.status != CardStatus::Ready {
+        controller.board.ready(card_id).map_err(|e| e.to_string())?;
+    }
     let tick = controller.tick(&card.project_id)?;
     if !tick.reserved.iter().any(|id| id == card_id) {
         let reason = tick
@@ -192,6 +207,10 @@ pub fn run_card(
             // The run failed: block the card with the reason so the operator
             // sees it, instead of leaving it running.
             let reason = err.to_string();
+            // Release the reserved attempt while the card is still Running;
+            // blocking first would leave the attempt stuck open and the next
+            // dispatch refused with "already running".
+            release_open_attempt(controller, &card.id);
             let _ =
                 controller
                     .board
@@ -255,6 +274,7 @@ pub fn run_card(
             "verification did not pass (regression {}); deltas kept for inspection",
             checks["regression"]
         );
+        release_open_attempt(controller, card.id.as_str());
         let _ = controller
             .board
             .block_card(&card.id, crate::board::BlockKind::Transient, &reason)

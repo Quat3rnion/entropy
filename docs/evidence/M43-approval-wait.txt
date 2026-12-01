@@ -1,11 +1,11 @@
    Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
 warning: unused variable: `name`
-   --> crates/harness/src/controller.rs:996:22
-    |
-996 |         let apply = |name: &str, conn: &rusqlite::Connection, table: &str, column: &str| -> u64 {
-    |                      ^^^^ help: if this is intentional, prefix it with an underscore: `_name`
-    |
-    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+    --> crates/harness/src/controller.rs:1020:22
+     |
+1020 |         let apply = |name: &str, conn: &rusqlite::Connection, table: &str, column: &str| -> u64 {
+     |                      ^^^^ help: if this is intentional, prefix it with an underscore: `_name`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
 
 warning: unused variable: `options`
    --> crates/harness/src/web_search.rs:391:5
@@ -29,14 +29,14 @@ warning: unused import: `std::path::PathBuf`
    |     ^^^^^^^^^^^^^^^^^^
 
 warning: `harness` (test "m43_approval_wait") generated 2 warnings (run `cargo fix --test "m43_approval_wait" -p harness` to apply 2 suggestions)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.55s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.16s
      Running tests/m43_approval_wait.rs (/arboretum/entropy-plugin-target/debug/deps/m43_approval_wait-de3a5e52eda6e4da)
 
 running 4 tests
 test zero_wait_defers_immediately_matching_the_old_behaviour ... ok
 test a_deny_during_the_wait_fails_the_tool ... ok
-test an_operator_approval_during_the_wait_executes_in_run ... ok
 test an_unanswered_request_defers_after_the_wait ... ok
+test an_operator_approval_during_the_wait_executes_in_run ... ok
 
 test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s
 
