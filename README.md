@@ -47,6 +47,7 @@ directory. Entropy does not need an external database service.
 - `docs/plugin-api.md` - plugin SDK, events, grants and examples.
 - `docs/skills-and-mcp.md` - skills, MCP servers, registry indexing and trust.
 - `docs/git-and-gitlab.md` - GitLab issues, merge requests and card links.
+- `docs/git-views.md` - commit timeline, branches, stashes and card worktrees.
 - `docs/memory.md` - linked memory, recall and dreaming.
 - `docs/agents-and-models.md` - agents, routes, permissions and skills.
 - `docs/providers.md` - credentials, presets and model discovery.

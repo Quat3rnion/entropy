@@ -131,6 +131,22 @@ See `docs/git-and-gitlab.md` for setup and the trust model.
 | DELETE | `/api/forge/links/:id` | Unlink. |
 | POST | `/api/projects/:id/forge/sync` | Refresh link states and post completion comments. |
 
+## Git views and card worktrees
+
+See `docs/git-views.md` for the safety model and shapes.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/git/overview?project=` | Timeline, branches, stashes and status in one call. |
+| GET | `/api/git/timeline?project=&since=&first_parent=` | Bounded, topologically stable commit page. |
+| GET | `/api/git/commit?project=&sha=` | Commit summary and bounded patch. |
+| GET | `/api/git/file_history?project=&path=` | Commits touching one file. |
+| GET | `/api/git/branches`, `/api/git/stashes?project=` | Branch and stash listings. |
+| POST | `/api/git/branches` | create, checkout_new, checkout, delete (merged only). |
+| POST | `/api/git/stashes` | push, apply, pop, drop. |
+| GET | `/api/cards/:id/worktree` | Provision or show the card's isolated worktree. |
+| DELETE | `/api/cards/:id/worktree?force=1` | Remove it; refuses while dirty without force. |
+
 ## Skills, MCP servers and registry index
 
 See `docs/skills-and-mcp.md` for the trust model.
