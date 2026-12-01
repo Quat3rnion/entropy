@@ -89,6 +89,14 @@ pub enum ChatEvent {
         request_id: String,
         arguments: Value,
     },
+    /// Context occupancy after a model request: prompt plus completion of
+    /// that request, against the model's window when known.
+    Context {
+        tokens: u64,
+        window: Option<u64>,
+        estimated: bool,
+        compactions: u64,
+    },
 }
 
 /// Splits inline `<think>...</think>` reasoning out of answer text that
@@ -418,7 +426,26 @@ pub struct ProviderProbe {
     pub ok: bool,
     pub status: u16,
     pub models: Vec<String>,
+    /// Context window per model id, when the models listing reports one
+    /// (context_length, max_model_len, max_input_tokens, inputTokenLimit...).
+    pub context_windows: std::collections::BTreeMap<String, u64>,
     pub error: Option<String>,
+}
+
+/// Context window a models-listing row reports, if any. Engines name it
+/// differently; nothing is guessed when none is present.
+pub fn context_window_of(row: &Value) -> Option<u64> {
+    [
+        &row["context_length"],
+        &row["context_window"],
+        &row["max_model_len"],
+        &row["max_input_tokens"],
+        &row["inputTokenLimit"],
+        &row["meta"]["n_ctx"],
+        &row["top_provider"]["context_length"],
+    ]
+    .into_iter()
+    .find_map(|value| value.as_u64().filter(|n| *n > 0))
 }
 
 /// Models endpoint relative to a provider base URL. Bases that already carry
@@ -445,6 +472,7 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
             ok: false,
             status: 0,
             models: Vec::new(),
+            context_windows: Default::default(),
             error: Some("provider has no endpoint".to_string()),
         };
     };
@@ -458,6 +486,7 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
                 ok: false,
                 status: 0,
                 models: Vec::new(),
+                context_windows: Default::default(),
                 error: Some(err.to_string()),
             }
         }
@@ -480,6 +509,7 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
                 ok: false,
                 status: 0,
                 models: Vec::new(),
+                context_windows: Default::default(),
                 error: Some(TraceStore::redact(&err.to_string())),
             }
         }
@@ -492,6 +522,7 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
                 ok: false,
                 status,
                 models: Vec::new(),
+                context_windows: Default::default(),
                 error: Some(err.to_string()),
             }
         }
@@ -501,6 +532,7 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
             ok: false,
             status,
             models: Vec::new(),
+            context_windows: Default::default(),
             error: Some(status_error(status, &raw, secret).to_string()),
         };
     }
@@ -511,22 +543,37 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
                 ok: false,
                 status,
                 models: Vec::new(),
+                context_windows: Default::default(),
                 error: Some(format!("models response could not be read: {err}")),
             }
         }
     };
-    let models = parsed["data"]
+    let rows = parsed["data"]
         .as_array()
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| row["id"].as_str().map(str::to_string))
-                .collect::<Vec<_>>()
-        })
+        .or_else(|| parsed["models"].as_array())
+        .cloned()
         .unwrap_or_default();
+    let mut models = Vec::new();
+    let mut context_windows = std::collections::BTreeMap::new();
+    for row in &rows {
+        // Gemini lists "models/<id>" under "name".
+        let id = row["id"].as_str().or_else(|| {
+            row["name"]
+                .as_str()
+                .map(|n| n.trim_start_matches("models/"))
+        });
+        if let Some(id) = id {
+            models.push(id.to_string());
+            if let Some(window) = context_window_of(row) {
+                context_windows.insert(id.to_string(), window);
+            }
+        }
+    }
     ProviderProbe {
         ok: true,
         status,
         models,
+        context_windows,
         error: None,
     }
 }

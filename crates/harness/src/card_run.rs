@@ -184,6 +184,7 @@ pub fn run_card(
     // Without an injected router the run uses the configured provider, the
     // same model chat uses, and holds a concurrency permit for its duration.
     let mut _permit = None;
+    let mut context_budget = None;
     let loop_ = match &run.router_builder {
         Some(builder) => AgentLoop::new(builder(), ToolRegistry::builtins()),
         None => match controller.chat_provider(&card.project_id, None, Some(&card.id)) {
@@ -223,10 +224,19 @@ pub fn run_card(
                     .filter_map(crate::tools::schema)
                     .collect();
                 policy.inference = crate::chat_tools::ProviderAdapter::route_for(&provider);
+                let adapter =
+                    crate::chat_tools::ProviderAdapter::new(provider, secret, schemas, None)
+                        .with_context_sink(crate::chat_tools::ContextSink {
+                            ledger: controller.usage.clone(),
+                            scope: "card".to_string(),
+                            scope_id: card.id.clone(),
+                        });
+                // Compact before the model's own limit when it is known.
+                context_budget = adapter
+                    .window()
+                    .map(|window| (window as usize).saturating_mul(3) / 4);
                 AgentLoop::new(
-                    crate::agent::InferenceRouter::new(vec![Box::new(
-                        crate::chat_tools::ProviderAdapter::new(provider, secret, schemas, None),
-                    )]),
+                    crate::agent::InferenceRouter::new(vec![Box::new(adapter)]),
                     ToolRegistry::builtins(),
                 )
             }
@@ -239,15 +249,37 @@ pub fn run_card(
         },
     };
     let goal = format!("{}\n\n{}", card.title, card.body);
-    let mut options = RunOptions {
+    // The operator chose "allow everything" for workers; seed that once so
+    // enforcing the store does not deny every tool. A saved set (edited in
+    // Agents) is never overwritten.
+    let agent_name = run
+        .agent
+        .as_ref()
+        .map(|agent| agent.name.clone())
+        .unwrap_or_else(|| "worker".to_string());
+    if !controller.permissions.saved(&agent_name).unwrap_or(true) {
+        let _ = controller.permissions.set(
+            &agent_name,
+            &crate::tool_permissions::PermissionSet {
+                default: crate::tool_permissions::ToolPermission::Allow,
+                rules: Vec::new(),
+            },
+        );
+    }
+    let options = RunOptions {
         agent: run.agent.as_ref(),
         providers: Some(controller.providers.as_ref()),
         permissions: Some(&controller.permissions),
         approval_wait: run.approval_wait,
         route_key: Some(&card.id),
+        context_budget,
+        traces: Some(controller.traces.as_ref()),
+        usage: Some(controller.usage.as_ref()),
         ..RunOptions::default()
     };
-    let steps = loop_.run(&goal, policy, &ctx);
+    // The options carry the agent, its permissions and the approval wait;
+    // a plain run() dropped them all.
+    let steps = loop_.run_with(&goal, policy, &ctx, options);
 
     let steps = match steps {
         Ok(steps) => steps,

@@ -234,6 +234,47 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            // Latest context occupancy for the project's chat and every card
+            // that has been measured. Unmeasured cards are absent: unknown,
+            // never zero.
+            ("GET", ["api", "projects", project_id, "context"]) => {
+                let cards = match self.controller.board.cards(project_id) {
+                    Ok(cards) => cards,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let ids: Vec<String> = cards.into_iter().map(|card| card.id).collect();
+                let usage = &self.controller.usage;
+                match (
+                    usage.context("chat", project_id),
+                    usage.contexts("card", &ids),
+                ) {
+                    (Ok(chat), Ok(snapshots)) => {
+                        let cards: serde_json::Map<String, Value> = snapshots
+                            .into_iter()
+                            .map(|snapshot| (snapshot.scope_id.clone(), json!(snapshot)))
+                            .collect();
+                        ok(json!({"chat": chat, "cards": cards}))
+                    }
+                    (Err(err), _) | (_, Err(err)) => bad(&err),
+                }
+            }
+            // One scope: ?card=ID, ?session=ID or ?project=ID (project chat).
+            ("GET", ["api", "context"]) => {
+                let scope = [
+                    ("card", "card"),
+                    ("session", "session"),
+                    ("project", "chat"),
+                ]
+                .into_iter()
+                .find_map(|(param, scope)| query_param(path, param).map(|id| (scope, id)));
+                match scope {
+                    Some((scope, id)) => match self.controller.usage.context(scope, &id) {
+                        Ok(snapshot) => ok(json!(snapshot)),
+                        Err(err) => bad(&err),
+                    },
+                    None => bad("give card, session or project"),
+                }
+            }
             ("GET", ["api", "projects", project_id, "stalled"]) => {
                 let minutes = query_param(path, "minutes")
                     .and_then(|v| v.parse::<i64>().ok())
@@ -1524,6 +1565,13 @@ impl Api {
                 if payload["id"].is_null() {
                     payload["id"] = json!(id);
                 }
+                // A client that does not send context windows keeps the
+                // discovered ones rather than wiping them.
+                if payload.get("context_windows").is_none() {
+                    if let Ok(Some(existing)) = self.controller.providers.get(id) {
+                        payload["context_windows"] = json!(existing.context_windows);
+                    }
+                }
                 let config: crate::provider_config::ProviderConfig =
                     match serde_json::from_value(payload) {
                         Ok(config) => config,
@@ -2598,6 +2646,18 @@ impl Api {
                         }),
                     )
                 }
+                ChatEvent::Context {
+                    tokens,
+                    window,
+                    estimated,
+                    compactions,
+                } => frame(
+                    "context",
+                    &json!({
+                        "tokens": tokens, "window": window,
+                        "estimated": estimated, "compactions": compactions
+                    }),
+                ),
                 ChatEvent::AwaitingApproval {
                     id,
                     name,

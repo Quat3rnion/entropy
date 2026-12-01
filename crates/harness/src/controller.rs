@@ -431,6 +431,21 @@ impl Controller {
             schemas,
             Some(sender.clone()),
         );
+        // A project's chat without a session keeps one snapshot per project.
+        let (scope, scope_id) = match session_id {
+            Some(id) => ("session", id.to_string()),
+            None => ("chat", project_id.to_string()),
+        };
+        let adapter = adapter.with_context_sink(crate::chat_tools::ContextSink {
+            ledger: self.usage.clone(),
+            scope: scope.to_string(),
+            scope_id: scope_id.clone(),
+        });
+        // Compact before the model's own limit when it is known.
+        let budget = adapter
+            .window()
+            .map(|window| (window as usize).saturating_mul(3) / 4)
+            .unwrap_or(96_000);
         let record = adapter.record();
         let policy = crate::agent::ProjectPolicy {
             inference: crate::chat_tools::ProviderAdapter::route_for(provider),
@@ -501,7 +516,7 @@ impl Controller {
                     history: Some(&earlier),
                     system_extra: Some(system),
                     observer: Some(&observer),
-                    context_budget: Some(96_000),
+                    context_budget: Some(budget),
                     tool_errors_to_model: true,
                     ..crate::agent::RunOptions::default()
                 };
@@ -524,7 +539,9 @@ impl Controller {
         });
         result?;
         let record = record.lock().map_err(|e| e.to_string())?.clone();
+        let context = self.usage.context(scope, &scope_id).ok().flatten();
         Ok(ChatTurn {
+            context,
             text: record.last_text,
             thinking: Some(record.thinking).filter(|text| !text.is_empty()),
             tools_used: steps.into_iter().filter_map(|step| step.tool).collect(),
@@ -1499,6 +1516,11 @@ impl Controller {
                     .cloned()
                     .collect();
                 provider.models = probe.models.clone();
+                // Discovered windows refresh; operator-set entries for models
+                // the listing does not describe are kept.
+                for (model, window) in &probe.context_windows {
+                    provider.context_windows.insert(model.clone(), *window);
+                }
                 if !markers.is_empty() {
                     provider.models.extend(markers);
                 }
@@ -1765,6 +1787,7 @@ impl Controller {
                                 Ok(turn) => {
                                     response.text = turn.text;
                                     response.thinking = turn.thinking;
+                                    response.context = turn.context;
                                     response.tool_calls.extend(turn.tools_used);
                                     response.model = Some(label.clone());
                                     self.plugins.emit(
@@ -2004,6 +2027,7 @@ impl Controller {
 
 /// One chat answer produced through the agent loop.
 struct ChatTurn {
+    context: Option<crate::usage::ContextSnapshot>,
     text: String,
     thinking: Option<String>,
     tools_used: Vec<String>,

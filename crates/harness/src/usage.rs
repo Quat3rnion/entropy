@@ -104,6 +104,26 @@ impl UsageSummary {
     }
 }
 
+/// How full a model's context was at its latest request. `tokens` is the
+/// prompt plus completion of that one request (not a sum across tool rounds,
+/// which would overstate it). `window` is None when the model's limit is
+/// unknown; `estimated` marks a count computed locally because the provider
+/// reported no usage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextSnapshot {
+    /// "card", "session" or "chat" (a project's chat without a session).
+    pub scope: String,
+    pub scope_id: String,
+    pub model: String,
+    pub tokens: u64,
+    pub window: Option<u64>,
+    pub estimated: bool,
+    /// Times the loop compacted this context so far.
+    #[serde(default)]
+    pub compactions: u64,
+    pub recorded_at: DateTime<Utc>,
+}
+
 #[derive(Debug)]
 pub struct UsageLedger {
     conn: Mutex<Connection>,
@@ -135,7 +155,14 @@ impl UsageLedger {
                  recorded_at TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS usage_records_session ON usage_records (session_id);
-             CREATE INDEX IF NOT EXISTS usage_records_agent ON usage_records (agent);",
+             CREATE INDEX IF NOT EXISTS usage_records_agent ON usage_records (agent);
+             CREATE TABLE IF NOT EXISTS context_snapshots (
+                 scope TEXT NOT NULL,
+                 scope_id TEXT NOT NULL,
+                 snapshot TEXT NOT NULL,
+                 recorded_at TEXT NOT NULL,
+                 PRIMARY KEY (scope, scope_id)
+             );",
         )
         .map_err(ledger_error)?;
         Ok(Self {
@@ -182,6 +209,62 @@ impl UsageLedger {
             )
             .map_err(ledger_error)?;
         Ok(())
+    }
+
+    /// Store the latest context snapshot for its scope, replacing the last.
+    pub fn record_context(&self, snapshot: &ContextSnapshot) -> Result<(), String> {
+        let json = serde_json::to_string(snapshot).map_err(ledger_error)?;
+        self.lock()?
+            .execute(
+                "INSERT INTO context_snapshots (scope, scope_id, snapshot, recorded_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(scope, scope_id) DO UPDATE SET
+                   snapshot=excluded.snapshot, recorded_at=excluded.recorded_at",
+                params![
+                    snapshot.scope,
+                    snapshot.scope_id,
+                    json,
+                    snapshot
+                        .recorded_at
+                        .to_rfc3339_opts(SecondsFormat::Nanos, true)
+                ],
+            )
+            .map_err(ledger_error)?;
+        Ok(())
+    }
+
+    /// Latest snapshot for one scope, or None when nothing was measured.
+    pub fn context(&self, scope: &str, scope_id: &str) -> Result<Option<ContextSnapshot>, String> {
+        Ok(self
+            .contexts(scope, &[scope_id.to_string()])?
+            .into_iter()
+            .next())
+    }
+
+    /// Latest snapshots for several ids of one scope; ids never measured are
+    /// absent from the result.
+    pub fn contexts(&self, scope: &str, ids: &[String]) -> Result<Vec<ContextSnapshot>, String> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT snapshot FROM context_snapshots WHERE scope = ?1 AND scope_id = ?2")
+            .map_err(ledger_error)?;
+        let mut out = Vec::new();
+        for id in ids {
+            let found: Option<String> = stmt
+                .query_row(params![scope, id], |row| row.get(0))
+                .map(Some)
+                .or_else(|err| match err {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    err => Err(err),
+                })
+                .map_err(ledger_error)?;
+            if let Some(json) = found {
+                if let Ok(snapshot) = serde_json::from_str(&json) {
+                    out.push(snapshot);
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn summary_for_session(&self, session_id: &str) -> Result<UsageSummary, String> {

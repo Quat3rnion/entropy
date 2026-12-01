@@ -287,6 +287,14 @@ fn a_default_card_run_uses_the_configured_provider() {
     let outcome = controller.auto_run_card(&card.id, 3).unwrap();
     assert_eq!(outcome.status, "review", "{outcome:?}");
     assert!(outcome.steps >= 1, "{outcome:?}");
+    // The run's latest context measurement is kept for the card.
+    let context = controller
+        .usage
+        .context("card", &card.id)
+        .unwrap()
+        .expect("card context recorded");
+    assert!(context.tokens > 0, "{context:?}");
+    assert_eq!(context.model, "model-x");
 }
 
 #[test]
@@ -315,4 +323,48 @@ fn a_paused_provider_blocks_the_card_run_without_a_model_call() {
     assert_ne!(outcome.status, "review", "{outcome:?}");
     let error = outcome.error.unwrap_or_default();
     assert!(error.contains("concurrency limit"), "{error}");
+}
+
+/// Card runs enforce the worker's saved permission set: a denied tool fails
+/// the run instead of running (the options used to be dropped).
+#[test]
+fn a_card_run_enforces_the_worker_permission_set() {
+    let base = serve_card_model(vec![EDIT_CALL, EDIT_DONE]);
+    let repo = repo_fixture("m45-deny", 0);
+    let controller = Arc::new(controller_with(&repo));
+    let project = project_with_repo(&controller, &repo);
+    controller
+        .providers
+        .create_with_protocol(
+            "mock",
+            harness::provider_config::ProviderKind::Local,
+            "model-x",
+            Some(&base),
+            harness::provider_config::AuthSource::None,
+            harness::provider_config::ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    controller
+        .permissions
+        .set(
+            "worker",
+            &harness::tool_permissions::PermissionSet {
+                default: harness::tool_permissions::ToolPermission::Allow,
+                rules: vec![harness::tool_permissions::ToolRule {
+                    pattern: "attributed_edit".to_string(),
+                    permission: harness::tool_permissions::ToolPermission::Deny,
+                }],
+            },
+        )
+        .unwrap();
+    let card = controller
+        .board
+        .create_card(&project, "denied edit", "make calc return 8", 3, &[])
+        .unwrap();
+    let outcome = controller.auto_run_card(&card.id, 3).unwrap();
+    assert_ne!(outcome.status, "review", "{outcome:?}");
+    assert!(
+        outcome.error.unwrap_or_default().contains("denied"),
+        "the saved Deny rule must apply"
+    );
 }

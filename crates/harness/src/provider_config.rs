@@ -73,7 +73,18 @@ pub struct ProviderConfig {
     /// None means unlimited. Enforced by the controller's concurrency gates.
     #[serde(default)]
     pub max_concurrency: Option<u64>,
+    /// Context window per model id. Discovery fills it from the models
+    /// listing; the operator may set or correct entries. Absent means unknown.
+    #[serde(default)]
+    pub context_windows: std::collections::BTreeMap<String, u64>,
     pub enabled: bool,
+}
+
+impl ProviderConfig {
+    /// Context window of `model`, when known.
+    pub fn context_window(&self, model: &str) -> Option<u64> {
+        self.context_windows.get(model).copied().filter(|n| *n > 0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +148,10 @@ impl ProviderStore {
             "ALTER TABLE providers ADD COLUMN max_concurrency INTEGER",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE providers ADD COLUMN context_windows TEXT NOT NULL DEFAULT '{}'",
+            [],
+        );
         Ok(Self {
             conn: Mutex::new(conn),
             secrets: None,
@@ -190,11 +205,12 @@ impl ProviderStore {
         let auth =
             serde_json::to_string(&config.auth).map_err(|e| ProviderError::Io(e.to_string()))?;
         conn.execute(
-            "INSERT INTO providers (id, name, kind, model, endpoint, auth, protocol, models, enabled)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO providers (id, name, kind, model, endpoint, auth, protocol, models, enabled, context_windows)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind,
                model=excluded.model, endpoint=excluded.endpoint, auth=excluded.auth,
-               protocol=excluded.protocol, models=excluded.models, enabled=excluded.enabled",
+               protocol=excluded.protocol, models=excluded.models, enabled=excluded.enabled,
+               context_windows=excluded.context_windows",
             params![
                 config.id,
                 config.name,
@@ -212,7 +228,9 @@ impl ProviderStore {
                 },
                 serde_json::to_string(&config.models)
                     .map_err(|e| ProviderError::Io(e.to_string()))?,
-                config.enabled as i64
+                config.enabled as i64,
+                serde_json::to_string(&config.context_windows)
+                    .map_err(|e| ProviderError::Io(e.to_string()))?
             ],
         )
         .map_err(|e| ProviderError::Io(e.to_string()))?;
@@ -249,6 +267,7 @@ impl ProviderStore {
             protocol,
             models: Vec::new(),
             max_concurrency: None,
+            context_windows: Default::default(),
             enabled: true,
         })
     }
@@ -256,7 +275,7 @@ impl ProviderStore {
     pub fn list(&self) -> Result<Vec<ProviderConfig>, ProviderError> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare("SELECT id, name, kind, model, endpoint, auth, protocol, models, max_concurrency, enabled FROM providers ORDER BY name")
+            .prepare("SELECT id, name, kind, model, endpoint, auth, protocol, models, max_concurrency, enabled, context_windows FROM providers ORDER BY name")
             .map_err(|e| ProviderError::Io(e.to_string()))?;
         let rows = stmt
             .query_map([], |row| {
@@ -266,6 +285,7 @@ impl ProviderStore {
                 let models: String = row.get(7)?;
                 let max_concurrency: Option<i64> = row.get(8)?;
                 let enabled: i64 = row.get(9)?;
+                let windows: String = row.get(10)?;
                 Ok(ProviderConfig {
                     id: row.get(0)?,
                     name: row.get(1)?,
@@ -286,6 +306,7 @@ impl ProviderStore {
                     max_concurrency: max_concurrency
                         .filter(|value| *value > 0)
                         .map(|value| value as u64),
+                    context_windows: serde_json::from_str(&windows).unwrap_or_default(),
                     enabled: enabled != 0,
                 })
             })

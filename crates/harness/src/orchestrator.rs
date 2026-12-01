@@ -45,6 +45,9 @@ pub struct ChatResponse {
     /// reports it (reasoning fields, thinking blocks or <think> tags).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    /// Context occupancy at the answer's latest model request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<crate::usage::ContextSnapshot>,
 }
 
 /// Prepare an operator message. The controller must authorize and apply any intents.
@@ -62,6 +65,7 @@ pub fn prepare(
         model: None,
         error: None,
         thinking: None,
+        context: None,
     };
 
     let command = input.trim_start();

@@ -588,6 +588,22 @@ fn gemini(
 
 // --------------------------------------------------------------- Adapter --
 
+/// Local token estimate for one history message.
+pub fn message_tokens(message: &ModelMessage) -> usize {
+    match message {
+        ModelMessage::System(text) | ModelMessage::User(text) => {
+            crate::compaction::estimate_tokens(text)
+        }
+        ModelMessage::ToolResult { output, .. } => crate::compaction::estimate_tokens(output),
+        ModelMessage::Assistant { text, tool_calls } => {
+            crate::compaction::estimate_tokens(text)
+                + crate::compaction::estimate_tokens(
+                    &serde_json::to_string(tool_calls).unwrap_or_default(),
+                )
+        }
+    }
+}
+
 /// Model turns allowed in one chat run before it is stopped.
 pub const MAX_TURNS: usize = 25;
 
@@ -600,6 +616,21 @@ pub struct AdapterRecord {
     pub thinking: String,
     pub sample: UsageSample,
     pub turns: usize,
+    /// Context occupancy at the latest request (not a sum across turns).
+    pub context_tokens: u64,
+    pub context_estimated: bool,
+    /// Times the loop compacted the history during this run.
+    pub compactions: u64,
+    /// Messages sent with the previous request; a shorter history means the
+    /// loop compacted it.
+    last_len: usize,
+}
+
+/// Where the adapter stores each context measurement.
+pub struct ContextSink {
+    pub ledger: Arc<crate::usage::UsageLedger>,
+    pub scope: String,
+    pub scope_id: String,
 }
 
 /// A real provider behind the agent loop's `ModelAdapter` trait.
@@ -609,6 +640,7 @@ pub struct ProviderAdapter {
     tools: Vec<Value>,
     events: Option<Mutex<mpsc::Sender<ChatEvent>>>,
     record: Arc<Mutex<AdapterRecord>>,
+    context_sink: Option<ContextSink>,
 }
 
 impl ProviderAdapter {
@@ -624,7 +656,19 @@ impl ProviderAdapter {
             tools,
             events: events.map(Mutex::new),
             record: Arc::new(Mutex::new(AdapterRecord::default())),
+            context_sink: None,
         }
+    }
+
+    /// Persist each context measurement as the latest snapshot of a scope.
+    pub fn with_context_sink(mut self, sink: ContextSink) -> Self {
+        self.context_sink = Some(sink);
+        self
+    }
+
+    /// Context window of the configured model, when known.
+    pub fn window(&self) -> Option<u64> {
+        self.provider.context_window(&self.provider.model)
     }
 
     /// Shared view of the run; read it after the loop returns.
@@ -676,6 +720,66 @@ impl ModelAdapter for ProviderAdapter {
             &mut sink,
         )
         .map_err(|err| AgentError::Tool(err.to_string()))?;
+        // Context occupancy of this request. Providers that report usage give
+        // the real prompt size; otherwise count locally and say so.
+        let (context_tokens, estimated) = if turn.sample.input_tokens > 0 {
+            (
+                // OpenAI's prompt_tokens already include cached tokens;
+                // Anthropic reports cache reads apart from input_tokens.
+                turn.sample.input_tokens
+                    + if self.provider.protocol == ProviderProtocol::Anthropic {
+                        turn.sample.cache_read_tokens
+                    } else {
+                        0
+                    }
+                    + turn.sample.output_tokens,
+                false,
+            )
+        } else {
+            let prompt: usize = messages.iter().map(message_tokens).sum::<usize>()
+                + crate::compaction::estimate_tokens(
+                    &serde_json::to_string(&self.tools).unwrap_or_default(),
+                );
+            let reply = crate::compaction::estimate_tokens(&turn.text)
+                + crate::compaction::estimate_tokens(
+                    &serde_json::to_string(&turn.tool_calls).unwrap_or_default(),
+                );
+            ((prompt + reply) as u64, true)
+        };
+        let compactions;
+        {
+            let mut record = self
+                .record
+                .lock()
+                .map_err(|err| AgentError::Tool(err.to_string()))?;
+            if record.last_len > 0 && messages.len() < record.last_len {
+                record.compactions += 1;
+            }
+            record.last_len = messages.len();
+            record.context_tokens = context_tokens;
+            record.context_estimated = estimated;
+            compactions = record.compactions;
+        }
+        sink(ChatEvent::Context {
+            tokens: context_tokens,
+            window: self.window(),
+            estimated,
+            compactions,
+        });
+        if let Some(target) = &self.context_sink {
+            let _ = target
+                .ledger
+                .record_context(&crate::usage::ContextSnapshot {
+                    scope: target.scope.clone(),
+                    scope_id: target.scope_id.clone(),
+                    model: self.provider.model.clone(),
+                    tokens: context_tokens,
+                    window: self.window(),
+                    estimated,
+                    compactions,
+                    recorded_at: chrono::Utc::now(),
+                });
+        }
         {
             let mut record = self
                 .record
