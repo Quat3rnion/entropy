@@ -234,6 +234,17 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            ("POST", ["api", "cards", card_id, "auto-run"]) => {
+                // Bounded automatic run: the controller reserves, runs the
+                // agent loop, verifies and lands the card; the circuit
+                // breaker blocks it after repeated failures.
+                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                let max_attempts = payload["max_attempts"].as_u64().unwrap_or(3).min(10) as u32;
+                match self.controller.auto_run_card(card_id, max_attempts) {
+                    Ok(outcome) => ok(serde_json::to_value(outcome).unwrap_or(json!({}))),
+                    Err(err) => bad(&err),
+                }
+            }
             ("POST", ["api", "cards", card_id, "schedule"]) => {
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 let kind = if payload["kind"]["type"].as_str() == Some("daily") {

@@ -167,3 +167,30 @@ fn ctx_deltas(_controller: &Controller, _card: &str) -> usize {
 fn controller_with(_repo: &DisposableRepo) -> Controller {
     Controller::open(&Controller::scratch("m45-ctl"), 1).unwrap()
 }
+
+#[test]
+fn auto_run_route_reports_the_outcome() {
+    let repo = repo_fixture("m45-api", 0);
+    let controller = Arc::new(Controller::open(&Controller::scratch("m45-api"), 1).unwrap());
+    let project = controller.board.create_project("demo").unwrap();
+    harness::git_projects::locate(&controller.board, &project.id, repo.root.to_str().unwrap())
+        .unwrap();
+    let card = controller
+        .board
+        .create_card(&project.id, "api run", "body", 3, &[])
+        .unwrap();
+    let api = harness::server::Api::new(controller);
+
+    let (status, body) = api.handle(
+        "POST",
+        &format!("/api/cards/{}/auto-run", card.id),
+        "{\"max_attempts\": 2}",
+    );
+    assert_eq!(status, 200, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    // Default policy runs scripted with no responses: the run fails honestly
+    // and the card is blocked with the reason, not left running.
+    assert_eq!(parsed["status"], "failed", "{parsed}");
+    assert_eq!(parsed["card_state"], "blocked");
+    assert!(parsed["error"].as_str().unwrap_or("").contains("scripted"));
+}
