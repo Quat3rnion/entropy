@@ -408,6 +408,10 @@ must read what will change first.
 - **Credential grants are warnings.** A setting that lets agents use a
   credential (a provider capability, a plugin capability, a trusted MCP
   server) carries a `.note.warn` that says so, near the control.
+- **Capacity is not failure.** A request the controller refused because a
+  limit is reached (a provider at its concurrency cap: "Model busy") is
+  warning-toned (`.note.warn`, `data-tone="warn"`), apart from real failures,
+  and says how to retry or where to change the limit.
 - **No fake data.** Never invent rows, counts or defaults the controller did
   not send. A missing check renders `not_run` (`.state.not_run`), never
   passed. Unknown is shown as unknown.

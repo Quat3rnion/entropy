@@ -122,3 +122,10 @@ Provider capabilities and Google sign-in (M7.20).
   - The exchange always sends `name`, `endpoint` and `model`, so the controller creates the Gemini provider and keeps the refresh pair encrypted.
   - A legacy answer that carries a refresh pair is discarded, with a warning.
 - Evidence: `docs/evidence/M7.20-capabilities.md`.
+
+Provider concurrency caps (M7.21).
+- **Concurrency** (`ProviderConcurrency.svelte`, `lib/concurrency.js`): every provider card has a Concurrency section under Capabilities. ProvidersView reads `GET /api/concurrency` once; a card shows the row whose `provider_id` matches, and a provider with no row has no limit.
+- **Edit:** the field takes a whole number from 0 to 10000. Save PUTs `{max}` to `/api/concurrency/:provider_id`; an empty field or Clear sends `{max: null}`. 0 pauses the provider. A PUT error (for example a 404 for a provider removed elsewhere) shows in that card.
+- **Counters:** a card with a cap shows `in_flight` and `waiting` as the controller reported them, with Refresh. A failed read is an alert with Retry; a 404 is a status note.
+- **Chat:** a "Model busy" answer (the provider is at its cap) is a warning-toned system message, apart from "No model answered".
+- Evidence: `docs/evidence/M7.21-concurrency.md`.

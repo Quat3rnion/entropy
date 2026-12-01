@@ -14,6 +14,7 @@
   import {api, post, enc} from '../lib/api.js';
   import {relTime, clock, sessionOptions, redactText, shortId, liveSession} from '../lib/format.js';
   import {chatModelOptions, chatModelFields, modelInfo} from '../lib/routing.js';
+  import {isBusy} from '../lib/concurrency.js';
   import {parseHelp, skillCatalog, makeTurn, actionInfo, actionStatus, visibleActions, bound, toolNames} from '../lib/orchestrator.js';
 
   let sessions = $state(null), sessErr = $state(''), sid = $state(''), history = $state(null), histErr = $state('');
@@ -37,7 +38,7 @@
     if (t.error) return [{id: t.id + 'e', turn: t.id, n: ti + 1, title: 'Message refused', status: {label: 'refused', tone: 'bad'}, at: t.at}];
     const acts = visibleActions(t.actions).map((a, k) => { let ri = 0; for (let j = 0; j < k; j++) if (visibleActions(t.actions)[j].type === 'run_tool') ri++; const info = actionInfo(a);
       return {id: t.id + k, turn: t.id, n: ti + 1, title: info.type === 'run_tool' ? `@${a.data?.name}` : info.title, status: actionStatus(a, t.tools, ri), at: t.at}; });
-    return t.modelError ? [{id: t.id + 'm', turn: t.id, n: ti + 1, title: 'No model reply', status: {label: 'no reply', tone: 'bad'}, at: t.at}, ...acts] : acts;
+    return t.modelError ? [{id: t.id + 'm', turn: t.id, n: ti + 1, title: isBusy(t.text) || isBusy(t.modelError) ? 'Model busy' : 'No model reply', status: isBusy(t.text) || isBusy(t.modelError) ? {label: 'busy', tone: 'warn'} : {label: 'no reply', tone: 'bad'}, at: t.at}, ...acts] : acts;
   }).reverse().slice(0, 8));
 
   async function loadSessions() {
@@ -167,7 +168,15 @@
               <div class="m-body"><p class="note bad" role="alert" data-chat-error>The controller refused this message: {t.error}</p></div>
             </div>
           {:else}
-            {#if t.modelError}
+            {#if t.modelError && (isBusy(t.text) || isBusy(t.modelError))}
+              <div class="msg" data-role="system" data-source="turn" data-model-failed data-model-busy>
+                <div class="m-head"><span class="m-role">system</span><span class="badge" data-tone="warn" data-model-state="busy"><span class="shape" aria-hidden="true"></span>busy</span>
+                  {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>
+                <div class="m-body"><p class="note warn" role="alert" data-chat-model-error data-chat-busy><b>Model busy.</b> {redactText(t.modelError)}</p>
+                  <p class="hint xs">The provider is at its concurrency cap, so the controller did not start this request. Send the message again when a request finishes, choose another model above, or change the cap in Control Center, Providers.</p>
+                  <div class="cluster" data-model-help><button class="btn small" onclick={() => goTo('settings:providers')}>Open Control Center, Providers</button></div></div>
+              </div>
+            {:else if t.modelError}
               <div class="msg" data-role="system" data-source="turn" data-model-failed>
                 <div class="m-head"><span class="m-role">system</span><span class="badge" data-tone="bad" data-model-state="error"><span class="shape" aria-hidden="true"></span>no reply</span>
                   {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>

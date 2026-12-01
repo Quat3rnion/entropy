@@ -6,6 +6,7 @@
   import Combo from './Combo.svelte';
   import ProviderCapabilities from './ProviderCapabilities.svelte';
   import AntigravitySignIn from './AntigravitySignIn.svelte';
+  import ProviderConcurrency from './ProviderConcurrency.svelte';
   import {hasCapabilities, discoveredModels, markersLost, markedKeys, capabilityPayload} from '../lib/capabilities.js';
   import {ui, submit} from '../lib/store.svelte.js';
   import {api, post, put, del, enc} from '../lib/api.js';
@@ -27,6 +28,12 @@
     try { list = await api('/providers'); err = ''; list.forEach(loadAuth); }
     catch (e) { err = e.message; }
   }
+  // Concurrency caps: one GET for every card. Only providers with a stored cap are listed; the rest have no limit.
+  let caps = $state(null), capsErr = $state(''), capsLoading = $state(false);
+  async function loadCaps() {
+    capsLoading = true;
+    try { caps = await api('/concurrency'); capsErr = ''; } catch (e) { capsErr = e.message; } finally { capsLoading = false; }
+  }
   async function loadPresets() {
     if (presets || presetErr) return;
     try { presets = await api('/providers/presets'); } catch (e) { presetErr = e.message; }
@@ -35,7 +42,7 @@
     if (oauth) return;
     try { oauth = await api('/providers/presets/oauth'); oauthErr = ''; } catch (e) { oauthErr = e.message; }
   }
-  onMount(load);
+  onMount(() => { load(); loadCaps(); });
   $effect(() => { if (shown) loadPresets(); });
   $effect(() => { if (oauthOpen) loadOauth(); });
 
@@ -160,6 +167,7 @@
               {#if refreshes[p.id]?.restored}<p class="note warn slim" role="status" data-caps-restored>The refresh replaced the model list and dropped the capability markings ({refreshes[p.id].restored.join(', ')}). They were put back.</p>
               {:else if refreshes[p.id]?.lost}<p class="note bad" role="alert" data-caps-lost>The refresh dropped the capability markings ({refreshes[p.id].lost.join(', ')}) and putting them back failed: {refreshes[p.id].restoreErr}. Mark them again below.</p>{/if}
               {#if hasCapabilities(p)}<ProviderCapabilities provider={p} auth={a?.status ?? null} onsaved={load} />{/if}
+              <ProviderConcurrency provider={p} {caps} {capsErr} {capsLoading} onreload={loadCaps} />
             </li>
           {/each}
         </ul>

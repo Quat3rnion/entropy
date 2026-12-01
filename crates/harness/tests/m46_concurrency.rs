@@ -160,6 +160,52 @@ fn prompt_schedule_defers_when_the_provider_is_at_its_limit() {
 }
 
 #[test]
+fn run_due_schedules_propagates_the_deferral() {
+    let controller = Arc::new(Controller::open(&Controller::scratch("m46-due"), 1).unwrap());
+    let project = controller.board.create_project("demo").unwrap();
+    let provider = controller
+        .providers
+        .create_with_protocol(
+            "mock",
+            ProviderKind::Hosted,
+            "model-x",
+            Some("http://127.0.0.1:1"),
+            AuthSource::None,
+            ProviderProtocol::Gemini,
+        )
+        .unwrap();
+    controller.gate.set_limit(&provider.id, Some(0)).unwrap();
+    controller
+        .routes
+        .upsert(&harness::model_routing::ModelRoute {
+            key: "orchestrator".to_string(),
+            project_id: Some(project.id.clone()),
+            primary: harness::model_routing::ModelTarget {
+                provider_id: provider.id,
+                model: "model-x".to_string(),
+            },
+            fallbacks: Vec::new(),
+        })
+        .unwrap();
+    controller
+        .schedules
+        .create_prompt(
+            &project.id,
+            "sweep check",
+            harness::scheduler::ScheduleKind::Interval { seconds: 0 },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+
+    let runs = controller.run_due_schedules().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert!(!runs[0].ok);
+    assert!(runs[0].detail.contains("deferred"), "{}", runs[0].detail);
+    // Unmarked, so the next sweep retries.
+    assert!(controller.run_due_schedules().unwrap().len() == 1);
+}
+
+#[test]
 fn concurrency_api_sets_and_reports_limits() {
     let controller = Arc::new(Controller::open(&Controller::scratch("m46-api"), 1).unwrap());
     let api = Api::new(controller.clone());
