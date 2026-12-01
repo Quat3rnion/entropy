@@ -29,6 +29,7 @@ pub mod execution;
 pub mod extension_catalog;
 pub mod fixture;
 pub mod forge;
+pub mod forge_cli;
 pub mod forge_store;
 pub mod fs;
 pub mod git_projects;
