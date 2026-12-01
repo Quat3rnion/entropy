@@ -56,7 +56,331 @@ impl ChatMessage {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Completion {
     pub text: String,
+    /// Reasoning the provider reported apart from the answer. Empty when the
+    /// model gave none.
+    pub thinking: String,
     pub sample: UsageSample,
+}
+
+/// One increment of a streamed completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatEvent {
+    /// Reasoning text, shown apart from the answer.
+    Thinking(String),
+    /// Answer text.
+    Delta(String),
+}
+
+/// Splits inline `<think>...</think>` reasoning out of answer text that
+/// arrives in arbitrary chunks (local reasoning models emit it in content).
+#[derive(Default)]
+struct ThinkSplitter {
+    pending: String,
+    inside: bool,
+}
+
+impl ThinkSplitter {
+    const OPEN: &'static str = "<think>";
+    const CLOSE: &'static str = "</think>";
+
+    /// Feed a chunk; returns the classified pieces ready to emit.
+    fn feed(&mut self, chunk: &str) -> Vec<ChatEvent> {
+        self.pending.push_str(chunk);
+        let mut out = Vec::new();
+        loop {
+            let tag = if self.inside { Self::CLOSE } else { Self::OPEN };
+            if let Some(at) = self.pending.find(tag) {
+                let before: String = self.pending[..at].to_string();
+                self.emit(&before, &mut out);
+                self.pending = self.pending[at + tag.len()..].to_string();
+                self.inside = !self.inside;
+                continue;
+            }
+            // Hold back a suffix that could be the start of a split tag.
+            let keep = (1..tag.len())
+                .rev()
+                .find(|n| self.pending.ends_with(&tag[..*n]))
+                .unwrap_or(0);
+            let cut = self.pending.len() - keep;
+            let ready: String = self.pending[..cut].to_string();
+            self.emit(&ready, &mut out);
+            self.pending = self.pending[cut..].to_string();
+            return out;
+        }
+    }
+
+    fn finish(&mut self) -> Vec<ChatEvent> {
+        let rest = std::mem::take(&mut self.pending);
+        let mut out = Vec::new();
+        self.emit(&rest, &mut out);
+        out
+    }
+
+    fn emit(&self, text: &str, out: &mut Vec<ChatEvent>) {
+        if text.is_empty() {
+            return;
+        }
+        out.push(if self.inside {
+            ChatEvent::Thinking(text.to_string())
+        } else {
+            ChatEvent::Delta(text.to_string())
+        });
+    }
+}
+
+/// Accumulates streamed events into the final completion while forwarding
+/// each one to the caller.
+struct Accumulator<'a> {
+    sink: &'a mut dyn FnMut(ChatEvent),
+    splitter: ThinkSplitter,
+    text: String,
+    thinking: String,
+}
+
+impl<'a> Accumulator<'a> {
+    fn new(sink: &'a mut dyn FnMut(ChatEvent)) -> Self {
+        Self {
+            sink,
+            splitter: ThinkSplitter::default(),
+            text: String::new(),
+            thinking: String::new(),
+        }
+    }
+
+    fn content(&mut self, chunk: &str) {
+        for event in self.splitter.feed(chunk) {
+            self.push(event);
+        }
+    }
+
+    fn reasoning(&mut self, chunk: &str) {
+        if !chunk.is_empty() {
+            self.push(ChatEvent::Thinking(chunk.to_string()));
+        }
+    }
+
+    fn push(&mut self, event: ChatEvent) {
+        match &event {
+            ChatEvent::Thinking(text) => self.thinking.push_str(text),
+            ChatEvent::Delta(text) => self.text.push_str(text),
+        }
+        (self.sink)(event);
+    }
+
+    fn finish(mut self, sample: UsageSample) -> Completion {
+        for event in self.splitter.finish() {
+            self.push(event);
+        }
+        Completion {
+            text: self.text.trim_start().to_string(),
+            thinking: self.thinking.trim().to_string(),
+            sample,
+        }
+    }
+}
+
+/// Read a server-sent-events body line by line and hand each `data:` payload
+/// (with its `event:` name, if any) to `on_data`. Stops at `[DONE]`.
+fn read_sse(
+    response: reqwest::blocking::Response,
+    mut on_data: impl FnMut(Option<&str>, &str),
+) -> Result<(), ChatModelError> {
+    use std::io::BufRead;
+    let reader = std::io::BufReader::new(response);
+    let mut event: Option<String> = None;
+    for line in reader.lines() {
+        let line = line.map_err(|err| ChatModelError::Decode(err.to_string()))?;
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            event = None;
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("event:") {
+            event = Some(name.trim().to_string());
+        } else if let Some(data) = line.strip_prefix("data:") {
+            let data = data.trim();
+            if data == "[DONE]" {
+                break;
+            }
+            on_data(event.as_deref(), data);
+        }
+    }
+    Ok(())
+}
+
+/// Stream one completion. Each answer or reasoning increment goes to `sink`
+/// as it arrives; the returned completion holds the full text, reasoning and
+/// usage. Gemini, which has no streaming path here yet, emits its whole
+/// answer as one delta.
+pub fn complete_streaming(
+    provider: &ProviderConfig,
+    secret: Option<&str>,
+    system: &str,
+    messages: &[ChatMessage],
+    sink: &mut dyn FnMut(ChatEvent),
+) -> Result<Completion, ChatModelError> {
+    let endpoint = provider
+        .endpoint
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or(ChatModelError::MissingEndpoint)?;
+    match provider.protocol {
+        ProviderProtocol::OpenAI => {
+            stream_openai(provider, endpoint, secret, system, messages, sink)
+        }
+        ProviderProtocol::Anthropic => {
+            stream_anthropic(provider, endpoint, secret, system, messages, sink)
+        }
+        ProviderProtocol::Gemini => {
+            let completion =
+                complete_gemini_chat(provider, endpoint, secret.unwrap_or(""), system, messages)?;
+            if !completion.thinking.is_empty() {
+                sink(ChatEvent::Thinking(completion.thinking.clone()));
+            }
+            sink(ChatEvent::Delta(completion.text.clone()));
+            Ok(completion)
+        }
+    }
+}
+
+fn streaming_client() -> Result<reqwest::blocking::Client, ChatModelError> {
+    // A long answer streams for minutes; the bound is generous but finite,
+    // and connecting still fails fast on a dead peer.
+    reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(900))
+        .build()
+        .map_err(|err| ChatModelError::Http(err.to_string()))
+}
+
+fn stream_openai(
+    provider: &ProviderConfig,
+    endpoint: &str,
+    secret: Option<&str>,
+    system: &str,
+    messages: &[ChatMessage],
+    sink: &mut dyn FnMut(ChatEvent),
+) -> Result<Completion, ChatModelError> {
+    let mut all = Vec::with_capacity(messages.len() + 1);
+    all.push(json!({ "role": "system", "content": system }));
+    for message in messages {
+        all.push(json!({ "role": message.role, "content": message.content }));
+    }
+    let body = json!({
+        "model": provider.model,
+        "messages": all,
+        "max_tokens": 4096,
+        "stream": true,
+        "stream_options": {"include_usage": true},
+    });
+    let started = Instant::now();
+    let mut request = streaming_client()?.post(join_url(endpoint, "chat/completions"));
+    if let Some(secret) = secret {
+        request = request.bearer_auth(secret);
+    }
+    let response = request
+        .json(&body)
+        .send()
+        .map_err(|err| ChatModelError::Http(err.to_string()))?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        let raw = response.text().unwrap_or_default();
+        return Err(status_error(status, &raw, secret));
+    }
+    let mut acc = Accumulator::new(sink);
+    let mut sample = UsageSample::default();
+    read_sse(response, |_, data| {
+        let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+            return;
+        };
+        let delta = &chunk["choices"][0]["delta"];
+        for key in ["reasoning_content", "reasoning"] {
+            if let Some(text) = delta[key].as_str() {
+                acc.reasoning(text);
+            }
+        }
+        if let Some(text) = delta["content"].as_str() {
+            acc.content(text);
+        }
+        if chunk["usage"].is_object() {
+            sample.input_tokens = chunk["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+            sample.output_tokens = chunk["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+            sample.cache_read_tokens = chunk["usage"]["prompt_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .unwrap_or(0);
+        }
+    })?;
+    sample.latency_ms = (started.elapsed().as_millis() as u64).max(1);
+    Ok(acc.finish(sample))
+}
+
+fn stream_anthropic(
+    provider: &ProviderConfig,
+    endpoint: &str,
+    secret: Option<&str>,
+    system: &str,
+    messages: &[ChatMessage],
+    sink: &mut dyn FnMut(ChatEvent),
+) -> Result<Completion, ChatModelError> {
+    let all: Vec<Value> = messages
+        .iter()
+        .map(|message| json!({ "role": message.role, "content": message.content }))
+        .collect();
+    let body = json!({
+        "model": provider.model,
+        "system": system,
+        "messages": all,
+        "max_tokens": 4096,
+        "stream": true,
+    });
+    let started = Instant::now();
+    let mut request = streaming_client()?
+        .post(join_url(endpoint, "v1/messages"))
+        .header("anthropic-version", "2023-06-01");
+    if let Some(secret) = secret {
+        request = request.header("x-api-key", secret);
+    }
+    let response = request
+        .json(&body)
+        .send()
+        .map_err(|err| ChatModelError::Http(err.to_string()))?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        let raw = response.text().unwrap_or_default();
+        return Err(status_error(status, &raw, secret));
+    }
+    let mut acc = Accumulator::new(sink);
+    let mut sample = UsageSample::default();
+    read_sse(response, |_, data| {
+        let Ok(event) = serde_json::from_str::<Value>(data) else {
+            return;
+        };
+        match event["type"].as_str() {
+            Some("message_start") => {
+                let usage = &event["message"]["usage"];
+                sample.input_tokens = usage["input_tokens"].as_u64().unwrap_or(0);
+                sample.cache_read_tokens = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
+            }
+            Some("content_block_delta") => {
+                let delta = &event["delta"];
+                match delta["type"].as_str() {
+                    Some("thinking_delta") => {
+                        acc.reasoning(delta["thinking"].as_str().unwrap_or(""))
+                    }
+                    Some("text_delta") => acc.content(delta["text"].as_str().unwrap_or("")),
+                    _ => {}
+                }
+            }
+            Some("message_delta") => {
+                if let Some(output) = event["usage"]["output_tokens"].as_u64() {
+                    sample.output_tokens = output;
+                }
+            }
+            _ => {}
+        }
+    })?;
+    sample.latency_ms = (started.elapsed().as_millis() as u64).max(1);
+    Ok(acc.finish(sample))
 }
 
 fn join_url(base: &str, path: &str) -> String {
@@ -267,10 +591,17 @@ fn complete_openai(
     }
     let parsed: Value =
         serde_json::from_str(&raw).map_err(|err| ChatModelError::Decode(err.to_string()))?;
-    let text = parsed["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
+    let message = &parsed["choices"][0]["message"];
+    let mut ignore = |_event: ChatEvent| {};
+    let mut acc = Accumulator::new(&mut ignore);
+    for key in ["reasoning_content", "reasoning"] {
+        if let Some(text) = message[key].as_str() {
+            acc.reasoning(text);
+        }
+    }
+    acc.content(message["content"].as_str().unwrap_or(""));
+    let split = acc.finish(UsageSample::default());
+    let (text, thinking) = (split.text, split.thinking);
     let input = parsed["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
     let output = parsed["usage"]["completion_tokens"].as_u64().unwrap_or(0);
     let cache = parsed["usage"]["prompt_tokens_details"]["cached_tokens"]
@@ -278,6 +609,7 @@ fn complete_openai(
         .unwrap_or(0);
     Ok(Completion {
         text,
+        thinking,
         sample: UsageSample {
             input_tokens: input,
             output_tokens: output,
@@ -350,6 +682,7 @@ fn complete_anthropic(
         .unwrap_or(0);
     Ok(Completion {
         text,
+        thinking: String::new(),
         sample: UsageSample {
             input_tokens: input,
             output_tokens: output,
@@ -428,6 +761,7 @@ fn complete_gemini_chat(
         .unwrap_or(0);
     Ok(Completion {
         text,
+        thinking: String::new(),
         sample: UsageSample {
             input_tokens: input,
             output_tokens: output,

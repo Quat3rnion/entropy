@@ -7,7 +7,7 @@
 //! the card on done, review or blocked with the evidence recorded. Every
 //! transition is the same one a worker via the CLI would take.
 
-use crate::agent::{AgentError, AgentLoop, ProjectPolicy, RunOptions};
+use crate::agent::{AgentLoop, ProjectPolicy, RunOptions};
 use crate::board::{Card, CardStatus};
 use crate::tools::{ToolContext, ToolRegistry, ToolServices};
 use serde::{Deserialize, Serialize};

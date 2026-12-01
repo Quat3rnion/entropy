@@ -2517,6 +2517,14 @@ impl Api {
         token: Option<&str>,
     ) -> (u16, String) {
         let route = path.split('?').next().unwrap_or(path);
+        if let Err(refusal) = self.authorize(route, token) {
+            return refusal;
+        }
+        self.handle_inner(method, path, body)
+    }
+
+    /// The session check every route shares, streamed or not.
+    fn authorize(&self, route: &str, token: Option<&str>) -> Result<(), (u16, String)> {
         let public = matches!(
             route,
             "/api/health" | "/api/auth/login" | "/api/auth/session"
@@ -2531,7 +2539,7 @@ impl Api {
                 None => Err("an owner session is required".to_string()),
             };
             if let Err(err) = owner {
-                return (401, json!({"error": err}).to_string());
+                return Err((401, json!({"error": err}).to_string()));
             }
         }
         if self.require_auth && !public {
@@ -2543,14 +2551,54 @@ impl Api {
                 None => Err("a session token is required".to_string()),
             };
             if let Err(err) = role {
-                return (401, json!({"error": err}).to_string());
+                return Err((401, json!({"error": err}).to_string()));
             }
         }
-        self.handle_inner(method, path, body)
+        Ok(())
     }
 
     pub fn handle(&self, method: &str, path: &str, body: &str) -> (u16, String) {
         self.handle_with_auth(method, path, body, None)
+    }
+
+    /// Streamed chat as server-sent events. Frames: `thinking` and `delta`
+    /// carry JSON strings as they arrive; `done` carries the full chat
+    /// response (the same JSON as POST /api/chat); `error` carries a
+    /// message when the request itself was refused.
+    pub fn stream_chat(&self, body: &str, emit: &mut dyn FnMut(&str)) -> Result<(), String> {
+        let frame = |event: &str, data: &Value| format!("event: {event}\ndata: {data}\n\n");
+        let payload: Value = match serde_json::from_str(body) {
+            Ok(value) => value,
+            Err(err) => {
+                emit(&frame("error", &json!(err.to_string())));
+                return Err(err.to_string());
+            }
+        };
+        let mut forward = |event: crate::chat_model::ChatEvent| {
+            let text = match event {
+                crate::chat_model::ChatEvent::Thinking(text) => frame("thinking", &json!(text)),
+                crate::chat_model::ChatEvent::Delta(text) => frame("delta", &json!(text)),
+            };
+            emit(&text);
+        };
+        let result = self.controller.chat_streaming(
+            payload["project_id"].as_str().unwrap_or(""),
+            payload["session_id"].as_str(),
+            payload["input"].as_str().unwrap_or(""),
+            payload["provider_id"].as_str(),
+            payload["route_key"].as_str(),
+            &mut forward,
+        );
+        match result {
+            Ok(response) => {
+                emit(&frame("done", &json!(response)));
+                Ok(())
+            }
+            Err(err) => {
+                emit(&frame("error", &json!(err)));
+                Err(err)
+            }
+        }
     }
 
     fn card_action(&self, card_id: &str, action: &str) -> (u16, String) {
@@ -2571,64 +2619,113 @@ impl Api {
 
     /// Serve HTTP until the process is stopped. Used by the single-host
     /// deployment in M8.
-    pub fn serve(&self, addr: &str) -> Result<(), String> {
-        // Due schedules are swept at most once a minute on the server loop.
-        // The controller is not Send, so this stays on the serving thread.
-        let mut last_sweep = std::time::Instant::now()
-            .checked_sub(std::time::Duration::from_secs(60))
-            .unwrap_or_else(std::time::Instant::now);
-        let server = tiny_http::Server::http(addr).map_err(|e| e.to_string())?;
-        for mut request in server.incoming_requests() {
-            if last_sweep.elapsed() >= std::time::Duration::from_secs(60) {
-                last_sweep = std::time::Instant::now();
-                if let Err(err) = self.controller.run_due_schedules() {
-                    eprintln!("schedule sweep failed: {err}");
-                }
-                // Drain queued provider work as capacity frees up.
-                if let Err(err) = self.controller.drain_provider_queues() {
-                    eprintln!("queue drain failed: {err}");
-                }
-                // Automatic card runs opted in by execution overrides.
-                if let Err(err) = self.controller.auto_sweep() {
-                    eprintln!("auto sweep failed: {err}");
-                }
-                // Daily retention sweep: keep 30 days of operational history.
-                let _ = self.controller.prune_history(30);
+    /// Serve HTTP until the process is stopped. Each request runs on its own
+    /// thread, so a streamed chat answer never blocks other requests. The
+    /// maintenance sweep runs on its own thread once a minute.
+    pub fn serve(self: &Arc<Self>, addr: &str) -> Result<(), String> {
+        let sweeper = Arc::clone(self);
+        std::thread::spawn(move || loop {
+            let controller = &sweeper.controller;
+            if let Err(err) = controller.run_due_schedules() {
+                eprintln!("schedule sweep failed: {err}");
             }
-            let method = format!("{:?}", request.method()).to_uppercase();
-            let path = request.url().to_string();
-            let mut body = String::new();
-            let _ = request.as_reader().read_to_string(&mut body);
-            let token = request
-                .headers()
-                .iter()
-                .find(|header| {
-                    header
-                        .field
-                        .as_str()
-                        .as_str()
-                        .eq_ignore_ascii_case("cookie")
-                })
-                .and_then(|header| {
-                    header.value.as_str().split(';').find_map(|part| {
-                        let (name, value) = part.trim().split_once('=')?;
-                        if name.eq_ignore_ascii_case("entropy_session") {
-                            Some(value)
-                        } else {
-                            None
-                        }
-                    })
-                });
-            let (status, text) = self.handle_with_auth(&method, &path, &body, token);
-            let response = Response::from_string(text)
-                .with_status_code(StatusCode(status))
-                .with_header(
-                    Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap(),
-                );
-            let _ = request.respond(response);
+            // Drain queued provider work as capacity frees up.
+            if let Err(err) = controller.drain_provider_queues() {
+                eprintln!("queue drain failed: {err}");
+            }
+            // Automatic card runs opted in by execution overrides.
+            if let Err(err) = controller.auto_sweep() {
+                eprintln!("auto sweep failed: {err}");
+            }
+            // Retention sweep: keep 30 days of operational history.
+            let _ = controller.prune_history(30);
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        });
+        let server = tiny_http::Server::http(addr).map_err(|e| e.to_string())?;
+        for request in server.incoming_requests() {
+            let api = Arc::clone(self);
+            std::thread::spawn(move || api.respond(request));
         }
         Ok(())
     }
+
+    fn respond(&self, mut request: tiny_http::Request) {
+        let method = format!("{:?}", request.method()).to_uppercase();
+        let path = request.url().to_string();
+        let mut body = String::new();
+        let _ = request.as_reader().read_to_string(&mut body);
+        let token = request
+            .headers()
+            .iter()
+            .find(|header| {
+                header
+                    .field
+                    .as_str()
+                    .as_str()
+                    .eq_ignore_ascii_case("cookie")
+            })
+            .and_then(|header| {
+                header.value.as_str().split(';').find_map(|part| {
+                    let (name, value) = part.trim().split_once('=')?;
+                    if name.eq_ignore_ascii_case("entropy_session") {
+                        Some(value.to_string())
+                    } else {
+                        None
+                    }
+                })
+            });
+        let route = path.split('?').next().unwrap_or(&path).to_string();
+        if method == "POST" && route == "/api/chat/stream" {
+            // Authorize exactly like any other route before streaming.
+            if let Err((status, text)) = self.authorize(&route, token.as_deref()) {
+                let _ = request.respond(json_response(status, text));
+                return;
+            }
+            // tiny_http's chunked encoder buffers 8 KB before writing, which
+            // would hold every small delta. Write the response head and the
+            // chunk framing ourselves and flush after each event.
+            let mut writer = request.into_writer();
+            let head = "HTTP/1.1 200 OK\r\n\
+                        Content-Type: text/event-stream\r\n\
+                        Cache-Control: no-cache\r\n\
+                        X-Accel-Buffering: no\r\n\
+                        Transfer-Encoding: chunked\r\n\
+                        Connection: close\r\n\r\n";
+            if writer
+                .write_all(head.as_bytes())
+                .and_then(|_| writer.flush())
+                .is_err()
+            {
+                return;
+            }
+            let mut open = true;
+            let _ = self.stream_chat(&body, &mut |frame| {
+                if !open || frame.is_empty() {
+                    return;
+                }
+                let chunk = format!("{:x}\r\n{frame}\r\n", frame.len());
+                // A client that went away stops the writes, not the run: the
+                // answer is still recorded in the session.
+                open = writer
+                    .write_all(chunk.as_bytes())
+                    .and_then(|_| writer.flush())
+                    .is_ok();
+            });
+            if open {
+                let _ = writer.write_all(b"0\r\n\r\n");
+                let _ = writer.flush();
+            }
+            return;
+        }
+        let (status, text) = self.handle_with_auth(&method, &path, &body, token.as_deref());
+        let _ = request.respond(json_response(status, text));
+    }
+}
+
+fn json_response(status: u16, text: String) -> Response<std::io::Cursor<Vec<u8>>> {
+    Response::from_string(text)
+        .with_status_code(StatusCode(status))
+        .with_header(Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap())
 }
 
 fn parse_compaction_method(value: &str) -> crate::compaction::Method {

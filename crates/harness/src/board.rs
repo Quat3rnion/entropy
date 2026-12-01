@@ -1259,7 +1259,7 @@ impl Board {
                         "needs_input" => Ok(BlockKind::NeedsInput),
                         "capability" => Ok(BlockKind::Capability),
                         "transient" => Ok(BlockKind::Transient),
-                        other => Err(rusqlite::Error::InvalidColumnType(
+                        _ => Err(rusqlite::Error::InvalidColumnType(
                             0,
                             "kind".into(),
                             rusqlite::types::Type::Text,

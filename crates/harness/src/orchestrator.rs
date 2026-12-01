@@ -41,6 +41,10 @@ pub struct ChatResponse {
     /// Controller-side failure, such as no configured model or a failed call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The model's reasoning, kept apart from the answer when the provider
+    /// reports it (reasoning fields, thinking blocks or <think> tags).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
 }
 
 /// Prepare an operator message. The controller must authorize and apply any intents.
@@ -57,6 +61,7 @@ pub fn prepare(
         actions: Vec::new(),
         model: None,
         error: None,
+        thinking: None,
     };
 
     let command = input.trim_start();

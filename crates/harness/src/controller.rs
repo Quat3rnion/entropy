@@ -1410,6 +1410,40 @@ impl Controller {
         provider_id: Option<&str>,
         route_key: Option<&str>,
     ) -> Result<orchestrator::ChatResponse, String> {
+        self.chat_with(project_id, session_id, input, provider_id, route_key, None)
+    }
+
+    /// Chat with the answer streamed: each reasoning or answer increment goes
+    /// to `sink` as the provider sends it. The returned response is the same
+    /// as `chat` returns, with `thinking` set when the model reasoned.
+    pub fn chat_streaming(
+        &self,
+        project_id: &str,
+        session_id: Option<&str>,
+        input: &str,
+        provider_id: Option<&str>,
+        route_key: Option<&str>,
+        sink: &mut dyn FnMut(chat_model::ChatEvent),
+    ) -> Result<orchestrator::ChatResponse, String> {
+        self.chat_with(
+            project_id,
+            session_id,
+            input,
+            provider_id,
+            route_key,
+            Some(sink),
+        )
+    }
+
+    fn chat_with(
+        &self,
+        project_id: &str,
+        session_id: Option<&str>,
+        input: &str,
+        provider_id: Option<&str>,
+        route_key: Option<&str>,
+        sink: Option<&mut dyn FnMut(chat_model::ChatEvent)>,
+    ) -> Result<orchestrator::ChatResponse, String> {
         let mut skills: Vec<String> = self
             .extensions
             .list(
@@ -1556,14 +1590,27 @@ impl Controller {
                                 }
                             };
                             let _ = &permit;
-                            match chat_model::complete(
-                                &provider,
-                                secret.as_deref(),
-                                &system,
-                                &history,
-                            ) {
+                            let result = match sink {
+                                Some(sink) => chat_model::complete_streaming(
+                                    &provider,
+                                    secret.as_deref(),
+                                    &system,
+                                    &history,
+                                    sink,
+                                ),
+                                None => chat_model::complete(
+                                    &provider,
+                                    secret.as_deref(),
+                                    &system,
+                                    &history,
+                                ),
+                            };
+                            match result {
                                 Ok(completion) => {
                                     response.text = completion.text;
+                                    if !completion.thinking.is_empty() {
+                                        response.thinking = Some(completion.thinking);
+                                    }
                                     response.model = Some(label.clone());
                                     self.plugins.emit(
                                         "model_response",

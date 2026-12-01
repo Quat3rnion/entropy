@@ -1,0 +1,273 @@
+//! Streaming chat: provider deltas reach the caller as they arrive, reasoning
+//! is separated from the answer (reasoning_content fields, Anthropic thinking
+//! blocks and inline <think> tags), and the final response carries both.
+
+use harness::chat_model::{self, ChatEvent, ChatMessage};
+use harness::controller::Controller;
+use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
+use std::io::Read;
+use std::sync::Arc;
+use tiny_http::{Header, Response, Server};
+
+/// Serve one streamed completion body verbatim as text/event-stream.
+fn serve_stream(body: &'static str) -> String {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    std::thread::spawn(move || {
+        if let Ok(mut request) = server.recv() {
+            let mut sink = String::new();
+            let _ = request.as_reader().read_to_string(&mut sink);
+            let response = Response::from_string(body).with_header(
+                Header::from_bytes(&b"Content-Type"[..], &b"text/event-stream"[..]).unwrap(),
+            );
+            let _ = request.respond(response);
+        }
+    });
+    base
+}
+
+const OPENAI_STREAM: &str = concat!(
+    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Think \"}}]}\n\n",
+    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hard.\"}}]}\n\n",
+    "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+    "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n",
+    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4}}\n\n",
+    "data: [DONE]\n\n",
+);
+
+const TAGGED_STREAM: &str = concat!(
+    "data: {\"choices\":[{\"delta\":{\"content\":\"<thi\"}}]}\n\n",
+    "data: {\"choices\":[{\"delta\":{\"content\":\"nk>plan it</th\"}}]}\n\n",
+    "data: {\"choices\":[{\"delta\":{\"content\":\"ink>Answer\"}}]}\n\n",
+    "data: [DONE]\n\n",
+);
+
+const ANTHROPIC_STREAM: &str = concat!(
+    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"weigh\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Done\"}}\n\n",
+    "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":3}}\n\n",
+    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+);
+
+fn provider(base: &str, protocol: ProviderProtocol) -> harness::provider_config::ProviderConfig {
+    harness::provider_config::ProviderConfig {
+        id: "prv-test".to_string(),
+        name: "mock".to_string(),
+        kind: ProviderKind::Local,
+        model: "model-x".to_string(),
+        endpoint: Some(base.to_string()),
+        auth: AuthSource::None,
+        protocol,
+        models: Vec::new(),
+        max_concurrency: None,
+        enabled: true,
+    }
+}
+
+fn collect(base: &str, protocol: ProviderProtocol) -> (chat_model::Completion, Vec<ChatEvent>) {
+    let mut events = Vec::new();
+    let completion = chat_model::complete_streaming(
+        &provider(base, protocol),
+        None,
+        "system",
+        &[ChatMessage::user("hi")],
+        &mut |event| events.push(event),
+    )
+    .unwrap();
+    (completion, events)
+}
+
+#[test]
+fn openai_stream_separates_reasoning_and_streams_deltas() {
+    let (completion, events) = collect(&serve_stream(OPENAI_STREAM), ProviderProtocol::OpenAI);
+    assert_eq!(completion.text, "Hello");
+    assert_eq!(completion.thinking, "Think hard.");
+    assert_eq!(completion.sample.output_tokens, 4);
+    let deltas: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            ChatEvent::Delta(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deltas, vec!["Hel", "lo"], "deltas arrive separately");
+    assert!(matches!(events[0], ChatEvent::Thinking(_)), "{events:?}");
+}
+
+#[test]
+fn inline_think_tags_split_across_chunks_become_thinking() {
+    let (completion, _) = collect(&serve_stream(TAGGED_STREAM), ProviderProtocol::OpenAI);
+    assert_eq!(completion.thinking, "plan it");
+    assert_eq!(completion.text, "Answer");
+}
+
+#[test]
+fn anthropic_stream_reports_thinking_blocks() {
+    let (completion, events) =
+        collect(&serve_stream(ANTHROPIC_STREAM), ProviderProtocol::Anthropic);
+    assert_eq!(completion.thinking, "weigh");
+    assert_eq!(completion.text, "Done");
+    assert_eq!(completion.sample.input_tokens, 5);
+    assert_eq!(completion.sample.output_tokens, 3);
+    assert!(events.contains(&ChatEvent::Delta("Done".to_string())));
+}
+
+#[test]
+fn controller_chat_streams_and_returns_thinking() {
+    let base = serve_stream(OPENAI_STREAM);
+    let controller = Arc::new(Controller::open(&Controller::scratch("m51-chat"), 1).unwrap());
+    let project = controller.board.create_project("demo").unwrap();
+    controller
+        .providers
+        .create_with_protocol(
+            "mock",
+            ProviderKind::Local,
+            "model-x",
+            Some(&base),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    let mut events = Vec::new();
+    let response = controller
+        .chat_streaming(&project.id, None, "hello", None, None, &mut |event| {
+            events.push(event)
+        })
+        .unwrap();
+    assert!(response.error.is_none(), "{:?}", response.error);
+    assert_eq!(response.text, "Hello");
+    assert_eq!(response.thinking.as_deref(), Some("Think hard."));
+    assert!(events.iter().any(|e| matches!(e, ChatEvent::Delta(_))));
+}
+
+#[test]
+fn stream_route_emits_server_sent_events() {
+    let base = serve_stream(OPENAI_STREAM);
+    let controller = Arc::new(Controller::open(&Controller::scratch("m51-route"), 1).unwrap());
+    let project = controller.board.create_project("demo").unwrap();
+    controller
+        .providers
+        .create_with_protocol(
+            "mock",
+            ProviderKind::Local,
+            "model-x",
+            Some(&base),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    let api = harness::server::Api::new(controller);
+    let body = serde_json::json!({"project_id": project.id, "input": "hello"}).to_string();
+    let mut sse = String::new();
+    api.stream_chat(&body, &mut |frame| sse.push_str(frame))
+        .unwrap();
+    assert!(sse.contains("event: thinking\n"), "{sse}");
+    assert!(sse.contains("event: delta\ndata: \"Hel\"\n\n"), "{sse}");
+    let done = sse
+        .split("event: done\ndata: ")
+        .nth(1)
+        .expect("a done event");
+    let response: serde_json::Value =
+        serde_json::from_str(done.trim_end()).expect("done carries the response JSON");
+    assert_eq!(response["text"], "Hello");
+    assert_eq!(response["thinking"], "Think hard.");
+}
+
+/// A provider that sends its first chunk, then waits, then finishes. Raw
+/// socket writes with explicit chunk framing, so the fixture itself does not
+/// buffer (tiny_http's own chunked encoder holds 8 KB).
+fn serve_slow_stream(pause: std::time::Duration) -> String {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    std::thread::spawn(move || {
+        if let Ok(mut request) = server.recv() {
+            let mut sink = String::new();
+            let _ = request.as_reader().read_to_string(&mut sink);
+            let mut writer = request.into_writer();
+            use std::io::Write;
+            let chunk = |text: &str| format!("{:x}\r\n{text}\r\n", text.len());
+            let _ = writer.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            );
+            let _ = writer.write_all(
+                chunk("data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n").as_bytes(),
+            );
+            let _ = writer.flush();
+            std::thread::sleep(pause);
+            let _ = writer.write_all(
+                chunk(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\" last\"}}]}\n\ndata: [DONE]\n\n",
+                )
+                .as_bytes(),
+            );
+            let _ = writer.write_all(b"0\r\n\r\n");
+            let _ = writer.flush();
+        }
+    });
+    base
+}
+
+#[test]
+fn the_served_stream_arrives_incrementally_and_does_not_block_other_requests() {
+    let base = serve_slow_stream(std::time::Duration::from_millis(1500));
+    let controller = Arc::new(Controller::open(&Controller::scratch("m51-serve"), 1).unwrap());
+    let project = controller.board.create_project("demo").unwrap();
+    controller
+        .providers
+        .create_with_protocol(
+            "mock",
+            ProviderKind::Local,
+            "model-x",
+            Some(&base),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    let api = Arc::new(harness::server::Api::new(controller));
+    let port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let addr = format!("127.0.0.1:{port}");
+    let serving = Arc::clone(&api);
+    let listen = addr.clone();
+    std::thread::spawn(move || serving.serve(&listen));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+
+    let started = std::time::Instant::now();
+    let client = reqwest::blocking::Client::new();
+    let mut response = client
+        .post(format!("http://{addr}/api/chat/stream"))
+        .body(serde_json::json!({"project_id": project.id, "input": "hi"}).to_string())
+        .send()
+        .unwrap();
+    assert_eq!(
+        response.headers()["content-type"].to_str().unwrap(),
+        "text/event-stream"
+    );
+    // The first delta arrives before the provider's pause ends.
+    let mut seen = String::new();
+    let mut buffer = [0u8; 256];
+    while !seen.contains("\"first\"") {
+        let n = response.read(&mut buffer).unwrap();
+        assert!(n > 0, "stream ended early: {seen}");
+        seen.push_str(&String::from_utf8_lossy(&buffer[..n]));
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(1400),
+        "first delta was buffered: {:?}",
+        started.elapsed()
+    );
+    // While the stream is open, another request is answered.
+    let health = client
+        .get(format!("http://{addr}/api/health"))
+        .send()
+        .unwrap();
+    assert_eq!(health.status().as_u16(), 200);
+    let mut rest = String::new();
+    response.read_to_string(&mut rest).unwrap();
+    seen.push_str(&rest);
+    assert!(seen.contains("event: done"), "{seen}");
+    assert!(seen.contains("first last"), "{seen}");
+}

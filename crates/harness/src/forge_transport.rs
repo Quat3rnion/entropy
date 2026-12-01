@@ -3,7 +3,7 @@
 //! made per controller, not per call, so a run's forge operations stay on
 //! one transport.
 
-use crate::forge_cli::{CliForgeError, GlabCli};
+use crate::forge_cli::CliForgeError;
 use std::time::Duration;
 
 /// Which transport a forge client uses; reported so the operator sees it.
