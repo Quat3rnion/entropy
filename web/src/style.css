@@ -964,3 +964,14 @@ dialog.dialog::backdrop { background: rgba(8, 5, 14, 0.6); }
 .autorun-field { flex: 0 1 140px; }
 .autorun-form .btn { min-height: var(--ctl); }
 @media (max-width: 760px) { .c-route { padding: var(--s-1) var(--s-3); } .c-route-pick { flex-basis: 100%; max-width: none; } .autorun-field { flex: 1 1 140px; } }
+
+/* Sessions (M7.24): an unknown session is warning-toned with a dashed hollow square, apart from running (accent dot), waiting (warn triangle)
+   and completed (ok dot). The search field and its Clear button share a row and wrap at 360px; the button takes the field height. */
+[data-session='unknown'] { --tone: var(--warn); }
+[data-session='unknown'] .shape { background: transparent; border: 2px dashed var(--tone); border-radius: 2px; }
+.sess-search { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); flex: 1 1 260px; min-width: 0; }
+.sess-search .btn { min-height: var(--ctl); }
+[data-search-error] .note { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s-2); }
+[data-search-error] .note > p { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.reconcile { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2) var(--s-3); min-width: 0; }
+.reconcile > .hint { flex-basis: 100%; margin: 0; }

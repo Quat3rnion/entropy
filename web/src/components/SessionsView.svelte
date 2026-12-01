@@ -9,26 +9,36 @@
   import Markdown from './Markdown.svelte';
   import {api, post, enc} from '../lib/api.js';
   import {relTime, clock, shortId, usageStats, pct, num, sessionRows, splitInjections, redactText, liveSession, sessionOptions, runOptions, recipientOptions, agentOptions} from '../lib/format.js';
+  import {sessionSearchPath, searchProblem, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, UNKNOWN_HINT} from '../lib/sessions.js';
 
   let top = $state('sessions'), scope = $state(ui.project ? 'project' : 'all');
   let list = $state(null), listErr = $state('');
   let transcript = $state(null), trErr = $state(''), usage = $state(null), usageErr = $state('');
   let trSource = $state(false);
   let text = $state(''), inj = $state(null), injErr = $state(''), traces = $state(null), traceErr = $state('');
-  let goal = $state(''), agent = $state(''), showNew = $state(false), remoteIds = $state([]);
+  let goal = $state(''), agent = $state(''), showNew = $state(false);
+  let found = $state(null), foundErr = $state(''), rcErr = $state({id: '', msg: ''});
   let runs = $state(null), runsErr = $state(''), runSel = $state(''), runScope = $state('project'), hbNote = $state('operator heartbeat'), reclaimSecs = $state(60), reclaimLimit = $state(2), reclaimed = $state(null);
   let b = $state({recipients: [], body: ''}), receipts = $state(null);
-  const sel = $derived((list ?? []).find(s => s.id === ui.session));
+  const sel = $derived((list ?? []).find(s => s.id === ui.session) ?? (found ?? []).find(s => s.id === ui.session));
   const live = liveSession;
   let q = $state(''), filter = $state('all');
-  const rows = $derived(sessionRows(list, {q, filter, pinned: ui.pinned, archived: ui.archived, also: remoteIds}));
+  // M7.24: with scope "This project" and raw-safe text, the controller's goal and transcript search replaces the list; otherwise the loaded list is filtered here.
+  const searchPath = $derived(scope === 'project' && ui.project ? sessionSearchPath(ui.project, q) : null);
+  const searchNote = $derived(searchProblem(scope === 'project' ? ui.project : '', q));
+  const rows = $derived(searchPath ? sessionRows(found, {filter, pinned: ui.pinned, archived: ui.archived}) : sessionRows(list, {q, filter, pinned: ui.pinned, archived: ui.archived}));
   const sessChoices = $derived(sessionOptions(list));
   const recipChoices = $derived(recipientOptions({agents: ui.agents ?? [], global: ui.agentsGlobal, runs: runs ?? ui.runs ?? [], sessions: list ?? []}));
   const runChoices = $derived(runOptions(shownRuns, ui.board?.cards ?? []));
   const searchable = $derived(scope === 'project' && !!ui.project);
-  let qTimer;
-  $effect(() => { const text = q.trim(), project = ui.project; clearTimeout(qTimer); if (!searchable || !text) { remoteIds = []; return; } qTimer = setTimeout(async () => { try { const r = await api(`/sessions/search?project=${enc(project)}&q=${enc(text)}`); if (text === q.trim()) remoteIds = r.map(x => x.id); } catch { remoteIds = []; } }, 250); return () => clearTimeout(qTimer); });
-  async function searchIds(text) { if (!searchable) return []; return (await api(`/sessions/search?project=${enc(ui.project)}&q=${enc(text)}`)).map(x => x.id); }
+  let searchTok = 0;
+  async function runSearch(path) {
+    const tok = ++searchTok; found = null; foundErr = '';
+    try { const r = await api(path); if (tok === searchTok) found = r; } catch (e) { if (tok === searchTok) foundErr = e.message; }
+  }
+  $effect(() => { const path = searchPath; searchTok++; found = null; foundErr = ''; if (!path) return; const t = setTimeout(() => runSearch(path), 250); return () => clearTimeout(t); });
+  async function searchIds(text) { const path = searchable ? sessionSearchPath(ui.project, text) : null; return path ? (await api(path)).map(x => x.id) : []; }
+  const clearSearch = () => { q = ''; document.getElementById('sess-q')?.focus(); };
   const queued = $derived(splitInjections(inj));
   const archivedCount = $derived((list ?? []).filter(s => ui.archived.includes(s.id)).length);
   const pinnedCount = $derived((list ?? []).filter(s => ui.pinned.includes(s.id) && !ui.archived.includes(s.id)).length);
@@ -62,7 +72,7 @@
   }
   async function loadTraces() { try { traces = await api('/traces'); traceErr = ''; } catch (e) { traceErr = e.message; } }
   $effect(() => { scope; ui.project; loadList(); });
-  $effect(() => { ui.session; transcript = null; trErr = ''; inj = null; injErr = ''; loadTranscript(); loadUsage(); loadInj(); });
+  $effect(() => { ui.session; rcErr = {id: '', msg: ''}; transcript = null; trErr = ''; inj = null; injErr = ''; loadTranscript(); loadUsage(); loadInj(); });
   $effect(() => { if (top === 'runs') loadRuns(); });
   $effect(() => { if (top === 'traces' || (top === 'sessions' && ui.session)) loadTraces(); });
   onMount(() => {
@@ -76,6 +86,14 @@
     text = '';
     await Promise.all([loadList(), loadTranscript(), loadInj()]);
   }, kind === 'steer' ? 'Steer message sent.' : 'Message queued.');
+  // Reconcile resolves an unknown session to an outcome the operator confirmed. The badge follows the controller's answer, not the button pressed.
+  const reconcile = outcome => { const id = ui.session; rcErr = {id: '', msg: ''}; return submit(async () => {
+    try {
+      const st = reconciledStatus(await post(`/sessions/${enc(id)}/reconcile`, {status: outcome}));
+      if (!st) throw new Error('The controller accepted the request but named no outcome. Reload the list to read the session status.');
+      list = withStatus(list, id, st); found = withStatus(found, id, st);
+    } catch (e) { rcErr = {id, msg: e.message}; throw e; }
+  }, `Session reconciled as ${outcome}.`, id); };
   const stop = () => submit(async () => { await post(`/sessions/${enc(ui.session)}/stop`); await loadList(); }, 'Session stopped.');
   const create = () => submit(async () => {
     const s = await post('/sessions', {agent, project: ui.project, goal: goal.trim()});
@@ -125,19 +143,31 @@
           </form>
         {/if}
         <div class="toolbar">
-          <label class="search"><span class="sr">Search sessions</span><input type="search" bind:value={q} placeholder="Search goal, agent, id, status" autocomplete="off"></label>
+          <div class="sess-search">
+            <label class="search"><span class="sr">Search sessions</span><input id="sess-q" type="search" bind:value={q} placeholder={searchable ? 'Search goals and transcripts' : 'Search goal, agent, id, status'} autocomplete="off" aria-describedby="sess-q-hint"></label>
+            {#if q}<button type="button" class="btn small" onclick={clearSearch}>Clear search</button>{/if}
+          </div>
           <div class="seg scroll" role="group" aria-label="Session filter">
             <button aria-pressed={filter === 'all'} onclick={() => (filter = 'all')}>All</button>
             <button aria-pressed={filter === 'live'} onclick={() => (filter = 'live')}>Live</button>
             <button aria-pressed={filter === 'pinned'} onclick={() => (filter = 'pinned')}>Pinned<span class="count">{pinnedCount}</span></button>
             <button aria-pressed={filter === 'archived'} onclick={() => (filter = 'archived')}>Archived<span class="count">{archivedCount}</span></button>
           </div>
+          <p id="sess-q-hint" class="hint xs" class:warn-t={!!searchNote} style="flex-basis:100%" data-search-hint aria-live="polite">{#if searchPath}Showing the controller's matches in goals and transcripts of this project. Clear the search to see every session.{:else if searchNote}{searchNote}{:else if searchable}Typing searches goals and transcripts of this project on the controller.{:else}Choose scope "This project" to search transcripts too.{/if}</p>
           <p class="faint xs" style="flex-basis:100%">Pin and archive marks are saved in this browser only. The controller has no pin or archive endpoint, so the sessions themselves do not change.</p>
         </div>
         {#if listErr}<p class="note bad" role="alert" style="margin:var(--s-3)">{listErr}</p>{/if}
+        {#if searchPath && foundErr}
+          <div class="body" data-search-error><div class="note bad" role="alert"><p>Search failed: {foundErr}</p><button type="button" class="btn small" onclick={() => runSearch(searchPath)}>Retry search</button></div></div>
+        {:else if searchPath && !found}<div class="body"><p class="hint" role="status">Searching goals and transcripts...</p></div>
+        {:else if searchPath && !found.length}
+          <div class="body"><div class="empty left" data-search-empty><h3>No sessions match</h3><p>No goal or transcript in this project contains "{q.trim()}". Change the text, or clear the search to see every session.</p></div></div>
+        {:else if searchPath && !rows.length}
+          <div class="body"><div class="empty left" data-search-empty><h3>No sessions match this filter</h3><p>{found.length} {found.length === 1 ? 'session matches' : 'sessions match'} the search, but the {filter} filter hides {found.length === 1 ? 'it' : 'them'}. Choose All.</p></div></div>
+        {:else}
         <div class="body flush">
-          {#if !list}<p class="hint" style="padding:var(--s-4)">Loading sessions...</p>
-          {:else if !list.length}<div class="empty"><h3>No sessions</h3><p>Sessions appear here when an agent run is recorded.</p></div>
+          {#if !list && !searchPath}<p class="hint" style="padding:var(--s-4)">Loading sessions...</p>
+          {:else if !searchPath && !list.length}<div class="empty"><h3>No sessions</h3><p>Sessions appear here when an agent run is recorded.</p></div>
           {:else if !rows.length}<div class="empty"><h3>No session matches</h3><p>Change the search or the filter.</p></div>
           {:else}
             <ul class="rows" aria-label="Sessions">
@@ -145,8 +175,9 @@
                 <li class="rowitem" class:on={ui.session === r.s.id}>
                   <button class="rowbtn" aria-pressed={ui.session === r.s.id} onclick={() => (ui.session = r.s.id)}>
                     <span class="grow"><span class="title truncate block">{#if r.pinned}<span class="pinmark" title="Pinned in this browser">Pinned</span>{' '}{/if}{r.s.goal || '(no goal)'}</span>
-                      <span class="sub truncate">{r.s.agent} | project {shortId(r.s.project)} | {relTime(r.s.updated_at, ui.now)}</span></span>
-                    <span class="badge" data-session={r.s.status}><span class="shape" aria-hidden="true"></span>{r.s.status}</span>
+                      <span class="sub truncate">{r.s.agent} | project {shortId(r.s.project)} | {relTime(r.s.updated_at, ui.now)}</span>
+                      {#if canReconcile(r.s)}<span class="sub warn-t" data-unknown-sub>Outcome unknown: open it to reconcile.</span>{/if}</span>
+                    <span class="badge" data-session={r.s.status} title={canReconcile(r.s) ? UNKNOWN_HINT : null}><span class="shape" aria-hidden="true"></span>{r.s.status}</span>
                   </button>
                   <span class="acts">
                     {#if !r.archived}<button class="btn small ghost pin" aria-pressed={r.pinned} aria-label="{r.pinned ? 'Unpin' : 'Pin'} session {r.s.goal || r.s.agent}" title="Saved in this browser only" onclick={() => togglePin(r.s.id)}>{r.pinned ? 'Unpin' : 'Pin'}</button>{/if}
@@ -157,6 +188,7 @@
             </ul>
           {/if}
         </div>
+        {/if}
       </section>
 
       <div class="stack">
@@ -170,14 +202,23 @@
                 <div style="min-width:0"><h2 id="sd-h" class="truncate">{sel.goal || sel.agent}</h2>
                   <p class="sub">{sel.agent} | <code>{shortId(sel.id)}</code> | started {relTime(sel.created_at, ui.now)} | updated {relTime(sel.updated_at, ui.now)}</p></div>
               </div>
-              <span class="badge" data-session={sel.status}><span class="shape" aria-hidden="true"></span>{sel.status}</span>
+              <span class="badge" data-session={sel.status} data-detail-status title={canReconcile(sel) ? UNKNOWN_HINT : null}><span class="shape" aria-hidden="true"></span>{sel.status}</span>
             </header>
             <div class="body">
+              {#if canReconcile(sel)}<p class="note warn" role="status" data-unknown-note><b>Outcome unknown.</b> {UNKNOWN_HINT} Choose the outcome you confirmed from the logs, the worktree or the card; the controller does not guess it.</p>{/if}
               <p class="small muted">{#if usage && usage.records}Ring: cache read share {pct(stats.cacheShare)}. Input {num(usage.input_tokens)} | output {num(usage.output_tokens)} tokens. The API reports no context window size, so this is not a "context used" gauge.{:else if usage}No usage recorded for this session, so the ring shows n/a.{:else if usageErr}Usage unavailable: {usageErr}{:else}Loading usage...{/if}</p>
               <div class="cluster">
                 <ConfirmButton label="Stop session" confirmLabel="Confirm stop" disabled={ui.busy || !live(sel)} onconfirm={stop} />
                 {#if !live(sel)}<span class="faint small">This session is {sel.status}; it cannot take new messages.</span>{/if}
               </div>
+              <div class="reconcile" data-reconcile>
+                <span class="muted small" id="rc-l">Reconcile as</span>
+                <div class="cluster" role="group" aria-labelledby="rc-l">
+                  {#each RECONCILE_OUTCOMES as o (o)}<ConfirmButton small label={o} confirmLabel="Confirm {o}" danger={false} disabled={ui.busy || !canReconcile(sel)} onconfirm={() => reconcile(o)} />{/each}
+                </div>
+                {#if !canReconcile(sel)}<p class="hint xs">Only an unknown session can be reconciled. This session is {sel.status}.</p>{/if}
+              </div>
+              {#if rcErr.msg && rcErr.id === sel.id}<p class="note bad" role="alert" data-row-error>Reconcile failed: {rcErr.msg}</p>{/if}
             </div>
           </section>
 
