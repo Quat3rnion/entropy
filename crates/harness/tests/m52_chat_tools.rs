@@ -176,3 +176,33 @@ fn a_failing_tool_returns_its_error_to_the_model() {
         "{result}"
     );
 }
+
+const CALL_TWO: &str = r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"p1","type":"function","function":{"name":"board_inspect","arguments":"{}"}},{"id":"p2","type":"function","function":{"name":"read","arguments":"{\"path\":\"notes.txt\"}"}}]}}]}"#;
+const DONE: &str = r#"{"choices":[{"message":{"role":"assistant","content":"done"}}]}"#;
+
+/// Parallel calls run with the real context: board tools work in a batch, and
+/// board_inspect without a card lists the project's cards.
+#[test]
+fn parallel_tool_calls_keep_board_and_services() {
+    let (base, seen) = serve(vec![CALL_TWO, DONE]);
+    let (controller, project) = controller_with_project("m52-parallel", &base);
+    controller
+        .board
+        .create_card(&project, "visible card", "body", 3, &[])
+        .unwrap();
+    let response = controller
+        .chat(&project, None, "list cards and read notes", None, None)
+        .unwrap();
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let requests = seen.lock().unwrap();
+    let results: Vec<&str> = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(results[0].contains("visible card"), "{results:?}");
+    assert!(results[1].contains("hello from notes"), "{results:?}");
+}

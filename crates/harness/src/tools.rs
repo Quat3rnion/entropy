@@ -688,11 +688,35 @@ impl Builtin {
                 })
             }
             Self::BoardInspect => {
-                let card_id = Self::arg_str(args, "card_id")?;
                 let board = ctx
                     .board
                     .as_ref()
                     .ok_or_else(|| ToolError::Workspace("no board".to_string()))?;
+                let card_id = args["card_id"].as_str().unwrap_or("").trim();
+                if card_id.is_empty() {
+                    // No card named: list the current project's cards, which
+                    // is what a model needs before it can name one.
+                    let project = ctx.services.project.as_deref().ok_or_else(|| {
+                        ToolError::BadArguments(
+                            "card_id is required outside a project context".to_string(),
+                        )
+                    })?;
+                    let cards = board
+                        .cards(project)
+                        .map_err(|e| ToolError::Workspace(e.to_string()))?;
+                    let mut output = format!("{} cards in project {project}:\n", cards.len());
+                    for card in &cards {
+                        output.push_str(&format!(
+                            "{} {:?} priority {} {}\n",
+                            card.id, card.status, card.priority, card.title
+                        ));
+                    }
+                    return Ok(ToolResult {
+                        output,
+                        log_handle: None,
+                        revision: None,
+                    });
+                }
                 let card = board
                     .inspect(card_id)
                     .map_err(|e| ToolError::Workspace(e.to_string()))?;
@@ -1816,7 +1840,11 @@ pub fn schema(name: &str) -> Option<Value> {
             json!({"prompt": {"type": "string", "description": "The question, with the options you considered"}}),
             json!(["prompt"]),
         ),
-        "board_inspect" => ("Read one card's status and priority.", json!({"card_id": {"type": "string"}}), json!(["card_id"])),
+        "board_inspect" => (
+            "List the current project's cards (id, status, priority, title), or read one card's status and priority when card_id is given.",
+            json!({"card_id": {"type": "string", "description": "Card id; omit to list every card in the project"}}),
+            json!([]),
+        ),
         "session_recover" => ("Report the next recovery action for this card's journal.", json!({}), json!([])),
         "agent_message" => ("Send or read worker-to-worker messages.", json!({"store": {"type": "string"}, "project": {"type": "string"}, "worker": {"type": "string"}, "tool": {"type": "object"}}), json!(["store", "project", "worker", "tool"])),
         "memory" => (

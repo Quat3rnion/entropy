@@ -782,50 +782,53 @@ impl AgentLoop {
                                         }) == Some(true)
                                 });
                             if parallel {
-                                let handles: Vec<_> = calls
-                                    .iter()
-                                    .cloned()
-                                    .map(|call| {
-                                        // Threads get only Sync data: the registry
-                                        // is stateless and the context is rebuilt
-                                        // from the workspace root. Observability
-                                        // and effects stay in the parent, which
-                                        // records them after the join.
-                                        let registry = self.tools.clone();
-                                        let egress = egress.clone();
-                                        let root = ctx.root.clone();
-                                        let workspace = ctx.workspace.clone();
-                                        let card_id = ctx.card_id.clone();
-                                        let owner = ctx.owner.clone();
-                                        std::thread::spawn(move || -> Result<Step, AgentError> {
-                                            let thread_ctx = ToolContext {
-                                                root: root.clone(),
-                                                workspace: workspace.clone(),
-                                                card_id: card_id.clone(),
-                                                owner: owner.clone(),
-                                                services: ToolServices::default(),
-                                                board: None,
-                                                journal: None,
-                                            };
-                                            let result = registry
-                                                .call(
-                                                    &call.name,
-                                                    &call.arguments,
-                                                    &thread_ctx,
-                                                    &egress,
-                                                )
-                                                .map_err(|e| AgentError::Tool(e.to_string()))?;
-                                            Ok(Step {
-                                                tool: Some(call.name.clone()),
-                                                result,
+                                // Scoped threads borrow the real context, so
+                                // board, memory and other service tools work
+                                // in a parallel batch exactly as they do one
+                                // at a time. Observability and effects stay in
+                                // the parent, which records them after the join.
+                                let outcomes: Vec<Result<ToolResult, String>> =
+                                    std::thread::scope(|scope| {
+                                        let registry = &self.tools;
+                                        let handles: Vec<_> = calls
+                                            .iter()
+                                            .map(|call| {
+                                                let egress = &egress;
+                                                scope.spawn(move || {
+                                                    registry
+                                                        .call(
+                                                            &call.name,
+                                                            &call.arguments,
+                                                            ctx,
+                                                            egress,
+                                                        )
+                                                        .map_err(|e| e.to_string())
+                                                })
                                             })
-                                        })
-                                    })
-                                    .collect();
-                                for (call, handle) in calls.iter().zip(handles) {
-                                    let step = handle.join().map_err(|_| {
-                                        AgentError::Tool("tool thread panicked".to_string())
-                                    })??;
+                                            .collect();
+                                        handles
+                                            .into_iter()
+                                            .map(|handle| {
+                                                handle.join().unwrap_or_else(|_| {
+                                                    Err("tool thread panicked".to_string())
+                                                })
+                                            })
+                                            .collect()
+                                    });
+                                for (call, outcome) in calls.iter().zip(outcomes) {
+                                    let result = match outcome {
+                                        Ok(result) => result,
+                                        Err(error) if options.tool_errors_to_model => ToolResult {
+                                            output: format!("error: {error}"),
+                                            log_handle: None,
+                                            revision: None,
+                                        },
+                                        Err(error) => return Err(AgentError::Tool(error)),
+                                    };
+                                    let step = Step {
+                                        tool: Some(call.name.clone()),
+                                        result,
+                                    };
                                     notify(
                                         options.observer,
                                         crate::chat_model::ChatEvent::ToolResult {
