@@ -178,10 +178,6 @@ impl ConcurrencyGate {
                 None => true,
                 Some(max) => slot.in_flight < max,
             };
-            eprintln!(
-                "ACQUIRE {provider_id} max={:?} in_flight={} admitted={admitted}",
-                slot.max, slot.in_flight
-            );
             if admitted {
                 slot.in_flight += 1;
                 slot.waiting = slot.waiting.saturating_sub(1);

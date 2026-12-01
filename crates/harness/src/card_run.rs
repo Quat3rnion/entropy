@@ -213,15 +213,6 @@ pub fn run_card(
     };
     // Verify the deltas in clean checkouts.
     let deltas = ctx.workspace.deltas_for(&card.id);
-    println!(
-        "CARD RUN deltas for {}: {} entries: {:?}",
-        card.id,
-        deltas.len(),
-        deltas
-            .iter()
-            .map(|d| (d.path.clone(), d.after.chars().take(60).collect::<String>()))
-            .collect::<Vec<_>>()
-    );
     let repo = crate::fixture::DisposableRepo::wrap(directory.clone());
     let verification =
         crate::verifier::verify_with_deltas(&repo, &card.id, &deltas, "cargo test --quiet");
