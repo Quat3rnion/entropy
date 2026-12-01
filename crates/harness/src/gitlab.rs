@@ -428,11 +428,7 @@ impl GitLab {
         iid: u64,
         page: u64,
     ) -> Result<(Vec<GitLabComment>, Option<u64>), ForgeApiError> {
-        let path = format!(
-            "projects/{project_id}/{}/iid/issues/{}/notes",
-            kind.path(),
-            iid
-        );
+        let path = format!("projects/{project_id}/{}/{}/notes", kind.path(), iid);
         let (items, next) = self.list_page(&path, "", page.max(1))?;
         let comments = items
             .iter()
@@ -474,11 +470,7 @@ impl GitLab {
         }
         let value = self.request(
             reqwest::Method::POST,
-            &format!(
-                "projects/{project_id}/{}/iid/issues/{}/notes",
-                kind.path(),
-                iid
-            ),
+            &format!("projects/{project_id}/{}/{}/notes", kind.path(), iid),
             json!({"body": body.chars().take(10_000).collect::<String>()}),
         )?;
         Ok(GitLabComment {

@@ -80,6 +80,10 @@ impl ForgeStore {
                  UNIQUE (card_id, gitlab_project, kind, iid)
              );
              CREATE INDEX IF NOT EXISTS forge_links_card ON forge_links (card_id);
+             CREATE TABLE IF NOT EXISTS card_worktrees (
+                 card_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, path TEXT NOT NULL,
+                 branch TEXT NOT NULL, base_branch TEXT NOT NULL, created_at TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS forge_settings (
                  project_id TEXT PRIMARY KEY, gitlab_project TEXT, token_var TEXT,
                  account TEXT, default_branch TEXT, updated_at TEXT NOT NULL
@@ -257,6 +261,58 @@ impl ForgeStore {
     }
 
     /// Resolve a client from saved settings, or the conventional variable.
+    /// Record a provisioned card worktree.
+    pub fn worktree_put(
+        &self,
+        card_id: &str,
+        project_id: &str,
+        path: &str,
+        branch: &str,
+        base_branch: &str,
+    ) -> Result<(), String> {
+        self.lock()?
+            .execute(
+                "INSERT INTO card_worktrees (card_id, project_id, path, branch, base_branch, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(card_id) DO UPDATE SET path=excluded.path, branch=excluded.branch,
+                   base_branch=excluded.base_branch, created_at=excluded.created_at",
+                params![card_id, project_id, path, branch, base_branch, Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn worktree_get(
+        &self,
+        card_id: &str,
+    ) -> Result<Option<(String, String, String, String)>, String> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT path, branch, base_branch, created_at FROM card_worktrees WHERE card_id = ?1",
+            params![card_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn worktree_delete(&self, card_id: &str) -> Result<(), String> {
+        self.lock()?
+            .execute(
+                "DELETE FROM card_worktrees WHERE card_id = ?1",
+                params![card_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn client(&self, project_id: &str) -> Result<crate::gitlab::GitLab, String> {
         let settings = self.settings(project_id)?;
         let var = settings

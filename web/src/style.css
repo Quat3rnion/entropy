@@ -847,3 +847,33 @@ dialog.dialog::backdrop { background: rgba(8, 5, 14, 0.6); }
   .gs-inline .ready-steps { grid-template-columns: auto minmax(0, 1fr) auto; }
   .gs-inline .ready-steps li > .btn { grid-column: 3; justify-self: stretch; }
 }
+
+/* GitLab (M7.17): forge badges on cards, the GitLab page lists and the detail pane */
+.forge-b { gap: 4px; font-family: var(--font-mono); font-weight: 600; color: var(--text); }
+.forge-b[data-forge-state='closed'], .forge-b[data-forge-state='merged'] { color: var(--text-2); }
+.forge-i { flex: none; fill: none; stroke: currentColor; stroke-width: 1.4; } .forge-i .dot { fill: currentColor; stroke: none; }
+.forge-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--gap-section); align-items: start; min-width: 0; }
+[data-gitlab] { container-type: inline-size; container-name: gitlab; }
+@container gitlab (max-width: 900px) { .forge-grid { grid-template-columns: minmax(0, 1fr); } }
+.forge-filters { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--gap-block); align-items: end; }
+@container gitlab (max-width: 640px) { .forge-filters { grid-template-columns: minmax(0, 1fr); } .forge-filters > .btn { justify-self: start; } }
+.forge-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap-in); margin: 0; padding: 0; list-style: none; }
+.forge-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-1); padding: var(--pad-card); border: 1px solid var(--line-soft); border-left: 3px solid var(--line-strong); border-radius: var(--r-tile); background: var(--surface); min-width: 0; }
+.forge-row[data-state='opened'] { border-left-color: var(--info); } .forge-row[data-state='merged'] { border-left-color: var(--ok); }
+.forge-row.sel { border-color: var(--accent); background: var(--accent-soft); }
+.forge-row .fr-open { display: flex; align-items: baseline; gap: var(--s-2); min-width: 0; padding: 0; border: 0; background: none; color: var(--text); text-align: left; font: inherit; font-weight: 600; cursor: pointer; }
+.forge-row .fr-open:hover .fr-title { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.forge-row .fr-open:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: var(--r-sm); }
+.fr-ref { flex: none; font: 600 var(--fs-sm) var(--font-mono); color: var(--text-2); } .fr-title { min-width: 0; overflow-wrap: anywhere; }
+.fr-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1) var(--s-2); font-size: var(--fs-xs); color: var(--text-2); min-width: 0; }
+.fr-branch { font-family: var(--font-mono); overflow-wrap: anywhere; }
+.fr-acts { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--s-2); align-items: end; padding-top: var(--s-1); }
+@container gitlab (max-width: 520px) { .fr-acts { grid-template-columns: minmax(0, 1fr); } .fr-acts > .btn { justify-self: start; } }
+.fl-acts { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s-2); align-items: end; }
+@media (max-width: 760px) { .fl-acts { grid-template-columns: minmax(0, 1fr); } .fl-acts > .btn { justify-self: start; } }
+.comments { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap-in); margin: 0; padding: 0; list-style: none; }
+.comment { padding: var(--s-2) var(--s-3); border: 1px solid var(--line-soft); border-left: 3px solid var(--line-strong); border-radius: var(--r-sm); background: var(--bg); min-width: 0; }
+.comment > header { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s-2); margin-bottom: var(--s-1); font-size: var(--fs-sm); }
+.links-table td .fr-title { display: block; }
+.sync-row { font-size: var(--fs-xs); }
+.forge-cell { margin-top: var(--s-1); }

@@ -11,6 +11,7 @@
   import FilesView from './components/FilesView.svelte';
   import KnowledgeView from './components/KnowledgeView.svelte';
   import MemoryView from './components/MemoryView.svelte';
+  import GitLabView from './components/GitLabView.svelte';
   import SkillsView from './components/SkillsView.svelte';
   import McpView from './components/McpView.svelte';
   import PluginsView from './components/PluginsView.svelte';
@@ -76,6 +77,7 @@
       {:else if ui.view === 'queue'}<QueueView />
       {:else if ui.view === 'activity'}<ActivityView />
       {:else if ui.view === 'files'}<FilesView />
+      {:else if ui.view === 'gitlab'}<GitLabView />
       {:else if ui.view === 'knowledge'}<KnowledgeView />
       {:else if ui.view === 'memory'}<MemoryView />
       {:else if ui.view === 'skills'}<SkillsView />

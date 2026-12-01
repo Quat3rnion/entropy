@@ -17,6 +17,11 @@ pub struct ExecutionOverride {
     pub skills: Vec<String>,
     pub tool_allow: Option<Vec<String>>,
     pub credential_scope: Option<String>,
+    /// Run this card in an isolated git worktree. Default: off.
+    pub worktree: bool,
+    /// Base branch for the worktree. Empty means the checkout's HEAD.
+    /// Default: main when it exists, else the current HEAD.
+    pub base_branch: Option<String>,
     pub revision: u64,
 }
 
@@ -59,6 +64,15 @@ impl OverrideStore {
              );",
         )
         .map_err(|e| OverrideError::Io(e.to_string()))?;
+        // Older stores predate worktree execution.
+        let _ = conn.execute(
+            "ALTER TABLE execution_overrides ADD COLUMN worktree INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE execution_overrides ADD COLUMN base_branch TEXT",
+            [],
+        );
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -97,6 +111,34 @@ impl OverrideStore {
                 ));
             }
         }
+        if override_.worktree {
+            if let Some(branch) = override_.base_branch.as_deref() {
+                if branch.trim().is_empty()
+                    || branch.starts_with('-')
+                    || branch.chars().any(|c| {
+                        c.is_whitespace()
+                            || matches!(
+                                c,
+                                '~' | '^'
+                                    | ':'
+                                    | '?'
+                                    | '*'
+                                    | '['
+                                    | '\\'
+                                    | ';'
+                                    | '&'
+                                    | '|'
+                                    | '$'
+                                    | '`'
+                            )
+                    })
+                {
+                    return Err(OverrideError::Widening(format!(
+                        "'{branch}' is not a valid base branch"
+                    )));
+                }
+            }
+        }
         let conn = self.lock()?;
         let current = Self::get_in(&conn, &override_.card_id)?;
         let actual = current.as_ref().map(|o| o.revision).unwrap_or(0);
@@ -116,11 +158,12 @@ impl OverrideStore {
             None => None,
         };
         conn.execute(
-            "INSERT INTO execution_overrides (card_id, model, provider, skills, tool_allow, credential_scope, revision)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO execution_overrides (card_id, model, provider, skills, tool_allow, credential_scope, worktree, base_branch, revision)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(card_id) DO UPDATE SET model=excluded.model, provider=excluded.provider,
                skills=excluded.skills, tool_allow=excluded.tool_allow,
-               credential_scope=excluded.credential_scope, revision=excluded.revision",
+               credential_scope=excluded.credential_scope, worktree=excluded.worktree,
+               base_branch=excluded.base_branch, revision=excluded.revision",
             params![
                 saved.card_id,
                 saved.model,
@@ -128,6 +171,8 @@ impl OverrideStore {
                 skills,
                 tools,
                 saved.credential_scope,
+                saved.worktree as i64,
+                saved.base_branch,
                 saved.revision as i64
             ],
         )
@@ -140,13 +185,13 @@ impl OverrideStore {
         card_id: &str,
     ) -> Result<Option<ExecutionOverride>, OverrideError> {
         conn.query_row(
-            "SELECT card_id, model, provider, skills, tool_allow, credential_scope, revision
+            "SELECT card_id, model, provider, skills, tool_allow, credential_scope, worktree, base_branch, revision
              FROM execution_overrides WHERE card_id = ?1",
             params![card_id],
             |row| {
                 let skills: String = row.get(3)?;
                 let tools: Option<String> = row.get(4)?;
-                let revision: i64 = row.get(6)?;
+                let revision: i64 = row.get(8)?;
                 Ok(ExecutionOverride {
                     card_id: row.get(0)?,
                     model: row.get(1)?,
@@ -158,6 +203,8 @@ impl OverrideStore {
                         .transpose()
                         .map_err(|_| rusqlite::Error::InvalidQuery)?,
                     credential_scope: row.get(5)?,
+                    worktree: row.get::<_, i64>(6)? != 0,
+                    base_branch: row.get(7)?,
                     revision: revision as u64,
                 })
             },

@@ -108,3 +108,7 @@ cleared, because Enter while a request is in flight is ignored by design.
 `suites/coherence.cjs` covers Plugins (grant dialog, receipts, emit), Memory dream restore, the Get started checklist, saved and unsaved permissions, and the Control Center scope badges.
 Both mock the controller with `page.route` (registry calls never reach a third-party site), so the read-only pass writes nothing. WRITE tests need a scratch controller built from 1b1ce71 or later; the MCP one starts
 `fixtures/fake-mcp.cjs` as a real stdio server. The live pass (`BASE_URL`) only reads: it checks the index status against `/api/registry/stats` and that the pages load.
+
+## GitLab (M7.17)
+
+`suites/forge.cjs` covers the GitLab view, the GitLab section of the card inspector and the board forge badges. It mocks the controller's forge routes with `page.route`, so the read-only pass writes nothing and never contacts GitLab. `scratch.sh` starts the controller with `ENTROPY_GITLAB_API` pointed at `127.0.0.1:${GITLAB_MOCK_PORT:-18094}` and a scratch-only token in `ENTROPY_SCRATCH_GITLAB_TOKEN`. The WRITE test starts a fake GitLab on that port and drives settings, import, link, comments and sync end to end. The live pass reads the real settings and links and shows Test connection exactly as the controller answers it.

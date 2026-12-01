@@ -39,17 +39,42 @@ pub struct WorktreeGuard {
 }
 
 impl WorktreeGuard {
-    pub fn create(main_repo: &Path, project: &str, card: &str) -> Result<Self, ClaimError> {
+    /// Create a worktree at `base_branch` (default HEAD). The worktree gets
+    /// its own branch `entropy/<card>` so commits there never move the base.
+    pub fn create(
+        main_repo: &Path,
+        project: &str,
+        card: &str,
+        base_branch: Option<&str>,
+    ) -> Result<Self, ClaimError> {
         let root = scratch_root().join(format!("wt-{project}-{card}-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root)
             .map_err(|e| ClaimError::Io(format!("create worktree dir: {e}")))?;
+        let base = base_branch
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("HEAD");
+        // The worktree branch derives from the card id, which the controller
+        // generates; fall back to a random name if an unsafe char slips in.
+        let unsafe_name = card.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '~' | '^' | ':' | '?' | '*' | '[' | '\\' | ';' | '&' | '|' | '$' | '`'
+                )
+        });
+        let branch = if unsafe_name {
+            format!("entropy/{}", Uuid::new_v4())
+        } else {
+            format!("entropy/{card}")
+        };
         let out = Command::new("git")
             .args([
                 "worktree",
                 "add",
-                "--detach",
+                "-b",
+                &branch,
                 root.to_str().unwrap(),
-                "HEAD",
+                base,
             ])
             .current_dir(main_repo)
             .output()
@@ -125,6 +150,8 @@ pub struct ManagedProcess<'a> {
     pub owner: &'a str,
     pub allowed: Vec<String>,
     pub isolation: Isolation,
+    /// Base branch for an isolated worktree; defaults to HEAD.
+    pub worktree_base: Option<String>,
 }
 
 impl<'a> ManagedProcess<'a> {
@@ -135,6 +162,7 @@ impl<'a> ManagedProcess<'a> {
             owner,
             allowed: Vec::new(),
             isolation: Isolation::Confined,
+            worktree_base: None,
         }
     }
 
@@ -145,6 +173,11 @@ impl<'a> ManagedProcess<'a> {
 
     pub fn with_isolation(mut self, isolation: Isolation) -> Self {
         self.isolation = isolation;
+        self
+    }
+
+    pub fn with_worktree_base(mut self, base: Option<String>) -> Self {
+        self.worktree_base = base;
         self
     }
 
@@ -323,6 +356,7 @@ impl<'a> ManagedProcess<'a> {
                 &self.ws.root,
                 "project",
                 self.card_id,
+                self.worktree_base.as_deref(),
             )?)
         } else {
             None

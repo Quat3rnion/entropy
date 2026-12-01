@@ -1,0 +1,588 @@
+//! Local git timeline, branches, stashes and QoL reads.
+//!
+//! Every operation runs `git` with an argument vector in the project's
+//! directory. Reads never mutate state. Writes are explicit and named: branch
+//! create/checkout/delete, stash push/pop/apply/drop. There is no reset,
+//! clean, rebase, force-push or any command that discards work; an operator
+//! who wants those runs them in a terminal.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
+
+const MAX_FILES_PER_COMMIT: usize = 200;
+const MAX_DIFF_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitViewError {
+    NoDirectory,
+    NotARepo(String),
+    Git(String),
+    Invalid(String),
+}
+
+impl std::fmt::Display for GitViewError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoDirectory => write!(f, "the project has no enrolled directory"),
+            Self::NotARepo(msg) => write!(f, "not a git repository: {msg}"),
+            Self::Git(msg) => write!(f, "git failed: {msg}"),
+            Self::Invalid(msg) => write!(f, "invalid request: {msg}"),
+        }
+    }
+}
+impl std::error::Error for GitViewError {}
+
+fn run(directory: &Path, args: &[&str]) -> Result<String, GitViewError> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(directory)
+        .output()
+        .map_err(|e| GitViewError::Git(e.to_string()))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if stderr.contains("not a git repository") {
+            return Err(GitViewError::NotARepo(stderr.chars().take(200).collect()));
+        }
+        return Err(GitViewError::Git(stderr.chars().take(400).collect()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// A ref decoration parsed from `log --decorate`: branch names and tags that
+/// point at a commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitRef {
+    pub name: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommitRow {
+    pub sha: String,
+    pub short_sha: String,
+    pub parents: Vec<String>,
+    pub subject: String,
+    pub author: String,
+    pub email: String,
+    pub at: DateTime<Utc>,
+    pub refs: Vec<CommitRef>,
+    pub files_changed: u64,
+    pub insertions: u64,
+    pub deletions: u64,
+}
+
+/// One lane assignment for the graph: a commit's parent links in order, so
+/// the web UI can draw lanes without reimplementing topological logic.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GraphRow {
+    pub sha: String,
+    pub parents: Vec<String>,
+    pub refs: Vec<CommitRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Timeline {
+    pub commits: Vec<CommitRow>,
+    pub graph: Vec<GraphRow>,
+    /// True when more commits exist beyond `limit`.
+    pub has_more: bool,
+    pub branch: String,
+}
+
+/// Parse `--pretty=format:%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%D%x1f%s%x1e`
+/// output. Unit-separator fields, record-separator rows.
+fn parse_log(raw: &str) -> Vec<(Vec<String>, String)> {
+    let mut rows = Vec::new();
+    for record in raw.split('\x1e') {
+        let record = record.trim_start_matches('\n');
+        if record.trim().is_empty() {
+            continue;
+        }
+        rows.push((
+            record
+                .split('\x1f')
+                .map(|field| field.trim().to_string())
+                .collect(),
+            record.to_string(),
+        ));
+    }
+    rows
+}
+
+fn parse_refs(field: &str) -> Vec<CommitRef> {
+    let mut out = Vec::new();
+    for part in field.split(", ") {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        // `HEAD -> main`, `tag: v1.2`, `origin/main`
+        let name = part
+            .strip_prefix("HEAD -> ")
+            .or_else(|| part.strip_prefix("tag: "))
+            .unwrap_or(part);
+        let kind = if part.starts_with("HEAD -> ") {
+            "head"
+        } else if part.starts_with("tag: ") {
+            "tag"
+        } else if part.contains('/') {
+            "remote"
+        } else {
+            "branch"
+        };
+        out.push(CommitRef {
+            name: name.to_string(),
+            kind: kind.to_string(),
+        });
+    }
+    out
+}
+
+fn numstat(directory: &Path, sha: &str) -> (u64, u64, u64) {
+    let out = match run(directory, &["show", "--numstat", "--format=", "--", sha]) {
+        Ok(text) => text,
+        Err(_) => return (0, 0, 0),
+    };
+    let mut files = 0u64;
+    let mut ins = 0u64;
+    let mut del = 0u64;
+    for line in out.lines() {
+        let mut parts = line.split('\t');
+        let added = parts.next().unwrap_or("");
+        let removed = parts.next().unwrap_or("");
+        if parts.next().is_some() {
+            files += 1;
+            ins += added.parse::<u64>().unwrap_or(0);
+            del += removed.parse::<u64>().unwrap_or(0);
+        }
+    }
+    (files, ins, del)
+}
+
+/// Commit timeline for one branch, newest first, first-parent when `first_parent`
+/// is set so the main history stays readable. `since` is a short sha: pagination
+/// resumes from it.
+pub fn timeline(
+    directory: &Path,
+    branch: Option<&str>,
+    first_parent: bool,
+    limit: usize,
+    since: Option<&str>,
+) -> Result<Timeline, GitViewError> {
+    let limit = limit.clamp(1, 200);
+    let range = match since.filter(|value| !value.trim().is_empty()) {
+        Some(since) => format!("{since}.."),
+        None => String::new(),
+    };
+    let mut args = vec![
+        "log",
+        &range,
+        "--pretty=format:%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%D%x1f%s",
+        "--date=iso-strict",
+        "--decorate=short",
+    ];
+    let fp = if first_parent {
+        "--first-parent"
+    } else {
+        "--all"
+    };
+    args.push(fp);
+    if let Some(branch) = branch.filter(|value| !value.trim().is_empty()) {
+        args.push(branch);
+    }
+    args.push("-n");
+    let limit_str = (limit + 1).to_string();
+    args.push(&limit_str);
+    let raw = run(directory, &args)?;
+    let rows = parse_log(&raw);
+    let has_more = rows.len() > limit;
+    let rows: Vec<_> = rows.into_iter().take(limit).collect();
+    let mut commits = Vec::new();
+    let mut graph = Vec::new();
+    for (fields, _) in &rows {
+        if fields.len() < 8 {
+            continue;
+        }
+        let sha = fields[0].clone();
+        let refs = parse_refs(&fields[6]);
+        let (files_changed, insertions, deletions) = numstat(directory, &sha);
+        commits.push(CommitRow {
+            sha: sha.clone(),
+            short_sha: fields[1].clone(),
+            parents: fields[2].split_whitespace().map(str::to_string).collect(),
+            subject: fields[7].clone(),
+            author: fields[3].clone(),
+            email: fields[4].clone(),
+            at: fields[5].parse().unwrap_or_else(|_| Utc::now()),
+            refs,
+            files_changed,
+            insertions,
+            deletions,
+        });
+        graph.push(GraphRow {
+            sha: sha.clone(),
+            parents: fields[2].split_whitespace().map(str::to_string).collect(),
+            refs: parse_refs(&fields[6]),
+        });
+        let _ = sha;
+    }
+    let branch_name = run(directory, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .ok()
+        .map(|text| text.trim().to_string())
+        .unwrap_or_default();
+    Ok(Timeline {
+        commits,
+        graph,
+        has_more,
+        branch: branch_name,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BranchRow {
+    pub name: String,
+    pub current: bool,
+    pub head: String,
+    pub upstream: Option<String>,
+    pub ahead: u64,
+    pub behind: u64,
+    pub last_commit_subject: String,
+    pub last_commit_at: DateTime<Utc>,
+    pub last_commit_author: String,
+    pub worktree: Option<String>,
+}
+
+/// Local and remote-tracking branches with ahead/behind against upstream.
+pub fn branches(directory: &Path) -> Result<Vec<BranchRow>, GitViewError> {
+    let raw = run(
+        directory,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)%09%(objectname:short)%09%(upstream:short)%09%(upstream:track)%09%(contents:subject)%09%(committerdate:iso-strict)%09%(authorname)%09%(worktreepath)",
+            "--sort=-committerdate",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )?;
+    let mut out = Vec::new();
+    let current = run(directory, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|text| text.trim().to_string())
+        .unwrap_or_default();
+    for line in raw.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() < 8 || fields[0].is_empty() {
+            continue;
+        }
+        let track = fields[3];
+        let (mut ahead, mut behind) = (0u64, 0u64);
+        for token in track.trim_matches(['[', ']']).split(',') {
+            let token = token.trim();
+            if let Some(count) = token.strip_prefix("ahead ") {
+                ahead = count.parse().unwrap_or(0);
+            } else if let Some(count) = token.strip_prefix("behind ") {
+                behind = count.parse().unwrap_or(0);
+            }
+        }
+        let worktree = if fields[7].trim().is_empty() {
+            None
+        } else {
+            Some(fields[7].trim().to_string())
+        };
+        out.push(BranchRow {
+            name: fields[0].to_string(),
+            current: fields[0] == current,
+            head: fields[1].to_string(),
+            upstream: if fields[2].trim().is_empty() {
+                None
+            } else {
+                Some(fields[2].trim().to_string())
+            },
+            ahead,
+            behind,
+            last_commit_subject: fields[4].to_string(),
+            last_commit_at: fields[5].parse().unwrap_or_else(|_| Utc::now()),
+            last_commit_author: fields[6].to_string(),
+            worktree,
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StashRow {
+    pub index: u64,
+    pub message: String,
+    pub branch: String,
+    pub at: DateTime<Utc>,
+    pub sha: String,
+}
+
+/// Stash list, newest first, with the branch each stash was made on.
+pub fn stashes(directory: &Path) -> Result<Vec<StashRow>, GitViewError> {
+    let raw = run(
+        directory,
+        &[
+            "stash",
+            "list",
+            "--date=iso-strict",
+            "--format=%gd%x09%H%x09%gs%x09%aI",
+        ],
+    )?;
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() < 4 {
+            continue;
+        }
+        // `stash@{0}` and `On main: message`
+        let index = fields[0]
+            .trim_start_matches("stash@{")
+            .trim_end_matches('}')
+            .parse()
+            .unwrap_or(0);
+        let message = fields[2]
+            .split_once(": ")
+            .map(|(_, message)| message.to_string())
+            .unwrap_or_else(|| fields[2].to_string());
+        let branch = fields[2]
+            .strip_prefix("On ")
+            .and_then(|rest| rest.split(": ").next())
+            .unwrap_or("")
+            .to_string();
+        out.push(StashRow {
+            index,
+            message,
+            branch,
+            at: fields[3].parse().unwrap_or_else(|_| Utc::now()),
+            sha: fields[1].to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// Diff for one commit: per-file stats and bounded patches. Merge commits
+/// show the combined diff against the first parent.
+pub fn commit_diff(directory: &Path, sha: &str) -> Result<(Value, String), GitViewError> {
+    if !sha.chars().all(|c| c.is_ascii_alphanumeric()) || sha.len() < 4 || sha.len() > 64 {
+        return Err(GitViewError::Invalid("sha must be a git object id".into()));
+    }
+    let raw = run(directory, &["show", "--format=", "--numstat", "--", sha])?;
+    let mut files: Vec<Value> = Vec::new();
+    for line in raw.lines() {
+        let mut parts = line.split('\t');
+        let added = parts.next().unwrap_or("");
+        let removed = parts.next().unwrap_or("");
+        if let Some(path) = parts.next() {
+            files.push(json!({
+                "path": path,
+                "insertions": added.parse::<u64>().unwrap_or(0),
+                "deletions": removed.parse::<u64>().unwrap_or(0),
+                "binary": added == "-" || removed == "-",
+            }));
+        }
+    }
+    let full = run(directory, &["show", "--format=", "--patch", "--", sha])?;
+    let truncated = full.len() > MAX_DIFF_BYTES;
+    let patch: String = if truncated {
+        full.chars().take(MAX_DIFF_BYTES).collect()
+    } else {
+        full
+    };
+    Ok((
+        json!({
+            "sha": sha,
+            "files": files.into_iter().take(MAX_FILES_PER_COMMIT).collect::<Vec<_>>(),
+            "truncated": truncated,
+        }),
+        patch,
+    ))
+}
+
+/// Which commits touched one file, newest first.
+pub fn file_history(
+    directory: &Path,
+    path: &str,
+    limit: usize,
+) -> Result<Vec<CommitRow>, GitViewError> {
+    if path.contains("..") || path.starts_with('/') || path.contains('\0') {
+        return Err(GitViewError::Invalid("path must be relative".into()));
+    }
+    let limit = limit.clamp(1, 100);
+    let limit_str = limit.to_string();
+    let raw = run(
+        directory,
+        &[
+            "log",
+            "--pretty=format:%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%D%x1f%s",
+            "--date=iso-strict",
+            "--decorate=short",
+            "-n",
+            &limit_str,
+            "--follow",
+            "--",
+            path,
+        ],
+    )?;
+    let mut out = Vec::new();
+    for (fields, _) in parse_log(&raw) {
+        if fields.len() < 8 {
+            continue;
+        }
+        out.push(CommitRow {
+            sha: fields[0].clone(),
+            short_sha: fields[1].clone(),
+            parents: fields[2].split_whitespace().map(str::to_string).collect(),
+            subject: fields[7].clone(),
+            author: fields[3].clone(),
+            email: fields[4].clone(),
+            at: fields[5].parse().unwrap_or_else(|_| Utc::now()),
+            refs: parse_refs(&fields[6]),
+            files_changed: 1,
+            insertions: 0,
+            deletions: 0,
+        });
+    }
+    Ok(out)
+}
+
+/// Explicit, non-destructive writes. Every command here keeps work or is
+/// reversible through git itself; nothing resets, cleans or force-updates.
+pub mod write {
+    use super::{run, GitViewError};
+    use std::path::Path;
+
+    fn safe_branch(name: &str) -> Result<(), GitViewError> {
+        if name.trim().is_empty()
+            || name.len() > 200
+            || name.starts_with('-')
+            || name.chars().any(|c| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '~' | '^'
+                            | ':'
+                            | '?'
+                            | '*'
+                            | '['
+                            | '\\'
+                            | ';'
+                            | '&'
+                            | '|'
+                            | '$'
+                            | '`'
+                            | '\''
+                            | '"'
+                    )
+            })
+            || name.ends_with(".lock")
+            || name.contains("..")
+        {
+            return Err(GitViewError::Invalid(format!(
+                "'{name}' is not a valid branch name"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Create a branch at the current HEAD without checking it out.
+    pub fn create_branch(directory: &Path, name: &str) -> Result<(), GitViewError> {
+        safe_branch(name)?;
+        run(directory, &["branch", name]).map(|_| ())
+    }
+
+    /// Create a branch and switch to it. Uncommitted changes come along.
+    pub fn checkout_new_branch(directory: &Path, name: &str) -> Result<(), GitViewError> {
+        safe_branch(name)?;
+        run(directory, &["switch", "-c", name]).map(|_| ())
+    }
+
+    /// Switch to an existing local branch. Uncommitted changes must not
+    /// conflict; git refuses when they do, and that error is returned as-is.
+    pub fn checkout(directory: &Path, name: &str) -> Result<(), GitViewError> {
+        safe_branch(name)?;
+        run(directory, &["switch", name]).map(|_| ())
+    }
+
+    /// Delete a fully merged local branch. `-d` (not `-D`) refuses
+    /// unmerged branches, so work cannot be lost here.
+    pub fn delete_branch(directory: &Path, name: &str) -> Result<(), GitViewError> {
+        safe_branch(name)?;
+        if name == "main" || name == "master" || name == "HEAD" {
+            return Err(GitViewError::Invalid(
+                "refusing to delete the default branch".into(),
+            ));
+        }
+        run(directory, &["branch", "-d", name]).map(|_| ())
+    }
+
+    /// Stash everything, including untracked files, with a message.
+    pub fn stash_push(directory: &Path, message: &str) -> Result<(), GitViewError> {
+        if message.chars().count() > 300 {
+            return Err(GitViewError::Invalid("stash message is too long".into()));
+        }
+        run(
+            directory,
+            &["stash", "push", "--include-untracked", "-m", message],
+        )
+        .map(|_| ())
+    }
+
+    /// Apply a stash and keep it in the list. Conflicts are returned as-is:
+    /// resolving them is a human decision in the checkout.
+    pub fn stash_apply(directory: &Path, index: u64) -> Result<(), GitViewError> {
+        run(
+            directory,
+            &["stash", "apply", &format!("stash@{{{index}}}")],
+        )
+        .map(|_| ())
+    }
+
+    /// Apply a stash and drop it.
+    pub fn stash_pop(directory: &Path, index: u64) -> Result<(), GitViewError> {
+        run(directory, &["stash", "pop", &format!("stash@{{{index}}}")]).map(|_| ())
+    }
+
+    /// Drop one stash. This discards that snapshot only, and it is
+    /// recoverable from the stash commit sha for a while via reflog.
+    pub fn stash_drop(directory: &Path, index: u64) -> Result<(), GitViewError> {
+        run(directory, &["stash", "drop", &format!("stash@{{{index}}}")]).map(|_| ())
+    }
+}
+
+/// Everything the UI needs for one project's git overview in a single call:
+/// timeline head, branches, stashes and worktree status.
+pub fn overview(
+    directory: &Path,
+    include_remote: bool,
+    limit: usize,
+) -> Result<BTreeMap<String, serde_json::Value>, GitViewError> {
+    let mut out = BTreeMap::new();
+    let timeline = timeline(directory, None, false, limit, None)?;
+    out.insert(
+        "timeline".to_string(),
+        serde_json::to_value(&timeline).map_err(|e| GitViewError::Git(e.to_string()))?,
+    );
+    let mut all_branches = branches(directory)?;
+    if !include_remote {
+        all_branches.retain(|branch| !branch.name.contains('/'));
+    }
+    out.insert(
+        "branches".to_string(),
+        serde_json::to_value(&all_branches).map_err(|e| GitViewError::Git(e.to_string()))?,
+    );
+    let stashes = stashes(directory)?;
+    out.insert(
+        "stashes".to_string(),
+        serde_json::to_value(&stashes).map_err(|e| GitViewError::Git(e.to_string()))?,
+    );
+    let status = crate::gitlab::worktree_status(directory).map_err(GitViewError::Git)?;
+    out.insert(
+        "status".to_string(),
+        serde_json::to_value(&status).map_err(|e| GitViewError::Git(e.to_string()))?,
+    );
+    Ok(out)
+}

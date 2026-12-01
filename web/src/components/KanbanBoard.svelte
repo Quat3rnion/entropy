@@ -2,6 +2,7 @@
   // Kanban columns from the project's sections (or the default set). Cards drag between columns; a drop calls the controller.
   // Keyboard: focus a card, Space picks it up, Left and Right choose the column, Space or Enter drops, Escape cancels.
   import StatusMark from './StatusMark.svelte';
+  import ForgeBadges from './ForgeBadges.svelte';
   import {ui, selectCard, moveCard} from '../lib/store.svelte.js';
   import {buildColumns, likelyMove, shortId, closesDependency} from '../lib/format.js';
   let {cards, byId} = $props();
@@ -56,6 +57,7 @@
               ondragstart={e => dragStart(e, card)} ondragend={dragEnd} onclick={() => selectCard(card.id)} onkeydown={e => cardKey(e, card, ci)}>
               <span class="k-title">{card.title}</span>
               <span class="k-meta"><span class="prio" class:hi={card.priority > 0} class:lo={card.priority < 0}>P{card.priority > 0 ? '+' : ''}{card.priority}</span><code class="xs">{shortId(card.id)}</code>
+                <ForgeBadges id={card.id} />
                 {#if openDeps(card)}<span class="badge warn xs">{openDeps(card)} open dep{openDeps(card) === 1 ? '' : 's'}</span>{/if}
                 {#if owner(card) && owner(card) !== 'unclaimed'}<span class="faint xs">{owner(card)}</span>{/if}
                 {#if ui.moving[card.id]}<span class="faint xs">moving...</span>{/if}</span>

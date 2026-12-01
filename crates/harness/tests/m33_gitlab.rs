@@ -61,9 +61,8 @@ fn serve_mock() -> MockForge {
             let url = request.url().to_string();
             let mut body = String::new();
             let _ = request.as_reader().read_to_string(&mut body);
-            sink.lock()
-                .unwrap()
-                .push(format!("{} {}", request.method(), url));
+            let method = request.method().as_str().to_string();
+            sink.lock().unwrap().push(format!("{} {}", method, url));
             let path = url.split('?').next().unwrap_or("").to_string();
             let names: Vec<String> = request
                 .headers()
@@ -86,7 +85,6 @@ fn serve_mock() -> MockForge {
                         issue(1, "Login timeout", "opened"),
                         issue(2, "Dark mode", "closed")
                     ]),
-                    "/api/v4/projects/g%2Fp/issues/1" => issue(1, "Login timeout", "opened"),
                     p if p == "/api/v4/projects/g%2Fp/issues/2"
                         && request.method().as_str() == "PUT" =>
                     {
@@ -94,7 +92,16 @@ fn serve_mock() -> MockForge {
                         item["labels"] = json!(["bug", "entropy-done"]);
                         item
                     }
-                    "/api/v4/projects/g%2Fp/issues/2" => issue(2, "Dark mode", "closed"),
+                    p if p == "/api/v4/projects/g%2Fp/issues/2"
+                        && request.method().as_str() == "GET" =>
+                    {
+                        issue(2, "Dark mode", "closed")
+                    }
+                    p if p == "/api/v4/projects/g%2Fp/issues/1"
+                        && request.method().as_str() == "GET" =>
+                    {
+                        issue(1, "Login timeout", "opened")
+                    }
                     "/api/v4/projects/g%2Fp/merge_requests" => {
                         json!([merge_request(9, "Retry with backoff", "opened", false)])
                     }

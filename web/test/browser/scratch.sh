@@ -29,7 +29,9 @@ cleanup() { for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done; }
 trap cleanup EXIT
 cd "$WEB"
 [ "${SKIP_BUILD:-0}" = 1 ] || npm run build >"$SCRATCH_DIR/build.log" 2>&1
-TMPDIR="$SCRATCH_DIR/tmp" ENTROPY_STATE_DIR="$SCRATCH_DIR/state" ENTROPY_FS_ROOTS="$FS_ROOT" ENTROPY_LISTEN="127.0.0.1:$CPORT" ENTROPY_CAPACITY="${ENTROPY_CAPACITY:-12}" "$BIN" >"$SCRATCH_DIR/controller.log" 2>&1 & PIDS+=($!)
+# GitLab calls go to a local fake (started by the forge WRITE test), never to the real forge. The token variable holds a scratch-only value.
+ENTROPY_GITLAB_API="${ENTROPY_GITLAB_API:-http://127.0.0.1:${GITLAB_MOCK_PORT:-18094}/api/v4}" ENTROPY_GITLAB_WEB="${ENTROPY_GITLAB_WEB:-http://127.0.0.1:${GITLAB_MOCK_PORT:-18094}}" ENTROPY_SCRATCH_GITLAB_TOKEN=scratch-secret-token GITLAB_TOKEN= \
+  TMPDIR="$SCRATCH_DIR/tmp" ENTROPY_STATE_DIR="$SCRATCH_DIR/state" ENTROPY_FS_ROOTS="$FS_ROOT" ENTROPY_LISTEN="127.0.0.1:$CPORT" ENTROPY_CAPACITY="${ENTROPY_CAPACITY:-12}" "$BIN" >"$SCRATCH_DIR/controller.log" 2>&1 & PIDS+=($!)
 ENTROPY_CONTROLLER="http://127.0.0.1:$CPORT" npx vite preview --host 127.0.0.1 --port "$WPORT" --strictPort >"$SCRATCH_DIR/preview.log" 2>&1 & PIDS+=($!)
 for _ in $(seq 1 50); do curl -fs "http://127.0.0.1:$WPORT/api/health" >/dev/null 2>&1 && break; sleep 0.3; done
 curl -fs "http://127.0.0.1:$WPORT/api/health" >/dev/null || { echo "scratch stack did not start; see $SCRATCH_DIR/*.log" >&2; exit 2; }

@@ -1852,6 +1852,8 @@ impl Api {
                             .collect()
                     }),
                     credential_scope: payload["credential_scope"].as_str().map(str::to_string),
+                    worktree: payload["worktree"].as_bool().unwrap_or(false),
+                    base_branch: payload["base_branch"].as_str().map(str::to_string),
                     revision: 0,
                 };
                 let expected = payload["revision"].as_u64().unwrap_or(0);

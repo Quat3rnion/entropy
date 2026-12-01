@@ -24,7 +24,7 @@ export const ui = $state({
   sessions: null, sessionsError: '', session: '',
   projects: null, projectsError: '',
   sections: null, sectionsError: '', moving: {}, chat: {}, chatHistory: [], chatModel: {},
-  cardList: null, cardsError: '', agents: null, agentsGlobal: null, agentsError: '',
+  cardList: null, cardsError: '', forgeLinks: null, forgeLinksError: '', agents: null, agentsGlobal: null, agentsError: '',
   health: null, usage: null, usageError: '', runs: null, now: Date.now(),
   receipts: [], lastTick: null, readiness: null, readinessError: '', readyDismissed: readDismissed(), createOpen: false,
   busy: false, notice: '', failure: ''
@@ -87,7 +87,7 @@ export async function refreshBoard() {
   const next = await readAll({board: `/board?project=${enc(project)}`, settings: `/projects/${enc(project)}/settings`});
   if (token !== boardToken || project !== ui.project) return;
   ui.board = next.board; ui.settings = next.settings; ui.boardErrors = next.errors; ui.loadedAt = Date.now();
-  refreshMeta(project); refreshCardList(); refreshSections();
+  refreshMeta(project); refreshCardList(); refreshSections(); refreshForgeLinks();
 }
 
 export async function refreshCardList() {
@@ -98,6 +98,17 @@ export async function refreshCardList() {
     if (project === ui.project) { ui.cardList = list; ui.cardsError = ''; }
   } catch (e) { if (project === ui.project) ui.cardsError = e.message; }
 }
+
+// GitLab links of the whole project, read once per board refresh (one request, not one per card). The board badges and the inspector read them.
+export async function refreshForgeLinks() {
+  const project = ui.project;
+  if (!project) { ui.forgeLinks = null; ui.forgeLinksError = ''; return; }
+  try {
+    const list = await api(`/projects/${enc(project)}/forge/links`);
+    if (project === ui.project) { ui.forgeLinks = Array.isArray(list) ? list : []; ui.forgeLinksError = ''; }
+  } catch (e) { if (project === ui.project) ui.forgeLinksError = e.message; }
+}
+export const forgeLinksOf = id => (ui.forgeLinks ?? []).filter(l => l.card_id === id);
 
 export async function refreshSections() {
   const project = ui.project;
@@ -160,7 +171,7 @@ export function openProject(id, name = '') {
   const changed = id !== ui.project;
   ui.project = id; ui.recents = prefs.remember(ui.recents, id, name);
   if (changed) {
-    boardToken++; ui.board = null; ui.settings = null; ui.meta = {}; ui.boardErrors = []; ui.cardList = null; ui.cardsError = ''; ui.sections = null; ui.sectionsError = '';
+    boardToken++; ui.board = null; ui.settings = null; ui.meta = {}; ui.boardErrors = []; ui.cardList = null; ui.cardsError = ''; ui.forgeLinks = null; ui.forgeLinksError = ''; ui.sections = null; ui.sectionsError = '';
     selectCard(''); ui.sessions = null; ui.session = '';
     refreshSessions();
     ui.notice = ui.failure = '';

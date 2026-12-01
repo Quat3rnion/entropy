@@ -29,6 +29,7 @@ pub mod forge;
 pub mod forge_store;
 pub mod fs;
 pub mod git_projects;
+pub mod git_timeline;
 pub mod gitlab;
 pub mod journal;
 pub mod knowledge;

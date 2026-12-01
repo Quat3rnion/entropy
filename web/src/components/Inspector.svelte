@@ -9,6 +9,7 @@
   import Receipts from './Receipts.svelte';
   import WorkflowTab from './WorkflowTab.svelte';
   import LinksTab from './LinksTab.svelte';
+  import ForgeCardLinks from './ForgeCardLinks.svelte';
   import Markdown from './Markdown.svelte';
   import ContractPanel from './ContractPanel.svelte';
   import CardSchedule from './CardSchedule.svelte';
@@ -29,7 +30,7 @@
   const checks = $derived(d?.checks ? d.checks.map(c => ({...c, state: checkState(c)})) : null);
   const failed = $derived(checks?.filter(c => c.state === 'failed').length ?? 0);
   const tabs = $derived([
-    {id: 'overview', label: 'Overview'}, {id: 'workflow', label: 'Workflow'}, {id: 'links', label: 'Links', count: card ? (card.dependencies.length + all.filter(c => c.dependencies.includes(card.id)).length) : undefined}, {id: 'workspace', label: 'Workspace'},
+    {id: 'overview', label: 'Overview'}, {id: 'workflow', label: 'Workflow'}, {id: 'links', label: 'Links', count: card ? (card.dependencies.length + all.filter(c => c.dependencies.includes(card.id)).length + (ui.forgeLinks ?? []).filter(l => l.card_id === card.id).length) : undefined}, {id: 'workspace', label: 'Workspace'},
     {id: 'patch', label: 'Patch', count: d?.patch?.length}, {id: 'checks', label: 'Checks', count: checks ? checks.length : undefined},
     {id: 'activity', label: 'Activity', count: d?.events?.length},
     {id: 'publish', label: 'Publish'}, {id: 'knowledge', label: 'Knowledge'}
@@ -150,6 +151,7 @@
           <WorkflowTab {card} events={d.events} checks={d.checks} />
         {:else if ui.tab === 'links'}
           <LinksTab {card} />
+          <ForgeCardLinks {card} />
         {:else if ui.tab === 'publish'}
           <dl class="kv">
             <dt>Policy</dt><dd><code>{ui.settings?.policy ?? 'Unavailable'}</code></dd>
