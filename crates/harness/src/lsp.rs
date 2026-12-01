@@ -204,13 +204,22 @@ impl LspSettings {
         if !known {
             return Err(format!("unknown language '{}'", value.language));
         }
+        // An empty or blank command clears the override: resolution falls
+        // back to the registry default instead of saving a path that never
+        // resolves.
+        let command = value
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+            .map(str::to_string);
         self.conn
             .lock()
             .unwrap()
             .execute(
                 "INSERT INTO lsp_overrides (language, command, enabled) VALUES (?1, ?2, ?3)
                  ON CONFLICT(language) DO UPDATE SET command=excluded.command, enabled=excluded.enabled",
-                rusqlite::params![value.language, value.command, value.enabled as i64],
+                rusqlite::params![value.language, command, value.enabled as i64],
             )
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -701,20 +710,37 @@ fn relative_path_path(relative: &str) -> &str {
 
 /// Which servers are installed right now, for the settings page.
 pub fn installed_status(settings: &LspSettings) -> Vec<Value> {
+    let overrides = settings.overrides().unwrap_or_default();
     registry()
         .iter()
         .map(|server| {
-            let (resolved, missing, hint) = match settings.resolve_command(&server.language) {
-                Ok((_, path)) => (path.display().to_string(), false, None),
-                Err(LspError::Missing(_)) => {
-                    (String::new(), true, Some(server.install_hint.clone()))
+            let over = overrides
+                .iter()
+                .find(|value| value.language == server.language)
+                .cloned();
+            let disabled = over.as_ref().is_some_and(|value| !value.enabled);
+            let (state, resolved, hint) = if disabled {
+                ("disabled".to_string(), String::new(), None)
+            } else {
+                match settings.resolve_command(&server.language) {
+                    Ok((_, path)) => ("installed".to_string(), path.display().to_string(), None),
+                    Err(LspError::Missing(_)) => (
+                        "missing".to_string(),
+                        String::new(),
+                        Some(server.install_hint.clone()),
+                    ),
+                    Err(_) => (
+                        "missing".to_string(),
+                        String::new(),
+                        Some(server.install_hint.clone()),
+                    ),
                 }
-                Err(_) => (String::new(), true, Some(server.install_hint.clone())),
             };
             json!({
                 "language": server.language,
                 "command": server.command,
-                "installed": !missing,
+                "state": state,
+                "installed": state == "installed",
                 "resolved_path": resolved,
                 "install_hint": hint,
                 "prerequisite": server.prerequisite,

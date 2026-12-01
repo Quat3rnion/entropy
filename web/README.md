@@ -70,6 +70,7 @@ Ids are never typed. Projects, cards, sessions, runs, agents, recipients, plans,
 | Memory dreams | `GET /api/memory/dreams`, `POST /api/memory/dreams/:id/restore` |
 | GitLab | `GET/PUT /api/projects/:id/forge`, `GET /api/forge/{whoami,projects,branches,issues,merge_requests,comments}`, `GET /api/projects/:id/forge/links`, `POST /api/projects/:id/forge/sync`, `GET /api/cards/:id/forge`, `POST /api/cards/:id/forge/{link,import}`, `DELETE /api/forge/links/:id` |
 | Git | `GET /api/git/{overview,timeline,commit,file_history,branches,stashes}`, `POST /api/git/branches`, `POST /api/git/stashes`, `GET/DELETE /api/cards/:id/worktree`, `GET/PUT /api/cards/:id/execution` |
+| Language servers | `GET /api/lsp`, `PUT /api/lsp/:language` |
 | Onboarding, permissions | `GET /api/readiness`, `GET /api/permissions/:agent/saved` |
 
 Dependencies and dependent work link cards by ID. These links describe prerequisites; they do not establish delegated ownership.
@@ -101,3 +102,10 @@ The card inspector's Workspace tab has a **Worktree** section (`CardWorktree.sve
 - The board shows no worktree badge, because the board data has no worktree field.
 
 `scratch.sh` gives the fixture checkout a real history: 28 commits, a merged and an unmerged branch, and a tag. Evidence: `docs/evidence/M7.18-git-ui.md`.
+
+Language servers (M7.19). Control Center, Controller group, **Language servers** (`LspPanel.svelte`).
+- **Table:** one row per language the controller declares, with its server command, a state chip (Installed, Not installed, Disabled), the resolved path as text, the install command as copyable `code`, and the declared prerequisite as a warning note.
+- **Not installed** is an honest state, not an error. The controller never runs an install command.
+- **Disabled** comes from the override list, because a disabled language also reads as not installed in the server list.
+- **Writes:** Enable/Disable and the command override both send `PUT /api/lsp/:language` with both fields. A toggle keeps the saved command, and an emptied command field is sent as `null`, which clears the override; the controller would store an empty string as a command that never resolves. Helpers are `lspRows`, `lspPayload` and `lspCommandProblem` in `lib/settings.js`.
+- Evidence: `docs/evidence/M7.19-lsp-settings.md`.

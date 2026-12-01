@@ -4,6 +4,7 @@
   import SchedulesPanel from './SchedulesPanel.svelte';
   import NotificationsPanel from './NotificationsPanel.svelte';
   import RuntimePanel from './RuntimePanel.svelte';
+  import LspPanel from './LspPanel.svelte';
   import ProvidersView from './ProvidersView.svelte';
   import AgentsView from './AgentsView.svelte';
   import PermissionsView from './PermissionsView.svelte';
@@ -21,7 +22,7 @@
   const POLICY = {patch_only: 'Export a local patch.', draft_pr_mr: 'Open a draft pull or merge request.', human_approval: 'Require human approval before merge.', auto_merge: 'Allow merge after required checks pass.'};
   // Every group says whose setting it is. Skills, MCP servers and Plugins are pages of their own in the main navigation, not settings.
   const GROUPS = [
-    ['Controller', 'Global', 'These settings belong to the controller and apply to every project.', [['health', 'Health'], ['security', 'Security'], ['auth', 'Authentication'], ['notifications', 'Notifications'], ['usage', 'Usage'], ['runtime', 'Runtime']]],
+    ['Controller', 'Global', 'These settings belong to the controller and apply to every project.', [['health', 'Health'], ['security', 'Security'], ['auth', 'Authentication'], ['notifications', 'Notifications'], ['usage', 'Usage'], ['runtime', 'Runtime'], ['lsp', 'Language servers']]],
     ['Models and agents', 'Global and project', 'Providers and tool permissions are global. Agents are global, and a project can override one by name.', [['providers', 'Providers'], ['agents', 'Agents'], ['permissions', 'Tool permissions']]],
     ['Project', 'Project', 'These settings belong to the open project.', [['location', 'Project location'], ['project', 'Publication policy'], ['schedules', 'Schedules']]],
     ['This browser', 'Browser only', 'These live in this browser or this tab. The controller does not keep them.', [['display', 'Display'], ['receipts', "This tab's action log"]]]
@@ -114,6 +115,9 @@
 
     {:else if ui.cc === 'runtime'}
       <RuntimePanel />
+
+    {:else if ui.cc === 'lsp'}
+      <LspPanel />
 
     {:else if ui.cc === 'receipts'}
       <section class="panel" aria-labelledby="r-h">

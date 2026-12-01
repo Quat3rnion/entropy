@@ -121,3 +121,31 @@ export const RUNTIME = [
   {name: 'ENTROPY_SECRET_KEY', what: 'Key that encrypts stored provider credentials.', secret: true},
   {name: 'ENTROPY_FS_ROOTS', what: 'Directories the file browser and path pickers may open. Read below from GET /api/fs/roots.', secret: false}
 ];
+
+// ---- language servers (M7.19): GET /api/lsp, PUT /api/lsp/:language ----
+// The row state comes from two lists: a server row says whether the configured command resolves on the controller host, and an override says
+// whether the operator turned the language off. A disabled language also reads as "not installed" in the server list (the controller cannot
+// resolve a server it will not use), so the override decides first.
+export const LSP_STATES = {installed: {label: 'Installed', tone: 'ok'}, missing: {label: 'Not installed', tone: 'unknown'}, disabled: {label: 'Disabled', tone: 'warn'}};
+export function lspRows(r) {
+  const servers = Array.isArray(r?.servers) ? r.servers : [], overrides = Array.isArray(r?.overrides) ? r.overrides : [];
+  return servers.filter(s => s && typeof s.language === 'string' && s.language).map(s => {
+    const o = overrides.find(x => x?.language === s.language) ?? null;
+    const enabled = o ? o.enabled !== false : true;
+    const state = !enabled ? 'disabled' : s.installed ? 'installed' : 'missing';
+    return {language: s.language, command: String(s.command ?? ''), override: o?.command ? String(o.command) : '', enabled, state, installed: !!s.installed,
+      path: s.installed ? String(s.resolved_path ?? '') : '', hint: s.install_hint ? String(s.install_hint) : '', prerequisite: s.prerequisite ? String(s.prerequisite) : ''};
+  });
+}
+export const lspCounts = rows => ({installed: rows.filter(r => r.state === 'installed').length, missing: rows.filter(r => r.state === 'missing').length, disabled: rows.filter(r => r.state === 'disabled').length});
+// PUT replaces both fields. A toggle keeps the saved command; a command save keeps the enabled state. An empty command is sent as null, which
+// clears the override: the controller stores an empty string as a command that never resolves.
+export const lspPayload = (row, {enabled = row.enabled, command = row.override} = {}) => ({command: String(command ?? '').trim() || null, enabled: !!enabled});
+export function lspCommandProblem(text) {
+  const s = String(text ?? '').trim();
+  if (!s) return '';
+  if (/\s/.test(s)) return 'Enter one program name or an absolute path, without arguments or spaces.';
+  if (/[;&|$`'"<>(){}\\]/.test(s)) return 'A command has no shell characters: the controller runs it without a shell.';
+  if (s.length > 512) return 'The command is too long.';
+  return '';
+}

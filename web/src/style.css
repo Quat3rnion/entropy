@@ -919,3 +919,11 @@ dialog.dialog::backdrop { background: rgba(8, 5, 14, 0.6); }
 /* The header shows the current view's name: the page's own h1 is for screen readers (sr). */
 .view-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: var(--text-2); }
 @media (max-width: 760px) { .topbar { flex-wrap: nowrap; } .view-name { font-size: var(--fs-sm); } .menu { flex: none; } }
+
+/* Language servers (M7.19): one table row per language; actions are a toggle and a one-field command form that share a row. */
+.lsp-detail .note { margin-top: var(--s-1); }
+.lsp-install { user-select: all; }
+.lsp-acts { display: flex; flex-wrap: wrap; align-items: end; gap: var(--s-2); min-width: 0; }
+.lsp-cmd { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s-2); align-items: end; flex: 1 1 220px; min-width: 0; }
+.lsp-cmd input { min-height: var(--ctl-sm); }
+.lsp-table th[scope='row'] { white-space: nowrap; }

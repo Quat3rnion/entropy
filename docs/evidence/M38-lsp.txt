@@ -22,9 +22,24 @@ warning: unused import: `std::path::PathBuf`
 15 | use std::path::PathBuf;
    |     ^^^^^^^^^^^^^^^^^^
 
-warning: `harness` (test "m38_lsp") generated 2 warnings (run `cargo fix --test "m38_lsp" -p harness` to apply 2 suggestions)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.45s
-     Running tests/m38_lsp.rs (/arboretum/entropy-plugin-target/debug/deps/m38_lsp-e4ca1a7dd7bcc4a9)
+warning: hiding a lifetime that's elided elsewhere is confusing
+  --> crates/harness/tests/m38_lsp.rs:37:30
+   |
+37 | fn context_without_lsp(repo: &DisposableRepo) -> ToolContext {
+   |                              ^^^^^^^^^^^^^^^     ^^^^^^^^^^^ the same lifetime is hidden here
+   |                              |
+   |                              the lifetime is elided here
+   |
+   = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+   = note: `#[warn(mismatched_lifetime_syntaxes)]` on by default
+help: use `'_` for type paths
+   |
+37 | fn context_without_lsp(repo: &DisposableRepo) -> ToolContext<'_> {
+   |                                                             ++++
+
+warning: `harness` (test "m38_lsp") generated 3 warnings (run `cargo fix --test "m38_lsp" -p harness` to apply 3 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.48s
+     Running tests/m38_lsp.rs (/arboretum/entropy-plugin-target/debug/deps/m38_lsp-7ffd6edc6087bf58)
 
 running 5 tests
 test without_lsp_settings_the_tool_says_so ... ok
@@ -33,5 +48,5 @@ test unavailable_states_are_honest_not_fake_clean ... ok
 test the_agent_loop_sees_lsp_diagnostics_after_an_edit ... ok
 test lsp_diagnostics_report_real_errors_from_rust_analyzer ... ok
 
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.67s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.17s
 

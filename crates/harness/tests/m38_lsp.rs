@@ -54,6 +54,11 @@ fn settings_api_lists_servers_with_install_status_and_overrides() {
     let (status, body) = api.handle("GET", "/api/lsp", "");
     assert_eq!(status, 200, "{body}");
     let servers = parsed(&body)["servers"].as_array().unwrap().clone();
+    // States are explicit: installed / missing / disabled, never a bare flag.
+    assert!(servers.iter().all(|row| matches!(
+        row["state"].as_str(),
+        Some("installed") | Some("missing") | Some("disabled")
+    )));
     assert!(!servers.is_empty());
     let rust = servers
         .iter()
@@ -109,6 +114,26 @@ fn settings_api_lists_servers_with_install_status_and_overrides() {
         .unwrap();
     assert!(controller.lsp.effective("cpp").is_none());
     assert!(controller.lsp.effective("c").is_some());
+    let (_, body) = api.handle("GET", "/api/lsp", "");
+    let servers = parsed(&body)["servers"].as_array().unwrap().clone();
+    let cpp = servers.iter().find(|row| row["language"] == "cpp").unwrap();
+    assert_eq!(cpp["state"], "disabled", "{cpp}");
+    assert!(
+        cpp["install_hint"].is_null(),
+        "a disabled server is not missing; no install hint: {cpp}"
+    );
+    // An empty-string override clears instead of saving a broken command.
+    api.handle(
+        "PUT",
+        "/api/lsp/c",
+        &json!({"command": "   ", "enabled": true}).to_string(),
+    );
+    let (_, body) = api.handle("GET", "/api/lsp", "");
+    let overrides = parsed(&body)["overrides"].as_array().unwrap().clone();
+    assert!(
+        overrides.iter().all(|row| row["command"] != json!("")),
+        "empty commands are cleared, not stored: {overrides:?}"
+    );
 }
 
 #[test]

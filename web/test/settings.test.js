@@ -67,3 +67,21 @@ test('a run result is only claimed when the controller sent ok; a bare schedule 
   assert.deepEqual(runResult({schedule_id: 's', target: 'card:c', ok: false, detail: 'no', at: 't'}), {known: true, ok: false, detail: 'no', target: 'card:c', at: 't'}); assert.equal(runResult({id: 'sch-1', enabled: true}).known, false); assert.equal(runResult(null).known, false); assert.equal(runResult({ok: 'yes'}).known, false);
   assert.deepEqual(runsSummary([{ok: true}, {ok: false}, {ok: true}]), {n: 3, ok: 2, failed: 1}); assert.deepEqual(runsSummary(null), {n: 0, ok: 0, failed: 0});
 });
+
+test('language servers: state from the server row and the override; disabled wins; missing keeps its install hint', async () => {
+  const {lspRows, lspCounts} = await import('../src/lib/settings.js');
+  const rows = lspRows({servers: [
+    {language: 'rust', command: 'rust-analyzer', installed: true, resolved_path: '/usr/bin/rust-analyzer', install_hint: null, prerequisite: 'a Rust toolchain'},
+    {language: 'python', command: 'pyright-langserver', installed: false, resolved_path: '', install_hint: 'npm install -g pyright', prerequisite: ''},
+    {language: 'go', command: 'gopls', installed: false, resolved_path: '', install_hint: 'go install golang.org/x/tools/gopls@latest', prerequisite: 'the Go toolchain'}],
+    overrides: [{language: 'go', command: '/opt/gopls', enabled: false}, {language: 'python', command: null, enabled: true}]});
+  assert.deepEqual(rows.map(r => r.state), ['installed', 'missing', 'disabled']); assert.equal(rows[0].path, '/usr/bin/rust-analyzer'); assert.equal(rows[1].hint, 'npm install -g pyright');
+  assert.equal(rows[2].override, '/opt/gopls'); assert.equal(rows[1].override, ''); assert.deepEqual(lspCounts(rows), {installed: 1, missing: 1, disabled: 1}); assert.deepEqual(lspRows(null), []);
+});
+test('language servers: a PUT keeps the other field; an empty command clears with null; commands are one word without shell characters', async () => {
+  const {lspPayload, lspCommandProblem} = await import('../src/lib/settings.js');
+  const row = {enabled: true, override: '/opt/ra'};
+  assert.deepEqual(lspPayload(row, {enabled: false}), {command: '/opt/ra', enabled: false}); assert.deepEqual(lspPayload(row, {command: '  '}), {command: null, enabled: true});
+  assert.deepEqual(lspPayload({enabled: false, override: ''}, {command: 'rust-analyzer'}), {command: 'rust-analyzer', enabled: false});
+  assert.equal(lspCommandProblem(''), ''); assert.equal(lspCommandProblem('/usr/local/bin/clangd'), ''); assert.match(lspCommandProblem('clangd --background'), /without arguments/); assert.match(lspCommandProblem('a;b'), /shell/);
+});
