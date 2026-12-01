@@ -62,13 +62,27 @@ pub struct Completion {
     pub sample: UsageSample,
 }
 
-/// One increment of a streamed completion.
+/// One increment of a streamed completion or agent turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatEvent {
     /// Reasoning text, shown apart from the answer.
     Thinking(String),
     /// Answer text.
     Delta(String),
+    /// The model called a tool.
+    ToolCall {
+        id: String,
+        name: String,
+        arguments: Value,
+    },
+    /// A tool returned (or was refused); `output` is what the model sees.
+    ToolResult {
+        id: String,
+        name: String,
+        output: String,
+    },
+    /// An Ask-gated call is waiting for the operator's decision.
+    AwaitingApproval { id: String, name: String },
 }
 
 /// Splits inline `<think>...</think>` reasoning out of answer text that
@@ -130,7 +144,7 @@ impl ThinkSplitter {
 
 /// Accumulates streamed events into the final completion while forwarding
 /// each one to the caller.
-struct Accumulator<'a> {
+pub(crate) struct Accumulator<'a> {
     sink: &'a mut dyn FnMut(ChatEvent),
     splitter: ThinkSplitter,
     text: String,
@@ -138,7 +152,7 @@ struct Accumulator<'a> {
 }
 
 impl<'a> Accumulator<'a> {
-    fn new(sink: &'a mut dyn FnMut(ChatEvent)) -> Self {
+    pub(crate) fn new(sink: &'a mut dyn FnMut(ChatEvent)) -> Self {
         Self {
             sink,
             splitter: ThinkSplitter::default(),
@@ -147,13 +161,13 @@ impl<'a> Accumulator<'a> {
         }
     }
 
-    fn content(&mut self, chunk: &str) {
+    pub(crate) fn content(&mut self, chunk: &str) {
         for event in self.splitter.feed(chunk) {
             self.push(event);
         }
     }
 
-    fn reasoning(&mut self, chunk: &str) {
+    pub(crate) fn reasoning(&mut self, chunk: &str) {
         if !chunk.is_empty() {
             self.push(ChatEvent::Thinking(chunk.to_string()));
         }
@@ -163,11 +177,12 @@ impl<'a> Accumulator<'a> {
         match &event {
             ChatEvent::Thinking(text) => self.thinking.push_str(text),
             ChatEvent::Delta(text) => self.text.push_str(text),
+            _ => {}
         }
         (self.sink)(event);
     }
 
-    fn finish(mut self, sample: UsageSample) -> Completion {
+    pub(crate) fn finish(mut self, sample: UsageSample) -> Completion {
         for event in self.splitter.finish() {
             self.push(event);
         }
@@ -181,7 +196,7 @@ impl<'a> Accumulator<'a> {
 
 /// Read a server-sent-events body line by line and hand each `data:` payload
 /// (with its `event:` name, if any) to `on_data`. Stops at `[DONE]`.
-fn read_sse(
+pub(crate) fn read_sse(
     response: reqwest::blocking::Response,
     mut on_data: impl FnMut(Option<&str>, &str),
 ) -> Result<(), ChatModelError> {
@@ -243,7 +258,7 @@ pub fn complete_streaming(
     }
 }
 
-fn streaming_client() -> Result<reqwest::blocking::Client, ChatModelError> {
+pub(crate) fn streaming_client() -> Result<reqwest::blocking::Client, ChatModelError> {
     // A long answer streams for minutes; the bound is generous but finite,
     // and connecting still fails fast on a dead peer.
     reqwest::blocking::Client::builder()
@@ -383,7 +398,7 @@ fn stream_anthropic(
     Ok(acc.finish(sample))
 }
 
-fn join_url(base: &str, path: &str) -> String {
+pub(crate) fn join_url(base: &str, path: &str) -> String {
     format!(
         "{}/{}",
         base.trim_end_matches('/'),
@@ -510,7 +525,7 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
     }
 }
 
-fn status_error(status: u16, body: &str, secret: Option<&str>) -> ChatModelError {
+pub(crate) fn status_error(status: u16, body: &str, secret: Option<&str>) -> ChatModelError {
     let scrubbed = match secret {
         Some(secret) => body.replace(secret, "[redacted]"),
         None => body.to_string(),

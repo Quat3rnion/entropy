@@ -2575,9 +2575,32 @@ impl Api {
             }
         };
         let mut forward = |event: crate::chat_model::ChatEvent| {
+            use crate::chat_model::ChatEvent;
             let text = match event {
-                crate::chat_model::ChatEvent::Thinking(text) => frame("thinking", &json!(text)),
-                crate::chat_model::ChatEvent::Delta(text) => frame("delta", &json!(text)),
+                ChatEvent::Thinking(text) => frame("thinking", &json!(text)),
+                ChatEvent::Delta(text) => frame("delta", &json!(text)),
+                ChatEvent::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                } => frame(
+                    "tool_call",
+                    &json!({"id": id, "name": name, "arguments": arguments}),
+                ),
+                ChatEvent::ToolResult { id, name, output } => {
+                    // Bound what crosses the wire; the model saw the full text.
+                    let shown: String = output.chars().take(4000).collect();
+                    frame(
+                        "tool_result",
+                        &json!({
+                            "id": id, "name": name, "output": shown,
+                            "truncated": output.chars().count() > 4000
+                        }),
+                    )
+                }
+                ChatEvent::AwaitingApproval { id, name } => {
+                    frame("approval", &json!({"id": id, "name": name}))
+                }
             };
             emit(&text);
         };

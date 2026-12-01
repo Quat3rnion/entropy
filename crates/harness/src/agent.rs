@@ -111,10 +111,19 @@ impl std::error::Error for AgentError {}
 pub enum ModelMessage {
     System(String),
     User(String),
-    ToolResult { id: String, output: String },
+    /// The model's own turn. Tool protocols require the call that a result
+    /// answers to precede that result in the history.
+    Assistant {
+        text: String,
+        tool_calls: Vec<ToolCall>,
+    },
+    ToolResult {
+        id: String,
+        output: String,
+    },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
@@ -281,6 +290,15 @@ pub struct RunOptions<'a> {
     /// summary and the recent window) and continues. None disables in-loop
     /// compaction.
     pub context_budget: Option<usize>,
+    /// Earlier conversation turns placed between the system prompt and the
+    /// goal (interactive chat).
+    pub history: Option<&'a [ModelMessage]>,
+    /// Extra system text appended after the agent's own prompt (memory and
+    /// approved-skill context for chat).
+    pub system_extra: Option<&'a str>,
+    /// Receives each tool call, tool result and approval wait as it happens,
+    /// on the loop's own thread.
+    pub observer: Option<&'a (dyn Fn(crate::chat_model::ChatEvent) + Sync)>,
 }
 
 impl Default for RunOptions<'_> {
@@ -302,6 +320,9 @@ impl Default for RunOptions<'_> {
             plugins: None,
             approval_wait: None,
             context_budget: None,
+            history: None,
+            system_extra: None,
+            observer: None,
         }
     }
 }
@@ -325,6 +346,15 @@ fn emit_trace(
             detail: TraceStore::redact(detail),
             revision,
         });
+    }
+}
+
+fn notify(
+    observer: Option<&(dyn Fn(crate::chat_model::ChatEvent) + Sync)>,
+    event: crate::chat_model::ChatEvent,
+) {
+    if let Some(observer) = observer {
+        observer(event);
     }
 }
 
@@ -508,10 +538,15 @@ impl AgentLoop {
         let panic_session = (options.sessions, session_id.clone());
         let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let result: Result<Vec<Step>, AgentError> = (|| {
-                let mut messages = vec![
-                    ModelMessage::System(system),
-                    ModelMessage::User(goal.to_string()),
-                ];
+                if let Some(extra) = options.system_extra {
+                    system.push_str("\n\n");
+                    system.push_str(extra);
+                }
+                let mut messages = vec![ModelMessage::System(system)];
+                if let Some(history) = options.history {
+                    messages.extend(history.iter().cloned());
+                }
+                messages.push(ModelMessage::User(goal.to_string()));
                 let mut steps = Vec::new();
                 loop {
                     if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
@@ -571,6 +606,12 @@ impl AgentLoop {
                                 ModelMessage::ToolResult { output, .. } => {
                                     crate::compaction::estimate_tokens(output)
                                 }
+                                ModelMessage::Assistant { text, tool_calls } => {
+                                    crate::compaction::estimate_tokens(text)
+                                        + crate::compaction::estimate_tokens(
+                                            &serde_json::to_string(tool_calls).unwrap_or_default(),
+                                        )
+                                }
                             })
                             .sum();
                         if tokens > budget {
@@ -583,12 +624,30 @@ impl AgentLoop {
                                         ModelMessage::User(_) => "user".to_string(),
                                         ModelMessage::ToolResult { .. } => "tool".to_string(),
                                         ModelMessage::System(_) => "system".to_string(),
+                                        ModelMessage::Assistant { .. } => "assistant".to_string(),
                                     },
                                     text: match message {
                                         ModelMessage::System(text) | ModelMessage::User(text) => {
                                             text.clone()
                                         }
                                         ModelMessage::ToolResult { output, .. } => output.clone(),
+                                        // Compaction drops call ids, so a kept
+                                        // call is replayed as plain text, like
+                                        // its result.
+                                        ModelMessage::Assistant { text, tool_calls } => {
+                                            let calls: Vec<String> = tool_calls
+                                                .iter()
+                                                .map(|call| {
+                                                    format!(
+                                                        "[tool call] {} {}",
+                                                        call.name, call.arguments
+                                                    )
+                                                })
+                                                .collect();
+                                            format!("{text}\n{}", calls.join("\n"))
+                                                .trim()
+                                                .to_string()
+                                        }
                                     },
                                     images: 0,
                                     thinking: None,
@@ -689,6 +748,20 @@ impl AgentLoop {
                             if calls.is_empty() {
                                 return Ok(steps);
                             }
+                            messages.push(ModelMessage::Assistant {
+                                text: String::new(),
+                                tool_calls: calls.clone(),
+                            });
+                            for call in &calls {
+                                notify(
+                                    options.observer,
+                                    crate::chat_model::ChatEvent::ToolCall {
+                                        id: call.id.clone(),
+                                        name: call.name.clone(),
+                                        arguments: call.arguments.clone(),
+                                    },
+                                );
+                            }
                             // Multiple independent calls run in parallel when
                             // none is Ask-gated (approvals are interactive and
                             // serialize naturally). Results keep call order.
@@ -748,6 +821,14 @@ impl AgentLoop {
                                     let step = handle.join().map_err(|_| {
                                         AgentError::Tool("tool thread panicked".to_string())
                                     })??;
+                                    notify(
+                                        options.observer,
+                                        crate::chat_model::ChatEvent::ToolResult {
+                                            id: call.id.clone(),
+                                            name: call.name.clone(),
+                                            output: step.result.output.clone(),
+                                        },
+                                    );
                                     messages.push(ModelMessage::ToolResult {
                                         id: call.id.clone(),
                                         output: step.result.output.clone(),
@@ -793,6 +874,14 @@ impl AgentLoop {
                                         log_handle: None,
                                         revision: None,
                                     };
+                                    notify(
+                                        options.observer,
+                                        crate::chat_model::ChatEvent::ToolResult {
+                                            id: call.id.clone(),
+                                            name: call.name.clone(),
+                                            output: result.output.clone(),
+                                        },
+                                    );
                                     messages.push(ModelMessage::ToolResult {
                                         id: call.id,
                                         output: result.output.clone(),
@@ -847,6 +936,13 @@ impl AgentLoop {
                                                         &call.name,
                                                         None,
                                                     );
+                                                    notify(
+                                                        options.observer,
+                                                        crate::chat_model::ChatEvent::AwaitingApproval {
+                                                            id: call.id.clone(),
+                                                            name: call.name.clone(),
+                                                        },
+                                                    );
                                                     // Wait a bounded window for the
                                                     // operator to decide before
                                                     // deferring: an interactive
@@ -892,6 +988,14 @@ impl AgentLoop {
                                                                 log_handle: None,
                                                                 revision: None,
                                                             };
+                                                            notify(
+                                                                options.observer,
+                                                                crate::chat_model::ChatEvent::ToolResult {
+                                                                    id: call.id.clone(),
+                                                                    name: call.name.clone(),
+                                                                    output: result.output.clone(),
+                                                                },
+                                                            );
                                                             messages.push(
                                                                 ModelMessage::ToolResult {
                                                                     id: call.id,
@@ -987,6 +1091,14 @@ impl AgentLoop {
                                         "agent": agent_name
                                     }),
                                     false,
+                                );
+                                notify(
+                                    options.observer,
+                                    crate::chat_model::ChatEvent::ToolResult {
+                                        id: call.id.clone(),
+                                        name: call.name.clone(),
+                                        output: result.output.clone(),
+                                    },
                                 );
                                 messages.push(ModelMessage::ToolResult {
                                     id: call.id,

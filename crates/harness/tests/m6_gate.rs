@@ -460,7 +460,12 @@ fn m3_style_tool_loop_works_without_extensions() {
     assert!(steps[0].result.output.contains("pub fn add"));
     let observed = messages.lock().unwrap();
     assert_eq!(observed[0][1], ModelMessage::User("read app.rs".into()));
-    assert!(matches!(&observed[1][2], ModelMessage::ToolResult { id, .. } if id == "read-source"));
+    // The model's tool-call turn precedes its result, as tool protocols require.
+    assert!(
+        matches!(&observed[1][2], ModelMessage::Assistant { tool_calls, .. }
+        if tool_calls.first().is_some_and(|call| call.id == "read-source"))
+    );
+    assert!(matches!(&observed[1][3], ModelMessage::ToolResult { id, .. } if id == "read-source"));
     println!(
         "no extensions: M3-style built-in read reached the model and the scripted loop finished"
     );

@@ -16,6 +16,7 @@ pub mod budget;
 pub mod card_run;
 pub mod chat_attachments;
 pub mod chat_model;
+pub mod chat_tools;
 pub mod command;
 pub mod compaction;
 pub mod concurrency;

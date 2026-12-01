@@ -377,6 +377,158 @@ impl Controller {
         Ok(outcome)
     }
 
+    /// One chat answer through the agent loop: the model gets native schemas
+    /// for every tool the orchestrator's permissions allow, calls them over
+    /// several turns (Ask-gated calls wait for the operator like workers),
+    /// and each reasoning, answer, tool call and tool result goes to `sink`
+    /// as it happens.
+    #[allow(clippy::too_many_arguments)]
+    fn chat_agent_turn(
+        &self,
+        project_id: &str,
+        session_id: Option<&str>,
+        provider: &ProviderConfig,
+        secret: Option<String>,
+        system: &str,
+        history: &[ChatMessage],
+        sink: Option<&mut dyn FnMut(chat_model::ChatEvent)>,
+    ) -> Result<ChatTurn, String> {
+        let agent = self.agents.global().map_err(|e| e.to_string())?;
+        // The operator chose "allow everything" for the orchestrator; seed
+        // that once so a fresh controller is not silently tool-less. A saved
+        // set (edited in Agents) is never overwritten.
+        if !self.permissions.saved(&agent.name).unwrap_or(true) {
+            let _ = self.permissions.set(
+                &agent.name,
+                &crate::tool_permissions::PermissionSet {
+                    default: crate::tool_permissions::ToolPermission::Allow,
+                    rules: Vec::new(),
+                },
+            );
+        }
+        let permitted = self
+            .permissions
+            .get(&agent.name)
+            .map_err(|e| e.to_string())?;
+        let registry = ToolRegistry::builtins();
+        let schemas: Vec<serde_json::Value> = registry
+            .names()
+            .into_iter()
+            .filter(|name| {
+                permitted.evaluate(name) != crate::tool_permissions::ToolPermission::Deny
+                    && (agent.tool_allow.is_empty()
+                        || agent.tool_allow.iter().any(|allowed| allowed == name))
+            })
+            .filter_map(crate::tools::schema)
+            .collect();
+
+        let (sender, receiver) = std::sync::mpsc::channel::<chat_model::ChatEvent>();
+        let adapter = crate::chat_tools::ProviderAdapter::new(
+            provider.clone(),
+            secret,
+            schemas,
+            Some(sender.clone()),
+        );
+        let record = adapter.record();
+        let policy = crate::agent::ProjectPolicy {
+            inference: crate::chat_tools::ProviderAdapter::route_for(provider),
+            local_only: false,
+            offline: false,
+        };
+        let (earlier, goal) = match history.split_last() {
+            Some((last, earlier)) => (earlier, last.content.clone()),
+            None => (&history[..0], String::new()),
+        };
+        let earlier: Vec<crate::agent::ModelMessage> = earlier
+            .iter()
+            .map(|message| match message.role.as_str() {
+                "assistant" => crate::agent::ModelMessage::Assistant {
+                    text: message.content.clone(),
+                    tool_calls: Vec::new(),
+                },
+                _ => crate::agent::ModelMessage::User(message.content.clone()),
+            })
+            .collect();
+        let root = self
+            .board
+            .project(project_id)
+            .ok()
+            .and_then(|project| project.directory)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| scratch_root().join("chat"));
+        let _ = std::fs::create_dir_all(&root);
+        let workspace = Workspace::new(root);
+        let ctx = ToolContext {
+            root: workspace.root.clone(),
+            workspace: Arc::new(workspace),
+            card_id: session_id.unwrap_or("chat").to_string(),
+            owner: agent.name.clone(),
+            services: crate::tools::ToolServices {
+                memory: Some(self.memory.clone()),
+                plugins: Some(self.plugins.clone()),
+                lsp: Some(self.lsp.clone()),
+                providers: Some(self.providers.as_ref()),
+                extensions: Some(self.extensions.clone()),
+                schedules: Some(self.schedules.clone()),
+                agent: Some(agent.name.clone()),
+                project: Some(project_id.to_string()),
+            },
+            board: Some(self.board.clone()),
+            journal: Journal::open(&self.dir.join("journal.db"))
+                .ok()
+                .map(Arc::new),
+        };
+        let observer_sender = std::sync::Mutex::new(sender);
+        let observer = move |event: chat_model::ChatEvent| {
+            if let Ok(sender) = observer_sender.lock() {
+                let _ = sender.send(event);
+            }
+        };
+
+        let (result, steps) = std::thread::scope(|scope| {
+            let run = scope.spawn(|| {
+                let loop_ = crate::agent::AgentLoop::new(
+                    crate::agent::InferenceRouter::new(vec![Box::new(adapter)]),
+                    registry,
+                );
+                let options = crate::agent::RunOptions {
+                    agent: Some(&agent),
+                    traces: Some(self.traces.as_ref()),
+                    permissions: Some(self.permissions.as_ref()),
+                    plugins: Some(self.plugins.as_ref()),
+                    history: Some(&earlier),
+                    system_extra: Some(system),
+                    observer: Some(&observer),
+                    context_budget: Some(96_000),
+                    ..crate::agent::RunOptions::default()
+                };
+                let outcome = loop_.run_with(&goal, policy, &ctx, options);
+                drop(observer);
+                outcome
+            });
+            // Forward events on this thread while the loop runs; the channel
+            // closes when the loop's adapter and observer are dropped.
+            if let Some(sink) = sink {
+                for event in receiver.iter() {
+                    sink(event);
+                }
+            }
+            match run.join() {
+                Ok(Ok(steps)) => (Ok(()), steps),
+                Ok(Err(err)) => (Err(err.to_string()), Vec::new()),
+                Err(_) => (Err("the chat run panicked".to_string()), Vec::new()),
+            }
+        });
+        result?;
+        let record = record.lock().map_err(|e| e.to_string())?.clone();
+        Ok(ChatTurn {
+            text: record.last_text,
+            thinking: Some(record.thinking).filter(|text| !text.is_empty()),
+            tools_used: steps.into_iter().filter_map(|step| step.tool).collect(),
+            sample: record.sample,
+        })
+    }
+
     /// Running cards with no live worker: the open attempt has no worker run,
     /// or the run's last heartbeat is older than `timeout`. This is a report
     /// only; the operator decides with `release_card`. Nothing is replayed.
@@ -1554,10 +1706,12 @@ impl Controller {
                             ));
                         }
                     }
+                    // The agent loop prefixes the orchestrator's own prompt;
+                    // this adds the chat-specific context. Tools are given to
+                    // the model natively, so the prompt names none.
                     let system = format!(
-                        "You are the Entropy orchestrator for software development and sysadmin work. Be concise and concrete. You can control the project with slash commands (/goal, /stop, /dispatch) and tools (@name {{json}}). Skills: {}. Tools: {}. Never invent project state; say plainly when information is missing. Use the memory tool for durable preferences, corrections and lessons, dream to preview consolidation, and skill_manage for reusable workflows, and schedule for recurring card or prompt work; created skills need operator approval.\n{memory_context}{skill_context}",
-                        skills.join(", "),
-                        tools.join(", ")
+                        "You are answering the operator in Entropy chat. Be concise and concrete. Call the tools you were given to inspect and change the project; never claim a tool result you did not receive. Never invent project state; say plainly when information is missing. Use the memory tool for durable preferences, corrections and lessons; skills you create need operator approval. Skills available: {}.\n{memory_context}{skill_context}",
+                        skills.join(", ")
                     );
                     match self.providers.resolve_secret(&provider.id) {
                         Ok(secret) => {
@@ -1590,27 +1744,14 @@ impl Controller {
                                 }
                             };
                             let _ = &permit;
-                            let result = match sink {
-                                Some(sink) => chat_model::complete_streaming(
-                                    &provider,
-                                    secret.as_deref(),
-                                    &system,
-                                    &history,
-                                    sink,
-                                ),
-                                None => chat_model::complete(
-                                    &provider,
-                                    secret.as_deref(),
-                                    &system,
-                                    &history,
-                                ),
-                            };
-                            match result {
-                                Ok(completion) => {
-                                    response.text = completion.text;
-                                    if !completion.thinking.is_empty() {
-                                        response.thinking = Some(completion.thinking);
-                                    }
+                            let outcome = self.chat_agent_turn(
+                                project_id, session_id, &provider, secret, &system, &history, sink,
+                            );
+                            match outcome {
+                                Ok(turn) => {
+                                    response.text = turn.text;
+                                    response.thinking = turn.thinking;
+                                    response.tool_calls.extend(turn.tools_used);
                                     response.model = Some(label.clone());
                                     self.plugins.emit(
                                         "model_response",
@@ -1630,12 +1771,12 @@ impl Controller {
                                         attempt_id: format!("chat-{}", Uuid::new_v4()),
                                         agent: "orchestrator".to_string(),
                                         model: label,
-                                        sample: completion.sample,
+                                        sample: turn.sample,
                                         recorded_at: chrono::Utc::now(),
                                     });
                                 }
                                 Err(err) => {
-                                    response.error = Some(err.to_string());
+                                    response.error = Some(err.clone());
                                     response.text = format!("Model call failed: {err}");
                                 }
                             }
@@ -1845,4 +1986,12 @@ impl Controller {
         self.budgets.cancel(card_id).map_err(|e| e.to_string())?;
         Ok(())
     }
+}
+
+/// One chat answer produced through the agent loop.
+struct ChatTurn {
+    text: String,
+    thinking: Option<String>,
+    tools_used: Vec<String>,
+    sample: crate::usage::UsageSample,
 }
