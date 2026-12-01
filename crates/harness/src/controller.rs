@@ -377,6 +377,74 @@ impl Controller {
         Ok(outcome)
     }
 
+    /// Running cards with no live worker: the open attempt has no worker run,
+    /// or the run's last heartbeat is older than `timeout`. This is a report
+    /// only; the operator decides with `release_card`. Nothing is replayed.
+    pub fn stalled_cards(
+        &self,
+        project_id: &str,
+        timeout: chrono::Duration,
+    ) -> Result<Vec<Value>, String> {
+        let cutoff = chrono::Utc::now() - timeout;
+        let mut out = Vec::new();
+        for card in self.board.cards(project_id).map_err(|e| e.to_string())? {
+            if card.status != CardStatus::Running {
+                continue;
+            }
+            let attempts = self.board.attempts(&card.id).map_err(|e| e.to_string())?;
+            let Some(open) = attempts.iter().find(|a| a.finished_at.is_none()) else {
+                continue;
+            };
+            let run = self
+                .lifecycle
+                .run_for_card(&card.id)
+                .map_err(|e| e.to_string())?
+                .filter(|run| run.attempt_id == open.id);
+            let (last_seen, reason) = match &run {
+                Some(run) => (
+                    run.last_heartbeat,
+                    format!("worker {} stopped sending heartbeats", run.worker),
+                ),
+                None => (
+                    open.reserved_at,
+                    "no worker picked up the reserved attempt".to_string(),
+                ),
+            };
+            if last_seen <= cutoff {
+                out.push(json!({
+                    "card_id": card.id,
+                    "title": card.title,
+                    "attempt_id": open.id,
+                    "last_seen": last_seen.to_rfc3339(),
+                    "reason": reason,
+                }));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Operator release of a running card: finish its open attempt and return
+    /// it to Ready so it frees its capacity slot. Refused unless running.
+    pub fn release_card(&self, card_id: &str) -> Result<crate::board::Card, String> {
+        let card = self.board.card(card_id).map_err(|e| e.to_string())?;
+        if card.status != CardStatus::Running {
+            return Err(format!(
+                "only a running card can be released; this card is {:?}",
+                card.status
+            ));
+        }
+        let attempts = self.board.attempts(card_id).map_err(|e| e.to_string())?;
+        for attempt in attempts.iter().filter(|a| a.finished_at.is_none()) {
+            self.board
+                .retry_attempt(&attempt.id)
+                .map_err(|e| e.to_string())?;
+        }
+        if let Ok(Some(run)) = self.lifecycle.run_for_card(card_id) {
+            let _ = self.lifecycle.fail(&run.id, "released by the operator");
+        }
+        self.board.card(card_id).map_err(|e| e.to_string())
+    }
+
     /// Automatic sweep: run every Ready card whose execution override opts
     /// into auto_run, bounded by dispatch capacity. Called from the server
     /// sweep; each card goes through the same run_card verification and

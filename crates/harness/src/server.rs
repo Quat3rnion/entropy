@@ -234,6 +234,25 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            ("GET", ["api", "projects", project_id, "stalled"]) => {
+                let minutes = query_param(path, "minutes")
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(10)
+                    .clamp(0, 24 * 60);
+                match self
+                    .controller
+                    .stalled_cards(project_id, chrono::Duration::minutes(minutes))
+                {
+                    Ok(rows) => ok(json!(rows)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "cards", card_id, "release"]) => {
+                match self.controller.release_card(card_id) {
+                    Ok(card) => ok(json!(card)),
+                    Err(err) => bad(&err),
+                }
+            }
             ("POST", ["api", "cards", card_id, "auto-run"]) => {
                 // Bounded automatic run: the controller reserves, runs the
                 // agent loop, verifies and lands the card; the circuit
