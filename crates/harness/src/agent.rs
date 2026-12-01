@@ -266,6 +266,9 @@ pub struct RunOptions<'a> {
     pub routes: Option<&'a ModelRouteStore>,
     pub route_key: Option<&'a str>,
     pub plugins: Option<&'a crate::plugin_api::PluginStore>,
+    /// How long an Ask-gated tool waits in-run for an operator decision
+    /// before deferring. Default 45 seconds; zero disables waiting.
+    pub approval_wait: Option<std::time::Duration>,
 }
 
 impl Default for RunOptions<'_> {
@@ -285,6 +288,7 @@ impl Default for RunOptions<'_> {
             routes: None,
             route_key: None,
             plugins: None,
+            approval_wait: None,
         }
     }
 }
@@ -661,23 +665,73 @@ impl AgentLoop {
                                                     &call.name,
                                                     None,
                                                 );
-                                                let result = ToolResult {
-                                                    output: format!(
-                                                        "tool {} awaits operator approval",
-                                                        call.name
-                                                    ),
-                                                    log_handle: None,
-                                                    revision: None,
-                                                };
-                                                messages.push(ModelMessage::ToolResult {
-                                                    id: call.id,
-                                                    output: result.output.clone(),
-                                                });
-                                                steps.push(Step {
-                                                    tool: Some(call.name),
-                                                    result,
-                                                });
-                                                continue;
+                                                // Wait a bounded window for the
+                                                // operator to decide before
+                                                // deferring: an interactive
+                                                // operator usually answers in
+                                                // seconds, and proceeding in-run
+                                                // keeps the loop coherent.
+                                                let wait = options
+                                                    .approval_wait
+                                                    .unwrap_or(std::time::Duration::from_secs(45));
+                                                let deadline = std::time::Instant::now() + wait;
+                                                let mut decided = None;
+                                                while std::time::Instant::now() < deadline {
+                                                    std::thread::sleep(
+                                                        std::time::Duration::from_millis(250),
+                                                    );
+                                                    match store.decision(
+                                                        &agent_name,
+                                                        &call.name,
+                                                        &arguments_hash,
+                                                    ) {
+                                                        Ok(Some(verdict)) => {
+                                                            decided = Some(verdict);
+                                                            break;
+                                                        }
+                                                        Ok(None) => {}
+                                                        Err(_) => break,
+                                                    }
+                                                }
+                                                match decided {
+                                                    Some(true) => {
+                                                        emit_trace(
+                                                            options.traces,
+                                                            &trace_id,
+                                                            &attempt_id,
+                                                            &agent_name,
+                                                            "tool.approved_in_run",
+                                                            &call.name,
+                                                            None,
+                                                        );
+                                                        // Fall through to execution.
+                                                    }
+                                                    Some(false) => {
+                                                        return Err(AgentError::Tool(format!(
+                                                            "tool {} was denied by the operator",
+                                                            call.name
+                                                        )));
+                                                    }
+                                                    None => {
+                                                        let result = ToolResult {
+                                                            output: format!(
+                                                                "tool {} awaits operator approval",
+                                                                call.name
+                                                            ),
+                                                            log_handle: None,
+                                                            revision: None,
+                                                        };
+                                                        messages.push(ModelMessage::ToolResult {
+                                                            id: call.id,
+                                                            output: result.output.clone(),
+                                                        });
+                                                        steps.push(Step {
+                                                            tool: Some(call.name),
+                                                            result,
+                                                        });
+                                                        continue;
+                                                    }
+                                                }
                                             }
                                         }
                                     }
