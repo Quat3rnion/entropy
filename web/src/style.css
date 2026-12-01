@@ -138,6 +138,9 @@ ul.plain, ol.plain { list-style: none; margin: 0; padding: 0; }
 .empty { padding: var(--s-5) var(--s-4); text-align: center; color: var(--text-2); font-size: var(--fs-sm); }
 .empty h2, .empty h3 { color: var(--text); margin-bottom: var(--s-1); }
 .empty.left { text-align: left; padding: var(--s-1) 0; }
+/* A left empty state has no side padding because it normally sits in a padded .body. Placed straight in a panel or in an unpadded canvas, it takes
+   the panel body inset instead, so its text never touches the panel border (M7.23). */
+:is(.panel, .mem-canvas) > .empty.left { padding: var(--pad-panel); }
 
 /* Buttons */
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: var(--s-2); min-height: var(--ctl); padding: 0 var(--s-3); border: 1px solid var(--line-strong); border-radius: var(--r-md); background: var(--surface); color: var(--text); font-size: var(--fs-sm); font-weight: 500; cursor: pointer; text-decoration: none; list-style: none; touch-action: manipulation; white-space: nowrap; transition: background-color 120ms var(--ease), border-color 120ms var(--ease); }
