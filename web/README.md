@@ -129,3 +129,10 @@ Provider concurrency caps (M7.21).
 - **Counters:** a card with a cap shows `in_flight` and `waiting` as the controller reported them, with Refresh. A failed read is an alert with Retry; a 404 is a status note.
 - **Chat:** a "Model busy" answer (the provider is at its cap) is a warning-toned system message, apart from "No model answered".
 - Evidence: `docs/evidence/M7.21-concurrency.md`.
+
+Models, queue and automatic runs (M7.22).
+- **Agent model** (`AgentModelField.svelte`, `agentModelOptions` in `lib/routing.js`): the orchestrator and agent model fields are searchable selects of the models that `GET /api/providers` lists (record model and discovered models, no `capability:` markers). The agent stores the model name; empty means the caller decides. With no providers the select is disabled and links to Providers.
+- **Chat route** (`ChatRouteSwitch.svelte`): chat resolves its model from route `orchestrator`, then from the route keyed by the project id. The switcher changes that route's primary with `POST /api/model-routes` (key, scope and fallbacks kept) and confirms with `GET /api/model-routes/:key`. With no route it creates the global `orchestrator` route.
+- **Queued work** (`QueuedWork.svelte`, `lib/queue.js`): a Providers panel with `GET /api/queue` depths and `POST /api/queue/drain` (`{ran, failed}`). The API lists no queued items, so single items are not removed here.
+- **Run automatically** (`CardAutoRun.svelte`, `lib/autorun.js`): the card inspector posts `{max_attempts}` (1 to 10, default 3) to `/api/cards/:id/auto-run` and shows the outcome; the status badge follows `card_state`.
+- Evidence: `docs/evidence/M7.22-ui-models-queue.md`.

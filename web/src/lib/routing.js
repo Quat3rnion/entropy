@@ -117,3 +117,50 @@ export function modelInfo(turn) {
   if (turn?.echo) return {state: 'echo', label: 'echo', text: 'The controller repeated the message. No model answered.'};
   return {state: 'unknown', label: 'unknown', text: 'The controller did not report which model answered.'};
 }
+
+// ---- agent model select (M7.22) ----
+// An agent definition stores a model NAME only (field model, empty = the caller decides). The choices are the models of the loaded providers: the record
+// model and the discovered models, one option per name, with the providers that offer it. A saved name no provider lists stays choosable and is marked.
+export function agentModelOptions(providers, saved = '') {
+  const by = new Map();
+  for (const p of Array.isArray(providers) ? providers : []) {
+    const names = [p.model, ...(Array.isArray(p.models) ? p.models : [])].filter(m => typeof m === 'string' && m && !m.startsWith('capability:'));
+    for (const m of new Set(names)) { if (!by.has(m)) by.set(m, []); by.get(m).push(`${p.name || p.id}${p.enabled ? '' : ' (disabled)'}`); }
+  }
+  const out = [...by].map(([m, ps]) => ({value: m, label: m, sub: `offered by ${ps.join(', ')}`, keywords: ps.join(' ')}));
+  if (saved && !by.has(saved)) out.push({value: saved, label: saved, sub: 'saved on this agent; no loaded provider lists it'});
+  return out;
+}
+
+// ---- chat route switcher (M7.22) ----
+// Chat resolves its model from the model route "orchestrator", then from the route keyed by the project id (controller chat_provider). Route keys are
+// unique on the controller, so the orchestrator route is one record. The switcher changes its primary target and keeps its key, scope and fallbacks.
+const SEP = '\u0000';
+export const targetValue = t => `${t.provider_id}${SEP}${t.model}`;
+export function parseTarget(v) {
+  const s = String(v ?? ''), i = s.indexOf(SEP);
+  return i > 0 && i < s.length - 1 ? {provider_id: s.slice(0, i), model: s.slice(i + 1)} : null;
+}
+export const sameTarget = (a, b) => !!a && !!b && a.provider_id === b.provider_id && a.model === b.model;
+export function chatTargetOptions(providers, saved = null) {
+  const out = [];
+  for (const p of Array.isArray(providers) ? providers : []) {
+    if (!p.enabled) continue;
+    for (const m of modelOptions(providers, p.id)) out.push({value: targetValue({provider_id: p.id, model: m.value}), label: `${p.name || p.id} / ${m.value}`, sub: `${protocolLabel(protocolOf(p))} | ${m.sub}`, keywords: `${p.name} ${m.value}`});
+  }
+  if (saved?.provider_id && saved?.model && !out.some(o => o.value === targetValue(saved)))
+    out.push({value: targetValue(saved), label: targetText(saved, providers), sub: 'saved in the route; the provider is disabled or does not list this model'});
+  return out;
+}
+export function chatRouteInEffect(routes, projectId) {
+  const list = Array.isArray(routes) ? routes : [];
+  const orch = list.find(r => r.key === ROUTE_ORCHESTRATOR) ?? null, proj = projectId ? list.find(r => r.key === projectId) ?? null : null;
+  if (orch) return {key: ROUTE_ORCHESTRATOR, route: orch, shadowed: proj};
+  if (proj) return {key: proj.key, route: proj, shadowed: null};
+  return {key: ROUTE_ORCHESTRATOR, route: null, shadowed: null};
+}
+export function orchestratorPayload(route, target) {
+  const t = x => ({provider_id: x.provider_id, model: x.model});
+  return route ? {key: route.key, project_id: route.project_id ?? null, primary: t(target), fallbacks: (route.fallbacks ?? []).map(t)}
+    : {key: ROUTE_ORCHESTRATOR, project_id: null, primary: t(target), fallbacks: []};
+}

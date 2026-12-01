@@ -944,3 +944,20 @@ dialog.dialog::backdrop { background: rgba(8, 5, 14, 0.6); }
 .conc > .note, .conc > .hint, .conc > .xs { margin: 0; }
 /* A chat turn refused at the cap is a capacity state, not a failure: warning tone, so it reads apart from "No model answered". */
 .msg[data-model-busy] { border-left-color: var(--warn); background: var(--warn-bg); }
+
+/* Models, queue and automatic runs (M7.22). The chat route row sits under the model bar; the auto-run field and its button share a row and wrap
+   at 360px, and the button takes the field height (M7.14 companion rule). */
+.c-route { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1) var(--s-3); padding: var(--s-1) var(--s-4); border-bottom: 1px solid var(--line-soft); background: var(--surface); min-width: 0; }
+.c-route > p { margin: 0; flex: 1 1 100%; min-width: 0; }
+.c-route-form { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); flex: 1 1 260px; min-width: 0; }
+.c-route-pick { flex: 1 1 200px; min-width: 0; max-width: 360px; }
+.c-route .combo-box input { min-height: var(--ctl-dense); font-size: var(--fs-sm); }
+.c-route-form .btn { min-height: var(--ctl-dense); }
+.agent-model { min-width: 0; }
+.agent-model > .note, .agent-model > p { margin: var(--s-1) 0 0; }
+.autorun { margin-top: var(--s-3); padding-top: var(--s-3); border-top: 1px solid var(--line-soft); min-width: 0; }
+.autorun > p, .autorun > .note { margin: var(--s-2) 0 0; }
+.autorun-form { display: flex; flex-wrap: wrap; align-items: end; gap: var(--s-2); min-width: 0; }
+.autorun-field { flex: 0 1 140px; }
+.autorun-form .btn { min-height: var(--ctl); }
+@media (max-width: 760px) { .c-route { padding: var(--s-1) var(--s-3); } .c-route-pick { flex-basis: 100%; max-width: none; } .autorun-field { flex: 1 1 140px; } }

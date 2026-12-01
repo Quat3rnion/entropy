@@ -5,6 +5,7 @@
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import ModelRoutes from './ModelRoutes.svelte';
+  import AgentModelField from './AgentModelField.svelte';
   import {ui, submit, refreshAgents, projectRows, projectLabel} from '../lib/store.svelte.js';
   import {api, post, put, del, enc} from '../lib/api.js';
   import {projectOptions} from '../lib/format.js';
@@ -32,8 +33,11 @@
     proj = null; projErr = ''; if (!pid) return; const id = pid;
     try { const r = await api(`/projects/${enc(id)}/agents`); if (id === pid) proj = r; } catch (e) { if (id === pid) projErr = e.message; }
   }
+  // Providers feed the model selects (M7.22). Read once on mount; Retry reads again.
+  let providers = $state(null), provErr = $state('');
+  async function loadProviders() { provErr = ''; providers = null; try { providers = await api('/providers'); } catch (e) { provErr = e.message; } }
   const reloadAll = async () => { await Promise.all([loadGlobals(), loadProject()]); refreshAgents(); };
-  onMount(() => { loadOrch(); loadGlobals(); refreshAgents(); });
+  onMount(() => { loadOrch(); loadGlobals(); refreshAgents(); loadProviders(); });
   $effect(() => { pid; ed = null; loadProject(); });
   $effect(() => { if (!pid && ui.project) pid = ui.project; });
 
@@ -95,7 +99,7 @@
       {:else if !orch}<p class="hint">Loading...</p>
       {:else}
         <form class="form" onsubmit={e => { e.preventDefault(); saveOrch(); }} aria-label="Orchestrator">
-          <div class="split"><label class="field"><span>Name</span><input bind:value={o.name}></label><label class="field"><span>Model (empty leaves the choice to the caller)</span><input bind:value={o.model}></label></div>
+          <div class="split"><label class="field"><span>Name</span><input bind:value={o.name}></label><AgentModelField label="Orchestrator model" bind:value={o.model} {providers} error={provErr} onretry={loadProviders} /></div>
           <label class="field"><span>SOUL.md</span><textarea rows="4" bind:value={o.soul_md}></textarea></label>
           <label class="field"><span>System prompt</span><textarea rows="4" bind:value={o.system_prompt}></textarea></label>
           <label class="field"><span>Tool allowlist (comma-separated)</span><input bind:value={o.tools}></label>
@@ -151,7 +155,7 @@
         {#if nameClash}<p class="hint bad-t">A global agent with this name exists. Edit it from the list; the controller refuses to overwrite it here.</p>{/if}
         {#if projClash}<p class="hint bad-t">This project already has an agent with this name. Edit it from the list.</p>{/if}
         {#if willOverride}<p class="note warn" role="status" data-will-override>This name matches a global agent, so this project agent will <b>override</b> it in this project only.</p>{/if}
-        <label class="field"><span>Model (empty leaves the choice to the caller)</span><input bind:value={a.model}></label>
+        <AgentModelField label="Agent model" bind:value={a.model} {providers} error={provErr} onretry={loadProviders} />
         <label class="field"><span>SOUL.md</span><textarea rows="4" bind:value={a.soul_md}></textarea></label>
         <label class="field"><span>System prompt (required)</span><textarea rows="4" bind:value={a.system_prompt} required></textarea></label>
         <label class="field"><span>Tool allowlist (comma-separated)</span><input bind:value={a.tools}></label>

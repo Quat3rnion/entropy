@@ -14,12 +14,15 @@
   import Markdown from './Markdown.svelte';
   import ContractPanel from './ContractPanel.svelte';
   import CardSchedule from './CardSchedule.svelte';
+  import CardAutoRun from './CardAutoRun.svelte';
   import {shortId, relTime, clock, redactText} from '../lib/format.js';
 
   // Quick transitions only. Typed operations (specify, block, unblock, changes, complete, archive, contract) are in the Workflow tab.
   // Cancel is accepted from ready and running; the controller refuses it elsewhere.
   const QUICK = {draft: ['ready'], ready: ['pause'], running: ['review', 'pause'], paused: ['resume']};
   const CANCELLABLE = new Set(['ready', 'running']);
+  // Automatic runs (M7.22) are offered until the card is finished; the controller answers already_running for a running card.
+  const NO_AUTORUN = new Set(['done', 'canceled', 'archived']);
   const NEEDS_WORKFLOW = new Set(['triage', 'todo', 'blocked', 'review', 'done', 'canceled']);
   const label = a => a[0].toUpperCase() + a.slice(1);
 
@@ -71,6 +74,7 @@
           {#if NEEDS_WORKFLOW.has(card.status)}<button class="btn primary" onclick={() => (ui.tab = 'workflow')}>Workflow actions</button>{/if}
           {#if CANCELLABLE.has(card.status)}<ConfirmButton label="Cancel card" confirmLabel="Confirm cancel" disabled={ui.busy} onconfirm={() => cardAction('cancel')} />{/if}
         </div>
+        {#if !NO_AUTORUN.has(card.status)}<CardAutoRun {card} />{/if}
       {:else}<h2 id="insp-title">{d ? 'Card unavailable' : 'Loading card...'}</h2>{/if}
       {#if d?.errors?.length}<p class="note bad" role="alert">{d.errors.join(' | ')}</p>{/if}
       </div>

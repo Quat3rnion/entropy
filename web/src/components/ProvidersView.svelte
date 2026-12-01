@@ -7,6 +7,7 @@
   import ProviderCapabilities from './ProviderCapabilities.svelte';
   import AntigravitySignIn from './AntigravitySignIn.svelte';
   import ProviderConcurrency from './ProviderConcurrency.svelte';
+  import QueuedWork from './QueuedWork.svelte';
   import {hasCapabilities, discoveredModels, markersLost, markedKeys, capabilityPayload} from '../lib/capabilities.js';
   import {ui, submit} from '../lib/store.svelte.js';
   import {api, post, put, del, enc} from '../lib/api.js';
@@ -174,6 +175,8 @@
       {/if}
     </div>
   </section>
+
+  <QueuedWork providers={list} />
 
   <AntigravitySignIn onCreated={load} />
 

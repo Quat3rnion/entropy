@@ -9,6 +9,7 @@
   import NoProject from './NoProject.svelte';
   import ChatComposer from './ChatComposer.svelte';
   import Readiness from './Readiness.svelte';
+  import ChatRouteSwitch from './ChatRouteSwitch.svelte';
   import {ui, projectLabel, goTo} from '../lib/store.svelte.js';
   import {readinessView, modelStep} from '../lib/catalog.js';
   import {api, post, enc} from '../lib/api.js';
@@ -19,7 +20,7 @@
 
   let sessions = $state(null), sessErr = $state(''), sid = $state(''), history = $state(null), histErr = $state('');
   let commands = $state(null), cmdErr = $state(''), cmdLoading = $state(false), skills = $state(null), skillErr = $state(''), tools = $state(null), toolErr = $state('');
-  let usage = $state(null), usageErr = $state(''), routes = $state(null), providers = $state(null), modelErr = $state(''), noRoutes = $state(false);
+  let usage = $state(null), usageErr = $state(''), routes = $state(null), providers = $state(null), modelErr = $state(''), noRoutes = $state(false), routesErr = $state('');
   let text = $state(''), sending = $state(false), listEl = $state(), starting = $state(false);
   const key = $derived(`${ui.project}|${sid}`);
   const turns = $derived(ui.chat[key] ?? []);
@@ -67,11 +68,12 @@
   }
   // Routes and providers are read when the view opens. A missing endpoint is said so; it is not an empty list.
   async function loadModels() {
-    routes = null; providers = null; modelErr = ''; noRoutes = false; if (!ui.project) return; const p = ui.project, errs = [];
-    try { const r = await api('/model-routes'); if (p === ui.project) routes = r; } catch (e) { routes = []; if (/\(404\)/.test(e.message)) noRoutes = true; else errs.push(`Model routes: ${e.message}`); }
+    routes = null; providers = null; modelErr = ''; noRoutes = false; routesErr = ''; if (!ui.project) return; const p = ui.project, errs = [];
+    try { const r = await api('/model-routes'); if (p === ui.project) routes = r; } catch (e) { routes = []; if (/\(404\)/.test(e.message)) noRoutes = true; else { routesErr = e.message; errs.push(`Model routes: ${e.message}`); } }
     try { const r = await api('/providers'); if (p === ui.project) providers = r; } catch (e) { providers = []; errs.push(`Providers: ${e.message}`); }
     if (p === ui.project) modelErr = errs.join(' ');
   }
+  async function reloadRoutes() { try { routes = await api('/model-routes'); routesErr = ''; } catch (e) { routesErr = e.message; } }
   onMount(loadSessions);
   $effect(() => { ui.project; sid = ''; commands = null; cmdErr = ''; loadSessions(); loadCatalogs(); loadModels(); });
   $effect(() => { sid; loadHistory(); });
@@ -122,6 +124,7 @@
       <div class="c-model" data-model-select><Combo label="Model for this chat" hideLabel bind:value={() => modelSel, v => (ui.chatModel[ui.project] = v)} options={modelOpts} clearable loading={routes === null && providers === null && !modelErr}
         empty="No model route and no enabled provider is loaded. The controller decides, and says if it has no model." placeholder="Model: controller default" /></div>
     <p class="hint xs c-modelnote" data-model-note>{modelSel ? (modelSel.startsWith('route:') ? 'Sent as route_key: the controller uses the first usable target of the route.' : 'Sent as provider_id: this provider answers directly, with no fallback.') : 'No model chosen: the controller picks one itself. With none configured it answers with an error.'}{#if noRoutes}{' '}This controller has no model routes (HTTP 404), so only direct providers are listed.{/if}{#if disabledCount}{' '}{disabledCount} disabled {disabledCount === 1 ? 'provider is' : 'providers are'} not listed.{/if}</p></div>
+    <ChatRouteSwitch {routes} {providers} error={routesErr} absent={noRoutes} onsaved={reloadRoutes} />
 
     <aside class="c-strip" aria-label="Recent actions">
       <span class="eyebrow">Recent actions {#if recent.length}<span class="count">{recent.length}</span>{/if}</span>
