@@ -1070,7 +1070,18 @@ impl Controller {
         let probe = self.test_provider(id)?;
         if probe.ok {
             if let Ok(Some(mut provider)) = self.providers.get(id) {
+                // Capability markers are operator config, not engine data:
+                // preserve them across discovery refreshes.
+                let markers: Vec<String> = provider
+                    .models
+                    .iter()
+                    .filter(|model| model.starts_with("capability:"))
+                    .cloned()
+                    .collect();
                 provider.models = probe.models.clone();
+                if !markers.is_empty() {
+                    provider.models.extend(markers);
+                }
                 // A stale or prefixed name may be refused by the engine. When
                 // discovery returns real IDs, prefer the first one unless the
                 // configured model is already in the list.

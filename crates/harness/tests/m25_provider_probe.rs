@@ -98,6 +98,45 @@ fn refresh_adopts_a_discovered_model_when_the_configured_one_is_stale() {
 }
 
 #[test]
+fn model_refresh_preserves_capability_markers() {
+    let (base, _) = serve_models(MODELS, 200);
+    let controller = Controller::open(&Controller::scratch("m25-markers"), 1).unwrap();
+    let provider = controller
+        .providers
+        .create_with_protocol(
+            "gemini",
+            ProviderKind::Local,
+            "model-a",
+            Some(&base),
+            AuthSource::None,
+            ProviderProtocol::Gemini,
+        )
+        .unwrap();
+    let mut marked = controller.providers.get(&provider.id).unwrap().unwrap();
+    marked.models = vec![
+        "capability:web_search".to_string(),
+        "capability:image_generate".to_string(),
+    ];
+    controller.providers.upsert(&marked).unwrap();
+
+    controller.refresh_provider_models(&provider.id).unwrap();
+    let saved = controller.providers.get(&provider.id).unwrap().unwrap();
+    assert_eq!(saved.model, "model-a");
+    assert!(
+        saved.models.contains(&"capability:web_search".to_string())
+            && saved
+                .models
+                .contains(&"capability:image_generate".to_string()),
+        "markers survive refresh: {:?}",
+        saved.models
+    );
+    assert!(
+        saved.models.contains(&"model-b".to_string()),
+        "discovered ids merge"
+    );
+}
+
+#[test]
 fn local_providers_probe_and_complete_without_a_credential() {
     let (base, seen) = serve_models(MODELS, 200);
     let local = config(&base, ProviderProtocol::OpenAI, AuthSource::None);

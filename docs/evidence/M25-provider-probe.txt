@@ -1,13 +1,29 @@
    Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.24s
-     Running tests/m25_provider_probe.rs (/arboretum/entropy-m22-target/debug/deps/m25_provider_probe-d1bab6ef673b9605)
+warning: unused variable: `name`
+   --> crates/harness/src/controller.rs:996:22
+    |
+996 |         let apply = |name: &str, conn: &rusqlite::Connection, table: &str, column: &str| -> u64 {
+    |                      ^^^^ help: if this is intentional, prefix it with an underscore: `_name`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
 
-running 5 tests
-test probe_reports_http_failures_without_leaking_credentials ... ok
+warning: unused variable: `options`
+   --> crates/harness/src/web_search.rs:391:5
+    |
+391 |     options: &Value,
+    |     ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_options`
+
+warning: `harness` (lib) generated 2 warnings (run `cargo fix --lib -p harness` to apply 2 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.89s
+     Running tests/m25_provider_probe.rs (/arboretum/entropy-plugin-target/debug/deps/m25_provider_probe-7ba98a01549ad03a)
+
+running 6 tests
 test probe_uses_a_real_models_request_and_discovers_ids ... ok
+test probe_reports_http_failures_without_leaking_credentials ... ok
 test local_providers_probe_and_complete_without_a_credential ... ok
 test refresh_adopts_a_discovered_model_when_the_configured_one_is_stale ... ok
+test model_refresh_preserves_capability_markers ... ok
 test provider_test_and_models_discovery_work_through_the_api ... ok
 
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.61s
 
