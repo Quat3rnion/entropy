@@ -751,25 +751,14 @@ impl AgentLoop {
                                                 let wait = options
                                                     .approval_wait
                                                     .unwrap_or(std::time::Duration::from_secs(45));
-                                                let deadline = std::time::Instant::now() + wait;
-                                                let mut decided = None;
-                                                while std::time::Instant::now() < deadline {
-                                                    std::thread::sleep(
-                                                        std::time::Duration::from_millis(250),
-                                                    );
-                                                    match store.decision(
+                                                let decided = store
+                                                    .wait_for_decision(
                                                         &agent_name,
                                                         &call.name,
                                                         &arguments_hash,
-                                                    ) {
-                                                        Ok(Some(verdict)) => {
-                                                            decided = Some(verdict);
-                                                            break;
-                                                        }
-                                                        Ok(None) => {}
-                                                        Err(_) => break,
-                                                    }
-                                                }
+                                                        std::time::Instant::now() + wait,
+                                                    )
+                                                    .unwrap_or(None);
                                                 match decided {
                                                     Some(true) => {
                                                         emit_trace(

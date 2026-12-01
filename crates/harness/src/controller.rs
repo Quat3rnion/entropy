@@ -91,6 +91,7 @@ pub struct Controller {
     pub memory: Arc<MemoryGraphStore>,
     pub plugins: Arc<PluginStore>,
     pub gate: Arc<crate::concurrency::ConcurrencyGate>,
+    pub queue: Arc<crate::provider_queue::ProviderQueue>,
     pub lsp: Arc<LspSettings>,
     pub registry: Arc<RegistryIndex>,
     pub forge: Arc<ForgeStore>,
@@ -170,6 +171,10 @@ impl Controller {
             ),
             gate: Arc::new(
                 crate::concurrency::ConcurrencyGate::open(&dir.join("concurrency.db"))
+                    .map_err(|e| e.to_string())?,
+            ),
+            queue: Arc::new(
+                crate::provider_queue::ProviderQueue::open(&dir.join("queue.db"))
                     .map_err(|e| e.to_string())?,
             ),
             plugins: Arc::new(plugin_store),
@@ -261,11 +266,17 @@ impl Controller {
                     Some(provider) => match self.gate.try_acquire(&provider.id) {
                         Ok(permit) => Some(permit),
                         Err(busy) => {
+                            // Queue for retry in FIFO order rather than
+                            // relying on sweep timing.
+                            let queued = self
+                                .queue
+                                .enqueue(&provider.id, "schedule", id, &schedule.project_id)
+                                .map_err(|err| err.to_string())?;
                             return Ok(ScheduleRun {
                                 schedule_id: id.to_string(),
                                 target: label,
                                 ok: false,
-                                detail: format!("deferred: {busy}"),
+                                detail: format!("deferred: {busy}; queued as {}", queued.id),
                                 at: now,
                             });
                         }
@@ -313,6 +324,72 @@ impl Controller {
             runs.push(self.run_schedule(&schedule.id)?);
         }
         Ok(runs)
+    }
+
+    /// Drain provider queues FIFO: for each provider with queued work, pop
+    /// items while a permit is available and run them. A schedule item re-runs
+    /// through run_schedule (which re-checks the gate); a card item readies and
+    /// dispatches. Items whose provider is still busy stay queued.
+    pub fn drain_provider_queues(&self) -> Result<Value, String> {
+        let mut report = json!({ "ran": 0, "failed": 0 });
+        for (provider_id, _depth) in self.queue.depths()? {
+            loop {
+                let permit = match self.gate.try_acquire(&provider_id) {
+                    Ok(permit) => permit,
+                    Err(_) => break,
+                };
+                let item = match self.queue.dequeue(&provider_id)? {
+                    Some(item) => item,
+                    None => break,
+                };
+                let outcome = match item.kind.as_str() {
+                    "schedule" => self.run_schedule(&item.target_id).map(|run| {
+                        format!(
+                            "schedule {} {}",
+                            item.target_id,
+                            if run.ok { "ran" } else { "failed" }
+                        )
+                    }),
+                    "card" => self
+                        .board
+                        .ready(&item.target_id)
+                        .map_err(|e| e.to_string())
+                        .and_then(|_| {
+                            self.tick(&item.project_id).map(|tick| {
+                                format!(
+                                    "card {} {}",
+                                    item.target_id,
+                                    if tick.reserved.contains(&item.target_id) {
+                                        "reserved"
+                                    } else {
+                                        "not dispatched"
+                                    }
+                                )
+                            })
+                        }),
+                    other => Err(format!("unknown queue kind '{other}'")),
+                };
+                drop(permit);
+                match outcome {
+                    Ok(detail) => {
+                        report["ran"] = json!(report["ran"].as_u64().unwrap_or(0) + 1);
+                        let _ = detail;
+                    }
+                    Err(err) => {
+                        // Re-queue at the back so a failing item cannot spin.
+                        self.queue.enqueue(
+                            &provider_id,
+                            &item.kind,
+                            &item.target_id,
+                            &item.project_id,
+                        )?;
+                        report["failed"] = json!(report["failed"].as_u64().unwrap_or(0) + 1);
+                        let _ = err;
+                    }
+                }
+            }
+        }
+        Ok(report)
     }
 
     /// Dispatch eligible cards and record one intent per new attempt.

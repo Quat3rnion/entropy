@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
+use std::time::Instant;
 use uuid::Uuid;
 
 const APPROVAL_COLUMNS: &str = "id, agent, tool, arguments_hash, state, created_at";
@@ -220,6 +221,26 @@ impl PermissionStore {
             .query_map([agent], read_approval)
             .map_err(db_error)?;
         rows.collect::<rusqlite::Result<_>>().map_err(db_error)
+    }
+
+    /// Block until a matching pending request reaches a final state or the
+    /// deadline passes. Returns Some(true)/Some(false) for approved/denied,
+    /// None if it is still pending at the deadline. Polls the SQLite store on
+    /// a 250ms cadence; request volumes are tiny, so this is cheap.
+    pub fn wait_for_decision(
+        &self,
+        agent: &str,
+        tool: &str,
+        arguments_hash: &str,
+        deadline: Instant,
+    ) -> Result<Option<bool>, String> {
+        loop {
+            let decision = self.decision(agent, tool, arguments_hash)?;
+            if decision.is_some() || Instant::now() >= deadline {
+                return Ok(decision);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
     }
 
     /// Return a cached decision for an exact call after the current policy returns `Ask`.

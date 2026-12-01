@@ -53,6 +53,7 @@ pub mod policy;
 pub mod provider_capabilities;
 pub mod provider_config;
 pub mod provider_presets;
+pub mod provider_queue;
 pub mod publish;
 pub mod registry_index;
 pub mod scheduler;

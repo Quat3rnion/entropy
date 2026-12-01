@@ -1,0 +1,167 @@
+//! Durable per-provider FIFO queues for deferred work.
+//!
+//! When the scheduler or dispatcher cannot run work because a provider is at
+//! its concurrency limit, it enqueues the item instead of failing it. The
+//! queue is SQLite-backed so a controller restart preserves order. Dequeue is
+//! FIFO per provider, first-in first-out; a paused provider (limit 0) keeps
+//! its queue intact until the operator raises the limit.
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::path::Path;
+use std::sync::Mutex;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueuedItem {
+    pub id: String,
+    pub provider_id: String,
+    /// What to run when dequeued: a schedule id or a card id.
+    pub kind: String,
+    pub target_id: String,
+    pub project_id: String,
+    pub enqueued_at: String,
+}
+
+#[derive(Debug)]
+pub struct ProviderQueue {
+    conn: Mutex<Connection>,
+}
+
+impl ProviderQueue {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let conn = Connection::open(path).map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE IF NOT EXISTS provider_queue (
+                 id TEXT PRIMARY KEY,
+                 provider_id TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 target_id TEXT NOT NULL,
+                 project_id TEXT NOT NULL,
+                 enqueued_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS provider_queue_provider
+             ON provider_queue (provider_id, enqueued_at);",
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn open_in_memory() -> Result<Self, String> {
+        Self::open(Path::new(":memory:"))
+    }
+
+    /// Append an item to one provider's queue. Order is insertion order.
+    pub fn enqueue(
+        &self,
+        provider_id: &str,
+        kind: &str,
+        target_id: &str,
+        project_id: &str,
+    ) -> Result<QueuedItem, String> {
+        if kind != "schedule" && kind != "card" {
+            return Err(format!("unknown queue kind '{kind}'"));
+        }
+        let item = QueuedItem {
+            id: format!("pq-{}", Uuid::new_v4()),
+            provider_id: provider_id.to_string(),
+            kind: kind.to_string(),
+            target_id: target_id.to_string(),
+            project_id: project_id.to_string(),
+            enqueued_at: chrono::Utc::now().to_rfc3339(),
+        };
+        self.conn
+            .lock()
+            .map_err(|e| e.to_string())?
+            .execute(
+                "INSERT INTO provider_queue (id, provider_id, kind, target_id, project_id, enqueued_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    item.id,
+                    item.provider_id,
+                    item.kind,
+                    item.target_id,
+                    item.project_id,
+                    item.enqueued_at
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(item)
+    }
+
+    /// Pop the oldest item for a provider, FIFO. None when the queue is empty.
+    pub fn dequeue(&self, provider_id: &str) -> Result<Option<QueuedItem>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "DELETE FROM provider_queue WHERE id = (
+                 SELECT id FROM provider_queue WHERE provider_id = ?1
+                 ORDER BY enqueued_at, id LIMIT 1
+             ) RETURNING id, provider_id, kind, target_id, project_id, enqueued_at",
+            params![provider_id],
+            |row| {
+                Ok(QueuedItem {
+                    id: row.get(0)?,
+                    provider_id: row.get(1)?,
+                    kind: row.get(2)?,
+                    target_id: row.get(3)?,
+                    project_id: row.get(4)?,
+                    enqueued_at: row.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    /// Peek without popping: the queue depth per provider, for the UI.
+    pub fn depth(&self, provider_id: &str) -> Result<u64, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT COUNT(*) FROM provider_queue WHERE provider_id = ?1",
+            params![provider_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|count| count as u64)
+        .map_err(|e| e.to_string())
+    }
+
+    /// Depth for every provider that has queued work.
+    pub fn depths(&self) -> Result<Vec<(String, u64)>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT provider_id, COUNT(*) FROM provider_queue GROUP BY provider_id ORDER BY provider_id")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Remove a queued item by id (operator cancellation).
+    pub fn remove(&self, id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let changed = conn
+            .execute("DELETE FROM provider_queue WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
+    }
+}
+
+/// JSON view for the API/UI.
+pub fn item_view(item: &QueuedItem) -> serde_json::Value {
+    json!({
+        "id": item.id,
+        "provider_id": item.provider_id,
+        "kind": item.kind,
+        "target_id": item.target_id,
+        "project_id": item.project_id,
+        "enqueued_at": item.enqueued_at,
+    })
+}

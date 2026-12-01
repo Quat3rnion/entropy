@@ -1193,6 +1193,26 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            ("GET", ["api", "queue"]) => match self.controller.queue.depths() {
+                Ok(rows) => {
+                    let items: Vec<Value> = rows
+                        .into_iter()
+                        .map(|(provider_id, depth)| {
+                            json!({"provider_id": provider_id, "depth": depth})
+                        })
+                        .collect();
+                    ok(json!(items))
+                }
+                Err(err) => bad(&err.to_string()),
+            },
+            ("POST", ["api", "queue", "drain"]) => match self.controller.drain_provider_queues() {
+                Ok(report) => ok(report),
+                Err(err) => bad(&err),
+            },
+            ("DELETE", ["api", "queue", id]) => match self.controller.queue.remove(id) {
+                Ok(removed) => ok(json!({"id": id, "removed": removed})),
+                Err(err) => bad(&err.to_string()),
+            },
             ("POST", ["api", "maintenance", "prune"]) => {
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 let days = payload["keep_days"].as_u64().unwrap_or(30).clamp(1, 3650);
@@ -2526,6 +2546,10 @@ impl Api {
                 last_sweep = std::time::Instant::now();
                 if let Err(err) = self.controller.run_due_schedules() {
                     eprintln!("schedule sweep failed: {err}");
+                }
+                // Drain queued provider work as capacity frees up.
+                if let Err(err) = self.controller.drain_provider_queues() {
+                    eprintln!("queue drain failed: {err}");
                 }
                 // Daily retention sweep: keep 30 days of operational history.
                 let _ = self.controller.prune_history(30);

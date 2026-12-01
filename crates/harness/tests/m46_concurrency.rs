@@ -160,6 +160,91 @@ fn prompt_schedule_defers_when_the_provider_is_at_its_limit() {
 }
 
 #[test]
+fn deferred_schedules_queue_and_drain_fifo() {
+    let controller = Arc::new(Controller::open(&Controller::scratch("m46-queue"), 1).unwrap());
+    let project = controller.board.create_project("demo").unwrap();
+    let provider = controller
+        .providers
+        .create_with_protocol(
+            "mock",
+            ProviderKind::Hosted,
+            "model-x",
+            Some("http://127.0.0.1:1"),
+            AuthSource::None,
+            ProviderProtocol::Gemini,
+        )
+        .unwrap();
+    controller.gate.set_limit(&provider.id, Some(0)).unwrap();
+    controller
+        .routes
+        .upsert(&harness::model_routing::ModelRoute {
+            key: "orchestrator".to_string(),
+            project_id: Some(project.id.clone()),
+            primary: harness::model_routing::ModelTarget {
+                provider_id: provider.id.clone(),
+                model: "model-x".to_string(),
+            },
+            fallbacks: Vec::new(),
+        })
+        .unwrap();
+    let first = controller
+        .schedules
+        .create_prompt(
+            &project.id,
+            "first task",
+            harness::scheduler::ScheduleKind::Interval { seconds: 0 },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    let second = controller
+        .schedules
+        .create_prompt(
+            &project.id,
+            "second task",
+            harness::scheduler::ScheduleKind::Interval { seconds: 0 },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+
+    // Both defer and land in the provider queue in order.
+    assert_eq!(
+        controller.queue.depth(&provider.id).unwrap(),
+        0,
+        "run_schedule deferral queues inside itself"
+    );
+    let run1 = controller.run_schedule(&first.id).unwrap();
+    assert!(run1.detail.contains("queued"), "{}", run1.detail);
+    let run2 = controller.run_schedule(&second.id).unwrap();
+    assert!(run2.detail.contains("queued"), "{}", run2.detail);
+    assert_eq!(controller.queue.depth(&provider.id).unwrap(), 2);
+
+    // Raise the limit: drain pops FIFO and marks the schedules as run.
+    controller.gate.set_limit(&provider.id, Some(2)).unwrap();
+    let report = controller.drain_provider_queues().unwrap();
+    assert_eq!(report["ran"], 2, "{report}");
+    assert_eq!(controller.queue.depth(&provider.id).unwrap(), 0);
+    assert!(controller
+        .schedules
+        .get(&first.id)
+        .unwrap()
+        .unwrap()
+        .last_at
+        .is_some());
+}
+
+#[test]
+fn queue_api_reports_depths_and_drains() {
+    let controller = Arc::new(Controller::open(&Controller::scratch("m46-queue-api"), 1).unwrap());
+    let api = Api::new(controller);
+    let (status, body) = api.handle("GET", "/api/queue", "");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(parsed(&body).as_array().unwrap().len(), 0);
+    let (status, body) = api.handle("POST", "/api/queue/drain", "");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(parsed(&body)["ran"], 0);
+}
+
+#[test]
 fn run_due_schedules_propagates_the_deferral() {
     let controller = Arc::new(Controller::open(&Controller::scratch("m46-due"), 1).unwrap());
     let project = controller.board.create_project("demo").unwrap();
