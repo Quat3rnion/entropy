@@ -46,10 +46,16 @@ pub struct Session {
 }
 
 pub struct AuthStore {
-    db: Connection,
+    db: std::sync::Mutex<Connection>,
 }
 
 impl AuthStore {
+    fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.db
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn open(path: &Path) -> Result<Self, String> {
         Self::init(Connection::open(path).map_err(storage_error)?)
     }
@@ -76,7 +82,9 @@ impl AuthStore {
              );",
         )
         .map_err(storage_error)?;
-        Ok(Self { db })
+        Ok(Self {
+            db: std::sync::Mutex::new(db),
+        })
     }
 
     /// Create a principal or update the exact name, invalidating all prior sessions.
@@ -94,7 +102,8 @@ impl AuthStore {
             .hash_password(password.as_bytes())
             .map_err(|_| "Could not hash the password.".to_string())?
             .to_string();
-        let tx = self.db.unchecked_transaction().map_err(storage_error)?;
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction().map_err(storage_error)?;
         let principal = tx
             .query_row(
                 "INSERT INTO auth_principals (id, name, role, password_hash)
@@ -117,7 +126,7 @@ impl AuthStore {
 
     pub fn authenticate(&self, name: &str, password: &str) -> Result<Option<Session>, String> {
         let Some((principal, hash)) = self
-            .db
+            .conn()
             .query_row(
                 "SELECT id, name, role, password_hash FROM auth_principals WHERE name = ?1",
                 [name],
@@ -139,7 +148,7 @@ impl AuthStore {
         let created_at = Utc::now();
         // Do not issue a session if the credentials changed during verification.
         let inserted = self
-            .db
+            .conn()
             .execute(
                 "INSERT INTO auth_sessions (token_hash, principal_id, created_at)
                  SELECT ?1, id, ?2 FROM auth_principals WHERE id = ?3 AND password_hash = ?4",
@@ -159,7 +168,7 @@ impl AuthStore {
     }
 
     pub fn session(&self, token: &str) -> Result<Option<Principal>, String> {
-        self.db
+        self.conn()
             .query_row(
                 "SELECT p.id, p.name, p.role
                  FROM auth_sessions AS s JOIN auth_principals AS p ON p.id = s.principal_id
@@ -172,7 +181,7 @@ impl AuthStore {
     }
 
     pub fn revoke(&self, token: &str) -> Result<(), String> {
-        self.db
+        self.conn()
             .execute(
                 "DELETE FROM auth_sessions WHERE token_hash = ?1",
                 [token_hash(token).as_slice()],

@@ -81,3 +81,10 @@ fn stalled_and_release_routes() {
     let (status, body) = api.handle("POST", &format!("/api/cards/{card}/release"), "");
     assert_eq!(status, 400, "{body}");
 }
+
+#[allow(dead_code)]
+fn controller_is_send_and_sync() {
+    fn check<T: Send + Sync>() {}
+    check::<Controller>();
+    check::<Api>();
+}

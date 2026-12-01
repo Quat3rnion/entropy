@@ -35,7 +35,7 @@ pub struct AgentDefinition {
 
 /// SQLite catalog for trusted callers. Scopes do not grant access.
 pub struct AgentRegistry {
-    db: Connection,
+    db: std::sync::Mutex<Connection>,
 }
 
 // Valid names cannot be empty, so no named row can use this slot.
@@ -81,7 +81,9 @@ impl AgentRegistry {
         )
         .map_err(storage_error)?;
         tx.commit().map_err(storage_error)?;
-        Ok(Self { db })
+        Ok(Self {
+            db: std::sync::Mutex::new(db),
+        })
     }
 
     /// Save a named definition. Replaces the previous definition in that scope.
@@ -89,7 +91,7 @@ impl AgentRegistry {
     pub fn upsert(&self, def: &AgentDefinition) -> Result<(), String> {
         let project_id = scope_key(&def.scope)?;
         let definition = encode(def)?;
-        self.db
+        self.conn()?
             .execute(
                 "INSERT INTO scoped_agent_definitions (project_id, name, definition)
                  VALUES (?1, ?2, ?3)
@@ -127,7 +129,7 @@ impl AgentRegistry {
         }
         let encoded = encode(definition)?;
         let changed = self
-            .db
+            .conn()?
             .execute(
                 "INSERT INTO scoped_agent_definitions (project_id, name, definition, inherited)
                  VALUES (?1, ?2, ?3, 1)
@@ -193,7 +195,7 @@ impl AgentRegistry {
 
     /// Remove a named definition in this scope, if it exists.
     pub fn remove(&self, name: &str, scope: AgentScope) -> Result<(), String> {
-        self.db
+        self.conn()?
             .execute(
                 "DELETE FROM scoped_agent_definitions WHERE project_id = ?1 AND name = ?2",
                 params![scope_key(&scope)?, name],
@@ -208,7 +210,7 @@ impl AgentRegistry {
             return Err("The default orchestrator must have global scope.".into());
         }
         let definition = encode(def)?;
-        self.db
+        self.conn()?
             .execute(
                 "INSERT INTO agent_definitions (slot, definition) VALUES (?1, ?2)
                  ON CONFLICT (slot) DO UPDATE SET definition = excluded.definition",
@@ -243,8 +245,15 @@ impl AgentRegistry {
             }))
     }
 
+    fn conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+        self.db
+            .lock()
+            .map_err(|_| "agent registry lock poisoned".to_string())
+    }
+
     fn definitions(&self, sql: &str, params: impl Params) -> Result<Vec<AgentDefinition>, String> {
-        let mut stmt = self.db.prepare(sql).map_err(storage_error)?;
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(sql).map_err(storage_error)?;
         let rows = stmt
             .query_map(params, |row| row.get::<_, String>(0))
             .map_err(storage_error)?;
@@ -254,7 +263,7 @@ impl AgentRegistry {
 
     fn load(&self, sql: &str, params: impl Params) -> Result<Option<AgentDefinition>, String> {
         let definition: Option<String> = self
-            .db
+            .conn()?
             .query_row(sql, params, |row| row.get(0))
             .optional()
             .map_err(storage_error)?;

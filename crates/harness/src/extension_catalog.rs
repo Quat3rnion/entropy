@@ -72,10 +72,16 @@ pub struct ExtensionTest {
 }
 
 pub struct ExtensionManager {
-    db: Connection,
+    db: std::sync::Mutex<Connection>,
 }
 
 impl ExtensionManager {
+    fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.db
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn open(path: &Path) -> Result<Self, String> {
         Self::init(Connection::open(path).map_err(storage_error)?)
     }
@@ -98,7 +104,9 @@ impl ExtensionManager {
              );",
         )
         .map_err(storage_error)?;
-        Ok(Self { db })
+        Ok(Self {
+            db: std::sync::Mutex::new(db),
+        })
     }
 
     pub fn add_catalog(
@@ -128,7 +136,7 @@ impl ExtensionManager {
             installed_at: None,
         };
         let changed = self
-            .db
+            .conn()
             .execute(
                 "INSERT INTO extension_catalog (id, kind, name, scope, record)
                  VALUES (?1, ?2, ?3, ?4, ?5)
@@ -191,7 +199,7 @@ impl ExtensionManager {
 
     pub fn remove(&self, id: &str) -> Result<(), String> {
         let changed = self
-            .db
+            .conn()
             .execute("DELETE FROM extension_catalog WHERE id = ?1", [id])
             .map_err(storage_error)?;
         if changed == 0 {
@@ -202,7 +210,7 @@ impl ExtensionManager {
 
     /// Check configuration shape. This does not execute code or connect to a server.
     pub fn test(&self, id: &str) -> Result<ExtensionTest, String> {
-        let record = load(&self.db, id)?;
+        let record = load(&self.conn(), id)?;
         let (ok, detail) = match check_config(&record) {
             Ok(()) => (
                 true,
@@ -231,8 +239,8 @@ impl ExtensionManager {
                 ExtensionScope::Project(scope.into()).key()
             }
         });
-        let mut stmt = self
-            .db
+        let conn = self.conn();
+        let mut stmt = conn
             .prepare(
                 "SELECT record FROM extension_catalog
                  WHERE (?1 IS NULL OR scope = ?1) AND (?2 IS NULL OR kind = ?2)
@@ -253,7 +261,8 @@ impl ExtensionManager {
         id: &str,
         change: impl FnOnce(&mut ExtensionRecord) -> Result<(), String>,
     ) -> Result<ExtensionRecord, String> {
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)
+        let conn = self.conn();
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)
             .map_err(storage_error)?;
         let mut record = load(&tx, id)?;
         change(&mut record)?;

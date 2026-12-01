@@ -86,9 +86,15 @@ pub enum MessagingTool {
 }
 
 /// SQLite store shared by worker sessions.
-pub struct Messaging(Connection);
+pub struct Messaging(std::sync::Mutex<Connection>);
 
 impl Messaging {
+    fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Open or restore a messaging store.
     pub fn open(path: &Path) -> Result<Self, String> {
         Self::init(Connection::open(path).map_err(db)?)
@@ -130,7 +136,7 @@ impl Messaging {
              );",
         )
         .map_err(db)?;
-        Ok(Self(conn))
+        Ok(Self(std::sync::Mutex::new(conn)))
     }
 
     /// Bind a session to a controller-assigned address; keep its prior cursor.
@@ -138,7 +144,7 @@ impl Messaging {
         if project.trim().is_empty() || name.trim().is_empty() {
             return Err("project and worker name are required".into());
         }
-        self.0
+        self.conn()
             .execute(
                 "INSERT OR IGNORE INTO m4_workers(project, name) VALUES (?1, ?2)",
                 params![project, name],
@@ -191,16 +197,17 @@ impl Messaging {
                     out
                 });
 
-        if let Some(existing) = self
-            .0
+        // Bind first: an `if let` scrutinee would hold the lock into receipts().
+        let existing = self
+            .conn()
             .query_row(
                 "SELECT message_id FROM m4_broadcasts WHERE dedupe_key = ?1",
                 params![dedupe_key],
                 |row| row.get::<_, i64>(0),
             )
             .optional()
-            .map_err(db)?
-        {
+            .map_err(db)?;
+        if let Some(existing) = existing {
             return self.receipts(&dedupe_key, existing);
         }
 
@@ -213,7 +220,7 @@ impl Messaging {
         let owner = self.worker(project, sender)?;
         owner.join(&channel_id)?;
         let message_id = owner.post(&channel_id, body, &sorted)?;
-        self.0
+        self.conn()
             .execute(
                 "INSERT INTO m4_broadcasts (dedupe_key, message_id, sender, project, channel, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -221,7 +228,7 @@ impl Messaging {
             )
             .map_err(db)?;
         for recipient in &sorted {
-            self.0
+            self.conn()
                 .execute(
                     "INSERT OR IGNORE INTO m4_broadcast_receipts (dedupe_key, recipient, state) VALUES (?1, ?2, 'delivered')",
                     params![dedupe_key, recipient],
@@ -232,8 +239,8 @@ impl Messaging {
     }
 
     fn receipts(&self, dedupe_key: &str, message_id: i64) -> Result<Vec<DeliveryReceipt>, String> {
-        let mut stmt = self
-            .0
+        let conn = self.conn();
+        let mut stmt = conn
             .prepare(
                 "SELECT recipient, state FROM m4_broadcast_receipts
                  WHERE dedupe_key = ?1 ORDER BY recipient",
@@ -291,7 +298,8 @@ impl Worker<'_> {
     /// Take one wake request once, without consuming its inbox entry.
     /// At most ten wake requests can be taken per worker in a rolling hour.
     pub fn take_wake(&self) -> Result<Option<i64>, String> {
-        let tx = self.transaction()?;
+        let conn = self.mail.conn();
+        let tx = Self::transaction(&conn)?;
         let now = Utc::now().timestamp();
         let taken: u32 = tx
             .query_row(
@@ -331,7 +339,7 @@ impl Worker<'_> {
     /// Subscribe to future posts in a project or feature channel.
     pub fn join(&self, channel: &Channel) -> Result<(), String> {
         self.mail
-            .0
+            .conn()
             .execute(
                 "INSERT OR IGNORE INTO m4_memberships VALUES (?1, ?2, ?3)",
                 params![self.project, channel.key()?, self.name],
@@ -342,7 +350,8 @@ impl Worker<'_> {
 
     /// Post to current channel members; mentioned members can get wake hints.
     pub fn post(&self, channel: &Channel, body: &str, mentions: &[&str]) -> Result<i64, String> {
-        let tx = self.transaction()?;
+        let conn = self.mail.conn();
+        let tx = Self::transaction(&conn)?;
         let members = {
             let mut stmt = tx
                 .prepare("SELECT worker FROM m4_memberships WHERE project = ?1 AND channel = ?2")
@@ -380,7 +389,8 @@ impl Worker<'_> {
 
     /// Send a question to a named worker, whether or not the worker is running.
     pub fn ask(&self, recipient: &str, body: &str) -> Result<i64, String> {
-        let tx = self.transaction()?;
+        let conn = self.mail.conn();
+        let tx = Self::transaction(&conn)?;
         let exists: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM m4_workers WHERE project = ?1 AND name = ?2)",
@@ -406,9 +416,8 @@ impl Worker<'_> {
 
     /// Peek at up to 100 unread messages in delivery order without consuming them.
     pub fn unread(&self, limit: u32) -> Result<Vec<Unread>, String> {
-        let mut stmt = self
-            .mail
-            .0
+        let conn = self.mail.conn();
+        let mut stmt = conn
             .prepare(
                 "SELECT i.id, m.payload, i.wake_at IS NOT NULL
              FROM m4_inbox i JOIN m4_workers w ON w.project = i.project AND w.name = i.worker
@@ -435,7 +444,8 @@ impl Worker<'_> {
     /// Commit the next unread delivery once. A reply and cursor advance are
     /// atomic; peeks and external side effects are not part of this transaction.
     pub fn process(&self, id: i64, delivery: Delivery) -> Result<Option<i64>, String> {
-        let tx = self.transaction()?;
+        let conn = self.mail.conn();
+        let tx = Self::transaction(&conn)?;
         let next: Option<(i64, String)> = tx
             .query_row(
                 "SELECT i.id, m.payload
@@ -472,9 +482,9 @@ impl Worker<'_> {
         Ok(reply)
     }
 
-    fn transaction(&self) -> Result<Transaction<'_>, String> {
+    fn transaction<'g>(conn: &'g Connection) -> Result<Transaction<'g>, String> {
         // Immediate transactions serialize redelivered replies and wake accounting.
-        Transaction::new_unchecked(&self.mail.0, TransactionBehavior::Immediate).map_err(db)
+        Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(db)
     }
 
     fn insert(
