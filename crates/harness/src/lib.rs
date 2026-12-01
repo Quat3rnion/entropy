@@ -13,6 +13,7 @@ pub mod auth;
 pub mod board;
 pub mod boards;
 pub mod budget;
+pub mod card_run;
 pub mod chat_attachments;
 pub mod chat_model;
 pub mod command;

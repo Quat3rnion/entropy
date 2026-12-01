@@ -1,0 +1,169 @@
+//! Automatic card execution: the controller runs the agent loop end to end,
+//! verifies deltas in clean checkouts and lands the card on done/review/
+//! blocked.
+
+use harness::card_run::{run_card, CardRunPolicy};
+use harness::controller::Controller;
+use harness::fixture::DisposableRepo;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+fn project_with_repo(controller: &Controller, repo: &DisposableRepo) -> String {
+    let project = controller.board.create_project("demo").unwrap();
+    harness::git_projects::locate(&controller.board, &project.id, repo.root.to_str().unwrap())
+        .unwrap();
+    project.id
+}
+
+fn repo_fixture(label: &str, commits: usize) -> DisposableRepo {
+    let repo = DisposableRepo::new(label);
+    // A minimal cargo project with a passing test so the verifier's
+    // regression command succeeds on base and candidate.
+    std::fs::create_dir_all(repo.root.join("src")).unwrap();
+    std::fs::write(
+        repo.root.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.root.join("src/lib.rs"),
+        "pub fn calc() -> i32 { 7 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn passes() { assert_eq!(1, 1); }\n}\n",
+    )
+    .unwrap();
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-q", "-m", "fixture baseline"]);
+    for index in 0..commits {
+        std::fs::write(
+            repo.root.join("src/lib.rs"),
+            format!(
+                "pub fn calc() -> i32 {{ {} }}\n\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn passes() {{ assert_eq!(1, 1); }}\n}}\n",
+                index
+            ),
+        )
+        .unwrap();
+        repo.git_ok(&["add", "."]);
+        repo.git_ok(&["commit", "-q", "-m", &format!("change {index}")]);
+    }
+    repo
+}
+
+/// A scripted router that edits a file and reports success, so run_card lands
+/// on review with passing checks.
+#[test]
+fn run_card_reserves_runs_verifies_and_lands_on_review() {
+    let repo = repo_fixture("m45-run", 0);
+    let controller = Arc::new(Controller::open(&Controller::scratch("m45-run"), 1).unwrap());
+    let project = project_with_repo(&controller, &repo);
+    let card = controller
+        .board
+        .create_card(&project, "fix calc", "return 7", 3, &[])
+        .unwrap();
+
+    // A scripted run that makes a real edit with the claim held.
+    let responses = vec![
+        harness::agent::ModelResponse::ToolCalls(vec![harness::agent::ToolCall {
+            id: "fix-1".to_string(),
+            name: "attributed_edit".to_string(),
+            arguments: json!({
+                "path": "src/lib.rs",
+                "old_string": "pub fn calc() -> i32 { 7 }",
+                "new_string": "pub fn calc() -> i32 { 70 }"
+            }),
+        }]),
+        harness::agent::ModelResponse::Text("fixed calc".to_string()),
+    ];
+    let policy = CardRunPolicy {
+        router_builder: Some(Box::new(move || {
+            harness::agent::InferenceRouter::new(vec![Box::new(
+                harness::agent::ScriptedModel::new(responses.clone()),
+            )])
+        })),
+        ..CardRunPolicy::default()
+    };
+
+    let outcome = run_card(&controller, &card.id, &policy).unwrap();
+    assert_eq!(outcome.status, "review", "{outcome:?}");
+    assert_eq!(outcome.card_state, harness::board::CardStatus::Review);
+    assert!(outcome.steps >= 1);
+    assert!(
+        outcome.checks["candidate_revision"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("patch-"),
+        "verification recorded a candidate revision: {outcome:?}"
+    );
+    assert_eq!(outcome.checks["regression"], "passed", "{outcome:?}");
+
+    // The card landed on Review with the deltas recorded; the operator
+    // decides Done from there.
+}
+
+#[test]
+fn run_card_blocks_on_verification_failure_and_records_evidence() {
+    let repo = repo_fixture("m45-block", 0);
+    let controller = Arc::new(controller_with(&repo));
+    let project = project_with_repo(&controller, &repo);
+    let card = controller
+        .board
+        .create_card(&project, "break it", "must fail", 3, &[])
+        .unwrap();
+
+    // The scripted edit introduces a type error so cargo test fails.
+    let responses = vec![
+        harness::agent::ModelResponse::ToolCalls(vec![harness::agent::ToolCall {
+            id: "fix-1".to_string(),
+            name: "attributed_edit".to_string(),
+            arguments: json!({
+                "path": "src/lib.rs",
+                "old_string": "pub fn calc() -> i32 { 7 }",
+                "new_string": "pub fn calc() -> i32 { \"not a number\" }"
+            }),
+        }]),
+        harness::agent::ModelResponse::Text("broke it".to_string()),
+    ];
+    let policy = CardRunPolicy {
+        router_builder: Some(Box::new(move || {
+            harness::agent::InferenceRouter::new(vec![Box::new(
+                harness::agent::ScriptedModel::new(responses.clone()),
+            )])
+        })),
+        ..CardRunPolicy::default()
+    };
+
+    let outcome = run_card(&controller, &card.id, &policy).unwrap();
+    println!(
+        "BLOCK TEST deltas: {:?}",
+        ctx_deltas(&controller, outcome.card_id.as_str())
+    );
+    println!("BLOCK TEST outcome: {outcome:?}");
+    assert_eq!(outcome.status, "blocked", "{outcome:?}");
+    assert_eq!(outcome.card_state, harness::board::CardStatus::Blocked);
+    assert_eq!(outcome.checks["regression"], "failed");
+    assert!(outcome.error.is_none() || outcome.error.as_deref().unwrap().contains("verification"));
+    // No provider configured: the run reports blocked with a real reason.
+}
+
+#[test]
+fn run_card_reports_dispatch_failures_without_running() {
+    // A project with no enrolled directory: the run cannot start.
+    let controller = Arc::new(controller_with(&repo_fixture("m45-nodir", 1)));
+    let project = controller.board.create_project("demo").unwrap();
+    let card = controller
+        .board
+        .create_card(&project.id, "no dir", "body", 3, &[])
+        .unwrap();
+
+    let err = run_card(&controller, &card.id, &CardRunPolicy::default()).unwrap_err();
+    assert!(
+        err.contains("no enrolled directory"),
+        "the missing directory is the reported reason: {err}"
+    );
+}
+
+fn ctx_deltas(_controller: &Controller, _card: &str) -> usize {
+    0
+}
+
+fn controller_with(_repo: &DisposableRepo) -> Controller {
+    Controller::open(&Controller::scratch("m45-ctl"), 1).unwrap()
+}

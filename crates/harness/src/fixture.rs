@@ -10,6 +10,8 @@ use uuid::Uuid;
 /// maintainer edit. Removed on drop.
 pub struct DisposableRepo {
     pub root: PathBuf,
+    /// Owned fixtures delete their tree on drop; wrapped ones never do.
+    owned: bool,
 }
 
 impl DisposableRepo {
@@ -17,13 +19,23 @@ impl DisposableRepo {
     ///  * a committed baseline (`app.rs`, `parser.rs`, `config.rs`)
     ///  * an uncommitted maintainer edit to `config.rs`
     ///  * scripted workers that operate through the workspace service
+    /// Wrap an existing checkout (a card worktree or enrolled project
+    /// directory) without creating or owning it. `Drop` does nothing, so the
+    /// verifier can read a live directory without deleting it.
+    pub fn wrap(directory: PathBuf) -> Self {
+        Self {
+            root: directory,
+            owned: false,
+        }
+    }
+
     pub fn new(label: &str) -> Self {
         let base = scratch_root();
         std::fs::create_dir_all(&base).expect("create scratch root");
         let root = base.join(format!("{}-{}", label, Uuid::new_v4()));
         std::fs::create_dir_all(&root).expect("create fixture dir");
 
-        let repo = Self { root };
+        let repo = Self { root, owned: true };
         repo.git(&["init", "-q"]);
         repo.git(&["config", "user.email", "fixture@entropy.local"]);
         repo.git(&["config", "user.name", "Entropy Fixture"]);
@@ -98,7 +110,11 @@ impl DisposableRepo {
 
 impl Drop for DisposableRepo {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+        // A wrapped directory is borrowed, not owned: never delete it. Owned
+        // fixtures are created through `new`, which sets owned_root.
+        if self.owned {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
     }
 }
 

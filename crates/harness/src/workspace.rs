@@ -55,6 +55,12 @@ impl Workspace {
         owner: &str,
         after: &str,
     ) -> Result<Delta, AttributionError> {
+        // First touch wins: an unclaimed path is claimed by the editor, so a
+        // controller-run card (or any agent) can edit a file it has never
+        // touched without a separate claim step.
+        if self.claim_state(path)?.is_none() {
+            self.claim(path, owner)?;
+        }
         let mut log = self
             .log
             .lock()

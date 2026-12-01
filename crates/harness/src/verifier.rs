@@ -28,9 +28,14 @@ pub struct Verification {
 }
 
 fn run(dir: &PathBuf, command: &str) -> CheckOutcome {
+    // A per-checkout cargo target dir keeps artifacts from one verification
+    // from satisfying another's fingerprints (same package name, shared
+    // target dir => cargo skips compilation and stale binaries pass).
+    let target = dir.join(".verify-target");
     let out = std::process::Command::new("sh")
         .args(["-c", command])
         .current_dir(dir)
+        .env("CARGO_TARGET_DIR", &target)
         .output();
     match out {
         Ok(out) if out.status.success() => CheckOutcome::Passed,
@@ -97,6 +102,9 @@ pub fn verify_with_deltas(
     };
     let candidate = run(&candidate_dir, regression_command);
     let shared_tree = run(&repo.root, regression_command);
+    // The per-checkout cargo target must not stay behind in the wrapped
+    // project directory; the worktree checkouts are removed whole below.
+    let _ = std::fs::remove_dir_all(repo.root.join(".verify-target"));
 
     let result = Verification {
         card_id: card_id.to_string(),

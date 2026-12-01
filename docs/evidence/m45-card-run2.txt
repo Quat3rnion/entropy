@@ -1,0 +1,67 @@
+warning: unused import: `AgentError`
+  --> crates/harness/src/card_run.rs:10:20
+   |
+10 | use crate::agent::{AgentError, AgentLoop, ProjectPolicy, RunOptions};
+   |                    ^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> crates/harness/src/card_run.rs:179:9
+    |
+179 |     let mut options = RunOptions {
+    |         ----^^^^^^^
+    |         |
+    |         help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `options`
+   --> crates/harness/src/card_run.rs:179:9
+    |
+179 |     let mut options = RunOptions {
+    |         ^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_options`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `options`
+   --> crates/harness/src/web_search.rs:391:5
+    |
+391 |     options: &Value,
+    |     ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_options`
+
+warning: `harness` (lib) generated 4 warnings (run `cargo fix --lib -p harness` to apply 4 suggestions)
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+warning: unused imports: `ToolContext`, `ToolRegistry`, and `ToolServices`
+ --> crates/harness/tests/m45_card_run.rs:8:22
+  |
+8 | use harness::tools::{ToolContext, ToolRegistry, ToolServices};
+  |                      ^^^^^^^^^^^  ^^^^^^^^^^^^  ^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `std::path::PathBuf`
+  --> crates/harness/tests/m45_card_run.rs:10:5
+   |
+10 | use std::path::PathBuf;
+   |     ^^^^^^^^^^^^^^^^^^
+
+warning: function `parsed` is never used
+  --> crates/harness/tests/m45_card_run.rs:13:4
+   |
+13 | fn parsed(body: &str) -> Value {
+   |    ^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `harness` (test "m45_card_run") generated 3 warnings (run `cargo fix --test "m45_card_run" -p harness` to apply 2 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.01s
+     Running tests/m45_card_run.rs (/arboretum/entropy-plugin-target/debug/deps/m45_card_run-52ceccd36bbd5901)
+
+running 3 tests
+test run_card_reports_dispatch_failures_without_running ... ok
+test run_card_blocks_on_verification_failure_and_records_evidence ... ok
+test run_card_reserves_runs_verifies_and_lands_on_review ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.46s
+

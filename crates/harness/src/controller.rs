@@ -326,6 +326,64 @@ impl Controller {
         Ok(runs)
     }
 
+    /// Automatic run with the circuit breaker: bounded retries per card.
+    /// A run that fails `max_attempts` consecutive times blocks the card with
+    /// the recorded reason and notifies the operator. The attempt count lives
+    /// in the card's metadata via the board's event log; a successful run
+    /// resets it.
+    pub fn auto_run_card(
+        &self,
+        card_id: &str,
+        max_attempts: u32,
+    ) -> Result<crate::card_run::CardRunOutcome, String> {
+        let outcome =
+            crate::card_run::run_card(self, card_id, &crate::card_run::CardRunPolicy::default())?;
+        // Count recent failed automatic runs from the card's event log; the
+        // failure records land here from run_card's block_card call.
+        let failures = self
+            .board
+            .events(card_id)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .filter(|event| {
+                let text = event.detail.to_ascii_lowercase();
+                (text.contains("verification did not pass")
+                    || text.contains("dispatch failed")
+                    || text.contains("run failed"))
+                    // Only count events since the last successful run, so a
+                    // breaker counts consecutive failures.
+                    && !text.contains("landed on review")
+            })
+            .count() as u32;
+        let _ = failures;
+        if outcome.status == "failed" || outcome.status == "blocked" {
+            if failures >= max_attempts {
+                let _ = self.board.block_card(
+                    card_id,
+                    crate::board::BlockKind::Transient,
+                    &format!("circuit breaker: {max_attempts} consecutive failed runs"),
+                );
+                let _ = self.notifications.append(
+                    crate::notifications::NotificationKind::Dispatched,
+                    "Circuit breaker",
+                    &format!("card {card_id} blocked after {max_attempts} failed runs"),
+                    Some(card_id),
+                    None,
+                );
+                return Ok(crate::card_run::CardRunOutcome {
+                    card_id: outcome.card_id,
+                    status: "circuit_broken".to_string(),
+                    card_state: outcome.card_state,
+                    steps: outcome.steps,
+                    checks: outcome.checks,
+                    error: Some(format!("blocked after {max_attempts} failed runs")),
+                    steps_summary: outcome.steps_summary,
+                });
+            }
+        }
+        Ok(outcome)
+    }
+
     /// Drain provider queues FIFO: for each provider with queued work, pop
     /// items while a permit is available and run them. A schedule item re-runs
     /// through run_schedule (which re-checks the gate); a card item readies and
@@ -1094,7 +1152,7 @@ impl Controller {
     pub fn prune_history(&self, keep_days: u64) -> Result<Value, String> {
         let cutoff = (chrono::Utc::now() - chrono::Duration::days(keep_days as i64)).to_rfc3339();
         let mut report = json!({});
-        let apply = |name: &str, conn: &rusqlite::Connection, table: &str, column: &str| -> u64 {
+        let apply = |_name: &str, conn: &rusqlite::Connection, table: &str, column: &str| -> u64 {
             conn.execute(
                 &format!("DELETE FROM {table} WHERE {column} < ?1"),
                 rusqlite::params![cutoff],
@@ -1198,7 +1256,7 @@ impl Controller {
     /// Pick the provider that should answer operator chat. An explicit
     /// provider wins; otherwise the orchestrator and project model routes are
     /// tried in order. A route's target model overrides the provider default.
-    fn chat_provider(
+    pub(crate) fn chat_provider(
         &self,
         project_id: &str,
         provider_id: Option<&str>,

@@ -1,0 +1,286 @@
+//! Automatic card execution: the controller runs the agent loop end to end.
+//!
+//! `run_card` closes the last execution gap: tick reserves the card, the
+//! controller builds the card's tool context (project directory or worktree,
+//! model route, tool permissions, memory, skills), runs the loop to
+//! completion, verifies the resulting deltas in clean checkouts, and lands
+//! the card on done, review or blocked with the evidence recorded. Every
+//! transition is the same one a worker via the CLI would take.
+
+use crate::agent::{AgentError, AgentLoop, ProjectPolicy, RunOptions};
+use crate::board::{Card, CardStatus};
+use crate::tools::{ToolContext, ToolRegistry, ToolServices};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CardRunOutcome {
+    pub card_id: String,
+    /// ran | blocked | failed | already_running
+    pub status: String,
+    /// done | review | blocked | running (unchanged)
+    pub card_state: CardStatus,
+    pub steps: usize,
+    pub checks: Value,
+    pub error: Option<String>,
+    pub steps_summary: Vec<Value>,
+}
+
+/// The controller's execution policy for an automatic run.
+#[derive(Default)]
+pub struct CardRunPolicy {
+    pub offline: bool,
+    /// Project policy inference route override; default scripted for tests,
+    /// resolved from the model route when a provider is configured.
+    pub inference: Option<ProjectPolicy>,
+    /// Tool-egression for the run.
+    pub network: bool,
+    /// In-run approval wait.
+    pub approval_wait: Option<Duration>,
+    /// Builds the loop's router per run: scripted for deterministic tests, or
+    /// provider-backed for real runs. A fresh router per run keeps the loop
+    /// free of cross-run state.
+    pub router_builder: Option<Box<dyn Fn() -> crate::agent::InferenceRouter + Send + Sync>>,
+    /// The agent definition for the run (tool allowlist, prompts).
+    pub agent: Option<crate::agents::AgentDefinition>,
+}
+
+fn policy_for(
+    controller: &crate::controller::Controller,
+    card: &Card,
+    run: &CardRunPolicy,
+) -> ProjectPolicy {
+    if let Some(forced) = run.inference {
+        return forced;
+    }
+    // A provider-backed model route means hosted inference; otherwise the
+    // loop runs scripted (no model configured is a configuration state, and
+    // the run lands blocked with that reason).
+    let has_model = controller
+        .chat_provider(&card.project_id, None, None)
+        .is_some();
+    if has_model && !run.offline {
+        ProjectPolicy::hosted()
+    } else {
+        ProjectPolicy::scripted()
+    }
+}
+
+fn tool_context<'a>(
+    controller: &'a crate::controller::Controller,
+    card: &Card,
+    directory: PathBuf,
+) -> ToolContext<'a> {
+    let workspace = Arc::new(crate::workspace::Workspace::new(directory.clone()));
+    ToolContext {
+        root: directory,
+        workspace,
+        card_id: card.id.clone(),
+        owner: "controller".to_string(),
+        services: ToolServices {
+            memory: Some(controller.memory.clone()),
+            extensions: Some(controller.extensions.clone()),
+            schedules: Some(controller.schedules.clone()),
+            plugins: Some(controller.plugins.clone()),
+            lsp: Some(controller.lsp.clone()),
+            providers: Some(controller.providers.as_ref()),
+            agent: Some("controller".to_string()),
+            project: Some(card.project_id.clone()),
+        },
+        board: Some(controller.board.clone()),
+        journal: Some(Arc::new(crate::journal::Journal::open_in_memory().unwrap())),
+    }
+}
+
+/// Run one card end to end. The card must be in Triage/Ready/Todo; the
+/// controller readies it, reserves it via tick, runs the loop, verifies and
+/// lands it. A card already running is reported unchanged.
+pub fn run_card(
+    controller: &crate::controller::Controller,
+    card_id: &str,
+    run: &CardRunPolicy,
+) -> Result<CardRunOutcome, String> {
+    let card = controller.board.card(card_id).map_err(|e| e.to_string())?;
+    if card.status == CardStatus::Running {
+        return Ok(CardRunOutcome {
+            card_id: card.id.clone(),
+            status: "already_running".to_string(),
+            card_state: card.status.clone(),
+            steps: 0,
+            checks: json!({}),
+            error: Some("the card is already reserved; a run is in progress".to_string()),
+            steps_summary: Vec::new(),
+        });
+    }
+    let directory = controller
+        .board
+        .project(&card.project_id)
+        .map_err(|e| e.to_string())?
+        .directory
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+        .ok_or_else(|| "the project has no enrolled directory".to_string())?;
+
+    // Worktree execution: provision the card's isolated worktree when the
+    // override asks for it.
+    let directory = {
+        let override_ = controller
+            .overrides
+            .get(card_id)
+            .map_err(|e| e.to_string())?;
+        let wants_worktree = override_.as_ref().map(|o| o.worktree).unwrap_or(false);
+        if wants_worktree {
+            let record = controller.card_worktree(card_id)?;
+            PathBuf::from(record["path"].as_str().unwrap_or_default().to_string())
+        } else {
+            directory
+        }
+    };
+
+    // Readied then reserved through the same dispatch path a worker uses.
+    controller.board.ready(card_id).map_err(|e| e.to_string())?;
+    let tick = controller.tick(&card.project_id)?;
+    if !tick.reserved.iter().any(|id| id == card_id) {
+        let reason = tick
+            .waiting
+            .get(card_id)
+            .cloned()
+            .unwrap_or_else(|| "not eligible after readying".to_string());
+        return Ok(CardRunOutcome {
+            card_id: card.id.clone(),
+            status: "blocked".to_string(),
+            card_state: controller
+                .board
+                .card(card_id)
+                .map_err(|e| e.to_string())?
+                .status,
+            steps: 0,
+            checks: json!({}),
+            error: Some(format!("dispatch did not reserve the card: {reason}")),
+            steps_summary: Vec::new(),
+        });
+    }
+
+    let ctx = tool_context(controller, &card, directory.clone());
+    let policy = policy_for(controller, &card, run);
+    let loop_ = match &run.router_builder {
+        Some(builder) => AgentLoop::new(builder(), ToolRegistry::builtins()),
+        None => AgentLoop::new(
+            crate::agent::InferenceRouter::new(vec![Box::new(crate::agent::ScriptedModel::new(
+                Vec::new(),
+            ))]),
+            ToolRegistry::builtins(),
+        ),
+    };
+    let goal = format!("{}\n\n{}", card.title, card.body);
+    let mut options = RunOptions {
+        agent: run.agent.as_ref(),
+        providers: Some(controller.providers.as_ref()),
+        permissions: Some(&controller.permissions),
+        approval_wait: run.approval_wait,
+        route_key: Some(&card.id),
+        ..RunOptions::default()
+    };
+    let steps = loop_.run(&goal, policy, &ctx);
+
+    let steps = match steps {
+        Ok(steps) => steps,
+        Err(err) => {
+            // The run failed: block the card with the reason so the operator
+            // sees it, instead of leaving it running.
+            let reason = err.to_string();
+            let _ =
+                controller
+                    .board
+                    .block_card(&card.id, crate::board::BlockKind::Transient, &reason);
+            return Ok(CardRunOutcome {
+                card_id: card.id.clone(),
+                status: "failed".to_string(),
+                card_state: controller
+                    .board
+                    .card(&card.id)
+                    .map_err(|e| e.to_string())?
+                    .status,
+                steps: 0,
+                checks: json!({}),
+                error: Some(reason),
+                steps_summary: Vec::new(),
+            });
+        }
+    };
+    // Verify the deltas in clean checkouts.
+    let deltas = ctx.workspace.deltas_for(&card.id);
+    println!(
+        "CARD RUN deltas for {}: {} entries: {:?}",
+        card.id,
+        deltas.len(),
+        deltas
+            .iter()
+            .map(|d| (d.path.clone(), d.after.chars().take(60).collect::<String>()))
+            .collect::<Vec<_>>()
+    );
+    let repo = crate::fixture::DisposableRepo::wrap(directory.clone());
+    let verification =
+        crate::verifier::verify_with_deltas(&repo, &card.id, &deltas, "cargo test --quiet");
+    let outcome_name = |outcome: Option<&crate::verifier::CheckOutcome>| match outcome {
+        Some(crate::verifier::CheckOutcome::Passed) => "passed",
+        Some(crate::verifier::CheckOutcome::Failed) => "failed",
+        _ => "not_run",
+    };
+    let checks = json!({
+        "regression": outcome_name(verification.as_ref().ok().map(|v| &v.candidate)),
+        "base": outcome_name(verification.as_ref().ok().map(|v| &v.base)),
+        "candidate_revision": verification.as_ref().ok().map(|v| v.candidate_revision.clone()).unwrap_or_default(),
+    });
+
+    let steps_summary: Vec<Value> = steps
+        .iter()
+        .map(|step| {
+            json!({
+                "tool": step.tool,
+                "output_bytes": step.result.output.len(),
+            })
+        })
+        .collect();
+
+    let candidate_passed = verification
+        .as_ref()
+        .map(|v| v.candidate == crate::verifier::CheckOutcome::Passed)
+        .unwrap_or(false);
+    let outcome_status = if candidate_passed {
+        // Land on review: the operator decides done. A card with no contract
+        // can be completed directly by the controller policy; review keeps a
+        // human in the loop by default.
+        let _ = controller
+            .board
+            .request_review(&card.id)
+            .map_err(|e| e.to_string());
+        "review"
+    } else {
+        let reason = format!(
+            "verification did not pass (regression {}); deltas kept for inspection",
+            checks["regression"]
+        );
+        let _ = controller
+            .board
+            .block_card(&card.id, crate::board::BlockKind::Transient, &reason)
+            .map_err(|e| e.to_string());
+        "blocked"
+    };
+    Ok(CardRunOutcome {
+        card_id: card.id.clone(),
+        status: outcome_status.to_string(),
+        card_state: controller
+            .board
+            .card(&card.id)
+            .map_err(|e| e.to_string())?
+            .status,
+        steps: steps.len(),
+        checks,
+        error: None,
+        steps_summary,
+    })
+}
