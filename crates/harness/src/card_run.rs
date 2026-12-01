@@ -180,15 +180,63 @@ pub fn run_card(
     }
 
     let ctx = tool_context(controller, &card, directory.clone());
-    let policy = policy_for(controller, &card, run);
+    let mut policy = policy_for(controller, &card, run);
+    // Without an injected router the run uses the configured provider, the
+    // same model chat uses, and holds a concurrency permit for its duration.
+    let mut _permit = None;
     let loop_ = match &run.router_builder {
         Some(builder) => AgentLoop::new(builder(), ToolRegistry::builtins()),
-        None => AgentLoop::new(
-            crate::agent::InferenceRouter::new(vec![Box::new(crate::agent::ScriptedModel::new(
-                Vec::new(),
-            ))]),
-            ToolRegistry::builtins(),
-        ),
+        None => match controller.chat_provider(&card.project_id, None, Some(&card.id)) {
+            Some(provider) if !run.offline => {
+                match controller.gate.try_acquire(&provider.id) {
+                    Ok(permit) => _permit = Some(permit),
+                    Err(busy) => {
+                        let reason = busy.to_string();
+                        release_open_attempt(controller, &card.id);
+                        let _ = controller.board.block_card(
+                            &card.id,
+                            crate::board::BlockKind::Transient,
+                            &reason,
+                        );
+                        return Ok(CardRunOutcome {
+                            card_id: card.id.clone(),
+                            status: "failed".to_string(),
+                            card_state: controller
+                                .board
+                                .card(&card.id)
+                                .map_err(|e| e.to_string())?
+                                .status,
+                            steps: 0,
+                            checks: json!({}),
+                            error: Some(reason),
+                            steps_summary: Vec::new(),
+                        });
+                    }
+                }
+                let secret = controller
+                    .providers
+                    .resolve_secret(&provider.id)
+                    .map_err(|e| e.to_string())?;
+                let schemas = ToolRegistry::builtins()
+                    .names()
+                    .into_iter()
+                    .filter_map(crate::tools::schema)
+                    .collect();
+                policy.inference = crate::chat_tools::ProviderAdapter::route_for(&provider);
+                AgentLoop::new(
+                    crate::agent::InferenceRouter::new(vec![Box::new(
+                        crate::chat_tools::ProviderAdapter::new(provider, secret, schemas, None),
+                    )]),
+                    ToolRegistry::builtins(),
+                )
+            }
+            _ => AgentLoop::new(
+                crate::agent::InferenceRouter::new(vec![Box::new(
+                    crate::agent::ScriptedModel::new(Vec::new()),
+                )]),
+                ToolRegistry::builtins(),
+            ),
+        },
     };
     let goal = format!("{}\n\n{}", card.title, card.body);
     let mut options = RunOptions {

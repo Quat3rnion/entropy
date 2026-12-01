@@ -263,9 +263,12 @@ impl Controller {
                 // from "failed" so the notification reads honestly.
                 let label = format!("prompt:{}", text.chars().take(48).collect::<String>());
                 let provider = self.chat_provider(&schedule.project_id, None, None);
-                let permit = match provider {
+                // Probe the gate and release the probe at once: chat takes its
+                // own permit. Holding this one across chat() made a cap of 1
+                // refuse every scheduled prompt.
+                match provider {
                     Some(provider) => match self.gate.try_acquire(&provider.id) {
-                        Ok(permit) => Some(permit),
+                        Ok(probe) => drop(probe),
                         Err(busy) => {
                             // Queue for retry in FIFO order rather than
                             // relying on sweep timing.
@@ -282,10 +285,9 @@ impl Controller {
                             });
                         }
                     },
-                    None => None,
-                };
+                    None => {}
+                }
                 let response = self.chat(&schedule.project_id, None, text, None, None);
-                drop(permit);
                 let (ok, detail) = match response {
                     Ok(response) => match response.error {
                         Some(error) => (false, error),
@@ -637,24 +639,34 @@ impl Controller {
     /// through run_schedule (which re-checks the gate); a card item readies and
     /// dispatches. Items whose provider is still busy stay queued.
     pub fn drain_provider_queues(&self) -> Result<Value, String> {
-        let mut report = json!({ "ran": 0, "failed": 0 });
-        for (provider_id, _depth) in self.queue.depths()? {
-            loop {
-                let permit = match self.gate.try_acquire(&provider_id) {
-                    Ok(permit) => permit,
+        let mut report = json!({ "ran": 0, "failed": 0, "deferred": 0 });
+        for (provider_id, depth) in self.queue.depths()? {
+            // Visit at most the items queued when the drain began: an item
+            // that defers again is re-queued at the back and must not be
+            // picked up again in the same drain.
+            for _ in 0..depth {
+                // Probe for capacity, then release it: the run takes its own
+                // permit. Holding this one made every run at a cap of 1 defer
+                // and re-queue forever.
+                match self.gate.try_acquire(&provider_id) {
+                    Ok(probe) => drop(probe),
                     Err(_) => break,
-                };
+                }
                 let item = match self.queue.dequeue(&provider_id)? {
                     Some(item) => item,
                     None => break,
                 };
                 let outcome = match item.kind.as_str() {
-                    "schedule" => self.run_schedule(&item.target_id).map(|run| {
-                        format!(
-                            "schedule {} {}",
-                            item.target_id,
-                            if run.ok { "ran" } else { "failed" }
-                        )
+                    // A run that deferred again has re-queued itself; count it
+                    // as deferred, not ran.
+                    "schedule" => self.run_schedule(&item.target_id).and_then(|run| {
+                        if run.detail.starts_with("deferred") {
+                            Err(format!("schedule {} deferred again", item.target_id))
+                        } else if run.ok {
+                            Ok(format!("schedule {} ran", item.target_id))
+                        } else {
+                            Ok(format!("schedule {} failed", item.target_id))
+                        }
                     }),
                     "card" => self
                         .board
@@ -675,13 +687,15 @@ impl Controller {
                         }),
                     other => Err(format!("unknown queue kind '{other}'")),
                 };
-                drop(permit);
                 match outcome {
-                    Ok(detail) => {
+                    Ok(_) => {
                         report["ran"] = json!(report["ran"].as_u64().unwrap_or(0) + 1);
-                        let _ = detail;
                     }
-                    Err(err) => {
+                    Err(err) if err.ends_with("deferred again") => {
+                        // run_schedule already re-queued it.
+                        report["deferred"] = json!(report["deferred"].as_u64().unwrap_or(0) + 1);
+                    }
+                    Err(_) => {
                         // Re-queue at the back so a failing item cannot spin.
                         self.queue.enqueue(
                             &provider_id,
@@ -690,7 +704,6 @@ impl Controller {
                             &item.project_id,
                         )?;
                         report["failed"] = json!(report["failed"].as_u64().unwrap_or(0) + 1);
-                        let _ = err;
                     }
                 }
             }

@@ -240,3 +240,79 @@ fn circuit_breaker_blocks_after_repeated_failures_and_notifies() {
     // Unblocking lets the operator retry; a success resets the count.
     controller.board.unblock_card(&card.id).unwrap();
 }
+
+/// Serve tool-call replies for a real-provider card run: first an edit, then
+/// a final answer.
+fn serve_card_model(replies: Vec<&'static str>) -> String {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    std::thread::spawn(move || {
+        for reply in replies {
+            let Ok(mut request) = server.recv() else {
+                return;
+            };
+            let mut sink = String::new();
+            let _ = std::io::Read::read_to_string(request.as_reader(), &mut sink);
+            let _ = request.respond(tiny_http::Response::from_string(reply));
+        }
+    });
+    base
+}
+
+const EDIT_CALL: &str = r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"e1","type":"function","function":{"name":"attributed_edit","arguments":"{\"path\":\"src/lib.rs\",\"old_string\":\"pub fn calc() -> i32 { 7 }\",\"new_string\":\"pub fn calc() -> i32 { 8 }\"}"}}]}}]}"#;
+const EDIT_DONE: &str =
+    r#"{"choices":[{"message":{"role":"assistant","content":"changed calc to 8"}}]}"#;
+
+#[test]
+fn a_default_card_run_uses_the_configured_provider() {
+    let base = serve_card_model(vec![EDIT_CALL, EDIT_DONE]);
+    let repo = repo_fixture("m45-provider", 0);
+    let controller = Arc::new(controller_with(&repo));
+    let project = project_with_repo(&controller, &repo);
+    controller
+        .providers
+        .create_with_protocol(
+            "mock",
+            harness::provider_config::ProviderKind::Local,
+            "model-x",
+            Some(&base),
+            harness::provider_config::AuthSource::None,
+            harness::provider_config::ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    let card = controller
+        .board
+        .create_card(&project, "bump calc", "make calc return 8", 3, &[])
+        .unwrap();
+    let outcome = controller.auto_run_card(&card.id, 3).unwrap();
+    assert_eq!(outcome.status, "review", "{outcome:?}");
+    assert!(outcome.steps >= 1, "{outcome:?}");
+}
+
+#[test]
+fn a_paused_provider_blocks_the_card_run_without_a_model_call() {
+    let base = serve_card_model(vec![]);
+    let repo = repo_fixture("m45-paused", 0);
+    let controller = Arc::new(controller_with(&repo));
+    let project = project_with_repo(&controller, &repo);
+    let provider = controller
+        .providers
+        .create_with_protocol(
+            "mock",
+            harness::provider_config::ProviderKind::Local,
+            "model-x",
+            Some(&base),
+            harness::provider_config::AuthSource::None,
+            harness::provider_config::ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    controller.gate.set_limit(&provider.id, Some(0)).unwrap();
+    let card = controller
+        .board
+        .create_card(&project, "blocked by cap", "body", 3, &[])
+        .unwrap();
+    let outcome = controller.auto_run_card(&card.id, 3).unwrap();
+    assert_ne!(outcome.status, "review", "{outcome:?}");
+    let error = outcome.error.unwrap_or_default();
+    assert!(error.contains("concurrency limit"), "{error}");
+}

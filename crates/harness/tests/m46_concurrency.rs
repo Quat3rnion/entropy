@@ -388,3 +388,93 @@ fn chat_fails_fast_when_the_provider_is_at_its_limit() {
 fn parsed(body: &str) -> Value {
     serde_json::from_str(body).unwrap_or(Value::Null)
 }
+
+/// Serve one OpenAI-style completion per request, forever.
+fn serve_model() -> String {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    std::thread::spawn(move || {
+        for mut request in server.incoming_requests() {
+            let mut sink = String::new();
+            let _ = std::io::Read::read_to_string(request.as_reader(), &mut sink);
+            let _ = request.respond(tiny_http::Response::from_string(
+                r#"{"choices":[{"message":{"content":"scheduled answer"}}]}"#,
+            ));
+        }
+    });
+    base
+}
+
+#[test]
+fn a_scheduled_prompt_runs_with_a_cap_of_one() {
+    let base = serve_model();
+    let controller = Arc::new(Controller::open(&Controller::scratch("m46-cap1"), 1).unwrap());
+    let project = controller.board.create_project("demo").unwrap();
+    let provider = controller
+        .providers
+        .create_with_protocol(
+            "mock",
+            ProviderKind::Local,
+            "model-x",
+            Some(&base),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    controller.gate.set_limit(&provider.id, Some(1)).unwrap();
+    let schedule = controller
+        .schedules
+        .create_prompt(
+            &project.id,
+            "say hi",
+            harness::scheduler::ScheduleKind::Interval { seconds: 3600 },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    let run = controller.run_schedule(&schedule.id).unwrap();
+    assert!(
+        run.ok,
+        "a cap of 1 must admit one scheduled prompt: {}",
+        run.detail
+    );
+    assert_eq!(run.detail, "scheduled answer");
+}
+
+#[test]
+fn a_queued_schedule_drains_once_at_a_cap_of_one() {
+    let base = serve_model();
+    let controller = Arc::new(Controller::open(&Controller::scratch("m46-drain1"), 1).unwrap());
+    let project = controller.board.create_project("demo").unwrap();
+    let provider = controller
+        .providers
+        .create_with_protocol(
+            "mock",
+            ProviderKind::Local,
+            "model-x",
+            Some(&base),
+            AuthSource::None,
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    let schedule = controller
+        .schedules
+        .create_prompt(
+            &project.id,
+            "queued work",
+            harness::scheduler::ScheduleKind::Interval { seconds: 3600 },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    // Paused: the run is queued.
+    controller.gate.set_limit(&provider.id, Some(0)).unwrap();
+    let run = controller.run_schedule(&schedule.id).unwrap();
+    assert!(run.detail.contains("queued"), "{}", run.detail);
+    assert_eq!(controller.queue.depth(&provider.id).unwrap(), 1);
+
+    // Cap 1: the drain runs it once, succeeds, and the queue is empty.
+    controller.gate.set_limit(&provider.id, Some(1)).unwrap();
+    let report = controller.drain_provider_queues().unwrap();
+    assert_eq!(report["ran"], 1, "{report}");
+    assert_eq!(report["failed"], 0, "{report}");
+    assert_eq!(controller.queue.depth(&provider.id).unwrap(), 0, "{report}");
+}
