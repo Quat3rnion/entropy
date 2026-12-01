@@ -24,7 +24,6 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use url::Url;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(45);
 const DIAGNOSTIC_WAIT: Duration = Duration::from_secs(6);
