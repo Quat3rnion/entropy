@@ -251,18 +251,37 @@ impl Controller {
                 (format!("card:{card_id}"), outcome.0, outcome.1)
             }
             ScheduleTarget::Prompt { text } => {
-                let outcome = match self.chat(&schedule.project_id, None, text, None, None) {
+                // Fail fast at the concurrency gate: a busy provider defers
+                // the run (no mark_run) so the next sweep retries it. Chat
+                // itself would fail fast too, but we distinguish "deferred"
+                // from "failed" so the notification reads honestly.
+                let label = format!("prompt:{}", text.chars().take(48).collect::<String>());
+                let provider = self.chat_provider(&schedule.project_id, None, None);
+                let permit = match provider {
+                    Some(provider) => match self.gate.try_acquire(&provider.id) {
+                        Ok(permit) => Some(permit),
+                        Err(busy) => {
+                            return Ok(ScheduleRun {
+                                schedule_id: id.to_string(),
+                                target: label,
+                                ok: false,
+                                detail: format!("deferred: {busy}"),
+                                at: now,
+                            });
+                        }
+                    },
+                    None => None,
+                };
+                let response = self.chat(&schedule.project_id, None, text, None, None);
+                drop(permit);
+                let (ok, detail) = match response {
                     Ok(response) => match response.error {
                         Some(error) => (false, error),
                         None => (true, response.text),
                     },
                     Err(error) => (false, error),
                 };
-                (
-                    format!("prompt:{}", text.chars().take(48).collect::<String>()),
-                    outcome.0,
-                    outcome.1,
-                )
+                (label, ok, detail)
             }
         };
         self.schedules.mark_run(id, now)?;

@@ -107,6 +107,59 @@ fn a_zero_limit_blocks_everything_immediately() {
 }
 
 #[test]
+fn prompt_schedule_defers_when_the_provider_is_at_its_limit() {
+    let controller = Arc::new(Controller::open(&Controller::scratch("m46-defer"), 1).unwrap());
+    let project = controller.board.create_project("demo").unwrap();
+    let provider = controller
+        .providers
+        .create_with_protocol(
+            "mock",
+            ProviderKind::Hosted,
+            "model-x",
+            Some("http://127.0.0.1:1"),
+            AuthSource::None,
+            ProviderProtocol::Gemini,
+        )
+        .unwrap();
+    // Zero limit pauses the provider: the schedule defers without a run.
+    controller.gate.set_limit(&provider.id, Some(0)).unwrap();
+    controller
+        .routes
+        .upsert(&harness::model_routing::ModelRoute {
+            key: "orchestrator".to_string(),
+            project_id: Some(project.id.clone()),
+            primary: harness::model_routing::ModelTarget {
+                provider_id: provider.id.clone(),
+                model: "model-x".to_string(),
+            },
+            fallbacks: Vec::new(),
+        })
+        .unwrap();
+    let schedule = controller
+        .schedules
+        .create_prompt(
+            &project.id,
+            "nightly check",
+            harness::scheduler::ScheduleKind::Interval { seconds: 3600 },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+
+    let run = controller.run_schedule(&schedule.id).unwrap();
+    assert!(!run.ok, "{}", run.detail);
+    assert!(run.detail.contains("deferred"), "{}", run.detail);
+
+    // The run was NOT marked: the next sweep retries it.
+    assert!(controller
+        .schedules
+        .get(&schedule.id)
+        .unwrap()
+        .unwrap()
+        .last_at
+        .is_none());
+}
+
+#[test]
 fn concurrency_api_sets_and_reports_limits() {
     let controller = Arc::new(Controller::open(&Controller::scratch("m46-api"), 1).unwrap());
     let api = Api::new(controller.clone());
