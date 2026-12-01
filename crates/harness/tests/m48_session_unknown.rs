@@ -74,3 +74,27 @@ fn a_panicking_run_marks_the_session_unknown_not_running() {
     let status = sessions.get(&session.id).unwrap().unwrap().status;
     assert_eq!(status, SessionStatus::Failed);
 }
+
+fn parsed(body: &str) -> serde_json::Value {
+    serde_json::from_str(body).unwrap_or(serde_json::Value::Null)
+}
+
+#[test]
+fn search_route_decodes_the_needle_and_reconcile_refuses_unknown_statuses() {
+    let controller = Arc::new(Controller::open(&Controller::scratch("m48-api"), 1).unwrap());
+    let api = harness::server::Api::new(controller);
+    let (status, body) = api.handle("GET", "/api/sessions/search?project=p&q=fix%20login", "");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(parsed(&body).as_array().unwrap().len(), 0);
+
+    let (status, body) = api.handle(
+        "POST",
+        "/api/sessions/ses-x/reconcile",
+        "{\"status\": \"running\"}",
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.contains("completed, failed or stopped"),
+        "an unrecognized status is refused: {body}"
+    );
+}

@@ -753,3 +753,15 @@ pub fn diff_against(
     }
     Ok(files)
 }
+
+/// The web host of a project path setting, when one was recorded with a URL.
+/// None falls back to the caller's default.
+pub fn host_of(project: Option<&str>) -> Option<String> {
+    project
+        .and_then(|project| {
+            ["https://", "http://"]
+                .iter()
+                .find_map(|prefix| project.strip_prefix(prefix))
+        })
+        .and_then(|rest| rest.split('/').next().map(str::to_string))
+}

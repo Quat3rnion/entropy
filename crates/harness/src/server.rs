@@ -1969,7 +1969,9 @@ impl Api {
             }
             ("GET", ["api", "sessions", "search"]) => {
                 let project = query_param(path, "project").unwrap_or_default();
-                let needle = query_param(path, "q").unwrap_or_default();
+                let needle = query_param_text(path, "q")
+                    .or_else(|| query_param_text(path, "needle"))
+                    .unwrap_or_default();
                 match self.controller.sessions.search(&project, &needle) {
                     Ok(sessions) => ok(json!(sessions)),
                     Err(err) => bad(&err.to_string()),
@@ -2309,10 +2311,13 @@ impl Api {
             }
             ("POST", ["api", "sessions", session_id, "reconcile"]) => {
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
-                let status = match payload["status"].as_str().unwrap_or("completed") {
-                    "failed" => crate::sessions::SessionStatus::Failed,
-                    "stopped" => crate::sessions::SessionStatus::Stopped,
-                    _ => crate::sessions::SessionStatus::Completed,
+                // An unrecognized status is refused, not silently completed:
+                // reconciliation is an explicit operator decision.
+                let status = match payload["status"].as_str() {
+                    Some("failed") => crate::sessions::SessionStatus::Failed,
+                    Some("stopped") => crate::sessions::SessionStatus::Stopped,
+                    Some("completed") => crate::sessions::SessionStatus::Completed,
+                    _ => return bad("reconciliation must be completed, failed or stopped"),
                 };
                 match self.controller.sessions.reconcile(session_id, status) {
                     Ok(()) => {
@@ -2726,6 +2731,42 @@ fn query_param(path: &str, key: &str) -> Option<String> {
         .filter_map(|pair| pair.split_once('='))
         .find(|(k, _)| *k == key)
         .map(|(_, v)| v.to_string())
+}
+
+/// A query parameter that carries human text: percent-decoded, `+` as space.
+fn query_param_text(path: &str, key: &str) -> Option<String> {
+    query_param(path, key).map(|value| percent_decode(&value))
+}
+
+/// Percent-decode one query value; `+` is a space. Invalid escapes are kept
+/// literally so a mangled needle still searches for what it says.
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => out.push(b' '),
+            b'%' if index + 2 < bytes.len() + 1 && index + 2 < bytes.len() + 1 => {
+                let hex = bytes.get(index + 1..index + 3);
+                match hex.and_then(|hex| {
+                    std::str::from_utf8(hex)
+                        .ok()
+                        .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                }) {
+                    Some(byte) => {
+                        out.push(byte);
+                        index += 3;
+                        continue;
+                    }
+                    None => out.push(b'%'),
+                }
+            }
+            byte => out.push(byte),
+        }
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
 }
 
 fn ok(value: Value) -> (u16, String) {

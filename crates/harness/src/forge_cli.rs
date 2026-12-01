@@ -372,3 +372,9 @@ impl Forge for GhCli {
             .ok_or(ForgeError::MissingReview)
     }
 }
+
+/// Version probe with a short timeout: installed and responsive. A hang
+/// here is the locked-keyring fault, reported as such.
+pub fn probe(cli: &'static str, args: &[&str], timeout: Duration) -> Result<(), CliForgeError> {
+    run(cli, args, timeout).map(|_| ())
+}

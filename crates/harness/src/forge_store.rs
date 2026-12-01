@@ -322,6 +322,31 @@ impl ForgeStore {
         crate::gitlab::GitLab::from_env(&var, crate::gitlab::GitLab::endpoints_from_env())
             .map_err(|e| e.to_string())
     }
+
+    /// Which transport this controller uses for forge operations: the glab
+    /// CLI when installed and responsive (its keyring probe hangs on a
+    /// locked keyring, which the probe catches), else the REST client.
+    pub fn transport(&self) -> crate::forge_transport::ForgeTransport {
+        match crate::forge_transport::glab_available(None) {
+            Ok(()) => crate::forge_transport::ForgeTransport::Glab,
+            Err(_) => crate::forge_transport::ForgeTransport::Rest,
+        }
+    }
+
+    /// The CLI adapter for merge operations when the transport is glab;
+    /// None means REST (the caller uses its existing client).
+    pub fn glab_for_merge(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<crate::forge_cli::GlabCli>, String> {
+        if self.transport() != crate::forge_transport::ForgeTransport::Glab {
+            return Ok(None);
+        }
+        let settings = self.settings(project_id)?;
+        let host = crate::gitlab::host_of(settings.gitlab_project.as_deref())
+            .unwrap_or_else(|| "gitlab.com".to_string());
+        Ok(Some(crate::forge_cli::GlabCli { host }))
+    }
 }
 
 /// Card body template when importing a GitLab item. Untrusted remote text is
