@@ -90,6 +90,7 @@ pub struct Controller {
     pub routes: Arc<ModelRouteStore>,
     pub memory: Arc<MemoryGraphStore>,
     pub plugins: Arc<PluginStore>,
+    pub gate: Arc<crate::concurrency::ConcurrencyGate>,
     pub lsp: Arc<LspSettings>,
     pub registry: Arc<RegistryIndex>,
     pub forge: Arc<ForgeStore>,
@@ -166,6 +167,10 @@ impl Controller {
             ),
             memory: Arc::new(
                 MemoryGraphStore::open(&dir.join("memory.db")).map_err(|e| e.to_string())?,
+            ),
+            gate: Arc::new(
+                crate::concurrency::ConcurrencyGate::open(&dir.join("concurrency.db"))
+                    .map_err(|e| e.to_string())?,
             ),
             plugins: Arc::new(plugin_store),
             lsp: Arc::new(LspSettings::open(&dir.join("lsp.db")).map_err(|e| e.to_string())?),
@@ -1267,6 +1272,34 @@ impl Controller {
                     match self.providers.resolve_secret(&provider.id) {
                         Ok(secret) => {
                             let label = format!("{}:{}", provider.name, provider.model);
+                            // Interactive chat fails fast when the provider is
+                            // at its concurrency limit rather than blocking
+                            // the operator's request.
+                            let permit = self
+                                .gate
+                                .try_acquire(&provider.id)
+                                .map_err(|err| err.to_string());
+                            let permit = match permit {
+                                Ok(permit) => permit,
+                                Err(err) => {
+                                    let message = if let Ok(name) = self.providers.get(&provider.id)
+                                    {
+                                        let found = name.and_then(|provider| {
+                                            Some(format!("{} ({})", provider.name, provider.id))
+                                        });
+                                        match found {
+                                            Some(named) => err.replace(&provider.id, &named),
+                                            None => err,
+                                        }
+                                    } else {
+                                        err
+                                    };
+                                    response.error = Some(message.clone());
+                                    response.text = format!("Model busy: {message}");
+                                    return Ok(response);
+                                }
+                            };
+                            let _ = &permit;
                             match chat_model::complete(
                                 &provider,
                                 secret.as_deref(),

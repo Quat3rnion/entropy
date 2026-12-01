@@ -1,0 +1,44 @@
+warning: unused variable: `name`
+    --> crates/harness/src/controller.rs:1001:22
+     |
+1001 |         let apply = |name: &str, conn: &rusqlite::Connection, table: &str, column: &str| -> u64 {
+     |                      ^^^^ help: if this is intentional, prefix it with an underscore: `_name`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `options`
+   --> crates/harness/src/web_search.rs:391:5
+    |
+391 |     options: &Value,
+    |     ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_options`
+
+warning: `harness` (lib) generated 2 warnings (run `cargo fix --lib -p harness` to apply 2 suggestions)
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+warning: unused import: `ProviderStore`
+ --> crates/harness/tests/m46_concurrency.rs:5:76
+  |
+5 | use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol, ProviderStore};
+  |                                                                            ^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused imports: `Barrier` and `Mutex`
+ --> crates/harness/tests/m46_concurrency.rs:8:22
+  |
+8 | use std::sync::{Arc, Barrier, Mutex};
+  |                      ^^^^^^^  ^^^^^
+
+warning: `harness` (test "m46_concurrency") generated 2 warnings (run `cargo fix --test "m46_concurrency" -p harness` to apply 2 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.78s
+     Running tests/m46_concurrency.rs (/arboretum/entropy-plugin-target/debug/deps/m46_concurrency-8ec1a2893318dc4d)
+
+running 6 tests
+test limits_persist_and_clear ... ok
+test concurrent_callers_respect_the_cap ... ok
+test a_zero_limit_blocks_everything_immediately ... ok
+test acquire_blocks_at_the_limit_and_releases_on_drop ... ok
+test chat_fails_fast_when_the_provider_is_at_its_limit ... ok
+test concurrency_api_sets_and_reports_limits ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+

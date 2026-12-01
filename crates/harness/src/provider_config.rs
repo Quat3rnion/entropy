@@ -69,6 +69,10 @@ pub struct ProviderConfig {
     /// Model IDs discovered from the provider's models endpoint.
     #[serde(default)]
     pub models: Vec<String>,
+    /// Operator-set limit on concurrent inference requests to this provider.
+    /// None means unlimited. Enforced by the controller's concurrency gates.
+    #[serde(default)]
+    pub max_concurrency: Option<u64>,
     pub enabled: bool,
 }
 
@@ -127,6 +131,10 @@ impl ProviderStore {
         );
         let _ = conn.execute(
             "ALTER TABLE providers ADD COLUMN models TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE providers ADD COLUMN max_concurrency INTEGER",
             [],
         );
         Ok(Self {
@@ -240,6 +248,7 @@ impl ProviderStore {
             auth,
             protocol,
             models: Vec::new(),
+            max_concurrency: None,
             enabled: true,
         })
     }
@@ -247,7 +256,7 @@ impl ProviderStore {
     pub fn list(&self) -> Result<Vec<ProviderConfig>, ProviderError> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare("SELECT id, name, kind, model, endpoint, auth, protocol, models, enabled FROM providers ORDER BY name")
+            .prepare("SELECT id, name, kind, model, endpoint, auth, protocol, models, max_concurrency, enabled FROM providers ORDER BY name")
             .map_err(|e| ProviderError::Io(e.to_string()))?;
         let rows = stmt
             .query_map([], |row| {
@@ -255,7 +264,8 @@ impl ProviderStore {
                 let auth: String = row.get(5)?;
                 let protocol: String = row.get(6)?;
                 let models: String = row.get(7)?;
-                let enabled: i64 = row.get(8)?;
+                let max_concurrency: Option<i64> = row.get(8)?;
+                let enabled: i64 = row.get(9)?;
                 Ok(ProviderConfig {
                     id: row.get(0)?,
                     name: row.get(1)?,
@@ -273,6 +283,9 @@ impl ProviderStore {
                         _ => ProviderProtocol::OpenAI,
                     },
                     models: serde_json::from_str(&models).unwrap_or_default(),
+                    max_concurrency: max_concurrency
+                        .filter(|value| *value > 0)
+                        .map(|value| value as u64),
                     enabled: enabled != 0,
                 })
             })

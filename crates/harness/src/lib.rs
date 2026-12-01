@@ -17,6 +17,7 @@ pub mod chat_attachments;
 pub mod chat_model;
 pub mod command;
 pub mod compaction;
+pub mod concurrency;
 pub mod controller;
 pub mod delegation;
 pub mod discord;

@@ -1166,6 +1166,33 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
+            ("GET", ["api", "concurrency"]) => match self.controller.gate.status_all() {
+                Ok(rows) => ok(json!(rows)),
+                Err(err) => bad(&err.to_string()),
+            },
+            ("PUT", ["api", "concurrency", id]) => {
+                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                let max = match &payload["max"] {
+                    Value::Null => None,
+                    value => match value.as_u64() {
+                        Some(max) if max <= 10_000 => Some(max),
+                        _ => return bad("max must be a positive integer (0 pauses the provider)"),
+                    },
+                };
+                let known = self
+                    .controller
+                    .providers
+                    .get(id)
+                    .map(|found| found.is_some())
+                    .unwrap_or(false);
+                if !known {
+                    return not_found(id);
+                }
+                match self.controller.gate.set_limit(id, max) {
+                    Ok(()) => ok(json!({"provider_id": id, "max": max})),
+                    Err(err) => bad(&err),
+                }
+            }
             ("POST", ["api", "maintenance", "prune"]) => {
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 let days = payload["keep_days"].as_u64().unwrap_or(30).clamp(1, 3650);
