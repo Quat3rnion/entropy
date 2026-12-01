@@ -1,0 +1,38 @@
+warning: unused variable: `options`
+   --> crates/harness/src/web_search.rs:253:46
+    |
+253 | fn exa(key: &str, query: &str, count: usize, options: &Value) -> Result<SearchOutcome, String> {
+    |                                              ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_options`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `options`
+   --> crates/harness/src/web_search.rs:392:5
+    |
+392 |     options: &Value,
+    |     ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_options`
+
+warning: constant `HTTP_CAP` is never used
+  --> crates/harness/src/web_search.rs:15:7
+   |
+15 | const HTTP_CAP: usize = 16 * 1024;
+   |       ^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `harness` (lib) generated 3 warnings (run `cargo fix --lib -p harness` to apply 2 suggestions)
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.16s
+     Running tests/m36_web_search.rs (/arboretum/entropy-plugin-target/debug/deps/m36_web_search-b9135fb5754e7b2c)
+
+running 7 tests
+test hosted_providers_demand_a_key_from_the_environment ... ok
+test setting_kind_covers_every_declared_field ... ok
+test bundled_plugin_is_registered_as_an_untrusted_proposal_with_settings ... ok
+test settings_are_validated_and_secrets_are_masked ... ok
+test searxng_adapter_parses_results_and_reports_configuration_faults ... ok
+test readiness_api_and_schemas_include_the_new_surface ... ok
+test the_plugin_gates_the_tool_and_the_controller_executes_the_search ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+

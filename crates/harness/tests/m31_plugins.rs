@@ -14,6 +14,7 @@ fn manifest(id: &str, capabilities: &[&str]) -> PluginManifest {
         description: "test plugin".to_string(),
         capabilities: capabilities.iter().map(|value| value.to_string()).collect(),
         scope: PluginScope::Global,
+        settings: Vec::new(),
     }
 }
 

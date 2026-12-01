@@ -101,6 +101,10 @@ impl Controller {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let board = Arc::new(Board::open(&dir.join("board.db")).map_err(|e| e.to_string())?);
         let secrets = Arc::new(SecretStore::open(dir).map_err(|e| e.to_string())?);
+        // Built-in plugin pack: registered as untrusted proposals so the
+        // operator grants capabilities deliberately.
+        let plugin_store = PluginStore::open(&dir.join("plugins.db")).map_err(|e| e.to_string())?;
+        let _ = crate::web_search::bundled::ensure_registered(&plugin_store);
         Ok(Self {
             dispatcher: Dispatcher::new(board.clone(), capacity),
             journal: Journal::open(&dir.join("journal.db")).map_err(|e| e.to_string())?,
@@ -160,9 +164,7 @@ impl Controller {
             memory: Arc::new(
                 MemoryGraphStore::open(&dir.join("memory.db")).map_err(|e| e.to_string())?,
             ),
-            plugins: Arc::new(
-                PluginStore::open(&dir.join("plugins.db")).map_err(|e| e.to_string())?,
-            ),
+            plugins: Arc::new(plugin_store),
             registry: Arc::new(RegistryIndex::open(
                 &dir.join("registry.db"),
                 RegistryEndpoints::default(),
@@ -1279,6 +1281,7 @@ impl Controller {
                         owner: "orchestrator".to_string(),
                         services: crate::tools::ToolServices {
                             memory: Some(self.memory.clone()),
+                            plugins: Some(self.plugins.clone()),
                             extensions: Some(self.extensions.clone()),
                             schedules: Some(self.schedules.clone()),
                             agent: Some("orchestrator".to_string()),

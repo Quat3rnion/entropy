@@ -65,4 +65,5 @@ pub mod traces;
 pub mod types;
 pub mod usage;
 pub mod verifier;
+pub mod web_search;
 pub mod workspace;

@@ -6,7 +6,7 @@
 
 use crate::attribution::{AttributionError, AttributionLog, Delta};
 use crate::store::{ClaimStore, MemoryStore};
-use crate::types::{file_revision, ClaimError, FileClaim};
+use crate::types::{file_revision, ClaimError, FileClaim, Revision};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -118,6 +118,33 @@ impl Workspace {
     }
 
     /// Release a claim only when the caller presents the current generation.
+    /// Advance the claim's base revision to the file's current bytes after
+    /// this owner's own recorded edit, so a follow-up edit is not rejected as
+    /// stale. Ownership and generation are unchanged; only the base moves to
+    /// content this same card produced, which the delta log already records.
+    pub fn rebase(&self, path: &str, owner: &str) -> Result<Revision, ClaimError> {
+        let current = self
+            .store
+            .get(path)?
+            .ok_or_else(|| ClaimError::NotFound(path.to_string()))?;
+        if current.owner != owner {
+            return Err(ClaimError::StaleGeneration {
+                path: path.to_string(),
+                expected: current.generation,
+                actual: current.generation,
+            });
+        }
+        let base_revision = file_revision(&self.root, path)?;
+        let next = FileClaim {
+            path: path.to_string(),
+            owner: owner.to_string(),
+            generation: current.generation,
+            base_revision: base_revision.clone(),
+        };
+        self.store.cas(path, current.generation, next)?;
+        Ok(base_revision)
+    }
+
     pub fn release(&self, path: &str, expected_generation: u64) -> Result<(), ClaimError> {
         self.store.remove(path, expected_generation)
     }

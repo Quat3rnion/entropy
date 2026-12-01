@@ -38,6 +38,74 @@ pub struct PluginManifest {
     pub capabilities: Vec<String>,
     #[serde(default)]
     pub scope: PluginScope,
+    /// Declarative settings schema: the web UI renders these fields as a
+    /// config form, so no plugin configuration is hand-edited. Values are
+    /// stored as config JSON through the normal plugin config endpoints.
+    #[serde(default)]
+    pub settings: Vec<PluginSetting>,
+}
+
+/// One renderable setting: a typed field with bounds and an optional enum of
+/// choices. Secrets are write-only: the UI shows the field but the controller
+/// never returns the stored value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSetting {
+    pub key: String,
+    pub label: String,
+    /// text | number | boolean | secret | select
+    pub kind: String,
+    #[serde(default)]
+    pub default: Value,
+    #[serde(default)]
+    pub description: String,
+    /// Required for kind=select.
+    #[serde(default)]
+    pub choices: Vec<String>,
+    #[serde(default)]
+    pub required: bool,
+}
+
+impl PluginSetting {
+    pub fn validate_value(&self, value: &Value) -> Result<(), String> {
+        match self.kind.as_str() {
+            "text" | "select" => {
+                let text = value.as_str().unwrap_or("");
+                if text.trim().is_empty() {
+                    if self.required {
+                        return Err(format!("'{}' is required", self.label));
+                    }
+                    return Ok(());
+                }
+                if self.kind == "select"
+                    && !self.choices.is_empty()
+                    && !self.choices.iter().any(|choice| choice == text)
+                {
+                    return Err(format!(
+                        "'{}' must be one of: {}",
+                        self.label,
+                        self.choices.join(", ")
+                    ));
+                }
+                Ok(())
+            }
+            "number" => {
+                if value.as_f64().is_none() {
+                    if self.required {
+                        return Err(format!("'{}' must be a number", self.label));
+                    }
+                }
+                Ok(())
+            }
+            "boolean" => {
+                if value.as_bool().is_none() && self.required {
+                    return Err(format!("'{}' must be true or false", self.label));
+                }
+                Ok(())
+            }
+            "secret" => Ok(()),
+            other => Err(format!("setting '{}' has unknown kind '{other}'", self.key)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -272,6 +340,7 @@ impl PluginStore {
             "storage",
             "tools",
             "commands",
+            "http:fetch",
         ];
         if granted
             .iter()
@@ -318,13 +387,67 @@ impl PluginStore {
         Ok(record)
     }
 
+    /// Update configuration validated against the manifest's settings
+    /// schema. A `secret` field that the caller left null keeps its stored
+    /// value, so a UI form never echoes a secret back.
     pub fn set_config(&self, id: &str, config: &Value) -> Result<PluginRecord, PluginError> {
         let mut record = self
             .get(id)?
             .ok_or_else(|| PluginError::NotFound(id.to_string()))?;
-        record.config = config.clone();
+        let mut merged = record.config.clone();
+        if let (Some(map), Some(existing)) = (config.as_object(), merged.as_object_mut()) {
+            for (key, value) in map {
+                match value {
+                    Value::Null => {
+                        existing.remove(key);
+                    }
+                    other => {
+                        existing.insert(key.clone(), other.clone());
+                    }
+                }
+            }
+        } else {
+            merged = config.clone();
+        }
+        for setting in &record.manifest.settings {
+            let value = merged.get(&setting.key).cloned().unwrap_or(Value::Null);
+            setting
+                .validate_value(&value)
+                .map_err(PluginError::Invalid)?;
+        }
+        record.config = merged;
         self.save(&record)?;
+        // Never echo a secret back to any API caller.
+        if let Some(map) = record.config.as_object_mut() {
+            for setting in &record.manifest.settings {
+                if setting.kind == "secret" {
+                    map.insert(
+                        setting.key.clone(),
+                        Value::String("[configured]".to_string()),
+                    );
+                }
+            }
+        }
         Ok(record)
+    }
+
+    /// The config a caller may see: secrets masked, real values for the rest.
+    pub fn view_config(&self, id: &str) -> Result<Value, PluginError> {
+        let record = self
+            .get(id)?
+            .ok_or_else(|| PluginError::NotFound(id.to_string()))?;
+        let mut view = record.config.clone();
+        if let Some(map) = view.as_object_mut() {
+            for setting in &record.manifest.settings {
+                if setting.kind == "secret" && map.contains_key(&setting.key) {
+                    map.insert(
+                        setting.key.clone(),
+                        Value::String("[configured]".to_string()),
+                    );
+                }
+            }
+        }
+        Ok(view)
     }
 
     pub fn delete(&self, id: &str) -> Result<(), PluginError> {
@@ -488,8 +611,151 @@ impl PluginStore {
         })
     }
 
+    /// Call one global Lua function in the plugin's fresh sandbox and return
+    /// its JSON result. Used for controller-executed plugin tools: the
+    /// function gets the granted SDK (http, json, storage, log) so a tool
+    /// body stays inside the sandbox while the controller keeps the trust
+    /// boundary. Returns the function's table as JSON.
+    pub fn call_function(
+        &self,
+        plugin_id: &str,
+        function: &str,
+        arguments: &Value,
+    ) -> Result<Value, PluginError> {
+        let record = self
+            .get(plugin_id)?
+            .ok_or_else(|| PluginError::NotFound(plugin_id.to_string()))?;
+        if !record.trusted || !record.enabled {
+            return Err(PluginError::Invalid(format!(
+                "plugin {plugin_id} is not trusted and enabled"
+            )));
+        }
+        let lua = Lua::new();
+        // Sandbox: strip host-facing globals exactly like emit().
+        {
+            let globals = lua.globals();
+            for name in [
+                "io", "os", "package", "debug", "require", "dofile", "loadfile", "load",
+            ] {
+                globals
+                    .set(name, LuaValue::Nil)
+                    .map_err(|e| PluginError::Runtime(e.to_string()))?;
+            }
+        }
+        let capabilities = record.manifest.capabilities.clone();
+        let sdk = lua
+            .create_table()
+            .map_err(|e| PluginError::Runtime(e.to_string()))?;
+        self.build_sdk(&lua, &sdk, &record, &capabilities, arguments)?;
+        lua.globals()
+            .set("entropy", sdk)
+            .map_err(|e| PluginError::Runtime(e.to_string()))?;
+        lua.load(&record.source)
+            .set_name(&format!("plugin:{}", record.manifest.id))
+            .exec()
+            .map_err(|e| PluginError::Runtime(e.to_string()))?;
+        if let Ok(setup) = lua.globals().get::<Function>("setup") {
+            let sdk = lua
+                .globals()
+                .get::<mlua::Table>("entropy")
+                .map_err(|e| PluginError::Runtime(e.to_string()))?;
+            setup
+                .call::<()>(sdk)
+                .map_err(|e| PluginError::Runtime(e.to_string()))?;
+        }
+        let callback: Function = lua
+            .globals()
+            .get(function)
+            .map_err(|err| PluginError::Runtime(format!("no function '{function}': {err}")))?;
+        let args_value = lua
+            .to_value(arguments)
+            .map_err(|e| PluginError::Runtime(e.to_string()))?;
+        let returned: LuaValue = callback
+            .call(args_value)
+            .map_err(|e| PluginError::Runtime(e.to_string()))?;
+        let result = serde_json::to_value(returned).unwrap_or(Value::Null);
+        let _ = self.receipt(
+            plugin_id,
+            function,
+            true,
+            &format!("call {function} ok, {} bytes", result.to_string().len()),
+        );
+        Ok(result)
+    }
+
+    /// Build the SDK table for a sandbox. Shared by emit() and call_function:
+    /// on/before handlers, tool/command registration, storage, json, log,
+    /// meta, config, and the http:fetch capability. Returns the handler,
+    /// registration and log sinks for the caller to read after the run.
+    #[allow(clippy::too_many_lines)]
+    fn build_sdk(
+        &self,
+        lua: &Lua,
+        sdk: &mlua::Table,
+        record: &PluginRecord,
+        capabilities: &[String],
+        arguments: &Value,
+    ) -> Result<
+        (
+            Rc<RefCell<Vec<(String, RegistryKey, bool)>>>,
+            Rc<RefCell<Vec<PluginRegistration>>>,
+            Rc<RefCell<Vec<String>>>,
+            Rc<RefCell<Vec<(String, Option<Value>)>>>,
+            String,
+            String,
+        ),
+        PluginError,
+    > {
+        let handlers: Rc<RefCell<Vec<(String, RegistryKey, bool)>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let registrations: Rc<RefCell<Vec<PluginRegistration>>> = Rc::new(RefCell::new(Vec::new()));
+        let logs: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let staged: Rc<RefCell<Vec<(String, Option<Value>)>>> = Rc::new(RefCell::new(Vec::new()));
+        self.install_sdk_members(
+            lua,
+            sdk,
+            record,
+            capabilities,
+            &handlers,
+            &registrations,
+            &logs,
+            &staged,
+        )?;
+        let args_value = lua
+            .to_value(arguments)
+            .map_err(|e| PluginError::Runtime(e.to_string()))?;
+        sdk.set("args", args_value)
+            .map_err(|e| PluginError::Runtime(e.to_string()))?;
+        let plugin_id = record.manifest.id.clone();
+        let scope = match &record.manifest.scope {
+            PluginScope::Global => "global".to_string(),
+            PluginScope::Project { id } => format!("project:{id}"),
+        };
+        Ok((handlers, registrations, logs, staged, plugin_id, scope))
+    }
+
+    /// Persist storage writes staged by a sandbox run.
+    fn flush_storage(
+        &self,
+        staged: &Rc<RefCell<Vec<(String, Option<Value>)>>>,
+        plugin_id: &str,
+        scope: &str,
+        errors: &mut Vec<String>,
+    ) {
+        for (key, value) in staged.borrow().iter() {
+            let outcome = match value {
+                Some(value) => self.storage_set(plugin_id, scope, key, value),
+                None => self.storage_remove(plugin_id, scope, key),
+            };
+            if let Err(err) = outcome {
+                errors.push(err.to_string());
+            }
+        }
+    }
+
     /// Run a plugin's setup in a fresh sandbox and dispatch one event. Lua
     /// state is per invocation, so no plugin keeps hidden in-memory state.
+    #[allow(clippy::too_many_lines)]
     pub fn emit(&self, event: &str, payload: &Value, control: bool) -> HookOutcome {
         let mut outcome = HookOutcome::default();
         let records = match self.list() {
@@ -528,36 +794,21 @@ impl PluginStore {
         outcome
     }
 
-    fn invoke(
+    /// Install every SDK member the plugin's capabilities allow. Pure
+    /// registration work; the caller reads the returned sinks afterwards.
+    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::type_complexity)]
+    fn install_sdk_members(
         &self,
+        lua: &Lua,
+        sdk: &mlua::Table,
         record: &PluginRecord,
-        event: &str,
-        payload: &Value,
         capabilities: &[String],
-        control: bool,
-    ) -> Result<HookOutcome, PluginError> {
-        let lua = Lua::new();
-        // Lua 5.5 has no built-in sandbox helper. Remove every global that
-        // could reach the host: filesystem, process, package loading and the
-        // debug library. Rust-side `lua.load` still works through the registry.
-        {
-            let globals = lua.globals();
-            for name in [
-                "io", "os", "package", "debug", "require", "dofile", "loadfile", "load",
-            ] {
-                globals
-                    .set(name, LuaValue::Nil)
-                    .map_err(|e| PluginError::Runtime(e.to_string()))?;
-            }
-        }
-        let handlers: Rc<RefCell<Vec<(String, RegistryKey, bool)>>> =
-            Rc::new(RefCell::new(Vec::new()));
-        let registrations: Rc<RefCell<Vec<PluginRegistration>>> = Rc::new(RefCell::new(Vec::new()));
-        let logs: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-        let sdk = lua
-            .create_table()
-            .map_err(|e| PluginError::Runtime(e.to_string()))?;
-
+        handlers: &Rc<RefCell<Vec<(String, RegistryKey, bool)>>>,
+        registrations: &Rc<RefCell<Vec<PluginRegistration>>>,
+        logs: &Rc<RefCell<Vec<String>>>,
+        staged: &Rc<RefCell<Vec<(String, Option<Value>)>>>,
+    ) -> Result<(), PluginError> {
         let make_registrar = |control: bool| {
             let sink = handlers.clone();
             lua.create_function(move |lua, args: LuaValue| {
@@ -587,7 +838,7 @@ impl PluginStore {
                     let name: String = table.get("name").unwrap_or_default();
                     let description: String = table.get("description").unwrap_or_default();
                     let schema: LuaValue = table.get("input_schema").unwrap_or(LuaValue::Nil);
-                    let schema = serde_json::to_value(schema).unwrap_or(json!({}));
+                    let schema = serde_json::to_value(schema).unwrap_or(Value::Null);
                     reg.borrow_mut().push(PluginRegistration {
                         plugin_id: String::new(),
                         kind,
@@ -612,15 +863,14 @@ impl PluginStore {
             PluginScope::Global => "global".to_string(),
             PluginScope::Project { id } => format!("project:{id}"),
         };
-        // Lua functions must be 'static, so stage storage writes in an Rc and
-        // persist them after the invocation finishes.
+        // Storage reads use the current persisted values; writes are staged
+        // into the caller-owned sink and persisted after the sandbox run.
         let initial = self
             .storage_list(&plugin_id, &scope)
             .unwrap_or_default()
             .into_iter()
             .collect::<HashMap<_, _>>();
         let cache = Rc::new(RefCell::new(initial));
-        let staged: Rc<RefCell<Vec<(String, Option<Value>)>>> = Rc::new(RefCell::new(Vec::new()));
         let storage = lua
             .create_table()
             .map_err(|e| PluginError::Runtime(e.to_string()))?;
@@ -633,6 +883,95 @@ impl PluginStore {
         }
         if capabilities.iter().any(|cap| cap == "storage") {
             sdk.set("storage", storage)
+                .map_err(|e| PluginError::Runtime(e.to_string()))?;
+        }
+
+        // http:fetch capability: a bounded host-side HTTP GET the plugin can
+        // request. The response body is capped and returned as text.
+        if capabilities.iter().any(|cap| cap == "http:fetch") {
+            let fetch = lua
+                .create_function(|lua, args: LuaValue| {
+                    let table: mlua::Table = match args {
+                        LuaValue::Table(table) => table,
+                        _ => return Ok(LuaValue::Nil),
+                    };
+                    let url: String = table.get("url")?;
+                    if !url.starts_with("http://") && !url.starts_with("https://") {
+                        return Err(mlua::Error::runtime(
+                            "url must start with http:// or https://",
+                        ));
+                    }
+                    if url.chars().count() > 2000 {
+                        return Err(mlua::Error::runtime("url is too long"));
+                    }
+                    let header_pairs: Vec<(String, String)> = table
+                        .get::<Option<mlua::Table>>("headers")?
+                        .and_then(|headers| {
+                            headers
+                                .pairs::<String, String>()
+                                .collect::<Result<Vec<_>, _>>()
+                                .ok()
+                        })
+                        .unwrap_or_default();
+                    if header_pairs.len() > 16 {
+                        return Err(mlua::Error::runtime("too many headers"));
+                    }
+                    let timeout_secs = table
+                        .get::<Option<u64>>("timeout")?
+                        .unwrap_or(15)
+                        .clamp(1, 30);
+                    let client = reqwest::blocking::Client::builder()
+                        .timeout(std::time::Duration::from_secs(timeout_secs))
+                        .build()
+                        .map_err(mlua::Error::external)?;
+                    let mut request = client.get(&url);
+                    for (name, value) in &header_pairs {
+                        request = request.header(name.as_str(), value.as_str());
+                    }
+                    let response = request.send().map_err(mlua::Error::external)?;
+                    let status = response.status().as_u16();
+                    let body = response
+                        .text()
+                        .map_err(mlua::Error::external)?
+                        .chars()
+                        .take(256 * 1024)
+                        .collect::<String>();
+                    let result = lua.create_table()?;
+                    result.set("status", status)?;
+                    result.set("body", body)?;
+                    Ok(LuaValue::Table(result))
+                })
+                .map_err(|e| PluginError::Runtime(e.to_string()))?;
+            sdk.set("http", fetch)
+                .map_err(|e| PluginError::Runtime(e.to_string()))?;
+        }
+
+        // JSON helpers: parsing and serialising provider payloads is pure
+        // data work with no authority, so every plugin gets it.
+        {
+            let decode = lua
+                .create_function(|lua, text: String| {
+                    let value: Value =
+                        serde_json::from_str(&text).map_err(mlua::Error::external)?;
+                    lua.to_value(&value)
+                })
+                .map_err(|e| PluginError::Runtime(e.to_string()))?;
+            let encode = lua
+                .create_function(|_lua, value: LuaValue| {
+                    serde_json::to_string(&serde_json::to_value(value).unwrap_or(Value::Null))
+                        .map_err(mlua::Error::external)
+                })
+                .map_err(|e| PluginError::Runtime(e.to_string()))?;
+            let json_table = lua
+                .create_table()
+                .map_err(|e| PluginError::Runtime(e.to_string()))?;
+            json_table
+                .set("decode", decode)
+                .map_err(|e| PluginError::Runtime(e.to_string()))?;
+            json_table
+                .set("encode", encode)
+                .map_err(|e| PluginError::Runtime(e.to_string()))?;
+            sdk.set("json", json_table)
                 .map_err(|e| PluginError::Runtime(e.to_string()))?;
         }
 
@@ -669,6 +1008,38 @@ impl PluginStore {
             .map_err(|e| PluginError::Runtime(e.to_string()))?;
         sdk.set("config", config)
             .map_err(|e| PluginError::Runtime(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Invoke one plugin's sandbox for an event.
+
+    fn invoke(
+        &self,
+        record: &PluginRecord,
+        event: &str,
+        payload: &Value,
+        capabilities: &[String],
+        control: bool,
+    ) -> Result<HookOutcome, PluginError> {
+        let lua = Lua::new();
+        // Lua 5.5 has no built-in sandbox helper. Remove every global that
+        // could reach the host: filesystem, process, package loading and the
+        // debug library. Rust-side `lua.load` still works through the registry.
+        {
+            let globals = lua.globals();
+            for name in [
+                "io", "os", "package", "debug", "require", "dofile", "loadfile", "load",
+            ] {
+                globals
+                    .set(name, LuaValue::Nil)
+                    .map_err(|e| PluginError::Runtime(e.to_string()))?;
+            }
+        }
+        let sdk = lua
+            .create_table()
+            .map_err(|e| PluginError::Runtime(e.to_string()))?;
+        let (handlers, registrations, logs, staged, plugin_id, scope) =
+            self.build_sdk(&lua, &sdk, record, capabilities, &json!({}))?;
 
         lua.globals()
             .set("entropy", sdk)
@@ -723,15 +1094,7 @@ impl PluginStore {
             }
         }
         result.logs.extend(logs.borrow().iter().cloned());
-        for (key, value) in staged.borrow().iter() {
-            let outcome = match value {
-                Some(value) => self.storage_set(&plugin_id, &scope, key, value),
-                None => self.storage_remove(&plugin_id, &scope, key),
-            };
-            if let Err(err) = outcome {
-                result.errors.push(err.to_string());
-            }
-        }
+        self.flush_storage(&staged, &plugin_id, &scope, &mut result.errors);
         result.registrations = registrations
             .borrow()
             .iter()
