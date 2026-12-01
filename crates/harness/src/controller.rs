@@ -40,6 +40,7 @@ use crate::traces::TraceStore;
 use crate::types::{scratch_root, Revision};
 use crate::usage::{UsageLedger, UsageRecord};
 use crate::workspace::Workspace;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -984,6 +985,69 @@ impl Controller {
             }
         }
         out
+    }
+
+    /// Delete history older than the retention window. Returns the rows
+    /// removed per store. Called from the server sweep; never touches cards,
+    /// links, memory entries or plugin settings.
+    pub fn prune_history(&self, keep_days: u64) -> Result<Value, String> {
+        let cutoff = (chrono::Utc::now() - chrono::Duration::days(keep_days as i64)).to_rfc3339();
+        let mut report = json!({});
+        let apply = |name: &str, conn: &rusqlite::Connection, table: &str, column: &str| -> u64 {
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE {column} < ?1"),
+                rusqlite::params![cutoff],
+            )
+            .unwrap_or(0) as u64
+        };
+        // Attachments: files plus rows.
+        {
+            let dir = self.dir.join("attachments.db");
+            if let Ok(conn) = rusqlite::Connection::open(&dir) {
+                let rows: Vec<String> = conn
+                    .prepare("SELECT path FROM chat_attachments WHERE created_at < ?1")
+                    .and_then(|mut stmt| {
+                        stmt.query_map(rusqlite::params![cutoff], |row| row.get::<_, String>(0))
+                            .map(|rows| rows.filter_map(Result::ok).collect())
+                    })
+                    .unwrap_or_default();
+                for path in &rows {
+                    let _ = std::fs::remove_file(path);
+                }
+                let removed = conn
+                    .execute(
+                        "DELETE FROM chat_attachments WHERE created_at < ?1",
+                        rusqlite::params![cutoff],
+                    )
+                    .unwrap_or(0) as u64;
+                report["attachments"] = json!(removed);
+            }
+        }
+        {
+            let conn = rusqlite::Connection::open(self.dir.join("traces.db")).ok();
+            if let Some(conn) = &conn {
+                report["traces"] = json!(apply("traces", conn, "trace_sessions", "started_at"));
+            }
+        }
+        {
+            let conn = rusqlite::Connection::open(self.dir.join("usage.db")).ok();
+            if let Some(conn) = &conn {
+                report["usage"] = json!(apply("usage", conn, "usage_records", "recorded_at"));
+            }
+        }
+        {
+            let conn = rusqlite::Connection::open(self.dir.join("plugins.db")).ok();
+            if let Some(conn) = &conn {
+                report["receipts"] = json!(apply("receipts", conn, "plugin_receipts", "at"));
+            }
+        }
+        {
+            let conn = rusqlite::Connection::open(self.dir.join("memory.db")).ok();
+            if let Some(conn) = &conn {
+                report["dream_runs"] = json!(apply("dreams", conn, "dream_runs", "created_at"));
+            }
+        }
+        Ok(report)
     }
 
     /// Send a real authenticated request to a provider and report what came

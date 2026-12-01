@@ -1,0 +1,55 @@
+warning: unused variable: `name`
+   --> crates/harness/src/controller.rs:996:22
+    |
+996 |         let apply = |name: &str, conn: &rusqlite::Connection, table: &str, column: &str| -> u64 {
+    |                      ^^^^ help: if this is intentional, prefix it with an underscore: `_name`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `options`
+   --> crates/harness/src/web_search.rs:391:5
+    |
+391 |     options: &Value,
+    |     ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_options`
+
+warning: `harness` (lib) generated 2 warnings (run `cargo fix --lib -p harness` to apply 2 suggestions)
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+warning: unused import: `base64::Engine`
+ --> crates/harness/tests/m42_gap_fixes.rs:4:5
+  |
+4 | use base64::Engine;
+  |     ^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `harness::fixture::DisposableRepo`
+ --> crates/harness/tests/m42_gap_fixes.rs:6:5
+  |
+6 | use harness::fixture::DisposableRepo;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `Mutex`
+  --> crates/harness/tests/m42_gap_fixes.rs:13:22
+   |
+13 | use std::sync::{Arc, Mutex};
+   |                      ^^^^^
+
+warning: unused import: `StatusCode`
+  --> crates/harness/tests/m42_gap_fixes.rs:14:43
+   |
+14 | use tiny_http::{Header, Response, Server, StatusCode};
+   |                                           ^^^^^^^^^^
+
+warning: `harness` (test "m42_gap_fixes") generated 4 warnings (run `cargo fix --test "m42_gap_fixes" -p harness` to apply 4 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.99s
+     Running tests/m42_gap_fixes.rs (/arboretum/entropy-plugin-target/debug/deps/m42_gap_fixes-6fa25810674477ec)
+
+running 5 tests
+test web_lookup_uses_a_capable_provider_and_reports_when_none_exists ... ok
+test web_lookup_runs_a_grounded_search_when_a_gemini_provider_is_capable ... ok
+test antigravity_exchange_can_create_the_provider_without_returning_the_secret ... ok
+test prune_history_removes_expired_rows_and_keeps_recent ... ok
+test plugin_storage_and_call_routes_work ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+

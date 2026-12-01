@@ -650,7 +650,27 @@ impl Builtin {
             }
             Self::GitStatus => Ok(Self::git(ctx, &["status", "--porcelain"])),
             Self::GitDiff => Ok(Self::git(ctx, &["diff"])),
-            Self::WebLookup => Err(ToolError::EgressDenied(self.name().to_string())),
+            Self::WebLookup => {
+                let query = Self::arg_str(args, "query")?;
+                // Prefer a provider with native grounded search; both paths
+                // need network egress, which the caller checked already.
+                if let Some(store) = ctx.services.providers {
+                    if let Ok(result) =
+                        crate::provider_capabilities::provider_search(store, None, query)
+                    {
+                        if result["error"].is_null() {
+                            return Ok(ToolResult {
+                                output: crate::provider_capabilities::render_search_result(&result),
+                                log_handle: None,
+                                revision: None,
+                            });
+                        }
+                    }
+                }
+                Err(ToolError::EgressDenied(
+                    "web_lookup (no capable search provider configured; enable the web-search plugin or mark a Gemini provider capable)".to_string(),
+                ))
+            }
             Self::AskOperator => {
                 let prompt = Self::arg_str(args, "prompt")?;
                 let journal = ctx
@@ -1786,9 +1806,9 @@ pub fn schema(name: &str) -> Option<Value> {
         "git_status" => ("Show git status --porcelain for the workspace.", json!({}), json!([])),
         "git_diff" => ("Show git diff for the workspace.", json!({}), json!([])),
         "web_lookup" => (
-            "Look up documentation or facts on the web. Requires network egress.",
-            json!({"query": {"type": "string"}}),
-            json!([]),
+            "Search the web for documentation or facts. Uses a provider with native grounded search (Gemini) when configured; otherwise reports that no capable search provider exists — enable the web-search plugin or mark a Gemini provider capable. Requires network egress.",
+            json!({"query": {"type": "string", "description": "What to look up"}}),
+            json!(["query"]),
         ),
         "ask_operator" => (
             "Ask the human operator a question and pause for their answer. Use when a decision is theirs, not for information you can find yourself.",

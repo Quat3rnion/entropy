@@ -1038,6 +1038,52 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
+            ("GET", ["api", "plugins", id, "storage"]) => {
+                let scope = query_param(path, "scope").unwrap_or_else(|| "global".into());
+                match self.controller.plugins.storage_list(id, &scope) {
+                    Ok(pairs) => {
+                        let rows: Vec<Value> = pairs
+                            .into_iter()
+                            .map(|(key, value)| json!({"key": key, "value": value}))
+                            .collect();
+                        ok(json!(rows))
+                    }
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("PUT", ["api", "plugins", id, "storage"]) => {
+                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                let scope = payload["scope"].as_str().unwrap_or("global");
+                match payload["entries"].as_object() {
+                    Some(entries) => {
+                        let mut stored = 0;
+                        for (key, value) in entries {
+                            match self.controller.plugins.storage_set(id, scope, key, value) {
+                                Ok(()) => stored += 1,
+                                Err(err) => return bad(&err.to_string()),
+                            }
+                        }
+                        ok(json!({"id": id, "stored": stored}))
+                    }
+                    None => bad("entries object is required"),
+                }
+            }
+            ("POST", ["api", "plugins", id, "call"]) => {
+                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                let function = payload["function"].as_str().unwrap_or("");
+                if function.trim().is_empty() {
+                    return bad("function is required");
+                }
+                let arguments = payload.get("arguments").cloned().unwrap_or(json!({}));
+                match self
+                    .controller
+                    .plugins
+                    .call_function(id, function, &arguments)
+                {
+                    Ok(result) => ok(json!({"result": result})),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
             ("GET", ["api", "plugins", "receipts"]) => {
                 let limit = query_param(path, "limit")
                     .and_then(|value| value.parse().ok())
@@ -1120,6 +1166,14 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
+            ("POST", ["api", "maintenance", "prune"]) => {
+                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                let days = payload["keep_days"].as_u64().unwrap_or(30).clamp(1, 3650);
+                match self.controller.prune_history(days) {
+                    Ok(report) => ok(json!(report)),
+                    Err(err) => bad(&err),
+                }
+            }
             ("GET", ["api", "lsp"]) => {
                 let rows = crate::lsp::installed_status(&self.controller.lsp);
                 let overrides = self.controller.lsp.overrides().unwrap_or_default();
@@ -1152,12 +1206,47 @@ impl Api {
                     return bad("code and state are required");
                 }
                 match crate::antigravity::exchange_code(code, state) {
-                    Ok(session) => ok(json!({
-                        "refresh_pair": session.refresh_pair,
-                        "project_id": session.project_id,
-                        "email": session.email,
-                        "expires_at": session.expires_at,
-                    })),
+                    Ok(session) => {
+                        // The refresh pair is a long-lived credential. When the
+                        // caller supplies provider details, create the provider
+                        // here with the encrypted pair and never return it;
+                        // otherwise return it once so a trusted local flow can
+                        // complete setup, clearly flagged as sensitive.
+                        let name = payload["name"].as_str().unwrap_or("");
+                        let endpoint = payload["endpoint"].as_str().unwrap_or("");
+                        let model = payload["model"].as_str().unwrap_or("gemini-2.5-flash");
+                        if !name.trim().is_empty() && !endpoint.trim().is_empty() {
+                            let secret =
+                                match self.controller.secrets.encrypt(&session.refresh_pair) {
+                                    Ok(secret) => secret,
+                                    Err(err) => return bad(&err),
+                                };
+                            match self.controller.providers.create_with_protocol(
+                                name,
+                                crate::provider_config::ProviderKind::Hosted,
+                                model,
+                                Some(endpoint),
+                                crate::provider_config::AuthSource::Antigravity {
+                                    refresh_pair: secret,
+                                },
+                                crate::provider_config::ProviderProtocol::Gemini,
+                            ) {
+                                Ok(provider) => ok(json!({
+                                    "created": true, "provider": provider,
+                                    "project_id": session.project_id, "email": session.email,
+                                })),
+                                Err(err) => bad(&err.to_string()),
+                            }
+                        } else {
+                            ok(json!({
+                                "refresh_pair": session.refresh_pair,
+                                "sensitive": "store this in a provider auth immediately; it grants Google access",
+                                "project_id": session.project_id,
+                                "email": session.email,
+                                "expires_at": session.expires_at,
+                            }))
+                        }
+                    }
                     Err(err) => bad(&err.to_string()),
                 }
             }
@@ -2411,6 +2500,8 @@ impl Api {
                 if let Err(err) = self.controller.run_due_schedules() {
                     eprintln!("schedule sweep failed: {err}");
                 }
+                // Daily retention sweep: keep 30 days of operational history.
+                let _ = self.controller.prune_history(30);
             }
             let method = format!("{:?}", request.method()).to_uppercase();
             let path = request.url().to_string();
