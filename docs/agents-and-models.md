@@ -67,6 +67,24 @@ approvals are enforced in the agent loop for every tool call.
 | POST | `/api/permissions/approvals/:id/approve` | Approve. |
 | POST | `/api/permissions/approvals/:id/deny` | Deny. |
 
+## Language servers
+
+Agents get real compiler and language-server diagnostics through the
+`diagnostics` tool: with a `path` it starts the language server for that
+file's language, opens the document and returns published diagnostics with
+line, column, severity and message. Without a path it runs `cargo check` for
+whole-workspace Rust checks.
+
+The controller manages servers per language with a declarative registry
+(rust-analyzer, typescript-language-server, pyright, gopls, clangd,
+bash-language-server, LuaLS, vscode-langservers-extracted,
+yaml-language-server). An operator can override the binary path or disable a
+language in Control Center; the controller never installs servers implicitly.
+A missing server is reported with its install command and declared
+prerequisite (rust-analyzer needs a toolchain, clangd needs
+compile_commands.json, Shell needs ShellCheck), and diagnostics states are
+honest: `ok`, `pending` (with the reason), or unavailable. See `docs/lsp.md`.
+
 ## Skills
 
 A skill is a read-on-demand knowledge document, not executable plugin code. It

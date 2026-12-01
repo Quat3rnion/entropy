@@ -147,6 +147,15 @@ See `docs/git-views.md` for the safety model and shapes.
 | GET | `/api/cards/:id/worktree` | Provision or show the card's isolated worktree. |
 | DELETE | `/api/cards/:id/worktree?force=1` | Remove it; refuses while dirty without force. |
 
+## Language servers
+
+See `docs/lsp.md` for states and the registry.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/lsp` | Registry rows with state, resolved path, hints, overrides. |
+| PUT | `/api/lsp/:language` | Set the command override and enabled flag. |
+
 ## Skills, MCP servers and registry index
 
 See `docs/skills-and-mcp.md` for the trust model.

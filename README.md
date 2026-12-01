@@ -39,6 +39,8 @@ directory. Entropy does not need an external database service.
   link cards to items and report completion back to the forge.
 - Skills and MCP servers with skills.sh and MCP registry indexing, operator
   trust, real MCP connections and read-only tool classification.
+- Language server diagnostics for agents across 13 languages, with honest
+  missing/disabled states and no implicit installs.
 - Sandboxed Lua plugins with capability grants and lifecycle hooks.
 - Control Center settings and a responsive operator board.
 
@@ -48,6 +50,7 @@ directory. Entropy does not need an external database service.
 - `docs/skills-and-mcp.md` - skills, MCP servers, registry indexing and trust.
 - `docs/git-and-gitlab.md` - GitLab issues, merge requests and card links.
 - `docs/git-views.md` - commit timeline, branches, stashes and card worktrees.
+- `docs/lsp.md` - language servers and agent diagnostics.
 - `docs/memory.md` - linked memory, recall and dreaming.
 - `docs/agents-and-models.md` - agents, routes, permissions and skills.
 - `docs/providers.md` - credentials, presets and model discovery.
