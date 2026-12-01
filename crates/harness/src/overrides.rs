@@ -19,6 +19,11 @@ pub struct ExecutionOverride {
     pub credential_scope: Option<String>,
     /// Run this card in an isolated git worktree. Default: off.
     pub worktree: bool,
+    /// Run this card automatically when the controller sweeps. Default: off.
+    pub auto_run: bool,
+    /// Bound on consecutive failed automatic runs before the card is
+    /// force-blocked by the circuit breaker. Default 3.
+    pub auto_max_attempts: u32,
     /// Base branch for the worktree. Empty means the checkout's HEAD.
     /// Default: main when it exists, else the current HEAD.
     pub base_branch: Option<String>,
@@ -71,6 +76,15 @@ impl OverrideStore {
         );
         let _ = conn.execute(
             "ALTER TABLE execution_overrides ADD COLUMN base_branch TEXT",
+            [],
+        );
+        // Older stores predate automatic runs.
+        let _ = conn.execute(
+            "ALTER TABLE execution_overrides ADD COLUMN auto_run INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE execution_overrides ADD COLUMN auto_max_attempts INTEGER NOT NULL DEFAULT 3",
             [],
         );
         Ok(Self {
@@ -158,12 +172,13 @@ impl OverrideStore {
             None => None,
         };
         conn.execute(
-            "INSERT INTO execution_overrides (card_id, model, provider, skills, tool_allow, credential_scope, worktree, base_branch, revision)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO execution_overrides (card_id, model, provider, skills, tool_allow, credential_scope, worktree, base_branch, auto_run, auto_max_attempts, revision)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(card_id) DO UPDATE SET model=excluded.model, provider=excluded.provider,
                skills=excluded.skills, tool_allow=excluded.tool_allow,
                credential_scope=excluded.credential_scope, worktree=excluded.worktree,
-               base_branch=excluded.base_branch, revision=excluded.revision",
+               base_branch=excluded.base_branch, auto_run=excluded.auto_run,
+               auto_max_attempts=excluded.auto_max_attempts, revision=excluded.revision",
             params![
                 saved.card_id,
                 saved.model,
@@ -173,6 +188,8 @@ impl OverrideStore {
                 saved.credential_scope,
                 saved.worktree as i64,
                 saved.base_branch,
+                saved.auto_run as i64,
+                saved.auto_max_attempts as i64,
                 saved.revision as i64
             ],
         )
@@ -185,13 +202,13 @@ impl OverrideStore {
         card_id: &str,
     ) -> Result<Option<ExecutionOverride>, OverrideError> {
         conn.query_row(
-            "SELECT card_id, model, provider, skills, tool_allow, credential_scope, worktree, base_branch, revision
+            "SELECT card_id, model, provider, skills, tool_allow, credential_scope, worktree, base_branch, auto_run, auto_max_attempts, revision
              FROM execution_overrides WHERE card_id = ?1",
             params![card_id],
             |row| {
                 let skills: String = row.get(3)?;
                 let tools: Option<String> = row.get(4)?;
-                let revision: i64 = row.get(8)?;
+                let revision: i64 = row.get(10)?;
                 Ok(ExecutionOverride {
                     card_id: row.get(0)?,
                     model: row.get(1)?,
@@ -205,6 +222,8 @@ impl OverrideStore {
                     credential_scope: row.get(5)?,
                     worktree: row.get::<_, i64>(6)? != 0,
                     base_branch: row.get(7)?,
+                    auto_run: row.get::<_, i64>(8)? != 0,
+                    auto_max_attempts: row.get::<_, i64>(9)? as u32,
                     revision: revision as u64,
                 })
             },

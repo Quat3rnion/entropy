@@ -36,6 +36,8 @@ fn overrides_pin_model_narrow_tools_and_reject_widening() {
             tool_allow: Some(vec!["read".to_string()]),
             credential_scope: Some("publisher-narrow".to_string()),
             worktree: false,
+            auto_run: false,
+            auto_max_attempts: 3,
             base_branch: None,
             revision: 0,
         };

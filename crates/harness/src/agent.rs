@@ -86,6 +86,9 @@ pub enum AgentError {
     ScriptExhausted,
     Tool(String),
     NoAdapter(InferenceRoute),
+    /// The run panicked mid-flight: the session is marked unknown and waits
+    /// for an operator decision; it is never replayed automatically.
+    Panicked(String),
 }
 
 impl fmt::Display for AgentError {
@@ -96,6 +99,9 @@ impl fmt::Display for AgentError {
             Self::ScriptExhausted => write!(f, "scripted model has no more responses"),
             Self::Tool(msg) => write!(f, "tool error: {msg}"),
             Self::NoAdapter(route) => write!(f, "no adapter for {route:?}"),
+            Self::Panicked(what) => {
+                write!(f, "run panicked ({what}); session marked unknown")
+            }
         }
     }
 }
@@ -499,500 +505,544 @@ impl AgentLoop {
             let _ = trace;
         }
 
-        let result: Result<Vec<Step>, AgentError> = (|| {
-            let mut messages = vec![
-                ModelMessage::System(system),
-                ModelMessage::User(goal.to_string()),
-            ];
-            let mut steps = Vec::new();
-            loop {
-                if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
-                    if sessions.is_stopped(id) {
-                        emit_trace(
-                            options.traces,
-                            &trace_id,
-                            &attempt_id,
-                            &agent_name,
-                            "run.stopped",
-                            "",
-                            None,
-                        );
-                        return Ok(steps);
-                    }
-                    if let Some(injection) = sessions
-                        .take_injection(id)
-                        .map_err(|e| AgentError::Tool(e.to_string()))?
-                    {
-                        emit_trace(
-                            options.traces,
-                            &trace_id,
-                            &attempt_id,
-                            &agent_name,
-                            "injection.delivered",
-                            &format!("{:?}", injection.kind),
-                            None,
-                        );
-                        sessions
-                            .append(id, "user", &injection.text)
-                            .map_err(|e| AgentError::Tool(e.to_string()))?;
-                        match injection.kind {
-                            InjectionKind::Stop => {
-                                sessions
-                                    .set_status(id, SessionStatus::Stopped)
-                                    .map_err(|e| AgentError::Tool(e.to_string()))?;
-                                return Ok(steps);
-                            }
-                            InjectionKind::Steer | InjectionKind::Queue => {
-                                messages.push(ModelMessage::User(injection.text));
-                            }
-                        }
-                    }
-                }
-
-                // Context pressure: when the estimated token count passes
-                // the budget, compact mechanically before the next inference.
-                // The system prompt and the recent window survive; the elided
-                // middle is summarized so constraints and open work survive.
-                if let Some(budget) = options.context_budget {
-                    let tokens: usize = messages
-                        .iter()
-                        .map(|message| match message {
-                            ModelMessage::System(text) | ModelMessage::User(text) => {
-                                crate::compaction::estimate_tokens(text)
-                            }
-                            ModelMessage::ToolResult { output, .. } => {
-                                crate::compaction::estimate_tokens(output)
-                            }
-                        })
-                        .sum();
-                    if tokens > budget {
-                        let compact_messages: Vec<crate::compaction::CompactMessage> = messages
-                            .iter()
-                            .filter(|message| !matches!(message, ModelMessage::System(_)))
-                            .map(|message| crate::compaction::CompactMessage {
-                                id: String::new(),
-                                role: match message {
-                                    ModelMessage::User(_) => "user".to_string(),
-                                    ModelMessage::ToolResult { .. } => "tool".to_string(),
-                                    ModelMessage::System(_) => "system".to_string(),
-                                },
-                                text: match message {
-                                    ModelMessage::System(text) | ModelMessage::User(text) => {
-                                        text.clone()
-                                    }
-                                    ModelMessage::ToolResult { output, .. } => output.clone(),
-                                },
-                                images: 0,
-                                thinking: None,
-                                // Keep the goal and the latest tool results.
-                                protected: matches!(message, ModelMessage::User(_)),
-                            })
-                            .collect();
-                        let result = crate::compaction::compact(
-                            &compact_messages,
-                            crate::compaction::Method::Soft,
-                            None,
-                        );
-                        let mut compacted = vec![messages[0].clone()];
-                        if let Some(summary) = &result.summary {
-                            compacted
-                                .push(ModelMessage::User(format!("[context summary] {summary}")));
-                        }
-                        for kept in &result.kept {
-                            if kept.role == "tool" {
-                                // Tool results lose their call ids in the
-                                // summary model; a compacted tool result is
-                                // delivered as user text so the next
-                                // inference sees the content.
-                                compacted.push(ModelMessage::User(format!(
-                                    "[tool result] {}",
-                                    kept.text
-                                )));
-                            } else {
-                                compacted.push(ModelMessage::User(kept.text.clone()));
-                            }
-                        }
-                        if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
-                            let _ = sessions.append(
-                                id,
-                                "system",
-                                &format!(
-                                    "context compacted: {} -> {} tokens",
-                                    result.before_tokens, result.after_tokens
-                                ),
+        let panic_session = (options.sessions, session_id.clone());
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let result: Result<Vec<Step>, AgentError> = (|| {
+                let mut messages = vec![
+                    ModelMessage::System(system),
+                    ModelMessage::User(goal.to_string()),
+                ];
+                let mut steps = Vec::new();
+                loop {
+                    if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
+                        if sessions.is_stopped(id) {
+                            emit_trace(
+                                options.traces,
+                                &trace_id,
+                                &attempt_id,
+                                &agent_name,
+                                "run.stopped",
+                                "",
+                                None,
                             );
-                        }
-                        emit_trace(
-                            options.traces,
-                            &trace_id,
-                            &attempt_id,
-                            &agent_name,
-                            "context.compacted",
-                            &format!("{} -> {} tokens", result.before_tokens, result.after_tokens),
-                            None,
-                        );
-                        messages = compacted;
-                    }
-                }
-
-                let response = adapter.infer(&messages)?;
-                match response {
-                    ModelResponse::Text(text) => {
-                        plugin_event(
-                            options.plugins,
-                            "model_response",
-                            serde_json::json!({"agent": agent_name, "text": text}),
-                            false,
-                        );
-                        plugin_event(
-                            options.plugins,
-                            "agent_end",
-                            serde_json::json!({"agent": agent_name, "session_id": session_id}),
-                            false,
-                        );
-                        plugin_event(
-                            options.plugins,
-                            "session_end",
-                            serde_json::json!({"agent": agent_name, "session_id": session_id}),
-                            false,
-                        );
-                        messages.push(ModelMessage::User(format!("final: {text}")));
-                        if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
-                            sessions
-                                .append(id, "assistant", &text)
-                                .map_err(|e| AgentError::Tool(e.to_string()))?;
-                        }
-                        emit_trace(
-                            options.traces,
-                            &trace_id,
-                            &attempt_id,
-                            &agent_name,
-                            "run.finished",
-                            "completed",
-                            None,
-                        );
-                        return Ok(steps);
-                    }
-                    ModelResponse::ToolCalls(calls) => {
-                        if calls.is_empty() {
                             return Ok(steps);
                         }
-                        // Multiple independent calls run in parallel when
-                        // none is Ask-gated (approvals are interactive and
-                        // serialize naturally). Results keep call order.
-                        // Without a permission store, tools are ungated and
-                        // parallel is safe.
-                        let parallel = calls.len() > 1
-                            && calls.iter().all(|call| {
-                                options.permissions.is_none()
-                                    || options.permissions.and_then(|store| {
-                                        store.get(&agent_name).ok().map(|set| {
-                                            set.evaluate(&call.name) != ToolPermission::Ask
-                                        })
-                                    }) == Some(true)
-                            });
-                        if parallel {
-                            let handles: Vec<_> = calls
-                                .iter()
-                                .cloned()
-                                .map(|call| {
-                                    // Threads get only Sync data: the registry
-                                    // is stateless and the context is rebuilt
-                                    // from the workspace root. Observability
-                                    // and effects stay in the parent, which
-                                    // records them after the join.
-                                    let registry = self.tools.clone();
-                                    let egress = egress.clone();
-                                    let root = ctx.root.clone();
-                                    let workspace = ctx.workspace.clone();
-                                    let card_id = ctx.card_id.clone();
-                                    let owner = ctx.owner.clone();
-                                    std::thread::spawn(move || -> Result<Step, AgentError> {
-                                        let thread_ctx = ToolContext {
-                                            root: root.clone(),
-                                            workspace: workspace.clone(),
-                                            card_id: card_id.clone(),
-                                            owner: owner.clone(),
-                                            services: ToolServices::default(),
-                                            board: None,
-                                            journal: None,
-                                        };
-                                        let result = registry
-                                            .call(&call.name, &call.arguments, &thread_ctx, &egress)
-                                            .map_err(|e| AgentError::Tool(e.to_string()))?;
-                                        Ok(Step {
-                                            tool: Some(call.name.clone()),
-                                            result,
-                                        })
-                                    })
-                                })
-                                .collect();
-                            for (call, handle) in calls.iter().zip(handles) {
-                                let step = handle.join().map_err(|_| {
-                                    AgentError::Tool("tool thread panicked".to_string())
-                                })??;
-                                messages.push(ModelMessage::ToolResult {
-                                    id: call.id.clone(),
-                                    output: step.result.output.clone(),
-                                });
-                                emit_trace(
-                                    options.traces,
-                                    &trace_id,
-                                    &attempt_id,
-                                    &agent_name,
-                                    "tool.completed",
-                                    &call.name,
-                                    None,
-                                );
-                                steps.push(step);
-                            }
-                            continue;
-                        }
-                        for call in calls {
-                            if let Some(agent) = options.agent {
-                                if !agent.tool_allow.is_empty()
-                                    && !agent.tool_allow.contains(&call.name)
-                                {
-                                    return Err(AgentError::Tool(format!(
-                                        "tool {} is not allowed for agent {}",
-                                        call.name, agent.name
-                                    )));
+                        if let Some(injection) = sessions
+                            .take_injection(id)
+                            .map_err(|e| AgentError::Tool(e.to_string()))?
+                        {
+                            emit_trace(
+                                options.traces,
+                                &trace_id,
+                                &attempt_id,
+                                &agent_name,
+                                "injection.delivered",
+                                &format!("{:?}", injection.kind),
+                                None,
+                            );
+                            sessions
+                                .append(id, "user", &injection.text)
+                                .map_err(|e| AgentError::Tool(e.to_string()))?;
+                            match injection.kind {
+                                InjectionKind::Stop => {
+                                    sessions
+                                        .set_status(id, SessionStatus::Stopped)
+                                        .map_err(|e| AgentError::Tool(e.to_string()))?;
+                                    return Ok(steps);
+                                }
+                                InjectionKind::Steer | InjectionKind::Queue => {
+                                    messages.push(ModelMessage::User(injection.text));
                                 }
                             }
-                            if let Some(reason) = plugin_event(
-                                options.plugins,
-                                "tool_call",
-                                serde_json::json!({
-                                    "tool": call.name, "arguments": call.arguments,
-                                    "agent": agent_name, "card_id": ctx.card_id
-                                }),
-                                true,
-                            ) {
-                                let result = ToolResult {
-                                    output: format!(
-                                        "tool {} blocked by plugin: {reason}",
-                                        call.name
+                        }
+                    }
+
+                    // Context pressure: when the estimated token count passes
+                    // the budget, compact mechanically before the next inference.
+                    // The system prompt and the recent window survive; the elided
+                    // middle is summarized so constraints and open work survive.
+                    if let Some(budget) = options.context_budget {
+                        let tokens: usize = messages
+                            .iter()
+                            .map(|message| match message {
+                                ModelMessage::System(text) | ModelMessage::User(text) => {
+                                    crate::compaction::estimate_tokens(text)
+                                }
+                                ModelMessage::ToolResult { output, .. } => {
+                                    crate::compaction::estimate_tokens(output)
+                                }
+                            })
+                            .sum();
+                        if tokens > budget {
+                            let compact_messages: Vec<crate::compaction::CompactMessage> = messages
+                                .iter()
+                                .filter(|message| !matches!(message, ModelMessage::System(_)))
+                                .map(|message| crate::compaction::CompactMessage {
+                                    id: String::new(),
+                                    role: match message {
+                                        ModelMessage::User(_) => "user".to_string(),
+                                        ModelMessage::ToolResult { .. } => "tool".to_string(),
+                                        ModelMessage::System(_) => "system".to_string(),
+                                    },
+                                    text: match message {
+                                        ModelMessage::System(text) | ModelMessage::User(text) => {
+                                            text.clone()
+                                        }
+                                        ModelMessage::ToolResult { output, .. } => output.clone(),
+                                    },
+                                    images: 0,
+                                    thinking: None,
+                                    // Keep the goal and the latest tool results.
+                                    protected: matches!(message, ModelMessage::User(_)),
+                                })
+                                .collect();
+                            let result = crate::compaction::compact(
+                                &compact_messages,
+                                crate::compaction::Method::Soft,
+                                None,
+                            );
+                            let mut compacted = vec![messages[0].clone()];
+                            if let Some(summary) = &result.summary {
+                                compacted.push(ModelMessage::User(format!(
+                                    "[context summary] {summary}"
+                                )));
+                            }
+                            for kept in &result.kept {
+                                if kept.role == "tool" {
+                                    // Tool results lose their call ids in the
+                                    // summary model; a compacted tool result is
+                                    // delivered as user text so the next
+                                    // inference sees the content.
+                                    compacted.push(ModelMessage::User(format!(
+                                        "[tool result] {}",
+                                        kept.text
+                                    )));
+                                } else {
+                                    compacted.push(ModelMessage::User(kept.text.clone()));
+                                }
+                            }
+                            if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
+                                let _ = sessions.append(
+                                    id,
+                                    "system",
+                                    &format!(
+                                        "context compacted: {} -> {} tokens",
+                                        result.before_tokens, result.after_tokens
                                     ),
-                                    log_handle: None,
-                                    revision: None,
-                                };
-                                messages.push(ModelMessage::ToolResult {
-                                    id: call.id,
-                                    output: result.output.clone(),
+                                );
+                            }
+                            emit_trace(
+                                options.traces,
+                                &trace_id,
+                                &attempt_id,
+                                &agent_name,
+                                "context.compacted",
+                                &format!(
+                                    "{} -> {} tokens",
+                                    result.before_tokens, result.after_tokens
+                                ),
+                                None,
+                            );
+                            messages = compacted;
+                        }
+                    }
+
+                    let response = adapter.infer(&messages)?;
+                    match response {
+                        ModelResponse::Text(text) => {
+                            plugin_event(
+                                options.plugins,
+                                "model_response",
+                                serde_json::json!({"agent": agent_name, "text": text}),
+                                false,
+                            );
+                            plugin_event(
+                                options.plugins,
+                                "agent_end",
+                                serde_json::json!({"agent": agent_name, "session_id": session_id}),
+                                false,
+                            );
+                            plugin_event(
+                                options.plugins,
+                                "session_end",
+                                serde_json::json!({"agent": agent_name, "session_id": session_id}),
+                                false,
+                            );
+                            messages.push(ModelMessage::User(format!("final: {text}")));
+                            if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
+                                sessions
+                                    .append(id, "assistant", &text)
+                                    .map_err(|e| AgentError::Tool(e.to_string()))?;
+                            }
+                            emit_trace(
+                                options.traces,
+                                &trace_id,
+                                &attempt_id,
+                                &agent_name,
+                                "run.finished",
+                                "completed",
+                                None,
+                            );
+                            return Ok(steps);
+                        }
+                        ModelResponse::ToolCalls(calls) => {
+                            if calls.is_empty() {
+                                return Ok(steps);
+                            }
+                            // Multiple independent calls run in parallel when
+                            // none is Ask-gated (approvals are interactive and
+                            // serialize naturally). Results keep call order.
+                            // Without a permission store, tools are ungated and
+                            // parallel is safe.
+                            let parallel = calls.len() > 1
+                                && calls.iter().all(|call| {
+                                    options.permissions.is_none()
+                                        || options.permissions.and_then(|store| {
+                                            store.get(&agent_name).ok().map(|set| {
+                                                set.evaluate(&call.name) != ToolPermission::Ask
+                                            })
+                                        }) == Some(true)
                                 });
-                                steps.push(Step {
-                                    tool: Some(call.name),
-                                    result,
-                                });
+                            if parallel {
+                                let handles: Vec<_> = calls
+                                    .iter()
+                                    .cloned()
+                                    .map(|call| {
+                                        // Threads get only Sync data: the registry
+                                        // is stateless and the context is rebuilt
+                                        // from the workspace root. Observability
+                                        // and effects stay in the parent, which
+                                        // records them after the join.
+                                        let registry = self.tools.clone();
+                                        let egress = egress.clone();
+                                        let root = ctx.root.clone();
+                                        let workspace = ctx.workspace.clone();
+                                        let card_id = ctx.card_id.clone();
+                                        let owner = ctx.owner.clone();
+                                        std::thread::spawn(move || -> Result<Step, AgentError> {
+                                            let thread_ctx = ToolContext {
+                                                root: root.clone(),
+                                                workspace: workspace.clone(),
+                                                card_id: card_id.clone(),
+                                                owner: owner.clone(),
+                                                services: ToolServices::default(),
+                                                board: None,
+                                                journal: None,
+                                            };
+                                            let result = registry
+                                                .call(
+                                                    &call.name,
+                                                    &call.arguments,
+                                                    &thread_ctx,
+                                                    &egress,
+                                                )
+                                                .map_err(|e| AgentError::Tool(e.to_string()))?;
+                                            Ok(Step {
+                                                tool: Some(call.name.clone()),
+                                                result,
+                                            })
+                                        })
+                                    })
+                                    .collect();
+                                for (call, handle) in calls.iter().zip(handles) {
+                                    let step = handle.join().map_err(|_| {
+                                        AgentError::Tool("tool thread panicked".to_string())
+                                    })??;
+                                    messages.push(ModelMessage::ToolResult {
+                                        id: call.id.clone(),
+                                        output: step.result.output.clone(),
+                                    });
+                                    emit_trace(
+                                        options.traces,
+                                        &trace_id,
+                                        &attempt_id,
+                                        &agent_name,
+                                        "tool.completed",
+                                        &call.name,
+                                        None,
+                                    );
+                                    steps.push(step);
+                                }
                                 continue;
                             }
-                            let arguments_hash =
-                                crate::types::revision_of(call.arguments.to_string().as_bytes());
-                            if let Some(store) = options.permissions {
-                                let rule = store.get(&agent_name).ok();
-                                let decision = rule
-                                    .as_ref()
-                                    .map(|set| set.evaluate(&call.name))
-                                    .unwrap_or(ToolPermission::Deny);
-                                match decision {
-                                    ToolPermission::Deny => {
+                            for call in calls {
+                                if let Some(agent) = options.agent {
+                                    if !agent.tool_allow.is_empty()
+                                        && !agent.tool_allow.contains(&call.name)
+                                    {
                                         return Err(AgentError::Tool(format!(
-                                            "tool {} is denied for agent {}",
-                                            call.name, agent_name
-                                        )))
+                                            "tool {} is not allowed for agent {}",
+                                            call.name, agent.name
+                                        )));
                                     }
-                                    ToolPermission::Ask => {
-                                        match store.decision(
-                                            &agent_name,
-                                            &call.name,
-                                            &arguments_hash,
-                                        ) {
-                                            Ok(Some(true)) => {}
-                                            Ok(Some(false)) => {
-                                                return Err(AgentError::Tool(format!(
-                                                    "tool {} was denied by the operator",
-                                                    call.name
-                                                )))
-                                            }
-                                            _ => {
-                                                let _ = store.request(
-                                                    &agent_name,
-                                                    &call.name,
-                                                    &arguments_hash,
-                                                );
-                                                emit_trace(
-                                                    options.traces,
-                                                    &trace_id,
-                                                    &attempt_id,
-                                                    &agent_name,
-                                                    "tool.awaiting_approval",
-                                                    &call.name,
-                                                    None,
-                                                );
-                                                // Wait a bounded window for the
-                                                // operator to decide before
-                                                // deferring: an interactive
-                                                // operator usually answers in
-                                                // seconds, and proceeding in-run
-                                                // keeps the loop coherent.
-                                                let wait = options
-                                                    .approval_wait
-                                                    .unwrap_or(std::time::Duration::from_secs(45));
-                                                let decided = store
-                                                    .wait_for_decision(
+                                }
+                                if let Some(reason) = plugin_event(
+                                    options.plugins,
+                                    "tool_call",
+                                    serde_json::json!({
+                                        "tool": call.name, "arguments": call.arguments,
+                                        "agent": agent_name, "card_id": ctx.card_id
+                                    }),
+                                    true,
+                                ) {
+                                    let result = ToolResult {
+                                        output: format!(
+                                            "tool {} blocked by plugin: {reason}",
+                                            call.name
+                                        ),
+                                        log_handle: None,
+                                        revision: None,
+                                    };
+                                    messages.push(ModelMessage::ToolResult {
+                                        id: call.id,
+                                        output: result.output.clone(),
+                                    });
+                                    steps.push(Step {
+                                        tool: Some(call.name),
+                                        result,
+                                    });
+                                    continue;
+                                }
+                                let arguments_hash = crate::types::revision_of(
+                                    call.arguments.to_string().as_bytes(),
+                                );
+                                if let Some(store) = options.permissions {
+                                    let rule = store.get(&agent_name).ok();
+                                    let decision = rule
+                                        .as_ref()
+                                        .map(|set| set.evaluate(&call.name))
+                                        .unwrap_or(ToolPermission::Deny);
+                                    match decision {
+                                        ToolPermission::Deny => {
+                                            return Err(AgentError::Tool(format!(
+                                                "tool {} is denied for agent {}",
+                                                call.name, agent_name
+                                            )))
+                                        }
+                                        ToolPermission::Ask => {
+                                            match store.decision(
+                                                &agent_name,
+                                                &call.name,
+                                                &arguments_hash,
+                                            ) {
+                                                Ok(Some(true)) => {}
+                                                Ok(Some(false)) => {
+                                                    return Err(AgentError::Tool(format!(
+                                                        "tool {} was denied by the operator",
+                                                        call.name
+                                                    )))
+                                                }
+                                                _ => {
+                                                    let _ = store.request(
                                                         &agent_name,
                                                         &call.name,
                                                         &arguments_hash,
-                                                        std::time::Instant::now() + wait,
-                                                    )
-                                                    .unwrap_or(None);
-                                                match decided {
-                                                    Some(true) => {
-                                                        emit_trace(
-                                                            options.traces,
-                                                            &trace_id,
-                                                            &attempt_id,
+                                                    );
+                                                    emit_trace(
+                                                        options.traces,
+                                                        &trace_id,
+                                                        &attempt_id,
+                                                        &agent_name,
+                                                        "tool.awaiting_approval",
+                                                        &call.name,
+                                                        None,
+                                                    );
+                                                    // Wait a bounded window for the
+                                                    // operator to decide before
+                                                    // deferring: an interactive
+                                                    // operator usually answers in
+                                                    // seconds, and proceeding in-run
+                                                    // keeps the loop coherent.
+                                                    let wait = options.approval_wait.unwrap_or(
+                                                        std::time::Duration::from_secs(45),
+                                                    );
+                                                    let decided = store
+                                                        .wait_for_decision(
                                                             &agent_name,
-                                                            "tool.approved_in_run",
                                                             &call.name,
-                                                            None,
-                                                        );
-                                                        // Fall through to execution.
-                                                    }
-                                                    Some(false) => {
-                                                        return Err(AgentError::Tool(format!(
+                                                            &arguments_hash,
+                                                            std::time::Instant::now() + wait,
+                                                        )
+                                                        .unwrap_or(None);
+                                                    match decided {
+                                                        Some(true) => {
+                                                            emit_trace(
+                                                                options.traces,
+                                                                &trace_id,
+                                                                &attempt_id,
+                                                                &agent_name,
+                                                                "tool.approved_in_run",
+                                                                &call.name,
+                                                                None,
+                                                            );
+                                                            // Fall through to execution.
+                                                        }
+                                                        Some(false) => {
+                                                            return Err(AgentError::Tool(format!(
                                                             "tool {} was denied by the operator",
                                                             call.name
                                                         )));
-                                                    }
-                                                    None => {
-                                                        let result = ToolResult {
-                                                            output: format!(
+                                                        }
+                                                        None => {
+                                                            let result = ToolResult {
+                                                                output: format!(
                                                                 "tool {} awaits operator approval",
                                                                 call.name
                                                             ),
-                                                            log_handle: None,
-                                                            revision: None,
-                                                        };
-                                                        messages.push(ModelMessage::ToolResult {
-                                                            id: call.id,
-                                                            output: result.output.clone(),
-                                                        });
-                                                        steps.push(Step {
-                                                            tool: Some(call.name),
-                                                            result,
-                                                        });
-                                                        continue;
+                                                                log_handle: None,
+                                                                revision: None,
+                                                            };
+                                                            messages.push(
+                                                                ModelMessage::ToolResult {
+                                                                    id: call.id,
+                                                                    output: result.output.clone(),
+                                                                },
+                                                            );
+                                                            steps.push(Step {
+                                                                tool: Some(call.name),
+                                                                result,
+                                                            });
+                                                            continue;
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
+                                        ToolPermission::Allow => {}
                                     }
-                                    ToolPermission::Allow => {}
                                 }
-                            }
-                            emit_trace(
-                                options.traces,
-                                &trace_id,
-                                &attempt_id,
-                                &agent_name,
-                                "tool.called",
-                                &call.name,
-                                None,
-                            );
-                            if let (Some(lifecycle), Some(run_id)) =
-                                (options.lifecycle, options.run_id)
-                            {
-                                let _ = lifecycle.heartbeat(
-                                    run_id,
-                                    &format!("before {}", call.name),
-                                    None,
-                                );
-                            }
-                            let key = effect_key(&[
-                                session_id.as_deref().unwrap_or("ephemeral"),
-                                &attempt_id,
-                                &call.name,
-                                &call.arguments.to_string(),
-                            ]);
-                            let previously_done = match options.effects {
-                                Some(ledger) => match ledger.begin(&key, &attempt_id) {
-                                    Ok(record) if record.status != EffectStatus::Pending => {
-                                        Some(record.status)
-                                    }
-                                    Ok(_) => None,
-                                    Err(err) => return Err(AgentError::Tool(err)),
-                                },
-                                None => None,
-                            };
-                            let result = if let Some(status) = previously_done {
                                 emit_trace(
                                     options.traces,
                                     &trace_id,
                                     &attempt_id,
                                     &agent_name,
-                                    "effect.skipped",
-                                    &format!("{status:?}"),
+                                    "tool.called",
+                                    &call.name,
                                     None,
                                 );
-                                ToolResult {
-                                    output: format!("effect already {status:?}; not replayed"),
-                                    log_handle: None,
-                                    revision: None,
+                                if let (Some(lifecycle), Some(run_id)) =
+                                    (options.lifecycle, options.run_id)
+                                {
+                                    let _ = lifecycle.heartbeat(
+                                        run_id,
+                                        &format!("before {}", call.name),
+                                        None,
+                                    );
                                 }
-                            } else {
-                                let executed = self
-                                    .tools
-                                    .call(&call.name, &call.arguments, ctx, &egress)
-                                    .map_err(|e| AgentError::Tool(e.to_string()))?;
-                                if let Some(ledger) = options.effects {
-                                    let reference = executed
-                                        .revision
-                                        .clone()
-                                        .or_else(|| executed.log_handle.clone())
-                                        .unwrap_or_else(|| {
-                                            crate::types::revision_of(executed.output.as_bytes())
-                                        });
-                                    let _ = ledger.complete(&key, &reference);
+                                let key = effect_key(&[
+                                    session_id.as_deref().unwrap_or("ephemeral"),
+                                    &attempt_id,
+                                    &call.name,
+                                    &call.arguments.to_string(),
+                                ]);
+                                let previously_done = match options.effects {
+                                    Some(ledger) => match ledger.begin(&key, &attempt_id) {
+                                        Ok(record) if record.status != EffectStatus::Pending => {
+                                            Some(record.status)
+                                        }
+                                        Ok(_) => None,
+                                        Err(err) => return Err(AgentError::Tool(err)),
+                                    },
+                                    None => None,
+                                };
+                                let result = if let Some(status) = previously_done {
+                                    emit_trace(
+                                        options.traces,
+                                        &trace_id,
+                                        &attempt_id,
+                                        &agent_name,
+                                        "effect.skipped",
+                                        &format!("{status:?}"),
+                                        None,
+                                    );
+                                    ToolResult {
+                                        output: format!("effect already {status:?}; not replayed"),
+                                        log_handle: None,
+                                        revision: None,
+                                    }
+                                } else {
+                                    let executed = self
+                                        .tools
+                                        .call(&call.name, &call.arguments, ctx, &egress)
+                                        .map_err(|e| AgentError::Tool(e.to_string()))?;
+                                    if let Some(ledger) = options.effects {
+                                        let reference = executed
+                                            .revision
+                                            .clone()
+                                            .or_else(|| executed.log_handle.clone())
+                                            .unwrap_or_else(|| {
+                                                crate::types::revision_of(
+                                                    executed.output.as_bytes(),
+                                                )
+                                            });
+                                        let _ = ledger.complete(&key, &reference);
+                                    }
+                                    executed
+                                };
+                                plugin_event(
+                                    options.plugins,
+                                    "tool_result",
+                                    serde_json::json!({
+                                        "tool": call.name, "output": result.output,
+                                        "agent": agent_name
+                                    }),
+                                    false,
+                                );
+                                messages.push(ModelMessage::ToolResult {
+                                    id: call.id,
+                                    output: result.output.clone(),
+                                });
+                                if let (Some(sessions), Some(id)) = (options.sessions, &session_id)
+                                {
+                                    sessions
+                                        .append(id, "tool", &result.output)
+                                        .map_err(|e| AgentError::Tool(e.to_string()))?;
                                 }
-                                executed
-                            };
-                            plugin_event(
-                                options.plugins,
-                                "tool_result",
-                                serde_json::json!({
-                                    "tool": call.name, "output": result.output,
-                                    "agent": agent_name
-                                }),
-                                false,
-                            );
-                            messages.push(ModelMessage::ToolResult {
-                                id: call.id,
-                                output: result.output.clone(),
-                            });
-                            if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
-                                sessions
-                                    .append(id, "tool", &result.output)
-                                    .map_err(|e| AgentError::Tool(e.to_string()))?;
+                                emit_trace(
+                                    options.traces,
+                                    &trace_id,
+                                    &attempt_id,
+                                    &agent_name,
+                                    "tool.result",
+                                    &format!("{} bytes", result.output.len()),
+                                    result.revision.clone(),
+                                );
+                                steps.push(Step {
+                                    tool: Some(call.name),
+                                    result,
+                                });
                             }
-                            emit_trace(
-                                options.traces,
-                                &trace_id,
-                                &attempt_id,
-                                &agent_name,
-                                "tool.result",
-                                &format!("{} bytes", result.output.len()),
-                                result.revision.clone(),
-                            );
-                            steps.push(Step {
-                                tool: Some(call.name),
-                                result,
-                            });
                         }
                     }
                 }
+            })();
+            result
+        })) {
+            Ok(result) => result,
+            Err(panic) => {
+                if let (Some(sessions), Some(id)) = panic_session {
+                    let _ = sessions.set_status(&id, SessionStatus::Unknown);
+                }
+                emit_trace(
+                    options.traces,
+                    &trace_id,
+                    &attempt_id,
+                    &agent_name,
+                    "run.panicked",
+                    &panic
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .unwrap_or_else(|| "panic".to_string()),
+                    None,
+                );
+                Err(AgentError::Panicked(
+                    panic
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .unwrap_or_else(|| "panic".to_string()),
+                ))
             }
-        })();
+        };
 
         if result.is_ok() {
             let sample = adapter.sample();
@@ -1037,7 +1087,12 @@ impl AgentLoop {
             let _ = store.finish(&trace.id, outcome);
         }
         if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
-            let status = if result.is_ok() {
+            let panicked = matches!(result, Err(AgentError::Panicked(_)));
+            let status = if panicked {
+                // A panicking run is reconciled by an operator, not replayed:
+                // unknown beats the generic failed marking.
+                SessionStatus::Unknown
+            } else if result.is_ok() {
                 SessionStatus::Completed
             } else {
                 SessionStatus::Failed

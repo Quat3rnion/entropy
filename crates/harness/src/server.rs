@@ -2271,6 +2271,8 @@ impl Api {
                     }),
                     credential_scope: payload["credential_scope"].as_str().map(str::to_string),
                     worktree: payload["worktree"].as_bool().unwrap_or(false),
+                    auto_run: payload["auto_run"].as_bool().unwrap_or(false),
+                    auto_max_attempts: payload["auto_max_attempts"].as_u64().unwrap_or(3) as u32,
                     base_branch: payload["base_branch"].as_str().map(str::to_string),
                     revision: 0,
                 };
@@ -2561,6 +2563,10 @@ impl Api {
                 // Drain queued provider work as capacity frees up.
                 if let Err(err) = self.controller.drain_provider_queues() {
                     eprintln!("queue drain failed: {err}");
+                }
+                // Automatic card runs opted in by execution overrides.
+                if let Err(err) = self.controller.auto_sweep() {
+                    eprintln!("auto sweep failed: {err}");
                 }
                 // Daily retention sweep: keep 30 days of operational history.
                 let _ = self.controller.prune_history(30);

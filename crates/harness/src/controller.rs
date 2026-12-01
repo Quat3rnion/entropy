@@ -7,6 +7,7 @@
 use crate::agents::AgentRegistry;
 use crate::auth::AuthStore;
 use crate::board::Board;
+use crate::board::CardStatus;
 use crate::boards::BoardRegistry;
 use crate::budget::{Budget, BudgetLedger};
 use crate::chat_attachments::AttachmentStore;
@@ -374,6 +375,40 @@ impl Controller {
             });
         }
         Ok(outcome)
+    }
+
+    /// Automatic sweep: run every Ready card whose execution override opts
+    /// into auto_run, bounded by dispatch capacity. Called from the server
+    /// sweep; each card goes through the same run_card verification and
+    /// landing path a worker would.
+    pub fn auto_sweep(&self) -> Result<Vec<crate::card_run::CardRunOutcome>, String> {
+        let mut outcomes = Vec::new();
+        for project in self.board.projects().map_err(|e| e.to_string())? {
+            let cards = self.board.cards(&project.id).map_err(|e| e.to_string())?;
+            for card in cards.iter().filter(|card| card.status == CardStatus::Ready) {
+                let wants = self
+                    .overrides
+                    .get(&card.id)
+                    .ok()
+                    .flatten()
+                    .map(|override_| override_.auto_run)
+                    .unwrap_or(false);
+                if !wants {
+                    continue;
+                }
+                let max_attempts = self
+                    .overrides
+                    .get(&card.id)
+                    .ok()
+                    .flatten()
+                    .map(|override_| override_.auto_max_attempts)
+                    .filter(|bound| *bound > 0)
+                    .unwrap_or(3);
+                let outcome = self.auto_run_card(&card.id, max_attempts)?;
+                outcomes.push(outcome);
+            }
+        }
+        Ok(outcomes)
     }
 
     /// Drain provider queues FIFO: for each provider with queued work, pop
