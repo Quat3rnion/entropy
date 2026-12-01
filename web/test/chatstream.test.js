@@ -1,0 +1,68 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, thinkLabel, argSummary, argsJson, atBottom, answerText, isErrorOutput, approvalPath} from '../src/lib/chatstream.js';
+
+const collect = () => { const out = []; return {out, p: sseParser((n, d) => out.push([n, d]))}; };
+
+test('sseParser: events split across chunks, CRLF, comments and multi-line data', () => {
+  const {out, p} = collect();
+  p.push('event: thin'); p.push('king\ndata: "Th"\n\n'); p.push('event: delta\r\ndata: "4"\r'); p.push('\n\r\n: keep-alive\n\n');
+  p.push('event: done\ndata: {"text":"4",\ndata: "model":"m"}\n\n');
+  assert.deepEqual(out, [['thinking', 'Th'], ['delta', '4'], ['done', {text: '4', model: 'm'}]]);
+});
+
+test('sseParser: raw text that is not JSON stays text; end() flushes the last event', () => {
+  const {out, p} = collect(); p.push('event: error\ndata: plain words'); p.end();
+  assert.deepEqual(out, [['error', 'plain words']]);
+});
+
+test('applyEvent: thinking then delta closes the thinking block and records its duration', () => {
+  const t = streamTurn('q', 'now', 'a');
+  applyEvent(t, 'thinking', 'The', 1000); applyEvent(t, 'thinking', ' user', 1500); applyEvent(t, 'delta', 'Hel', 5200); applyEvent(t, 'delta', 'lo', 5300);
+  assert.equal(t.parts.length, 2); assert.equal(t.parts[0].text, 'The user'); assert.equal(t.parts[0].endedAt, 5200); assert.equal(thinkLabel(t.parts[0]), 'Thought for 4s');
+  assert.equal(answerText(t), 'Hello'); assert.equal(t.streaming, true);
+});
+
+test('applyEvent: tool call and result pair by id, in order with the text; error output is marked', () => {
+  const t = streamTurn('q', 'now', 'a');
+  applyEvent(t, 'delta', 'Let me look.'); applyEvent(t, 'tool_call', {id: 'c1', name: 'read', arguments: {path: 'a.rs'}}); applyEvent(t, 'tool_call', {id: 'c2', name: 'grep', arguments: {q: 'x'}});
+  assert.deepEqual(t.parts.map(p => p.state ?? p.kind), ['text', 'pending', 'pending']);
+  applyEvent(t, 'tool_result', {id: 'c2', name: 'grep', output: 'error: bad pattern', truncated: false}); applyEvent(t, 'tool_result', {id: 'c1', name: 'read', output: 'fn main', truncated: true});
+  assert.equal(t.parts[1].state, 'done'); assert.equal(t.parts[1].truncated, true); assert.equal(t.parts[2].state, 'error');
+});
+
+test('finishTurn: done text replaces the text after the last tool round and keeps earlier text; thinking from done is added when none streamed', () => {
+  const t = streamTurn('q', 'now', 'a');
+  applyEvent(t, 'delta', 'Looking.'); applyEvent(t, 'tool_call', {id: 'c1', name: 'board_inspect', arguments: {}}); applyEvent(t, 'tool_result', {id: 'c1', name: 'board_inspect', output: '5 cards'});
+  applyEvent(t, 'delta', 'There are 5'); applyEvent(t, 'done', {text: 'There are 5 cards.', model: 'H:m', thinking: 'counted', tool_calls: ['board_inspect'], actions: [], commands: [], skills: []});
+  assert.deepEqual(t.parts.map(p => p.kind), ['thinking', 'text', 'tool', 'text']); assert.equal(t.parts[3].text, 'There are 5 cards.'); assert.equal(t.parts[0].text, 'counted'); assert.equal(thinkLabel(t.parts[0]), 'Thought');
+  assert.equal(t.model, 'H:m'); assert.equal(t.streaming, false); assert.equal(t.done, true);
+});
+
+test('finishTurn: a model error adds no answer text; a slash command done-only answer gets its text', () => {
+  const t = streamTurn('hi', 'now', 'a'); finishTurn(t, {text: 'Model busy: x', error: 'x', actions: []});
+  assert.equal(t.parts.length, 0); assert.equal(t.modelError, 'x');
+  const s = streamTurn('/goal x', 'now', 'b'); finishTurn(s, {text: 'Goal update requested: x', commands: ['/goal'], actions: [{type: 'set_goal', data: 'x'}]});
+  assert.equal(answerText(s), 'Goal update requested: x'); assert.deepEqual(s.commands, ['/goal']);
+});
+
+test('stopTurn and an early end: pending calls are stopped, undecided approvals are marked as passed over', () => {
+  const t = streamTurn('q', 'now', 'a'); applyEvent(t, 'thinking', 'hm', 10); applyEvent(t, 'tool_call', {id: 'c', name: 'bash', arguments: {}}, 20);
+  applyEvent(t, 'approval', {id: 'c2', name: 'bash', request_id: 'ap-1', arguments: {cmd: 'ls'}}, 30); stopTurn(t, 40);
+  assert.equal(t.stopped, true); assert.equal(t.streaming, false); assert.equal(t.parts[1].state, 'stopped'); assert.equal(t.parts[2].orphan, true); assert.equal(t.parts[2].requestId, 'ap-1');
+  const e = streamTurn('q', 'now', 'b'); applyEvent(e, 'tool_call', {id: 'c', name: 'x'}); applyEvent(e, 'error', 'provider failed');
+  assert.equal(e.streamError, 'provider failed'); assert.equal(e.parts[0].state, 'no_result');
+});
+
+test('thinkLabel while thinking, and under a second', () => {
+  assert.equal(thinkLabel({startedAt: 1, endedAt: null}), 'Thinking'); assert.equal(thinkLabel({startedAt: 1, endedAt: 400}), 'Thought for less than a second');
+});
+
+test('argSummary, argsJson, isErrorOutput, atBottom, approvalPath', () => {
+  assert.equal(argSummary({path: 'src/a.rs', limit: 20}), 'path: src/a.rs, limit: 20'); assert.equal(argSummary({}), ''); assert.equal(argSummary(null), '');
+  assert.equal(argSummary({q: 'x'.repeat(200)}, 20), 'q: xxxxxxxxxxxxxx...'); assert.equal(argSummary({q: 'a\n  b'}), 'q: a b');
+  assert.equal(argsJson({a: 1}), '{\n  "a": 1\n}');
+  assert.equal(isErrorOutput('  Error: nope'), true); assert.equal(isErrorOutput('ok'), false);
+  assert.equal(atBottom({scrollHeight: 1000, scrollTop: 690, clientHeight: 300}), true); assert.equal(atBottom({scrollHeight: 1000, scrollTop: 500, clientHeight: 300}), false);
+  assert.equal(approvalPath('ap 1', 'approve'), '/permissions/approvals/ap%201/approve'); assert.equal(approvalPath('ap', 'other'), '/permissions/approvals/ap/deny');
+});

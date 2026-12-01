@@ -1,14 +1,33 @@
 <script>
   // Renders agent-written Markdown safely (see lib/markdown.js). Secrets are redacted first. If rendering fails, or Source is chosen,
   // the original text is shown as plain text, so nothing is lost.
+  // copy (M7.26): each code block gets a header with its language and a Copy button. The button is made with DOM calls after the
+  // sanitised HTML is in place, so the sanitiser never has to allow buttons; it copies the text of that block's <code>.
   import {renderMarkdown} from '../lib/markdown.js';
   import {redactText} from '../lib/format.js';
-  let {text = '', redact = true, toggle = false, source = undefined, compact = false, label = 'Text', start = 'rendered'} = $props();
-  let view = $state(start);
+  let {text = '', redact = true, toggle = false, source = undefined, compact = false, label = 'Text', start = 'rendered', copy = false} = $props();
+  let view = $state(start), mdEl = $state();
   const shown = $derived(redact ? redactText(text) : String(text ?? ''));
   const showSource = $derived(source ?? view === 'source');
   const r = $derived(showSource ? null : renderMarkdown(shown));
   const uid = Math.random().toString(36).slice(2, 7);
+
+  $effect(() => {
+    if (!copy || !mdEl || !r?.ok) return; r.html;
+    for (const fig of mdEl.querySelectorAll('figure.md-code')) {
+      if (fig.querySelector(':scope > .md-code-bar')) continue;
+      const cap = fig.querySelector(':scope > figcaption'), bar = document.createElement('div'), name = document.createElement('span'), btn = document.createElement('button');
+      bar.className = 'md-code-bar'; name.className = 'md-code-lang'; name.textContent = cap?.textContent || 'code';
+      btn.type = 'button'; btn.className = 'md-copy'; btn.textContent = 'Copy'; btn.setAttribute('aria-label', `Copy ${name.textContent} code`);
+      bar.append(name, btn); cap?.remove(); fig.prepend(bar);
+    }
+  });
+  async function onclick(e) {
+    const btn = e.target.closest?.('button.md-copy'); if (!btn || !mdEl?.contains(btn)) return;
+    const code = btn.closest('figure.md-code')?.querySelector('pre code')?.textContent ?? '';
+    try { await navigator.clipboard.writeText(code); btn.textContent = 'Copied'; } catch { btn.textContent = 'Copy failed'; }
+    setTimeout(() => { if (btn.isConnected) btn.textContent = 'Copy'; }, 1600);
+  }
 </script>
 
 <div class="md-wrap" class:compact>
@@ -22,8 +41,10 @@
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <pre class="md-plain" tabindex="0" aria-label="{label}, Markdown source">{shown}</pre>
   {:else if r.ok}
-    <!-- The HTML comes from lib/markdown.js: raw HTML is escaped, links are checked and DOMPurify cleans it. -->
-    <div class="md" data-rendered="true">{@html r.html}</div>
+    <!-- The HTML comes from lib/markdown.js: raw HTML is escaped, links are checked and DOMPurify cleans it. The click handler only
+         serves the Copy buttons that the effect above adds; they are real buttons, so the keyboard reaches them. -->
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+    <div class="md" data-rendered="true" bind:this={mdEl} onclick={copy ? onclick : undefined}>{@html r.html}</div>
   {:else}
     <p class="note warn" role="status" id="mdw-{uid}">Could not render this as Markdown ({r.error}). The original text is shown as plain text.</p>
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->

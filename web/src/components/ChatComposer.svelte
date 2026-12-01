@@ -14,7 +14,7 @@
   import {MAX_LABEL, fileProblem, officeKind, imageFileName, isImage, tokenFor, chipsInText, removeToken, insertToken, serializeInput, isSendKey, pickerStep, pickerAccept, pushHistory, historyKey, recall, joinAbs, isAbs, cardRef} from '../lib/attachments.js';
 
   let {text = $bindable(''), sid = '', project = '', commands = null, skills = null, tools = null, sending = false, usage = null, usageErr = '', usageScope = 'all',
-    onsend, onslash, onstart, cmdErr = '', cmdLoading = false, skillErr = '', toolErr = '', catalogLine = ''} = $props();
+    onsend, onslash, onstart, cmdErr = '', cmdLoading = false, skillErr = '', toolErr = '', catalogLine = '', streaming = false, onstop} = $props();
 
   let caret = $state(0), dismissed = $state(false), active = $state(0), area = $state(), fileInput = $state();
   let chips = $state([]), undo = $state(null), records = $state(null), recErr = $state(''), uploading = $state([]), uploadErr = $state(''), dragOver = $state(false);
@@ -197,7 +197,9 @@
       {/if}
       <input type="file" multiple hidden bind:this={fileInput} onchange={picked} aria-label="Choose files to attach" data-file-input>
     </div>
-    <button class="btn primary small" disabled={sending || !text.trim()}>{sending ? 'Sending...' : 'Send'}</button>
+    <!-- While an answer streams, Stop replaces Send (M7.26). Focus stays in the text area, so the next message can be written meanwhile. -->
+    {#if streaming}<button type="button" class="btn small danger" data-stop onclick={() => { onstop?.(); area?.focus(); }}>Stop</button>
+    {:else}<button class="btn primary small" disabled={sending || !text.trim()}>{sending ? 'Sending...' : 'Send'}</button>{/if}
     <span class="c-keys"><InfoNote topic="composer keys">Enter sends. Shift+Enter adds a line. Up and Down recall earlier messages.</InfoNote></span>
   </div>
   <p class="hint xs c-limit" data-limit>Files up to {MAX_LABEL}. Attached file content may be sent to the providers you configured. Drop files here, paste an image, or use +.</p>

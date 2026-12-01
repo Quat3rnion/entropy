@@ -126,3 +126,13 @@ badge with its reason in a note, and the inspector's two-step Release (`POST /ap
 read-only test compares the chat route note and the stalled marks with `GET /api/model-routes`, `/api/runs` and
 `/api/projects/:id/stalled`. Explanations now live in popups, so other suites read their text with `textContent()` or `innerText()`
 and never wait for them to be visible.
+
+## Streamed chat (M7.26)
+
+`suites/m726.cjs` covers the streamed chat over `POST /api/chat/stream`. `page.route` delivers a body in one piece, so the test replaces
+`fetch('/api/chat/stream')` in the page with a `ReadableStream` it feeds one SSE event at a time (`window.__sse`); nothing reaches the
+controller's chat. It checks incremental deltas and the caret, Thinking (live, collapsed after the answer starts, keyboard toggle), tool rows
+(spinner, order, expand, error tone, truncation), approval cards (approve and deny are mocked with `page.route`), Stop (the fetch is aborted),
+auto-scroll with Jump to latest, code block Copy and table scrolling, Model busy and stream errors, and 360px. The live test only opens Chat.
+`fakeChat` in `suites/orchestrator.cjs` answers `/api/chat/stream` with one `done` event built from the same reply as `/api/chat`, so the
+older chat suites see the same turns.

@@ -52,6 +52,8 @@ function chatWith(t, handler, opts = {}) {
     const body = JSON.parse(r.request().postData() || '{}'); if (body.input === '/help') return r.fallback();
     st.calls.push(body); const out = handler(body); return json(r, out.__status ? {error: out.error} : out, out.__status ?? 200);
   });
+  // The streamed endpoint (M7.26) answers through the same handler (fakeChat sends it as one SSE done event).
+  const base = st.reply; st.reply = body => { if (body.input === '/help') return base(body); const out = handler(body); return out.__status ? {status: out.__status, body: {error: out.error}} : {status: 200, body: out}; };
   return st;
 }
 const answer = (text, model = 'prv-1111-aaaa/big-1') => ({text, commands: [], skills: [], tool_calls: [], actions: [], model, error: null});

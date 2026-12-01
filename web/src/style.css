@@ -600,7 +600,8 @@ pre.md-plain { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px
 form.install { margin-top: var(--s-2); padding-top: var(--s-2); border-top: 1px solid var(--line-soft); }
 .item-card .between { align-items: flex-start; gap: var(--s-2); flex-wrap: wrap; }
 
-/* Chat console (M7.10, M7.11): an operator console, not chat bubbles. Flat bordered surfaces, a role label in a left gutter, restrained status accents. */
+/* Chat console (M7.10, M7.11, M7.26): an operator console, not chat bubbles. Flat bordered surfaces; each message is a header row (role, time, model
+   chip, which wrap) above its body, so no chip can overflow into the text; restrained status accents. */
 .console { display: flex; flex-direction: column; min-width: 0; }
 .note.slim { padding: 6px var(--s-3); font-size: var(--fs-sm); }
 .c-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2) var(--s-3); padding: 6px var(--s-4); border-bottom: 1px solid var(--line); background: var(--surface-2); min-width: 0; }
@@ -623,9 +624,9 @@ form.install { margin-top: var(--s-2); padding-top: var(--s-2); border-top: 1px 
 .chat .chat-note { padding: var(--s-4); }
 .turn { border-bottom: 1px solid var(--line); min-width: 0; } .turn:last-child { border-bottom: 0; }
 .turn:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-.msg { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 0 var(--s-3); padding: var(--s-2) var(--s-4); border-left: 3px solid var(--line-strong); min-width: 0; }
+.msg { display: block; padding: var(--s-2) var(--s-4) var(--s-3); border-left: 3px solid var(--line-strong); min-width: 0; }
 .msg + .msg { border-top: 1px solid var(--line-soft); }
-.m-head { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; }
+.m-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1) var(--s-2); min-width: 0; margin-bottom: var(--s-2); }
 .m-role { font: 600 var(--fs-xs) var(--font-mono); text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-2); }
 .m-body { min-width: 0; display: grid; gap: var(--s-2); align-content: start; }
 .msg[data-role='user'] { background: var(--accent-soft); border-left-color: var(--accent); }
@@ -682,8 +683,7 @@ form.install { margin-top: var(--s-2); padding-top: var(--s-2); border-top: 1px 
   .c-head { padding: 6px var(--s-3); } .c-sess { max-width: none; margin-left: 0; flex-basis: 100%; }
   .c-strip { padding: 4px var(--s-3); }
   .composer { --float-clear: 12px; padding: calc(var(--s-2) + var(--float-clear)) var(--s-3) var(--s-3); } .speed-float { right: var(--s-3); }
-  .msg { grid-template-columns: minmax(0, 1fr); padding: var(--s-2) var(--s-3); }
-  .m-head { flex-direction: row; flex-wrap: wrap; align-items: center; margin-bottom: var(--s-1); }
+  .msg { padding: var(--s-2) var(--s-3) var(--s-3); }
   .c-keys, .c-cat { display: none; }
 }
 
@@ -1002,3 +1002,46 @@ dialog.dialog::backdrop { background: rgba(8, 5, 14, 0.6); }
 .pad-note { padding: var(--s-3) var(--s-4); }
 /* An armed two-step button keeps its armed colours under the pointer: the hover tint made its dark label unreadable (M7.25 audit). */
 .btn.armed:hover:not(:disabled) { background: var(--bad); border-color: var(--bad); }
+
+/* Streamed chat (M7.26). Thinking is a disclosure button above the answer (open while it streams), tool calls are compact rows that expand,
+   an approval is a warning-toned card with Approve and Deny. A model chip wraps inside the header row. Jump to latest floats over the bottom
+   of the conversation when the operator scrolled up. Tokens only; no shadows; motion stops under prefers-reduced-motion (global rule). */
+.chat-wrap { position: relative; min-width: 0; }
+.m-head .m-model { overflow-wrap: anywhere; border-radius: var(--r-sm); } /* a long model name wraps; a pill shape breaks badly over lines */
+.m-text { min-width: 0; }
+.think { min-width: 0; border-left: 2px solid var(--line-strong); padding-left: var(--s-3); }
+.think[data-live='true'] { border-left-color: var(--info); }
+.think-t { display: inline-flex; align-items: center; gap: var(--s-2); min-height: var(--ctl-sm); padding: 0 var(--s-2) 0 0; border: 0; background: none; color: var(--text-2); font: inherit; font-size: var(--fs-sm); cursor: pointer; }
+.think-t:hover { color: var(--text); } .think-t:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: var(--r-sm); }
+.think-chev { width: 0; height: 0; border-left: 5px solid currentColor; border-top: 4px solid transparent; border-bottom: 4px solid transparent; transition: transform 0.12s; }
+.think-t[aria-expanded='true'] .think-chev { transform: rotate(90deg); }
+.think-b { max-height: 280px; overflow: auto; color: var(--text-2); font-size: var(--fs-sm); }
+.think-b p { margin: 0; overflow-wrap: anywhere; }
+.dots { display: inline-flex; gap: 3px; } .dots i { width: 4px; height: 4px; border-radius: var(--r-pill); background: currentColor; animation: dotfade 1.2s infinite ease-in-out; }
+.dots i:nth-child(2) { animation-delay: 0.2s; } .dots i:nth-child(3) { animation-delay: 0.4s; }
+@keyframes dotfade { 0%, 80%, 100% { opacity: 0.25; } 40% { opacity: 1; } }
+.wait { display: inline-flex; align-items: center; gap: var(--s-2); margin: 0; }
+.caret { display: inline-block; width: 8px; height: 1em; margin-top: calc(-1 * var(--s-2)); background: var(--info); animation: blink 1s steps(2, start) infinite; }
+@keyframes blink { to { visibility: hidden; } }
+.tcall { min-width: 0; border: 1px solid var(--line-soft); border-left: 3px solid var(--info); border-radius: var(--r-sm); background: var(--bg); }
+.tcall[data-state='done'] { border-left-color: var(--ok); } .tcall[data-state='error'] { border-left-color: var(--bad); }
+.tcall[data-state='stopped'], .tcall[data-state='no_result'] { border-left-color: var(--line-strong); }
+.tcall > summary { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1) var(--s-2); min-height: var(--ctl-sm); padding: 2px var(--s-2); cursor: pointer; list-style: none; min-width: 0; font-size: var(--fs-sm); }
+.tcall > summary::-webkit-details-marker { display: none; }
+.tcall > summary:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.tcall > summary:hover { background: var(--surface-2); }
+.tc-n { font-weight: 600; } .tc-a { flex: 1 1 12ch; min-width: 0; font: var(--fs-xs) var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tc-b { display: grid; gap: var(--s-1); padding: var(--s-2); border-top: 1px solid var(--line-soft); min-width: 0; }
+.tc-b .eyebrow { margin: 0; } .tc-b pre, .appr pre { margin: 0; max-height: 280px; }
+.tc-b pre.tc-err { border-color: var(--crit-line); background: var(--crit-bg); color: var(--text); }
+.spin { width: 14px; height: 14px; flex: none; border: 2px solid var(--line-strong); border-top-color: var(--info); border-radius: var(--r-pill); animation: spin 0.8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.appr { display: grid; gap: var(--s-2); min-width: 0; padding: var(--pad-card); border: 1px solid var(--warn-line); border-left: 3px solid var(--warn); border-radius: var(--r-tile); background: var(--warn-bg); }
+.appr[data-state='approved'] { border-color: var(--ok-line); border-left-color: var(--ok); background: var(--ok-bg); }
+.appr[data-state='denied'], .appr[data-state='orphan'] { background: var(--surface-2); border-color: var(--line); border-left-color: var(--line-strong); }
+.appr .note { margin: 0; }
+.jump-latest { position: absolute; left: 50%; bottom: var(--s-6); transform: translateX(-50%); z-index: var(--z-sticky); border-color: var(--accent); background: var(--surface); max-width: calc(100% - 2 * var(--s-3)); }
+.md figure.md-code .md-code-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--s-2); padding: 2px 2px 2px var(--s-3); border-bottom: 1px solid var(--line-soft); background: var(--surface-2); }
+.md-code-lang { color: var(--text-2); font: var(--fs-xs) var(--font-mono); }
+.md-copy { min-height: 24px; padding: 0 var(--s-2); border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--bg); color: var(--text-2); font: inherit; font-size: var(--fs-xs); cursor: pointer; }
+.md-copy:hover { color: var(--text); border-color: var(--accent); } .md-copy:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }

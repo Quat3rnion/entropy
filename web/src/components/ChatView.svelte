@@ -11,18 +11,22 @@
   import Readiness from './Readiness.svelte';
   import ChatRouteSwitch from './ChatRouteSwitch.svelte';
   import InfoNote from './InfoNote.svelte';
-  import {ui, projectLabel, goTo} from '../lib/store.svelte.js';
+  import {ui, projectLabel, goTo, submit} from '../lib/store.svelte.js';
   import {readinessView, modelStep} from '../lib/catalog.js';
   import {api, post, enc} from '../lib/api.js';
   import {relTime, clock, sessionOptions, redactText, shortId, liveSession} from '../lib/format.js';
   import {chatModelOptions, chatModelFields, modelInfo} from '../lib/routing.js';
   import {isBusy} from '../lib/concurrency.js';
-  import {chatSkillRecords, parseHelp, skillCatalog, makeTurn, actionInfo, actionStatus, visibleActions, bound, toolNames} from '../lib/orchestrator.js';
+  import {chatSkillRecords, parseHelp, skillCatalog, actionInfo, actionStatus, visibleActions, bound, toolNames} from '../lib/orchestrator.js';
+  import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, thinkLabel, argSummary, argsJson, atBottom, approvalPath} from '../lib/chatstream.js';
 
   let sessions = $state(null), sessErr = $state(''), sid = $state(''), history = $state(null), histErr = $state('');
   let commands = $state(null), cmdErr = $state(''), cmdLoading = $state(false), skills = $state(null), skillErr = $state(''), tools = $state(null), toolErr = $state('');
   let usage = $state(null), usageErr = $state(''), routes = $state(null), providers = $state(null), modelErr = $state(''), noRoutes = $state(false), routesErr = $state('');
   let text = $state(''), sending = $state(false), listEl = $state(), starting = $state(false);
+  // Streaming (M7.26): the turn being streamed, its AbortController, whether the list follows the stream, operator choices per thinking block and per approval.
+  let streaming = $state(false), follow = $state(true), thinkOpen = $state({}), decisions = $state({}), rev = $state(0);
+  let abortCtl = null;
   const key = $derived(`${ui.project}|${sid}`);
   const turns = $derived(ui.chat[key] ?? []);
   const catalogLine = $derived(skills ? `${commands ? `${commands.length} commands` : 'Commands load the first time you type /'}, ${skills.length} skills${tools && !toolErr ? ` and ${tools.length} tools` : ''} from the controller.` : '');
@@ -82,17 +86,67 @@
   $effect(() => { sid; usage = null; loadUsage(); });
 
   async function scroll() { await tick(); if (listEl) listEl.scrollTop = listEl.scrollHeight; }
+  function onListScroll() { follow = atBottom(listEl); }
+  async function jumpLatest() { follow = true; await scroll(); }
+  // Follow the stream only while the operator is at the bottom of the list.
+  $effect(() => { rev; turns.length; if (follow) scroll(); });
+
+  const store = (k, turn) => { const list = ui.chat[k] ?? []; ui.chat[k] = list.some(x => x.id === turn.id) ? list.map(x => (x.id === turn.id ? structuredClone(turn) : x)) : [...list, structuredClone(turn)]; rev++; };
+  const refusal = (k, at, input, message) => { ui.chat[k] = [...(ui.chat[k] ?? []), {id: at + 'e', at, input, error: message, actions: [], tools: [], text: '', parts: []}]; };
+  const now = () => performance.now();
+
+  // A message goes to POST /api/chat/stream. Events are folded into a plain turn object and copied to the page once per animation frame, so a fast
+  // stream re-renders the Markdown at most once per frame. The promise resolves when the controller accepted the message (the stream opened), so the
+  // composer clears then; the rest arrives in the background. POST /api/chat is used only when the stream endpoint is absent (404/405) or cannot be opened.
   async function send(input) {
-    if (!input || sending || !ui.project) return false;
-    sending = true; const k = key, at = new Date().toISOString(); let okay = false;
-    try {
-      const r = await post('/chat', {project_id: ui.project, ...(sid ? {session_id: sid} : {}), ...chatModelFields(modelSel, modelOpts), input}, 120000);
-      ui.chat[k] = [...(ui.chat[k] ?? []), {...makeTurn(input, r, at), id: at + (ui.chat[k]?.length ?? 0)}]; okay = true;
-      if (sid) loadSessions();
-    } catch (e) { ui.chat[k] = [...(ui.chat[k] ?? []), {id: at + 'e', at, input, error: e.message, actions: [], tools: [], text: ''}]; }
-    finally { sending = false; await scroll(); loadUsage(); }
-    return okay;
+    if (!input || sending || streaming || !ui.project) return false;
+    sending = true; follow = true; const k = key, at = new Date().toISOString(), id = at + (ui.chat[k]?.length ?? 0);
+    const body = {project_id: ui.project, ...(sid ? {session_id: sid} : {}), ...chatModelFields(modelSel, modelOpts), input};
+    const ctl = new AbortController(); let res = null;
+    try { res = await fetch('/api/chat/stream', {method: 'POST', headers: {'Content-Type': 'application/json', Accept: 'text/event-stream'}, body: JSON.stringify(body), signal: ctl.signal}); }
+    catch { res = null; }
+    if (!res || res.status === 404 || res.status === 405 || !res.body) {
+      try { const r = await post('/chat', body, 120000); store(k, finishTurn(streamTurn(input, at, id), r, now())); if (sid) loadSessions(); return true; }
+      catch (e) { refusal(k, at, input, e.message); return false; }
+      finally { sending = false; await scroll(); loadUsage(); }
+    }
+    if (!res.ok) {
+      const detail = await res.json().catch(() => ({})); refusal(k, at, input, `/chat/stream: ${detail.error || res.statusText || 'request failed'} (${res.status})`);
+      sending = false; await scroll(); return false;
+    }
+    const turn = streamTurn(input, at, id); store(k, turn); abortCtl = ctl; streaming = true; sending = false;
+    read(res, turn, k, ctl);
+    return true;
   }
+  async function read(res, turn, k, ctl) {
+    let frame = 0;
+    const flush = () => { frame = 0; store(k, turn); };
+    const later = () => { if (!frame) frame = requestAnimationFrame(flush); };
+    const parser = sseParser((name, data) => { applyEvent(turn, name, data, now()); later(); });
+    try {
+      const reader = res.body.getReader(), dec = new TextDecoder();
+      // done and error end the turn: stop reading then, even if the connection stays open a moment longer.
+      for (;;) { const {value, done} = await reader.read(); if (done) break; parser.push(dec.decode(value, {stream: true})); if (!turn.streaming) { reader.cancel().catch(() => {}); break; } }
+      if (turn.streaming) { parser.push(dec.decode()); parser.end(); }
+      if (turn.streaming) applyEvent(turn, 'error', 'The stream ended before the controller sent the final answer. What arrived is kept.', now());
+    } catch (e) {
+      if (ctl.signal.aborted) stopTurn(turn, now()); else applyEvent(turn, 'error', `The stream broke: ${e.message}. What arrived is kept.`, now());
+    } finally {
+      if (frame) cancelAnimationFrame(frame); flush(); streaming = false; abortCtl = null; loadUsage(); if (sid) loadSessions();
+    }
+  }
+  function stop() { abortCtl?.abort(); }
+  // Approve or deny an Ask-gated tool call from its card. The outcome stays on the card; the controller's error text is shown there unchanged.
+  async function decide(p, verb) {
+    const rid = p.requestId; if (!rid || decisions[rid]?.state === 'sending' || decisions[rid]?.state === 'approved' || decisions[rid]?.state === 'denied') return;
+    decisions[rid] = {state: 'sending', verb, error: ''};
+    const ok = await submit(() => post(approvalPath(rid, verb), {}), `${verb === 'approve' ? 'Approved' : 'Denied'} ${p.name} in chat.`, p.name);
+    decisions[rid] = ok ? {state: verb === 'approve' ? 'approved' : 'denied', verb, error: ''} : {state: 'failed', verb, error: ui.failure || 'Another action is still running. Try again when it finishes.'};
+  }
+  const thinkShown = (t, i, p) => thinkOpen[t.id + ':' + i] ?? (p.endedAt === null && p.startedAt !== null);
+  const toolTone = p => (p.state === 'error' ? 'bad' : p.state === 'done' ? 'ok' : p.state === 'pending' ? 'info' : 'unknown');
+  const toolLabel = p => ({pending: 'running', done: 'done', error: 'error', stopped: 'stopped', no_result: 'no result'})[p.state] ?? p.state;
+  const lastIsText = t => t.parts?.at(-1)?.kind === 'text';
   async function startSession() {
     if (starting || !ui.project) return; starting = true;
     try { const s = await post('/sessions', {agent: orchestrator, project: ui.project, goal: 'Operator chat'}); await loadSessions(); sid = s.id; }
@@ -148,7 +202,8 @@
     </aside>
 
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <ol class="chat" bind:this={listEl} aria-label="Conversation" tabindex="0">
+    <div class="chat-wrap">
+    <ol class="chat" bind:this={listEl} aria-label="Conversation" tabindex="0" onscroll={onListScroll}>
       {#if sid && histErr}<li class="chat-note"><p class="note bad" role="alert">The transcript could not be read: {histErr}</p></li>{/if}
       {#if sid && history === null && !histErr}<li class="chat-note"><p class="hint">Loading the transcript...</p></li>{/if}
       {#if sid && history && !history.length && !turns.length}<li class="chat-note"><p class="hint">The transcript is empty.</p></li>{/if}
@@ -173,7 +228,7 @@
               <div class="m-body"><p class="note bad" role="alert" data-chat-error>The controller refused this message: {t.error}</p></div>
             </div>
           {:else}
-            {#if t.modelError && (isBusy(t.text) || isBusy(t.modelError))}
+            {#if t.modelError && !t.parts?.length && (isBusy(t.text) || isBusy(t.modelError))}
               <div class="msg" data-role="system" data-source="turn" data-model-failed data-model-busy>
                 <div class="m-head"><span class="m-role">system</span><span class="badge" data-tone="warn" data-model-state="busy"><span class="shape" aria-hidden="true"></span>busy</span>
                   {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>
@@ -181,7 +236,7 @@
                   <p class="hint xs">The provider is at its concurrency cap, so the controller did not start this request. Send the message again when a request finishes, choose another model above, or change the cap in Control Center, Providers.</p>
                   <div class="cluster" data-model-help><button class="btn small" onclick={() => goTo('settings:providers')}>Open Control Center, Providers</button></div></div>
               </div>
-            {:else if t.modelError}
+            {:else if t.modelError && !t.parts?.length}
               <div class="msg" data-role="system" data-source="turn" data-model-failed>
                 <div class="m-head"><span class="m-role">system</span><span class="badge" data-tone="bad" data-model-state="error"><span class="shape" aria-hidden="true"></span>no reply</span>
                   {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>
@@ -191,14 +246,68 @@
                     <button class="btn small" onclick={() => goTo('settings:providers')}>Open Control Center, Providers</button></div>
                   {#if t.text.trim() && t.text.trim() !== t.modelError.trim()}<details class="disclosure"><summary>Text the controller sent with the error</summary><div class="dbody"><pre aria-label="Controller text">{redactText(t.text)}</pre></div></details>{/if}</div>
               </div>
-            {:else if t.text.trim()}
+            {:else if t.parts?.length || t.streaming || t.stopped || t.streamError || t.text.trim()}
               {@const mi = modelInfo(t)}
-              <div class="msg" data-role="assistant" data-source="turn">
-                <div class="m-head"><span class="m-role">assistant</span>
-                  {#if mi.state === 'echo'}<span class="badge plain" data-echo data-model-state="echo" title={mi.text}>echo</span>
-                  {:else}<span class="badge" data-tone={mi.state === 'model' ? 'ok' : 'unknown'} data-model-state={mi.state} data-model title={mi.text}><span class="shape" aria-hidden="true"></span>{mi.state === 'model' ? 'model ' : mi.state === 'unknown' ? 'model ' : ''}{mi.label}</span>{/if}
+              <div class="msg" data-role="assistant" data-source="turn" data-streaming={t.streaming ? 'true' : undefined} data-stopped={t.stopped ? 'true' : undefined} aria-busy={t.streaming}>
+                <div class="m-head"><span class="m-role">assistant</span><time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time>
+                  {#if t.streaming}<span class="badge" data-tone="info" data-stream-state="streaming"><span class="shape" aria-hidden="true"></span>streaming</span>
+                  {:else if t.stopped && !t.done}<span class="badge" data-tone="warn" data-stream-state="stopped"><span class="shape" aria-hidden="true"></span>stopped</span>
+                  {:else if mi.state === 'echo'}<span class="badge plain" data-echo data-model-state="echo" title={mi.text}>echo</span>
+                  {:else if !t.streamError || t.done}<span class="badge wrap m-model" data-tone={mi.state === 'model' ? 'ok' : 'unknown'} data-model-state={mi.state} data-model title={mi.text}><span class="shape" aria-hidden="true"></span>{mi.state === 'model' ? 'model ' : mi.state === 'unknown' ? 'model ' : ''}{mi.label}</span>{/if}
                   {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>
-                <div class="m-body"><Markdown text={t.text} label="assistant message" /></div>
+                <div class="m-body">
+                  {#each t.parts ?? [] as p, i (i)}
+                    {#if p.kind === 'thinking'}
+                      {@const open = thinkShown(t, i, p)}{@const live = p.endedAt === null && p.startedAt !== null}
+                      <div class="think" data-thinking data-live={live ? 'true' : 'false'}>
+                        <button type="button" class="think-t" aria-expanded={open} aria-controls="think-{uid}-{t.id}-{i}" onclick={() => (thinkOpen[t.id + ':' + i] = !open)}>
+                          <span class="think-chev" aria-hidden="true"></span><span data-think-label>{thinkLabel(p)}</span>{#if live}<span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>{/if}</button>
+                        <div class="think-b" id="think-{uid}-{t.id}-{i}" hidden={!open}><p class="pre-wrap">{redactText(p.text)}</p></div>
+                      </div>
+                    {:else if p.kind === 'text'}
+                      <div class="m-text" data-answer><Markdown text={p.text} label="assistant message" copy /></div>
+                    {:else if p.kind === 'tool'}
+                      {@const sum = argSummary(p.args)}
+                      <details class="tcall" data-tool-call={p.name} data-state={p.state}>
+                        <summary aria-label="Tool {p.name}, {toolLabel(p)}{sum ? `, ${sum}` : ''}">
+                          {#if p.state === 'pending'}<span class="spin" aria-hidden="true"></span>{:else}<span class="badge" data-tone={toolTone(p)}><span class="shape" aria-hidden="true"></span>{toolLabel(p)}</span>{/if}
+                          <code class="tc-n">{p.name}</code>{#if sum}<span class="tc-a faint">{sum}</span>{/if}</summary>
+                        <div class="tc-b">
+                          {#if p.args !== null}<p class="eyebrow">Arguments</p><pre aria-label="Arguments of {p.name}">{argsJson(p.args)}</pre>{/if}
+                          {#if p.state === 'pending'}<p class="hint xs" role="status">Waiting for the result...</p>
+                          {:else if p.state === 'stopped'}<p class="hint xs">Stopped before the result arrived.</p>
+                          {:else if p.state === 'no_result'}<p class="hint xs">The stream ended without a result for this call.</p>
+                          {:else}<p class="eyebrow">Result</p><pre class:tc-err={p.state === 'error'} aria-label="Result of {p.name}" data-tool-result>{redactText(p.output) || '(no output)'}</pre>
+                            {#if p.truncated}<p class="hint xs" data-truncated>The controller cut this result at 4000 characters.</p>{/if}{/if}
+                        </div>
+                      </details>
+                    {:else if p.kind === 'approval'}
+                      {@const d = decisions[p.requestId]}
+                      <div class="appr" data-chat-approval={p.requestId} data-state={d?.state ?? (p.orphan ? 'orphan' : 'pending')}>
+                        <div class="between"><span class="cluster"><span class="badge" data-tone="warn"><span class="shape" aria-hidden="true"></span>approval</span><b>Allow <code>{p.name}</code>?</b></span>
+                          <InfoNote topic="tool approvals">The tool policy says Ask for this tool, so the controller waits for your decision before it runs the call. The run waits about 45 seconds, then reports that the tool awaits approval.</InfoNote></div>
+                        <pre aria-label="Arguments of {p.name}">{argsJson(p.args)}</pre>
+                        <div class="cluster">
+                          <button type="button" class="btn small primary" data-approve disabled={!p.requestId || ['sending', 'approved', 'denied'].includes(d?.state)} onclick={() => decide(p, 'approve')}>Approve</button>
+                          <button type="button" class="btn small danger" data-deny disabled={!p.requestId || ['sending', 'approved', 'denied'].includes(d?.state)} onclick={() => decide(p, 'deny')}>Deny</button>
+                          {#if d?.state === 'sending'}<span class="hint xs" role="status">Sending...</span>{/if}
+                        </div>
+                        {#if d?.state === 'approved' || d?.state === 'denied'}<p class="note slim {d.state === 'approved' ? 'ok' : 'warn'}" role="status" data-decision>{d.state === 'approved' ? 'Approved.' : 'Denied.'} The controller accepted the decision.</p>
+                        {:else if d?.state === 'failed'}<p class="note bad slim" role="alert" data-decision-error>The decision was not recorded: {d.error}</p>{/if}
+                        {#if p.orphan && d?.state !== 'approved' && d?.state !== 'denied'}<p class="note warn slim" role="status" data-orphan>The answer finished while this call waited, so the run continued without it. A decision now updates the approval request only.</p>{/if}
+                        {#if !p.requestId}<p class="hint xs">The controller sent no request id, so this call cannot be decided here. Use Control Center, Tool permissions.</p>{/if}
+                      </div>
+                    {/if}
+                  {/each}
+                  {#if t.streaming && !lastIsText(t) && !t.parts?.some(p => (p.kind === 'thinking' && p.endedAt === null) || (p.kind === 'tool' && p.state === 'pending'))}<p class="hint xs wait" role="status" data-waiting><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span> Waiting for the model...</p>{/if}
+                  {#if t.streaming && lastIsText(t)}<span class="caret" aria-hidden="true" data-caret></span>{/if}
+                  {#if t.modelError}
+                    {#if isBusy(t.text) || isBusy(t.modelError)}<p class="note warn" role="alert" data-chat-model-error data-chat-busy><b>Model busy.</b> {redactText(t.modelError)}</p>
+                    {:else}<p class="note bad" role="alert" data-chat-model-error><b>No model answered.</b> {redactText(t.modelError)}</p>{/if}
+                  {/if}
+                  {#if t.streamError}<p class="note bad" role="alert" data-stream-error>{t.streamError}</p>{/if}
+                  {#if t.stopped}<p class="hint xs" data-stopped-note>Stopped by you. What arrived is kept{t.done ? '' : '; the controller may still finish the run, but this page no longer listens'}.</p>{/if}
+                </div>
               </div>
             {/if}
             {#each t.tools as tool, k (k)}
@@ -245,8 +354,10 @@
         </li>
       {/each}
     </ol>
+    {#if !follow}<button type="button" class="btn small jump-latest" data-jump-latest onclick={jumpLatest}>Jump to latest{streaming ? ' (streaming)' : ''}</button>{/if}
+    </div>
 
-    <ChatComposer bind:text {sid} project={ui.project} {commands} {skills} {tools} {sending} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={loadCommands}
+    <ChatComposer bind:text {sid} project={ui.project} {commands} {skills} {tools} sending={sending || streaming} {streaming} onstop={stop} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={loadCommands}
       onstart={startSession} {cmdErr} {cmdLoading} {skillErr} {toolErr} {catalogLine} />
   </section>
 </div>

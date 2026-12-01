@@ -114,12 +114,19 @@ const TOOLS = ['agent_message', 'ask_operator', 'bash_like', 'glob', 'grep', 're
 function fakeChat(t, {sessions = [], transcript = {}, skills = [], respond = {}, chatError = '', skillsStatus = 200, tools = TOOLS, toolsStatus = 200, usage = null} = {}) {
   const st = {calls: [], gets: []};
   const P = t.data.projectId;
-  t.page.route(/\/api\/chat$/, async r => {
-    const body = JSON.parse(r.request().postData() || '{}'); st.calls.push(body);
-    if (chatError && body.input !== '/help') return json(r, {error: chatError}, 400);
-    if (body.input === '/help') return json(r, {text: HELP, commands: ['/help'], skills: [], tool_calls: [], actions: [{type: 'none'}]});
-    const hit = respond[body.input]; if (hit) return json(r, typeof hit === 'function' ? hit(body) : hit);
-    return json(r, {text: body.input, commands: [], skills: [], tool_calls: [], actions: []});
+  // st.reply answers one chat body as {status, body}. POST /api/chat uses it directly; POST /api/chat/stream (M7.26) sends the same answer as
+  // one SSE done event, or the error status as JSON, so the suites written for the non-streamed endpoint see the same turns.
+  st.reply = body => {
+    if (chatError && body.input !== '/help') return {status: 400, body: {error: chatError}};
+    if (body.input === '/help') return {status: 200, body: {text: HELP, commands: ['/help'], skills: [], tool_calls: [], actions: [{type: 'none'}]}};
+    const hit = respond[body.input]; if (hit) return {status: 200, body: typeof hit === 'function' ? hit(body) : hit};
+    return {status: 200, body: {text: body.input, commands: [], skills: [], tool_calls: [], actions: []}};
+  };
+  t.page.route(/\/api\/chat$/, async r => { const body = JSON.parse(r.request().postData() || '{}'); st.calls.push(body); const o = st.reply(body); return json(r, o.body, o.status); });
+  t.page.route(/\/api\/chat\/stream$/, async r => {
+    const body = JSON.parse(r.request().postData() || '{}'); st.calls.push(body); const o = st.reply(body);
+    if (o.status !== 200) return json(r, o.body, o.status);
+    return r.fulfill({status: 200, contentType: 'text/event-stream', body: `event: done\ndata: ${JSON.stringify(o.body)}\n\n`});
   });
   t.page.route(/\/api\/sessions(\?.*)?$/, r => r.request().method() === 'GET' ? json(r, sessions.map(s => ({...s, project: P}))) : r.continue());
   t.page.route(/\/api\/sessions\/[^/]+\/transcript$/, r => { const id = r.request().url().split('/').slice(-2)[0]; st.gets.push('transcript ' + id); return json(r, transcript[id] ?? []); });

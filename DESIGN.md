@@ -380,6 +380,14 @@ secrets first. Every remote or agent-written text goes through it, or through
 `.speed-float`, `.att-chips`, `.plus-menu`, `.suggest`). Reuse the component;
 do not copy its CSS.
 
+**Chat messages (M7.26).** A message is a block: a header row (`.m-head`: role, time, model chip, command and skill badges, which
+wrap) above its body (`.m-body`). There is no role gutter. An assistant answer streams from `POST /api/chat/stream`
+(`lib/chatstream.js` folds the events into ordered parts): Thinking is a disclosure button (`.think`, open while it streams, closed
+after the answer starts), each tool call is a `details.tcall` row (spinner while pending, error tone when the output starts with
+`error:`), and an approval is an `.appr` card with Approve and Deny. Stop replaces Send while a stream is open. The list follows
+the stream only while it is scrolled to the bottom; otherwise Jump to latest shows. Pass `copy` to `Markdown` to give code blocks a
+language label and a Copy button.
+
 **Form rows.**
 - A field: `<label class="field"><span>Name</span><input ...></label>`. A
   group: `<fieldset class="field"><legend>`. A checkbox: `.check`.

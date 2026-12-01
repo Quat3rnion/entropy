@@ -1,0 +1,132 @@
+// Streamed chat (M7.26). POST /api/chat/stream answers text/event-stream with the events thinking, delta, tool_call, tool_result, approval,
+// done and error. These helpers parse the stream and fold the events into one turn object, in the order they came. They are pure (no DOM, no
+// fetch), so node tests cover them. The done event carries the same answer as POST /api/chat and is authoritative for the final text.
+import {makeTurn} from './orchestrator.js';
+
+/** An incremental SSE parser. push() takes text chunks split anywhere; each complete event calls onEvent(name, data). */
+export function sseParser(onEvent) {
+  let buf = '', name = '', data = [];
+  const dispatch = () => {
+    if (!data.length) { name = ''; return; }
+    const raw = data.join('\n'); let value = raw;
+    try { value = JSON.parse(raw); } catch { /* keep the raw text */ }
+    onEvent(name || 'message', value); name = ''; data = [];
+  };
+  const line = l => {
+    if (l === '') return dispatch();
+    if (l.startsWith(':')) return;
+    const i = l.indexOf(':'), field = i < 0 ? l : l.slice(0, i); let v = i < 0 ? '' : l.slice(i + 1);
+    if (v.startsWith(' ')) v = v.slice(1);
+    if (field === 'event') name = v; else if (field === 'data') data.push(v);
+  };
+  return {
+    push(chunk) {
+      buf += chunk; let m;
+      while ((m = /\r\n|\r|\n/.exec(buf))) {
+        // A lone \r at the end of a chunk may be the first half of \r\n: wait for more text.
+        if (m[0] === '\r' && m.index === buf.length - 1) break;
+        const l = buf.slice(0, m.index); buf = buf.slice(m.index + m[0].length); line(l);
+      }
+    },
+    end() { if (buf) { line(buf); buf = ''; } dispatch(); }
+  };
+}
+
+/** A new turn that is waiting for its stream. */
+export function streamTurn(input, at, id) {
+  return {id, at, input, parts: [], streaming: true, stopped: false, streamError: '', done: false,
+    text: '', tools: [], actions: [], commands: [], skills: [], toolCalls: [], model: null, modelError: null, echo: false};
+}
+
+const closeThinking = (turn, now) => { const p = turn.parts.at(-1); if (p?.kind === 'thinking' && p.endedAt === null) p.endedAt = now; };
+const str = v => (typeof v === 'string' ? v : v === null || v === undefined ? '' : JSON.stringify(v));
+
+/** True when a tool's output reports an error (the controller starts those with "error:"). */
+export const isErrorOutput = s => /^\s*error:/i.test(String(s ?? ''));
+
+/** Fold one stream event into the turn. Mutates and returns it. now is a millisecond clock. */
+export function applyEvent(turn, name, data, now = 0) {
+  const parts = turn.parts, last = parts.at(-1);
+  if (name === 'thinking') {
+    if (last?.kind === 'thinking' && last.endedAt === null) last.text += str(data);
+    else parts.push({kind: 'thinking', text: str(data), startedAt: now, endedAt: null});
+  } else if (name === 'delta') {
+    closeThinking(turn, now);
+    if (last?.kind === 'text') last.text += str(data); else parts.push({kind: 'text', text: str(data)});
+  } else if (name === 'tool_call') {
+    closeThinking(turn, now); const d = data ?? {};
+    parts.push({kind: 'tool', id: str(d.id), name: str(d.name) || 'tool', args: d.arguments ?? {}, state: 'pending', output: '', truncated: false});
+  } else if (name === 'tool_result') {
+    const d = data ?? {};
+    const p = parts.find(x => x.kind === 'tool' && x.state === 'pending' && d.id && x.id === d.id) ?? parts.find(x => x.kind === 'tool' && x.state === 'pending' && x.name === d.name);
+    if (p) { p.output = str(d.output); p.truncated = d.truncated === true; p.state = isErrorOutput(p.output) ? 'error' : 'done'; }
+    else parts.push({kind: 'tool', id: str(d.id), name: str(d.name) || 'tool', args: null, state: isErrorOutput(d.output) ? 'error' : 'done', output: str(d.output), truncated: d.truncated === true});
+  } else if (name === 'approval') {
+    closeThinking(turn, now); const d = data ?? {};
+    parts.push({kind: 'approval', id: str(d.id), name: str(d.name) || 'tool', requestId: str(d.request_id), args: d.arguments ?? {}, decision: '', error: '', orphan: false});
+  } else if (name === 'done') {
+    finishTurn(turn, data, now);
+  } else if (name === 'error') {
+    closeThinking(turn, now); endStream(turn); turn.streamError = str(data) || 'the stream reported an error without a message';
+  }
+  return turn;
+}
+
+function endStream(turn) {
+  turn.streaming = false;
+  for (const p of turn.parts) {
+    if (p.kind === 'tool' && p.state === 'pending') p.state = turn.stopped ? 'stopped' : 'no_result';
+    if (p.kind === 'approval' && !p.decision) p.orphan = true;
+  }
+}
+
+/** Apply the done answer. Its text replaces the text streamed after the last tool round; earlier text stays as it came. */
+export function finishTurn(turn, response, now = 0) {
+  const r = response && typeof response === 'object' ? response : {};
+  const m = makeTurn(turn.input, r, turn.at);
+  closeThinking(turn, now);
+  Object.assign(turn, {text: m.text, tools: m.tools, actions: m.actions, commands: m.commands, skills: m.skills, toolCalls: m.toolCalls, model: m.model, modelError: m.modelError, echo: m.echo});
+  let cut = turn.parts.length; while (cut > 0 && turn.parts[cut - 1].kind === 'text') cut--;
+  turn.parts.splice(cut);
+  if (!m.modelError && m.text.trim()) turn.parts.push({kind: 'text', text: m.text});
+  const thought = typeof r.thinking === 'string' ? r.thinking : '';
+  if (thought.trim() && !turn.parts.some(p => p.kind === 'thinking')) turn.parts.unshift({kind: 'thinking', text: thought, startedAt: null, endedAt: null});
+  turn.done = true; endStream(turn);
+  return turn;
+}
+
+/** The operator stopped the stream. What arrived stays. */
+export function stopTurn(turn, now = 0) {
+  closeThinking(turn, now); turn.stopped = true; endStream(turn); return turn;
+}
+
+/** "Thinking", "Thought for 4s" or "Thought" when the time is not known (a fallback answer). */
+export function thinkLabel(part) {
+  if (!part) return '';
+  if (part.endedAt === null && part.startedAt !== null) return 'Thinking';
+  if (part.startedAt === null || part.endedAt === null) return 'Thought';
+  const s = (part.endedAt - part.startedAt) / 1000;
+  return s < 1 ? 'Thought for less than a second' : `Thought for ${Math.round(s)}s`;
+}
+
+/** A one-line summary of tool arguments: key: value pairs, each value shortened. */
+export function argSummary(args, max = 80) {
+  if (args === null || args === undefined) return '';
+  let s;
+  if (typeof args !== 'object' || Array.isArray(args)) s = typeof args === 'string' ? args : JSON.stringify(args);
+  else s = Object.entries(args).map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`).join(', ');
+  s = s.replace(/\s+/g, ' ').trim();
+  return s.length > max ? s.slice(0, max - 3) + '...' : s;
+}
+
+/** Pretty JSON for the expanded view of the arguments. */
+export const argsJson = args => { try { return JSON.stringify(args ?? {}, null, 2); } catch { return String(args); } };
+
+/** True when a scroller is at (or very near) its bottom. */
+export const atBottom = (el, slack = 32) => !!el && el.scrollHeight - el.scrollTop - el.clientHeight <= slack;
+
+/** The answer text of a streamed turn so far: every text part, in order. */
+export const answerText = turn => (turn?.parts ?? []).filter(p => p.kind === 'text').map(p => p.text).join('');
+
+/** Body and decision path for an approval. */
+export const approvalPath = (requestId, verb) => `/permissions/approvals/${encodeURIComponent(requestId)}/${verb === 'approve' ? 'approve' : 'deny'}`;
