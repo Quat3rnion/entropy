@@ -10,7 +10,7 @@ use harness::tool_permissions::{PermissionSet, PermissionStore, ToolPermission};
 use harness::tools::{arg_str, args, ToolContext, ToolRegistry};
 use std::sync::Arc;
 
-fn context(repo: &DisposableRepo) -> ToolContext {
+fn context<'a>(repo: &'a DisposableRepo) -> ToolContext<'a> {
     ToolContext {
         root: repo.root.clone(),
         workspace: Arc::new(harness::workspace::Workspace::new(repo.root.clone())),

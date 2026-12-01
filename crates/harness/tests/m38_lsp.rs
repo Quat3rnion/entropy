@@ -19,7 +19,7 @@ fn parsed(body: &str) -> Value {
     serde_json::from_str(body).unwrap_or(Value::Null)
 }
 
-fn context(repo: &DisposableRepo, controller: &Arc<Controller>) -> ToolContext {
+fn context<'a>(repo: &DisposableRepo, controller: &'a Arc<Controller>) -> ToolContext<'a> {
     ToolContext {
         root: repo.root.clone(),
         workspace: Arc::new(harness::workspace::Workspace::new(repo.root.clone())),

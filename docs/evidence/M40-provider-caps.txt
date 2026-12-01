@@ -1,0 +1,30 @@
+warning: unused variable: `options`
+   --> crates/harness/src/web_search.rs:391:5
+    |
+391 |     options: &Value,
+    |     ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_options`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: `harness` (lib) generated 1 warning (run `cargo fix --lib -p harness` to apply 1 suggestion)
+   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
+warning: unused import: `StatusCode`
+  --> crates/harness/tests/m40_provider_caps.rs:11:43
+   |
+11 | use tiny_http::{Header, Response, Server, StatusCode};
+   |                                           ^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `harness` (test "m40_provider_caps") generated 1 warning (run `cargo fix --test "m40_provider_caps" -p harness` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.50s
+     Running tests/m40_provider_caps.rs (/arboretum/entropy-plugin-target/debug/deps/m40_provider_caps-51d6bfd8e4101fb3)
+
+running 4 tests
+test capability_routing_refuses_when_no_provider_is_marked_capable ... ok
+test gemini_ground_search_routes_to_the_capable_provider ... ok
+test gemini_image_generation_stores_the_result_in_the_workspace ... ok
+test api_schemas_surface_the_capability_tools ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+

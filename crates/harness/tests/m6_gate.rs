@@ -59,13 +59,13 @@ fn agent(first_tool: Option<(&'static str, &'static str)>) -> (AgentLoop, Captur
     (AgentLoop::new(router, ToolRegistry::builtins()), messages)
 }
 
-struct Fixture {
+struct Fixture<'a> {
     _repo: DisposableRepo,
-    context: ToolContext,
+    context: ToolContext<'a>,
     project: String,
 }
 
-impl Fixture {
+impl Fixture<'_> {
     fn new() -> Self {
         let repo = DisposableRepo::new("m6-gate");
         let board = Arc::new(Board::open_in_memory().unwrap());

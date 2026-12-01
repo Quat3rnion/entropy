@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-fn context(repo: &DisposableRepo, services: ToolServices) -> ToolContext {
+fn context<'a>(repo: &DisposableRepo, services: ToolServices<'a>) -> ToolContext<'a> {
     ToolContext {
         root: repo.root.clone(),
         workspace: Arc::new(harness::workspace::Workspace::new(repo.root.clone())),

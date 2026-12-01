@@ -156,7 +156,7 @@ impl WorkerExtensions {
     /// card's current project before loading any factories.
     pub fn worker<'a>(
         &'a self,
-        context: &'a ToolContext,
+        context: &'a ToolContext<'a>,
         run: &'a str,
         policy: ProjectPolicy,
     ) -> Result<WorkerRun<'a>, ExtensionError> {
@@ -187,7 +187,7 @@ impl WorkerExtensions {
 /// One worker instance and its per-run extension state.
 pub struct WorkerRun<'a> {
     identity: WorkerIdentity<'a>,
-    context: &'a ToolContext,
+    context: &'a ToolContext<'a>,
     board: &'a Board,
     policy: ProjectPolicy,
     plugins: Vec<Box<dyn WorkerPlugin>>,

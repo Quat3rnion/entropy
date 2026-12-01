@@ -125,6 +125,7 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
         request = match provider.protocol {
             ProviderProtocol::OpenAI => request.bearer_auth(secret),
             ProviderProtocol::Anthropic => request.header("x-api-key", secret),
+            ProviderProtocol::Gemini => request.header("x-goog-api-key", secret),
         };
     }
     let response = match request.send() {
@@ -213,6 +214,12 @@ pub fn complete(
         ProviderProtocol::OpenAI => complete_openai(provider, endpoint, secret, system, messages),
         ProviderProtocol::Anthropic => {
             complete_anthropic(provider, endpoint, secret, system, messages)
+        }
+        // Gemini's generateContent is served by the capability tools and the
+        // provider's own endpoint; chat completes through the [OI] shape only
+        // for Antigravity-compatible hosts. Report honestly otherwise.
+        ProviderProtocol::Gemini => {
+            complete_gemini_chat(provider, endpoint, secret.unwrap_or(""), system, messages)
         }
     }
 }
@@ -347,6 +354,83 @@ fn complete_anthropic(
             input_tokens: input,
             output_tokens: output,
             cache_read_tokens: cache,
+            latency_ms,
+            ..UsageSample::default()
+        },
+    })
+}
+
+/// Gemini generateContent chat. Minimal text-only completion; grounded
+/// search and image generation live in provider_capabilities.rs.
+fn complete_gemini_chat(
+    provider: &ProviderConfig,
+    endpoint: &str,
+    secret: &str,
+    system: &str,
+    messages: &[ChatMessage],
+) -> Result<Completion, ChatModelError> {
+    let model = if provider.model.trim().is_empty() {
+        "gemini-2.5-flash"
+    } else {
+        &provider.model
+    };
+    let mut contents: Vec<Value> = Vec::new();
+    for message in messages {
+        contents.push(json!({
+            "role": if message.role == "assistant" { "model" } else { "user" },
+            "parts": [{"text": message.content}],
+        }));
+    }
+    let body = json!({
+        "contents": contents,
+        "systemInstruction": {"parts": [{"text": system}]},
+        "generationConfig": {"maxOutputTokens": 2048},
+    });
+    let url = format!("{endpoint}/v1beta/models/{model}:generateContent");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .map_err(|err| ChatModelError::Http(err.to_string()))?;
+    let started = Instant::now();
+    let response = client
+        .post(url)
+        .header("x-goog-api-key", secret)
+        .json(&body)
+        .send()
+        .map_err(|err| ChatModelError::Http(err.to_string()))?;
+    let status = response.status().as_u16();
+    let raw = response
+        .text()
+        .map_err(|err| ChatModelError::Decode(err.to_string()))?;
+    let latency_ms = (started.elapsed().as_millis() as u64).max(1);
+    if status < 200 || status >= 300 {
+        return Err(status_error(status, &raw, Some(secret)));
+    }
+    let parsed: Value =
+        serde_json::from_str(&raw).map_err(|err| ChatModelError::Decode(err.to_string()))?;
+    let text = parsed["candidates"][0]["content"]["parts"]
+        .as_array()
+        .and_then(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .first()
+                .cloned()
+        })
+        .unwrap_or_default()
+        .to_string();
+    let input = parsed["usageMetadata"]["promptTokenCount"]
+        .as_u64()
+        .unwrap_or(0);
+    let output = parsed["usageMetadata"]["candidatesTokenCount"]
+        .as_u64()
+        .unwrap_or(0);
+    Ok(Completion {
+        text,
+        sample: UsageSample {
+            input_tokens: input,
+            output_tokens: output,
             latency_ms,
             ..UsageSample::default()
         },

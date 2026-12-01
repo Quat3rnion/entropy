@@ -1298,6 +1298,7 @@ impl Controller {
                             memory: Some(self.memory.clone()),
                             plugins: Some(self.plugins.clone()),
                             lsp: Some(self.lsp.clone()),
+                            providers: Some(self.providers.as_ref()),
                             extensions: Some(self.extensions.clone()),
                             schedules: Some(self.schedules.clone()),
                             agent: Some("orchestrator".to_string()),

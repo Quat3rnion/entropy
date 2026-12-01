@@ -15,7 +15,7 @@ use harness::usage::UsageLedger;
 use harness::workspace::Workspace;
 use std::sync::Arc;
 
-fn context(repo: &DisposableRepo) -> ToolContext {
+fn context<'a>(repo: &'a DisposableRepo) -> ToolContext<'a> {
     ToolContext {
         root: repo.root.clone(),
         workspace: Arc::new(Workspace::new(repo.root.clone())),

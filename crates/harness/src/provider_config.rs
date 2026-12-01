@@ -28,6 +28,8 @@ pub enum ProviderProtocol {
     #[default]
     OpenAI,
     Anthropic,
+    /// Google Gemini API (generativelanguage or Antigravity cloudcode).
+    Gemini,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +200,7 @@ impl ProviderStore {
                 match config.protocol {
                     ProviderProtocol::OpenAI => "openai",
                     ProviderProtocol::Anthropic => "anthropic",
+                    ProviderProtocol::Gemini => "gemini",
                 },
                 serde_json::to_string(&config.models)
                     .map_err(|e| ProviderError::Io(e.to_string()))?,
@@ -264,10 +267,10 @@ impl ProviderStore {
                     model: row.get(3)?,
                     endpoint: row.get(4)?,
                     auth: serde_json::from_str(&auth).map_err(|_| rusqlite::Error::InvalidQuery)?,
-                    protocol: if protocol == "anthropic" {
-                        ProviderProtocol::Anthropic
-                    } else {
-                        ProviderProtocol::OpenAI
+                    protocol: match protocol.as_str() {
+                        "anthropic" => ProviderProtocol::Anthropic,
+                        "gemini" => ProviderProtocol::Gemini,
+                        _ => ProviderProtocol::OpenAI,
                     },
                     models: serde_json::from_str(&models).unwrap_or_default(),
                     enabled: enabled != 0,
