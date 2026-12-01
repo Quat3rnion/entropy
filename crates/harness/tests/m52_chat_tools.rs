@@ -150,3 +150,29 @@ fn a_denied_tool_is_not_offered_to_the_model() {
     assert!(!names.contains(&"managed_shell"), "{names:?}");
     assert!(names.contains(&"read"), "{names:?}");
 }
+
+const CALL_MISSING: &str = r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c9","type":"function","function":{"name":"read","arguments":"{\"path\":\"missing.txt\"}"}}]}}]}"#;
+const RECOVER: &str =
+    r#"{"choices":[{"message":{"role":"assistant","content":"That file does not exist."}}]}"#;
+
+#[test]
+fn a_failing_tool_returns_its_error_to_the_model() {
+    let (base, seen) = serve(vec![CALL_MISSING, RECOVER]);
+    let (controller, project) = controller_with_project("m52-error", &base);
+    let response = controller
+        .chat(&project, None, "read missing.txt", None, None)
+        .unwrap();
+    assert!(response.error.is_none(), "{:?}", response.error);
+    assert_eq!(response.text, "That file does not exist.");
+    let requests = seen.lock().unwrap();
+    let result = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("the error went back as a tool result");
+    assert!(
+        result["content"].as_str().unwrap().starts_with("error:"),
+        "{result}"
+    );
+}

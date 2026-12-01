@@ -299,6 +299,10 @@ pub struct RunOptions<'a> {
     /// Receives each tool call, tool result and approval wait as it happens,
     /// on the loop's own thread.
     pub observer: Option<&'a (dyn Fn(crate::chat_model::ChatEvent) + Sync)>,
+    /// Return a failing tool's error to the model as its result instead of
+    /// ending the run, so an interactive model can correct its arguments.
+    /// Workers keep the default (a tool error ends the run).
+    pub tool_errors_to_model: bool,
 }
 
 impl Default for RunOptions<'_> {
@@ -323,6 +327,7 @@ impl Default for RunOptions<'_> {
             history: None,
             system_extra: None,
             observer: None,
+            tool_errors_to_model: false,
         }
     }
 }
@@ -1065,10 +1070,22 @@ impl AgentLoop {
                                         revision: None,
                                     }
                                 } else {
-                                    let executed = self
-                                        .tools
-                                        .call(&call.name, &call.arguments, ctx, &egress)
-                                        .map_err(|e| AgentError::Tool(e.to_string()))?;
+                                    let executed = match self.tools.call(
+                                        &call.name,
+                                        &call.arguments,
+                                        ctx,
+                                        &egress,
+                                    ) {
+                                        Ok(executed) => executed,
+                                        Err(error) if options.tool_errors_to_model => ToolResult {
+                                            output: format!("error: {error}"),
+                                            log_handle: None,
+                                            revision: None,
+                                        },
+                                        Err(error) => {
+                                            return Err(AgentError::Tool(error.to_string()))
+                                        }
+                                    };
                                     if let Some(ledger) = options.effects {
                                         let reference = executed
                                             .revision

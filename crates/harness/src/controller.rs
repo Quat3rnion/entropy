@@ -500,6 +500,7 @@ impl Controller {
                     system_extra: Some(system),
                     observer: Some(&observer),
                     context_budget: Some(96_000),
+                    tool_errors_to_model: true,
                     ..crate::agent::RunOptions::default()
                 };
                 let outcome = loop_.run_with(&goal, policy, &ctx, options);
