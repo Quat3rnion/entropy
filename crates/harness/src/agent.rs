@@ -930,11 +930,14 @@ impl AgentLoop {
                                                     )))
                                                 }
                                                 _ => {
-                                                    let _ = store.request(
-                                                        &agent_name,
-                                                        &call.name,
-                                                        &arguments_hash,
-                                                    );
+                                                    let request_id = store
+                                                        .request(
+                                                            &agent_name,
+                                                            &call.name,
+                                                            &arguments_hash,
+                                                        )
+                                                        .map(|request| request.id)
+                                                        .unwrap_or_default();
                                                     emit_trace(
                                                         options.traces,
                                                         &trace_id,
@@ -949,6 +952,8 @@ impl AgentLoop {
                                                         crate::chat_model::ChatEvent::AwaitingApproval {
                                                             id: call.id.clone(),
                                                             name: call.name.clone(),
+                                                            request_id: request_id.clone(),
+                                                            arguments: call.arguments.clone(),
                                                         },
                                                     );
                                                     // Wait a bounded window for the

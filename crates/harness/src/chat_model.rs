@@ -81,8 +81,14 @@ pub enum ChatEvent {
         name: String,
         output: String,
     },
-    /// An Ask-gated call is waiting for the operator's decision.
-    AwaitingApproval { id: String, name: String },
+    /// An Ask-gated call is waiting for the operator's decision. Approve or
+    /// deny it with POST /api/permissions/approvals/:request_id/(approve|deny).
+    AwaitingApproval {
+        id: String,
+        name: String,
+        request_id: String,
+        arguments: Value,
+    },
 }
 
 /// Splits inline `<think>...</think>` reasoning out of answer text that

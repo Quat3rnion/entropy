@@ -2598,9 +2598,18 @@ impl Api {
                         }),
                     )
                 }
-                ChatEvent::AwaitingApproval { id, name } => {
-                    frame("approval", &json!({"id": id, "name": name}))
-                }
+                ChatEvent::AwaitingApproval {
+                    id,
+                    name,
+                    request_id,
+                    arguments,
+                } => frame(
+                    "approval",
+                    &json!({
+                        "id": id, "name": name, "request_id": request_id,
+                        "arguments": arguments
+                    }),
+                ),
             };
             emit(&text);
         };

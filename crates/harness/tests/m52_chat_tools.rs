@@ -206,3 +206,42 @@ fn parallel_tool_calls_keep_board_and_services() {
     assert!(results[0].contains("visible card"), "{results:?}");
     assert!(results[1].contains("hello from notes"), "{results:?}");
 }
+
+/// An Ask-gated tool in chat emits an approval event with the request id the
+/// operator approves; the call then runs within the same answer.
+#[test]
+fn an_ask_gated_tool_waits_for_approval_in_chat() {
+    let (base, _seen) = serve(vec![CALL_READ, ANSWER]);
+    let (controller, project) = controller_with_project("m52-ask", &base);
+    controller
+        .permissions
+        .set(
+            "orchestrator",
+            &PermissionSet {
+                default: ToolPermission::Allow,
+                rules: vec![ToolRule {
+                    pattern: "read".to_string(),
+                    permission: ToolPermission::Ask,
+                }],
+            },
+        )
+        .unwrap();
+    let approver = Arc::clone(&controller);
+    let mut events = Vec::new();
+    let response = controller
+        .chat_streaming(&project, None, "read notes", None, None, &mut |event| {
+            if let ChatEvent::AwaitingApproval { request_id, .. } = &event {
+                approver.permissions.approve(request_id).unwrap();
+            }
+            events.push(event);
+        })
+        .unwrap();
+    assert!(response.error.is_none(), "{:?}", response.error);
+    assert_eq!(response.text, "The file says hello.");
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, ChatEvent::AwaitingApproval { name, .. } if name == "read")));
+    assert!(events.iter().any(
+        |e| matches!(e, ChatEvent::ToolResult { output, .. } if output.contains("hello from notes"))
+    ));
+}
