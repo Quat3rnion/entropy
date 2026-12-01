@@ -33,9 +33,38 @@ sandbox and enforces grants in Rust.
 | `scope` | no | `{"type":"global"}` or `{"type":"project","id":"..."}`. Defaults to global. |
 
 Capabilities are grants, not declarations. The accepted values are
-`hooks:observe`, `hooks:control`, `storage`, `tools` and `commands`. Unknown
-values are refused. `hooks:control` is required for hooks that block or rewrite
-a tool call, model request or permission decision.
+`hooks:observe`, `hooks:control`, `storage`, `tools`, `commands` and
+`http:fetch`. Unknown values are refused. `hooks:control` is required for
+hooks that block or rewrite a tool call, model request or permission decision.
+`http:fetch` allows the plugin to make bounded HTTP GET requests through the
+SDK; without it the `entropy.http` function is not present.
+
+## Settings schema
+
+A manifest declares `settings`: typed fields the web UI renders as a config
+form, so plugin configuration never needs hand-edited files.
+
+| Field | Meaning |
+| --- | --- |
+| `key` | Config key written to the plugin's config JSON. |
+| `label` | Display label. |
+| `kind` | `text`, `number`, `boolean`, `secret` or `select`. |
+| `default` | Initial value. |
+| `description` | Help text shown under the field. |
+| `choices` | For `select`: the allowed values. |
+| `required` | Validation refuses saves that leave this empty. |
+
+```json
+{"key": "provider", "label": "Search provider", "kind": "select",
+ "default": "searxng", "choices": ["searxng", "brave", "tavily"],
+ "required": true}
+```
+
+Saving config through `PUT /api/plugins/:id/config` validates every field
+against this schema. Setting a field to `null` clears it; clearing a required
+field is refused. A `secret` field's value is never returned: the API and UI
+see `[configured]` while a value is stored, and the UI form leaves the field
+blank on load and only sends a value when the operator types one.
 
 ## Install, trust and enable
 
@@ -110,6 +139,24 @@ A table of three functions, each taking a table with `key`:
 Requires `storage`. Values are scoped to `(plugin id, plugin scope, key)`.
 Writes are staged during the invocation and persisted afterwards, so a Lua
 error cannot leave half-applied state.
+
+### `entropy.http({url, headers, timeout})`
+
+Make one bounded HTTP GET request. Requires the `http:fetch` capability. The
+URL must start with `http://` or `https://`, at most 16 headers, timeout 1-30
+seconds. Returns `{status, body}` with the body capped at 256 KB. There is no
+POST, no raw sockets and no filesystem access; a plugin that needs more than
+this should not be a plugin.
+
+### `entropy.json.decode(text)` / `entropy.json.encode(table)`
+
+Parse JSON text into a Lua table and serialise a table back. Always available;
+parsing is data work with no authority.
+
+### `entropy.args`
+
+The argument table passed by the controller when it executes a plugin tool
+function. Read-only.
 
 ### `entropy.log({message="..."})`
 
@@ -186,6 +233,20 @@ function setup(entropy)
   })
 end
 ```
+
+## Controller-executed plugin tools
+
+A plugin registers a tool with `entropy.register`, and the controller executes
+a plain global Lua function for each call. The bundled web-search plugin
+exposes `entropy_search(args)`: the controller passes `{query, count, options,
+resolved_key}` as `entropy.args`-style arguments, where `resolved_key` is the
+provider API key resolved from the declared environment variable. Lua never
+reads the environment itself; secrets arrive as data and are never stored.
+The function returns `{provider, results, answer}` and the controller renders
+it with the same citation and untrusted-data contract as built-in tools.
+
+Trust gates execution: `call_function` refuses a plugin that is not trusted
+and enabled, so capability grants control network access, not just intent.
 
 ## Controller API
 
