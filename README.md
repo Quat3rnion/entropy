@@ -32,8 +32,8 @@ directory. Entropy does not need an external database service.
   deterministic dreaming.
 - Agents, model routes with fallbacks, tool permissions and operator-trusted
   skills.
-- Providers with encrypted inline credentials, presets and live model
-  discovery.
+- Providers with encrypted inline credentials, presets, live model discovery
+  and per-provider concurrency limits.
 - Schedules that run cards or prompts, including schedules created by agents.
 - GitLab integration: browse and import issues and merge requests as cards,
   link cards to items and report completion back to the forge.

@@ -156,6 +156,13 @@ See `docs/lsp.md` for states and the registry.
 | GET | `/api/lsp` | Registry rows with state, resolved path, hints, overrides. |
 | PUT | `/api/lsp/:language` | Set the command override and enabled flag. |
 
+## Provider concurrency
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/concurrency` | Per-provider limits and live counters. |
+| PUT | `/api/concurrency/:provider_id` | Set or clear `{max}`; `0` pauses the provider. |
+
 ## Skills, MCP servers and registry index
 
 See `docs/skills-and-mcp.md` for the trust model.

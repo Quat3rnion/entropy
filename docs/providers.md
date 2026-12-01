@@ -52,6 +52,15 @@ Creating a provider runs the same probe and caches the discovered model list.
 the configured model is not in the list, refresh adopts the first discovered
 id. `GET /api/providers/:id/models` returns the cached ids.
 
+## Concurrency limits
+
+`PUT /api/concurrency/:id {max}` sets how many inference requests may run
+against a provider at once; `null` clears the cap and `0` pauses the provider
+entirely. Chat fails fast with a "Model busy" error when a provider is at its
+cap; prompt schedules defer and retry on the next sweep. Permits are RAII
+guards, so a crashed run cannot wedge a provider. Limits live in
+`concurrency.db`; counters reset on controller restart.
+
 ## Chat inference
 
 `POST /api/chat` accepts optional `provider_id` and `route_key`. A conversational
