@@ -2,6 +2,7 @@
   // GitLab connection and settings of one project: GET/PUT /api/projects/:id/forge and GET /api/forge/whoami.
   // The token stays on the controller host; this page knows only the NAME of the environment variable that holds it.
   // A save makes the controller ask GitLab who the token belongs to at once, so a wrong name or a refused token shows here, not later.
+  import InfoNote from './InfoNote.svelte';
   import {untrack} from 'svelte';
   import Combo from './Combo.svelte';
   import {ui, submit} from '../lib/store.svelte.js';
@@ -74,7 +75,7 @@
             <li>Enter the variable <b>name</b> below and save. The controller asks GitLab who the token belongs to at once and shows the account here.</li>
             <li>Choose the GitLab project and its default branch from the lists, then save again.</li>
           </ol>
-          <p class="hint xs">Test connection works before you save: with no saved name the controller tries <code>{DEFAULT_TOKEN_VAR}</code>.</p>
+          <p class="hint xs"><InfoNote topic="testing the connection">Test connection works before you save: with no saved name the controller tries <code>{DEFAULT_TOKEN_VAR}</code>.</InfoNote></p>
         </div>
       {:else}
         <dl class="kv small-kv" data-forge-settings>

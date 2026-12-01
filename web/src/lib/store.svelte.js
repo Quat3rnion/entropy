@@ -1,6 +1,6 @@
 import {api, post, del, readAll, enc} from './api.js';
 import * as prefs from './prefs.js';
-import {shortId, makeReceipt, pushReceipt, toggleIn} from './format.js';
+import {shortId, makeReceipt, pushReceipt, toggleIn, applyCard} from './format.js';
 import {readinessTarget} from './catalog.js';
 
 const storage = typeof localStorage !== 'undefined' ? localStorage : null;
@@ -26,6 +26,7 @@ export const ui = $state({
   sections: null, sectionsError: '', moving: {}, chat: {}, chatHistory: [], chatModel: {},
   cardList: null, cardsError: '', forgeLinks: null, forgeLinksError: '', agents: null, agentsGlobal: null, agentsError: '',
   health: null, usage: null, usageError: '', runs: null, now: Date.now(),
+  stalled: null, stalledError: '', stalledAbsent: false,
   receipts: [], lastTick: null, readiness: null, readinessError: '', readyDismissed: readDismissed(), createOpen: false,
   busy: false, notice: '', failure: ''
 });
@@ -87,7 +88,21 @@ export async function refreshBoard() {
   const next = await readAll({board: `/board?project=${enc(project)}`, settings: `/projects/${enc(project)}/settings`});
   if (token !== boardToken || project !== ui.project) return;
   ui.board = next.board; ui.settings = next.settings; ui.boardErrors = next.errors; ui.loadedAt = Date.now();
-  refreshMeta(project); refreshCardList(); refreshSections(); refreshForgeLinks();
+  refreshMeta(project); refreshCardList(); refreshSections(); refreshForgeLinks(); refreshStalled();
+}
+
+// Stalled running cards (M7.25): the controller decides what is stalled (no heartbeat for 10 minutes by default). An older controller
+// answers 404; then the list stays null and the page says it cannot tell.
+export async function refreshStalled() {
+  const project = ui.project;
+  if (!project) { ui.stalled = null; return; }
+  try {
+    const rows = await api(`/projects/${enc(project)}/stalled`);
+    if (project === ui.project) { ui.stalled = Array.isArray(rows) ? rows : []; ui.stalledError = ''; ui.stalledAbsent = false; }
+  } catch (e) {
+    if (project !== ui.project) return;
+    ui.stalled = null; ui.stalledAbsent = /\(404\)$/.test(e.message); ui.stalledError = ui.stalledAbsent ? '' : e.message;
+  }
 }
 
 export async function refreshCardList() {
@@ -171,7 +186,7 @@ export function openProject(id, name = '') {
   const changed = id !== ui.project;
   ui.project = id; ui.recents = prefs.remember(ui.recents, id, name);
   if (changed) {
-    boardToken++; ui.board = null; ui.settings = null; ui.meta = {}; ui.boardErrors = []; ui.cardList = null; ui.cardsError = ''; ui.forgeLinks = null; ui.forgeLinksError = ''; ui.sections = null; ui.sectionsError = '';
+    boardToken++; ui.board = null; ui.settings = null; ui.meta = {}; ui.boardErrors = []; ui.cardList = null; ui.cardsError = ''; ui.forgeLinks = null; ui.forgeLinksError = ''; ui.sections = null; ui.sectionsError = ''; ui.stalled = null; ui.stalledError = ''; ui.stalledAbsent = false;
     selectCard(''); ui.sessions = null; ui.session = '';
     refreshSessions();
     ui.notice = ui.failure = '';
@@ -277,6 +292,16 @@ export const createCard = fields => submit(async () => {
 
 const selectedTitle = () => ui.detail?.card?.title ?? cards().find(c => c.id === ui.selected)?.title ?? shortId(ui.selected);
 const reload = () => Promise.all([refreshBoard(), refreshDetail(), refreshCardList()]);
+
+// Release a stalled running card back to ready (POST /api/cards/:id/release). Only the operator does this; nothing calls it on a timer.
+// The controller answers with the card, which replaces the board row at once; the board, detail and stalled list are then read again.
+export const releaseCard = (id, title = '') => submit(async () => {
+  const card = await post(`/cards/${enc(id)}/release`);
+  ui.board = applyCard(ui.board, card);
+  if (ui.detail?.card?.id === card?.id) ui.detail = {...ui.detail, card: {...ui.detail.card, ...card}};
+  await Promise.all([reload(), refreshStalled(), refreshRuns()]);
+  return card;
+}, c => `Released "${c?.title ?? title}". It is now ${c?.status ?? 'updated'}.`, title);
 
 export const cardAction = action => submit(async () => {
   const r = await post(`/cards/${enc(ui.selected)}/${action}`);

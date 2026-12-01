@@ -1,6 +1,7 @@
 <script>
   // Language servers on the controller host (GET /api/lsp, PUT /api/lsp/:language). The controller resolves each server on its own PATH and never
   // installs one: an install command is shown for the operator to run on the host. Languages come from the loaded list; the PUT path is the row's.
+  import InfoNote from './InfoNote.svelte';
   import {onMount} from 'svelte';
   import {ui, submit} from '../lib/store.svelte.js';
   import {api, put, enc} from '../lib/api.js';
@@ -24,13 +25,13 @@
 </script>
 
 <div class="stack" data-lsp>
-  <p class="note info" role="note" data-lsp-what><b>What this enables.</b> When an agent's <code>diagnostics</code> tool is given a file path, the controller asks the language server for that file and returns its real diagnostics, with an honest status (ok, or pending when the server has not answered yet). A server that is not installed only means LSP diagnostics are unavailable for that language. For Rust, the whole-workspace <code>cargo check</code> still runs when no path is given.</p>
+  <p class="hint">Agents get real diagnostics from these servers.<InfoNote topic="language servers" data-lsp-what><b>What this enables.</b> When an agent's <code>diagnostics</code> tool is given a file path, the controller asks the language server for that file and returns its real diagnostics, with an honest status (ok, or pending when the server has not answered yet). A server that is not installed only means LSP diagnostics are unavailable for that language. For Rust, the whole-workspace <code>cargo check</code> still runs when no path is given.</InfoNote></p>
 
   <section class="panel" aria-labelledby="lsp-h">
     <header><h2 id="lsp-h">Language servers {#if data}<span class="count" data-lsp-count>{rows.length}</span>{/if}</h2>
       <span class="cluster">{#if data}<span class="faint xs" data-lsp-summary>{counts.installed} installed, {counts.missing} not installed, {counts.disabled} disabled</span>{/if}<button class="btn small" onclick={load}>Refresh</button></span></header>
     <div class="body">
-      <p class="hint xs" data-lsp-host>The controller looks each server up on its own host (its PATH, or the path you set). It never runs an install command: install a server on the controller host yourself, then press Refresh.</p>
+      <p class="hint xs">Install servers on the controller host yourself.<InfoNote topic="server lookup" data-lsp-host>The controller looks each server up on its own host (its PATH, or the path you set). It never runs an install command: install a server on the controller host yourself, then press Refresh.</InfoNote></p>
       {#if err}<p class="note {missing ? 'warn' : 'bad'}" role={missing ? 'status' : 'alert'} data-lsp-error>{missing ? 'This controller has no language server endpoint (HTTP 404). ' : 'The language servers could not be read. '}{err}</p>
       {:else if !data}<p class="hint">Reading language servers...</p>
       {:else if !rows.length}<div class="empty left" data-lsp-empty><h3>No language servers are configured for this controller</h3><p>The controller declares no language. Install a server on the controller host, for example <code>rustup component add rust-analyzer</code>, update the controller if it is older than language server support, then press Refresh.</p></div>
@@ -67,7 +68,7 @@
             </tbody>
           </table>
         </div>
-        <p class="hint xs">The command field overrides the default server for one language: a program name looked up on the host's PATH, or an absolute path. Empty it and save to go back to the default. The language list is fixed by the controller.</p>
+        <p class="hint xs"><InfoNote topic="the command field">The command field overrides the default server for one language: a program name looked up on the host's PATH, or an absolute path. Empty it and save to go back to the default. The language list is fixed by the controller.</InfoNote></p>
       {/if}
     </div>
   </section>

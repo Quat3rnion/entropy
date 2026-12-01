@@ -116,3 +116,13 @@ Both mock the controller with `page.route` (registry calls never reach a third-p
 ## Git (M7.18)
 
 `suites/git.cjs` reads the scratch controller's real fixture checkout (`scratch.sh` commits a history with fixed dates). Mocks are used only for states that a read-only pass cannot make: remote branches, a dirty switch, an unmerged refusal, a conflicted stash, and a dirty worktree. The `WRITE git` test changes the real checkout end to end: branch create, switch and delete, stashes, and a card worktree. It leaves the checkout clean. The alignment layout guard also opens a commit, the branches and the stashes at every viewport.
+
+## Popup notes and the audit (M7.25)
+
+`suites/m725.cjs` covers `InfoNote.svelte`: mouse hover with a delay, click, touch tap (a separate `hasTouch` context at 360px), Enter and
+Space, Escape (focus stays on the trigger), a press outside and blur; every Chat note opens inside the viewport at 360px and desktop; a
+sample of views carries "About ..." notes. It also covers stalled running cards: the job strip (warning tone, no pulse), the list's stalled
+badge with its reason in a note, and the inspector's two-step Release (`POST /api/cards/:id/release`, mocked with `page.route`). The live
+read-only test compares the chat route note and the stalled marks with `GET /api/model-routes`, `/api/runs` and
+`/api/projects/:id/stalled`. Explanations now live in popups, so other suites read their text with `textContent()` or `innerText()`
+and never wait for them to be visible.

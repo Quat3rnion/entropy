@@ -1,5 +1,6 @@
 <script>
   // Skills: SKILL.md knowledge documents. Installed (your records, proposals first reviewed) and Browse skills.sh (a local index of a third-party catalog).
+  import InfoNote from './InfoNote.svelte';
   import Tabs from './Tabs.svelte';
   import CatalogPanel from './CatalogPanel.svelte';
   import RegistryBrowser from './RegistryBrowser.svelte';
@@ -8,7 +9,7 @@
 </script>
 
 <div class="stack">
-  <div class="view-head"><h2 style="font-size:var(--fs-lg)">Skills</h2><span class="faint">SKILL.md instructions that chat loads when you name them with <code>$skill</code>. Never executed.</span></div>
+  <div class="view-head"><h2 style="font-size:var(--fs-lg)">Skills</h2><InfoNote topic="skills" data-view-note>SKILL.md instructions. Chat adds the text of a trusted, enabled skill to the model request when a message names it with <code>$name</code>. A skill is never run as code.</InfoNote></div>
   <div class="toolbar"><Tabs {tabs} bind:value={tab} label="Skills views" idPrefix="sk" /></div>
   <div id="sk-panel" role="tabpanel" aria-labelledby="sk-{tab}">
     {#if tab === 'installed'}<CatalogPanel kind="skill" reloadKey={reload} />

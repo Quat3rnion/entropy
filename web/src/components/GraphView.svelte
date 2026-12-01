@@ -1,5 +1,6 @@
 <script>
   // Dependency graph: cards are nodes, each dependency is a connector from the parent to the card. SVG and Svelte only.
+  import InfoNote from './InfoNote.svelte';
   import {ui, selectCard} from '../lib/store.svelte.js';
   import {graphLayout, fitScale, shortId, NODE} from '../lib/format.js';
   let {cards, all} = $props();
@@ -36,11 +37,11 @@
   <div class="toolbar graph-tools" role="group" aria-label="Graph view controls">
     <button class="btn small" onclick={() => zoom(1 / 1.2)} aria-label="Zoom out">-</button><button class="btn small" onclick={() => zoom(1.2)} aria-label="Zoom in">+</button>
     <button class="btn small" onclick={fit}>Fit</button><button class="btn small" onclick={() => (view = {x: NODE.pad, y: NODE.pad, k: 1})}>100%</button>
-    <span class="faint xs">{g.nodes.length} nodes, {g.edges.length} connectors | zoom {Math.round(view.k * 100)}% | drag the background to pan, Ctrl and wheel to zoom, arrow keys pan, + - 0 zoom and fit</span>
+    <span class="faint xs">{g.nodes.length} nodes, {g.edges.length} connectors | zoom {Math.round(view.k * 100)}%</span><InfoNote topic="graph controls">Drag the background to pan. Ctrl and the wheel zoom. Arrow keys pan; + and - zoom; 0 fits the graph.</InfoNote>
   </div>
   {#if g.cycleIds.length}<p class="note bad" role="alert" data-graph-note="cycle"><b>Dependency cycle.</b> {g.cycleIds.length} cards form a loop: {g.cycleIds.map(nameOf).join(', ')}. The connectors that close the loop are dashed red. The controller rejects new cycles, so this comes from existing data.</p>{/if}
   {#if g.missing.length}<p class="note warn" role="status" data-graph-note="missing"><b>{g.missing.length} dependency {g.missing.length === 1 ? 'target is' : 'targets are'} not among the loaded cards</b> ({g.missing.map(shortId).join(', ')}); shown as dashed placeholder nodes.</p>{/if}
-  {#if g.hiddenEdges}<p class="note info" data-graph-note="hidden">{g.hiddenEdges} {g.hiddenEdges === 1 ? 'connector is' : 'connectors are'} hidden because a card is filtered out (status filter, search or archived).</p>{/if}
+  {#if g.hiddenEdges}<p class="note info slim" role="status" data-graph-note="hidden">{g.hiddenEdges} {g.hiddenEdges === 1 ? 'connector is' : 'connectors are'} hidden because a card is filtered out (status filter, search or archived).</p>{/if}
   {#if !g.nodes.length}<div class="empty"><h3>No cards to draw</h3><p>No card matches the filters.</p></div>
   {:else}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->

@@ -5,6 +5,7 @@
   // so a preview shows the bytes this page still holds from the upload and otherwise only the record. Nothing here reads a file's content on the controller.
   import {tick} from 'svelte';
   import ConfirmButton from './ConfirmButton.svelte';
+  import InfoNote from './InfoNote.svelte';
   import Dialog from './Dialog.svelte';
   import {ui, cardChoices, projectRows} from '../lib/store.svelte.js';
   import {api, post, del, enc} from '../lib/api.js';
@@ -197,14 +198,14 @@
       <input type="file" multiple hidden bind:this={fileInput} onchange={picked} aria-label="Choose files to attach" data-file-input>
     </div>
     <button class="btn primary small" disabled={sending || !text.trim()}>{sending ? 'Sending...' : 'Send'}</button>
-    <span class="faint xs c-keys">Enter sends. Shift+Enter adds a line. Up and Down recall earlier messages.</span>
+    <span class="c-keys"><InfoNote topic="composer keys">Enter sends. Shift+Enter adds a line. Up and Down recall earlier messages.</InfoNote></span>
   </div>
   <p class="hint xs c-limit" data-limit>Files up to {MAX_LABEL}. Attached file content may be sent to the providers you configured. Drop files here, paste an image, or use +.</p>
   {#if uploadErr}<p class="note bad" role="alert" data-upload-error>{uploadErr}</p>{/if}
   {#if cmdErr}<p class="hint err">Slash commands could not be loaded, so they are not suggested: {cmdErr}</p>{:else if cmdLoading}<p class="hint xs" role="status">Loading slash commands from the controller...</p>{/if}
   {#if skillErr}<p class="hint err">Skills could not be loaded, so only the built-in skill is suggested: {skillErr}</p>{/if}
   {#if toolErr}<p class="hint err">Tools could not be loaded, so they are not suggested: {toolErr}</p>{/if}
-  {#if catalogLine}<p class="hint xs c-cat" data-catalog>{catalogLine}</p>{/if}
+  {#if catalogLine}<p class="hint xs c-cat" data-catalog>{catalogLine}<InfoNote topic="skills in chat">Chat recognises every skill of this project, and the user-scope skills that are trusted and enabled. Only a trusted, enabled skill that a message names with <code>$name</code> adds its instructions to the model request (up to 6000 characters). An untrusted skill is recognised, but its instructions are not sent.</InfoNote></p>{/if}
 
   {#if sid}
     <details class="up-list">
@@ -255,7 +256,7 @@
   <Dialog title={refKind === 'file' ? 'Reference a project file' : 'Reference a card'} onclose={() => (refKind = '')} label="Close the reference picker">
     {#if refErr}<p class="note bad" role="alert">The project files could not be listed: {refErr}</p>{/if}
     <label class="field"><span>{refKind === 'file' ? 'Search the project root' : 'Search cards'}</span><input data-autofocus bind:value={refQ} autocomplete="off" spellcheck="false" onkeydown={refKey}></label>
-    <p class="hint xs">{refKind === 'file' ? 'Lists the top level of the enrolled directory. The text inserted is the absolute path on the controller host.' : 'Inserts the card title and its short id.'}</p>
+    <p class="hint xs">{refKind === 'file' ? 'Top level of the enrolled directory.' : 'Cards of this project.'}<InfoNote topic="references">{refKind === 'file' ? 'Lists the top level of the enrolled directory. The text inserted is the absolute path on the controller host.' : 'Inserts the card title and its short id.'}</InfoNote></p>
     {#if refKind === 'file' && refList === null && !refErr}<p class="hint">Loading...</p>
     {:else if !refShown.length}<p class="hint">{refOptions.length ? 'Nothing matches.' : refKind === 'file' ? 'The project root has no entries.' : 'This project has no cards.'}</p>
     {:else}<ul class="plain pk-list" aria-label={refKind === 'file' ? 'Project files' : 'Cards'}>

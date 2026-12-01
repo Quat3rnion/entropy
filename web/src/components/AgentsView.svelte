@@ -1,6 +1,7 @@
 <script>
   // Agents in Control Center, in three separate places: the orchestrator (a singleton), global agents (inherited by every project) and the agents of one
   // project. A project agent with the name of a global agent overrides it in that project. The controller stores and resolves them; names are scoped.
+  import InfoNote from './InfoNote.svelte';
   import {onMount} from 'svelte';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
@@ -89,12 +90,12 @@
 {/snippet}
 
 <div class="stack">
-  <p class="note info">A SOUL.md and a system prompt shape identity. They do not grant permissions: the tool allowlist and the Tool permissions policy are enforced by the controller.</p>
+  <p class="hint">A SOUL.md and a system prompt do not grant permissions.<InfoNote topic="agent identity">A SOUL.md and a system prompt shape identity. They do not grant permissions: the tool allowlist and the Tool permissions policy are enforced by the controller.</InfoNote></p>
 
   <section class="panel" aria-labelledby="ao-h">
     <header><h2 id="ao-h">Orchestrator</h2><span class="badge plain">single, not a named agent</span></header>
     <div class="body">
-      <p class="hint">The default orchestrator is one record. It is not in the global or project lists below and has no scope.</p>
+      <p class="hint">One record, without scope.<InfoNote topic="the default orchestrator">The default orchestrator is one record. It is not in the global or project lists below and has no scope.</InfoNote></p>
       {#if orchErr}<p class="note bad" role="alert">{orchErr}</p>
       {:else if !orch}<p class="hint">Loading...</p>
       {:else}

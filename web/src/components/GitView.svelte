@@ -1,6 +1,7 @@
 <script>
   // Git for the open project's enrolled checkout: status (GET /api/git/overview), timeline, branches and stashes.
   // The controller runs git with argument vectors in the project directory. This page never runs anything itself.
+  import InfoNote from './InfoNote.svelte';
   import {untrack} from 'svelte';
   import NoProject from './NoProject.svelte';
   import Tabs from './Tabs.svelte';
@@ -34,7 +35,7 @@
   <NoProject text="Git works on the enrolled checkout of one project." />
 {:else}
 <div class="stack" data-git>
-  <div class="view-head"><h2 style="font-size:var(--fs-lg)">Git</h2><span class="faint">The checkout of {projectLabel(ui.project)}. The controller runs git; nothing here discards work.</span></div>
+  <div class="view-head"><h2 style="font-size:var(--fs-lg)">Git</h2><InfoNote topic="the Git view" data-view-note>The checkout of {projectLabel(ui.project)}. The controller runs git on its host. Deleting a branch refuses unmerged work, and removing a card worktree refuses uncommitted files. Dropping a stash discards it, so Drop asks you to confirm first.</InfoNote></div>
 
   <section class="panel" aria-labelledby="gs-h" data-git-status>
     <header><h2 id="gs-h">Working copy</h2><button class="btn small" onclick={reloadAll} data-git-refresh>Refresh</button></header>

@@ -1,5 +1,6 @@
 <script>
   // Dependency edges in both directions. Candidates come from the loaded card list only.
+  import InfoNote from './InfoNote.svelte';
   import Combo from './Combo.svelte';
   import StatusMark from './StatusMark.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
@@ -60,5 +61,5 @@
       hint="Excludes this card, existing children, ancestors and running cards (a running child cannot be linked)." />
     <div><button class="btn small" disabled={ui.busy || !newChild} onclick={addChild}>Link child</button></div>
   </section>
-  <p class="hint">A child stays todo until every parent is done or archived. Done cards are not reopened: archive one and link a remediation card to it. The child's worker receives the parent's completion summary; the API does not serve that handoff, so it is not shown here.</p>
+  <p class="hint">Children wait for their parents.<InfoNote topic="links" data-links-note>A child stays todo until every parent is done or archived. Done cards are not reopened: archive one and link a remediation card to it. The child's worker receives the parent's completion summary; the API does not serve that handoff, so it is not shown here.</InfoNote></p>
 </div>

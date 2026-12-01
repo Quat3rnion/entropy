@@ -1,4 +1,5 @@
 <script>
+  import InfoNote from './InfoNote.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import {ui, createSection, deleteSection, renameSection, saveDefaultSections} from '../lib/store.svelte.js';
   import {STATUSES, STATUS_HELP, DEFAULT_SECTIONS, nextSectionPosition} from '../lib/format.js';
@@ -13,7 +14,7 @@
 <details class="disclosure" aria-label="Sections">
   <summary><b>Sections</b><span class="faint small">{ui.sections === null ? (ui.sectionsError ? 'could not be loaded' : 'loading') : sections.length ? `${sections.length} saved` : 'default columns, none saved'}</span></summary>
   <div class="dbody">
-    <p class="note info">A section is a board column that maps to <b>one card status</b>. The controller enforces the status rules: dropping a card in a section asks the controller to move it to that status, and it refuses moves the workflow does not allow (for example nothing moves into triage or todo by hand).</p>
+    <p class="hint">Each section is a board column for one card status.<InfoNote topic="sections" data-sections-note>A section is a board column that maps to <b>one card status</b>. Dropping a card in a section asks the controller to move it to that status. The controller refuses moves the workflow does not allow; for example, nothing moves into triage or todo by hand. Deleting a section does not change any card: cards whose status no section maps to appear in an Unmapped column. Reordering is not offered, because the controller has no update endpoint for sections.</InfoNote></p>
     {#if ui.sectionsError}<p class="note bad" role="alert">Sections could not be loaded: {ui.sectionsError}</p>{/if}
     {#if ui.sections && !sections.length}
       <p class="hint">This project has no saved sections, so the board shows one default column per status. Save them to rename, remove or add columns.</p>
@@ -42,6 +43,5 @@
       <p id="sec-h" class="hint" class:bad-t={dup}>{dup ? 'A section with this name already exists in the project.' : STATUS_HELP[status]}</p>
       <div><button class="btn small primary" disabled={ui.busy || !name.trim() || dup || ui.sections === null}>Add section</button></div>
     </form>
-    <p class="hint">Deleting a section does not change any card. Cards whose status no section maps to appear in an Unmapped column. Reordering sections is not offered: the controller has no update endpoint.</p>
   </div>
 </details>

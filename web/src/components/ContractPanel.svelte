@@ -1,6 +1,7 @@
 <script>
   // Completion contract and its evidence. Required checks come from the card's completion.contract_set events
   // (the API has no read endpoint for the contract). Recorded checks come from GET /api/checks/:id.
+  import InfoNote from './InfoNote.svelte';
   import StatusMark from './StatusMark.svelte';
   import {contractFrom, contractRows, relTime} from '../lib/format.js';
   import {checkState} from '../lib/checks.js';
@@ -16,7 +17,7 @@
   <h3>Completion contract</h3>
   {#if !events}<p class="hint err">The card events could not be read, so the contract is unknown. This is not the same as no contract.</p>
   {:else if !contract}
-    <p class="hint">No completion contract is recorded for this card, so completion does not require named checks.{compact ? '' : ' The API has no read endpoint for the contract; it is read from the card events.'}</p>
+    <p class="hint">No completion contract is recorded for this card, so completion does not require named checks.{#if !compact}<InfoNote topic="the contract source">The API has no read endpoint for the contract; it is read from the card events.</InfoNote>{/if}</p>
   {:else}
     <p class="muted small">{contract.checks.length} required {contract.checks.length === 1 ? 'check' : 'checks'}, set {relTime(contract.at, ui.now)}.
       {#if !checks}<b class="warn-t">Recorded checks could not be read, so the state of each required check is unknown.</b>
@@ -32,7 +33,7 @@
         {/each}
       </ul>
     {/if}
-    <p class="hint">A missing check is <code class="state not_run">not_run</code>, never passed.</p>
+    <p class="hint">Missing checks are <code class="state not_run">not_run</code>.<InfoNote topic="missing checks">A missing check is <code class="state not_run">not_run</code>, never passed. The controller refuses completion until every required check has a recorded pass.</InfoNote></p>
   {/if}
   {#if checks && contract && rows.extra.length}
     <h4>Other recorded checks (not in the contract)</h4>

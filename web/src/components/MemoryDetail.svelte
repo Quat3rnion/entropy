@@ -1,6 +1,7 @@
 <script>
   // Detail of one memory entry from GET /api/memory/explain/:id: provenance, salience and confidence, access count, incoming and outgoing links, supersession,
   // and the actions on it (edit, retract, delete, add or remove a typed link, supersede). Everything shown comes from the controller; ids are chosen, not typed.
+  import InfoNote from './InfoNote.svelte';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import Markdown from './Markdown.svelte';
@@ -105,7 +106,7 @@
       {#if e.status !== 'active'}<button class="btn small" disabled={ui.busy} onclick={() => setStatus('active', null)}>Make active again</button>{/if}
       <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy} onconfirm={remove} />
     </div>
-    <p class="hint xs">Retract keeps the entry and its links but recall stops returning it. Delete removes the entry and every link that touches it.</p>
+    <p class="hint xs"><InfoNote topic="retract and delete">Retract keeps the entry and its links but recall stops returning it. Delete removes the entry and every link that touches it.</InfoNote></p>
 
     {#if adding}
       <form class="form item-card" id="lf-{uid}" onsubmit={ev => { ev.preventDefault(); addLink(); }} aria-label="Add a link" data-link-form>
@@ -125,7 +126,7 @@
       <details class="disclosure"><summary>Mark superseded by another entry</summary>
         <div class="dbody"><Combo label="Replaced by" bind:value={supBy} options={opts} empty="No other entry is loaded." placeholder="Search entries" />
           <div><button class="btn small" disabled={ui.busy || !supBy} onclick={() => setStatus('superseded', supBy)}>Mark superseded</button></div>
-          <p class="hint xs">This sets the status and the replaced-by field of this entry. It does not add a supersedes link; use Add link for that.</p></div></details>
+          <p class="hint xs"><InfoNote topic="supersession">This sets the status and the replaced-by field of this entry. It does not add a supersedes link; use Add link for that.</InfoNote></p></div></details>
     {/if}
   {/if}
 </div>

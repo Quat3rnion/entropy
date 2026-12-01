@@ -9,9 +9,11 @@ export function queueRows(depths, providers) {
 }
 
 /** One sentence for the drain answer. */
+// The controller counts an item as "ran" when it was taken from the queue and handled without an error. A scheduled prompt that finds
+// its provider busy again is deferred and queued again, and still counts there, so the text says "processed", not "ran".
 export function drainText(r) {
   const ran = r?.ran, failed = r?.failed;
-  if (!Number.isFinite(ran) || !Number.isFinite(failed)) return 'The controller did not report what ran.';
-  if (!ran && !failed) return 'Nothing ran: no queued item had a free slot, or the queues were empty.';
-  return `${ran} ${ran === 1 ? 'item' : 'items'} ran, ${failed} failed${failed ? ` and went back to the end of ${failed === 1 ? 'its queue' : 'their queues'}` : ''}.`;
+  if (!Number.isFinite(ran) || !Number.isFinite(failed)) return 'The controller did not report what it processed.';
+  if (!ran && !failed) return 'Nothing was processed: no queued item had a free slot, or the queues were empty.';
+  return `${ran} ${ran === 1 ? 'item' : 'items'} processed, ${failed} failed${failed ? ` and went back to the end of ${failed === 1 ? 'its queue' : 'their queues'}` : ''}. A processed scheduled prompt can be queued again if its provider is still busy.`;
 }

@@ -10,13 +10,14 @@
   import ChatComposer from './ChatComposer.svelte';
   import Readiness from './Readiness.svelte';
   import ChatRouteSwitch from './ChatRouteSwitch.svelte';
+  import InfoNote from './InfoNote.svelte';
   import {ui, projectLabel, goTo} from '../lib/store.svelte.js';
   import {readinessView, modelStep} from '../lib/catalog.js';
   import {api, post, enc} from '../lib/api.js';
   import {relTime, clock, sessionOptions, redactText, shortId, liveSession} from '../lib/format.js';
   import {chatModelOptions, chatModelFields, modelInfo} from '../lib/routing.js';
   import {isBusy} from '../lib/concurrency.js';
-  import {parseHelp, skillCatalog, makeTurn, actionInfo, actionStatus, visibleActions, bound, toolNames} from '../lib/orchestrator.js';
+  import {chatSkillRecords, parseHelp, skillCatalog, makeTurn, actionInfo, actionStatus, visibleActions, bound, toolNames} from '../lib/orchestrator.js';
 
   let sessions = $state(null), sessErr = $state(''), sid = $state(''), history = $state(null), histErr = $state('');
   let commands = $state(null), cmdErr = $state(''), cmdLoading = $state(false), skills = $state(null), skillErr = $state(''), tools = $state(null), toolErr = $state('');
@@ -24,7 +25,7 @@
   let text = $state(''), sending = $state(false), listEl = $state(), starting = $state(false);
   const key = $derived(`${ui.project}|${sid}`);
   const turns = $derived(ui.chat[key] ?? []);
-  const catalogLine = $derived(skills ? `${commands ? `${commands.length} commands` : 'Commands load the first time you type /'}, ${skills.length} skills${tools && !toolErr ? ` and ${tools.length} tools` : ''} from the controller. Chat recognises the skills of this project's catalog, not user-scope ones.` : '');
+  const catalogLine = $derived(skills ? `${commands ? `${commands.length} commands` : 'Commands load the first time you type /'}, ${skills.length} skills${tools && !toolErr ? ` and ${tools.length} tools` : ''} from the controller.` : '');
   const modelOpts = $derived(chatModelOptions((routes ?? []).filter(r => !r.project_id || r.project_id === ui.project), providers));
   const modelSel = $derived(ui.chatModel[ui.project] ?? '');
   const disabledCount = $derived((providers ?? []).filter(p => !p.enabled).length);
@@ -53,7 +54,8 @@
   }
   async function loadCatalogs() {
     skills = null; skillErr = ''; tools = null; toolErr = ''; if (!ui.project) return; const p = ui.project;
-    try { const r = await api(`/extensions?kind=skill&scope=project:${p}`); if (p === ui.project) skills = skillCatalog(r); } catch (e) { skillErr = e.message; skills = skillCatalog([]); }
+    // The controller recognises every project skill plus the trusted, enabled user-scope skills, so both lists are read.
+    try { const [r, u] = await Promise.all([api(`/extensions?kind=skill&scope=project:${p}`), api('/extensions?kind=skill&scope=user')]); if (p === ui.project) skills = skillCatalog(chatSkillRecords(r, u)); } catch (e) { skillErr = e.message; skills = skillCatalog([]); }
     try { const r = await api('/tools'); if (p === ui.project) tools = toolNames(r); } catch (e) { toolErr = e.message; tools = []; }
   }
   // The command catalog is the controller's own /help answer. It is asked for the first time a "/" is typed, so opening this view only reads. With no
@@ -108,7 +110,7 @@
   <NoProject text="Chat talks to the orchestrator of one project." />
 {:else}
 <div class="stack">
-  <Readiness variant="inline" compact why="Chat answers with a model. Until a provider is added, the controller can only reply with an error." />
+  <Readiness variant="inline" compact why="Chat answers with a model. Until a usable provider is added, plain messages get an error; slash commands still work." />
   <section class="panel console" aria-labelledby="ch-h">
     <header class="c-head">
       <h2 id="ch-h">Chat</h2>
@@ -120,15 +122,15 @@
     </header>
 
     {#if modelErr}<p class="note bad slim" role="alert" data-model-error>The model choices could not be fully loaded. {modelErr}</p>{/if}
-    <div class="c-modelbar"><span class="eyebrow">Model</span>
+    <div class="c-modelbar"><span class="c-lab"><span class="eyebrow">Model</span><InfoNote topic="the chat model" data-model-note>{modelSel ? (modelSel.startsWith('route:') ? 'Sent as route_key: the controller uses the first usable target of this route. When none is usable, it tries the orchestrator route, the route of this project, then the first enabled provider with credentials and a default model.' : 'Sent as provider_id: this provider answers directly, with no fallback. If it is disabled or has no credentials, the controller answers with an error.') : 'No model chosen: the controller picks one itself (the orchestrator route, the route of this project, then the first enabled provider with credentials and a default model). With none of these it answers with an error.'}{#if noRoutes}{' '}This controller has no model routes (HTTP 404), so only direct providers are listed.{/if}{#if disabledCount}{' '}{disabledCount} disabled {disabledCount === 1 ? 'provider is' : 'providers are'} not listed.{/if}</InfoNote></span>
       <div class="c-model" data-model-select><Combo label="Model for this chat" hideLabel bind:value={() => modelSel, v => (ui.chatModel[ui.project] = v)} options={modelOpts} clearable loading={routes === null && providers === null && !modelErr}
         empty="No model route and no enabled provider is loaded. The controller decides, and says if it has no model." placeholder="Model: controller default" /></div>
-    <p class="hint xs c-modelnote" data-model-note>{modelSel ? (modelSel.startsWith('route:') ? 'Sent as route_key: the controller uses the first usable target of the route.' : 'Sent as provider_id: this provider answers directly, with no fallback.') : 'No model chosen: the controller picks one itself. With none configured it answers with an error.'}{#if noRoutes}{' '}This controller has no model routes (HTTP 404), so only direct providers are listed.{/if}{#if disabledCount}{' '}{disabledCount} disabled {disabledCount === 1 ? 'provider is' : 'providers are'} not listed.{/if}</p></div>
+</div>
     <ChatRouteSwitch {routes} {providers} error={routesErr} absent={noRoutes} onsaved={reloadRoutes} />
 
     <aside class="c-strip" aria-label="Recent actions">
       <span class="eyebrow">Recent actions {#if recent.length}<span class="count">{recent.length}</span>{/if}</span>
-      {#if !recent.length}<span class="hint xs">Actions the controller applies for your messages are listed here, newest first.</span>
+      {#if !recent.length}<span class="hint xs">No actions yet.</span><InfoNote topic="recent actions">Actions the controller applies for your messages are listed here, newest first. They are kept for this browser tab only.</InfoNote>
       {:else}
         <ol class="plain rail-acts">
           {#each recent as r (r.id)}

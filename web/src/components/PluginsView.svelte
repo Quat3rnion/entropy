@@ -2,6 +2,7 @@
   // Plugins: sandboxed Lua hook code with capability grants (GET/POST /api/plugins, POST /:id/enable and /disable, PUT /:id/config, DELETE /:id, GET receipts, POST /api/plugins/emit).
   // An installed plugin is only a PROPOSAL: not trusted, not running, no SDK access. The operator grants capabilities one by one in a dialog that explains each. This page never
   // runs plugin code; the controller does. The SDK is documented in docs/plugin-api.md.
+  import InfoNote from './InfoNote.svelte';
   import {onMount} from 'svelte';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
@@ -48,8 +49,8 @@
 </script>
 
 <div class="stack">
-  <div class="view-head"><h2 style="font-size:var(--fs-lg)">Plugins</h2><span class="faint">Sandboxed Lua hook code. It can do only what you grant it.</span></div>
-  <p class="note info" role="note" data-what>{PLUGIN_WHAT} The SDK and the events are documented in <code>docs/plugin-api.md</code>. Plugins are not skills and not MCP servers: a skill is text for a model, an MCP server is an external tool server.</p>
+  <div class="view-head"><h2 style="font-size:var(--fs-lg)">Plugins</h2><InfoNote topic="plugins" data-view-note>Sandboxed Lua hook code. It can do only what you grant it.</InfoNote></div>
+  <p class="hint">Plugins run sandboxed Lua with only the capabilities you grant.<InfoNote topic="what a plugin is" data-what>{PLUGIN_WHAT} The SDK and the events are documented in <code>docs/plugin-api.md</code>. Plugins are not skills and not MCP servers: a skill is text for a model, an MCP server is an external tool server.</InfoNote></p>
 
   <section class="panel" aria-labelledby="pl-h">
     <header><h2 id="pl-h">Plugins {#if list}<span class="count" data-count>{list.length}</span>{/if}</h2>
@@ -147,7 +148,7 @@
   <section class="panel" aria-labelledby="ar-h">
     <header><h2 id="ar-h">Recent plugin receipts</h2><button class="btn small" onclick={loadAll}>Refresh</button></header>
     <div class="body">
-      <p class="hint">Durable receipts kept by the controller, one per plugin run. They are not the same as the action log of this browser tab, and not the delivery status of a message.</p>
+      <p class="hint">One receipt per plugin run.<InfoNote topic="plugin receipts">Durable receipts kept by the controller, one per plugin run. They are not the same as the action log of this browser tab, and not the delivery status of a message.</InfoNote></p>
       {#if allRcErr}<p class="note bad" role="alert" data-all-rc-error>Receipts could not be read: {allRcErr}</p>
       {:else if !allRc}<p class="hint">Loading...</p>{:else if !allRc.length}<p class="hint" data-no-all-receipts>No plugin has run yet.</p>
       {:else}<ul class="plain stack tight" aria-label="Recent plugin receipts">{#each allRc as r (r.id)}<li class="xs rc-row" data-all-receipt={r.ok ? 'ok' : 'failed'}><span class="badge" data-tone={receiptTone(r)}><span class="shape" aria-hidden="true"></span>{r.ok ? 'ok' : 'failed'}</span> <code>{r.plugin_id}</code> <code>{r.event}</code> <time datetime={r.at} title={clock(r.at)}>{relTime(r.at, ui.now)}</time> <span class="block">{redactText(r.detail)}</span></li>{/each}</ul>{/if}

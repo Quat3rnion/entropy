@@ -2,6 +2,7 @@
   // Commit timeline (GET /api/git/timeline) with graph lanes drawn from its graph rows, and file history (GET /api/git/file_history).
   // Rows open the commit detail. Paging: the controller's `since` cursor is used only where it is exact (first parent on, current branch);
   // otherwise the page asks again with a bigger limit, up to 200.
+  import InfoNote from './InfoNote.svelte';
   import {untrack} from 'svelte';
   import Combo from './Combo.svelte';
   import GitGraphCell from './GitGraphCell.svelte';
@@ -71,7 +72,7 @@
       {#if history}
         <header><h2 id="gt-h-{uid}">History of <code class="wrap-any" data-history-path>{history}</code></h2><button class="btn small" onclick={closeHistory} data-history-back>Back to the timeline</button></header>
         <div class="body">
-          <p class="hint xs">Commits that changed this file, newest first, following renames. The controller does not count lines per file here.</p>
+          <p class="hint xs">Newest first.<InfoNote topic="file history">Commits that changed this file, newest first, following renames. The controller does not count lines per file here.</InfoNote></p>
           {#if histErr}<p class="note bad" role="alert" data-history-error>The file history could not be read: {histErr}</p>
           {:else if !hist}<p class="hint">Reading the file history...</p>
           {:else if !hist.length}<p class="hint" data-history-empty>No commit changed this path.</p>

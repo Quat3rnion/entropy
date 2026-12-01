@@ -1,4 +1,5 @@
 <script>
+  import InfoNote from './InfoNote.svelte';
   import {onMount} from 'svelte';
   import AuthPanel from './AuthPanel.svelte';
   import SchedulesPanel from './SchedulesPanel.svelte';
@@ -47,7 +48,7 @@
 </script>
 
 <div class="stack">
-  <div class="view-head"><h1 style="font-size:var(--fs-lg)">Control Center</h1><span class="faint">Controller, workspace and interface settings in one place. Read-only unless a form is shown.</span></div>
+  <div class="view-head"><h1 style="font-size:var(--fs-lg)">Control Center</h1><InfoNote topic="Control Center">Controller, workspace and interface settings in one place. A section is read-only unless it shows a form.</InfoNote></div>
   <div class="cc">
     <nav class="cc-nav" aria-label="Control Center sections">
       {#each GROUPS as [name, scope, why, items] (name)}
@@ -94,7 +95,7 @@
       <section class="panel" aria-labelledby="s2-h">
         <header><h2 id="s2-h">Log redaction policy</h2><span class="badge" data-tone="ok"><span class="shape" aria-hidden="true"></span>active in this page</span></header>
         <div class="body">
-          <p class="muted">Before display, this page masks secrets in event details, raw event JSON, transcripts, trace events and extension configuration. It is a display filter in the browser. It does not replace redaction in the controller.</p>
+          <p class="muted">This page masks secrets before display.<InfoNote topic="the redaction policy" data-redaction-note>Before display, this page masks secrets in event details, raw event JSON, transcripts, trace events and extension configuration. It is a display filter in the browser. It does not replace redaction in the controller.</InfoNote></p>
           <ul class="plain stack tight">
             <li class="note">A field whose name contains key, token, secret, passw, authorization, credential or cookie shows <code>[redacted]</code>.</li>
             {#each REDACTION_RULES as r (r.id)}<li class="note">{r.label}.</li>{/each}
@@ -122,7 +123,7 @@
     {:else if ui.cc === 'receipts'}
       <section class="panel" aria-labelledby="r-h">
         <header><h2 id="r-h">This tab's action log {#if ui.receipts.length}<span class="count">{ui.receipts.length}</span>{/if}</h2><span class="badge plain">browser only</span></header>
-        <div class="body flush"><div style="padding: var(--s-3) var(--s-4)"><p class="hint" data-log-note>Each row is an action this browser tab sent, with the controller's answer. It lives in memory and clears on reload. It is <b>not</b> the controller's event log, not the durable receipts that plugins leave (see Plugins), and not the delivery status of a message.</p></div>
+        <div class="body flush"><div style="padding: var(--s-3) var(--s-4)"><p class="hint">Actions of this browser tab, in memory only.<InfoNote topic="the action log" data-log-note>Each row is an action this browser tab sent, with the controller's answer. It lives in memory and clears on reload. It is <b>not</b> the controller's event log, not the durable receipts that plugins leave (see Plugins), and not the delivery status of a message.</InfoNote></p></div>
           <Receipts limit={50} /></div>
       </section>
 
@@ -134,7 +135,7 @@
           {:else}
             {#if ui.projectsError}<p class="note warn" role="status">The project list could not be refreshed ({ui.projectsError}). The location below is the last list received.</p>{/if}
             <ProjectLocation project={current} />
-            <p class="hint">Read from <code>GET /api/projects</code>. The directory is a path on the controller host, and it is shown in full here.</p>
+            <p class="hint">A path on the controller host.<InfoNote topic="the project location">Read from <code>GET /api/projects</code>. The directory is a path on the controller host, and it is shown in full here.</InfoNote></p>
             <form class="form narrow" onsubmit={async e => { e.preventDefault(); if (await locateProject(ui.project, relocate, projectLabel(ui.project))) relocate = ''; }}>
               <PathField label={current?.directory ? 'Replace the enrolled checkout (directory on the controller host)' : 'Enroll an existing checkout (directory on the controller host)'} bind:value={relocate} hint="Choose a Git checkout from the allowed roots. The controller checks it and reads the branch. A rejected path shows the controller error and changes nothing." />
               <div><button class="btn primary" disabled={ui.busy || !relocate}>Enroll checkout</button></div>
@@ -144,7 +145,7 @@
       </section>
       <section class="panel" aria-labelledby="pe-h">
         <header><h2 id="pe-h">Creating a project</h2></header>
-        <div class="body"><p class="hint" data-create-elsewhere>Projects are created, enrolled and cloned in one place: the <b>Projects panel</b> in the left sidebar. This page only changes where the open project's checkout is.</p>
+        <div class="body"><p class="hint">Create projects in the Projects panel.<InfoNote topic="creating projects" data-create-elsewhere>Projects are created, enrolled and cloned in one place: the <b>Projects panel</b> in the left sidebar. This page only changes where the open project's checkout is.</InfoNote></p>
           <div><button class="btn small primary" onclick={() => goTo('projects')}>Open the Projects panel</button></div></div>
       </section>
       <SshNote />
@@ -157,7 +158,7 @@
           {:else if ui.settings}
             <dl class="kv"><dt>Policy</dt><dd><code>{ui.settings.policy ?? 'Unavailable'}</code></dd><dt>Meaning</dt><dd>{POLICY[ui.settings.policy] ?? 'Unknown policy'}</dd>
               <dt>Enforced by</dt><dd>{ui.settings.enforced_by ?? 'Unavailable'}</dd><dt>Project ID</dt><dd><code>{ui.project}</code></dd></dl>
-            <p class="note info">Read-only. This page cannot change the policy; the controller enforces it.</p>
+            <p class="hint">Read-only.<InfoNote topic="the publication policy">This page cannot change the policy. The controller enforces it.</InfoNote></p>
           {:else}<p class="hint err">Settings unavailable.</p>{/if}
         </div>
       </section>
@@ -177,11 +178,11 @@
         <div class="body">
           {#if ui.usageError}<p class="note bad" role="alert">{ui.usageError}</p>{:else if !ui.usage}<p class="hint">Loading usage...</p>
           {:else}
-            <div class="usage-cue"><UsageRing share={stats.cacheShare} /><p class="muted small">Ring: cache read share of input-side tokens. The API reports no context window size, so there is no "context used" gauge.</p></div>
+            <div class="usage-cue"><UsageRing share={stats.cacheShare} /><p class="muted small">Cache read share.<InfoNote topic="the usage ring">The ring shows the cache read share of input-side tokens: cache read / (input + cache read + cache write). The API reports no context window size, so there is no "context used" gauge.</InfoNote></p></div>
             <UsageTiles summary={ui.usage} label="Usage of all sessions" />
             <dl class="kv">
               <dt>Records</dt><dd>{num(ui.usage.records)}</dd>
-              <dt>Cache read share</dt><dd>{pct(stats.cacheShare)} <span class="faint">cache read / (input + cache read + cache write)</span></dd>
+              <dt>Cache read share</dt><dd>{pct(stats.cacheShare)}</dd>
             </dl>
             {#if !ui.usage.records}<p class="note info">No usage has been recorded. Zero means nothing recorded.</p>{/if}
           {/if}
@@ -206,9 +207,9 @@
           <fieldset class="field"><legend>Row density</legend>
             <div class="cluster"><label class="check"><input type="radio" name="dens" value="compact" bind:group={ui.density}> Compact</label>
               <label class="check"><input type="radio" name="dens" value="comfortable" bind:group={ui.density}> Comfortable</label></div></fieldset>
-          <p class="hint">Both themes use the same geometry. Choices are saved in this browser.</p>
+          <p class="hint">Saved in this browser.<InfoNote topic="display settings">Both themes use the same geometry. The choices are saved in this browser.</InfoNote></p>
           <label class="field narrow"><span>Reviewer name</span><input bind:value={ui.reviewer} autocomplete="off" maxlength="120" data-reviewer></label>
-          <p class="hint" data-reviewer-hint>Used when you approve a plan or request changes in Knowledge, and shared with that view. It is kept only in this browser (local storage), not on the controller, and it is a label, not a sign-in.
+          <p class="hint">A label kept in this browser.<InfoNote topic="the reviewer name" data-reviewer-hint>Used when you approve a plan or request changes in Knowledge, and shared with that view. It is kept only in this browser (local storage), not on the controller, and it is a label, not a sign-in.</InfoNote></p>
         </div>
       </section>
     {/if}

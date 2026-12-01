@@ -1,6 +1,7 @@
 <script>
   // Actions valid for the card's status, with the typed operations of the kanban workflow.
   // The controller validates every one of them; a refused action shows its error.
+  import InfoNote from './InfoNote.svelte';
   import Combo from './Combo.svelte';
   import StatusMark from './StatusMark.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
@@ -63,16 +64,15 @@
   <section class="stack tight" aria-label="Phase">
     <div class="cluster"><StatusMark status={card.status} /><span class="muted small">Actions the controller accepts from this phase:</span>
       {#each actions as a (a)}<span class="badge plain">{label(a)}</span>{:else}<span class="faint small">none{card.status === 'archived' ? ' (archived is final)' : ''}</span>{/each}</div>
-    <p class="hint">Lifecycle: triage, todo, ready, running, then review, blocked or done, then archived. Canceled is the operator's stop. The controller enforces every transition.</p>
+    <p class="hint">The controller enforces every transition.<InfoNote topic="the card lifecycle">Lifecycle: triage, todo, ready, running, then review, blocked or done, then archived. Canceled is the operator's stop. The controller enforces every transition.</InfoNote></p>
   </section>
 
   <section class="stack tight" aria-label="Move">
-    <h3>Move to a section</h3>
+    <div class="cluster"><h3>Move to a section</h3><InfoNote topic="moving to a section">Same as dragging the card on the Kanban board. The controller enforces the workflow and answers with the status it applied.</InfoNote></div>
     <Combo label="Section" bind:value={moveTo} options={sectionOptions(cols)} empty="No section exists." placeholder="Search sections" />
     {#if moveSection}<p class="note" class:warn={!likelyMove(card.status, moveSection.status) && card.status !== moveSection.status}>
       {card.status === moveSection.status ? `Already in ${moveSection.status}.` : likelyMove(card.status, moveSection.status) ? `${card.status} to ${moveSection.status} is a transition the controller accepts.` : `${card.status} to ${moveSection.status} is probably refused. You may still try it; the controller's error is shown.`}</p>{/if}
     <div><button class="btn small" disabled={ui.busy || !moveSection || moveSection.status === card.status} onclick={doMove}>Move card</button></div>
-    <p class="hint">Same as dragging the card on the Kanban board. The controller enforces the workflow and answers with the status it applied.</p>
   </section>
 
   <section class="stack tight" aria-label="Block state">
@@ -92,21 +92,20 @@
       <details class="disclosure"><summary>Block history <span class="count">{history.length}</span></summary>
         <div class="dbody"><ul class="plain">{#each [...history].reverse() as h (h.seq)}
           <li class="ev"><code>{h.kind}</code><span class="grow truncate" title={h.reason}>{h.reason}</span><span class="faint xs">count {h.count}{h.sourcePhase ? `, from ${h.sourcePhase}` : ''}{h.toTriage ? ', sent to triage' : ''}</span></li>{/each}</ul>
-          <p class="hint">Read from the card's block events. The API has no separate block record endpoint.</p></div></details>
+          <p class="hint">From the card's block events.<InfoNote topic="block history">Read from the card's block events. The API has no separate endpoint for block records.</InfoNote></p></div></details>
     {/if}
   </section>
 
   {#if actions.includes('specify')}
     <section class="stack tight" aria-label="Specify">
       <h3>Specify this card</h3>
-      <p class="hint">Raw idea: {card.body || 'no description'}. Specifying records goal, approach and acceptance criteria and promotes the card to todo.</p>
+      <p class="hint">Raw idea: {card.body || 'no description'}.<InfoNote topic="specifying" data-specify-note>Specifying records the goal, the approach and the acceptance criteria, and promotes the card to todo. The API stores the specification but serves back only the goal (in the card.specified event), so the approach and the acceptance criteria cannot be shown again here.</InfoNote></p>
       <form class="form" onsubmit={e => { e.preventDefault(); specify(); }}>
         <label class="field"><span>Goal</span><textarea rows="2" required bind:value={goal}></textarea></label>
         <label class="field"><span>Approach</span><textarea rows="3" bind:value={approach}></textarea></label>
         <label class="field"><span>Acceptance criteria</span><textarea rows="3" required bind:value={acceptance}></textarea></label>
         <div><button class="btn primary" disabled={ui.busy || !goal.trim() || !acceptance.trim()}>Specify and promote to todo</button></div>
       </form>
-      <p class="hint">The API stores the specification but serves back only the goal (in the card.specified event), so approach and acceptance cannot be shown again here.</p>
     </section>
   {/if}
 
@@ -114,8 +113,8 @@
     <section class="stack tight" aria-label="Promote">
       <h3>Promote to ready</h3>
       {#if openParents.length}<p class="note warn">{openParents.length} open {openParents.length === 1 ? 'parent holds' : 'parents hold'} this card in todo. It is promoted automatically when they are done or archived, or when the last one is unlinked (Links tab).</p>
-      {:else}<p class="note info">No open parent. The controller promotes this card to ready at the next dispatch tick. There is no per-card promote endpoint.</p>
-        <div><button class="btn small" disabled={ui.busy} onclick={dispatchTick} title="Promotes eligible todo cards, then reserves ready cards for the project">Run dispatch tick</button> <span class="faint xs">Also reserves ready cards in this project.</span></div>{/if}
+      {:else}<p class="hint">No open parent.<InfoNote topic="promotion" data-promote-note>The controller promotes this card to ready the next time it plans the board: at the next board read (this page reads every 5 seconds) or at a dispatch tick. There is no per-card promote endpoint. A dispatch tick also reserves ready cards of this project.</InfoNote></p>
+        <div><button class="btn small" disabled={ui.busy} onclick={dispatchTick}>Run dispatch tick</button></div>{/if}
     </section>
   {/if}
 
@@ -150,13 +149,13 @@
         <form class="form" onsubmit={e => { e.preventDefault(); changes(); }}>
           <Combo label="Reviewer" bind:value={reviewer} options={reviewers} empty="No reviewer can be offered." placeholder="Search reviewers" />
           <label class="field"><span>Rationale</span><textarea rows="3" required bind:value={rationale}></textarea></label>
-          <p class="hint">Routes the card back to ready, or to todo while a parent is open. It does not use up a block recurrence.</p>
+          <p class="hint">Sends the card back to ready.<InfoNote topic="requesting changes">Routes the card back to ready, or to todo while a parent is open. It does not use up a block recurrence.</InfoNote></p>
           <div><button class="btn" disabled={ui.busy || !reviewer || !rationale.trim()}>Request changes</button></div>
         </form>
       {/if}
       {#if actions.includes('reopen')}
         <div class="cluster"><button class="btn small" disabled={ui.busy} onclick={reopen} title="The controller accepts this only while the card is in review">Reopen review</button>
-          <span class="faint xs">Records review.reopened. The controller accepts it only while the card is in review.</span></div>
+          <InfoNote topic="reopening a review">Records review.reopened. The controller accepts it only while the card is in review.</InfoNote></div>
       {/if}
     </section>
   {/if}

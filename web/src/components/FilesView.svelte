@@ -1,4 +1,5 @@
 <script>
+  import InfoNote from './InfoNote.svelte';
   import NoProject from './NoProject.svelte';
   // Tree browser for the open project's enrolled directory. Entries come from GET /api/fs/project, previews from GET /api/fs/read.
   // Every path is chosen from the tree; nothing is typed.
@@ -124,7 +125,7 @@
             {#if maskedCount(text)}<span class="badge" data-tone="info"><span class="shape" aria-hidden="true"></span>{maskedCount(text)} value{maskedCount(text) === 1 ? '' : 's'} redacted</span>{/if}
             {#if looksBinary(text)}<span class="badge warn wrap" data-tone="warn"><span class="shape" aria-hidden="true"></span>Looks binary: shown as lossy text</span>{/if}
           </div>
-          <p class="hint">Secrets are redacted by the controller before it sends the text, and this page masks again. Redaction cannot be switched off here.</p>
+          <p class="hint">Secrets are redacted.<InfoNote topic="redaction in files">Secrets are redacted by the controller before it sends the text, and this page masks again. Redaction cannot be switched off here.</InfoNote></p>
           {#if !text}<div class="empty left"><p>The file is empty.</p></div>
           {:else}<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
             <pre class="file" tabindex="0" aria-label="Contents of {preview.path}">{#each lines(text) as l, n (n)}<span class="ln">{n + 1}</span>{l}

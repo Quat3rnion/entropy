@@ -51,7 +51,7 @@ module.exports = suite('m723', [
     t.page.route(/\/api\/queue$/, r => json(r, [])); await H.cc(t, 'Providers');
     const q = t.page.locator('[data-queue-empty]'); await q.waitFor(); assertInset(await inset(t, '[data-queue-empty] p'), 'No queued work', {bottom: true});
     await q.scrollIntoViewIfNeeded(); await t.shot(`m723-queue-empty-${t.vpName}.png`);
-    if (await t.page.locator('[data-conc-about]').count()) assertInset(await inset(t, '[data-conc-about]'), 'Concurrency hint');
+    if (await t.page.locator('[data-conc-warn]').count()) assertInset(await inset(t, '[data-conc-warn]'), 'Concurrency warning'); // the explanation is an InfoNote popup since M7.25
     await noOverflow(t);
   }},
   {name: 'm723 chat: the Model and Route rows under the chat header keep the panel inset at 1440px and at 360px', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {

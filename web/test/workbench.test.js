@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {redactText, redactDeep, level, worst, connection, THRESHOLDS, sessionRows, toggleIn, splitInjections, activeJobs, feedRows, makeReceipt, pushReceipt} from '../src/lib/format.js';
+import {stallOf, applyCard, runPresence, redactText, redactDeep, level, worst, connection, THRESHOLDS, sessionRows, toggleIn, splitInjections, activeJobs, feedRows, makeReceipt, pushReceipt} from '../src/lib/format.js';
 import {sanitize, DEFAULTS} from '../src/lib/prefs.js';
 
 test('log text redaction masks token shapes, bearer values and secret assignments', () => {
@@ -62,8 +62,20 @@ test('active jobs come only from running cards, open runs and live sessions', ()
   const jobs = activeJobs({cards, runs, sessions});
   assert.deepEqual(jobs.map(j => j.key), ['card-c1', 'card-c3', 'ses-s1']); // r3 belongs to a card that is only ready: a stale run
   assert.deepEqual(activeJobs({cards: [], runs: [{id: 'r9', card_id: 'unknown-card', worker: 'w', state: 'active', terminal: null}]}).map(j => j.key), ['run-r9']);
-  assert.equal(jobs[0].sub, 'worker w1'); assert.equal(jobs[1].sub, 'no run record');
+  assert.equal(jobs[0].sub, 'worker w1'); assert.equal(jobs[1].sub, 'no run record: no worker reports');
   assert.deepEqual(activeJobs(), []);
+});
+
+test('a running card without an open run is marked as orphaned, and unknown when runs are not loaded', () => {
+  const cards = [{id: 'c1', title: 'A', status: 'running'}, {id: 'c2', title: 'B', status: 'running'}];
+  const runs = [{id: 'r1', card_id: 'c1', worker: 'w1', state: 'active', terminal: null, last_heartbeat: 't'}];
+  const jobs = activeJobs({cards, runs});
+  assert.equal(jobs[0].orphan, false); assert.equal(jobs[0].live, true);
+  assert.equal(jobs[1].orphan, true); assert.equal(jobs[1].live, false);
+  assert.match(jobs[1].sub, /no run record/);
+  const unknown = activeJobs({cards, runs: null});
+  assert.equal(unknown[0].orphan, null); assert.equal(unknown[0].live, false); assert.equal(unknown[0].sub, 'run record not loaded');
+  assert.equal(activeJobs({sessions: [{id: 's1', goal: 'G', agent: 'a', status: 'running'}]})[0].live, true);
 });
 
 test('feed rows merge events newest first and filter by phase', () => {
@@ -86,4 +98,28 @@ test('pins and archive marks are sanitized lists of unique ids', () => {
   const s = sanitize({pinned: ['a', 'a', 5, '', 'b'], archived: 'nope'});
   assert.deepEqual(s.pinned, ['a', 'b']); assert.deepEqual(s.archived, []);
   assert.deepEqual(DEFAULTS.pinned, []);
+});
+
+test('runPresence: a running card is live with an open run, orphaned with an open attempt and no run, unknown when runs are not loaded', () => {
+  const card = {id: 'c1', status: 'running'}, att = [{id: 'a1', reserved_at: 't0', finished_at: null}];
+  assert.equal(runPresence(card, [{id: 'r1', card_id: 'c1', state: 'active', terminal: null}], att).state, 'live');
+  const o = runPresence(card, [], att); assert.equal(o.state, 'orphan'); assert.equal(o.attempt.id, 'a1');
+  assert.equal(runPresence(card, [{id: 'r2', card_id: 'c1', state: 'terminated', terminal: 'completed'}], att).state, 'orphan');
+  assert.equal(runPresence(card, null, att).state, 'unknown');
+  assert.equal(runPresence({id: 'c1', status: 'ready'}, [], att).state, null);
+});
+
+test('stallOf finds the stalled row of a running card; null when the list is not loaded', () => {
+  const rows = [{card_id: 'c1', attempt_id: 'a1', last_seen: '2026-11-28T23:25:47Z', reason: 'no worker picked up the reserved attempt'}];
+  assert.equal(stallOf('c1', rows).reason, 'no worker picked up the reserved attempt');
+  assert.equal(stallOf('c2', rows), null);
+  assert.equal(stallOf('c1', null), null);
+});
+
+test('applyCard replaces one card in a board payload by id with the controller answer', () => {
+  const board = {cards: [{id: 'c1', status: 'running'}, {id: 'c2', status: 'ready'}], decisions: []};
+  const next = applyCard(board, {id: 'c1', status: 'ready', title: 'x'});
+  assert.equal(next.cards[0].status, 'ready'); assert.equal(next.cards[1].status, 'ready'); assert.equal(board.cards[0].status, 'running');
+  assert.equal(applyCard(null, {id: 'c1'}), null);
+  assert.equal(applyCard(board, null), board);
 });

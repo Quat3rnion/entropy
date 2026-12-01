@@ -3,6 +3,7 @@
   // so this section first looks for an existing one read-only, in the branch list (GET /api/git/branches), and calls GET only on request.
   // Base branch and the worktree switch are the card's execution override (GET/PUT /api/cards/:id/execution). Remove (DELETE) refuses while
   // the worktree has uncommitted files; this page offers no forced removal.
+  import InfoNote from './InfoNote.svelte';
   import {untrack} from 'svelte';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
@@ -39,8 +40,7 @@
 </script>
 
 <section class="stack tight" aria-labelledby="cw-h-{uid}" data-card-worktree>
-  <h3 id="cw-h-{uid}">Worktree</h3>
-  <p class="hint xs">A separate checkout of this card on its own branch, <code>{worktreeBranch(card.id)}</code>, so its changes stay apart from the project checkout. The board does not show worktrees: the board data has no worktree field, so it is shown only here.</p>
+  <div class="cluster"><h3 id="cw-h-{uid}">Worktree</h3><InfoNote topic="card worktrees" data-worktree-note>A separate checkout of this card on its own branch, <code>{worktreeBranch(card.id)}</code>, so its changes stay apart from the project checkout. The board does not show worktrees: the board data has no worktree field, so it is shown only here.</InfoNote></div>
   {#if brErr && isNoDirectory(brErr)}<p class="note warn" role="status" data-worktree-nodir>This project has no enrolled directory, so it cannot have worktrees. Enroll one in Control Center, Project location.</p>
   {:else}
     {#if brErr}<p class="note bad" role="alert">The branch list could not be read, so an existing worktree is not detected: {brErr}</p>{/if}
@@ -69,7 +69,7 @@
         <label class="check"><input type="checkbox" bind:checked={useWt} data-override-worktree> Run this card in its worktree</label>
         <Combo label="Base branch" bind:value={base} options={bOpts} clearable {fallback} loading={branches === null && !brErr} error={brErr} empty="No local branches." placeholder="main, or the current HEAD" hint="Used when the worktree is provisioned. Empty: main, else master, else the current HEAD." />
         <div class="cluster"><button class="btn small" disabled={ui.busy || !dirtyForm} data-override-save>Save run settings</button>{#if ovSaved && !dirtyForm}<span class="faint xs" role="status">{ovSaved}</span>{/if}</div>
-        <p class="hint xs">Only these two fields change; the card's model, provider, skills and tool settings are sent back as they were. A base branch applies to the next provisioning, not to a worktree that exists.</p>
+        <p class="hint xs">Only these two fields change.<InfoNote topic="run settings">Only these two fields change; the card's model, provider, skills and tool settings are sent back as they were. A base branch applies to the next provisioning, not to a worktree that exists.</InfoNote></p>
         {#if ovSaveErr}<p class="note bad" role="alert" data-override-save-error>{ovSaveErr}</p>{/if}
       {/if}
     </form>

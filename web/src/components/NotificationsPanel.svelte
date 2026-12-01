@@ -1,6 +1,7 @@
 <script>
   // Notifications: records the controller leaves when a run finishes, blocks, fails or asks a question (GET /api/notifications, POST /api/notifications/:id/read).
   // This is an action surface, not a form: the only change is marking one read. Text is shown as plain redacted text.
+  import InfoNote from './InfoNote.svelte';
   import {onMount} from 'svelte';
   import {ui, submit, selectCard} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
@@ -29,7 +30,7 @@
   <header><h2 id="nt-h">Notifications {#if list}<span class="count" data-count>{list.length}</span>{/if}</h2>
     <div class="cluster"><label class="check"><input type="checkbox" bind:checked={unread}> Unread only</label><button class="btn small" onclick={load}>Refresh</button></div></header>
   <div class="body">
-    <p class="hint">The controller leaves a notification when a card is dispatched, completed, blocked, fails, is published or asks a question. Marking one read only records that you saw it. Nothing on this page changes a card.</p>
+    <p class="hint">Marking one read changes no card.<InfoNote topic="notifications">The controller leaves a notification when a card is dispatched, completed, blocked, fails, is published or asks a question. Marking one read only records that you saw it. Nothing on this page changes a card.</InfoNote></p>
     {#if err}<p class="note {missing ? 'warn' : 'bad'}" role={missing ? 'status' : 'alert'} data-note-error>{missing ? 'This controller has no notification endpoint (HTTP 404). ' : 'Notifications could not be read. '}{err}</p>
     {:else if !list}<p class="hint">Loading notifications...</p>
     {:else if !rows.length}<div class="empty left" data-empty><h3>{unread ? 'Nothing unread' : 'No notifications'}</h3><p>{unread ? 'Every notification has been read. Clear Unread only to see them all.' : 'A run that finishes, blocks, fails or asks a question will leave one here.'}</p></div>

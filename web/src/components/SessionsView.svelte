@@ -1,4 +1,5 @@
 <script>
+  import InfoNote from './InfoNote.svelte';
   import {onMount} from 'svelte';
   import Tabs from './Tabs.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
@@ -129,7 +130,7 @@
     </div></div>
     <div class="grid-2 wide-r">
       <section class="panel" aria-labelledby="sl-h">
-        <header><h2 id="sl-h">Sessions {#if list}<span class="count">{rows.length}</span>{/if}</h2>
+        <header><span class="cluster"><h2 id="sl-h">Sessions {#if list}<span class="count">{rows.length}</span>{/if}</h2><InfoNote topic="sessions" data-sessions-note>A session records an agent, its goal, its transcript and its status. <b>unknown</b> means the controller could not confirm how the session ended; it is not a success. Open the session and reconcile it to record the outcome. This page reads the list again every 3 seconds.</InfoNote></span>
           <div class="cluster">
             <label class="sel"><span class="sr">Scope</span><select bind:value={scope}><option value="all">All projects</option><option value="project" disabled={!ui.project}>This project</option></select></label>
             <button class="btn small" aria-expanded={showNew} onclick={() => (showNew = !showNew)}>New session</button></div></header>
@@ -272,7 +273,7 @@
                     </div></details>
                 {/if}
               {/if}
-              <p class="hint">Queued messages cannot be edited, reordered or removed here: the controller has no endpoint for that, so no such control is shown.</p>
+              <p class="hint">Queued messages cannot be changed here.<InfoNote topic="queued messages">Queued messages cannot be edited, reordered or removed here: the controller has no endpoint for that, so no such control is shown.</InfoNote></p>
             </div>
           </section>
 
@@ -285,7 +286,7 @@
                 <button class="btn" disabled={!canSend} onclick={() => inject('queue')} title="Deliver as the next turn">Queue</button>
               </div>
               {#if !live(sel)}<p class="hint">This session is {sel.status}; it cannot take new messages.</p>{/if}
-              <p class="hint">Steer injects after the next tool call. Queue waits for the next turn. Stop ends the session and is separate from both. Delivery is not guaranteed if the turn has already finished.</p>
+              <p class="hint"><InfoNote topic="steer, queue and stop">Steer injects after the next tool call. Queue waits for the next turn. Stop ends the session and is separate from both. Delivery is not guaranteed if the turn has already finished.</InfoNote></p>
             </form>
           </section>
 
@@ -316,7 +317,7 @@
     </div>
 
   {:else if top === 'traces'}
-    <p class="note info">Persisted traces. An outcome of unknown means the controller could not confirm how the session ended; it is not a success.</p>
+    <p class="hint">Persisted traces. An unknown outcome is not a success.<InfoNote topic="traces">Persisted traces. An outcome of unknown means the controller could not confirm how the session ended; it is not a success.</InfoNote></p>
     {#if traceErr}<p class="note bad" role="alert">{traceErr}</p>{/if}
     <section class="panel" aria-labelledby="tc-h">
       <header><h2 id="tc-h">Traces {#if traces}<span class="count">{traces.length}</span>{/if}</h2></header>
@@ -341,7 +342,7 @@
       <header><h2 id="rn-h">Worker runs {#if runs}<span class="count">{shownRuns.length} of {runs.length}</span>{/if}</h2>
         <label class="sel"><span class="sr">Scope</span><select bind:value={runScope}><option value="project" disabled={!ui.project}>Cards in this project</option><option value="all">All runs</option></select></label></header>
       <div class="body flush">
-        <p class="hint" style="padding:var(--s-3) var(--s-4)">Worker runs report liveness through heartbeats. The list is re-read from the controller every 3 seconds.</p>
+        <p class="hint pad-note"><InfoNote topic="runs">Worker runs report liveness through heartbeats. The list is re-read from the controller every 3 seconds.</InfoNote></p>
         {#if runsErr}<p class="note bad" role="alert" style="margin:var(--s-3)">{runsErr}</p>{/if}
         {#if !runs && !runsErr}<p class="hint" style="padding:var(--s-4)">Loading runs...</p>
         {:else if runs && !shownRuns.length}<div class="empty"><h3>No runs</h3><p>{runs.length ? 'No run belongs to a card in this project. Choose All runs to see the rest.' : 'No worker run has been recorded.'}</p></div>
@@ -393,7 +394,7 @@
     <section class="panel" aria-labelledby="bc-h">
       <header><h2 id="bc-h">Broadcast</h2></header>
       <form class="body form narrow" onsubmit={e => { e.preventDefault(); broadcast(); }}>
-        <p class="muted">Send an attributed message through the controller's messaging layer. At least one recipient is required.</p>
+        <p class="muted">At least one recipient is required.<InfoNote topic="broadcast">Send an attributed message through the controller's messaging layer. At least one recipient is required.</InfoNote></p>
         <dl class="kv"><dt>Sender</dt><dd>operator <span class="faint">this page</span></dd><dt>Channel</dt><dd>broadcast <span class="faint">the controller's default; it has no channel list</span></dd></dl>
         <Combo multiple label="Recipients" bind:values={b.recipients} options={recipChoices} loading={ui.agents === null && !ui.agentsError && runs === null}
           error={ui.agentsError && !recipChoices.length ? ui.agentsError : ''} empty="No agent is defined and no run or session names a worker yet. Define an agent in Control Center, then return." placeholder="Search known agents and workers"

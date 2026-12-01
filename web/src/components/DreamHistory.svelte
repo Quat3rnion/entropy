@@ -2,6 +2,7 @@
   // Dream history: bounded memory consolidation passes recorded by the controller (GET /api/memory/dreams, POST /api/memory/dreams/:id/restore).
   // A PREVIEW only proposed changes and wrote nothing. An APPLIED run kept the entries it changed (preimages) and the entries it created, so it can be restored:
   // the preimages are written back and the created entries are retracted. Restore asks first and lists exactly what will happen.
+  import InfoNote from './InfoNote.svelte';
   import {onMount} from 'svelte';
   import Dialog from './Dialog.svelte';
   import {ui, submit} from '../lib/store.svelte.js';
@@ -25,7 +26,7 @@
 </script>
 
 <div class="stack" data-dreams>
-  <p class="hint xs">A dream is one pass that proposes links, consolidations or supersessions between memories. <b>Preview</b>: proposals only, nothing written. <b>Applied</b>: memory changed, and the old entries are kept so the pass can be restored.</p>
+  <p class="hint xs"><InfoNote topic="dreams">A dream is one pass that proposes links, consolidations or supersessions between memories. <b>Preview</b>: proposals only, nothing written. <b>Applied</b>: memory changed, and the old entries are kept so the pass can be restored.</InfoNote></p>
   <div class="cluster"><button class="btn small" onclick={load}>Refresh</button></div>
   {#if err}<p class="note {missing ? 'warn' : 'bad'}" role={missing ? 'status' : 'alert'} data-dream-error>{missing ? 'This controller has no dream history endpoint (HTTP 404). ' : 'Dream history could not be read. '}{err}</p>
   {:else if !runs}<p class="hint">Loading dream history...</p>
@@ -68,7 +69,7 @@
     {#if !plan.restore.length}<p class="hint xs">Nothing.</p>{:else}<ul class="plain stack tight" aria-label="Entries to restore" data-will-restore>{#each plan.restore as e (e.id)}<li class="xs" data-restore-entry>{e.title} <span class="faint">was {e.status}</span></li>{/each}</ul>{/if}
     <h3 class="eyebrow">Retracted, because the pass created them {plan.retract.length}</h3>
     {#if !plan.retract.length}<p class="hint xs">Nothing.</p>{:else}<ul class="plain stack tight" aria-label="Entries to retract" data-will-retract>{#each plan.retract as e (e.id)}<li class="xs" data-retract-entry>{e.title}</li>{/each}</ul>{/if}
-    <p class="hint xs">A retracted entry stays on record but recall skips it. The pass stays in this list.</p>
+    <p class="hint xs"><InfoNote topic="retracted entries">A retracted entry stays on record but recall skips it. The pass stays in this list.</InfoNote></p>
     {#if actErr}<p class="note bad" role="alert" data-restore-error>{actErr}</p>{/if}
     {#snippet foot()}<button class="btn primary" disabled={ui.busy} onclick={restore} data-restore-confirm>Restore {plan.restore.length} and retract {plan.retract.length}</button><button class="btn" onclick={() => (confirm = null)}>Cancel</button>{/snippet}
   </Dialog>

@@ -1,6 +1,7 @@
 <script>
   // Authentication: set or replace the password of one controller user (POST /api/auth/password). The password is write-only: it is sent once, never read back
   // and cleared from this page as soon as the request finishes. The controller has no list-users endpoint, so this panel cannot show who exists.
+  import InfoNote from './InfoNote.svelte';
   import {ui, submit} from '../lib/store.svelte.js';
   import {post} from '../lib/api.js';
   import {ROLES, ROLE_HELP, passwordProblem, passwordPayload, authFailure} from '../lib/settings.js';
@@ -19,7 +20,7 @@
 </script>
 
 <div class="stack">
-  <p class="note info" role="note"><b>Write-only.</b> A password typed here is sent once to the controller, which stores only a hash. It is never shown again, and this page clears it when the request ends. The controller has no endpoint that lists users, so this page cannot show who has an account.</p>
+  <p class="hint"><b>Write-only.</b> The password is sent once; only a hash is stored.<InfoNote topic="passwords"><b>Write-only.</b> A password typed here is sent once to the controller, which stores only a hash. It is never shown again, and this page clears it when the request ends. The controller has no endpoint that lists users, so this page cannot show who has an account.</InfoNote></p>
 
   <section class="panel" aria-labelledby="au-h">
     <header><h2 id="au-h">Set a user password</h2><span class="badge plain" data-auth-scope>credential change</span></header>

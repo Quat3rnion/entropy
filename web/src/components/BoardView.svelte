@@ -1,4 +1,6 @@
 <script>
+  import StalledMark from './StalledMark.svelte';
+  import InfoNote from './InfoNote.svelte';
   import NoProject from './NoProject.svelte';
   import Readiness from './Readiness.svelte';
   import StatusMark from './StatusMark.svelte';
@@ -41,7 +43,7 @@
   {#if ui.boardErrors.length}<p class="note bad" role="alert">{ui.boardErrors.join(' | ')}</p>{/if}
 
   <details class="disclosure" bind:open>
-    <summary><b>New card</b><span class="faint small">Raw ideas start in triage. Specify one to promote it to todo; a draft is marked ready by hand.</span></summary>
+    <summary><b>New card</b><InfoNote topic="new cards">Raw ideas start in triage. Specify one to promote it to todo. A draft is marked ready by hand.</InfoNote></summary>
     <div class="dbody">
       <form class="form" onsubmit={submit}>
         <div class="field"><span>Start in</span>
@@ -53,7 +55,7 @@
         <label class="field"><span>Description</span><textarea rows="3" bind:value={body}></textarea></label>
         <div class="split">
           <label class="field"><span>Priority</span><input required type="number" step="1" min="-2147483648" max="2147483647" bind:value={priority}></label>
-          {#if start === 'draft'}<Combo multiple label="Depends on (cards in this project)" bind:values={deps} options={choices} loading={ui.cardList === null && !ui.cardsError} error={ui.cardsError} empty="This project has no cards yet, so there is nothing to depend on." placeholder="Search cards by title or id" />{:else}<p class="hint">Parents are linked after the card is specified, from its Links tab. The triage endpoint takes no dependencies.</p>{/if}
+          {#if start === 'draft'}<Combo multiple label="Depends on (cards in this project)" bind:values={deps} options={choices} loading={ui.cardList === null && !ui.cardsError} error={ui.cardsError} empty="This project has no cards yet, so there is nothing to depend on." placeholder="Search cards by title or id" />{:else}<p class="hint">No parents in triage.<InfoNote topic="parents in triage">Parents are linked after the card is specified, from its Links tab. The triage endpoint takes no dependencies.</InfoNote></p>{/if}
         </div>
         <div><button class="btn primary" disabled={ui.busy || !title.trim()}>Create card</button></div>
       </form>
@@ -83,12 +85,12 @@
             <thead><tr><th scope="col">Pri</th><th scope="col">Card</th><th scope="col">Status</th><th scope="col">Owner</th><th scope="col" class="num">Attempts</th><th scope="col">Deps</th><th scope="col">Queue</th><th scope="col">Created</th></tr></thead>
             {#each sections as g (g.key)}
               <tbody>
-                {#if g.status}<tr class="grp"><th colspan="8" scope="colgroup"><span class="cluster"><span class="badge plain" data-status={g.status}><span class="shape" aria-hidden="true"></span>{g.status}</span><span class="count">{g.rows.length}</span><span class="faint small hide-s" style="font-weight:400;text-transform:none">{STATUS_HELP[g.status]}</span></span></th></tr>{/if}
+                {#if g.status}<tr class="grp"><th colspan="8" scope="colgroup"><span class="cluster"><span class="badge plain" data-status={g.status}><span class="shape" aria-hidden="true"></span>{g.status}</span><span class="count">{g.rows.length}</span><InfoNote topic="status {g.status}">{STATUS_HELP[g.status]}</InfoNote></span></th></tr>{/if}
                 {#each g.rows as c (c.id)}
                   <tr aria-selected={ui.selected === c.id} class:secondary={c.status === 'archived'} onclick={() => selectCard(c.id)}>
                     <td data-label="Priority"><span class="prio" title="Priority {c.priority}" class:hi={c.priority > 0} class:lo={c.priority < 0}>P{c.priority > 0 ? '+' : ''}{c.priority}</span></td>
                     <td data-label="Card" class="wrap"><button class="cell-title" data-row aria-pressed={ui.selected === c.id} onclick={e => { e.stopPropagation(); selectCard(c.id); }}>{c.title}</button><span class="cell-sub mono">{c.id.replace(/^card-/, '').slice(0, 8)}</span>{#if (ui.forgeLinks ?? []).some(l => l.card_id === c.id)}<span class="badges forge-cell"><ForgeBadges id={c.id} /></span>{/if}</td>
-                    <td data-label="Status"><StatusMark status={c.status} /></td>
+                    <td data-label="Status"><StatusMark status={c.status} /><StalledMark id={c.id} /></td>
                     <td data-label="Owner">{owner(c)}</td>
                     <td data-label="Attempts" class="num">{attempts(c)}</td>
                     <td data-label="Dependencies">{#if c.dependencies.length}{c.dependencies.length}{#if openDeps(c)} <span class="warn-t">({openDeps(c)} open)</span>{/if}{:else}<span class="faint">none</span>{/if}</td>

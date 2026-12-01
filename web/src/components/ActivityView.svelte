@@ -1,4 +1,5 @@
 <script>
+  import InfoNote from './InfoNote.svelte';
   import NoProject from './NoProject.svelte';
   import {onMount} from 'svelte';
   import EventGroups from './EventGroups.svelte';
@@ -39,11 +40,10 @@
 
 {#if !ui.project}<NoProject text="Activity is read per project." />
 {:else}
-  <p class="note info">The controller has no project-wide event feed and no push stream. This page polls the per-card events of up to {cap} non-draft cards every 5 seconds and merges them here. New rows are highlighted briefly.</p>
   {#if errors.length}<p class="note bad" role="alert">{errors.join(' | ')}</p>{/if}
 
   <section class="panel" aria-labelledby="feed-h">
-    <header><h2 id="feed-h">Event feed {#if loaded}<span class="count">{feed.length}</span>{/if}</h2>
+    <header><span class="cluster"><h2 id="feed-h">Event feed {#if loaded}<span class="count">{feed.length}</span>{/if}</h2><InfoNote topic="the event feed" data-activity-note>The controller has no project-wide event feed and no push stream. This page polls the events of up to {cap} non-draft cards every 5 seconds and merges them here. New rows are highlighted briefly.</InfoNote></span>
       <div class="seg scroll" role="group" aria-label="Event phase">
         {#each phases as p (p)}<button aria-pressed={phase === p} onclick={() => { phase = p; limit = 60; }}>{p === 'all' ? 'All' : PHASE_LABEL[p] ?? p}</button>{/each}
       </div></header>
@@ -77,7 +77,7 @@
   </section>
 
   <section class="panel" aria-labelledby="jobs-h">
-    <header><h2 id="jobs-h">Job cards {#if loaded}<span class="count">{loaded.length}</span>{/if}</h2><span class="faint small">Newest card activity first. Expand a card for its events grouped by phase.</span></header>
+    <header><span class="cluster"><h2 id="jobs-h">Job cards {#if loaded}<span class="count">{loaded.length}</span>{/if}</h2><InfoNote topic="job cards">Newest card activity first. Expand a card for its events, grouped by phase.</InfoNote></span></header>
     <div class="body">
       {#if !loaded}<p class="hint">Loading...</p>
       {:else if !loaded.length}<p class="hint">No non-draft cards match the filters.</p>

@@ -1,4 +1,5 @@
 <script>
+  import InfoNote from './InfoNote.svelte';
   import SshNote from './SshNote.svelte';
   import Combo from './Combo.svelte';
   import PathField from './PathField.svelte';
@@ -53,7 +54,7 @@
       <p id="url-h-{uid}" class="hint" class:bad-t={urlBad}>{urlBad || 'Accepted: git@host:path or ssh://host/path. No passwords in the URL. The controller checks the URL again.'}</p>
       {#if !wide}<SshNote short />{/if}
     {/if}
-    {#if mode === 'create'}<p class="hint">Creates an empty project with no directory. Enroll a checkout later from Control Center.</p>{/if}
+    {#if mode === 'create'}<p class="hint">No directory yet.<InfoNote topic="empty projects">Creates an empty project with no directory. Enroll a checkout later from Control Center.</InfoNote></p>{/if}
     <button class="btn small primary" disabled={!ready}>{ui.busy ? 'Working...' : mode === 'create' ? 'Create project' : mode === 'enroll' ? (which === 'new' ? 'Create and enroll' : 'Enroll checkout') : 'Clone and create'}</button>
     {#if mode === 'clone' && ui.busy}<p class="hint" role="status">Git is cloning on the controller host. This can take a while.</p>{/if}
   </form>

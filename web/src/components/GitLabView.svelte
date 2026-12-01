@@ -1,6 +1,7 @@
 <script>
   // GitLab for the open project: connection and settings, issues, merge requests and card links.
   // Every call goes through the controller, which holds the token. The page never contacts GitLab itself.
+  import InfoNote from './InfoNote.svelte';
   import NoProject from './NoProject.svelte';
   import Tabs from './Tabs.svelte';
   import ForgeConnection from './ForgeConnection.svelte';
@@ -23,7 +24,7 @@
   <NoProject text="GitLab settings, issues and merge requests belong to one project." />
 {:else}
 <div class="stack" data-gitlab>
-  <div class="view-head"><h2 style="font-size:var(--fs-lg)">GitLab</h2><span class="faint">Issues, merge requests and card links for {projectLabel(ui.project)}. The controller holds the token and makes every call.</span></div>
+  <div class="view-head"><h2 style="font-size:var(--fs-lg)">GitLab</h2><InfoNote topic="the GitLab view" data-view-note>Issues, merge requests and card links for {projectLabel(ui.project)}. The controller makes every call, through the GitLab API or the <code>glab</code> CLI on its host. This page never sees the token.</InfoNote></div>
   <ForgeConnection project={ui.project} {settings} error={err} onsaved={load} />
   <div class="toolbar"><Tabs {tabs} bind:value={tab} label="GitLab views" idPrefix="gl" /></div>
   <div id="gl-panel" role="tabpanel" aria-labelledby="gl-{tab}">

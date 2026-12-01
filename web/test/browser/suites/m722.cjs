@@ -85,7 +85,7 @@ module.exports = suite('m722', [
     await noOverflow(t); await box.scrollIntoViewIfNeeded(); await t.shot(`m722-chat-route-${t.vpName}.png`);
   }},
   {name: 'm722 chat: with no route the switcher creates the global orchestrator route; a refused save and a read-back mismatch are inline alerts', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    provs(t, [P1]); let st = fakeRoutes(t, []); await H.chatOpen(t); const box = t.page.locator('[data-chat-route]'); await box.locator('[data-chat-route-note]').waitFor();
+    provs(t, [P1]); let st = fakeRoutes(t, []); await H.chatOpen(t); const box = t.page.locator('[data-chat-route]'); await box.locator('[data-chat-route-note]').waitFor({state: 'attached'});
     assert.match(await box.locator('[data-chat-route-note]').innerText(), /No chat route yet/); await H.pick(t, 'Model of the chat route orchestrator', /Main \/ big-1/);
     await box.getByRole('button', {name: 'Create route'}).click(); await box.locator('[data-chat-route-done]').waitFor(); assert.deepEqual(st.calls.at(-1).body, {key: 'orchestrator', project_id: null, primary: {provider_id: P1.id, model: 'big-1'}, fallbacks: []});
     await t.page.unroute(/\/api\/model-routes(\/[^/?]+)?(\?.*)?$/); st = fakeRoutes(t, [{key: 'orchestrator', project_id: null, primary: {provider_id: P1.id, model: 'big-1'}, fallbacks: []}], {postError: 'key, provider and model are required'});
@@ -99,11 +99,11 @@ module.exports = suite('m722', [
     provs(t, [P1, P2]); const st = fakeQueue(t, [{provider_id: P1.id, depth: 3}, {provider_id: 'prv-gone', depth: 1}]); await H.cc(t, 'Providers');
     const q = t.page.locator('[data-queued-work]'); await q.locator('[data-queue-row]').first().waitFor();
     assert.equal(await q.locator('[data-queue-total]').innerText(), '4'); assert.equal(await q.locator(`[data-queue-row="${P1.id}"] b`).innerText(), 'Main'); assert.equal(await q.locator(`[data-queue-row="${P1.id}"] [data-queue-depth]`).innerText(), '3');
-    assert.match(await q.locator('[data-queue-row="prv-gone"]').innerText(), /prv-gone[\s\S]*not in the provider list/); assert.match(await q.locator('[data-queue-no-items]').innerText(), /cannot be removed here/);
+    assert.match(await q.locator('[data-queue-row="prv-gone"]').innerText(), /prv-gone[\s\S]*not in the provider list/); assert.match(await q.locator('[data-queue-explain]').textContent(), /cannot be removed here/);
     assert.equal(await q.getByRole('button', {name: /Remove/}).count(), 0, 'a per-item Remove was shown without an item list');
     await noOverflow(t); await q.scrollIntoViewIfNeeded(); await t.shot(`m722-queue-${t.vpName}.png`);
     await q.locator('[data-queue-drain]').click(); const res = q.locator('[data-queue-drain-result]'); await res.waitFor(); assert.equal(st.drains, 1);
-    assert.match(await res.innerText(), /2 items ran, 1 failed and went back to the end of its queue/); assert.ok(await res.evaluate(e => e.classList.contains('warn'))); await q.locator('[data-queue-empty]').waitFor();
+    assert.match(await res.innerText(), /2 items processed, 1 failed and went back to the end of its queue/); assert.ok(await res.evaluate(e => e.classList.contains('warn'))); await q.locator('[data-queue-empty]').waitFor();
     await res.scrollIntoViewIfNeeded(); await t.shot(`m722-queue-drained-${t.vpName}.png`);
   }},
   {name: 'm722 providers: an empty queue says "No queued work" with Drain disabled; a failed read is an alert with Retry; a refused drain is an alert', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
@@ -150,7 +150,7 @@ module.exports = suite('m722', [
     assert.equal(await q.locator('[data-queue-error]').count(), 0, 'the live queue read failed'); await noOverflow(t); await q.scrollIntoViewIfNeeded(); await t.shot(`m722-live-queue-${t.vpName}.png`);
     await H.cc(t, 'Agents'); const c = t.combo('Orchestrator model'); await c.waitFor(); await t.page.waitForFunction(() => !document.querySelector('[data-agent-model] input[role=combobox]')?.disabled || document.querySelector('[data-agent-model-empty]'), null, {timeout: 8000});
     await noOverflow(t); await c.scrollIntoViewIfNeeded(); await t.shot(`m722-live-agents-${t.vpName}.png`);
-    await H.chatOpen(t); const box = t.page.locator('[data-chat-route]'); await box.locator('[data-chat-route-note], [data-chat-route-absent], [data-chat-route-error]').first().waitFor();
+    await H.chatOpen(t); const box = t.page.locator('[data-chat-route]'); await box.locator('[data-chat-route-state], [data-chat-route-absent], [data-chat-route-error]').first().waitFor();
     assert.equal(await box.locator('[data-chat-route-error]').count(), 0); await noOverflow(t); await t.shot(`m722-live-chat-${t.vpName}.png`);
   }}
 ]);

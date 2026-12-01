@@ -61,10 +61,10 @@ test('queue rows resolve provider names from the provider list and keep unknown 
   assert.deepEqual(queueRows(null, P), []); assert.deepEqual(queueRows([{provider_id: 'prv-1', depth: 2}], null)[0].known, false);
 });
 test('the drain result says what ran and failed, with no invented numbers', () => {
-  assert.equal(drainText({ran: 2, failed: 1}), '2 items ran, 1 failed and went back to the end of its queue.');
-  assert.equal(drainText({ran: 1, failed: 0}), '1 item ran, 0 failed.');
-  assert.equal(drainText({ran: 0, failed: 0}), 'Nothing ran: no queued item had a free slot, or the queues were empty.');
-  assert.equal(drainText({}), 'The controller did not report what ran.');
+  assert.equal(drainText({ran: 2, failed: 1}), '2 items processed, 1 failed and went back to the end of its queue. A processed scheduled prompt can be queued again if its provider is still busy.');
+  assert.equal(drainText({ran: 1, failed: 0}), '1 item processed, 0 failed. A processed scheduled prompt can be queued again if its provider is still busy.');
+  assert.equal(drainText({ran: 0, failed: 0}), 'Nothing was processed: no queued item had a free slot, or the queues were empty.');
+  assert.equal(drainText({}), 'The controller did not report what it processed.');
 });
 
 // ---- auto-run ----

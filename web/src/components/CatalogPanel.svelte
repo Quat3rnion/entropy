@@ -4,6 +4,7 @@
   //  - the operator reads it, approves it with a note (POST /api/extensions/:id/install), then enables or disables it.
   //  - an MCP server can then be connected (POST /api/mcp/:id/connect) and each tool classified read-only or blocked (PUT /api/mcp/:id/access).
   // The API path is /api/extensions; the interface calls these skills and MCP servers.
+  import InfoNote from './InfoNote.svelte';
   import {onMount} from 'svelte';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
@@ -50,7 +51,7 @@
 </script>
 
 <div class="stack" data-catalog={kind}>
-  <p class="note info" role="note" data-what>{mcp ? MCP_WHAT : SKILL_WHAT}</p>
+  <p class="hint">{mcp ? 'Tool servers: only read-only tools can be called.' : 'Instructions for a model, never run as code.'}<InfoNote topic="{mcp ? 'MCP servers' : 'skills'}" data-what>{mcp ? MCP_WHAT : SKILL_WHAT}</InfoNote></p>
   <section class="panel" aria-labelledby="cl-h-{uid}">
     <header><h2 id="cl-h-{uid}">Installed and proposed {nouns} {#if list}<span class="count" data-count>{list.length}</span>{/if}</h2>
       <div class="cluster"><button class="btn small" onclick={load}>Refresh</button><button class="btn small primary" aria-expanded={showAdd} aria-controls="add-{uid}" onclick={() => { showAdd = !showAdd; if (showAdd) f = mcp ? blankMcp() : blankSkill(); }}>{showAdd ? 'Close form' : `Add a ${noun} by hand`}</button></div></header>

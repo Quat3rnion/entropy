@@ -1,6 +1,7 @@
 <script>
   // Per-agent tool permissions (GET and PUT /api/permissions/:agent) and the approvals waiting for an operator decision.
   // The controller evaluates and enforces the rules. The preview below only mirrors its rule so the operator can see which rule would win.
+  import InfoNote from './InfoNote.svelte';
   import {onMount} from 'svelte';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
@@ -46,7 +47,7 @@
 </script>
 
 <div class="stack">
-  <div class="note info" role="note"><b>The controller enforces tool permissions.</b> This page edits the policy and records your decisions. An agent that has no saved policy is denied everything, and a saved policy that denies everything denies the same way, so this page asks the controller which one it is.</div>
+  <p class="hint"><b>The controller enforces tool permissions.</b><InfoNote topic="tool permissions"><b>The controller enforces tool permissions.</b> This page edits the policy and records your decisions. An agent that has no saved policy is denied everything, and a saved policy that denies everything denies the same way, so this page asks the controller which one it is.</InfoNote></p>
 
   <section class="panel" aria-labelledby="tp-h">
     <header><h2 id="tp-h">Tool permissions</h2></header>

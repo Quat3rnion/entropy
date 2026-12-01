@@ -80,8 +80,7 @@ shell, so a view heading is an `h2` with the large size:
 
 ```svelte
 <div class="stack">
-  <div class="view-head"><h2 style="font-size:var(--fs-lg)">Git</h2>
-    <span class="faint">One sentence: what this page is and who decides.</span></div>
+  <div class="view-head"><h2 style="font-size:var(--fs-lg)">Git</h2><InfoNote topic="the Git view">One sentence: what this page is and who decides.</InfoNote></div>
   ...panels...
 </div>
 ```
@@ -218,7 +217,7 @@ Inside `.row-acts`, buttons are `--ctl-sm`.
 | `--z-drawer-sheet` | 42 | Drawer as a full sheet (760px or less) |
 | `--z-scrim` | 44 | Rail scrim |
 | `--z-rail` | 45 | Rail slide-over |
-| `--z-popover` | 60 | Combo lists, portaled to `<body>` |
+| `--z-popover` | 60 | Combo lists, portaled to `<body>`; `InfoNote` popups (top layer, this value is the fallback) |
 | `--z-modal-scrim` | 70 | Palette scrim |
 | `--z-modal` | 71 | Palette and `.dialog` |
 | `--z-skip` | 100 | Skip link |
@@ -310,6 +309,33 @@ body (`.empty` centred, for a whole panel). A missing endpoint (HTTP 404) is a
 **Notes.** `.note` plus `.ok`, `.warn`, `.bad` or `.info`. Errors use
 `.note.bad` with `role="alert"`. Results use `role="status"`. `.note.slim` is
 a compact note.
+
+**Popup notes (M7.25).** An explanation of a control, a panel or a view is an
+`InfoNote`, not a paragraph:
+
+```svelte
+<header><span class="cluster"><h2 id="x-h">Queue</h2><InfoNote topic="the queue">Cards wait here until ...</InfoNote></span> ...actions</header>
+<span class="field-label">Route <InfoNote topic="the chat route" data-chat-route-note>...</InfoNote></span>
+```
+
+- Put it directly beside the control, heading or label it explains, but
+  outside an `h2`/`h3`, so the heading's name stays the title. `topic` is
+  required; the button's accessible name is "About <topic>".
+- It opens on mouse hover (300ms delay), click, tap, and Enter or Space. It
+  closes on Escape (focus stays on the button), a press outside, and blur. The
+  popup is `role="tooltip"` in the top layer and is placed inside the
+  viewport (`lib/infonote.js`), also at 360px.
+- Content is short inline text (`b`, `code`, `span`). No buttons or links in
+  it: an action the operator needs stays visible on the page.
+- Extra attributes (for example `data-chat-route-note`) go to the popup, so
+  tests can read its text while it is closed.
+- **Keep inline, never in a popup:** errors (`.note.bad`), blocking states and
+  prerequisites with their action, empty states, warnings about credentials,
+  and outcome messages (`role="status"` results) the operator must see
+  without doing anything. Everything else that explains goes into an
+  `InfoNote`.
+- A view heading carries at most one `InfoNote`; the `.view-head` subtitle is
+  not used for explanations.
 
 **Dialog.** `Dialog.svelte` (native modal `<dialog>`, top layer, traps Tab,
 Escape closes, focus returns to the opener):

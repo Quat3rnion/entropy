@@ -3,6 +3,7 @@
   // chat_provider). This control shows that route and changes its primary target with POST /api/model-routes (an upsert that keeps key, scope and
   // fallbacks), then reads the route back with GET /api/model-routes/:key to confirm. Choices are the models of the loaded, enabled providers.
   import Combo from './Combo.svelte';
+  import InfoNote from './InfoNote.svelte';
   import {ui, submit, goTo} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
   import {chatTargetOptions, chatRouteInEffect, orchestratorPayload, targetValue, parseTarget, sameTarget, targetText} from '../lib/routing.js';
@@ -33,7 +34,8 @@
 </script>
 
 <div class="c-route" data-chat-route>
-  <span class="eyebrow">Route</span>
+  <span class="c-lab"><span class="eyebrow">Route</span><InfoNote topic="the chat route" data-chat-route-note>{#if eff.route}{scopeText} When no target of this route is usable, the controller tries the other chat routes, then the first enabled provider that has credentials and a default model.{:else}No chat route yet. The controller tries the route <code>orchestrator</code>, then the route keyed by this project, then the first enabled provider that has credentials and a default model, in the controller's provider order. With none of these it answers with an error. Choosing a model here creates the global route <code>orchestrator</code> for chat in every project.{/if}
+        In a running conversation the next message uses the new model. A model chosen in "Model" above is sent with each message and wins over this route.</InfoNote></span>
   {#if absent}<p class="note warn slim" role="status" data-chat-route-absent>This controller has no model routes (HTTP 404), so the chat route cannot be changed here.</p>
   {:else if error}<p class="note bad slim" role="alert" data-chat-route-error>The chat route could not be read. {error}</p>
   {:else}
@@ -42,10 +44,8 @@
         empty="No providers configured: there is no model to route chat to." placeholder={eff.route ? 'Search models' : 'No chat route: choose a model'} fallback={eff.route ? targetText(eff.route.primary, providers) : ''} /></div>
       <button type="submit" class="btn small primary" disabled={ui.busy || !dirty || !!conflict} data-chat-route-save>{eff.route ? 'Switch model' : 'Create route'}</button>
     </form>
-    <p class="hint xs" data-chat-route-note>{#if eff.route}Current: <b data-chat-route-current>{targetText(eff.route.primary, providers)}</b> on route <code>{eff.key}</code>.
-      {#if eff.route.fallbacks?.length}Fallbacks (read-only here): <span data-chat-route-fallbacks>{eff.route.fallbacks.map(f => targetText(f, providers)).join(', ')}</span>.{:else}No fallbacks.{/if}
-      {scopeText}{:else}No chat route yet: the controller picks a provider itself. Choosing a model creates the global route <code>orchestrator</code> for chat in every project.{/if}
-      In a running conversation the next message uses the new model. A model chosen in "Model" above is sent with each message and wins over this route.</p>
+    <p class="hint xs c-route-state" data-chat-route-state>{#if eff.route}Current: <b data-chat-route-current>{targetText(eff.route.primary, providers)}</b> on route <code>{eff.key}</code>.
+      {#if eff.route.fallbacks?.length}Fallbacks (read-only here): <span data-chat-route-fallbacks>{eff.route.fallbacks.map(f => targetText(f, providers)).join(', ')}</span>.{:else}No fallbacks.{/if}{:else}No chat route: the controller uses its built-in choice.{/if}</p>
     {#if Array.isArray(providers) && !providers.length}<p class="cluster"><button type="button" class="btn small" onclick={() => goTo('settings:providers')}>Open Providers</button></p>{/if}
     {#if eff.shadowed}<p class="hint xs" data-chat-route-shadowed>The route <code>{eff.shadowed.key}</code> of this project is not used: the orchestrator route comes first.</p>{/if}
     {#if conflict}<p class="hint bad-t xs" data-problem>{conflict}</p>{/if}

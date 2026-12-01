@@ -1,6 +1,7 @@
 <script>
   // Concurrency cap of one provider: GET /api/concurrency (read once by ProvidersView) and PUT /api/concurrency/:provider_id {max}.
   // The provider id comes from the loaded provider record; nothing here is typed by hand.
+  import InfoNote from './InfoNote.svelte';
   import {ui, submit} from '../lib/store.svelte.js';
   import {put, enc} from '../lib/api.js';
   import {capOf, capProblem, capPayload, capText, capSummary, counterText} from '../lib/concurrency.js';
@@ -22,9 +23,8 @@
 </script>
 
 <fieldset class="field caps conc" data-conc={provider.id}>
-  <legend>Concurrency</legend>
-  <p class="hint xs" data-conc-about>The cap bounds the inference requests the controller sends to this provider at the same time. At the cap, chat fails fast with "Model busy", and prompt schedules defer and retry on the next sweep. 0 pauses the provider. An empty field means no limit.</p>
-  <p class="note warn slim" role="note" data-conc-warn><b>A very low cap can starve parallel agents.</b> Agents that run at the same time wait for a free slot, and chat answers "Model busy" until one finishes.</p>
+  <legend>Concurrency <InfoNote topic="the concurrency cap" data-conc-about>The cap bounds the chat and scheduled-prompt requests that the controller sends to this provider at the same time. Automatic card runs do not check the cap. At the cap, chat fails fast with "Model busy", and a scheduled prompt is queued; the sweep, once a minute, runs queued work when a slot is free. 0 pauses chat and scheduled prompts for this provider. An empty field means no limit.</InfoNote></legend>
+  <p class="note warn slim" role="note" data-conc-warn><b>A low cap makes chat answer "Model busy"</b> while other chat or scheduled requests to this provider run.</p>
   {#if capsErr && absent}<p class="note warn slim" role="status" data-conc-absent>This controller does not offer concurrency caps (GET /api/concurrency returned 404).</p>
   {:else if capsErr}<div class="note bad" role="alert" data-conc-read-error><p>The concurrency caps could not be read: {capsErr}</p><button type="button" class="btn small" disabled={capsLoading} onclick={() => onreload?.()}>Retry</button></div>
   {:else if caps === null}<p class="hint xs" aria-live="polite">Reading the cap...</p>

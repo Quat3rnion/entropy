@@ -1,6 +1,7 @@
 <script>
   // "Schedule this card": POST /api/cards/:id/schedule {kind}. The project comes from the card on the controller, so this form sends only the repeat. The card is readied and
   // dispatched whenever the schedule runs, and only when the dispatch plan allows it. Existing schedules of the card are listed from GET /api/schedules?project=.
+  import InfoNote from './InfoNote.svelte';
   import {ui, submit} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
   import {clock, relTime} from '../lib/format.js';
@@ -36,7 +37,7 @@
   {/if}
   {#if open}
     <form class="form item-card" id="cs-f-{uid}" aria-label="Schedule this card" onsubmit={e => { e.preventDefault(); create(); }}>
-      <p class="hint xs">The controller readies this card and dispatches it each time the schedule runs, if the dispatch plan allows it. Times are UTC.</p>
+      <p class="hint xs">Times are UTC.<InfoNote topic="card schedules">Each time the schedule runs, the controller readies this card and dispatches it, if the dispatch plan allows it. Times are UTC.</InfoNote></p>
       <div class="field"><span id="cr-{uid}">Repeat</span>
         <div class="seg" role="group" aria-labelledby="cr-{uid}"><button type="button" aria-pressed={f.type === 'daily'} onclick={() => (f.type = 'daily')}>Daily at a time</button><button type="button" aria-pressed={f.type === 'interval'} onclick={() => (f.type = 'interval')}>Every interval</button></div></div>
       {#if f.type === 'daily'}

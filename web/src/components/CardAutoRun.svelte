@@ -2,6 +2,7 @@
   // Run automatically (M7.22): POST /api/cards/:id/auto-run {max_attempts}. The controller readies and reserves the card, runs the agent loop, verifies
   // and lands it on review, or blocks it; after max_attempts failed runs in a row its circuit breaker blocks the card. Not destructive, so no confirm.
   // The outcome is shown as the controller sent it; a check it did not report is not_run.
+  import InfoNote from './InfoNote.svelte';
   import {ui, submit, refreshDetail, refreshBoard} from '../lib/store.svelte.js';
   import {post, enc} from '../lib/api.js';
   import {DEFAULT_ATTEMPTS, MAX_ATTEMPTS, attemptsProblem, attemptsPayload, autoRunView} from '../lib/autorun.js';
@@ -35,7 +36,7 @@
     <button type="submit" class="btn" disabled={ui.busy || running || !!problem} data-autorun-go>{running ? 'Running...' : 'Run automatically'}</button>
   </form>
   {#if problem}<p class="hint bad-t xs" id="ae-{uid}" data-problem>{problem}</p>{/if}
-  <p class="hint xs" id="ah-{uid}">The controller runs the agent, verifies the result and lands the card on review, or blocks it. After this many failed runs in a row it stops retrying.</p>
+  <p class="hint xs">Failed runs in a row before the controller stops.<InfoNote topic="automatic runs" id="ah-{uid}" data-autorun-note>The controller runs the agent, verifies the result and moves the card to review, or blocks it. After this many failed runs in a row, it stops retrying.</InfoNote></p>
   {#if running}<p class="hint" aria-live="polite" data-autorun-running>The controller is running the card. This can take minutes.</p>{/if}
   {#if err}<p class="note bad" role="alert" data-autorun-error>{err}</p>
   {:else if view}

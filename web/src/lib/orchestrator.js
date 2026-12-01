@@ -16,6 +16,12 @@ export function parseHelp(text) {
 }
 
 // The chat endpoint recognises a skill when its name is in the project scope of the extension catalog, plus the built-in "orchestrator".
+// The skills chat recognises (controller chat(): every project-scope skill, plus user-scope skills that are trusted and enabled).
+export function chatSkillRecords(project, user) {
+  const ok = r => r?.trusted === true && r?.status === 'enabled';
+  return [...(Array.isArray(project) ? project : []), ...(Array.isArray(user) ? user.filter(ok) : [])];
+}
+
 export function skillCatalog(records) {
   const seen = new Map();
   for (const r of Array.isArray(records) ? records : []) if (r?.kind === 'skill' && r.name && !seen.has(r.name)) seen.set(r.name, {name: r.name, description: r.source ?? '', status: r.status});

@@ -1,6 +1,7 @@
 <script>
   // Providers in Control Center. A key typed here is sent once to the controller, which encrypts it (AES-256-GCM) and never returns it; this page
   // then shows only that a credential is present. An environment variable NAME or a credential file PATH can be stored instead.
+  import InfoNote from './InfoNote.svelte';
   import {onMount} from 'svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import Combo from './Combo.svelte';
@@ -113,10 +114,7 @@
 </script>
 
 <div class="stack">
-  <div class="note info" role="note">
-    <b>Secrets stay on the controller host.</b> A key you type here is sent once, encrypted by the controller and never shown again: afterwards this page shows only that a credential is present. You can also store the <i>name</i> of an environment variable or the <i>path</i> of a credential file on the controller host.
-    <b>Test</b> sends a real authenticated request to the endpoint and shows the HTTP status, whether it worked, the controller's error and the models it listed. The credential is never shown. A controller older than live tests answers with a configuration check only, and the result says so.
-  </div>
+  <p class="hint"><b>Secrets stay on the controller host.</b> A key is sent once and never shown again.<InfoNote topic="provider credentials and tests"><b>Secrets stay on the controller host.</b> A key you type here is sent once, encrypted by the controller and never shown again: afterwards this page shows only that a credential is present. You can also store the <i>name</i> of an environment variable or the <i>path</i> of a credential file on the controller host. <b>Test</b> sends a real authenticated request to the endpoint and shows the HTTP status, whether it worked, the controller's error and the models it listed. The credential is never shown. A controller older than live tests answers with a configuration check only, and the result says so.</InfoNote></p>
 
   <section class="panel" aria-labelledby="pv-h">
     <header><h2 id="pv-h">Providers {#if list}<span class="count">{list.length}</span>{/if}</h2>
@@ -207,7 +205,7 @@
         <div class="field"><span id="pp-{uid}">Protocol</span>
           <div class="seg" role="group" aria-labelledby="pp-{uid}">
             {#each protocols as pr (pr)}<button type="button" aria-pressed={f.protocol === pr} onclick={() => (f.protocol = pr)}>{protocolLabel(pr)}</button>{/each}</div></div>
-        <p class="hint xs">How the controller talks to the endpoint. A preset sets it from its kind (an unlisted kind is OpenAI-compatible unless its address names anthropic). Change it here if the endpoint speaks the other protocol.</p>
+        <p class="hint xs">How the controller talks to the endpoint.<InfoNote topic="the protocol">How the controller talks to the endpoint. A preset sets it from its kind (an unlisted kind is OpenAI-compatible unless its address names anthropic). Change it here if the endpoint speaks the other protocol.</InfoNote></p>
         {#if editing && discoveredModels(current?.models).length && !manualModel}
           <Combo label="Model (discovered from the endpoint)" bind:value={f.model} options={discoveredModels(current.models).map(m => ({value: m, label: m}))} fallback={f.model ? `${f.model} (set on this record, not in the discovered list)` : ''} empty="No models were discovered." placeholder="Search models" />
           <div class="cluster"><button type="button" class="btn small" onclick={() => (manualModel = true)}>Type a model name instead</button>
@@ -256,7 +254,7 @@
   <section class="panel" aria-labelledby="po-h">
     <header><h2 id="po-h">OAuth presets (reference only)</h2></header>
     <div class="body">
-      <p class="hint">Some catalog entries sign in with OAuth. The controller runs one OAuth sign-in today: Google (Antigravity), above. For the others it has no sign-in endpoint, so they are listed only so you can see what each one needs.</p>
+      <p class="hint">Only Google (Antigravity) can sign in here.<InfoNote topic="OAuth sign-in">Some catalog entries sign in with OAuth. The controller runs one OAuth sign-in today: Google (Antigravity), above. For the others it has no sign-in endpoint, so they are listed only so you can see what each one needs.</InfoNote></p>
       <details class="disclosure" ontoggle={e => (oauthOpen = e.currentTarget.open)}>
         <summary>Show the OAuth presets {#if oauth}<span class="count">{oauth.length}</span>{/if}</summary>
         <div class="dbody">

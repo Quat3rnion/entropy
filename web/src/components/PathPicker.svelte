@@ -1,6 +1,7 @@
 <script>
   // Directory browser for choosing a path on the controller host. Roots come from GET /api/fs/roots, folders from
   // GET /api/fs/browse. The controller keeps every path inside its allowed roots; nothing is typed.
+  import InfoNote from './InfoNote.svelte';
   import {tick} from 'svelte';
   import {api, enc} from '../lib/api.js';
   import {pickerCrumbs, encPath, unsafePath} from '../lib/format.js';
@@ -55,7 +56,7 @@
     {:else if roots === null}<p class="hint">Loading roots...</p>
     {:else if !path}
       {#if !roots.length}<div class="note warn"><b>The controller allows no browse roots.</b> Set <code>ENTROPY_FS_ROOTS</code> on the controller host (colon separated absolute paths). Nothing can be chosen until it is set.</div>
-      {:else}<p class="hint">Allowed roots on the controller host. The controller refuses any path outside them.</p>
+      {:else}<p class="hint">Allowed roots on the controller host.<InfoNote topic="allowed roots">Allowed roots on the controller host. The controller refuses any path outside them.</InfoNote></p>
         <ul class="plain pk-list" aria-label="Allowed roots">{#each roots as r, i (r)}<li><button class="pk-row" data-first={i === 0 || undefined} onclick={() => go(r)}><span class="pk-ico" aria-hidden="true"></span><span class="truncate grow" title={r}>{r}</span></button></li>{/each}</ul>{/if}
     {:else if error}<p class="note bad" role="alert">Could not open {path}: {error}</p>
     {:else if loading || entries === null}<p class="hint">Loading {path}...</p>

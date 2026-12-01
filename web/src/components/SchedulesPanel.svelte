@@ -3,6 +3,7 @@
   // The project comes from the loaded project list and the card from that project's loaded cards; nothing is typed as an id. "Run now" EXECUTES the schedule: a card is
   // readied and dispatched, a prompt is sent to orchestrator chat. The controller answers {ok, detail}, and this panel shows that answer as it is. Agents can create
   // schedules too (the `schedule` tool); they appear in this list, but the controller records no creator, so the list cannot say who made one.
+  import InfoNote from './InfoNote.svelte';
   import {onMount} from 'svelte';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
@@ -56,7 +57,7 @@
       <p class="hint">A schedule runs a <b>card</b> (the controller readies it and dispatches it) or sends a <b>prompt</b> to orchestrator chat, <b>daily</b> at a time of day in UTC or at a fixed <b>interval</b>. Times are UTC. <b>Run now</b> really runs it and shows what the controller answered; <b>Disable</b> keeps the schedule but stops it from coming due. Agents can create schedules with their <code>schedule</code> tool, and those are listed here too. The controller does not record who created one.</p>
       <Combo label="Project" bind:value={project} options={projectOptions(rows)} loading={ui.projects === null && !ui.projectsError} error={ui.projectsError && !rows.length ? ui.projectsError : ''} empty="The controller has no projects." placeholder="Search projects" />
       <div class="cluster due-row"><ConfirmButton small danger={false} label="Run all due schedules" confirmLabel="Confirm: run every due schedule" disabled={ui.busy} onconfirm={runDue} />
-        <span class="hint xs" data-due-note>Runs every enabled schedule that is due now, in every project, not only the one chosen. The controller also sweeps due schedules about once a minute.</span></div>
+        <span class="hint xs">Every project.<InfoNote topic="running due schedules" data-due-note>Runs every enabled schedule that is due now, in every project, not only the one chosen. The controller also sweeps due schedules about once a minute.</InfoNote></span></div>
       {#if dueRuns}
         <div class="note {dueRuns.runs.some(r => r.ok === false) ? 'warn' : 'ok'}" role="status" data-due-result>
           {#if !dueRuns.runs.length}<p>No schedule was due.</p>
@@ -110,10 +111,10 @@
           <div class="seg" role="group" aria-labelledby="tg-{uid}"><button type="button" aria-pressed={f.target === 'card'} onclick={() => (f.target = 'card')}>A card</button><button type="button" aria-pressed={f.target === 'prompt'} onclick={() => (f.target = 'prompt')}>A prompt</button></div></div>
         {#if f.target === 'card'}
           <Combo label="Card to run" bind:value={f.card} options={cardOptions(cards)} loading={cards === null && !cardsErr && !!project} error={cardsErr} empty="This project has no cards." placeholder="Search cards by title" />
-          <p class="hint xs">The controller readies the card and dispatches it when the schedule runs. It is dispatched only if the dispatch plan allows it, and the result says so.</p>
+          <p class="hint xs"><InfoNote topic="card schedules">The controller readies the card and dispatches it when the schedule runs. It is dispatched only if the dispatch plan allows it, and the result says so.</InfoNote></p>
         {:else}
           <label class="field"><span>Prompt (sent to orchestrator chat)</span><textarea rows="4" bind:value={f.prompt} data-sched-prompt></textarea></label>
-          <p class="hint xs">Sent as one chat message to the orchestrator of this project, answered by the model chosen under Agents, Model routes. A prompt cannot hold a secret: nothing here is encrypted.</p>
+          <p class="hint xs">A prompt cannot hold a secret: nothing here is encrypted.<InfoNote topic="prompt schedules">Sent as one chat message to the orchestrator of this project. The controller picks the model as chat does with no model chosen: the route <code>orchestrator</code>, the route of this project, then the first enabled provider with a credential and a default model. At a provider's concurrency cap the prompt is queued and runs later. A prompt cannot hold a secret: nothing here is encrypted.</InfoNote></p>
         {/if}
         <div class="field"><span id="st-{uid}">Repeat</span>
           <div class="seg" role="group" aria-labelledby="st-{uid}"><button type="button" aria-pressed={f.type === 'daily'} onclick={() => (f.type = 'daily')}>Daily at a time</button><button type="button" aria-pressed={f.type === 'interval'} onclick={() => (f.type = 'interval')}>Every interval</button></div></div>

@@ -2,6 +2,7 @@
   // Agent memory: a map of entries and typed links, filters, recall, chains, and management (GET /api/memory/graph, /stats, /recall, /chain/:id, /explain/:id and the
   // entry and link writes). Entry ids come from the loaded graph; project, agent and session scopes come from the controller lists. Nothing here is invented:
   // an absent endpoint is said so, and recall is only run on request because the controller counts every recall as an access.
+  import InfoNote from './InfoNote.svelte';
   import {onMount, tick} from 'svelte';
   import Combo from './Combo.svelte';
   import Tabs from './Tabs.svelte';
@@ -86,7 +87,7 @@
       <div class="cluster"><button class="btn small" onclick={reload} disabled={loading}>{loading ? 'Loading...' : 'Refresh'}</button>
         <button class="btn small primary" onclick={newEntry}>New entry</button></div></header>
     <div class="body">
-      <p class="hint">What agents remember, as entries linked by typed relations. A chain follows <b>relates to</b>, <b>supports</b>, <b>derives from</b> and <b>precedes</b> links, in either direction. Retracted and superseded entries stay on record but recall skips them.</p>
+      <p class="hint">What agents remember, as linked entries.<InfoNote topic="memory">What agents remember, as entries linked by typed relations. A chain follows <b>relates to</b>, <b>supports</b>, <b>derives from</b> and <b>precedes</b> links, in either direction. Retracted and superseded entries stay on record but recall skips them.</InfoNote></p>
 
       {#if statsErr}<p class="note {/\(404\)/.test(statsErr) ? 'warn' : 'bad'}" role={/\(404\)/.test(statsErr) ? 'status' : 'alert'}>Memory totals could not be read: {statsErr}</p>
       {:else if stats}
@@ -162,7 +163,7 @@
             {#if !sel}<p class="hint" data-no-selection>Choose an entry on the map or in the list to see its provenance, links and supersession. With the keyboard: arrow keys move between nodes, Enter opens one, Escape closes it.</p>
             {:else}<MemoryDetail id={sel} nodes={graph?.nodes ?? []} edges={graph?.edges ?? []} {ctx} onselect={open} onedit={startEdit} onchanged={changed} onchain={setChain} onclose={close} />{/if}
           {:else if panel === 'chain'}
-            <p class="hint xs">Pick where to start and, if you want, where to end. With an end, the controller looks for a path along chain links within the depth; without one it lists what is in reach.</p>
+            <p class="hint xs"><InfoNote topic="chains">Pick where to start and, if you want, where to end. With an end, the controller looks for a path along chain links within the depth; without one it lists what is in reach.</InfoNote></p>
             <Combo label="Start entry" bind:value={chStart} options={startOpts} empty="No entry is loaded." placeholder="Search entries" onchange={() => (chain = null)} />
             <Combo label="Target entry (optional)" bind:value={chTo} options={toOpts} clearable empty="No other entry is loaded." placeholder="Any, list what is in reach" onchange={() => (chain = null)} />
             <div class="split"><label class="field"><span>Depth</span><input type="number" min="1" max="8" bind:value={chDepth}></label><label class="field"><span>Most entries</span><input type="number" min="2" max="64" bind:value={chNodes}></label></div>
@@ -188,7 +189,7 @@
           {:else if panel === 'dreams'}
             <DreamHistory nodes={graph?.nodes ?? []} {ctx} onrestored={reload} />
           {:else if panel === 'recall'}
-            <p class="hint xs">Recall ranks active entries by words, salience, confidence, pinning and recency, the way an agent would. <b>The controller counts each recall as an access</b> of the entries it returns, so it runs only when you press the button. It matches letters and digits of two or more characters.</p>
+            <p class="hint xs"><b>Each recall counts as an access.</b><InfoNote topic="recall">Recall ranks active entries by words, salience, confidence, pinning and recency, the way an agent would. <b>The controller counts each recall as an access</b> of the entries it returns, so it runs only when you press the button. It matches letters and digits of two or more characters.</InfoNote></p>
             <form class="form" onsubmit={e => { e.preventDefault(); runRecall(); }} aria-label="Recall">
               <label class="field"><span>Recall search</span><input bind:value={rq} autocomplete="off" spellcheck="false" placeholder="deploy window"></label>
               <Combo label="Scope (optional)" bind:value={rScope} options={scopeOpts} clearable empty="No scope is loaded." placeholder="Any scope" />

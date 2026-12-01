@@ -975,3 +975,30 @@ dialog.dialog::backdrop { background: rgba(8, 5, 14, 0.6); }
 [data-search-error] .note > p { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .reconcile { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2) var(--s-3); min-width: 0; }
 .reconcile > .hint { flex-basis: 100%; margin: 0; }
+
+/* Popup notes (M7.25). InfoNote.svelte: a small round "About <topic>" button beside the control it explains, and a role=tooltip popup in
+   the top layer (popover="manual"), placed by lib/infonote.js inside the viewport. Tokens only: no shadow, the z-index is the popover layer
+   for browsers without the top layer. The visual dot is 20px; the hit area is 24px (WCAG 2.5.8) and 32px at 760px or less. */
+.info-note { display: inline-flex; vertical-align: middle; position: relative; flex: none; }
+.info-btn { position: relative; display: inline-grid; place-items: center; width: var(--chip-h); height: var(--chip-h); padding: 0; margin: 0 var(--s-1);
+  border: 1px solid var(--line-strong); border-radius: var(--r-pill); background: var(--surface-2); color: var(--text-2); cursor: help; font: inherit; line-height: 1; }
+.info-btn::before { content: ''; position: absolute; inset: -3px; border-radius: var(--r-pill); }
+.info-btn:hover, .info-btn[aria-expanded='true'] { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+.info-btn:active { background: var(--accent-soft); }
+.info-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.info-pop { position: fixed; inset: auto; margin: 0; z-index: var(--z-popover); box-sizing: border-box; width: max-content; max-width: min(320px, calc(100vw - 2 * var(--s-2)));
+  overflow: auto; overscroll-behavior: contain; padding: var(--s-2) var(--s-3); border: 1px solid var(--line-strong); border-radius: var(--r-md);
+  background: var(--surface); color: var(--text-2); font-size: var(--fs-sm); font-weight: 400; line-height: 1.45; text-align: start; text-transform: none; letter-spacing: normal; white-space: normal; overflow-wrap: anywhere; }
+.info-pop[data-open='false'] { display: none; }
+.info-pop b, .info-pop strong { color: var(--text); }
+.info-pop code { font-size: var(--fs-xs); }
+.info-pop[data-side='above'] { border-bottom: 2px solid var(--accent); }
+.info-pop[data-side='below'] { border-top: 2px solid var(--accent); }
+@media (max-width: 760px) { .info-btn::before { inset: -6px; } }
+.view-head .info-note, h2 .info-note, h3 .info-note, summary .info-note { vertical-align: baseline; }
+.c-lab { display: inline-flex; align-items: center; flex: none; }
+.c-lab .info-btn { margin-inline: var(--s-1) 0; }
+.stall { display: inline-flex; align-items: center; gap: 0; vertical-align: middle; }
+.pad-note { padding: var(--s-3) var(--s-4); }
+/* An armed two-step button keeps its armed colours under the pointer: the hover tint made its dark label unreadable (M7.25 audit). */
+.btn.armed:hover:not(:disabled) { background: var(--bad); border-color: var(--bad); }

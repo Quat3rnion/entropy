@@ -2,6 +2,7 @@
   // Sign in with Google (Antigravity): GET /api/providers/antigravity/start, Google in a new tab, then POST /api/providers/antigravity/exchange
   // with the code and state from the address Google redirects to. The body always names the provider, so the controller creates it and keeps
   // the long-lived refresh pair encrypted on the host: nothing sensitive is shown here. A legacy answer that carries a refresh pair is discarded.
+  import InfoNote from './InfoNote.svelte';
   import {ui, submit} from '../lib/store.svelte.js';
   import {api, post, enc} from '../lib/api.js';
   import {endpointProblem} from '../lib/management.js';
@@ -44,7 +45,7 @@
     <div class="split"><label class="field"><span>Endpoint</span><input bind:value={f.endpoint} autocomplete="off" spellcheck="false" inputmode="url" data-ag-endpoint></label>
       <label class="field"><span>Model</span><input bind:value={f.model} autocomplete="off" spellcheck="false" data-ag-model></label></div>
     <label class="field"><span>Address after sign-in</span><input bind:value={f.pasted} autocomplete="off" spellcheck="false" placeholder="http://localhost:51121/oauth-callback?state=...&code=..." data-ag-paste></label>
-    <p class="hint xs">The code in this address is a one-time sign-in grant: it works once, for a few minutes. Only the code and state are sent, once, to the controller; the field is cleared after.</p>
+    <p class="hint xs">One-time code.<InfoNote topic="the sign-in code">The code in this address is a one-time sign-in grant: it works once, for a few minutes. Only the code and state are sent, once, to the controller; the field is cleared after.</InfoNote></p>
     {#if parsed?.error}<p class="hint bad-t" data-problem>{parsed.error}</p>{:else if parsed}<p class="faint xs" data-ag-parsed>Code and state found.</p>{/if}
     <div class="cluster"><button type="button" class="btn primary" disabled={ui.busy || !!problem} onclick={exchange} data-ag-exchange>Create provider</button>{#if problem && f.pasted.trim()}<span class="faint xs">Not ready: {problem}</span>{/if}</div>
     {#if err}<p class="note bad" role="alert" data-ag-error><b>Sign-in failed.</b> {err}</p>{/if}

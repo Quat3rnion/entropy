@@ -1,6 +1,7 @@
 <script>
   // Runtime: what the controller process was started with. These are host settings read once when the process starts; this page cannot change them, and the controller
   // has no endpoint that reports most of them. Each row says what this page can and cannot read. Secret values are never shown, because none is ever returned.
+  import InfoNote from './InfoNote.svelte';
   import {onMount} from 'svelte';
   import {ui, refreshHealth} from '../lib/store.svelte.js';
   import {api} from '../lib/api.js';
@@ -14,7 +15,7 @@
 </script>
 
 <div class="stack">
-  <p class="note info" role="note"><b>Read-only, and set on the host.</b> These values are fixed when the controller process starts (environment variables or its service file). Change them on the host and restart the controller; nothing here edits them.</p>
+  <p class="hint"><b>Read-only, and set on the host.</b><InfoNote topic="runtime values"><b>Read-only, and set on the host.</b> These values are fixed when the controller process starts (environment variables or its service file). Change them on the host and restart the controller; nothing here edits them.</InfoNote></p>
 
   <section class="panel" aria-labelledby="rt-h">
     <header><h2 id="rt-h">Controller process</h2>

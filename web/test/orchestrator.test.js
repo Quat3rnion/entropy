@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {parseHelp, skillCatalog, tokenAt, suggest, applySuggestion, splitToolLines, actionInfo, visibleActions, makeTurn, bound, permissionSet, actionStatus, patternProblem, rulesProblem, evaluatePermission, permissionPayload, sameSet, permissionAgents, agentGroups, agentPayload, agentProblem, promptProblem, toolNames} from '../src/lib/orchestrator.js';
+import {chatSkillRecords, parseHelp, skillCatalog, tokenAt, suggest, applySuggestion, splitToolLines, actionInfo, visibleActions, makeTurn, bound, permissionSet, actionStatus, patternProblem, rulesProblem, evaluatePermission, permissionPayload, sameSet, permissionAgents, agentGroups, agentPayload, agentProblem, promptProblem, toolNames} from '../src/lib/orchestrator.js';
 
 const HELP = '/goal: Set a persistent goal: /goal <text>\n/plan: Request a plan: /plan <text>\n/stop: Request a stop\n/skills: List available skills\nnot a command line';
 test('the command catalog is read from the controller /help answer', () => {
@@ -81,3 +81,10 @@ test('agent groups: overrides, project-only and inherited are separate', () => {
 });
 
 test('tool names come from strings or records, sorted and unique', () => { assert.deepEqual(toolNames(['b', 'a']), ['a', 'b']); assert.deepEqual(toolNames([{name: 'read', description: 'x'}, {name: 'bash'}, 'read', {}, null]), ['bash', 'read']); assert.deepEqual(toolNames({}), []); });
+
+test('chat skills are the project catalog plus trusted, enabled user-scope skills (controller active_skills)', () => {
+  const project = [{kind: 'skill', name: 'p1', status: 'proposed', trusted: false}];
+  const user = [{kind: 'skill', name: 'u1', status: 'enabled', trusted: true}, {kind: 'skill', name: 'u2', status: 'enabled', trusted: false}, {kind: 'skill', name: 'u3', status: 'disabled', trusted: true}];
+  assert.deepEqual(chatSkillRecords(project, user).map(r => r.name), ['p1', 'u1']);
+  assert.deepEqual(chatSkillRecords(null, null), []);
+});

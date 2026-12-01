@@ -2,6 +2,7 @@
   // Model routes in Agents: which provider and model answers for an agent, with ordered fallbacks (GET/POST /api/model-routes, DELETE /api/model-routes/:key).
   // Providers, projects, agent keys and models are chosen from loaded data; this page types no id. The controller takes the first usable target and
   // answers with an error when none is usable. It stores no secret in a route.
+  import InfoNote from './InfoNote.svelte';
   import {onMount} from 'svelte';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
@@ -93,7 +94,7 @@
       {@render target(r.primary, 0, 'primary')}
       {#each r.fallbacks as t, i (i)}{@render target(t, i + 1, `fallback ${i + 1}`)}{/each}
     </ol>
-    {#if !r.fallbacks.length}<p class="hint xs">No fallback. If the primary target is not usable the call is an error.</p>{/if}
+    {#if !r.fallbacks.length}<p class="hint xs">No fallback. If the primary target is not usable, the controller tries the next route.</p>{/if}
     <div class="cluster" style="margin-top:var(--s-2)">
       <button class="btn small" disabled={ui.busy} onclick={() => open(r)} aria-label="Edit the route for {r.key}">Edit</button>
       <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy} onconfirm={() => remove(r)} />
@@ -102,11 +103,10 @@
 {/snippet}
 
 <section class="panel" aria-labelledby="mr-h">
-  <header><h2 id="mr-h">Model routes {#if routes}<span class="count">{routes.length}</span>{/if}</h2>
+  <header><span class="cluster"><h2 id="mr-h">Model routes {#if routes}<span class="count">{routes.length}</span>{/if}</h2><InfoNote topic="model routes" data-routes-note>A route names a <b>primary</b> target and ordered <b>fallbacks</b>. The controller uses the <b>first usable</b> target: its provider is enabled and has a credential, or needs none. Chat and card runs read the route <code>orchestrator</code> first, then the route keyed by the project id. Chat can also send another key, chosen in its Model list. When no route has a usable target, the controller uses the first enabled provider with a credential and a default model; with none, the call is an error. Card runs do not read routes keyed by an agent name. A project route applies in that project only.</InfoNote></span>
     <div class="cluster"><button class="btn small" onclick={() => { loadRoutes(); loadProviders(); }}>Refresh</button>
       <button class="btn small primary" disabled={!providers?.length} onclick={() => open()} aria-label="Add model route">Add route</button></div></header>
   <div class="body">
-    <p class="hint">A route says which provider and model answer for an agent. The controller tries the <b>primary</b> target first, then each <b>fallback</b> in order, and uses the <b>first usable</b> one. A target is usable when its provider is enabled and has a credential. If <b>every target is unavailable the call is an error</b>: nothing is substituted. The key is an agent name, or <code>orchestrator</code> for Chat. A project route applies in that project only.</p>
     {#if provErr}<p class="note bad" role="alert">Providers could not be read, so routes cannot be edited: {provErr}</p>
     {:else if providers && !providers.length}<p class="note warn" role="status">The controller lists no providers. Add one under Providers first; a route chooses among them.</p>{/if}
     {#if routesErr}<p class="note {missing ? 'warn' : 'bad'}" role={missing ? 'status' : 'alert'} data-routes-missing={missing ? '' : undefined}>{missing ? 'This controller has no model route endpoint (HTTP 404). It may be older than model routing. ' : 'Model routes could not be read. '}{routesErr}</p>
@@ -161,7 +161,7 @@
           </div>
         {/each}
         <div><button type="button" class="btn small" onclick={addFallback} disabled={!providers?.length}>Add fallback</button></div>
-        <p class="hint xs">Models are the one on the provider record plus the ones the controller discovered from its endpoint. Refresh asks the endpoint again.</p>
+        <p class="hint xs">Recorded and discovered models.<InfoNote topic="model lists">Models are the one on the provider record plus the ones the controller discovered from its endpoint. Refresh asks the endpoint again.</InfoNote></p>
       </fieldset>
 
       <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem}>{ed.key ? 'Save changes' : existing ? 'Replace route' : 'Save route'}</button><button type="button" class="btn" onclick={close}>Cancel</button></div>

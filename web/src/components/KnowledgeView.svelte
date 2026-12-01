@@ -1,4 +1,5 @@
 <script>
+  import InfoNote from './InfoNote.svelte';
   import NoProject from './NoProject.svelte';
   import {onMount} from 'svelte';
   import Tabs from './Tabs.svelte';
@@ -274,7 +275,7 @@
     <section class="panel" aria-labelledby="ap-h">
       <header><h2 id="ap-h">Artifacts</h2></header>
       <div class="body">
-        <p class="hint">The controller lists artifacts by owner. Choose the kind of owner, then the object from the loaded list.</p>
+        <p class="hint"><InfoNote topic="artifact owners">The controller lists artifacts by owner. Choose the kind of owner, then the object from the loaded list.</InfoNote></p>
         <div class="seg" role="group" aria-label="Owner kind">
           <button aria-pressed={ownerKind === 'plan'} onclick={() => { ownerKind = 'plan'; ownerSel = ''; cardArtifacts = null; }}>Plan</button>
           <button aria-pressed={ownerKind === 'card'} onclick={() => { ownerKind = 'card'; ownerSel = ''; cardArtifacts = null; }}>Card</button>

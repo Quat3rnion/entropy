@@ -1,4 +1,5 @@
 <script>
+  import InfoNote from './InfoNote.svelte';
   import NoProject from './NoProject.svelte';
   import StatusMark from './StatusMark.svelte';
   import FilterBar from './FilterBar.svelte';
@@ -19,12 +20,11 @@
 {#if !ui.project}<NoProject text="The dispatch plan belongs to a project." />
 {:else}
   {#if ui.boardErrors.length}<p class="note bad" role="alert">{ui.boardErrors.join(' | ')}</p>{/if}
-  <p class="note info">Order is the controller's current plan. The top row is next. A waiting row shows why it cannot be reserved. This page only reads the plan; the controller decides.</p>
   {#if tick}
     <p class="note ok" role="status"><b>Last dispatch tick</b> {tick.at.slice(11, 19)}Z from this tab: reserved {tick.reserved.length} {tick.reserved.length === 1 ? 'card' : 'cards'}{#if tick.reserved.length}: {tick.reserved.map(id => title(typeof id === 'string' ? id : id?.card_id ?? '')).join(', ')}{/if}.</p>
   {/if}
   <section class="panel" aria-labelledby="queue-h">
-    <header><h2 id="queue-h">Dispatch plan {#if ui.board}<span class="count">{visible.length}</span>{/if}</h2>
+    <header><span class="cluster"><h2 id="queue-h">Dispatch plan {#if ui.board}<span class="count">{visible.length}</span>{/if}</h2><InfoNote topic="the dispatch plan" data-queue-note>The rows are the controller's current plan, in its order. A row marked <b>next</b> is reserved on the next tick. A waiting row shows why the controller cannot reserve it, for example a running card or full capacity. This page only reads the plan and can ask for a tick; the controller decides.</InfoNote></span>
       <div class="cluster"><label class="check"><input type="checkbox" bind:checked={grouped}> Group by status</label>
         <button class="btn primary" disabled={ui.busy || !rows.length} onclick={dispatchTick}>Run dispatch tick</button></div></header>
     <FilterBar shown={visible.length} />
@@ -39,7 +39,7 @@
             <thead><tr><th scope="col">#</th><th scope="col">Card</th><th scope="col">Decision</th><th scope="col">Status</th></tr></thead>
             {#each sections as g (g.key)}
             <tbody>
-              {#if g.status}<tr class="grp"><th colspan="4" scope="colgroup"><span class="cluster"><span class="badge plain" data-status={g.status}><span class="shape" aria-hidden="true"></span>{g.status}</span><span class="count">{g.rows.length}</span><span class="faint small hide-s" style="font-weight:400;text-transform:none">{STATUS_HELP[g.status]}</span></span></th></tr>{/if}
+              {#if g.status}<tr class="grp"><th colspan="4" scope="colgroup"><span class="cluster"><span class="badge plain" data-status={g.status}><span class="shape" aria-hidden="true"></span>{g.status}</span><span class="count">{g.rows.length}</span><InfoNote topic="status {g.status}">{STATUS_HELP[g.status]}</InfoNote></span></th></tr>{/if}
               {#each g.rows as r (r.cardId)}
                 <tr aria-selected={ui.selected === r.cardId} class:secondary={r.card.status === 'archived'} onclick={() => selectCard(r.cardId)}>
                   <td data-label="Position"><span class="pos" aria-label="Queue position {r.position}">{r.position}</span></td>

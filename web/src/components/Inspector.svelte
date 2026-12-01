@@ -3,7 +3,8 @@
   import StatusMark from './StatusMark.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import EventGroups from './EventGroups.svelte';
-  import {ui, cards, selectCard, cardAction} from '../lib/store.svelte.js';
+  import {ui, cards, selectCard, cardAction, releaseCard} from '../lib/store.svelte.js';
+  import StalledMark from './StalledMark.svelte';
   import {api, enc} from '../lib/api.js';
   import {checkState} from '../lib/checks.js';
   import Receipts from './Receipts.svelte';
@@ -15,7 +16,8 @@
   import ContractPanel from './ContractPanel.svelte';
   import CardSchedule from './CardSchedule.svelte';
   import CardAutoRun from './CardAutoRun.svelte';
-  import {shortId, relTime, clock, redactText} from '../lib/format.js';
+  import InfoNote from './InfoNote.svelte';
+  import {shortId, relTime, clock, redactText, runPresence, stallOf} from '../lib/format.js';
 
   // Quick transitions only. Typed operations (specify, block, unblock, changes, complete, archive, contract) are in the Workflow tab.
   // Cancel is accepted from ready and running; the controller refuses it elsewhere.
@@ -28,6 +30,8 @@
 
   const d = $derived(ui.detail);
   const card = $derived(d?.card);
+  const presence = $derived(runPresence(card, ui.runs, d?.attempts));
+  const stall = $derived(card?.status === 'running' ? stallOf(card.id, ui.stalled) : null);
   const all = $derived(cards());
   const title = id => all.find(c => c.id === id)?.title ?? shortId(id);
   const dependents = $derived(card ? all.filter(c => c.dependencies.includes(card.id)) : []);
@@ -69,11 +73,15 @@
       {#if card}
         <h2 id="insp-title" style="font-size:var(--fs-lg)">{card.title}</h2>
         <div class="cluster">
-          <StatusMark status={card.status} />
+          <StatusMark status={card.status} /><StalledMark id={card.id} />
           {#each QUICK[card.status] ?? [] as a (a)}<button class="btn" class:primary={a === QUICK[card.status][0]} disabled={ui.busy} onclick={() => cardAction(a)}>{label(a)}</button>{/each}
           {#if NEEDS_WORKFLOW.has(card.status)}<button class="btn primary" onclick={() => (ui.tab = 'workflow')}>Workflow actions</button>{/if}
           {#if CANCELLABLE.has(card.status)}<ConfirmButton label="Cancel card" confirmLabel="Confirm cancel" disabled={ui.busy} onconfirm={() => cardAction('cancel')} />{/if}
         </div>
+        {#if stall}<div class="note warn" role="status" data-stalled-card><p><b>Stalled.</b> {stall.reason}; last seen {relTime(stall.last_seen, ui.now)}. Nothing works on this card, and it still takes a capacity slot. The controller does not release it by itself.</p>
+          <div class="cluster"><ConfirmButton small danger={false} label="Release to ready" confirmLabel="Confirm release" disabled={ui.busy} onconfirm={() => releaseCard(card.id, card.title)} /></div></div>
+        {:else if ui.stalled === null && presence.state === 'orphan'}<p class="note warn" role="status" data-orphan-card><b>No worker reports on this card.</b> The controller reserved {#if presence.attempt}attempt <code>{shortId(presence.attempt.id)}</code> {relTime(presence.attempt.reserved_at, ui.now)}{:else}an attempt{/if}, but no open run exists, so nothing works on it. It still takes a capacity slot. {ui.stalledAbsent ? 'This controller has no stalled-card endpoint, so it cannot release the card; pause or cancel it to free the slot.' : 'The stalled-card list could not be read.'}</p>
+        {:else if presence.state === 'unknown'}<p class="hint xs" data-orphan-card="unknown">The run list is not loaded, so it is unknown whether a worker reports on this card.</p>{/if}
         {#if !NO_AUTORUN.has(card.status)}<CardAutoRun {card} />{/if}
       {:else}<h2 id="insp-title">{d ? 'Card unavailable' : 'Loading card...'}</h2>{/if}
       {#if d?.errors?.length}<p class="note bad" role="alert">{d.errors.join(' | ')}</p>{/if}
@@ -116,13 +124,13 @@
             <dt>Mode</dt><dd>{d.workspace?.mode ?? 'Unavailable'}</dd>
             <dt>Budget</dt><dd>{d.budget?.status ?? 'Unavailable'}</dd>
           </dl>
-          <p class="hint">Values are what the controller reports. Claims and budgets are enforced by the controller, not by this page.</p>
+          <p class="hint">As the controller reports them.<InfoNote topic="workspace values">Values are what the controller reports. The controller enforces claims and budgets, not this page.</InfoNote></p>
           <CardWorktree {card} />
         {:else if ui.tab === 'patch'}
           {#if !d.patch}<p class="hint err">Patch unavailable.</p>
           {:else if !d.patch.length}<p class="hint">No recorded changes.</p>
           {:else}
-            <p class="hint">The controller records the full file content after each edit, not a line diff. Each file shows its base and result revisions.</p>
+            <p class="hint">Full file content per edit.<InfoNote topic="recorded changes">The controller records the full file content after each edit, not a line diff. Each file shows its base and result revisions.</InfoNote></p>
             {#each d.patch as p, i (i)}
               <figure class="diff">
                 <figcaption>
@@ -166,8 +174,7 @@
             <dd>{#if !checks}unavailable{:else if !checks.length}<code class="state not_run">not_run</code>{:else if failed}<code class="state failed">failed</code> ({failed} of {checks.length}){:else if checks.some(c => c.state !== 'passed')}<code class="state not_run">not_run</code> ({checks.filter(c => c.state !== 'passed').length} of {checks.length} not passed){:else}<code class="state passed">passed</code> ({checks.length} recorded){/if}</dd>
           </dl>
           <ContractPanel events={d.events} checks={d.checks} compact />
-          <p class="hint">The policy is read-only here and enforced by the controller. The API does not expose the publication target, candidate revision or required-check list, so this tab cannot claim a card is ready to publish.</p>
-          <p class="note info">Effect records (idempotency keys) cannot be looked up here. The controller has no endpoint that lists them and the keys are opaque hashes, so there is nothing to choose from. They are not typed in by hand.</p>
+          <p class="hint">Read-only. This tab cannot say that a card is ready to publish.<InfoNote topic="publishing" data-publish-note>The controller enforces the policy; it is read-only here. The API does not expose the publication target, the candidate revision or the required-check list, so this tab cannot say that a card is ready to publish. Effect records (idempotency keys) cannot be looked up here: the controller has no endpoint that lists them, and the keys are opaque hashes. They are not typed in by hand.</InfoNote></p>
         {:else if ui.tab === 'knowledge'}
           {#if artifactErr}<p class="note bad" role="alert">{artifactErr}</p>
           {:else if !artifacts}<p class="hint">Loading artifacts...</p>

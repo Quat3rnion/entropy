@@ -8,7 +8,7 @@ export const STATUS_HELP = {
   archived: 'Archived: closed and kept for the record. It satisfies dependencies and takes no further action.',
   draft: 'Draft: the card is not yet released for dispatch.',
   ready: 'Ready: eligible for dispatch when its dependencies are done and capacity allows.',
-  running: 'Running: a worker attempt holds this card.',
+  running: 'Running: the controller reserved an attempt for this card. Only a run with a recent heartbeat shows that a worker reports on it.',
   paused: 'Paused: an operator paused the card. Resume to continue.',
   blocked: 'Blocked: work stopped and needs an operator decision.',
   review: 'Review: work is submitted and waits for an operator to mark it done.',
@@ -289,7 +289,11 @@ export function splitInjections(list) {
 }
 
 // ---- Active jobs for the strip. Only real controller state. ----
+// A running card with no open run is `orphan`: the controller reserved an attempt, but no worker reports on it, so it is not shown as live
+// work. With the run list not loaded (`runs` null) that is unknown (`orphan: null`), never guessed.
 export function activeJobs({cards = [], sessions = [], runs = []} = {}) {
+  const runsKnown = Array.isArray(runs);
+  runs = runs ?? [];
   const byCard = new Map();
   // A run that is still open on a card that is no longer running (done, archived, canceled, back in ready or review) is stale, not an active job.
   for (const r of runs) {
@@ -302,11 +306,12 @@ export function activeJobs({cards = [], sessions = [], runs = []} = {}) {
   const running = cards.filter(c => c.status === 'running');
   for (const c of running) {
     const run = byCard.get(c.id);
-    jobs.push({key: 'card-' + c.id, kind: 'card', id: c.id, label: c.title, sub: run ? `worker ${run.worker}` : 'no run record', heartbeat: run?.last_heartbeat ?? null});
+    const orphan = run ? false : runsKnown ? true : null;
+    jobs.push({key: 'card-' + c.id, kind: 'card', id: c.id, label: c.title, sub: run ? `worker ${run.worker}` : runsKnown ? 'no run record: no worker reports' : 'run record not loaded', heartbeat: run?.last_heartbeat ?? null, orphan, live: !!run});
     byCard.delete(c.id);
   }
-  for (const r of byCard.values()) jobs.push({key: 'run-' + r.id, kind: 'run', id: r.card_id, label: cards.find(c => c.id === r.card_id)?.title ?? 'run ' + shortId(r.id), sub: `worker ${r.worker}`, heartbeat: r.last_heartbeat});
-  for (const s of sessions.filter(liveSession)) jobs.push({key: 'ses-' + s.id, kind: 'session', id: s.id, label: s.goal || s.agent, sub: `${s.agent} ${s.status}`, heartbeat: null});
+  for (const r of byCard.values()) jobs.push({key: 'run-' + r.id, kind: 'run', id: r.card_id, label: cards.find(c => c.id === r.card_id)?.title ?? 'run ' + shortId(r.id), sub: `worker ${r.worker}`, heartbeat: r.last_heartbeat, orphan: false, live: true});
+  for (const s of sessions.filter(liveSession)) jobs.push({key: 'ses-' + s.id, kind: 'session', id: s.id, label: s.goal || s.agent, sub: `${s.agent} ${s.status}`, heartbeat: null, orphan: false, live: true});
   return jobs;
 }
 
@@ -670,4 +675,26 @@ export function filterProjects(rows, query) {
   const words = String(query ?? '').toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return rows ?? [];
   return (rows ?? []).filter(r => { const hay = [r.name, r.id, shortId(r.id), r.directory, r.git_url].filter(Boolean).join('\n').toLowerCase(); return words.every(w => hay.includes(w)); });
+}
+
+// Whether a worker reports on a running card (M7.25). `live`: an open run exists for the card. `orphan`: no open run, so nothing
+// works on it although the controller still counts it as running. `unknown`: the run list is not loaded. null: the card is not running.
+export function runPresence(card, runs, attempts) {
+  if (card?.status !== 'running') return {state: null, attempt: null};
+  const attempt = (attempts ?? []).find(a => !a.finished_at) ?? null;
+  if (!Array.isArray(runs)) return {state: 'unknown', attempt};
+  const open = runs.some(r => r?.card_id === card.id && r.state !== 'terminated' && !r.terminal);
+  return {state: open ? 'live' : 'orphan', attempt};
+}
+
+// Stalled running cards (GET /api/projects/:id/stalled, M7.25): the controller lists running cards whose open attempt has no recent
+// heartbeat, with `reason` and `last_seen`. null when the list is not loaded or the card is not listed.
+export function stallOf(cardId, rows) {
+  return Array.isArray(rows) ? rows.find(r => r?.card_id === cardId) ?? null : null;
+}
+
+// Put the card the controller returned (for example from POST /cards/:id/release) into a board payload, without mutating it.
+export function applyCard(board, card) {
+  if (!board || !card?.id) return board;
+  return {...board, cards: (board.cards ?? []).map(c => (c.id === card.id ? {...c, ...card} : c))};
 }

@@ -1,6 +1,9 @@
 <script>
   // Kanban columns from the project's sections (or the default set). Cards drag between columns; a drop calls the controller.
   // Keyboard: focus a card, Space picks it up, Left and Right choose the column, Space or Enter drops, Escape cancels.
+  import {stallOf} from '../lib/format.js';
+  import StalledMark from './StalledMark.svelte';
+  import InfoNote from './InfoNote.svelte';
   import StatusMark from './StatusMark.svelte';
   import ForgeBadges from './ForgeBadges.svelte';
   import {ui, selectCard, moveCard} from '../lib/store.svelte.js';
@@ -42,8 +45,7 @@
 
 <div class="k-wrap">
   <p class="sr" role="status" aria-live="assertive">{live}</p>
-  <p class="hint k-hint">Drag a card to another column, or focus it and press Space, then Left or Right, then Space. Touch screens: choose the column in the card's Workflow tab. The controller decides every move; a refused move goes back with its error.
-    {#if built.usingDefaults} <b>Default columns (one per status, not saved).</b>{:else} Columns are the project's sections; each maps to one status.{/if}</p>
+  <p class="hint k-hint">{#if built.usingDefaults}<b>Default columns (one per status, not saved).</b>{:else}Columns are the project's sections.{/if}<InfoNote topic="moving cards" data-kanban-note>Drag a card to another column, or focus it and press Space, then Left or Right, then Space. On a touch screen, choose the column in the card's Workflow tab. Each column maps to one status. The controller decides every move; a refused move goes back with its error.</InfoNote></p>
   <div class="kanban" role="group" aria-label="Kanban board" ondragover={edge}>
     {#each cols as col, ci (col.section.id)}
       <section class="k-col" class:over={over === col.section.id} class:hint-ok={drag && likelyMove(drag.status, col.section.status)} class:hint-no={drag && drag.status !== col.section.status && !likelyMove(drag.status, col.section.status)}
@@ -53,11 +55,11 @@
         <ul class="k-cards plain">
           {#each col.cards as card (card.id)}
             <li><button class="k-card" class:grabbed={grab?.id === card.id} class:dragging={drag?.id === card.id} class:secondary={card.status === 'archived'} draggable="true" data-card={card.id} data-status={card.status}
-              aria-selected={ui.selected === card.id} aria-roledescription="draggable card" aria-keyshortcuts="Space" aria-label="{card.title}, status {card.status}, priority {card.priority}{ui.moving[card.id] ? ', moving' : ''}"
+              aria-selected={ui.selected === card.id} aria-roledescription="draggable card" aria-keyshortcuts="Space" aria-label="{card.title}, status {card.status}{stallOf(card.id, ui.stalled) ? ', stalled' : ''}, priority {card.priority}{ui.moving[card.id] ? ', moving' : ''}"
               ondragstart={e => dragStart(e, card)} ondragend={dragEnd} onclick={() => selectCard(card.id)} onkeydown={e => cardKey(e, card, ci)}>
               <span class="k-title">{card.title}</span>
               <span class="k-meta"><span class="prio" class:hi={card.priority > 0} class:lo={card.priority < 0}>P{card.priority > 0 ? '+' : ''}{card.priority}</span><code class="xs">{shortId(card.id)}</code>
-                <ForgeBadges id={card.id} />
+                <ForgeBadges id={card.id} /><StalledMark id={card.id} plain />
                 {#if openDeps(card)}<span class="badge warn xs">{openDeps(card)} open dep{openDeps(card) === 1 ? '' : 's'}</span>{/if}
                 {#if owner(card) && owner(card) !== 'unclaimed'}<span class="faint xs">{owner(card)}</span>{/if}
                 {#if ui.moving[card.id]}<span class="faint xs">moving...</span>{/if}</span>
