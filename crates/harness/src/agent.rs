@@ -270,6 +270,11 @@ pub struct RunOptions<'a> {
     /// How long an Ask-gated tool waits in-run for an operator decision
     /// before deferring. Default 45 seconds; zero disables waiting.
     pub approval_wait: Option<std::time::Duration>,
+    /// Context pressure bound in estimated tokens. When the conversation
+    /// passes it, the loop compacts mechanically (soft compaction keeps the
+    /// summary and the recent window) and continues. None disables in-loop
+    /// compaction.
+    pub context_budget: Option<usize>,
 }
 
 impl Default for RunOptions<'_> {
@@ -290,6 +295,7 @@ impl Default for RunOptions<'_> {
             route_key: None,
             plugins: None,
             approval_wait: None,
+            context_budget: None,
         }
     }
 }
@@ -543,6 +549,92 @@ impl AgentLoop {
                     }
                 }
 
+                // Context pressure: when the estimated token count passes
+                // the budget, compact mechanically before the next inference.
+                // The system prompt and the recent window survive; the elided
+                // middle is summarized so constraints and open work survive.
+                if let Some(budget) = options.context_budget {
+                    let tokens: usize = messages
+                        .iter()
+                        .map(|message| match message {
+                            ModelMessage::System(text) | ModelMessage::User(text) => {
+                                crate::compaction::estimate_tokens(text)
+                            }
+                            ModelMessage::ToolResult { output, .. } => {
+                                crate::compaction::estimate_tokens(output)
+                            }
+                        })
+                        .sum();
+                    if tokens > budget {
+                        let compact_messages: Vec<crate::compaction::CompactMessage> = messages
+                            .iter()
+                            .filter(|message| !matches!(message, ModelMessage::System(_)))
+                            .map(|message| crate::compaction::CompactMessage {
+                                id: String::new(),
+                                role: match message {
+                                    ModelMessage::User(_) => "user".to_string(),
+                                    ModelMessage::ToolResult { .. } => "tool".to_string(),
+                                    ModelMessage::System(_) => "system".to_string(),
+                                },
+                                text: match message {
+                                    ModelMessage::System(text) | ModelMessage::User(text) => {
+                                        text.clone()
+                                    }
+                                    ModelMessage::ToolResult { output, .. } => output.clone(),
+                                },
+                                images: 0,
+                                thinking: None,
+                                // Keep the goal and the latest tool results.
+                                protected: matches!(message, ModelMessage::User(_)),
+                            })
+                            .collect();
+                        let result = crate::compaction::compact(
+                            &compact_messages,
+                            crate::compaction::Method::Soft,
+                            None,
+                        );
+                        let mut compacted = vec![messages[0].clone()];
+                        if let Some(summary) = &result.summary {
+                            compacted
+                                .push(ModelMessage::User(format!("[context summary] {summary}")));
+                        }
+                        for kept in &result.kept {
+                            if kept.role == "tool" {
+                                // Tool results lose their call ids in the
+                                // summary model; a compacted tool result is
+                                // delivered as user text so the next
+                                // inference sees the content.
+                                compacted.push(ModelMessage::User(format!(
+                                    "[tool result] {}",
+                                    kept.text
+                                )));
+                            } else {
+                                compacted.push(ModelMessage::User(kept.text.clone()));
+                            }
+                        }
+                        if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
+                            let _ = sessions.append(
+                                id,
+                                "system",
+                                &format!(
+                                    "context compacted: {} -> {} tokens",
+                                    result.before_tokens, result.after_tokens
+                                ),
+                            );
+                        }
+                        emit_trace(
+                            options.traces,
+                            &trace_id,
+                            &attempt_id,
+                            &agent_name,
+                            "context.compacted",
+                            &format!("{} -> {} tokens", result.before_tokens, result.after_tokens),
+                            None,
+                        );
+                        messages = compacted;
+                    }
+                }
+
                 let response = adapter.infer(&messages)?;
                 match response {
                     ModelResponse::Text(text) => {
@@ -599,11 +691,6 @@ impl AgentLoop {
                                         })
                                     }) == Some(true)
                             });
-                        eprintln!(
-                            "PARALLEL PATH taken={parallel} calls={} perms={:?}",
-                            calls.len(),
-                            options.permissions.map(|store| store.get(&agent_name).ok())
-                        );
                         if parallel {
                             let handles: Vec<_> = calls
                                 .iter()
