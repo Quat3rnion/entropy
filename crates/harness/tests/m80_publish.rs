@@ -1,0 +1,573 @@
+use chrono::{Duration, Utc};
+use harness::agent::{InferenceRouter, ModelResponse, ScriptedModel, ToolCall};
+use harness::card_run::{run_card, CardRunPolicy};
+use harness::controller::Controller;
+use harness::fixture::DisposableRepo;
+use harness::forge::{ChangeState, ChangeStatus, Check, CheckState, ForgeError, ForgeKind};
+use harness::publish_worker::{Destination, PublishForge, PublishedPr};
+use harness::server::Api;
+use serde_json::{json, Value};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+fn request(api: &Api, method: &str, path: &str, body: Value) -> (u16, Value) {
+    let (status, body) = api.handle_with_auth(method, path, &body.to_string(), None);
+    (status, serde_json::from_str(&body).unwrap())
+}
+
+struct Fixture {
+    api: Api,
+    repo: DisposableRepo,
+    project: String,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self::mocked(ForgeKind::GitHub).0
+    }
+
+    fn mocked(kind: ForgeKind) -> (Self, Arc<MockForge>) {
+        let repo = DisposableRepo::new("m80-publish");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname = \"m80-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        repo.write("src/lib.rs", "pub const VALUE: u32 = 7;\n");
+        repo.git_ok(&["add", "."]);
+        repo.git_ok(&["commit", "-qm", "fixture"]);
+        let remote = match kind {
+            ForgeKind::GitHub => "https://github.com/test/publish.git",
+            ForgeKind::GitLab => "https://gitlab.example/test/publish.git",
+        };
+        repo.git_ok(&["remote", "add", "origin", remote]);
+        let forge = Arc::new(MockForge::new(kind, repo.head()));
+        let controller = Controller::open(&Controller::scratch("m80"), 1)
+            .unwrap()
+            .with_publish_forge(forge.clone());
+        (Self::enroll(repo, controller), forge)
+    }
+
+    fn enroll(repo: DisposableRepo, controller: Controller) -> Self {
+        let project = controller.board.create_project("publication").unwrap().id;
+        harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
+            .unwrap();
+        Self {
+            api: Api::new(Arc::new(controller)),
+            repo,
+            project,
+        }
+    }
+
+    fn approve(&self, mode: &str, path: &str, before: &str, after: &str) -> (String, String) {
+        let (status, result) = request(
+            &self.api,
+            "PATCH",
+            &format!("/api/projects/{}/settings", self.project),
+            json!({"publish_policy":mode}),
+        );
+        assert_eq!(status, 200, "{result}");
+        let card = self
+            .api
+            .controller
+            .board
+            .create_card(&self.project, "Update fixture", "Check the result", 1, &[])
+            .unwrap()
+            .id;
+        let edit = json!({"path":path, "old_string":before, "new_string":after});
+        let result = run_card(
+            &self.api.controller,
+            &card,
+            &CardRunPolicy {
+                router_builder: Some(Box::new(move || {
+                    InferenceRouter::new(vec![Box::new(ScriptedModel::new(vec![
+                        ModelResponse::ToolCalls(vec![ToolCall {
+                            id: "edit".into(),
+                            name: "attributed_edit".into(),
+                            arguments: edit.clone(),
+                        }]),
+                        ModelResponse::Text("updated fixture".into()),
+                    ]))])
+                })),
+                ..CardRunPolicy::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.status, "review", "{result:?}");
+        let (status, result2) = request(
+            &self.api,
+            "POST",
+            &format!("/api/cards/{card}/review/approve"),
+            json!({"publish_policy":mode}),
+        );
+        assert_eq!(status, 200, "{result2}");
+        (
+            card,
+            result.checks["candidate_revision"].as_str().unwrap().into(),
+        )
+    }
+
+    fn publication(&self, card: &str) -> Value {
+        let (status, body) = request(
+            &self.api,
+            "GET",
+            &format!("/api/cards/{card}/publish"),
+            Value::Null,
+        );
+        assert_eq!(status, 200, "{body}");
+        body
+    }
+
+    fn step(&self, second: i64) {
+        self.api
+            .controller
+            .sweep_publications(Utc::now() + Duration::seconds(second))
+            .unwrap();
+    }
+
+    fn restart(&mut self, forge: Arc<MockForge>) {
+        let controller = Controller::open(&self.api.controller.dir, 1)
+            .unwrap()
+            .with_publish_forge(forge);
+        self.api = Api::new(Arc::new(controller));
+    }
+}
+
+#[test]
+fn approval_queues_the_exact_git_candidate_for_publication() {
+    let f = Fixture::new();
+    let (card, sha) = f.approve("auto_merge", "src/lib.rs", "= 7", "= 8");
+    let state = f.publication(&card);
+    assert_eq!(state["state"], "requested");
+    assert_eq!(state["candidate_revision"], sha);
+    assert!(f
+        .repo
+        .git(&["cat-file", "-e", &format!("{sha}^{{commit}}")])
+        .status
+        .success());
+    let (_, board_card) = request(&f.api, "GET", &format!("/api/cards/{card}"), Value::Null);
+    assert_eq!(board_card["publish"], state);
+}
+
+const MERGED: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+struct MockForge {
+    kind: ForgeKind,
+    remote: Mutex<Remote>,
+}
+
+struct Remote {
+    base: String,
+    head: Option<String>,
+    branch: Option<String>,
+    opened: usize,
+    merges: usize,
+    state: ChangeState,
+    check: CheckState,
+    review: Option<String>,
+    lose_open: bool,
+    advance_on_merge: Option<String>,
+}
+
+impl MockForge {
+    fn new(kind: ForgeKind, base: String) -> Self {
+        Self {
+            kind,
+            remote: Mutex::new(Remote {
+                base,
+                head: None,
+                branch: None,
+                opened: 0,
+                merges: 0,
+                state: ChangeState::Open,
+                check: CheckState::Queued,
+                review: None,
+                lose_open: false,
+                advance_on_merge: None,
+            }),
+        }
+    }
+}
+
+impl PublishForge for MockForge {
+    fn forge_kind(&self) -> ForgeKind {
+        self.kind
+    }
+    fn base(&self, _dest: &Destination) -> Result<String, ForgeError> {
+        Ok(self.remote.lock().unwrap().base.clone())
+    }
+    fn find(&self, _dest: &Destination, branch: &str) -> Result<Option<PublishedPr>, ForgeError> {
+        let r = self.remote.lock().unwrap();
+        Ok(
+            (r.opened > 0 && r.branch.as_deref() == Some(branch)).then(|| PublishedPr {
+                number: 7,
+                head: r.head.clone().unwrap(),
+            }),
+        )
+    }
+    fn fetch_base(&self, _dest: &Destination, _repo: &Path) -> Result<(), ForgeError> {
+        Ok(())
+    }
+    fn push(
+        &self,
+        _dest: &Destination,
+        path: &Path,
+        branch: &str,
+        candidate: &str,
+        previous: Option<&str>,
+    ) -> Result<(), ForgeError> {
+        let repo = DisposableRepo::wrap(path.into());
+        repo.git_ok(&["cat-file", "-e", &format!("{candidate}^{{commit}}")]);
+        let mut r = self.remote.lock().unwrap();
+        assert_eq!(r.head.as_deref(), previous);
+        r.head = Some(candidate.into());
+        r.branch = Some(branch.into());
+        r.check = CheckState::Queued;
+        r.review = None;
+        Ok(())
+    }
+    fn open(
+        &self,
+        _dest: &Destination,
+        branch: &str,
+        title: &str,
+        body: &str,
+        draft: bool,
+    ) -> Result<PublishedPr, ForgeError> {
+        let mut r = self.remote.lock().unwrap();
+        assert_eq!(r.branch.as_deref(), Some(branch));
+        assert_eq!(title, "Update fixture");
+        assert!(
+            body.contains("Check the result")
+                && body.contains(&r.base)
+                && body.contains(r.head.as_deref().unwrap())
+                && body.contains("regression passed")
+        );
+        r.opened += 1;
+        r.state = if draft {
+            ChangeState::Draft
+        } else {
+            ChangeState::Open
+        };
+        if std::mem::take(&mut r.lose_open) {
+            return Err(ForgeError::LostResponse);
+        }
+        Ok(PublishedPr {
+            number: 7,
+            head: r.head.clone().unwrap(),
+        })
+    }
+    fn status(&self, _dest: &Destination, number: u64) -> Result<ChangeStatus, ForgeError> {
+        let r = self.remote.lock().unwrap();
+        assert_eq!(number, 7);
+        let checks = vec![Check {
+            name: "fixture CI".into(),
+            status: r.check,
+            url: None,
+            started_at: None,
+            finished_at: None,
+        }];
+        Ok(ChangeStatus {
+            state: r.state,
+            mergeable: Some(true),
+            head_sha: r.head.clone().unwrap(),
+            overall: ChangeStatus::overall(&checks),
+            checks,
+            review_decision: r.review.clone(),
+            merge_commit: (r.state == ChangeState::Merged).then(|| MERGED.into()),
+        })
+    }
+    fn merge(
+        &self,
+        _dest: &Destination,
+        number: u64,
+        head: &str,
+        base: &str,
+    ) -> Result<(), ForgeError> {
+        let mut r = self.remote.lock().unwrap();
+        if let Some(next) = r.advance_on_merge.take() {
+            r.base = next;
+        }
+        if r.base != base {
+            return Err(ForgeError::Stale {
+                actual: r.base.clone(),
+            });
+        }
+        assert_eq!(number, 7);
+        assert_eq!(r.head.as_deref(), Some(head));
+        assert_eq!(r.state, ChangeState::Open);
+        assert_eq!(r.check, CheckState::Success);
+        r.merges += 1;
+        r.state = ChangeState::Merged;
+        Ok(())
+    }
+    fn failed_log(
+        &self,
+        _dest: &Destination,
+        _number: u64,
+        _check: &Check,
+    ) -> Result<Option<String>, ForgeError> {
+        Ok(Some("fixture CI rejected the edit".into()))
+    }
+}
+
+#[test]
+fn policies_park_and_only_merge_at_the_right_gate() {
+    for (mode, kind, green_state, initial) in [
+        ("patch_only", ForgeKind::GitHub, "", ChangeState::Open),
+        (
+            "draft_pr",
+            ForgeKind::GitLab,
+            "draft_open",
+            ChangeState::Draft,
+        ),
+        (
+            "approval",
+            ForgeKind::GitHub,
+            "waiting_for_review",
+            ChangeState::Open,
+        ),
+        ("auto_merge", ForgeKind::GitHub, "merged", ChangeState::Open),
+    ] {
+        let (f, forge) = Fixture::mocked(kind);
+        let (card, sha) = f.approve(mode, "src/lib.rs", "= 7", "= 8");
+        f.step(1);
+        if mode == "patch_only" {
+            assert!(f.publication(&card).is_null());
+            assert_eq!(forge.remote.lock().unwrap().opened, 0);
+        } else {
+            let open = f.publication(&card);
+            assert_eq!(open["state"], "pr_open");
+            assert_eq!(open["candidate_revision"], sha);
+            assert_eq!(open["number"], 7);
+            assert!(open["branch"].as_str().unwrap().starts_with("entropy/"));
+            assert_eq!(forge.remote.lock().unwrap().state, initial);
+            f.step(10);
+            let (_, blocked) = request(&f.api, "GET", &format!("/api/cards/{card}"), Value::Null);
+            assert_eq!(blocked["status"], "blocked");
+            assert_eq!(blocked["publish"]["state"], "waiting_on_checks");
+            assert_eq!(
+                blocked["waiting_on_forge"]["check_details"][0]["name"],
+                "fixture CI"
+            );
+            forge.remote.lock().unwrap().check = CheckState::Success;
+            f.step(22);
+            assert_eq!(f.publication(&card)["state"], green_state, "{mode}");
+            if mode != "auto_merge" {
+                assert_eq!(forge.remote.lock().unwrap().merges, 0);
+                if mode == "draft_pr" {
+                    // The operator finishes the draft on the forge, not in Entropy.
+                    forge.remote.lock().unwrap().state = ChangeState::Merged;
+                } else {
+                    forge.remote.lock().unwrap().review = Some("APPROVED".into());
+                }
+                f.step(105);
+            }
+            assert_eq!(f.publication(&card)["merge_commit"], MERGED);
+            assert_eq!(
+                forge.remote.lock().unwrap().merges,
+                usize::from(mode != "draft_pr")
+            );
+        }
+        let (_, final_card) = request(&f.api, "GET", &format!("/api/cards/{card}"), Value::Null);
+        assert_eq!(final_card["status"], "done");
+    }
+}
+
+#[test]
+fn lost_open_response_reconciles_after_controller_restart() {
+    let (mut f, forge) = Fixture::mocked(ForgeKind::GitHub);
+    let (card, _) = f.approve("auto_merge", "src/lib.rs", "= 7", "= 8");
+    forge.remote.lock().unwrap().lose_open = true;
+    f.step(1);
+    assert_eq!(f.publication(&card)["state"], "pushing");
+    assert!(f.publication(&card)["number"].is_null());
+    assert_eq!(forge.remote.lock().unwrap().opened, 1);
+    f.restart(forge.clone());
+    f.step(10);
+    assert_eq!(f.publication(&card)["state"], "pr_open");
+    assert_eq!(f.publication(&card)["number"], 7);
+    assert_eq!(forge.remote.lock().unwrap().opened, 1);
+    forge.remote.lock().unwrap().check = CheckState::Success;
+    f.step(20);
+    assert_eq!(f.publication(&card)["merge_commit"], MERGED);
+}
+
+#[test]
+fn target_advance_at_merge_rebuilds_and_requires_checks_for_the_new_head() {
+    let (f, forge) = Fixture::mocked(ForgeKind::GitHub);
+    let (card, original) = f.approve("auto_merge", "src/lib.rs", "= 7", "= 8");
+    f.step(1);
+    f.repo.write("unrelated.txt", "new target\n");
+    f.repo.git_ok(&["add", "unrelated.txt"]);
+    f.repo.git_ok(&["commit", "-qm", "advance target"]);
+    let base = f.repo.head();
+    {
+        let mut r = forge.remote.lock().unwrap();
+        r.advance_on_merge = Some(base.clone());
+        r.check = CheckState::Success;
+    }
+    f.step(10);
+    assert_eq!(f.publication(&card)["state"], "pushing");
+    assert_eq!(f.publication(&card)["base_revision"], base);
+    let rebuilt = f.publication(&card)["candidate_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(rebuilt, original);
+    let parent = f.repo.git(&["rev-parse", &format!("{rebuilt}^")]);
+    assert_eq!(String::from_utf8_lossy(&parent.stdout).trim(), base);
+    f.step(20);
+    f.step(30);
+    assert_eq!(f.publication(&card)["state"], "waiting_on_checks");
+    assert_eq!(forge.remote.lock().unwrap().opened, 1);
+    assert_eq!(forge.remote.lock().unwrap().merges, 0);
+    forge.remote.lock().unwrap().check = CheckState::Success;
+    f.step(40);
+    assert_eq!(f.publication(&card)["merge_commit"], MERGED);
+}
+
+#[test]
+fn failures_requeue_with_a_log_and_closed_prs_require_operator_action() {
+    let (f, forge) = Fixture::mocked(ForgeKind::GitHub);
+    let (card, _) = f.approve("auto_merge", "src/lib.rs", "= 7", "= 8");
+    let path = format!("/api/cards/{card}");
+    f.step(1);
+    forge.remote.lock().unwrap().check = CheckState::Failure;
+    f.step(10);
+    assert_eq!(f.publication(&card)["state"], "failed");
+    assert_eq!(
+        request(&f.api, "GET", &path, Value::Null).1["status"],
+        "ready"
+    );
+    let events = request(&f.api, "GET", &format!("{path}/events"), Value::Null).1;
+    assert!(events
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["kind"] == "forge.wait_resolved"
+            && event["detail"]
+                .as_str()
+                .unwrap()
+                .contains("fixture CI rejected the edit")));
+    let retry = format!("{path}/publish/retry");
+    assert_eq!(request(&f.api, "POST", &retry, json!({})).0, 400);
+    assert_eq!(
+        request(&f.api, "POST", &retry, json!({"confirm":true})).0,
+        200
+    );
+    f.step(20);
+    forge.remote.lock().unwrap().state = ChangeState::Closed;
+    f.step(30);
+    assert_eq!(f.publication(&card)["state"], "closed");
+    assert_eq!(
+        request(&f.api, "GET", &path, Value::Null).1["status"],
+        "blocked"
+    );
+    assert_eq!(
+        request(
+            &f.api,
+            "POST",
+            &format!("{path}/publish/abandon"),
+            json!({"confirm":true})
+        )
+        .0,
+        200
+    );
+    assert_eq!(f.publication(&card)["state"], "abandoned");
+    assert_eq!(
+        request(&f.api, "GET", &path, Value::Null).1["status"],
+        "ready"
+    );
+    assert_eq!(forge.remote.lock().unwrap().opened, 1);
+}
+
+#[test]
+#[ignore = "writes only to the operator-approved GitHub test repository"]
+fn live_controller_publication() {
+    let path = std::env::var("M80_LIVE_REPO").expect("set M80_LIVE_REPO to the test clone");
+    let repo = DisposableRepo::wrap(path.into());
+    let origin = repo.git(&["remote", "get-url", "origin"]);
+    assert!(origin.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&origin.stdout).trim(),
+        "https://github.com/Quat3rnion/entropy-publish-test.git"
+    );
+    let f = Fixture::enroll(
+        repo,
+        Controller::open(&Controller::scratch("m80-live"), 1).unwrap(),
+    );
+    let settings = format!("/api/projects/{}/settings", f.project);
+    // The local verifier is a syntax check; forge CI exercises the
+    // behavior. The broken addition must reach forge CI, not local failure.
+    let response = request(
+        &f.api,
+        "PATCH",
+        &settings,
+        json!({"verification_command":"sh -n src/lib.sh"}),
+    );
+    assert_eq!(response.0, 200, "{response:?}");
+    let contents = f.repo.read("src/lib.sh");
+    let (base, passing) = if contents.contains("$1 + $2") {
+        ("$1 + $2", "$2 + $1")
+    } else {
+        ("$2 + $1", "$1 + $2")
+    };
+    for (mode, path, before, after, expected) in [
+        ("auto_merge", "src/lib.sh", base, passing, "merged"),
+        ("auto_merge", "src/lib.sh", passing, "$2 - $1", "failed"),
+    ] {
+        let (card, sha) = f.approve(mode, path, before, after);
+        println!("Live card {card}: verified {sha}");
+        let start = std::time::Instant::now();
+        let mut latest = Value::Null;
+        loop {
+            f.step(0);
+            let state = f.publication(&card);
+            if state != latest {
+                println!("Publication: {state}");
+                latest = state.clone();
+            }
+            match state["state"].as_str().unwrap() {
+                "merged" | "failed" | "closed" => {
+                    assert_eq!(state["state"], expected, "{state}");
+                    let card_path = format!("/api/cards/{card}");
+                    let row = request(&f.api, "GET", &card_path, Value::Null).1;
+                    let events =
+                        request(&f.api, "GET", &format!("{card_path}/events"), Value::Null).1;
+                    if expected == "merged" {
+                        assert_eq!(row["status"], "done");
+                        // The first run edits the scratch clone. Reset only its
+                        // attributed file, then enroll the new live target base.
+                        f.repo.git_ok(&["restore", "src/lib.sh"]);
+                        f.repo.git_ok(&["pull", "--ff-only"]);
+                        let merge = state["merge_commit"].as_str().unwrap();
+                        let rev = f.repo.git(&["rev-list", "--parents", "-n1", merge]);
+                        let parents: Vec<_> = std::str::from_utf8(&rev.stdout)
+                            .unwrap()
+                            .split_whitespace()
+                            .collect();
+                        assert_eq!(parents.len(), 3);
+                        assert_eq!(parents[2], sha);
+                    } else {
+                        assert_eq!(row["status"], "ready");
+                        let log = events
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|event| event["kind"] == "forge.wait_resolved")
+                            .unwrap();
+                        println!("Next-run evidence: {}", log["detail"]);
+                        assert!(log["detail"].as_str().unwrap().contains("add failed"));
+                    }
+                    break;
+                }
+                _ => {}
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(240),
+                "{state}"
+            );
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        }
+    }
+}

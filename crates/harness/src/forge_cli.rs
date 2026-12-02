@@ -16,6 +16,7 @@ use crate::forge::{
     Change, ChangeState, ChangeStatus, Check, CheckState, Forge, ForgeError, ForgeKind, Review,
     ReviewState, Scope, ScopedToken, Target,
 };
+use crate::publish_worker::{Destination, PublishForge, PublishedPr};
 use crate::types::Revision;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -117,6 +118,18 @@ fn run_output(
             .env_remove("OAUTH_TOKEN")
             .env_remove("CI_JOB_TOKEN")
             .env_remove("GITLAB_HOST");
+    }
+    if cli == "git" {
+        // Publisher Git runs from a bare scratch repository with no project
+        // or global callbacks, URL rewrites, credential helpers or extra headers.
+        for (key, _) in
+            std::env::vars_os().filter(|(key, _)| key.to_string_lossy().starts_with("GIT_"))
+        {
+            command.env_remove(key);
+        }
+        command
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
     }
     let mut child = command
         .args(args)
@@ -479,6 +492,428 @@ impl GhCli {
             }
         }
         Ok(value)
+    }
+}
+
+fn publish_change(dest: &Destination, number: u64) -> (ScopedToken, Change) {
+    let token = ScopedToken::new(dest.kind, dest.target.clone(), Scope::Draft);
+    let change = Change {
+        target: dest.target.clone(),
+        base: String::new(),
+        candidate_id: number.to_string(),
+        files: Default::default(),
+    };
+    (token, change)
+}
+
+fn push_repo(dest: &Destination) -> String {
+    format!("https://{}/{}.git", dest.host, dest.target.project_id)
+}
+
+struct Bare(std::path::PathBuf);
+
+impl Bare {
+    fn new() -> Result<Self, ForgeError> {
+        let base = crate::types::scratch_root();
+        std::fs::create_dir_all(&base).map_err(|e| ForgeError::Read(e.to_string()))?;
+        let dir = Self(base.join(format!("publish-git-{}", uuid::Uuid::new_v4())));
+        run(
+            "git",
+            &["init", "-q", "--bare", dir.path()?],
+            call_timeout(),
+        )
+        .map_err(read_error)?;
+        Ok(dir)
+    }
+
+    fn path(&self) -> Result<&str, ForgeError> {
+        self.0
+            .to_str()
+            .ok_or_else(|| ForgeError::Read("Publisher scratch path is not UTF-8".into()))
+    }
+
+    fn git(&self, args: &[&str]) -> Result<String, ForgeError> {
+        let mut argv = vec![
+            "-C",
+            self.path()?,
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.https.allow=always",
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "credential.helper=!gh auth git-credential",
+        ];
+        argv.extend_from_slice(args);
+        run("git", &argv, call_timeout()).map_err(read_error)
+    }
+
+    fn link_objects(&self, repo: &std::path::Path) -> Result<(), ForgeError> {
+        let objects = crate::verifier::git(
+            repo,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "objects",
+            ],
+        )
+        .map_err(ForgeError::Read)?;
+        if objects.contains(['\r', '\n']) || !std::path::Path::new(&objects).is_absolute() {
+            return Err(ForgeError::Read(
+                "Invalid source Git object directory.".into(),
+            ));
+        }
+        std::fs::write(
+            self.0.join("objects/info/alternates"),
+            format!("{objects}\n"),
+        )
+        .map_err(|e| ForgeError::Read(e.to_string()))?;
+        let shallow = crate::verifier::git(
+            repo,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "shallow",
+            ],
+        )
+        .map_err(ForgeError::Read)?;
+        if std::path::Path::new(&shallow).is_file() {
+            std::fs::copy(shallow, self.0.join("shallow"))
+                .map_err(|e| ForgeError::Read(e.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Bare {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl PublishForge for GhCli {
+    fn forge_kind(&self) -> ForgeKind {
+        ForgeKind::GitHub
+    }
+
+    fn base(&self, dest: &Destination) -> Result<Revision, ForgeError> {
+        let path = format!(
+            "repos/{}/branches/{}",
+            dest.target.project_id,
+            url_encode(&dest.target.branch)
+        );
+        let view = self.call(&["api", &path]).map_err(read_error)?;
+        field(&view["commit"], "sha")
+            .ok_or_else(|| ForgeError::Read("GitHub did not return the target SHA.".into()))
+    }
+
+    fn find(&self, dest: &Destination, branch: &str) -> Result<Option<PublishedPr>, ForgeError> {
+        let owner = dest
+            .target
+            .project_id
+            .split('/')
+            .next()
+            .ok_or(ForgeError::Denied)?;
+        let path = format!(
+            "repos/{}/pulls?state=all&head={owner}%3A{}&per_page=100",
+            dest.target.project_id,
+            url_encode(branch)
+        );
+        let rows = self.call(&["api", &path]).map_err(read_error)?;
+        let rows = rows
+            .as_array()
+            .ok_or_else(|| ForgeError::Read("Missing GitHub PR list.".into()))?;
+        let mut matching = rows.iter().filter(|pr| {
+            pr["head"]["ref"] == branch
+                && pr["head"]["repo"]["full_name"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&dest.target.project_id))
+        });
+        let Some(pr) = matching.next() else {
+            return Ok(None);
+        };
+        if matching.next().is_some() || pr["base"]["ref"] != dest.target.branch {
+            return Err(ForgeError::ReviewConflict);
+        }
+        let number = pr["number"].as_u64().ok_or(ForgeError::ReviewConflict)?;
+        let head = field(&pr["head"], "sha").ok_or(ForgeError::ReviewConflict)?;
+        Ok(Some(PublishedPr { number, head }))
+    }
+
+    fn fetch_base(&self, dest: &Destination, repo: &std::path::Path) -> Result<(), ForgeError> {
+        let bare = Bare::new()?;
+        let target = format!("refs/heads/{}:refs/heads/base", dest.target.branch);
+        bare.git(&[
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            &push_repo(dest),
+            &target,
+        ])?;
+        let repo = repo
+            .to_str()
+            .ok_or_else(|| ForgeError::Read("Repository path is not UTF-8.".into()))?;
+        let source = url::Url::from_directory_path(&bare.0)
+            .map_err(|_| ForgeError::Read("Invalid publisher scratch path.".into()))?;
+        run(
+            "git",
+            &[
+                "-C",
+                repo,
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "protocol.allow=never",
+                "-c",
+                "protocol.file.allow=always",
+                "fetch",
+                "--no-tags",
+                "--no-recurse-submodules",
+                source.as_str(),
+                "refs/heads/base",
+            ],
+            call_timeout(),
+        )
+        .map_err(read_error)?;
+        Ok(())
+    }
+
+    fn push(
+        &self,
+        dest: &Destination,
+        repo: &std::path::Path,
+        branch: &str,
+        candidate: &str,
+        previous: Option<&str>,
+    ) -> Result<(), ForgeError> {
+        let bare = Bare::new()?;
+        bare.link_objects(repo)?;
+        let url = push_repo(dest);
+        let branch = format!("refs/heads/{branch}");
+        let found = bare.git(&["ls-remote", "--refs", &url, &branch])?;
+        let head = found.split_whitespace().next();
+        if head == Some(candidate) {
+            return Ok(());
+        }
+        if head != previous {
+            return Err(ForgeError::Read(
+                "The source branch changed outside the publisher; nothing was overwritten.".into(),
+            ));
+        }
+        let lease = format!(
+            "--force-with-lease={branch}:{}",
+            previous.unwrap_or_default()
+        );
+        bare.git(&[
+            "push",
+            &lease,
+            "--porcelain",
+            &url,
+            &format!("{candidate}:{branch}"),
+        ])?;
+        Ok(())
+    }
+
+    fn open(
+        &self,
+        dest: &Destination,
+        branch: &str,
+        title: &str,
+        body: &str,
+        draft: bool,
+    ) -> Result<PublishedPr, ForgeError> {
+        let path = format!("repos/{}/pulls", dest.target.project_id);
+        let pr = self
+            .call(&[
+                "api",
+                "--method",
+                "POST",
+                &path,
+                "-f",
+                &format!("head={branch}"),
+                "-f",
+                &format!("base={}", dest.target.branch),
+                "-f",
+                &format!("title={title}"),
+                "-f",
+                &format!("body={body}"),
+                "-F",
+                if draft { "draft=true" } else { "draft=false" },
+            ])
+            .map_err(write_error)?;
+        let number = pr["number"].as_u64().ok_or(ForgeError::LostResponse)?;
+        let head = field(&pr["head"], "sha").ok_or(ForgeError::LostResponse)?;
+        Ok(PublishedPr { number, head })
+    }
+
+    fn status(&self, dest: &Destination, number: u64) -> Result<ChangeStatus, ForgeError> {
+        let (token, change) = publish_change(dest, number);
+        Forge::status(self, &token, &change)
+    }
+
+    fn approved(
+        &self,
+        dest: &Destination,
+        number: u64,
+        status: &ChangeStatus,
+    ) -> Result<bool, ForgeError> {
+        if matches!(
+            status.review_decision.as_deref(),
+            Some("CHANGES_REQUESTED" | "REVIEW_REQUIRED")
+        ) {
+            return Ok(false);
+        }
+        // A branch without a required-review rule can report no overall
+        // decision even when a maintainer approved it. In all cases require
+        // an actual maintainer approval pinned to this head, not an approval
+        // that the forge kept after the candidate was rebuilt.
+        let path = format!(
+            "repos/{}/pulls/{number}/reviews?per_page=100",
+            dest.target.project_id
+        );
+        let pages = self
+            .call(&["api", "--paginate", "--slurp", &path])
+            .map_err(read_error)?;
+        let pages = pages
+            .as_array()
+            .ok_or_else(|| ForgeError::Read("GitHub did not return review pages.".into()))?;
+        let mut latest = std::collections::HashMap::new();
+        for page in pages {
+            for review in page
+                .as_array()
+                .ok_or_else(|| ForgeError::Read("GitHub did not return a review list.".into()))?
+            {
+                if review["user"]["type"] != "User"
+                    || !matches!(
+                        review["author_association"].as_str(),
+                        Some("OWNER" | "MEMBER" | "COLLABORATOR")
+                    )
+                {
+                    continue;
+                }
+                if let (Some(login), Some(state)) =
+                    (review["user"]["login"].as_str(), review["state"].as_str())
+                {
+                    if matches!(state, "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED") {
+                        latest.insert(login, (state, review["commit_id"].as_str()));
+                    }
+                }
+            }
+        }
+        if latest
+            .values()
+            .any(|(state, _)| *state == "CHANGES_REQUESTED")
+        {
+            return Ok(false);
+        }
+        for (login, (state, sha)) in latest {
+            if state == "APPROVED" && sha == Some(status.head_sha.as_str()) {
+                let permission = self
+                    .call(&[
+                        "api",
+                        &format!(
+                            "repos/{}/collaborators/{login}/permission",
+                            dest.target.project_id
+                        ),
+                    ])
+                    .map_err(read_error)?;
+                if matches!(
+                    permission["permission"].as_str(),
+                    Some("admin" | "maintain" | "write")
+                ) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn update_body(&self, dest: &Destination, number: u64, body: &str) -> Result<(), ForgeError> {
+        let path = format!("repos/{}/pulls/{number}", dest.target.project_id);
+        self.call(&[
+            "api",
+            "--method",
+            "PATCH",
+            &path,
+            "-f",
+            &format!("body={body}"),
+        ])
+        .map_err(write_error)?;
+        Ok(())
+    }
+
+    fn failed_log(
+        &self,
+        dest: &Destination,
+        number: u64,
+        check: &Check,
+    ) -> Result<Option<String>, ForgeError> {
+        let (token, change) = publish_change(dest, number);
+        Forge::failed_log(self, &token, &change, check)
+    }
+
+    fn merge(
+        &self,
+        dest: &Destination,
+        number: u64,
+        candidate: &str,
+        base: &str,
+    ) -> Result<(), ForgeError> {
+        let pr = self
+            .call(&[
+                "api",
+                &format!("repos/{}/pulls/{number}", dest.target.project_id),
+            ])
+            .map_err(read_error)?;
+        if pr["base"]["ref"] != dest.target.branch
+            || pr["head"]["sha"] != candidate
+            || pr["draft"] != false
+        {
+            return Err(ForgeError::Read(
+                "PR target, head or draft state changed; merge was not sent.".into(),
+            ));
+        }
+        let actual = PublishForge::base(self, dest)?;
+        if actual != base {
+            return Err(ForgeError::Stale { actual });
+        }
+        // GitHub guards the head SHA; strict branch protection also guards
+        // concurrent changes to the base. Do not bypass forge protection or
+        // enqueue an asynchronous auto-merge against an unverified future base.
+        let endpoint = format!("repos/{}/pulls/{number}/merge", dest.target.project_id);
+        let reply = self
+            .call(&[
+                "api",
+                "--method",
+                "PUT",
+                &endpoint,
+                "-f",
+                &format!("sha={candidate}"),
+                "-f",
+                "merge_method=merge",
+            ])
+            .map_err(write_error)?;
+        if reply["merged"] != true {
+            return Err(ForgeError::Read(
+                field(&reply, "message").unwrap_or_else(|| "GitHub refused to merge.".into()),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn write_error(error: CliForgeError) -> ForgeError {
+    match &error {
+        CliForgeError::Failed(detail) if detail.contains("HTTP 4") => read_error(error),
+        CliForgeError::Missing(_) | CliForgeError::RateLimited(_) => read_error(error),
+        _ => ForgeError::LostResponse,
     }
 }
 

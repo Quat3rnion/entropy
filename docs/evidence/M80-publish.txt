@@ -1,0 +1,87 @@
+M80: Publish an approved card
+Worktree: lane/publish, base aa229da
+
+Live GitHub test, 2026-12-02 UTC
+
+Only the operator-approved public test repository was used:
+  https://github.com/Quat3rnion/entropy-publish-test
+
+A scratch controller enrolled a fresh clone. A scripted model edited one
+file through the normal card run. The local verifier ran `sh -n src/lib.sh`
+in clean checkouts. GitHub Actions ran the stronger behavior check,
+`./test.sh`, on the published commit. Each card was approved through the
+review API under `auto_merge`. The test invoked the controller's publication
+sweep and read the card, publication state and events through the API.
+
+  M80_LIVE_REPO=<test clone> ENTROPY_PUBLIC_URL=<controller UI URL> \
+    cargo test -p harness --test m80_publish \
+    live_controller_publication -- --ignored --nocapture
+
+Passing change:
+  PR: https://github.com/Quat3rnion/entropy-publish-test/pull/4
+  Check: https://github.com/Quat3rnion/entropy-publish-test/actions/runs/46969632730/job/143780310581
+  Base: b9ce32dcaee0934ae2938a81645b92ff7aa44594
+  Verified and pushed candidate: 457825e12530e4589d16d553ed0f2eb46655a949
+  Merge commit: b37afd674e90864d2500e7f679479e4150da9133
+  GitHub and local Git reported two parents, in base/candidate order.
+  The card moved from Review to Blocked (waiting on checks) to Done.
+
+Failing change:
+  PR: https://github.com/Quat3rnion/entropy-publish-test/pull/5
+  Check: https://github.com/Quat3rnion/entropy-publish-test/actions/runs/46969707624/job/143780576636
+  Verified and pushed candidate: d23b76cd450dfb37763c4ffaf68e424d5337300c
+  The card returned to Ready. Its next-run evidence contained the failing
+  check, job link and real log: `add failed` and exit code 1. No merge ran.
+
+The live test passed both cases in one run. An earlier trial merged PR #3 but
+its fixture could not pull onto its dirty scratch clone. The test now restores
+only the attributed file before that pull. After the successful trial, PR #5
+was closed without merging. The three M80 source branches were deleted and
+the GitHub refs API reported no remaining `entropy/` source branches.
+
+Verification
+
+- RED: m80_publish reached Review and received HTTP 404 for the new
+  publication state endpoint.
+- GREEN: m80_publish covered all four modes, a lost PR-open response across
+  controller restart, a target update during a merge attempt, and failed
+  checks, retry confirmation, closed PR and abandonment (5 passed, 1
+  ignored in the ordinary suite; that live test passed separately).
+- Gated `cargo test --workspace --no-fail-fast`: 512 passed, 1 failed,
+  2 ignored. M45's new content assertion assumed one-line Rust, but the
+  configured formatter split the function onto multiple lines. After
+  correcting only the assertion, the gated M45/M80 rerun passed (M45:
+  9 passed; M80: 5 passed, 1 live test ignored). M38, M58, M59 and M61
+  passed in the workspace run. No other target had to be rerun.
+- npm test: 443 passed. npm run build: passed with the existing warnings.
+- GREP='m780 ' SUITES=m780 bash web/test/browser/scratch.sh: 4 passed, no
+  skips. The publication reads and writes are mocked. Desktop and mobile
+  exercise the PR link, live checklist, review wait and merge SHA. Other
+  cases check retry/abandon confirmation and the viewer role.
+- `cargo fmt --all -- --check` and `git diff --check` passed. Restored
+  generated `web/dist` output and the unrelated regenerated gate evidence.
+
+Operation and limits
+
+- A project admin can set `verification_command` with PATCH
+  `/api/projects/:id/settings`. It defaults to `cargo test --quiet` and
+  runs in the verifier sandbox. Do not put secrets in this setting.
+- Set `ENTROPY_PUBLIC_URL` to the UI URL to include a card link in the PR
+  body. Without it, the body includes the card ID. Use a dedicated,
+  repo-scoped GitHub login or token on the publisher host.
+- GitHub enforces the exact PR head on merge. Entropy checks the base before
+  merging and rebuilds and rechecks if it moved. GitHub's merge API does not
+  take a base SHA. Strict branch protection that requires an up-to-date head
+  is needed to close the small race between reading the base and merging.
+  Entropy does not bypass branch protections or queue a future auto-merge.
+- Live GitLab publication was not run because of the host keyring.
+  The GitLab mock covered the draft mode. Draft mode never asks the forge to
+  merge; the controller observes an operator's merge or closure.
+- Retry rechecks the same PR and candidate; it does not rerun forge CI.
+  Abandon stops Entropy publication but does not close the PR or delete its
+  branch. Existing M79 approvals without a Git SHA must be abandoned and run
+  again. A failed result from an old attempt cannot publish a later attempt.
+- Read the state with GET `/api/cards/:id/publish`. Board and card reads
+  also include the `publish` snapshot when it exists. Retry and abandon
+  require an operator and a POST to `/api/cards/:id/publish/retry` or
+  `/api/cards/:id/publish/abandon` with `{"confirm":true}`.

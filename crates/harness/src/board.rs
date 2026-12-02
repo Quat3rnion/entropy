@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, Weak};
 use uuid::Uuid;
 
+mod publication;
 pub(crate) mod review;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,6 +257,7 @@ impl Board {
         )
         .map_err(|e| BoardError::Io(e.to_string()))?;
         review::initialize(&conn)?;
+        publication::initialize(&conn)?;
         crate::publish::initialize_policy(&conn).map_err(board_io)?;
         for column in [
             "directory",
@@ -876,6 +878,7 @@ impl Board {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
         let mut card = Self::card_in(&tx, id)?;
+        publication::require_idle(&tx, id)?;
         let manual_rework = card.status == CardStatus::Todo
             && to == CardStatus::Ready
             && review::held_for_manual_rework(&tx, id)?
@@ -949,6 +952,7 @@ impl Board {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
+        publication::require_idle(&tx, id)?;
         let card = Self::block_in(&tx, id, kind, reason)?;
         tx.commit().map_err(board_io)?;
         Ok(card)
@@ -1078,6 +1082,7 @@ impl Board {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
         let mut card = Self::card_in(&tx, id)?;
+        publication::require_idle(&tx, id)?;
         let source = Self::active_block_source(&tx, id)?;
         if !(card.status == CardStatus::Blocked
             || (card.status == CardStatus::Todo && source.is_some()))
@@ -1234,6 +1239,7 @@ impl Board {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
         Self::card_in(&tx, id)?;
+        publication::require_idle(&tx, id)?;
         let checks = serde_json::json!(required_checks).to_string();
         tx.execute(
             "INSERT INTO completion_contracts (card_id, required_checks) VALUES (?1, ?2)
@@ -1298,6 +1304,25 @@ impl Board {
                 BoardError::InvalidCompletionMetadata(format!("checks_passed: {e}"))
             })?,
         };
+        Self::check_completion_contract(conn, id, &passed)?;
+        conn.execute(
+            "INSERT INTO card_handoffs (card_id, summary, metadata_json, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![id, summary, metadata_json, Utc::now().to_rfc3339()],
+        )
+        .map_err(board_io)?;
+        conn.execute("DELETE FROM blocks WHERE card_id = ?1", params![id])
+            .map_err(board_io)?;
+        // Releasing children depends on the persisted parent being done.
+        Self::move_card(conn, card, CardStatus::Done, "card.done", "done")?;
+        Self::release_children(conn, &card.id)
+    }
+
+    fn check_completion_contract(
+        conn: &Connection,
+        id: &str,
+        passed: &[String],
+    ) -> Result<(), BoardError> {
         let required: Option<String> = conn
             .query_row(
                 "SELECT required_checks FROM completion_contracts WHERE card_id = ?1",
@@ -1317,17 +1342,7 @@ impl Board {
                 return Err(BoardError::MissingCompletionChecks(missing));
             }
         }
-        conn.execute(
-            "INSERT INTO card_handoffs (card_id, summary, metadata_json, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![id, summary, metadata_json, Utc::now().to_rfc3339()],
-        )
-        .map_err(board_io)?;
-        conn.execute("DELETE FROM blocks WHERE card_id = ?1", params![id])
-            .map_err(board_io)?;
-        // Releasing children depends on the persisted parent being done.
-        Self::move_card(conn, card, CardStatus::Done, "card.done", "done")?;
-        Self::release_children(conn, &card.id)
+        Ok(())
     }
 
     pub fn events(&self, id: &str) -> Result<Vec<Event>, BoardError> {

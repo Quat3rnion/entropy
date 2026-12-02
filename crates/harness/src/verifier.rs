@@ -171,21 +171,28 @@ pub(crate) fn verify_with_evidence(
         let patch = capture_patch
             .then(|| candidate_patch(&candidate_dir, deltas))
             .transpose()?;
-        Ok((
+        let revision = capture_patch
+            .then(|| seal_candidate(&candidate_dir, &base_revision, card_id, deltas))
+            .transpose()?;
+        let (check, output) = if let Some(sha) = &revision {
+            check_revision(repo, sha, regression_command, sandbox, &mut sandbox_notices)?
+        } else {
             run(
                 &candidate_dir,
                 regression_command,
                 sandbox,
                 &mut sandbox_notices,
-            ),
-            patch,
-        ))
+            )
+        };
+        Ok(((check, output), patch, revision))
     })();
     let cleanup = remove_checkout(repo, &candidate_dir);
-    let ((candidate, candidate_output), patch) = checked?;
+    let ((candidate, candidate_output), patch, sealed) = checked?;
     cleanup?;
     let applied = deltas;
-    let candidate_revision = if applied.is_empty() {
+    let candidate_revision = if let Some(sealed) = sealed {
+        sealed
+    } else if applied.is_empty() {
         base_revision.clone()
     } else {
         let mut ids: Vec<String> = applied.iter().map(|d| d.result_revision.clone()).collect();
@@ -226,6 +233,139 @@ pub(crate) fn verify_with_evidence(
         },
         patch,
     ))
+}
+
+pub(crate) fn git(dir: &std::path::Path, args: &[&str]) -> Result<String, String> {
+    let output = crate::execution::checkout_git(dir)
+        .map_err(|error| error.to_string())?
+        .args(["-c", "commit.gpgSign=false"])
+        .args(args)
+        .output()
+        .map_err(|error| error.to_string())?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().into())
+    } else {
+        Err(output_tail(&String::from_utf8_lossy(&output.stderr)))
+    }
+}
+
+fn commit_index(dir: &std::path::Path, base: &str, card: &str) -> Result<Revision, String> {
+    let tree = git(dir, &["write-tree"])?;
+    let revision = git(
+        dir,
+        &[
+            "-c",
+            "user.name=Entropy Verifier",
+            "-c",
+            "user.email=verifier@entropy.local",
+            "commit-tree",
+            &tree,
+            "-p",
+            base,
+            "-m",
+            &format!("Verified candidate for {card}"),
+        ],
+    )?;
+    git(
+        dir,
+        &[
+            "update-ref",
+            &format!("refs/entropy/verified/{revision}"),
+            &revision,
+        ],
+    )?;
+    Ok(revision)
+}
+
+fn check_revision(
+    repo: &DisposableRepo,
+    sha: &str,
+    command: &str,
+    sandbox: &Sandbox,
+    notices: &mut Vec<String>,
+) -> Result<(CheckOutcome, String), String> {
+    // Verify a fresh checkout of the same commit the publisher will push.
+    let dir = checkout(repo, "verify-sealed", sha)?;
+    let checked = run(&dir, command, sandbox, notices);
+    remove_checkout(repo, &dir)?;
+    Ok(checked)
+}
+
+fn seal_candidate(
+    dir: &std::path::Path,
+    base: &str,
+    card: &str,
+    deltas: &[Delta],
+) -> Result<Revision, String> {
+    let paths: std::collections::BTreeSet<_> = deltas.iter().map(|d| d.path.as_str()).collect();
+    for batch in paths.into_iter().collect::<Vec<_>>().chunks(100) {
+        let mut args = vec!["--literal-pathspecs", "add", "-f", "--"];
+        args.extend_from_slice(batch);
+        git(dir, &args)?;
+    }
+    commit_index(dir, base, card)
+}
+
+/// Reapply only the verified candidate's delta onto a newly observed target.
+/// Keep project checkouts untouched and stop if the patch no longer applies.
+pub(crate) fn rebuild(
+    repo: &DisposableRepo,
+    card: &str,
+    base: &str,
+    candidate: &str,
+    new_base: &str,
+    command: &str,
+    sandbox: &Sandbox,
+) -> Result<(Revision, CheckOutcome), String> {
+    let base_dir = checkout(repo, "publish-base", new_base)?;
+    let (base_check, _) = run(&base_dir, command, sandbox, &mut Vec::new());
+    remove_checkout(repo, &base_dir)?;
+    let dir = checkout(repo, "publish-candidate", new_base)?;
+    let result = (|| {
+        // Send the binary patch as bytes. Converting to text could corrupt paths.
+        let patch = crate::execution::controller_git()
+            .current_dir(&dir)
+            .args([
+                "diff",
+                "--binary",
+                "--full-index",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                base,
+                candidate,
+                "--",
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !patch.status.success() {
+            return Err("could not read the approved candidate delta".into());
+        }
+        if patch.stdout.is_empty() {
+            return Err("the approved candidate has no changes".into());
+        }
+        let path = dir.with_extension("patch");
+        std::fs::write(&path, patch.stdout).map_err(|e| e.to_string())?;
+        let applied = git(&dir, &["apply", "--index", "--", path.to_str().unwrap()]);
+        let _ = std::fs::remove_file(path);
+        applied.map_err(|message| {
+            format!("the approved patch does not apply on {new_base}: {message}")
+        })?;
+        let revision = commit_index(&dir, new_base, card)?;
+        let (check, log) = check_revision(repo, &revision, command, sandbox, &mut Vec::new())?;
+        if check != CheckOutcome::Passed {
+            return Err(format!(
+                "verification on {new_base} did not pass ({check:?}): {log}"
+            ));
+        }
+        Ok((revision, base_check))
+    })();
+    let cleanup = remove_checkout(repo, &dir);
+    let result = result?;
+    cleanup?;
+    Ok(result)
 }
 
 /// Read the candidate before the check can generate files or otherwise change

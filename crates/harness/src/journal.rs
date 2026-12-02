@@ -420,7 +420,10 @@ impl Journal {
         let unresolved = Self::unresolved_in(&conn)?;
         let next_action = if !unread_questions.is_empty() {
             RecoveryAction::AwaitAnswer(unread_questions[0].id.clone())
-        } else if let Some(intent) = unresolved.first() {
+        } else if let Some(intent) = unresolved
+            .iter()
+            .find(|intent| intent.card_id == card_id && !intent.tool.starts_with("publish."))
+        {
             RecoveryAction::RetryUnknown(intent.id.clone())
         } else if !checks.is_empty() {
             RecoveryAction::AwaitReview

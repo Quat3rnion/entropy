@@ -7,6 +7,7 @@
   import ConfirmButton from './ConfirmButton.svelte';
   import ContractPanel from './ContractPanel.svelte';
   import CardReview from './CardReview.svelte';
+  import {publicationOwnsCard} from '../lib/publication.js';
   import {ui, cardChoices, workflow, dispatchTick, moveCard, need} from '../lib/store.svelte.js';
   import {checkState} from '../lib/checks.js';
   import {statusActions, activeBlock, blockHistory, nextBlock, unblockTarget, openParentsOf, BLOCK_KINDS, BLOCK_RECURRENCE_LIMIT,
@@ -16,7 +17,8 @@
   const cards = $derived(cardChoices());
   const history = $derived(events ? blockHistory(events) : []);
   const block = $derived(events ? activeBlock(events, card.status) : null);
-  const actions = $derived(statusActions(card.status, {blocked: !!block}));
+  const publicationOwns = $derived(publicationOwnsCard(card.publish));
+  const actions = $derived(publicationOwns ? [] : statusActions(card.status, {blocked: !!block}));
   const contract = $derived(events ? contractFrom(events) : null);
   const recorded = $derived((checks ?? []).map(c => ({...c, state: checkState(c)})));
   const passedNames = $derived(recorded.filter(c => c.state === 'passed').map(c => c.name));

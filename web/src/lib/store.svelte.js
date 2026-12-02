@@ -19,13 +19,14 @@ if (urlProject) initial.project = urlProject.trim();
 // The view is part of the address, so the browser Back button returns to the previous view (a new history entry per view change).
 const urlView = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('view') : '';
 if (urlView && prefs.VIEWS.includes(urlView)) initial.view = urlView;
+const urlCard = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('card') : '';
 
 const systemQuery = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: dark)') : null;
 export const ui = $state({
   ...initial,
   customThemes: themes.loadCustom(storage), systemDark: systemQuery ? systemQuery.matches : true,
   rail: false, palette: false, cc: 'health',
-  selected: '', tab: 'overview',
+  selected: urlProject && urlCard ? urlCard : '', tab: urlProject && urlCard ? 'publish' : 'overview',
   board: null, settings: null, boardErrors: [], meta: {}, detail: null, loadedAt: 0,
   sessions: null, sessionsError: '', session: '',
   projects: null, projectsError: '',
@@ -244,6 +245,11 @@ export async function refreshDetail() {
 
 export function selectCard(id, tab) {
   ui.selected = id; ui.detail = null; if (tab) ui.tab = tab; else if (!id) ui.tab = 'overview';
+  if (typeof location !== 'undefined' && new URL(location.href).searchParams.has('card')) {
+    const url = new URL(location.href);
+    if (id) url.searchParams.set('card', id); else url.searchParams.delete('card');
+    history.replaceState(null, '', url);
+  }
   detailToken++;
   if (id) refreshDetail();
 }
@@ -503,6 +509,7 @@ export function startPolling() {
   timer = setTimeout(loop, 5000);
   clockTimer = setInterval(() => { ui.now = Date.now(); }, 2000);
   if (ui.project) refreshBoard();
+  if (ui.selected) refreshDetail();
   refreshHealth(); refreshSessions(); refreshProjects(); refreshUsage(); refreshRuns(); refreshAgents(); refreshReadiness();
   return stopPolling;
 }
