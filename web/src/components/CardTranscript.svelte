@@ -9,16 +9,20 @@
   import ZenToggle from './ZenToggle.svelte';
   import ZenWork from './ZenWork.svelte';
   import AttachmentList from './AttachmentList.svelte';
+  import CheckpointRestore from './CheckpointRestore.svelte';
   import {callImages} from '../lib/images.js';
   import {runs as zenRuns, callStats} from '../lib/zen.js';
-  import {ui, cards} from '../lib/store.svelte.js';
-  import {api, enc} from '../lib/api.js';
+  import {ui, cards, need} from '../lib/store.svelte.js';
+  import {api, enc, post} from '../lib/api.js';
   import {relTime, clock, redactText, shortId} from '../lib/format.js';
   import {rawSafe} from '../lib/git.js';
   import {transcriptItems, runChoices} from '../lib/toolfmt.js';
   let {card} = $props();
   const LONG = 8;
   let data = $state(undefined), err = $state(''), absent = $state(false), run = $state(''), sessions = $state(null), open = $state(false), forKey = '';
+  let snapshots = $state([]), restore = $state(null), checkpointError = $state('');
+  const canRestore = $derived(!need('POST', '/checkpoints/id/restore'));
+  const checkpoints = $derived(new Map(snapshots.filter(row => row.session_id === run && row.changed?.length).map(row => [row.step, row])));
   const items = $derived(transcriptItems(data?.entries));
   // Zen (M7.29): consecutive tool entries fold into one line; messages stay.
   const zenItems = $derived(zenRuns(items, x => x.role === 'tool'));
@@ -52,7 +56,25 @@
     if (k !== forKey) { const other = !forKey.startsWith(card.id + '|'); forKey = k; if (other) { data = undefined; sessions = null; run = ''; } load(); }
   });
   function pick(v) { if (v && v !== data?.session?.id) load(v); }
+  const redo = () => post(`/sessions/${enc(restore.session_id)}/redo`, {}, 120000);
+  $effect(() => {
+    const id = card.id;
+    ui.transcriptRev;
+    let active = true; snapshots = []; restore = null; checkpointError = '';
+    if (canRestore) api(`/checkpoints?card=${enc(id)}`).then(r => { if (active && Array.isArray(r)) snapshots = r; })
+      .catch(e => { if (active) checkpointError = e.status === 404 ? 'This controller has no checkpoint endpoint.' : e.message; });
+    return () => { active = false; };
+  });
 </script>
+
+{#snippet tool(it)}
+  <ToolCallRow call={it.call} {cardTitle} />
+  {@const checkpoint = checkpoints.get(it.step)}
+  {#if canRestore && checkpoint && data?.session?.status !== 'running'}
+    <button class="btn ghost small" type="button" onclick={() => (restore = checkpoint)}>Restore to before this</button>
+  {/if}
+{/snippet}
+{#if restore}<CheckpointRestore checkpoint={restore} onclose={() => (restore = null)} onredo={restore.session_id ? redo : undefined} />{/if}
 
 {#snippet msg(it, zen)}
   <div class="ctr-msg" data-role={it.role}>
@@ -71,6 +93,7 @@
     {:else if data === undefined}<p class="hint">Loading the transcript...</p>
     {:else if data === null && !err}<div class="empty left" data-transcript-empty><h3>Never ran</h3><p>This card has no recorded run yet. An automatic run, or a worker that records a session, adds its transcript here.</p></div>
     {:else if data}
+      {#if checkpointError}<p class="hint" role="status">Could not load checkpoints: {checkpointError}</p>{/if}
       {#if runs.length > 1}
         <div class="ctr-pick" data-run-picker><Combo label="Run" bind:value={() => run, v => pick(v)} options={choices} loading={false} empty="No runs." placeholder="Search runs" /></div>
       {/if}
@@ -82,13 +105,13 @@
         <ol class="ctr-list" aria-label="Run transcript">
           {#if ui.zen}
             {#each zenItems as g (g.key)}
-              {#if g.work}<li data-role="tool" data-zen-group><ZenWork stats={callStats(g.items.map(x => x.item.call))} images={callImages(g.items.map(x => x.item.call))}>{#each g.items as x (x.item.i)}<ToolCallRow call={x.item.call} {cardTitle} />{/each}</ZenWork></li>
+              {#if g.work}<li data-role="tool" data-zen-group><ZenWork stats={callStats(g.items.map(x => x.item.call))} images={callImages(g.items.map(x => x.item.call))}>{#each g.items as x (x.item.i)}{@render tool(x.item)}{/each}</ZenWork></li>
               {:else}<li data-role={g.item.role}>{@render msg(g.item, true)}</li>{/if}
             {/each}
           {:else}
           {#each items as it (it.i)}
             <li data-role={it.role}>
-              {#if it.role === 'tool'}<ToolCallRow call={it.call} {cardTitle} />
+              {#if it.role === 'tool'}{@render tool(it)}
               {:else}{@render msg(it, false)}{/if}
             </li>
           {/each}

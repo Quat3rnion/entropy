@@ -64,9 +64,12 @@ pub struct Session {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptEntry {
+    pub index: i64,
     pub at: DateTime<Utc>,
     pub role: String,
     pub text: String,
+    pub reverted: bool,
+    pub redoable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,7 +111,12 @@ impl SessionRegistry {
              );
              CREATE TABLE IF NOT EXISTS transcript (
                  id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
-                 at TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL
+                 at TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL,
+                 rewind_id TEXT
+             );
+             CREATE TABLE IF NOT EXISTS session_rewinds (
+                 session_id TEXT PRIMARY KEY, id TEXT NOT NULL, boundary INTEGER,
+                 plan TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS session_instructions (
                  session_id TEXT PRIMARY KEY, payload TEXT NOT NULL
@@ -124,6 +132,17 @@ impl SessionRegistry {
              );",
         )
         .map_err(|e| SessionError::Io(e.to_string()))?;
+        let has_rewind = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('transcript') WHERE name='rewind_id'",
+                [],
+                |row| row.get::<_, u32>(0),
+            )
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        if has_rewind == 0 {
+            conn.execute("ALTER TABLE transcript ADD COLUMN rewind_id TEXT", [])
+                .map_err(|e| SessionError::Io(e.to_string()))?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -302,22 +321,83 @@ impl SessionRegistry {
         id: &str,
         text: &str,
         ids: &[&str],
+    ) -> Result<i64, SessionError> {
+        let mut conn = self.lock()?;
+        (|| -> rusqlite::Result<i64> {
+            let tx = conn.transaction()?;
+            let at = Utc::now().to_rfc3339();
+            tx.execute(
+                "INSERT INTO transcript (session_id, at, role, text) VALUES (?1, ?2, 'user', ?3)",
+                params![id, at, text],
+            )?;
+            let index = tx.last_insert_rowid();
+            if !ids.is_empty() {
+                let refs = serde_json::json!({"ids": ids}).to_string();
+                tx.execute("INSERT INTO transcript (session_id, at, role, text) VALUES (?1, ?2, 'attachments', ?3)", params![id, at, refs])?;
+            }
+            tx.execute("DELETE FROM session_rewinds WHERE session_id=?1", [id])?;
+            tx.execute("UPDATE sessions SET updated_at = ?1 WHERE id = ?2", params![at, id])?;
+            tx.commit()?;
+            Ok(index)
+        })().map_err(|err| SessionError::Io(format!("append: {err}")))
+    }
+
+    pub(crate) fn rewind(
+        &self,
+        session: &str,
+    ) -> Result<Option<(String, Option<i64>, String)>, SessionError> {
+        self.lock()?
+            .query_row(
+                "SELECT id, boundary, plan FROM session_rewinds WHERE session_id=?1",
+                [session],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| SessionError::Io(e.to_string()))
+    }
+
+    pub(crate) fn mark_reverted(
+        &self,
+        session: &str,
+        id: &str,
+        boundary: Option<i64>,
+        plan: &str,
     ) -> Result<(), SessionError> {
-        if ids.is_empty() {
-            return self.append(id, "user", text);
-        }
         let mut conn = self.lock()?;
         (|| -> rusqlite::Result<()> {
             let tx = conn.transaction()?;
-            let at = Utc::now().to_rfc3339();
-            let refs = serde_json::json!({"ids": ids}).to_string();
             tx.execute(
-                "INSERT INTO transcript (session_id, at, role, text) VALUES (?1, ?2, 'user', ?3), (?1, ?2, 'attachments', ?4)",
-                params![id, at, text, refs],
+                "UPDATE transcript SET rewind_id=?2 WHERE session_id=?1 AND id>=?3 AND rewind_id IS NULL",
+                params![session, id, boundary],
             )?;
-            tx.execute("UPDATE sessions SET updated_at = ?1 WHERE id = ?2", params![at, id])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO session_rewinds (session_id,id,boundary,plan) VALUES (?1,?2,?3,?4)",
+                params![session, id, boundary, plan],
+            )?;
+            tx.execute("UPDATE sessions SET updated_at=?2 WHERE id=?1", params![session, Utc::now().to_rfc3339()])?;
             tx.commit()
-        })().map_err(|err| SessionError::Io(format!("append: {err}")))
+        })().map_err(|e| SessionError::Io(e.to_string()))
+    }
+
+    pub(crate) fn mark_redone(&self, session: &str, id: &str) -> Result<(), SessionError> {
+        let mut conn = self.lock()?;
+        (|| -> rusqlite::Result<()> {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "UPDATE transcript SET rewind_id=NULL WHERE session_id=?1 AND rewind_id=?2",
+                params![session, id],
+            )?;
+            tx.execute(
+                "DELETE FROM session_rewinds WHERE session_id=?1 AND id=?2",
+                params![session, id],
+            )?;
+            tx.execute(
+                "UPDATE sessions SET updated_at=?2 WHERE id=?1",
+                params![session, Utc::now().to_rfc3339()],
+            )?;
+            tx.commit()
+        })()
+        .map_err(|e| SessionError::Io(e.to_string()))
     }
 
     /// Record that `session_id` is a run of `card_id`.
@@ -334,13 +414,20 @@ impl SessionRegistry {
 
     /// Whether a session is a card run.
     pub fn is_card_run(&self, session_id: &str) -> Result<bool, SessionError> {
+        self.card_for_session(session_id).map(|card| card.is_some())
+    }
+
+    pub(crate) fn card_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, SessionError> {
         self.lock()?
             .query_row(
-                "SELECT COUNT(*) FROM card_sessions WHERE session_id = ?1",
+                "SELECT card_id FROM card_sessions WHERE session_id = ?1",
                 params![session_id],
-                |row| row.get::<_, i64>(0),
+                |row| row.get(0),
             )
-            .map(|count| count > 0)
+            .optional()
             .map_err(|e| SessionError::Io(e.to_string()))
     }
 
@@ -363,7 +450,12 @@ impl SessionRegistry {
     pub fn transcript(&self, id: &str) -> Result<Vec<TranscriptEntry>, SessionError> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare("SELECT at, role, text FROM transcript WHERE session_id = ?1 ORDER BY id")
+            .prepare(
+                "SELECT t.at, t.role, t.text, t.id, t.rewind_id IS NOT NULL,
+                coalesce(t.rewind_id = r.id, 0)
+                FROM transcript t LEFT JOIN session_rewinds r ON r.session_id=t.session_id
+                WHERE t.session_id = ?1 ORDER BY t.id",
+            )
             .map_err(|e| SessionError::Io(e.to_string()))?;
         let rows = stmt
             .query_map(params![id], |row| {
@@ -372,6 +464,9 @@ impl SessionRegistry {
                     at: at.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
                     role: row.get(1)?,
                     text: row.get(2)?,
+                    index: row.get(3)?,
+                    reverted: row.get(4)?,
+                    redoable: row.get(5)?,
                 })
             })
             .map_err(|e| SessionError::Io(e.to_string()))?;

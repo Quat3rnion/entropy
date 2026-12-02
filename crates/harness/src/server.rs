@@ -33,6 +33,56 @@ impl Api {
         let parts: Vec<&str> = route.trim_matches('/').split('/').collect();
         match (method, parts.as_slice()) {
             ("GET", ["api", "health"]) => ok(json!({"status": "ok"})),
+            ("GET", ["api", "checkpoints", "stats"]) => match self.controller.checkpoints.stats() {
+                Ok(stats) => ok(json!(stats)),
+                Err(err) => bad(&err),
+            },
+            ("GET", ["api", "checkpoints"]) => {
+                let session = query_param(path, "session");
+                let card = query_param(path, "card");
+                match self
+                    .controller
+                    .checkpoints
+                    .list(session.as_deref(), card.as_deref())
+                {
+                    Ok(rows) => ok(json!(rows)),
+                    Err(err) => bad(&err),
+                }
+            }
+            (verb, ["api", "checkpoints", id, action])
+                if (verb == "GET" && *action == "diff")
+                    || (verb == "POST" && *action == "restore") =>
+            {
+                let checkpoint = match self.controller.checkpoints.get(id) {
+                    Ok(Some(checkpoint)) => checkpoint,
+                    Ok(None) => {
+                        return (404, json!({"error": "Checkpoint not found."}).to_string())
+                    }
+                    Err(err) => return bad(&err),
+                };
+                let force = if verb == "POST" {
+                    match checkpoint_force(body) {
+                        Ok(force) => Some(force),
+                        Err(err) => return bad(&err),
+                    }
+                } else {
+                    None
+                };
+                match self.controller.checkpoint_action(&checkpoint, force) {
+                    Ok(value) => ok(value),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "sessions", id, action @ ("undo" | "redo")]) => {
+                let force = match checkpoint_force(body) {
+                    Ok(force) => force,
+                    Err(err) => return bad(&err),
+                };
+                match self.controller.rewind_session(id, *action == "redo", force) {
+                    Ok(report) => ok(json!(report)),
+                    Err(err) => bad(&err),
+                }
+            }
             ("GET", ["api", "sandbox"]) => ok(json!(crate::sandbox::runtime())),
             ("POST", ["api", "projects"]) => {
                 let payload: Value = match serde_json::from_str(body) {
@@ -3105,6 +3155,9 @@ impl Api {
             // Keep 30 days of operational history; usage remains available
             // to the stats API until the operator explicitly prunes it.
             let _ = controller.prune_operational_history(30);
+            if let Err(err) = controller.checkpoints.prune(chrono::Utc::now()) {
+                eprintln!("checkpoint sweep failed: {err}");
+            }
             std::thread::sleep(std::time::Duration::from_secs(60));
         });
         let server = tiny_http::Server::http(addr).map_err(|e| e.to_string())?;
@@ -3385,6 +3438,9 @@ fn minimum_role(method: &str, route: &str) -> crate::auth::Role {
     use crate::auth::Role;
     let segments: Vec<&str> = route.trim_matches('/').split('/').collect();
     let area = segments.get(1).copied().unwrap_or("");
+    if area == "checkpoints" {
+        return Role::Operator;
+    }
     if area == "auth" {
         return match segments.get(2).copied().unwrap_or("") {
             "password" | "settings" | "users" => Role::Owner,
@@ -3407,6 +3463,20 @@ fn minimum_role(method: &str, route: &str) -> crate::auth::Role {
         | "maintenance" | "settings" | "sections" | "pricing" => Role::Admin,
         _ => Role::Operator,
     }
+}
+
+fn checkpoint_force(body: &str) -> Result<bool, String> {
+    #[derive(serde::Deserialize, Default)]
+    struct Request {
+        #[serde(default)]
+        force: bool,
+    }
+    if body.trim().is_empty() {
+        return Ok(false);
+    }
+    serde_json::from_str::<Request>(body)
+        .map(|r| r.force)
+        .map_err(|err| err.to_string())
 }
 
 fn json_response(status: u16, text: String) -> Response<std::io::Cursor<Vec<u8>>> {

@@ -105,6 +105,7 @@ pub struct Controller {
     pub schedules: Arc<ScheduleStore>,
     pub permissions: Arc<PermissionStore>,
     pub attachments: Arc<AttachmentStore>,
+    pub checkpoints: crate::checkpoints::Checkpoints,
     pub routes: Arc<ModelRouteStore>,
     pub memory: Arc<MemoryGraphStore>,
     pub plugins: Arc<PluginStore>,
@@ -188,6 +189,7 @@ impl Controller {
                 PermissionStore::open(&dir.join("permissions.db")).map_err(|e| e.to_string())?,
             ),
             attachments: Arc::new(AttachmentStore::open(dir).map_err(|e| e.to_string())?),
+            checkpoints: crate::checkpoints::Checkpoints::open(dir)?,
             routes: Arc::new(
                 ModelRouteStore::open(&dir.join("routes.db")).map_err(|e| e.to_string())?,
             ),
@@ -463,6 +465,7 @@ impl Controller {
         &self,
         project_id: &str,
         session_id: Option<&str>,
+        message_index: Option<i64>,
         provider: &ProviderConfig,
         secret: Option<String>,
         system: &str,
@@ -626,11 +629,20 @@ impl Controller {
                 .map(Arc::new),
         };
         let mut sink = sink;
+        let checkpoint =
+            session_id
+                .filter(|_| project_root.is_some())
+                .map(|id| crate::checkpoints::RunScope {
+                    store: &self.checkpoints,
+                    session: Some(id),
+                    card: None,
+                    message_index,
+                });
         let expanded = command
             .map(|(command, args)| {
                 command.expand(args, project_root, |shell| {
                     custom_commands::run_shell(
-                        self, agent, &registry, &ctx, session_id, shell, &mut sink,
+                        self, agent, &registry, &ctx, session_id, shell, &mut sink, checkpoint,
                     )
                 })
             })
@@ -666,6 +678,7 @@ impl Controller {
                     observer: Some(&observer),
                     context_budget: Some(budget),
                     tool_errors_to_model: true,
+                    checkpoint,
                     interactions: Some(crate::tools::InteractionContext {
                         controller: self,
                         card_id: None,
@@ -740,6 +753,261 @@ impl Controller {
             thinking: Some(record.thinking).filter(|text| !text.is_empty()),
             tools_used: steps.into_iter().filter_map(|step| step.tool).collect(),
         })
+    }
+
+    /// A stored root must still be the session's enrolled workspace or the
+    /// card's recorded worktree. Rewind never provisions a checkout.
+    fn checkpoint_root(
+        &self,
+        root: &std::path::Path,
+        project: &str,
+        card: Option<&str>,
+    ) -> Result<(), String> {
+        if root.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let mut locations = self
+            .board
+            .project(project)
+            .map_err(|err| err.to_string())?
+            .directory
+            .into_iter()
+            .collect::<Vec<_>>();
+        if let Some(card) = card {
+            if let Some((path, ..)) = self.forge.worktree_get(card)? {
+                locations.push(path);
+            }
+        }
+        if locations
+            .iter()
+            .any(|path| std::fs::canonicalize(path).is_ok_and(|path| path == root))
+        {
+            Ok(())
+        } else {
+            Err("The checkpoint workspace is no longer enrolled.".into())
+        }
+    }
+
+    fn chat_rewind_project(&self, session: &str) -> Result<String, String> {
+        if self
+            .sessions
+            .is_card_run(session)
+            .map_err(|err| err.to_string())?
+        {
+            return Err("Restore card runs from the card transcript.".into());
+        }
+        self.sessions
+            .get(session)
+            .map_err(|err| err.to_string())?
+            .map(|session| session.project)
+            .ok_or_else(|| "Chat session not found.".into())
+    }
+
+    fn chat_rewind_rows(
+        &self,
+        id: &str,
+        boundary: i64,
+        retry: bool,
+        step: usize,
+        entries: &[crate::sessions::TranscriptEntry],
+    ) -> Result<Vec<crate::checkpoints::Checkpoint>, String> {
+        let active: std::collections::HashSet<_> = entries
+            .iter()
+            .filter(|entry| !entry.reverted || (retry && entry.redoable))
+            .map(|entry| entry.index)
+            .collect();
+        Ok(self
+            .checkpoints
+            .list(Some(id), None)?
+            .into_iter()
+            .filter(|row| {
+                row.message_index.is_some_and(|index| {
+                    active.contains(&index)
+                        && (index > boundary || (index == boundary && row.step >= step))
+                })
+            })
+            .collect())
+    }
+
+    fn apply_session_undo(
+        &self,
+        id: &str,
+        boundary: Option<i64>,
+        rows: Vec<crate::checkpoints::Checkpoint>,
+        prior: Option<(String, Option<i64>, String)>,
+        force: bool,
+    ) -> Result<crate::checkpoints::RestoreReport, String> {
+        let (report, mut reverse) = self.checkpoints.restore(rows, force)?;
+        let marker = if let Some((marker, _, plan)) = prior {
+            reverse.merge(serde_json::from_str(&plan).map_err(|err| err.to_string())?);
+            marker
+        } else {
+            uuid::Uuid::new_v4().to_string()
+        };
+        self.sessions
+            .mark_reverted(
+                id,
+                &marker,
+                boundary,
+                &serde_json::to_string(&reverse).map_err(|err| err.to_string())?,
+            )
+            .map_err(|err| err.to_string())?;
+        Ok(report)
+    }
+
+    pub(crate) fn rewind_session(
+        &self,
+        id: &str,
+        redo: bool,
+        force: bool,
+    ) -> Result<crate::checkpoints::RestoreReport, String> {
+        let _lease = self.checkpoints.session_lease(id)?;
+        let session = self
+            .sessions
+            .get(id)
+            .map_err(|err| err.to_string())?
+            .ok_or("Session not found.")?;
+        let card = self
+            .sessions
+            .card_for_session(id)
+            .map_err(|err| err.to_string())?;
+        if let Some(card) = card.as_deref() {
+            self.check_card_idle(card)?;
+        }
+        if redo {
+            let (marker, _, json) = self
+                .sessions
+                .rewind(id)
+                .map_err(|err| err.to_string())?
+                .ok_or("There is no undo to redo.")?;
+            let plan: crate::checkpoints::Plan =
+                serde_json::from_str(&json).map_err(|err| err.to_string())?;
+            self.checkpoint_root(&plan.root, &session.project, card.as_deref())?;
+            let report = self.checkpoints.redo(&plan, force)?;
+            self.sessions
+                .mark_redone(id, &marker)
+                .map_err(|err| err.to_string())?;
+            return Ok(report);
+        }
+        if let Some(card) = card.as_deref() {
+            let rows = self
+                .checkpoints
+                .list(None, Some(card))?
+                .into_iter()
+                .filter(|row| row.session_id.as_deref() == Some(id))
+                .collect::<Vec<_>>();
+            if rows.is_empty() {
+                return Err("There is no checkpoint for this card run.".into());
+            }
+            for row in &rows {
+                self.checkpoint_root(&row.root, &session.project, Some(card))?;
+            }
+            return self.apply_session_undo(id, None, rows, None, force);
+        }
+        let entries = self
+            .sessions
+            .transcript(id)
+            .map_err(|err| err.to_string())?;
+        let boundary = entries
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, entry)| {
+                if entry.reverted || entry.role != "user" {
+                    return None;
+                }
+                let command = entries[i + 1..]
+                    .iter()
+                    .find(|next| next.role != "attachments")
+                    .is_some_and(|next| {
+                        next.role == "system" && next.text.starts_with("custom command: ")
+                    });
+                (!entry.text.trim_start().starts_with('/') || command).then_some(entry.index)
+            })
+            .ok_or("There is no agent turn to undo.")?;
+        let rows = self.chat_rewind_rows(id, boundary, false, 0, &entries)?;
+        for row in &rows {
+            self.checkpoint_root(&row.root, &session.project, None)?;
+        }
+        self.apply_session_undo(id, Some(boundary), rows, None, force)
+    }
+
+    fn check_card_idle(&self, id: &str) -> Result<crate::board::Card, String> {
+        let card = self.board.card(id).map_err(|err| err.to_string())?;
+        if card.status == crate::board::CardStatus::Running {
+            Err("Wait for the card run to finish before restoring.".into())
+        } else {
+            Ok(card)
+        }
+    }
+
+    pub(crate) fn checkpoint_action(
+        &self,
+        checkpoint: &crate::checkpoints::Checkpoint,
+        force: Option<bool>,
+    ) -> Result<serde_json::Value, String> {
+        if let Some(card_id) = checkpoint.card_id.as_deref() {
+            let session = checkpoint.session_id.as_deref();
+            let _lease = session
+                .map(|id| self.checkpoints.session_lease(id))
+                .transpose()?;
+            let card = self.check_card_idle(card_id)?;
+            self.checkpoint_root(&checkpoint.root, &card.project_id, Some(card_id))?;
+            return match force {
+                Some(force) => {
+                    let rows = self.checkpoints.card_rows(checkpoint)?;
+                    let report = if let Some(session) = session {
+                        self.apply_session_undo(session, None, rows, None, force)?
+                    } else {
+                        self.checkpoints.restore(rows, force)?.0
+                    };
+                    Ok(serde_json::json!(report))
+                }
+                None => self
+                    .checkpoints
+                    .card_preview(checkpoint)
+                    .map(|preview| serde_json::json!(preview)),
+            };
+        }
+        let id = checkpoint
+            .session_id
+            .as_deref()
+            .ok_or("Checkpoint has no chat session.")?;
+        let boundary = checkpoint
+            .message_index
+            .ok_or("Checkpoint has no message index.")?;
+        let _lease = self.checkpoints.session_lease(id)?;
+        let project = self.chat_rewind_project(id)?;
+        let entries = self
+            .sessions
+            .transcript(id)
+            .map_err(|err| err.to_string())?;
+        let entry = entries
+            .iter()
+            .find(|entry| entry.index == boundary)
+            .ok_or("Checkpoint turn not found.")?;
+        let prior = self
+            .sessions
+            .rewind(id)
+            .map_err(|err| err.to_string())?
+            .filter(|(_, index, _)| *index == Some(boundary));
+        let retry = prior.is_some() && entry.redoable;
+        if entry.reverted && !retry {
+            return Err("This turn is already reverted.".into());
+        }
+        let rows = self.chat_rewind_rows(id, boundary, retry, checkpoint.step, &entries)?;
+        for row in &rows {
+            self.checkpoint_root(&row.root, &project, None)?;
+        }
+        match force {
+            Some(force) => self
+                .apply_session_undo(id, Some(boundary), rows, prior, force)
+                .map(|report| serde_json::json!(report)),
+            None => self
+                .checkpoints
+                .preview(Some(checkpoint), rows)
+                .map(|preview| serde_json::json!(preview)),
+        }
     }
 
     /// At startup, sessions still marked running or waiting that cannot have
@@ -2041,6 +2309,38 @@ impl Controller {
         let mut response =
             orchestrator::prepare(if command.is_some() { "" } else { input }, &skills, &tools);
         let is_command = command.is_none() && input.trim_start().starts_with('/');
+        if let Ok(
+            rewind @ (crate::slash_commands::SlashCommand::Undo
+            | crate::slash_commands::SlashCommand::Redo),
+        ) = crate::slash_commands::parse(input.trim_start())
+        {
+            let redo = rewind == crate::slash_commands::SlashCommand::Redo;
+            let outcome = session_id
+                .ok_or_else(|| "Start a recorded session to use undo or redo.".to_string())
+                .and_then(|id| self.rewind_session(id, redo, false));
+            match outcome {
+                Ok(report) => {
+                    response.text = format!(
+                        "{}. Restored {} file(s).{}",
+                        if redo { "Redone" } else { "Undone" },
+                        report.restored.len(),
+                        if report.kept.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" Kept: {}.", report.kept.join(", "))
+                        },
+                    )
+                }
+                Err(err) => {
+                    response.text = err.clone();
+                    response.error = Some(err);
+                }
+            }
+            return Ok(response);
+        }
+        let _session_lease = session_id
+            .map(|id| self.checkpoints.session_lease(id))
+            .transpose()?;
         if let Some((file, _)) = command {
             response.commands.push(file.name.clone());
         } else if let Some(command) = response.commands.first().cloned() {
@@ -2082,20 +2382,23 @@ impl Controller {
             self.interactions
                 .deferred_answers(project_id, None, session_id)?
         };
-        let transcript = session_id
+        let mut transcript = session_id
             .and_then(|id| self.sessions.transcript(id).ok())
             .unwrap_or_default();
+        transcript.retain(|entry| !entry.reverted);
         if let Some(id) = session_id {
-            self.sessions
-                .append_chat_user(
-                    id,
-                    input,
-                    &attachments
-                        .iter()
-                        .map(|record| record.id.as_str())
-                        .collect::<Vec<_>>(),
-                )
-                .map_err(|err| err.to_string())?;
+            response.message_index = Some(
+                self.sessions
+                    .append_chat_user(
+                        id,
+                        input,
+                        &attachments
+                            .iter()
+                            .map(|record| record.id.as_str())
+                            .collect::<Vec<_>>(),
+                    )
+                    .map_err(|err| err.to_string())?,
+            );
             if let Some((file, _)) = command {
                 self.sessions
                     .append(id, "system", &format!("custom command: {}", file.name))
@@ -2183,6 +2486,7 @@ impl Controller {
                             let outcome = self.chat_agent_turn(
                                 project_id,
                                 session_id,
+                                response.message_index,
                                 &provider,
                                 secret,
                                 &system,
@@ -2285,8 +2589,9 @@ impl Controller {
                 }
                 OrchestratorAction::RunTool { name, arguments } => {
                     let project = self.board.project(project_id).ok();
-                    let root = project
-                        .and_then(|p| p.directory)
+                    let enrolled = project.and_then(|p| p.directory);
+                    let root = enrolled
+                        .as_ref()
                         .map(PathBuf::from)
                         .unwrap_or_else(|| scratch_root().join("chat"));
                     let workspace = Workspace::new(root);
@@ -2322,7 +2627,25 @@ impl Controller {
                     let egress = ToolEgress {
                         policy: crate::tools::NetworkPolicy::Online,
                     };
-                    match ToolRegistry::builtins().call(name, arguments, &ctx, &egress) {
+                    let registry = ToolRegistry::builtins();
+                    let execute = || registry.call(name, arguments, &ctx, &egress);
+                    let outcome = if let Some(id) = session_id.filter(|_| {
+                        enrolled.is_some() && registry.may_write_workspace(name, arguments)
+                    }) {
+                        let scope = crate::checkpoints::RunScope {
+                            store: &self.checkpoints,
+                            session: Some(id),
+                            card: None,
+                            message_index: response.message_index,
+                        };
+                        scope
+                            .store
+                            .capture_tool(scope, &ctx.root, 0, name, execute)
+                            .unwrap_or_else(|err| Err(crate::tools::ToolError::Workspace(err)))
+                    } else {
+                        execute()
+                    };
+                    match outcome {
                         Ok(result) => {
                             let excerpt: String = result.output.chars().take(1200).collect();
                             let redacted = crate::traces::TraceStore::redact(&excerpt);

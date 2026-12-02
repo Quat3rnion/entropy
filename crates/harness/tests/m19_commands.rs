@@ -33,6 +33,8 @@ fn all_catalog_commands_parse() {
         ("/mcp", SlashCommand::Mcp),
         ("/tools", SlashCommand::Tools),
         ("/diff", SlashCommand::Diff),
+        ("/undo", SlashCommand::Undo),
+        ("/redo", SlashCommand::Redo),
         ("/review", SlashCommand::Review),
         ("/doctor", SlashCommand::Doctor),
         ("/help", SlashCommand::Help),
@@ -63,6 +65,8 @@ fn invalid_commands_return_useful_errors() {
         "/goal \t\n",
         "/plan \t",
         "/stop now",
+        "/undo now",
+        "/redo now",
     ] {
         assert!(parse(input).is_err(), "{input:?}");
     }

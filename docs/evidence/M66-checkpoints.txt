@@ -1,0 +1,88 @@
+M66: Workspace checkpoints and rewind
+Branch: lane/checkpoints (first base 560a428, rebased onto 59be24b)
+
+API (operator and above when sign-in is on)
+  GET /api/checkpoints?session=ID or ?card=ID
+    Lists checkpoint IDs, transcript index or card attempt and step, tool,
+    capture time, before-tree hash, and paths the tool changed.
+  GET /api/checkpoints/:id/diff
+    Diffs the eligible current workspace against the checkpoint. Returns
+    diff, truncated, restored (paths eligible to restore), kept, conflicts.
+  POST /api/checkpoints/:id/restore {"force":false}
+  POST /api/sessions/:id/undo {"force":false}
+  POST /api/sessions/:id/redo {"force":false}
+    All return {restored, kept, conflicts}. A recorded chat marks later
+    transcript entries as reverted. A card restore changes files, not card
+    state, verification records, or attempt transcripts.
+  GET /api/checkpoints/stats
+    Reports checkpoint count, workspace store count, and bytes on disk.
+
+Implementation
+  crates/harness/src/checkpoints.rs: isolated Git stores, retention,
+  workspace conflict checks and restore.
+  crates/harness/src/{agent,card_run,controller,custom_commands,lib,
+  orchestrator,server,sessions,slash_commands,tools}.rs: capture hooks,
+  controller APIs, command registration and transcript state.
+  web/src/components/{CardTranscript,ChatView,CheckpointRestore}.svelte
+  and web/src/lib/{auth,checkpoints,chatstream,toolfmt}.js: restore UI,
+  preview, transcript display and role gating.
+  Tests: crates/harness/tests/{m19_commands,m66_checkpoints}.rs,
+  web/test/checkpoints.test.js and web/test/browser/suites/m766.cjs.
+
+Limits
+  Checkpoints contain workspace files. The store does not change the project
+  Git index, commits or refs. It does not run project hooks, filters or
+  external diff drivers. Treat the controller snapshot directory as sensitive.
+  Captures omit .gitignore exclusions, nested Git checkouts, special files,
+  non-UTF-8 paths, files over 2 MiB, and files beyond the 64 MiB tree budget.
+  Restore does not follow symbolic links in parent directories. Conflicts
+  and unsafe paths are kept; force can overwrite eligible conflicting files.
+  Checkpoints do not roll back effects outside eligible workspace files,
+  such as processes, services, controller records or network requests.
+  Chat undo/redo requires a recorded session. A new message commits the
+  rewind; the reverted entries stay in durable history. Redo cancels the
+  most recent undo and can expire with the snapshots it needs.
+  The sweep removes rows older than 7 days or beyond the 200 newest per
+  scope. This is not a backup, or a substitute for Git commits.
+  External programs can race with capture or restore. Multi-file restore and
+  the transcript change are not a single transaction across disk and SQLite.
+
+Red checks
+  cargo test -p harness --test m66_checkpoints -- --nocapture: the two
+  initial end-to-end tests failed at GET /api/checkpoints (404).
+  node --test test/checkpoints.test.js: failed because the restore model
+  did not exist.
+
+First green checks (base 560a428)
+  cargo test -p harness --test m66_checkpoints -- --nocapture: 5 passed
+  before adding the retention test and the card redo assertion.
+  npm test: 312 passed. npm run build: passed with existing Svelte/chunk
+  warnings. SUITES=m766 GREP=m766 test/browser/scratch.sh: 4 passed,
+  including desktop and mobile chat, viewer gating, and card restore
+  and redo from Zen. Browser handlers mock mutations; the Rust API
+  integration tests mutate real disposable Git workspaces.
+  A regression test for a hand edit between two agent turns first failed:
+  rewind overwrote the edit. The fix stops rewind at the intervening file
+  version unless the operator forces it. Updated the older M19 catalog test
+  to also require /undo and /redo.
+
+Rebased checks (base 59be24b)
+  cargo test -p harness --test m66_checkpoints --test m65_commands --test m19_commands --no-fail-fast:
+    M66 8 passed (including 202-step retention); M65 5 passed; M19 6 passed.
+    Project undo.md and redo.md files cannot override the built-in names.
+  cargo test --workspace --no-fail-fast: exit 0 (423 tests across 105
+    targets, plus the M61 child process check). M38 and M61 redirect
+    also passed in this run.
+  cargo fmt --all -- --check and git diff --check: passed.
+  npm test: 312 passed. npm run build: passed with existing warnings.
+  SUITES=m766 GREP=m766 test/browser/scratch.sh: 4 passed, 0 skipped.
+  Restored tracked web/dist and removed untracked generated assets.
+  Separate reruns after the first workspace run:
+    cargo test -p harness --test m38_lsp: 5 passed.
+    cargo test -p harness --test m61_sandbox browser_allowlist_does_not_authorize_a_redirect -- --exact:
+      1 passed.
+    cargo test -p harness --test m59_images image_only_stream_and_provider_errors_never_return_the_payload -- --exact:
+      1 passed (the mock provider timed out under load in the first
+      workspace run).
+  Repository gate evidence for M1.5, M2.5 and M7.4 regenerated by the
+  workspace suite and left unstaged.

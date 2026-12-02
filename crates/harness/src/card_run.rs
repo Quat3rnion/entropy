@@ -484,6 +484,12 @@ pub fn run_card(
         run_id: Some(&worker.id),
         route_key: Some(&card.id),
         context_budget,
+        checkpoint: Some(crate::checkpoints::RunScope {
+            store: &controller.checkpoints,
+            session: session.as_ref().map(|session| session.id.as_str()),
+            card: Some((card_id, &worker.attempt_id)),
+            message_index: None,
+        }),
         sessions: session.as_ref().map(|_| controller.sessions.as_ref()),
         session_id: session.as_ref().map(|session| session.id.as_str()),
         traces: Some(controller.traces.as_ref()),
