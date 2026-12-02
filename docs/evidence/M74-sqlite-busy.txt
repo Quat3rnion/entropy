@@ -1,0 +1,43 @@
+M74: PermissionStore SQLite contention
+Lane: lane/m20fix, based on main eabd397
+
+Cause and change
+----------------
+PermissionStore used the default rollback journal and a five-second busy
+timeout. IMMEDIATE transactions take the writer lock at the start of the
+transaction. When a second connection could not get that lock within five
+seconds, request() returned "database is locked".
+
+PermissionStore now sets a 30-second busy timeout and enables WAL before
+starting schema initialization. WAL lets readers and a writer run together.
+Writers still take turns. The IMMEDIATE transactions for schema changes,
+request deduplication, and final decisions are unchanged.
+
+The busy_timeout and journal_mode scan found similar five-second settings in
+other stores. Board, Store, and Lifecycle already use WAL with five seconds;
+Agents, Auth, Delegation, ExtensionCatalog, Knowledge, Memory, Messaging,
+Skills, and Terminal set five seconds without opting into WAL. None uses the
+PermissionStore opener, so this change leaves those stores alone.
+
+Verification
+------------
+Environment: CARGO_TARGET_DIR=/arboretum/entropy-wt-m20fix-target,
+TMPDIR=/arboretum, CARGO_BUILD_JOBS=2.
+
+RED/GREEN:
+cargo test -p harness --test m20_permissions \
+  request_waits_for_another_connection_to_release_the_write_lock -- --exact --nocapture
+
+The test holds a write lock for seven seconds on a separate connection.
+RED: one failure, "database is locked" (7.14 s).
+GREEN: one pass; request() returned a pending request (7.10 s).
+A separate SQLite connection reported "wal" from PRAGMA journal_mode.
+
+Build load: ran the precompiled m20_permissions test binary five times
+while cargo build --workspace --all-targets ran. Running the binary
+directly avoids Cargo's build-directory lock. Each run passed 8 of 8
+tests, including the concurrent request and final decision test.
+The build was active at the start and end of all five runs and passed.
+
+cargo test --workspace --no-fail-fast: 481 passed, 0 failed, 0 ignored.
+cargo fmt --all -- --check and git diff --check passed.
