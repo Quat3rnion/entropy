@@ -3,30 +3,33 @@
 set -euo pipefail
 
 STATE="${ENTROPY_STATE_DIR:-/var/lib/entropy}"
+LOGS="${ENTROPY_LOG_DIR:-/var/log/entropy}"
 DEST="${1:-/arboretum/entropy-backup}"
-STAMP="$(date +%Y%m%dT%H%M%S)"
-TARGET="$DEST/$STAMP"
+SCRIPTS="$(cd "$(dirname "$0")" && pwd)"
+PREFIX="${PREFIX:-/opt/entropy}"
 
-mkdir -p "$TARGET"
-echo "backing up $STATE to $TARGET"
-if [ -d "$STATE" ]; then
-  cp -a "$STATE/." "$TARGET/state/" 2>/dev/null || { mkdir -p "$TARGET/state"; cp -a "$STATE/." "$TARGET/state/"; }
+for command in sqlite3 python3; do
+  command -v "$command" >/dev/null || { echo "Backup requires the $command command." >&2; exit 1; }
+done
+
+# An older server ignores --version. Do not let it open the live state or listen.
+BIN="${ENTROPY_BIN:-$PREFIX/bin/entropy-server}"
+if [ ! -x "$BIN" ]; then
+  BIN="$(command -v entropy-server || printf '%s' "$SCRIPTS/../target/release/entropy-server")"
 fi
-if [ -d /var/log/entropy ]; then
-  mkdir -p "$TARGET/logs"
-  cp -a /var/log/entropy/. "$TARGET/logs/"
+version=
+if [ -x "$BIN" ]; then
+  version="$(ENTROPY_STATE_DIR=/dev/null/entropy-version ENTROPY_LISTEN=127.0.0.1:0 \
+    timeout 3 "$BIN" --version 2>/dev/null)" || version=
 fi
-if [ -d "$STATE/git-objects" ]; then
-  mkdir -p "$TARGET/git-objects"
-  cp -a "$STATE/git-objects/." "$TARGET/git-objects/"
+if [ -z "$version" ]; then
+  if [ "$BIN" = "$PREFIX/bin/entropy-server" ] && [ -s "$PREFIX/VERSION" ]; then
+    version="$(cat "$PREFIX/VERSION")"
+  else
+    version="$(git -C "$PREFIX" describe --always --dirty 2>/dev/null ||
+      git -C "$SCRIPTS" describe --always --dirty 2>/dev/null || printf 'unknown')"
+  fi
 fi
-if [ -d "$STATE/contracts" ]; then
-  mkdir -p "$TARGET/contracts"
-  cp -a "$STATE/contracts/." "$TARGET/contracts/"
-fi
-if [ -d "$STATE/skills" ]; then
-  mkdir -p "$TARGET/skills"
-  cp -a "$STATE/skills/." "$TARGET/skills/"
-fi
-echo "$TARGET" > "$DEST/latest"
-echo "backup ready: $TARGET"
+
+umask 077
+python3 "$SCRIPTS/backup-state.py" create "$STATE" "$LOGS" "$DEST" "$version"

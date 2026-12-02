@@ -1,0 +1,62 @@
+M62: Live SQLite backup and restore
+
+Build: TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/backup-test-build \
+  cargo build --locked --offline --release -p entropy-server
+Result: passed (one existing unused-variable warning in web_search.rs).
+
+Test: TMPDIR=/arboretum \
+  ENTROPY_BIN=/arboretum/backup-test-build/release/entropy-server \
+  scripts/test-backup.sh
+
+Before the change, the test stopped because the backup had no MANIFEST.json.
+
+# Live integration run 1
+Plain cp: 0 of 5 copies failed integrity or lost rows; 0 copy errors.
+Plain cp race did not reproduce in this run.
+RED: Copying only the main database file lost the committed WAL row.
+Live backup: writer completed 29 cycles during backup; WAL-only row survived.
+Restore refused a running controller.
+Restore refused a changed file before writing state.
+Restore refused a damaged database with a matching checksum.
+Backup refused the damaged source database and kept the previous latest pointer.
+Restore refused to overwrite state with an existing SQLite sidecar.
+Restored controller served GET /api/projects, the saved card and the saved note.
+Restored state: all 32 SQLite databases passed integrity_check.
+
+# Live integration run 2
+Plain cp: 0 of 5 copies failed integrity or lost rows; 0 copy errors.
+Plain cp race did not reproduce in this run.
+RED: Copying only the main database file lost the committed WAL row.
+Live backup: writer completed 19 cycles during backup; WAL-only row survived.
+Restore refused a running controller.
+Restore refused a changed file before writing state.
+Restore refused a damaged database with a matching checksum.
+Backup refused the damaged source database and kept the previous latest pointer.
+Restore refused to overwrite state with an existing SQLite sidecar.
+Restored controller served GET /api/projects, the saved card and the saved note.
+Restored state: all 32 SQLite databases passed integrity_check.
+
+# Live integration run 3
+Plain cp: 0 of 5 copies failed integrity or lost rows; 0 copy errors.
+Plain cp race did not reproduce in this run.
+RED: Copying only the main database file lost the committed WAL row.
+Live backup: writer completed 18 cycles during backup; WAL-only row survived.
+Restore refused a running controller.
+Restore refused a changed file before writing state.
+Restore refused a damaged database with a matching checksum.
+Backup refused the damaged source database and kept the previous latest pointer.
+Restore refused to overwrite state with an existing SQLite sidecar.
+Restored controller served GET /api/projects, the saved card and the saved note.
+Restored state: all 32 SQLite databases passed integrity_check.
+
+Additional checks:
+All four shell scripts passed bash -n.
+git diff --check passed.
+Without sqlite3 in PATH: Backup requires the sqlite3 command.
+With a simulated active entropy.service: The controller is running or changing state. Stop entropy.service before restore.
+With an installed binary that does not support --version and a VERSION file:
+the manifest used the value from VERSION.
+
+Limits: The full cp -a race did not reproduce in 15 attempts. The main-file
+test leaves out the WAL on purpose. It shows that the committed row lives in
+the WAL, not that a full cp -a lost it.
