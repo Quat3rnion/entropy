@@ -102,7 +102,30 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "commands", "catalog"]) => ok(json!(crate::slash_commands::catalog())),
+            ("GET", ["api", "commands", "catalog"]) if query_param(path, "project").is_none() => {
+                ok(json!(crate::slash_commands::catalog()))
+            }
+            ("GET", ["api", "commands"]) | ("GET", ["api", "commands", _]) => {
+                let project = query_param_text(path, "project");
+                match crate::custom_commands::list(&self.controller, project.as_deref()) {
+                    Ok(commands) if parts.len() == 2 => ok(json!(commands)),
+                    Ok(commands) => {
+                        let name = percent_decode(parts[2]);
+                        let name = name.strip_prefix('/').unwrap_or(&name);
+                        match commands.iter().find(|entry| {
+                            entry.source != crate::custom_commands::Source::Builtin
+                                && entry.name.strip_prefix('/') == Some(name)
+                        }) {
+                            Some(command) => match command.body() {
+                                Ok(body) => ok(json!({"name": command.name, "body": body})),
+                                Err(err) => bad(&err),
+                            },
+                            None => not_found(name),
+                        }
+                    }
+                    Err(err) => bad(&err),
+                }
+            }
             ("POST", ["api", "commands", "parse"]) => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,

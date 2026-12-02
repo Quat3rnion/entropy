@@ -1,8 +1,9 @@
 # Orchestrator chat
 
 Chat is a real inference surface over the controller API. It is not a scripted
-echo. A conversational message goes to the model selected in the composer;
-slash commands remain deterministic control intents.
+echo. A conversational message goes to the model selected in the composer.
+Built-in slash commands are controller actions. Custom slash commands send
+a prompt from a Markdown template to the model.
 
 ## Message flow
 
@@ -30,6 +31,51 @@ Following OpenChamber's chat patterns, the composer supports:
 - `+` attachments: file picker, drag and drop, and pasted images.
 - Enter to send, Shift+Enter for a newline, Ctrl/Cmd+Enter to send, Up and Down
   for history, and Ctrl+N/P, Enter/Tab and Escape in pickers.
+
+## Custom slash commands
+
+Put Markdown files in `.entropy/commands` in the project directory, or in
+`commands` in the controller state directory for all projects. For example,
+`.entropy/commands/review/security.md` is `/review:security`. Use ASCII
+letters, digits, dots, dashes and underscores in each name. A project file
+takes priority over a global file with the same name. Built-in names cannot
+be replaced. The catalog shows conflicts.
+
+Start a file with an optional `---` block of `key: value` lines:
+
+```markdown
+---
+description: Review one component
+argument-hint: <component>
+agent: reviewer
+model: route:review
+subtask: false
+---
+Review $1 using @docs/checklist.md.
+```
+
+`agent` selects a registered agent for this turn. `model` takes a provider
+ID or `route:<key>` and overrides the composer selection for this turn.
+`subtask` is reserved and has no effect. Use a single line for each value.
+Use regular text, single quotes or JSON-style double quotes for strings, and
+`true` or `false` for `subtask`.
+
+- `$ARGUMENTS` inserts the argument text. `$1` through `$9` insert individual
+  arguments and recognize shell-style quotes and escapes.
+- `@path` inserts a UTF-8 file of at most 32 KiB. Use a relative path in the
+  enrolled project. Paths outside the project, including symlinks to them,
+  are refused.
+- `` !`command` `` inserts up to 8 KiB of output from `managed_shell`. The
+  selected agent must have permission to use this tool. An Ask policy waits
+  for an approval; a Deny policy stops the turn. Arguments and file contents
+  are not substituted into shell directives.
+
+Type `/` to load the catalog, use **Preview template** to read a custom
+template, and type a space after the command name to show its argument hint.
+Preview does not read included files or run commands. The controller reads
+the files again on use. Only the new model turn receives the expansion; a
+recorded transcript keeps the original message and a command marker. Review
+templates from repositories you do not control before you run them.
 
 ## Attachments
 

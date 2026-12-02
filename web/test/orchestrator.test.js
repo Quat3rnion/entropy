@@ -1,11 +1,31 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {chatSkillRecords, parseHelp, skillCatalog, tokenAt, suggest, applySuggestion, splitToolLines, actionInfo, visibleActions, makeTurn, bound, permissionSet, actionStatus, patternProblem, rulesProblem, evaluatePermission, permissionPayload, sameSet, permissionAgents, agentGroups, agentPayload, agentProblem, promptProblem, toolNames} from '../src/lib/orchestrator.js';
+import {chatSkillRecords, commandHint, skillCatalog, tokenAt, suggest, applySuggestion, splitToolLines, actionInfo, visibleActions, makeTurn, bound, permissionSet, actionStatus, patternProblem, rulesProblem, evaluatePermission, permissionPayload, sameSet, permissionAgents, agentGroups, agentPayload, agentProblem, promptProblem, toolNames} from '../src/lib/orchestrator.js';
 
-const HELP = '/goal: Set a persistent goal: /goal <text>\n/plan: Request a plan: /plan <text>\n/stop: Request a stop\n/skills: List available skills\nnot a command line';
-test('the command catalog is read from the controller /help answer', () => {
-  const c = parseHelp(HELP); assert.deepEqual(c.map(x => x.name), ['/goal', '/plan', '/stop', '/skills']); assert.equal(c[0].description, 'Set a persistent goal: /goal <text>'); assert.deepEqual(parseHelp('nothing'), []);
+test('slash completion keeps scoped metadata and recognizes nested command names', () => {
+  const catalog = [
+    {name: '/review', source: 'builtin', description: 'Request a review'},
+    {name: '/review:security', source: 'project', description: 'Check security', argument_hint: '<area>'},
+    {name: '/ops:report', source: 'global', description: 'Build a report'}
+  ];
+  const items = suggest(tokenAt('/rev'), catalog, []);
+  assert.deepEqual(items.map(x => x.name), ['/review', '/review:security']);
+  assert.deepEqual(suggest(tokenAt('/review:s'), catalog, [])[0], {
+    kind: 'command', name: '/review:security', insert: '/review:security', source: 'project',
+    description: 'Check security', argument_hint: '<area>'
+  });
+  assert.equal(suggest(tokenAt('/ops:'), catalog, [])[0].source, 'global');
+  assert.equal(commandHint('/review:security', catalog), '');
+  assert.equal(commandHint('/review:security ', catalog), '<area>');
+  assert.equal(commandHint('other /review:security ', catalog), '');
 });
+
+const BUILTINS = [
+  {name: '/goal', description: 'Set a persistent goal: /goal <text>'},
+  {name: '/plan', description: 'Request a plan: /plan <text>'},
+  {name: '/stop', description: 'Request a stop'},
+  {name: '/skills', description: 'List available skills'}
+];
 test('skills: the project catalog plus the built-in orchestrator skill, sorted, once each', () => {
   const s = skillCatalog([{kind: 'skill', name: 'review', source: 'git:x', status: 'enabled'}, {kind: 'skill', name: 'review', source: 'dup'}, {kind: 'mcp', name: 'docs'}, {kind: 'skill', name: 'alpha', source: 'p'}]);
   assert.deepEqual(s.map(x => x.name), ['alpha', 'orchestrator', 'review']); assert.deepEqual(skillCatalog(null).map(x => x.name), ['orchestrator']);
@@ -16,7 +36,7 @@ test('completion tokens: a command only at the start of the message, a skill aft
   assert.deepEqual(tokenAt('a $x and /y', 4), {kind: 'skill', start: 2, end: 4, query: 'x'});
 });
 test('suggestions: prefix matches first, then contains; applying keeps the rest of the text', () => {
-  const cmds = parseHelp(HELP), skills = skillCatalog([{kind: 'skill', name: 'release-notes'}, {kind: 'skill', name: 'pre-release'}]);
+  const cmds = BUILTINS, skills = skillCatalog([{kind: 'skill', name: 'release-notes'}, {kind: 'skill', name: 'pre-release'}]);
   assert.deepEqual(suggest(tokenAt('/s'), cmds, skills).map(x => x.name), ['/stop', '/skills']); assert.deepEqual(suggest(tokenAt('/'), cmds, skills).length, 4); assert.deepEqual(suggest(tokenAt('/zzz'), cmds, skills), []);
   assert.deepEqual(suggest(tokenAt('x $rel'), cmds, skills).map(x => x.name), ['release-notes', 'pre-release']); assert.deepEqual(suggest(null, cmds, skills), []);
   const t = tokenAt('use $rel and more', 8), item = suggest(t, cmds, skills)[0]; assert.deepEqual(applySuggestion('use $rel and more', t, item), {text: 'use $release-notes and more', caret: 18});

@@ -337,6 +337,8 @@ pub struct RunOptions<'a> {
     pub history: Option<&'a [ModelMessage]>,
     /// Image data for the initial user turn. Never included in logs.
     pub user_images: &'a [ImageInput],
+    /// The original user text when the model's goal is a private expansion.
+    pub audit_goal: Option<&'a str>,
     /// Extra system text appended after the agent's own prompt (memory and
     /// approved-skill context for chat).
     pub system_extra: Option<&'a str>,
@@ -374,6 +376,7 @@ impl Default for RunOptions<'_> {
             context_budget: None,
             history: None,
             user_images: &[],
+            audit_goal: None,
             system_extra: None,
             observer: None,
             tool_errors_to_model: false,
@@ -594,22 +597,23 @@ impl AgentLoop {
             }),
             false,
         );
+        let audit_goal = options.audit_goal.unwrap_or(goal);
         plugin_event(
             options.plugins,
             "agent_start",
             serde_json::json!({
-                "session_id": session_id, "agent": agent_name, "goal": goal
+                "session_id": session_id, "agent": agent_name, "goal": audit_goal
             }),
             false,
         );
         if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
             sessions
-                .append(id, "user", goal)
+                .append(id, "user", audit_goal)
                 .map_err(|e| AgentError::Tool(e.to_string()))?;
         }
         let trace_session = options
             .traces
-            .and_then(|store| store.start(&agent_name, goal).ok());
+            .and_then(|store| store.start(&agent_name, audit_goal).ok());
         let trace_id = trace_session.as_ref().map(|trace| trace.id.clone());
         if let Some(target) = &selected_model {
             emit_trace(

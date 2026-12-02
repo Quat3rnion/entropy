@@ -84,6 +84,7 @@ pub fn prepare(
                     CommandAction::None => OrchestratorAction::None,
                     CommandAction::SetGoal(goal) => OrchestratorAction::SetGoal(goal),
                     CommandAction::Stop => OrchestratorAction::Cancel,
+                    CommandAction::Dispatch => OrchestratorAction::Dispatch,
                     CommandAction::Compact(method, focus) => OrchestratorAction::RunTool {
                         name: "compact".into(),
                         arguments: json!({ "method": method, "focus": focus }),

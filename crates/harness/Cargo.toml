@@ -23,6 +23,7 @@ lsp-types.workspace = true
 url.workspace = true
 rusqlite.workspace = true
 tiny_http.workspace = true
+shlex = "2.0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2.191"
