@@ -328,7 +328,7 @@
   {:else if p.kind === 'tool' && isMessagingLine(p)}
     <MessageCall call={{name: p.name, args: p.args, output: p.output, messages: p.messages}} phase={p.state} reads={chatReads} />
   {:else if p.kind === 'tool'}
-    <ToolCallRow call={{name: p.name, args: p.args, output: p.output, truncated: p.truncated}} phase={p.state} truncLimit="4000" {cardTitle} />
+    <ToolCallRow call={{name: p.name, args: p.args, output: p.output, truncated: p.truncated}} phase={p.state} truncLimit={p.name === 'web_fetch' ? '24000' : p.name === 'mcp' ? '9000' : '4000'} {cardTitle} />
   {:else if p.kind === 'subagent'}
     <SubagentBlock part={p} renderPart={part} onopen={openChild} {cardTitle} depth={p.depth} />
   {:else if p.kind === 'interaction'}

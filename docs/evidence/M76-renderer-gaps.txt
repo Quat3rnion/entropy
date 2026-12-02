@@ -1,0 +1,134 @@
+M76: Web fetch and tool image rows
+=================================
+
+Task: t_c16cdccc
+Worktree: /arboretum/entropy-wt/gaps (lane/gaps, based on a883a9f)
+
+Behavior
+--------
+* web_fetch uses the browser proxy's destination checks and DNS-pinned
+  client. Each redirect is checked again. Offline and local-only projects
+  refuse the call. The caller's host permission rules apply, including
+  inherited rules. A redirect that requires approval for a different host
+  stops and asks the caller to fetch that destination directly.
+* The fetch has a 20-second deadline, a 5 MiB response limit and a
+  five-redirect limit. The header contains the final URL, HTTP status,
+  content type and page title. The tool reports HTML as Markdown, JSON
+  as indented JSON, and unknown types by type and byte count. Use the
+  returned character offset with the same URL. The panel shows the page
+  title, host, HTTP status, excerpt and continuation hint.
+* MCP image content becomes an attachment of kind mcp in the current
+  session scope. The tool result holds its ID and size, not its base64.
+  Vision models receive the latest two tool images, with all results in
+  a batch preceding image feedback. The panel uses the attachment route
+  and the existing image viewer.
+* The image edit row shows the edited attachment and the source file path.
+
+Dispatch audit
+--------------
+* POST /api/chat and POST /api/chat/stream share Controller::chat_with_kind.
+  orchestrator::prepare_references turns @tool input into
+  OrchestratorAction::RunTool. Previously, that arm used ToolRegistry::call
+  directly after inference, outside AgentLoop. It now uses the orchestrator's
+  allowlist and CallPolicy with ToolCheck. Ask emits the standard chat
+  approval event and waits; Deny returns a tool error. ToolRegistry still
+  enforces project egress policy. The browser, fetch and lookup tools now get
+  the controller run context from this arm, including the bound address.
+* web_search checks the configured search service host; web_lookup checks
+  the selected grounded provider host and pins network resolution through the
+  browser proxy destination policy. The loopback controller listener is
+  denied even on the browser allowlist. Browser open checks the requested
+  host; Chromium revalidates destinations for redirects and subresources.
+  web_fetch checks the host permission and destination per redirect.
+  MCP calls check server and tool, then the existing trust and read-only
+  classification. These rules do not add host filtering to managed_shell or
+  to requests made by a trusted plugin or MCP server itself.
+* Custom command shell expansion calls custom_commands::run_shell, which
+  checks CallPolicy before invoking its single fixed tool, managed_shell.
+  The operator-facing /tools command and GET /api/tools only list tools.
+* Admin POST /api/plugins/:id/call and POST /api/plugins/emit run plugin Lua,
+  not the builtin registry. The Lua SDK uses the plugin's own trust and
+  capability checks, including http:fetch. Admin POST /api/mcp/:id/connect
+  probes a trusted server and lists tools, without invoking a tool. Admin
+  POST /api/providers/:id/test and POST /api/providers/:id/models/refresh
+  use configured provider credentials. These management paths do not run
+  as the orchestrator.
+* provider_web_search, provider_image_generate and provider_image_edit
+  retain their separate transport checks: an enabled provider with a
+  matching capability marker and usable credentials. The new dispatcher
+  permission check does not change provider selection or transport.
+* Grep results: /arboretum/m76-tool-dispatch-audit.log.
+
+Captures
+--------
+Built entropy-server, then ran capture/setup.sh and capture/capture.cjs
+with CAP=/arboretum/entropy-m76/cap, CPORT=18396, MOCK_PORT=18397,
+and API=http://127.0.0.1:18396/api. Selected provider_image_edit-ok,
+web_fetch-ok and mcp-call-image. All three fixtures came from
+POST /api/chat/stream. The image edit mock accepted multipart bytes for
+source.png and returned a distinct blue PNG. The edited attachment SHA-256
+starts with fce481932ea5; the source and MCP PNG hashes start with
+b1ff9c8ea3a7. The fetched article came through the project's browser
+allowlist and returned offset 125.
+
+Checks
+------
+RED:
+* /arboretum/m76-red-web.log: registry reports missing web_fetch.
+* /arboretum/m76-red-mcp.log: vision adapter receives zero MCP images.
+* /arboretum/m76-red-web-ui.log: no fetch page view or MCP attachment ID
+  in the parsed result.
+* /arboretum/m76-red-intents.log: @web_search did not honor its host Deny,
+  @mcp did not honor its server/tool Deny, and @web_lookup did not report
+  the denial of the loopback controller listener even though the project
+  browser allowlist contained that address. The same three tests passed
+  in /arboretum/m76-green-intents.log.
+
+GREEN:
+* cargo test -p harness --test m76_renderer_gaps: 9 passed. Covers direct
+  and redirected non-public destinations, offline and local-only policy,
+  host deny rules, content conversion, paging with Unicode, size limit,
+  timeout, stored MCP attachments, vision feedback and database bytes.
+  Chat intent checks cover web_search and web_lookup host Deny, MCP
+  server/tool Deny, the bound listener guard and a streamed Ask approval
+  before the fetch is sent.
+* cargo test --workspace --no-fail-fast: 494 passed in 117 groups.
+  The M38, M58, M59 and M61 redirect checks passed in this run; no reruns
+  were necessary.
+* cargo fmt --all -- --check; git diff --check.
+* npm test: 412 passed. npm run build: passed; existing accessibility
+  and chunk-size warnings remain. Generated web/dist was restored.
+* GREP='m734 ' bash test/browser/scratch.sh: 12 passed on desktop and
+  mobile. The new checks verify the edited PNG pixel and source path,
+  the Markdown link and continuation hint, and the MCP lightbox.
+
+Rust runs used TMPDIR=/arboretum, CARGO_BUILD_JOBS=2,
+CARGO_TARGET_DIR=/arboretum/entropy-wt-gaps-target,
+CARGO_PROFILE_DEV_DEBUG=0 and CARGO_PROFILE_TEST_DEBUG=0, through
+build-gate.sh build. Logs: /arboretum/m76-focused-final.log,
+/arboretum/m76-workspace-final.log, /arboretum/m76-npm-test-final.log,
+/arboretum/m76-npm-build.log and /arboretum/m76-browser-final.log.
+The target directory measured 5.1 GiB and was kept. Unrelated regenerated
+gate evidence was restored.
+
+Changed files
+-------------
+Cargo.lock; DESIGN.md; crates/harness/Cargo.toml; crates/harness/src/{agent,
+browser_proxy,chat_attachments,chat_model,controller,lib,tool_permissions,tools,
+web_fetch}.rs; crates/harness/tests/m76_renderer_gaps.rs;
+web/src/components/{ChatView,ToolCallRow}.svelte;
+web/src/lib/{images,toolfmt}.js; web/test/{toolfamilies.test.js,
+browser/suites/m734.cjs}; web/test/fixtures/tool-outputs/{capture/README.md,
+capture/mock-provider.cjs,capture/plan.cjs,capture/setup.sh,
+mcp-call-image.json,provider_image_edit-ok.json,web_fetch-ok.json};
+docs/evidence/M76-renderer-gaps.txt.
+
+Limits
+------
+Fetch does not execute JavaScript. It prefers main content, then an
+article, then the body. Text uses UTF-8, with replacement for invalid
+bytes. Paging re-fetches the page; offsets can shift if the content
+changes. The browser suite replays captured outputs and serves local
+test images; the captures exercise the controller separately. MCP
+previews use the same PNG, JPEG, GIF and WebP types and 10 MiB per-image
+limit as existing inline attachments.

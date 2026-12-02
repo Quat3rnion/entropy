@@ -11,6 +11,7 @@ const {conv, composer, chatOpen, noOverflow} = H;
 const DIR = path.resolve(__dirname, '../../fixtures/tool-outputs');
 const FX = name => JSON.parse(fs.readFileSync(path.join(DIR, `${name}.json`), 'utf8'));
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', 'base64');
+const EDITED_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC', 'base64');
 
 const STREAM = () => {
   const real = window.fetch.bind(window);
@@ -27,7 +28,9 @@ const ZEN_ON = () => { try { const k = 'entropy.operator.v2'; const v = JSON.par
 const ev = (t, name, data) => t.page.evaluate(([n, d]) => window.__sse.send(n, d), [name, data]);
 async function open(t, {zen = false} = {}) {
   await t.page.addInitScript(STREAM); if (zen) await t.page.addInitScript(ZEN_ON);
-  await t.page.route(/\/api\/(attachments\/[^/]+\/content|screenshots\/shot-[^/]+)$/, r => r.fulfill({status: 200, contentType: 'image/png', body: PNG}));
+  const editId = /^attachment_id: (\S+)$/m.exec(FX('provider_image_edit-ok').output)[1];
+  await t.page.route(/\/api\/(attachments\/[^/]+\/content|screenshots\/shot-[^/]+)$/, r =>
+    r.fulfill({status: 200, contentType: 'image/png', body: r.request().url().endsWith(`/attachments/${editId}/content`) ? EDITED_PNG : PNG}));
   await t.page.route(/\/api\/attachments\/[^/]+$/, r => r.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({id: 'att', name: 'x.png', mime: 'image/png', size: PNG.length, kind: 'generated'})}));
   H.fakeChat(t, {}); await chatOpen(t);
 }
@@ -61,9 +64,45 @@ const FAMILY_SET = [
   ['board_inspect', 'work', 'table'], ['schedule-create', 'work', 'schedules'], ['session_recover', 'work', 'next'], ['memory-patch', 'knowledge', 'changes'],
   ['dream-candidates', 'knowledge', 'dream'], ['skill_view', 'knowledge', 'skill'], ['skills_list', 'knowledge', 'skills'], ['skill_manage-create', 'knowledge', 'proposal'],
   ['question', 'ask', 'answer'], ['mcp-call-image', 'mcp', 'mcpresult'], ['mcp-list-ok', 'mcp', 'mcplist'], ['provider_image_generate-ok', 'image', 'text'],
+  ['provider_image_edit-ok', 'image', 'text'], ['web_fetch-ok', 'web', 'page'],
 ];
 
 module.exports = suite('m734', [
+  {name: 'm734 renderer gaps: edited image and its source, fetched page excerpt, and MCP image lightbox', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const names = ['provider_image_edit-ok', 'web_fetch-ok', 'mcp-call-image'];
+    const a = await feed(t, names);
+    const [edit, page, mcp] = names.map((_, i) => nth(a, i));
+    for (const row of [edit, page, mcp]) await openKey(t, row);
+    assert.equal(await edit.locator('[data-image-source]').textContent(), FX(names[0]).arguments.image_path);
+    const edited = edit.locator('[data-generated-image] img');
+    const editedId = /^attachment_id: (\S+)$/m.exec(FX(names[0]).output)[1];
+    assert.equal(await edited.getAttribute('src'), `/api/attachments/${editedId}/content`);
+    await edited.scrollIntoViewIfNeeded();
+    assert.deepEqual(await edited.evaluate(async img => {
+      await img.decode();
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d'); ctx.drawImage(img, 0, 0);
+      return [...ctx.getImageData(0, 0, 1, 1).data];
+    }), [0, 0, 255, 255]);
+    assert.equal(await page.locator('[data-page-title]').textContent(), 'Fetch fixture page');
+    assert.equal(await page.locator('[data-page-host]').textContent(), '127.0.0.1');
+    assert.equal(await page.locator('[data-page-status]').innerText(), 'HTTP 200');
+    assert.equal(await page.locator('[data-rendered] .md-h1').innerText(), 'Fixture guide');
+    assert.equal(await page.getByRole('link', {name: 'setup guide'}).getAttribute('href'), new URL('/guide', FX(names[1]).arguments.url).href);
+    assert.match(await page.locator('[data-fetch-continue]').textContent(), /offset=125/);
+    const mcpId = JSON.parse(FX(names[2]).output.split('): ')[1]).content[0].attachment_id;
+    const image = mcp.locator('[data-mcp-part=image] img');
+    assert.equal(await image.getAttribute('src'), `/api/attachments/${mcpId}/content`);
+    await image.scrollIntoViewIfNeeded();
+    await image.evaluate(img => img.decode());
+    await mcp.getByRole('button', {name: /View Image from get_logo/}).click();
+    const lightbox = t.page.locator('dialog[open][data-variant=lightbox]');
+    await lightbox.waitFor();
+    assert.equal(await lightbox.locator('[data-lightbox-open]').getAttribute('href'), `/api/attachments/${mcpId}/content`);
+    assert.equal(await lightbox.locator('[data-lightbox-kind]').innerText(), 'MCP image');
+    await t.page.keyboard.press('Escape');
+    await noOverflow(t);
+  }},
   {name: 'm734 families: every family draws one anatomy (icon in its accent, status, summary, chips) and opens by keyboard to its own view; Raw is exact', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const a = await feed(t, FAMILY_SET.map(x => x[0]));
     assert.equal(await rows(a).count(), FAMILY_SET.length);
@@ -131,10 +170,10 @@ module.exports = suite('m734', [
     const link = res.first().locator('a'); assert.equal(await link.getAttribute('href'), 'https://svelte.dev/docs/svelte/what-are-runes'); assert.equal(await link.getAttribute('rel'), 'noopener noreferrer'); assert.equal(await link.getAttribute('target'), '_blank');
     // memory: one change per operation with its op.
     assert.deepEqual(await r(6).locator('[data-op]').evaluateAll(es => es.map(e => e.dataset.op)), ['patch', 'remove']);
-    // MCP: markdown rendered, an image part described (not drawn), JSON pretty.
+    // MCP: Markdown rendered, an image loaded from the controller, JSON pretty.
     assert.equal(await r(7).locator('[data-mcp-part=markdown] h1, [data-mcp-part=markdown] h2, [data-mcp-part=markdown] h3, [data-mcp-part=markdown] h4').count() >= 1, true);
     assert.equal(await r(7).locator('[data-mcp-part=markdown] strong').count(), 2);
-    assert.deepEqual(await r(8).locator('[data-mcp-part]').evaluateAll(es => es.map(e => e.dataset.mcpPart)), ['image', 'json']); assert.equal(await r(8).locator('[data-mcp-part=image] img').count(), 0);
+    assert.deepEqual(await r(8).locator('[data-mcp-part]').evaluateAll(es => es.map(e => e.dataset.mcpPart)), ['image', 'json']); assert.equal(await r(8).locator('[data-mcp-part=image] img').count(), 1);
     // skill_view: rendered markdown and the approval state.
     assert.equal(await r(9).locator('[data-skill-state]').getAttribute('data-tone'), 'warn'); assert.equal(await r(9).locator('.tc-md ol li').count(), 2);
     // dream: the proposed entry as added lines.

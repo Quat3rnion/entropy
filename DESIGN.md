@@ -477,13 +477,13 @@ parsers and `summaryChips`; the row draws what they return and falls back to pla
 | Changes | attributed_edit, write | `--chart-3` | edit | unified diff with +/− counts, formatter notice as a badge |
 | Execution | managed_shell, tests, terminal | `--chart-4` | term | terminal with exit badge and sandboxed or unconfined badge; tests add a pass, fail and skip bar with the failing names first (cargo, node:test, vitest or jest, pytest) |
 | Git | git_status, git_diff | `--chart-5` | branch | staged, not staged, untracked and conflict groups; one diff per file |
-| Web | web_search, provider_web_search, web_lookup | `--chart-1` | globe | result cards (title, host link, path, snippet); a grounded answer card |
+| Web | web_search, provider_web_search, web_lookup, web_fetch | `--chart-1` | globe | result cards (title, host link, path, snippet); a grounded answer card; a fetched page with title, host, HTTP status, excerpt and continuation hint |
 | Browser | browser | `--chart-1` | window | page title and address, screenshot, page text |
 | Board and work | board_inspect, schedule, session_recover, agent_message, task | `--chart-2` | board | card table; next-run cards; next-action card; message rows (M775) and subagent blocks (M773) |
 | Knowledge | memory, dream, skill_view, skills_list, skill_manage | `--chart-5` | book | change list with op and scope; proposals with the new entry as added lines; skill Markdown with its approval state |
 | Interaction | question, ask_operator, render, secret_request, notify | `--chart-4` | ask | the answer as pairs (a decline in warn tone; a secret shows only its stored name) |
-| MCP | mcp | `--chart-6` | plug | server and tool chips; result parts by content type: Markdown, pretty JSON, a described image (never drawn) |
-| Images | provider_image_generate, provider_image_edit | `--chart-3` | image | the generated image (M7.32) |
+| MCP | mcp | `--chart-6` | plug | server and tool chips; Markdown, pretty JSON and stored images that open in the image viewer |
+| Images | provider_image_generate, provider_image_edit | `--chart-3` | image | generated or edited image (M7.32); edited images also show the source file path |
 | Other | anything else | none (muted) | tool | text or pretty JSON |
 
 There are six accents for eleven families, so two families can share an accent; the icon tells them apart. Rules: Raw stays opt-in and

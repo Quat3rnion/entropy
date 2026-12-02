@@ -1,5 +1,22 @@
 // The tool calls capture.cjs makes, one fixture file each.
 const M = process.env.MOCK_PORT || 18097;
+const allowPage = (call, ctx) => call('PATCH', `/projects/${ctx.project}/settings`, {
+  sandbox: {mode: 'required', network: 'host', browser_allowlist: [`127.0.0.1:${M}`]},
+});
+async function imageProvider(call) {
+  const models = ['img-1', 'capability:image_generate', 'capability:image_edit'];
+  let p = (await call('GET', '/providers')).find(x => x.name === 'capture-images');
+  if (!p) p = await call('POST', '/providers', {name: 'capture-images', kind: 'hosted', model: 'img-1', endpoint: `http://127.0.0.1:${M}/v1`, auth: {type: 'env', var: 'CAPTURE_KEY'}, protocol: 'openai', models});
+  await call('PUT', `/providers/${p.id}`, {...p, models});
+}
+async function mcpServer(call) {
+  let x = (await call('GET', '/mcp')).find(r => r.name === 'capture-docs-http');
+  if (!x) x = await call('POST', '/extensions', {kind: 'mcp', name: 'capture-docs-http', source: `http://127.0.0.1:${M}/mcp`, scope: 'user', config: {url: `http://127.0.0.1:${M}/mcp`}});
+  await call('POST', `/extensions/${x.id}/install`, {trusted: true, note: 'capture fixture'});
+  await call('POST', `/extensions/${x.id}/enable`, {enabled: true});
+  await call('POST', `/mcp/${x.id}/connect`, {});
+  for (const tool of ['search_docs', 'get_logo']) await call('PUT', `/mcp/${x.id}/access`, {tool, access: 'read_only'});
+}
 module.exports = () => [
   {file: 'read', name: 'read', arguments: {path: 'src/lib.rs', offset: 0, limit: 12}},
   {file: 'read-eof', name: 'read', arguments: {path: 'README.md'}},
@@ -55,24 +72,20 @@ module.exports = () => [
   {file: 'web_search-ok', name: 'web_search', arguments: {query: 'svelte 5 runes'}, before: async call => {
     await call('PUT', '/plugins/web-search/config', {config: {provider: 'searxng', base_url: `http://127.0.0.1:${M}`, default_count: 3}});
     await call('POST', '/plugins/web-search/enable', {trusted: true, capabilities: ['hooks:observe', 'tools', 'http:fetch']}); }},
-  {file: 'browser-open-ok', name: 'browser', arguments: {action: 'open', url: `http://127.0.0.1:${M}/page`}, before: async (call, ctx) => {
-    await call('PATCH', `/projects/${ctx.project}/settings`, {sandbox: {mode: 'required', network: 'host', browser_allowlist: [`127.0.0.1:${M}`]}}); }},
+  {file: 'browser-open-ok', name: 'browser', arguments: {action: 'open', url: `http://127.0.0.1:${M}/page`}, before: allowPage},
+  {file: 'web_fetch-ok', name: 'web_fetch', arguments: {url: `http://127.0.0.1:${M}/article`, max_chars: 125}, before: allowPage},
   {file: 'browser-read', name: 'browser', arguments: {action: 'read'}},
   {file: 'browser-click', name: 'browser', arguments: {action: 'click', selector: '#go'}},
   {file: 'browser-type', name: 'browser', arguments: {action: 'type', selector: '#q', text: 'runes'}},
   {file: 'browser-screenshot', name: 'browser', arguments: {action: 'screenshot'}},
   {file: 'browser-close', name: 'browser', arguments: {action: 'close'}},
-  {file: 'provider_image_generate-ok', name: 'provider_image_generate', arguments: {prompt: 'a small red square'}, before: async call => {
-    const ps = await call('GET', '/providers'); if (!ps.some(p => p.name === 'capture-images')) await call('POST', '/providers', {name: 'capture-images', kind: 'hosted', model: 'img-1', endpoint: `http://127.0.0.1:${M}/v1`, auth: {type: 'env', var: 'CAPTURE_KEY'}, protocol: 'openai', models: ['img-1', 'capability:image_generate']}); const p = (await call('GET', '/providers')).find(x => x.name === 'capture-images'); await call('PUT', `/providers/${p.id}`, {...p, models: [p.model, 'capability:image_generate']}); }},
+  {file: 'provider_image_generate-ok', name: 'provider_image_generate', arguments: {prompt: 'a small red square'}, before: imageProvider},
+  {file: 'provider_image_edit-ok', name: 'provider_image_edit', arguments: {image_path: 'source.png', prompt: 'Make the red square blue'}, before: imageProvider},
   {file: 'provider_web_search-ok', name: 'provider_web_search', arguments: {query: 'svelte 5 runes'}, before: async call => {
     const ps = await call('GET', '/providers'); if (!ps.some(p => p.name === 'capture-gemini')) await call('POST', '/providers', {name: 'capture-gemini', kind: 'hosted', model: 'gem-1', endpoint: `http://127.0.0.1:${M}`, auth: {type: 'env', var: 'CAPTURE_KEY'}, protocol: 'gemini', models: ['gem-1', 'capability:web_search']}); const p = (await call('GET', '/providers')).find(x => x.name === 'capture-gemini'); await call('PUT', `/providers/${p.id}`, {...p, protocol: 'gemini', model: 'gem-1', models: ['gem-1', 'capability:web_search']}); }},
-  {file: 'mcp-list-ok', name: 'mcp', arguments: {action: 'list'}, before: async (call, ctx) => {
-        let x = (await call('GET', '/mcp')).find(r => r.name === 'capture-docs-http');
-    if (!x) x = await call('POST', '/extensions', {kind: 'mcp', name: 'capture-docs-http', source: `http://127.0.0.1:${M}/mcp`, scope: 'user', config: {url: `http://127.0.0.1:${M}/mcp`}});
-    await call('POST', `/extensions/${x.id}/install`, {trusted: true, note: 'capture fixture'}); await call('POST', `/extensions/${x.id}/enable`, {enabled: true});
-    await call('POST', `/mcp/${x.id}/connect`, {}); await call('PUT', `/mcp/${x.id}/access`, {tool: 'search_docs', access: 'read_only'}); await call('PUT', `/mcp/${x.id}/access`, {tool: 'get_logo', access: 'read_only'}); }},
+  {file: 'mcp-list-ok', name: 'mcp', arguments: {action: 'list'}, before: mcpServer},
   {file: 'mcp-call-text', name: 'mcp', arguments: {action: 'call', server: 'capture-docs-http', tool: 'search_docs', arguments: {q: 'runes'}}},
-  {file: 'mcp-call-image', name: 'mcp', arguments: {action: 'call', server: 'capture-docs-http', tool: 'get_logo', arguments: {}}},
+  {file: 'mcp-call-image', name: 'mcp', arguments: {action: 'call', server: 'capture-docs-http', tool: 'get_logo', arguments: {}}, before: mcpServer},
   {file: 'question', name: 'question', arguments: {questions: [{question: 'Which test runner should the demo use?', header: 'Runner', options: [{label: 'cargo', description: 'Rust only'}, {label: 'nextest', description: 'Faster, parallel'}]}]},
     answer: (call, r) => call('POST', `/interactions/${r.id}/answer`, {answer: {answers: [['nextest']], note: 'CI has it'}})},
   {file: 'question-declined', name: 'question', arguments: {questions: [{question: 'Delete the old branch?', header: 'Branch', options: [{label: 'Yes', description: 'Delete it'}, {label: 'No', description: 'Keep it'}]}]},

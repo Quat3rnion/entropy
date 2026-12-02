@@ -380,6 +380,17 @@ impl ToolCheck {
                     resource.host = arg("url").as_deref().and_then(host)
                 }
                 "web_fetch" => resource.host = arg("url").as_deref().and_then(host),
+                "web_lookup" => {
+                    if let Some(store) = ctx.services.providers {
+                        resource.host = crate::provider_capabilities::pick_provider(
+                            store,
+                            crate::provider_capabilities::Capability::Search,
+                            None,
+                        )
+                        .ok()
+                        .and_then(|provider| provider.endpoint.as_deref().and_then(host));
+                    }
+                }
                 "web_search" => {
                     if let Some(record) = ctx
                         .services
@@ -631,6 +642,27 @@ pub(crate) struct CallPolicy<'a> {
 }
 
 impl CallPolicy<'_> {
+    pub(crate) fn check_fetch_redirect(
+        &self,
+        initial: &str,
+        target: &str,
+        ancestors: &[String],
+    ) -> Result<(), String> {
+        let check =
+            self.check_inherited("web_fetch", &serde_json::json!({"url": target}), ancestors)?;
+        if check.denied {
+            return Err("web_fetch redirect is denied by host permission".into());
+        }
+        // The dispatcher's existing approval applies to the initial host
+        // only. Do not reuse it for a redirect that needs its own approval.
+        if !check.ask.is_empty() && host(initial) != host(target) {
+            return Err(
+                "web_fetch redirect requires approval; fetch the destination directly".into(),
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_inherited(
         &self,
         tool: &str,

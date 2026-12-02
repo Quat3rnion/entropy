@@ -83,6 +83,7 @@ def test_skipped():
 T
 printf '# Demo\n\nA fixture for tool output capture.\n' > "$R/README.md"
 printf 'export const greet = (name) => `hello ${name}`;\nexport function shout(s) { return s.toUpperCase(); }\n' > "$R/src/greet.js"
+printf %s 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC' | base64 -d > "$R/source.png"
 git init -q "$R"; G() { git -C "$R" -c user.name="Fixture Bot" -c user.email=fixture@example.invalid -c commit.gpgsign=false "$@" >/dev/null; }
 G add -A; GIT_AUTHOR_DATE=2026-01-01T00:00:00Z GIT_COMMITTER_DATE=2026-01-01T00:00:00Z G commit -q -m "Initial fixture"
 # pytest for the tests capture, inside the checkout so the sandbox can see it; excluded from git status.

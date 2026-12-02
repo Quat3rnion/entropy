@@ -38,7 +38,7 @@ export function imageTarget(href) {
 /** True when the page may load this image address (the sanitiser checks every <img> with it). */
 export const loadableSrc = src => { const t = imageTarget(src); return t.kind !== 'external' && t.src === String(src ?? ''); };
 
-export const KIND_LABEL = {upload: 'uploaded', generated: 'generated', screenshot: 'screenshot'};
+export const KIND_LABEL = {upload: 'uploaded', generated: 'generated', screenshot: 'screenshot', mcp: 'MCP image'};
 export const kindLabel = k => KIND_LABEL[k] ?? '';
 
 /** The attachment ID in a tool output: JSON {"attachment_id": ...} or a line "attachment_id: <id>". '' when none is valid. */

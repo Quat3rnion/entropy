@@ -88,6 +88,7 @@ pub mod traces;
 pub mod types;
 pub mod usage;
 pub mod verifier;
+mod web_fetch;
 pub mod web_search;
 pub mod workspace;
 #[cfg(target_os = "linux")]
