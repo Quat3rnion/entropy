@@ -86,6 +86,7 @@ pub enum AgentError {
     ScriptExhausted,
     Tool(String),
     InteractionPending(String),
+    ForgePending(Box<crate::forge_wait::Parked>),
     NoAdapter(InferenceRoute),
     /// The run panicked mid-flight: the session is marked unknown and waits
     /// for an operator decision; it is never replayed automatically.
@@ -100,6 +101,7 @@ impl fmt::Display for AgentError {
             Self::ScriptExhausted => write!(f, "scripted model has no more responses"),
             Self::Tool(msg) => write!(f, "tool error: {msg}"),
             Self::InteractionPending(id) => write!(f, "waiting for interaction {id}"),
+            Self::ForgePending(wait) => f.write_str(&wait.label()),
             Self::NoAdapter(route) => write!(f, "no adapter for {route:?}"),
             Self::Panicked(what) => {
                 write!(f, "run panicked ({what}); session marked unknown")
@@ -731,6 +733,12 @@ impl AgentLoop {
             .map(|interaction| crate::tools::ToolRun {
                 interaction,
                 agent: &agent_name,
+                forge_window: options
+                    .approval_wait
+                    .unwrap_or(std::time::Duration::from_secs(45)),
+                park_forge: interaction.card_id.is_some()
+                    && options.run_id.is_some()
+                    && options.subagent.is_none(),
                 wait: options.interaction_wait.unwrap_or_else(|| {
                     std::time::Duration::from_secs(if interaction.card_id.is_some() {
                         45
@@ -1229,6 +1237,8 @@ impl AgentLoop {
                                             | "notify"
                                             | "browser"
                                             | "web_fetch"
+                                            | "forge_status"
+                                            | "forge_wait"
                                             | "agent_message"
                                             | "provider_image_generate"
                                             | "provider_image_edit"
@@ -1287,6 +1297,7 @@ impl AgentLoop {
                                                             &call.name, &call.arguments, ctx, egress, child_tool_run,
                                                             track_paths.then_some(&mut paths),
                                                             None,
+                                                            &call.id,
                                                         )
                                                     }
                                                 } else { registry
@@ -1298,6 +1309,7 @@ impl AgentLoop {
                                                         None,
                                                         track_paths.then_some(&mut paths),
                                                         None,
+                                                        &call.id,
                                                     ) }
                                                     .map_err(|e| e.to_string());
                                                 (result, paths)
@@ -1458,6 +1470,16 @@ impl AgentLoop {
                                     });
                                     continue;
                                 }
+                                let is_forge =
+                                    matches!(call.name.as_str(), "forge_status" | "forge_wait");
+                                let bound_args = is_forge
+                                    .then(|| {
+                                        crate::forge_wait::bind_arguments(ctx, &call.arguments)
+                                    })
+                                    .transpose()
+                                    .map_err(AgentError::Tool)?;
+                                let authorized_args =
+                                    bound_args.as_ref().unwrap_or(&call.arguments);
                                 if let Some(policy) = &call_policy {
                                     let wait = options
                                         .approval_wait
@@ -1465,7 +1487,7 @@ impl AgentLoop {
                                     let authorization =
                                         policy.authorize_inherited(
                                             &call.name,
-                                            &call.arguments,
+                                            authorized_args,
                                             wait,
                                             ancestors,
                                             cancelled,
@@ -1603,6 +1625,14 @@ impl AgentLoop {
                                         if call.name == "task" {
                                             return task(&call);
                                         }
+                                        if is_forge && call_policy.is_none() {
+                                            return Err(crate::tools::ToolError::EgressDenied(
+                                                format!(
+                                                    "{} requires resource permissions",
+                                                    call.name
+                                                ),
+                                            ));
+                                        }
                                         let redirect_policy = |initial: &str, target: &str| {
                                             call_policy.as_ref().map_or(Ok(()), |policy| {
                                                 policy.check_fetch_redirect(
@@ -1612,12 +1642,13 @@ impl AgentLoop {
                                         };
                                         self.tools.call_in_run(
                                             &call.name,
-                                            &call.arguments,
+                                            authorized_args,
                                             ctx,
                                             &egress,
                                             tool_run.as_ref(),
                                             instructions.is_some().then_some(&mut paths),
                                             Some(&redirect_policy),
+                                            &call.id,
                                         )
                                     };
                                     let outcome = if let Some(scope) =
@@ -1637,6 +1668,29 @@ impl AgentLoop {
                                                 let _ = ledger.complete(&key, &id);
                                             }
                                             return Err(AgentError::InteractionPending(id));
+                                        }
+                                        Err(crate::tools::ToolError::ForgePending(wait)) => {
+                                            let output = wait.label();
+                                            if let Some(ledger) = options.effects {
+                                                let _ = ledger.complete(&key, &output);
+                                            }
+                                            let result = wait.tool_result().to_string();
+                                            notify(
+                                                options.observer,
+                                                crate::chat_model::ChatEvent::ToolResult {
+                                                    id: call.id.clone(),
+                                                    name: call.name.clone(),
+                                                    output: result.clone(),
+                                                },
+                                            );
+                                            record_tool(
+                                                options.sessions,
+                                                session_id.as_deref(),
+                                                &call.name,
+                                                &call.arguments,
+                                                &result,
+                                            );
+                                            return Err(AgentError::ForgePending(wait));
                                         }
                                         Err(error) if options.tool_errors_to_model => ToolResult {
                                             output: format!("error: {error}"),

@@ -84,6 +84,8 @@ export function toolSummary(name, args, opts = {}) {
     case 'tests': case 'run_tests': return a.command ? S('Run tests', s('command')) : S('Run tests', '', 'default command');
     case 'git_status': return S('Git status');
     case 'git_diff': return S('Git diff');
+    case 'forge_status': return S('Read status of', /^\d+$/.test(s('pr')) ? `PR #${s('pr')}` : s('pr'));
+    case 'forge_wait': return S('Wait on', /^\d+$/.test(s('pr')) ? `PR #${s('pr')}` : s('pr'), s('for') === 'either' ? 'checks or merge' : s('for'));
     case 'web_lookup': return S('Look up', s('query'), '', {mono: false, quote: true});
     case 'web_search': return S('Search the web:', s('query'), '', {mono: false});
     case 'provider_web_search': return S('Search the web:', s('query'), 'grounded by a provider', {mono: false});
@@ -177,6 +179,7 @@ export const FAMILIES = {
   changes: {label: 'Changes', accent: 'chart-3', icon: 'edit'},
   exec: {label: 'Execution', accent: 'chart-4', icon: 'term'},
   git: {label: 'Git', accent: 'chart-5', icon: 'branch'},
+  forge: {label: 'Forge', accent: 'chart-5', icon: 'forge'},
   web: {label: 'Web', accent: 'chart-1', icon: 'globe'},
   browser: {label: 'Browser', accent: 'chart-1', icon: 'window'},
   work: {label: 'Board and work', accent: 'chart-2', icon: 'board'},
@@ -191,6 +194,7 @@ const FAMILY_OF = {
   attributed_edit: 'changes', edit: 'changes', multiedit: 'changes', write: 'changes',
   managed_shell: 'exec', shell: 'exec', bash: 'exec', tests: 'exec', run_tests: 'exec', terminal: 'exec',
   git_status: 'git', git_diff: 'git',
+  forge_status: 'forge', forge_wait: 'forge',
   web_search: 'web', provider_web_search: 'web', web_lookup: 'web', web_fetch: 'web', fetch: 'web',
   browser: 'browser',
   board_inspect: 'work', schedule: 'work', session_recover: 'work', agent_message: 'work', task: 'work',
@@ -583,10 +587,10 @@ const EMPTY = {glob: a => `No files match ${a.pattern ? `'${a.pattern}'` : 'the 
  * The expanded view of a call's output. kinds: empty, text, code {lang, lines:[{n, t}]}, diff {lines:[{k, t}]}, terminal {exit, stdout, stderr},
  * table {cols, rows}, kv {pairs}. notes are short lines shown under the block (continuation, recorded revision).
  */
-export function formatOutput(name, args, output, {status = ''} = {}) {
+export function formatOutput(name, args, output, {status = '', progress = null} = {}) {
   const out = String(output ?? '');
   const a = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
-  if (status === 'running') return {kind: 'empty', text: 'Waiting for the result...'};
+  if (status === 'running') return (name === 'forge_wait' && forgeView(progress)) || {kind: 'empty', text: 'Waiting for the result...'};
   if (!out.trim()) return {kind: 'empty', text: EMPTY[name]?.(a) ?? 'The tool returned no output.'};
   if (status === 'error' || status === 'denied' || status === 'awaiting' || isErrorOutput(out)) return textView(out, {tone: status === 'error' || isErrorOutput(out) ? 'bad' : 'warn'});
   const fam = familyView(name, a, out);
@@ -637,6 +641,7 @@ export function formatOutput(name, args, output, {status = ''} = {}) {
 /** The family views (M7.34). Null falls back to the older views (code, diff, terminal, table, pretty JSON, text). */
 function familyView(name, a, out) {
   switch (name) {
+    case 'forge_status': case 'forge_wait': return forgeView(jsonOf(out));
     case 'glob': { const files = out.replace(/\n$/, '').split('\n').filter(Boolean).map(path => ({path})); return {kind: 'files', groups: groupByDir(files), total: files.length, unit: '', notes: []}; }
     case 'grep': {
       if (/^no matches for /.test(out)) return {kind: 'empty', text: `No matches for '${a.pattern ?? ''}'.`};
@@ -673,6 +678,22 @@ function familyView(name, a, out) {
   return null;
 }
 
+function forgeView(j) {
+  if (!Number.isSafeInteger(j?.pr) || j.pr < 1) return null;
+  const rows = Array.isArray(j.checks) ? j.checks : Array.isArray(j.check_details) ? j.check_details : [];
+  const logs = Array.isArray(j.failing_checks) ? j.failing_checks : [];
+  const checks = rows.filter(c => typeof c?.name === 'string').map(c => {
+    const fail = logs.find(l => l?.name === c.name && (!l.url || l.url === c.url));
+    const millis = Date.parse(c.finished_at) - Date.parse(c.started_at);
+    return {name: c.name, status: str(c.status), url: safeHref(c.url), log: str(fail?.log_tail), error: str(fail?.log_error),
+      duration: Number.isFinite(millis) && millis >= 0 ? `${Math.round(millis / 1000)} s` : ''};
+  });
+  const counts = Array.isArray(j.checks) || Array.isArray(j.check_details)
+    ? {passed: checks.filter(c => c.status === 'success').length, failed: checks.filter(c => ['failure', 'cancelled'].includes(c.status)).length, total: checks.length}
+    : j.checks ?? null;
+  return {kind: 'forge', pr: j.pr, url: safeHref(j.url), state: str(j.state), outcome: str(j.outcome), mergeCommit: str(j.merge_commit), checks, counts};
+}
+
 /** Chips for the collapsed line, from the arguments and the output (counts, exit, test totals). Each is {key, text, tone?, title?}. */
 export function summaryChips(name, args, output, status) {
   const a = args && typeof args === 'object' && !Array.isArray(args) ? args : {}, out = String(output ?? ''), chips = [];
@@ -680,6 +701,11 @@ export function summaryChips(name, args, output, status) {
   const v = formatOutput(name, a, out, {status});
   const c = (key, text, tone = '', title = '') => chips.push({key, text, tone, title: title || text});
   switch (v.kind) {
+    case 'forge':
+      if (v.counts?.total) c('checks', `${v.counts.passed}/${v.counts.total} checks`, v.counts.failed ? 'bad' : '');
+      if (v.outcome === 'merged') c('merge', 'merged', 'ok');
+      if (v.outcome === 'timeout') c('timeout', 'timed out', 'warn');
+      break;
     case 'files': c('count', v.unit === 'occurrence' ? plural(v.groups.reduce((n, g) => n + g.files.reduce((m, f) => m + f.n, 0), 0), 'occurrence') : plural(v.total, 'file')); break;
     case 'matches': c('count', `${plural(v.hits, 'match', 'matches')} in ${plural(v.files.length, 'file')}`); break;
     case 'symbols': c('count', plural(v.items.length, 'definition')); break;

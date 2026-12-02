@@ -490,6 +490,7 @@ parsers and `summaryChips`; the row draws what they return and falls back to pla
 | Changes | attributed_edit, write | `--chart-3` | edit | unified diff with +/− counts, formatter notice as a badge |
 | Execution | managed_shell, tests, terminal | `--chart-4` | term | terminal with exit badge and sandboxed or unconfined badge; tests add a pass, fail and skip bar with the failing names first (cargo, node:test, vitest or jest, pytest) |
 | Git | git_status, git_diff | `--chart-5` | branch | staged, not staged, untracked and conflict groups; one diff per file |
+| Forge | forge_status, forge_wait | `--chart-5` | forge | pull or merge request state, live checklist, check durations, links, and failing log tails |
 | Web | web_search, provider_web_search, web_lookup, web_fetch | `--chart-1` | globe | result cards (title, host link, path, snippet); a grounded answer card; a fetched page with title, host, HTTP status, excerpt and continuation hint |
 | Browser | browser | `--chart-1` | window | page title and address, screenshot, page text |
 | Board and work | board_inspect, schedule, session_recover, agent_message, task | `--chart-2` | board | card table; next-run cards; next-action card; message rows (M775) and subagent blocks (M773) |
@@ -499,7 +500,7 @@ parsers and `summaryChips`; the row draws what they return and falls back to pla
 | Images | provider_image_generate, provider_image_edit | `--chart-3` | image | generated or edited image (M7.32); edited images also show the source file path |
 | Other | anything else | none (muted) | tool | text or pretty JSON |
 
-There are six accents for eleven families, so two families can share an accent; the icon tells them apart. Rules: Raw stays opt-in and
+Families can share an accent; the icon tells them apart. Rules: Raw stays opt-in and
 exact; Zen folds every family into the work line; long lists collapse at 20 lines or items with "Show all"; empty output says what is
 empty (`No files match '*.zig'.`, `The working tree is clean.`); an error keeps the error tone and gets no chips; links out are http(s)
 only, open in a new tab with `rel="noopener noreferrer"`; side by side diffs are an explicit Unified / Side by side choice that shows only

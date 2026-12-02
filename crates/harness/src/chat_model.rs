@@ -95,6 +95,10 @@ pub enum ChatEvent {
         name: String,
         output: String,
     },
+    ForgeWait {
+        id: String,
+        progress: Value,
+    },
     /// An agent sent or read a message through the messaging tool.
     Message(Value),
     /// An Ask-gated call is waiting for the operator's decision. Approve or
@@ -152,11 +156,16 @@ impl ChatEvent {
                     "id":id,"name":name,"arguments":arguments
                 }),
             ),
+            Self::ForgeWait { id, mut progress } => {
+                progress["id"] = json!(id);
+                ("forge_wait", progress)
+            }
             Self::ToolResult { id, name, output } => {
                 let mut chars = output.chars();
                 let limit = match name.as_str() {
                     "web_fetch" => crate::web_fetch::STREAM_CHARS,
                     "mcp" => crate::tools::MCP_STREAM_CHARS,
+                    "forge_status" | "forge_wait" => crate::forge_wait::STREAM_CHARS,
                     _ => 4000,
                 };
                 let shown: String = chars.by_ref().take(limit).collect();

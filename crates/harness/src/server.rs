@@ -2041,7 +2041,10 @@ impl Api {
             }
             ("GET", ["api", "projects", project_id, "cards"]) => {
                 match self.controller.board.cards(project_id) {
-                    Ok(cards) => ok(json!(cards)),
+                    Ok(cards) => ok(json!(cards
+                        .iter()
+                        .map(|card| self.card_with_forge_wait(card))
+                        .collect::<Vec<_>>())),
                     Err(err) => bad(&err.to_string()),
                 }
             }
@@ -2075,7 +2078,7 @@ impl Api {
             ("GET", ["api", "cards", card_id]) => {
                 // Polling must not write an inspect event on every refresh.
                 match self.controller.board.card(card_id) {
-                    Ok(card) => ok(json!(card)),
+                    Ok(card) => ok(self.card_with_forge_wait(&card)),
                     Err(err) => not_found(&err.to_string()),
                 }
             }
@@ -2122,6 +2125,10 @@ impl Api {
                             json!({"card_id": card_id, "decision": "waiting", "reason": format!("{reason:?}")})
                         }
                     })
+                    .collect();
+                let cards: Vec<_> = cards
+                    .iter()
+                    .map(|card| self.card_with_forge_wait(card))
                     .collect();
                 ok(json!({"cards": cards, "decisions": decisions}))
             }
@@ -3332,6 +3339,22 @@ impl Api {
         self.serve_bound(server)
     }
 
+    fn card_with_forge_wait(&self, card: &crate::board::Card) -> Value {
+        let mut view = json!(card);
+        if card.status == crate::board::CardStatus::Blocked {
+            match self.controller.board.active_forge_block(&card.id) {
+                Ok(Some((kind, data))) if kind == "waiting_on_forge" => {
+                    if let Ok(wait) = serde_json::from_str::<crate::forge_wait::Parked>(&data) {
+                        view["waiting_on_forge"] = wait.summary();
+                    }
+                }
+                Ok(Some((_, reason))) => view["forge_block_reason"] = json!(reason),
+                _ => {}
+            }
+        }
+        view
+    }
+
     /// Serve on a socket that has already been bound, including an OS-assigned port.
     pub fn serve_bound(self: &Arc<Self>, server: tiny_http::Server) -> Result<(), String> {
         if let Some(address) = server.server_addr().to_ip() {
@@ -3348,6 +3371,9 @@ impl Api {
                 eprintln!("queue drain failed: {err}");
             }
             // Automatic card runs opted in by execution overrides.
+            if let Err(err) = controller.sweep_forge_waits(chrono::Utc::now()) {
+                eprintln!("forge wait sweep failed: {err}");
+            }
             if let Err(err) = controller.auto_sweep() {
                 eprintln!("auto sweep failed: {err}");
             }

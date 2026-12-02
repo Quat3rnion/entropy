@@ -114,6 +114,7 @@ pub struct Controller {
     pub lsp: Arc<LspSettings>,
     pub registry: Arc<RegistryIndex>,
     pub forge: Arc<ForgeStore>,
+    pub(crate) forge_reader: Option<Arc<dyn crate::forge::Forge>>,
     pub otlp: Option<OtlpExporter>,
     pub dir: PathBuf,
 }
@@ -209,6 +210,7 @@ impl Controller {
                 RegistryEndpoints::default(),
             )?),
             forge: Arc::new(ForgeStore::open(&dir.join("forge.db")).map_err(|e| e.to_string())?),
+            forge_reader: None,
             otlp: std::env::var("ENTROPY_OTLP_ENDPOINT")
                 .ok()
                 .map(|endpoint| {
@@ -2854,33 +2856,44 @@ impl Controller {
                     let wait = self
                         .interaction_wait
                         .unwrap_or(std::time::Duration::from_secs(45));
-                    let authorization =
-                        if !agent.tool_allow.is_empty() && !agent.tool_allow.contains(name) {
-                            Err(format!(
-                                "tool {name} is not allowed for agent {}",
-                                agent.name
-                            ))
-                        } else {
-                            policy.authorize_inherited(
-                                name,
-                                arguments,
-                                wait,
-                                &[],
-                                cancelled,
-                                |request| {
-                                    if let Some(emit) = &mut sink {
-                                        emit(chat_model::ChatEvent::AwaitingApproval {
-                                            id: call_id.clone(),
-                                            name: name.clone(),
-                                            request_id: request.id.clone(),
-                                            arguments: display.clone(),
-                                            resources: request.resources.clone(),
-                                            remember_options: request.remember_options.clone(),
-                                        });
-                                    }
-                                },
-                            )
-                        };
+                    let bound_args = matches!(name.as_str(), "forge_status" | "forge_wait")
+                        .then(|| crate::forge_wait::bind_arguments(&ctx, arguments))
+                        .transpose();
+                    let authorized_args = bound_args
+                        .as_ref()
+                        .ok()
+                        .and_then(Option::as_ref)
+                        .unwrap_or(arguments);
+                    let authorization = if let Err(error) = &bound_args {
+                        Err(error.clone())
+                    } else if !agent.tool_allow.is_empty() && !agent.tool_allow.contains(name) {
+                        Err(format!(
+                            "tool {name} is not allowed for agent {}",
+                            agent.name
+                        ))
+                    } else {
+                        policy.authorize_inherited(
+                            name,
+                            authorized_args,
+                            wait,
+                            &[],
+                            cancelled,
+                            |request| {
+                                if let Some(emit) = &mut sink {
+                                    emit(chat_model::ChatEvent::AwaitingApproval {
+                                        id: call_id.clone(),
+                                        name: name.clone(),
+                                        request_id: request.id.clone(),
+                                        arguments: display.clone(),
+                                        resources: request.resources.clone(),
+                                        remember_options: request.remember_options.clone(),
+                                    });
+                                }
+                            },
+                        )
+                    };
+                    let cancellation = session_id
+                        .map(|id| crate::subagents::Cancellation::new(&self.sessions, id));
                     let run = crate::tools::ToolRun {
                         interaction: crate::tools::InteractionContext {
                             controller: self,
@@ -2889,8 +2902,10 @@ impl Controller {
                         },
                         agent: &agent.name,
                         wait,
+                        forge_window: wait,
+                        park_forge: false,
                         observer: None,
-                        cancellation: None,
+                        cancellation: cancellation.as_ref(),
                         chat_session: None,
                         chat_input: input,
                         chat_attachments: &[],
@@ -2900,16 +2915,24 @@ impl Controller {
                     let redirect_policy = |initial: &str, target: &str| {
                         policy.check_fetch_redirect(initial, target, &[])
                     };
-                    let execute = || {
+                    let execute = |run: &crate::tools::ToolRun<'_>| {
                         registry.call_in_run(
                             name,
-                            arguments,
+                            authorized_args,
                             &ctx,
                             &egress,
-                            matches!(name.as_str(), "web_fetch" | "web_lookup" | "browser")
-                                .then_some(&run),
+                            matches!(
+                                name.as_str(),
+                                "web_fetch"
+                                    | "web_lookup"
+                                    | "browser"
+                                    | "forge_status"
+                                    | "forge_wait"
+                            )
+                            .then_some(run),
                             None,
                             Some(&redirect_policy),
+                            &call_id,
                         )
                     };
                     let denied = |error| Err(crate::tools::ToolError::Workspace(error));
@@ -2919,6 +2942,28 @@ impl Controller {
                             denied(format!("tool {name} awaits operator approval ({id})"))
                         }
                         _ if cancelled() => denied("session stopped".into()),
+                        _ if name == "forge_wait" && sink.is_some() => {
+                            std::thread::scope(|scope| {
+                                let (send, receive) = std::sync::mpsc::channel();
+                                let worker = scope.spawn(move || {
+                                    let observer = move |event| {
+                                        let _ = send.send(event);
+                                    };
+                                    execute(&crate::tools::ToolRun {
+                                        observer: Some(&observer),
+                                        ..run
+                                    })
+                                });
+                                for event in receive {
+                                    if let Some(emit) = &mut sink {
+                                        emit(event);
+                                    }
+                                }
+                                worker
+                                    .join()
+                                    .unwrap_or_else(|_| denied("forge wait worker panicked".into()))
+                            })
+                        }
                         _ => {
                             if let Some(id) = session_id.filter(|_| {
                                 enrolled.is_some() && registry.may_write_workspace(name, arguments)
@@ -2931,12 +2976,12 @@ impl Controller {
                                 };
                                 scope
                                     .store
-                                    .capture_tool(scope, &ctx.root, 0, name, execute)
+                                    .capture_tool(scope, &ctx.root, 0, name, || execute(&run))
                                     .unwrap_or_else(|err| {
                                         Err(crate::tools::ToolError::Workspace(err))
                                     })
                             } else {
-                                execute()
+                                execute(&run)
                             }
                         }
                     };

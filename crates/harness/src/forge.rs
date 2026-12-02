@@ -55,7 +55,12 @@ impl ScopedToken {
         }
     }
 
-    fn authorize(&self, kind: ForgeKind, target: &Target, scope: Scope) -> Result<(), ForgeError> {
+    pub(crate) fn authorize(
+        &self,
+        kind: ForgeKind,
+        target: &Target,
+        scope: Scope,
+    ) -> Result<(), ForgeError> {
         if self.kind == kind
             && &self.target == target
             && (scope == Scope::Draft || self.scope == Scope::Merge)
@@ -92,6 +97,76 @@ pub struct Review {
     pub state: ReviewState,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeState {
+    Open,
+    Merged,
+    Closed,
+    Draft,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckState {
+    Queued,
+    Running,
+    Success,
+    Failure,
+    Cancelled,
+    Skipped,
+}
+
+impl CheckState {
+    pub fn failed(self) -> bool {
+        matches!(self, Self::Failure | Self::Cancelled)
+    }
+
+    pub fn pending(self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Overall {
+    Pending,
+    Success,
+    Failure,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Check {
+    pub name: String,
+    pub status: CheckState,
+    pub url: Option<String>,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ChangeStatus {
+    pub state: ChangeState,
+    pub mergeable: Option<bool>,
+    pub head_sha: Revision,
+    pub checks: Vec<Check>,
+    pub overall: Overall,
+    pub review_decision: Option<String>,
+    pub merge_commit: Option<Revision>,
+}
+
+impl ChangeStatus {
+    pub fn overall(checks: &[Check]) -> Overall {
+        if checks.iter().any(|check| check.status.failed()) {
+            Overall::Failure
+        } else if checks.is_empty() || checks.iter().any(|check| check.status.pending()) {
+            Overall::Pending
+        } else {
+            Overall::Success
+        }
+    }
+}
+
 /// Forge outcomes that prevent publication or require reconciliation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ForgeError {
@@ -100,10 +175,21 @@ pub enum ForgeError {
     Stale { actual: Revision },
     MissingReview,
     ReviewConflict,
+    RateLimited(std::time::Duration),
+    Read(String),
+}
+
+impl std::fmt::Display for ForgeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read(message) => f.write_str(message),
+            _ => write!(f, "{self:?}"),
+        }
+    }
 }
 
 /// Remote operations available only with the publisher's credential.
-pub trait Forge {
+pub trait Forge: Send + Sync {
     fn kind(&self) -> ForgeKind;
     fn head(&self, token: &ScopedToken, target: &Target) -> Result<Revision, ForgeError>;
     fn lookup(&self, token: &ScopedToken, change: &Change) -> Result<Option<Review>, ForgeError>;
@@ -115,12 +201,23 @@ pub trait Forge {
     ) -> Result<Review, ForgeError>;
     /// Compare the target to `change.base` in the same operation as the merge.
     fn merge(&self, token: &ScopedToken, change: &Change) -> Result<Review, ForgeError>;
+    fn status(&self, token: &ScopedToken, change: &Change) -> Result<ChangeStatus, ForgeError>;
+    fn failed_log(
+        &self,
+        _token: &ScopedToken,
+        _change: &Change,
+        _check: &Check,
+    ) -> Result<Option<String>, ForgeError> {
+        Ok(None)
+    }
 }
 
 struct FakeRemote {
     target: Target,
     head: Revision,
     reviews: HashMap<Revision, Review>,
+    statuses: HashMap<Revision, ChangeStatus>,
+    failed_logs: HashMap<(Revision, String), String>,
     lost_draft: bool,
     lost_merge: bool,
     advance_on_merge: Option<Revision>,
@@ -157,6 +254,8 @@ macro_rules! fake_adapter {
                     target,
                     head,
                     reviews: HashMap::new(),
+                    statuses: HashMap::new(),
+                    failed_logs: HashMap::new(),
                     lost_draft: false,
                     lost_merge: false,
                     advance_on_merge: None,
@@ -193,6 +292,14 @@ macro_rules! fake_adapter {
                 self.0.lock().unwrap().reviews.len()
             }
 
+            pub fn set_status(&self, candidate: &str, status: ChangeStatus) {
+                self.0.lock().unwrap().statuses.insert(candidate.into(), status);
+            }
+
+            pub fn set_failed_log(&self, candidate: &str, check: &str, log: &str) {
+                self.0.lock().unwrap().failed_logs.insert((candidate.into(), check.into()), log.into());
+            }
+
             fn authorized(
                 &self,
                 token: &ScopedToken,
@@ -211,6 +318,33 @@ macro_rules! fake_adapter {
         impl Forge for $adapter {
             fn kind(&self) -> ForgeKind {
                 ForgeKind::$kind
+            }
+
+            fn status(&self, token: &ScopedToken, change: &Change) -> Result<ChangeStatus, ForgeError> {
+                let remote = self.authorized(token, &change.target, Scope::Draft)?;
+                if let Some(status) = remote.statuses.get(&change.candidate_id) {
+                    return Ok(status.clone());
+                }
+                let review = remote.review(change)?.ok_or(ForgeError::MissingReview)?;
+                let (state, merge_commit) = match review.state {
+                    ReviewState::Draft => (ChangeState::Draft, None),
+                    ReviewState::Returned => (ChangeState::Open, None),
+                    ReviewState::Merged { revision } => (ChangeState::Merged, Some(revision)),
+                };
+                Ok(ChangeStatus {
+                    state,
+                    mergeable: Some(remote.head == change.base),
+                    head_sha: change.candidate_id.clone(),
+                    checks: vec![],
+                    overall: Overall::Pending,
+                    review_decision: None,
+                    merge_commit,
+                })
+            }
+
+            fn failed_log(&self, token: &ScopedToken, change: &Change, check: &Check) -> Result<Option<String>, ForgeError> {
+                Ok(self.authorized(token, &change.target, Scope::Draft)?
+                    .failed_logs.get(&(change.candidate_id.clone(), check.name.clone())).cloned())
             }
 
             fn head(&self, token: &ScopedToken, target: &Target) -> Result<Revision, ForgeError> {
