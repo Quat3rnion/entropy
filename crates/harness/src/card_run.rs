@@ -249,6 +249,8 @@ struct RunEvidence {
     instructions: Vec<String>,
     error: Option<String>,
     files_changed: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    focus_paths: Vec<String>,
     failed_checks: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     assembled_deliverables: String,
@@ -915,8 +917,39 @@ fn run_card_inner(
         goal.push_str("\n\n");
         goal.push_str(&crate::interactions::operator_answers(&answers));
     }
+    let mut focus_paths: BTreeSet<_> = card
+        .plan
+        .iter()
+        .filter_map(|plan| plan.draft.as_ref())
+        .flat_map(|draft| draft.files.iter().cloned())
+        .chain(
+            assignment
+                .iter()
+                .flat_map(|child| child.spec.files.iter().cloned()),
+        )
+        .collect();
+    if let Ok(events) = controller.board.events(card_id) {
+        for evidence in events
+            .iter()
+            .rev()
+            .filter(|event| event.kind == "attempt.run_outcome")
+            .take(2)
+            .filter_map(|event| serde_json::from_str::<RunEvidence>(&event.detail).ok())
+        {
+            focus_paths.extend(evidence.focus_paths);
+        }
+    }
     let options = RunOptions {
         agent,
+        repo_map: Some(crate::repo_map::Focus {
+            focus_paths: focus_paths.into_iter().take(64).collect(),
+            mentions: format!(
+                "{} {}",
+                card.title,
+                card.body.chars().take(16_384).collect::<String>()
+            ),
+            ..Default::default()
+        }),
         plan_read_only: planning,
         tool_errors_to_model: planning,
         providers: Some(controller.providers.as_ref()),
@@ -969,6 +1002,13 @@ fn run_card_inner(
         attempt_id: worker.attempt_id.clone(),
         instructions: instructions.clone(),
         files_changed: changed_files(&deltas),
+        focus_paths: deltas
+            .iter()
+            .map(|delta| delta.path.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .take(64)
+            .collect(),
         ..Default::default()
     };
     if assignment.is_some() {

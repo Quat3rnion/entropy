@@ -6,6 +6,7 @@ import {parseEntry as parseInteraction} from './interactions.js';
 import {shotId, attachmentId, attachmentSrc, foldAttachments} from './images.js';
 import {parseSubagentEntry} from './subagents.js';
 import {parseMessageEntry, parseChildCard, pairMessages} from './messages.js';
+import {repoMapOf} from './repo-map.js';
 
 const str = v => (typeof v === 'string' ? v : v === null || v === undefined ? '' : JSON.stringify(v));
 const oneLine = (s, max = 120) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > max ? t.slice(0, max - 1) + '\u2026' : t; };
@@ -74,6 +75,9 @@ export function toolSummary(name, args, opts = {}) {
     case 'glob': return S('Find files', s('pattern'));
     case 'grep': return S('Search', s('pattern'), [a.glob ? `in ${s('glob')}` : '', a.mode && a.mode !== 'content' ? s('mode').replace(/_/g, ' ') : ''].filter(Boolean).join(', '), {quote: true});
     case 'symbol_navigation': return S('Find definitions', s('pattern'), '', {quote: true});
+    case 'repo_map': return S('Read repository map', [...(Array.isArray(a.focus_paths) ? a.focus_paths : []),
+      ...(Array.isArray(a.focus_symbols) ? a.focus_symbols : [])].filter(v => typeof v === 'string').join(', '),
+      a.budget != null ? `budget ${s('budget')} tokens` : '');
     case 'diagnostics': return a.path ? S('Diagnostics for', s('path')) : S('Workspace diagnostics', s('command'));
     case 'attributed_edit': case 'edit': case 'multiedit': {
       const extra = typeof a.after === 'string' ? `whole file, ${plural(lineCount(a.after), 'line')}` : a.replace_all ? 'every occurrence' : (typeof a.old_string === 'string' || typeof a.new_string === 'string') ? `\u2212${lineCount(a.old_string)} +${lineCount(a.new_string)} lines` : '';
@@ -190,7 +194,7 @@ export const FAMILIES = {
   other: {label: 'Tool', accent: '', icon: 'tool'},
 };
 const FAMILY_OF = {
-  read: 'files', glob: 'files', grep: 'files', symbol_navigation: 'files', ast: 'files', diagnostics: 'files',
+  read: 'files', glob: 'files', grep: 'files', symbol_navigation: 'files', repo_map: 'files', ast: 'files', diagnostics: 'files',
   attributed_edit: 'changes', edit: 'changes', multiedit: 'changes', write: 'changes',
   managed_shell: 'exec', shell: 'exec', bash: 'exec', tests: 'exec', run_tests: 'exec', terminal: 'exec',
   git_status: 'git', git_diff: 'git',
@@ -648,6 +652,7 @@ function familyView(name, a, out) {
       return matchView(out, {pattern: String(a.pattern ?? ''), caseSensitive: a.case_sensitive !== false, mode: String(a.mode ?? 'content')});
     }
     case 'symbol_navigation': return /^no definitions matching /.test(out) ? {kind: 'empty', text: `No definitions contain '${a.pattern ?? ''}'.`} : symbolView(out);
+    case 'repo_map': { const map = repoMapOf(jsonOf(out)); return map ? {kind: 'repomap', map} : null; }
     case 'ast': {
       const {reason, rest} = unconfinedOf(out);
       if (/^no (structural )?matches for /.test(rest)) return {kind: 'empty', text: `No code matches the pattern.${reason ? ` (Ran without the sandbox: ${reason})` : ''}`};
@@ -701,6 +706,13 @@ export function summaryChips(name, args, output, status) {
   const v = formatOutput(name, a, out, {status});
   const c = (key, text, tone = '', title = '') => chips.push({key, text, tone, title: title || text});
   switch (v.kind) {
+    case 'repomap':
+      if (v.map.status === 'available') {
+        if (v.map.tokens !== null) c('tokens', plural(v.map.tokens, 'token'));
+        if (v.map.shown !== null) c('files', plural(v.map.shown, 'file'));
+        if (v.map.partial) c('partial', 'partial', 'warn');
+      } else c('map', v.map.status === 'building' ? 'not ready' : 'unavailable', 'warn');
+      break;
     case 'forge':
       if (v.counts?.total) c('checks', `${v.counts.passed}/${v.counts.total} checks`, v.counts.failed ? 'bad' : '');
       if (v.outcome === 'merged') c('merge', 'merged', 'ok');

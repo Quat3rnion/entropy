@@ -9,6 +9,7 @@
   import {redactText, shortId} from '../lib/format.js';
   // M7.32: generated images and screenshots show as images (ChatImage: skeleton, unavailable state, lightbox).
   import ChatImage from './ChatImage.svelte';
+  import RepoMap from './RepoMap.svelte';
   import Markdown from './Markdown.svelte';
   import ToolIcon from './ToolIcon.svelte';
   import {toolImage, IMAGE_TOOLS} from '../lib/images.js';
@@ -118,6 +119,7 @@
         </figcaption></figure>{/if}
       <div class="tc-out" data-tool-result data-kind={view.kind}>
         {#if view.kind === 'empty'}<p class="hint xs" data-tool-empty role={status === 'running' ? 'status' : undefined}>{view.text}</p>
+        {:else if view.kind === 'repomap'}<RepoMap map={view.map} compact />
         {:else if view.kind === 'code'}{@render code('out', view.lines, view.lang, view.numbered !== false, view.path || (view.lang === 'json' ? 'JSON output' : 'Output'))}
         {:else if view.kind === 'diff'}
           {#if !(change?.length && name !== 'git_diff') && view.lines.length}{@render diff('out', view.lines, view.path ? `Recorded change to ${view.path}` : 'Recorded change')}{:else if !view.lines.length}<p class="hint xs">{view.empty}</p>{/if}

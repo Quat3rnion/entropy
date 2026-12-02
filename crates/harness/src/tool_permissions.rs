@@ -188,6 +188,15 @@ pub enum RuleOrder {
 }
 
 impl PermissionSet {
+    /// A map reads the whole checkout. Do not bypass a path-scoped policy
+    /// for reading files by asking for signatures instead of contents.
+    pub(crate) fn repo_map_has_path_limits(&self, project: Option<&str>) -> bool {
+        self.rules.iter().any(|rule| {
+            matches!(rule, ToolRule::Ordered(rule) if rule.resource.path.is_some()
+                && (rule.matches_tool(project, "read") || rule.matches_tool(project, "repo_map")))
+        })
+    }
+
     pub fn new(default: ToolPermission) -> Self {
         Self {
             default,
@@ -332,6 +341,13 @@ impl ToolCheck {
         ctx: &crate::tools::ToolContext<'_>,
     ) -> Result<Self, String> {
         let project = ctx.services.project.as_deref();
+        if name == "repo_map" && set.repo_map_has_path_limits(project) {
+            return Ok(Self {
+                resources: vec![PermissionResource::default()],
+                denied: true,
+                ask: vec![],
+            });
+        }
         let arg = |key: &str| {
             args[key]
                 .as_str()
@@ -685,6 +701,7 @@ impl CallPolicy<'_> {
                 | "glob"
                 | "grep"
                 | "symbol_navigation"
+                | "repo_map"
                 | "diagnostics"
                 | "ast"
                 | "board_inspect"

@@ -70,6 +70,8 @@ pub mod provider_queue;
 pub mod publish;
 pub mod publish_worker;
 pub mod registry_index;
+#[doc(hidden)]
+pub mod repo_map;
 pub mod sandbox;
 pub mod scheduler;
 pub mod secret_store;

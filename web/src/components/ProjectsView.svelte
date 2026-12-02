@@ -4,6 +4,7 @@
   import {onMount, untrack} from 'svelte';
   import InfoNote from './InfoNote.svelte';
   import ProjectEnroll from './ProjectEnroll.svelte';
+  import ProjectRepoMap from './ProjectRepoMap.svelte';
   import {ui, openProject, refreshProjects} from '../lib/store.svelte.js';
   import {api, enc} from '../lib/api.js';
   import {relTime, clock, shortId, shortPath, remoteLabel} from '../lib/format.js';
@@ -11,6 +12,7 @@
 
   let summary = $state(null), sumErr = $state(''), sumAbsent = $state(false), q = $state(''), sort = $state('activity'), show = $state('active');
   let costs = $state({}), createOpen = $state(false), listEl = $state();
+  let mapProject = $state(null);
   const rows = $derived(summaryRows(sumAbsent ? null : summary, sumAbsent ? ui.projects : null));
   const shown = $derived(viewRows(rows, {q, sort, show, archived: ui.archivedProjects, costs}));
   const archivedCount = $derived(rows.filter(r => ui.archivedProjects.includes(r.id)).length);
@@ -120,6 +122,7 @@
               {#if Object.keys(r.errors).filter(k => k !== 'repo' && k !== 'cards').length}<p class="hint xs warn-t" data-pj-part-errors>Not read: {Object.entries(r.errors).filter(([k]) => k !== 'repo' && k !== 'cards').map(([k, v]) => `${k} (${v})`).join('; ')}</p>{/if}
               <div class="cluster row-acts">
                 <button type="button" class="btn small primary" onclick={() => openBoard(r)}>Open board</button>
+                <button type="button" class="btn small" onclick={() => (mapProject = r)}>Repository map</button>
                 <button type="button" class="btn small ghost" aria-label="{r.archived ? 'Restore' : 'Archive'} project {label(r)} in this browser" title="Saved in this browser only" onclick={() => (ui.archivedProjects = toggleArchived(ui.archivedProjects, r.id))}>{r.archived ? 'Restore' : 'Archive'}</button>
               </div>
             </li>
@@ -140,3 +143,4 @@
   </section>
 </div>
 
+{#if mapProject}<ProjectRepoMap project={mapProject.id} label={label(mapProject)} now={ui.now} onclose={() => (mapProject = null)} />{/if}

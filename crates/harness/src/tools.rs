@@ -163,6 +163,7 @@ pub(crate) struct ToolRun<'a> {
     pub chat_session: Option<&'a std::sync::Mutex<Option<crate::sessions::Session>>>,
     pub chat_input: &'a str,
     pub chat_attachments: &'a [&'a str],
+    pub context_budget: Option<usize>,
     #[cfg(target_os = "linux")]
     pub workstation: Option<&'a crate::workstation::Run>,
 }
@@ -192,6 +193,7 @@ pub enum Builtin {
     Glob,
     Grep,
     Symbol,
+    RepoMap,
     Diagnostics,
     Edit,
     Shell,
@@ -235,6 +237,7 @@ impl Builtin {
             Self::Glob => "glob",
             Self::Grep => "grep",
             Self::Symbol => "symbol_navigation",
+            Self::RepoMap => "repo_map",
             Self::Diagnostics => "diagnostics",
             Self::Edit => "attributed_edit",
             Self::Shell => "managed_shell",
@@ -278,6 +281,7 @@ impl Builtin {
             Self::Glob,
             Self::Grep,
             Self::Symbol,
+            Self::RepoMap,
             Self::Diagnostics,
             Self::Edit,
             Self::Shell,
@@ -838,6 +842,52 @@ impl Builtin {
                 let _ = hits;
                 Ok(ToolResult {
                     output,
+                    log_handle: None,
+                    revision: None,
+                })
+            }
+            Self::RepoMap => {
+                let mut focus: crate::repo_map::Focus = serde_json::from_value(args.clone())
+                    .map_err(|err| ToolError::BadArguments(err.to_string()))?;
+                focus
+                    .validate()
+                    .map_err(|err| ToolError::BadArguments(err.into()))?;
+                let project = ctx
+                    .services
+                    .project
+                    .as_deref()
+                    .and_then(|id| ctx.board.as_ref()?.project(id).ok());
+                if project
+                    .as_ref()
+                    .is_some_and(|project| project.directory.is_none())
+                {
+                    return Err(ToolError::Workspace(
+                        "This project has no enrolled checkout.".into(),
+                    ));
+                }
+                if let Some(run) = run {
+                    focus.mentions = run.chat_input.chars().take(16_384).collect();
+                }
+                focus.focus_paths.extend(
+                    ctx.workspace
+                        .deltas_for(&ctx.card_id)
+                        .into_iter()
+                        .take(64)
+                        .map(|delta| delta.path),
+                );
+                let budget = crate::repo_map::budget(
+                    focus.budget.or(sandbox.settings.repo_map_budget),
+                    run.and_then(|run| run.context_budget),
+                );
+                let view = crate::repo_map::get(
+                    &ctx.root,
+                    sandbox.clone(),
+                    focus,
+                    budget,
+                    crate::repo_map::QUERY_WAIT,
+                );
+                Ok(ToolResult {
+                    output: view.tool_output(),
                     log_handle: None,
                     revision: None,
                 })
@@ -3229,6 +3279,15 @@ pub fn schema(name: &str) -> Option<Value> {
             "Find type and function definitions matching a pattern: fn, struct, enum, trait, impl, type, const, def, class. Returns path:line:signature.",
             json!({"pattern": {"type": "string", "description": "Text the definition must contain"}}),
             json!(["pattern"]),
+        ),
+        "repo_map" => (
+            "Read a compact, ranked repository map with source signatures. Focus paths and symbols rank related definitions higher; this is a whole-checkout read. Use a token budget to limit the map.",
+            json!({
+                "focus_paths": {"type": "array", "items": {"type":"string"}, "maxItems": 64, "description": "Checkout-relative files or directories to prioritise"},
+                "focus_symbols": {"type": "array", "items": {"type":"string"}, "maxItems": 64, "description": "Symbol names to prioritise"},
+                "budget": {"type": "integer", "minimum": 0, "maximum": 8000, "description": "Approximate token budget for the map text"}
+            }),
+            json!([]),
         ),
         "attributed_edit" => (
             "Edit a file through the workspace claim system. Preferred form: old_string/new_string exact replacement; old_string must match exactly once unless replace_all is true. Whole-file form: after. Returns a bounded diff of the change. The edit is attributed to your card.",
