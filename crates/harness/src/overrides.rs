@@ -21,6 +21,9 @@ pub struct ExecutionOverride {
     pub worktree: bool,
     /// Run this card automatically when the controller sweeps. Default: off.
     pub auto_run: bool,
+    /// None inherits the project plan mode.
+    #[serde(default)]
+    pub plan_mode: Option<bool>,
     /// Bound on consecutive failed automatic runs before the card is
     /// force-blocked by the circuit breaker. Default 3.
     pub auto_max_attempts: u32,
@@ -87,6 +90,13 @@ impl OverrideStore {
             "ALTER TABLE execution_overrides ADD COLUMN auto_max_attempts INTEGER NOT NULL DEFAULT 3",
             [],
         );
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('execution_overrides') WHERE name = 'plan_mode')",
+            [], |row| row.get::<_, bool>(0),
+        ).map_err(|e| OverrideError::Io(e.to_string()))? {
+            conn.execute("ALTER TABLE execution_overrides ADD COLUMN plan_mode INTEGER", [])
+                .map_err(|e| OverrideError::Io(e.to_string()))?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -172,13 +182,13 @@ impl OverrideStore {
             None => None,
         };
         conn.execute(
-            "INSERT INTO execution_overrides (card_id, model, provider, skills, tool_allow, credential_scope, worktree, base_branch, auto_run, auto_max_attempts, revision)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "INSERT INTO execution_overrides (card_id, model, provider, skills, tool_allow, credential_scope, worktree, base_branch, auto_run, auto_max_attempts, revision, plan_mode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(card_id) DO UPDATE SET model=excluded.model, provider=excluded.provider,
                skills=excluded.skills, tool_allow=excluded.tool_allow,
                credential_scope=excluded.credential_scope, worktree=excluded.worktree,
                base_branch=excluded.base_branch, auto_run=excluded.auto_run,
-               auto_max_attempts=excluded.auto_max_attempts, revision=excluded.revision",
+               auto_max_attempts=excluded.auto_max_attempts, revision=excluded.revision, plan_mode=excluded.plan_mode",
             params![
                 saved.card_id,
                 saved.model,
@@ -190,7 +200,8 @@ impl OverrideStore {
                 saved.base_branch,
                 saved.auto_run as i64,
                 saved.auto_max_attempts as i64,
-                saved.revision as i64
+                saved.revision as i64,
+                saved.plan_mode
             ],
         )
         .map_err(|e| OverrideError::Io(e.to_string()))?;
@@ -202,7 +213,7 @@ impl OverrideStore {
         card_id: &str,
     ) -> Result<Option<ExecutionOverride>, OverrideError> {
         conn.query_row(
-            "SELECT card_id, model, provider, skills, tool_allow, credential_scope, worktree, base_branch, auto_run, auto_max_attempts, revision
+            "SELECT card_id, model, provider, skills, tool_allow, credential_scope, worktree, base_branch, auto_run, auto_max_attempts, revision, plan_mode
              FROM execution_overrides WHERE card_id = ?1",
             params![card_id],
             |row| {
@@ -225,6 +236,7 @@ impl OverrideStore {
                     auto_run: row.get::<_, i64>(8)? != 0,
                     auto_max_attempts: row.get::<_, i64>(9)? as u32,
                     revision: revision as u64,
+                    plan_mode: row.get(11)?,
                 })
             },
         )

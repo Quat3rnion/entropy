@@ -394,6 +394,7 @@ pub(crate) fn run_shell(
         },
         agent: &agent.name,
         ctx,
+        plan_read_only: false,
     };
     let decision = policy.authorize(TOOL, &args, Duration::from_secs(45), |request| {
         if let Some(sink) = sink {

@@ -1,6 +1,7 @@
 // Pure helpers. Nothing here touches the network or the DOM.
 
-export const STATUSES = ['triage', 'todo', 'draft', 'ready', 'running', 'paused', 'blocked', 'review', 'done', 'canceled', 'archived'];
+export const STATUSES = ['triage', 'todo', 'draft', 'ready', 'running', 'plan_ready', 'paused', 'blocked', 'review', 'done', 'canceled', 'archived'];
+export const statusLabel = status => status === 'plan_ready' ? 'Plan ready' : status;
 
 export const STATUS_HELP = {
   triage: 'Triage: a raw idea or a card sent back after repeated blocks. Specify it to promote it to todo.',
@@ -9,6 +10,7 @@ export const STATUS_HELP = {
   draft: 'Draft: the card is not yet released for dispatch.',
   ready: 'Ready: eligible for dispatch when its dependencies are done and capacity allows.',
   running: 'Running: the controller reserved an attempt for this card. Only a run with a recent heartbeat shows that a worker reports on it.',
+  plan_ready: 'Plan ready: the card waits for an operator to approve the plan.',
   paused: 'Paused: an operator paused the card. Resume to continue.',
   blocked: 'Blocked: work stopped and needs an operator decision.',
   review: 'Review: work is submitted and waits for an operator to mark it done.',
@@ -567,7 +569,7 @@ export const missingChecks = (required, passed) => (required ?? []).filter(c => 
 
 // ---- Kanban sections and moves ----
 // Default lanes, one per status, used when the project has no saved sections. They are not stored.
-export const DEFAULT_SECTIONS = STATUSES.map((status, i) => ({id: 'default-' + status, name: status[0].toUpperCase() + status.slice(1), status, position: i, virtual: true}));
+export const DEFAULT_SECTIONS = STATUSES.map((status, i) => ({id: 'default-' + status, name: status === 'plan_ready' ? statusLabel(status) : status[0].toUpperCase() + status.slice(1), status, position: i, virtual: true}));
 
 // Columns of the kanban board. A card sits in the first column whose status equals the card's status.
 // A card whose status has no column goes to `unmapped` (shown in its own read-only column), so no card is hidden.

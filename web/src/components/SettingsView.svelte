@@ -16,6 +16,7 @@
   import Combo from './Combo.svelte';
   import Receipts from './Receipts.svelte';
   import ProjectLocation from './ProjectLocation.svelte';
+  import ProjectPlanMode from './ProjectPlanMode.svelte';
   import PathField from './PathField.svelte';
   import SshNote from './SshNote.svelte';
   import {ui, need, submit, refreshBoard, refreshHealth, refreshUsage, refreshAgents, projectRows, projectLabel, locateProject, goTo} from '../lib/store.svelte.js';
@@ -193,6 +194,8 @@
           {:else}<p class="hint err">Publication policy unavailable.</p>{/if}
         </div>
       </section>
+
+      <ProjectPlanMode />
 
     {:else if ui.cc === 'agents'}
       <AgentsView />

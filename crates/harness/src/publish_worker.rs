@@ -402,6 +402,7 @@ impl Controller {
             Sandbox {
                 settings,
                 state_dir: Some(self.dir.clone()),
+                read_only: false,
             },
         ))
     }

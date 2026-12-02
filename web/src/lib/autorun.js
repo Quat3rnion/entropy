@@ -20,6 +20,8 @@ export function autoRunView(o) {
   const base = {checks, revision: String(o.checks?.candidate_revision ?? ''), error: o.error ? String(o.error) : '', state: String(o.card_state ?? ''), steps: Number.isFinite(o.steps) ? o.steps : null,
     tools: (Array.isArray(o.steps_summary) ? o.steps_summary : []).map(s => String(s?.tool ?? '')).filter(Boolean)};
   switch (o.status) {
+    case 'plan_ready':
+      return {...base, tone: 'info', role: 'status', title: 'Plan ready', text: 'The card waits for plan approval. Verification has not run.'};
     case 'review': case 'ran':
       return {...base, tone: 'ok', role: 'status', title: 'Run landed on review', text: 'The candidate passed verification. The card waits for your review; the controller did not complete it.'};
     case 'blocked':

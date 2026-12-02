@@ -65,19 +65,7 @@ impl SectionStore {
             position,
             status,
         };
-        let label = match status {
-            CardStatus::Triage => "triage",
-            CardStatus::Todo => "todo",
-            CardStatus::Ready => "ready",
-            CardStatus::Running => "running",
-            CardStatus::Paused => "paused",
-            CardStatus::Blocked => "blocked",
-            CardStatus::Review => "review",
-            CardStatus::Done => "done",
-            CardStatus::Canceled => "canceled",
-            CardStatus::Draft => "draft",
-            CardStatus::Archived => "archived",
-        };
+        let label = status.as_str();
         conn.execute(
             "INSERT INTO sections (id, project_id, name, position, status) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![section.id, section.project_id, section.name, section.position, label],
@@ -124,6 +112,7 @@ fn parse_status(value: &str) -> CardStatus {
         "todo" => CardStatus::Todo,
         "ready" => CardStatus::Ready,
         "running" => CardStatus::Running,
+        "plan_ready" => CardStatus::PlanReady,
         "paused" => CardStatus::Paused,
         "blocked" => CardStatus::Blocked,
         "review" => CardStatus::Review,

@@ -2844,6 +2844,7 @@ impl Controller {
                         },
                         agent: &agent.name,
                         ctx: &ctx,
+                        plan_read_only: false,
                     };
                     let call_id = uuid::Uuid::new_v4().to_string();
                     let display = crate::agent::display_tool_arguments(name, arguments);
@@ -2897,6 +2898,7 @@ impl Controller {
                     let cancellation = session_id
                         .map(|id| crate::subagents::Cancellation::new(&self.sessions, id));
                     let run = crate::tools::ToolRun {
+                        plan_read_only: false,
                         interaction: crate::tools::InteractionContext {
                             controller: self,
                             card_id: None,

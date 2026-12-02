@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, Weak};
 use uuid::Uuid;
 
+pub mod plan;
 mod publication;
 pub(crate) mod review;
 
@@ -19,6 +20,8 @@ pub enum CardStatus {
     Draft,
     Ready,
     Running,
+    #[serde(rename = "plan_ready")]
+    PlanReady,
     Paused,
     Blocked,
     Review,
@@ -30,11 +33,12 @@ pub enum CardStatus {
 }
 
 impl CardStatus {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "draft",
             Self::Ready => "ready",
             Self::Running => "running",
+            Self::PlanReady => "plan_ready",
             Self::Paused => "paused",
             Self::Blocked => "blocked",
             Self::Review => "review",
@@ -84,6 +88,8 @@ pub struct Card {
     pub priority: i32,
     pub dependencies: Vec<String>,
     pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<plan::CardPlan>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +157,7 @@ pub enum BoardError {
     InvalidCompletionMetadata(String),
     ReviewConflict(String),
     ReviewForbidden(String),
+    PlanConflict(String),
     Corrupt(String),
     Io(String),
 }
@@ -173,7 +180,9 @@ impl fmt::Display for BoardError {
                 )
             }
             Self::InvalidCompletionMetadata(msg) => write!(f, "invalid completion metadata: {msg}"),
-            Self::ReviewConflict(msg) | Self::ReviewForbidden(msg) => f.write_str(msg),
+            Self::ReviewConflict(msg) | Self::ReviewForbidden(msg) | Self::PlanConflict(msg) => {
+                f.write_str(msg)
+            }
             Self::Corrupt(msg) => write!(f, "corrupt board: {msg}"),
             Self::Io(msg) => write!(f, "board error: {msg}"),
         }
@@ -719,6 +728,7 @@ impl Board {
             priority,
             dependencies: dependencies.iter().map(|s| s.to_string()).collect(),
             created_at: Utc::now(),
+            plan: None,
         };
         let tx = conn
             .transaction()
@@ -890,6 +900,7 @@ impl Board {
                     | (CardStatus::Ready, CardStatus::Running)
                     | (CardStatus::Ready, CardStatus::Paused)
                     | (CardStatus::Ready, CardStatus::Canceled)
+                    | (CardStatus::PlanReady, CardStatus::Canceled)
                     | (CardStatus::Running, CardStatus::Blocked)
                     | (CardStatus::Running, CardStatus::Paused)
                     | (CardStatus::Running, CardStatus::Canceled)
@@ -1616,6 +1627,7 @@ impl Board {
                             CardStatus::Draft,
                             CardStatus::Ready,
                             CardStatus::Running,
+                            CardStatus::PlanReady,
                             CardStatus::Paused,
                             CardStatus::Blocked,
                             CardStatus::Review,

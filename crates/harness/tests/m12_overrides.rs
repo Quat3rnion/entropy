@@ -37,6 +37,7 @@ fn overrides_pin_model_narrow_tools_and_reject_widening() {
             credential_scope: Some("publisher-narrow".to_string()),
             worktree: false,
             auto_run: false,
+            plan_mode: None,
             auto_max_attempts: 3,
             base_branch: None,
             revision: 0,

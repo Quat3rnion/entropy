@@ -36,6 +36,7 @@ pub struct Policy {
 pub struct ProjectSettings {
     pub offline: bool,
     pub local_only: bool,
+    pub plan_mode: bool,
     pub sandbox: Policy,
     /// Operator-defined local regression command. It runs in the verifier sandbox.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -88,6 +89,7 @@ impl ProjectSettings {
 pub(crate) struct Sandbox {
     pub settings: ProjectSettings,
     pub state_dir: Option<PathBuf>,
+    pub read_only: bool,
 }
 
 pub(crate) struct WorkerOutput {
@@ -345,7 +347,7 @@ impl Sandbox {
                     program,
                     args,
                     secrets,
-                    None,
+                    self.read_only.then_some(&[]),
                     "target",
                     &[],
                     None,
@@ -375,7 +377,14 @@ impl Sandbox {
             .into_iter()
             .map(|arg| arg.as_ref().to_owned())
             .collect::<Vec<_>>();
-        self.run(root, program, &args, &[], None, "target")
+        self.run(
+            root,
+            program,
+            &args,
+            &[],
+            self.read_only.then_some(&[]),
+            "target",
+        )
     }
 
     pub fn run<S: AsRef<OsStr>>(

@@ -151,6 +151,7 @@ pub struct InteractionContext<'a> {
 
 pub(crate) struct ToolRun<'a> {
     pub interaction: InteractionContext<'a>,
+    pub plan_read_only: bool,
     pub agent: &'a str,
     pub wait: std::time::Duration,
     pub forge_window: std::time::Duration,
@@ -2970,6 +2971,9 @@ impl ToolRegistry {
         let builtin = self.known.get(name).copied().ok_or_else(|| {
             ToolError::Missing(format!("{name} (available: {})", self.names().join(", ")))
         })?;
+        let plan_read_only = run.is_some_and(|run| run.plan_read_only);
+        crate::tool_permissions::CallPolicy::check_plan(plan_read_only, name, args)
+            .map_err(ToolError::EgressDenied)?;
         let (mut settings, fmt) = match (&ctx.board, &ctx.services.project) {
             (Some(board), Some(project)) => match board.project_configuration(project) {
                 Ok((_, settings, fmt)) => (settings, Some((fmt, &board.formatter_notices))),
@@ -2984,7 +2988,9 @@ impl ToolRegistry {
         };
         settings.offline |= egress.policy == NetworkPolicy::Offline;
         settings.local_only |= egress.policy == NetworkPolicy::LocalOnly;
-        if builtin.needs_network() && settings.network_forbidden() {
+        if (builtin.needs_network() || (plan_read_only && builtin == Builtin::ProviderSearch))
+            && settings.network_forbidden()
+        {
             return Err(ToolError::EgressDenied(name.to_string()));
         }
         if matches!(builtin, Builtin::ForgeStatus | Builtin::ForgeWait) {
@@ -2993,8 +2999,15 @@ impl ToolRegistry {
             })?;
             return crate::forge_wait::call(name, call_id, args, ctx, run);
         }
+        // LSP and structural search launch subprocesses. Even a project
+        // which allows unconfined editing must run these queries read-only.
+        if plan_read_only && matches!(builtin, Builtin::Diagnostics | Builtin::Ast) {
+            settings.sandbox.mode = crate::sandbox::Mode::Required;
+            settings.sandbox.network = crate::sandbox::Network::None;
+        }
         let sandbox = Sandbox {
             settings,
+            read_only: plan_read_only,
             state_dir: run
                 .map(|run| run.interaction.controller.dir.clone())
                 .or_else(|| ctx.services.state_dir.clone()),

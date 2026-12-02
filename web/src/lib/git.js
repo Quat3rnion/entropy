@@ -147,6 +147,7 @@ export const worktreeBranch = cardId => `entropy/${cardId}`;
 export function overridePayload(current, {worktree, base}) {
   const c = current && typeof current === 'object' ? current : {};
   return {model: c.model ?? null, provider: c.provider ?? null, skills: Array.isArray(c.skills) ? c.skills : [], tool_allow: Array.isArray(c.tool_allow) ? c.tool_allow : null,
-    credential_scope: c.credential_scope ?? null, worktree: !!worktree, base_branch: base ? String(base) : null, revision: Number(c.revision) || 0};
+    credential_scope: c.credential_scope ?? null, worktree: !!worktree, base_branch: base ? String(base) : null, revision: Number(c.revision) || 0,
+    ...Object.fromEntries(['plan_mode', 'auto_run', 'auto_max_attempts'].filter(key => Object.hasOwn(c, key)).map(key => [key, c[key]]))};
 }
 export const dirtyRefusal = msg => { const m = /worktree has (\d+) uncommitted file/.exec(String(msg ?? '')); return m ? Number(m[1]) : 0; };

@@ -474,6 +474,10 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            ("PATCH", ["api", "cards", card, "plan"]) => self.change_card_plan(card, "edit", body),
+            ("POST", ["api", "cards", card, "plan", action @ ("approve" | "reject")]) => {
+                self.change_card_plan(card, action, body)
+            }
             ("POST", ["api", "cards", card_id, "schedule"]) => {
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 let kind = if payload["kind"]["type"].as_str() == Some("daily") {
@@ -2206,6 +2210,7 @@ impl Api {
                     "instructions": instructions,
                     "offline": settings.offline,
                     "local_only": settings.local_only,
+                    "plan_mode": settings.plan_mode,
                     "verification_command": settings.verification_command,
                     "sandbox": settings.sandbox,
                     "transfers": settings.transfers,
@@ -2755,6 +2760,11 @@ impl Api {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
                 };
+                let plan_mode =
+                    match serde_json::from_value::<Option<bool>>(payload["plan_mode"].clone()) {
+                        Ok(mode) => mode,
+                        Err(_) => return bad("plan_mode must be true, false or null"),
+                    };
                 let override_ = crate::overrides::ExecutionOverride {
                     card_id: card_id.to_string(),
                     model: payload["model"].as_str().map(str::to_string),
@@ -2779,6 +2789,7 @@ impl Api {
                     credential_scope: payload["credential_scope"].as_str().map(str::to_string),
                     worktree: payload["worktree"].as_bool().unwrap_or(false),
                     auto_run: payload["auto_run"].as_bool().unwrap_or(false),
+                    plan_mode,
                     auto_max_attempts: payload["auto_max_attempts"].as_u64().unwrap_or(3) as u32,
                     base_branch: payload["base_branch"].as_str().map(str::to_string),
                     revision: 0,
@@ -3078,6 +3089,67 @@ impl Api {
         self.handle_inner(method, path, body)
     }
 
+    fn change_card_plan(&self, card: &str, action: &str, body: &str) -> (u16, String) {
+        use crate::board::{
+            plan::{Change, Draft},
+            BoardError,
+        };
+        #[derive(serde::Deserialize)]
+        struct Input {
+            revision: u64,
+            draft: Option<Draft>,
+            comment: Option<String>,
+        }
+        let input: Input = match serde_json::from_str(body) {
+            Ok(input) => input,
+            Err(err) => return bad(&err.to_string()),
+        };
+        let change = match action {
+            "edit" => match input.draft {
+                Some(draft) => Change::Edit(draft),
+                None => return bad("Provide a draft with steps, files, and checks."),
+            },
+            "approve" => Change::Approve(input.comment),
+            "reject" => Change::Reject(input.comment.unwrap_or_default()),
+            _ => return not_found("not found"),
+        };
+        let plan = match self
+            .controller
+            .board
+            .change_plan(card, input.revision, change)
+        {
+            Ok(plan) => plan,
+            Err(BoardError::NotFound(err)) => return not_found(&err),
+            Err(BoardError::PlanConflict(err)) => return (409, json!({"error":err}).to_string()),
+            Err(err) => return bad(&err.to_string()),
+        };
+        let (label, comment) = match action {
+            "approve" => ("Approved plan", plan.approval_comment.as_deref()),
+            "reject" => ("Rejected plan", plan.comment.as_deref()),
+            _ => ("Edited plan", None),
+        };
+        if let Some(session) = plan.session_id() {
+            let text = format!(
+                "{label} (revision {}).\n{}\n{}",
+                plan.revision,
+                comment.unwrap_or_default(),
+                json!(plan.draft)
+            );
+            if let Err(err) = self.controller.sessions.append(session, "system", &text) {
+                eprintln!("Could not record plan decision in card {card}'s transcript: {err}");
+            }
+        }
+        if action == "edit" {
+            return ok(json!(plan));
+        }
+        match self.controller.auto_run_card(card, 3) {
+            Ok(outcome) => ok(json!(outcome)),
+            // The decision is already durable. If the controller cannot run
+            // it now, the operator can retry from Ready without reapproving.
+            Err(err) => ok(json!({"status":plan.state, "error":err})),
+        }
+    }
+
     fn handle_review(
         &self,
         method: &str,
@@ -3195,6 +3267,7 @@ impl Api {
         Ok(crate::sandbox::Sandbox {
             settings,
             state_dir: Some(self.controller.dir.clone()),
+            read_only: false,
         })
     }
 
@@ -3987,6 +4060,7 @@ fn parse_card_status(value: &str) -> crate::board::CardStatus {
         "triage" => CardStatus::Triage,
         "todo" => CardStatus::Todo,
         "running" => CardStatus::Running,
+        "plan_ready" => CardStatus::PlanReady,
         "paused" => CardStatus::Paused,
         "blocked" => CardStatus::Blocked,
         "review" => CardStatus::Review,
