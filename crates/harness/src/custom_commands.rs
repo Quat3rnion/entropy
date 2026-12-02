@@ -369,6 +369,7 @@ pub(crate) fn run_shell(
     session: Option<&str>,
     shell: &str,
     sink: &mut Option<&mut dyn FnMut(ChatEvent)>,
+    checkpoint: Option<crate::checkpoints::RunScope<'_>>,
 ) -> Result<String, String> {
     const TOOL: &str = "managed_shell";
     if !agent.tool_allow.is_empty() && !agent.tool_allow.iter().any(|name| name == TOOL) {
@@ -409,8 +410,8 @@ pub(crate) fn run_shell(
     if let CallAuthorization::Pending(id) = decision {
         return Err(format!("{TOOL} awaits operator approval ({id})"));
     }
-    registry
-        .call(
+    let execute = || {
+        registry.call(
             TOOL,
             &args,
             ctx,
@@ -418,6 +419,15 @@ pub(crate) fn run_shell(
                 policy: NetworkPolicy::Online,
             },
         )
+    };
+    let result = if let Some(scope) = checkpoint {
+        scope
+            .store
+            .capture_tool(scope, &ctx.root, 0, TOOL, execute)?
+    } else {
+        execute()
+    };
+    result
         .map(|result| result.output)
         .map_err(|err| err.to_string())
 }

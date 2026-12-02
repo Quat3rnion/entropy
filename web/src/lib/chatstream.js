@@ -102,6 +102,7 @@ export function finishTurn(turn, response, now = 0) {
   const thought = typeof r.thinking === 'string' ? r.thinking : '';
   if (thought.trim() && !turn.parts.some(p => p.kind === 'thinking')) turn.parts.unshift({kind: 'thinking', text: thought, startedAt: null, endedAt: null});
   if (r.context && typeof r.context === 'object') turn.context = r.context;
+  if (Number.isInteger(r.message_index)) turn.messageIndex = r.message_index;
   turn.done = true; endStream(turn);
   return turn;
 }

@@ -260,6 +260,26 @@ impl Builtin {
         )
     }
 
+    fn may_write_workspace(self, args: &Value) -> bool {
+        match self {
+            // Git status/diff and LSP can invoke repo-configured callbacks or commands
+            // inside the worker sandbox. MCP has no read-only guarantee here.
+            Self::Edit
+            | Self::Shell
+            | Self::Tests
+            | Self::Diagnostics
+            | Self::GitStatus
+            | Self::GitDiff
+            | Self::Mcp => true,
+            Self::SkillManage => matches!(
+                args["action"].as_str(),
+                Some("create" | "patch" | "delete" | "write_file" | "remove_file")
+            ),
+            Self::Ast => args["action"] == "rewrite" && args["apply"] == true,
+            _ => false,
+        }
+    }
+
     fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
         args.get(key)
             .and_then(Value::as_str)
@@ -2308,6 +2328,12 @@ impl ToolRegistry {
         let mut names: Vec<&str> = self.known.keys().map(String::as_str).collect();
         names.sort();
         names
+    }
+
+    pub(crate) fn may_write_workspace(&self, name: &str, args: &Value) -> bool {
+        self.known
+            .get(name)
+            .is_some_and(|tool| tool.may_write_workspace(args))
     }
 
     pub fn call(

@@ -18,8 +18,10 @@
   import InteractionCard from './InteractionCard.svelte';
   import ZenToggle from './ZenToggle.svelte';
   import ZenWork from './ZenWork.svelte';
+  import CheckpointRestore from './CheckpointRestore.svelte';
+  import {turnCheckpoints} from '../lib/checkpoints.js';
   import {zenParts, workStats, callStats} from '../lib/zen.js';
-  import {ui, projectLabel, goTo, submit, cards} from '../lib/store.svelte.js';
+  import {ui, projectLabel, goTo, submit, cards, need} from '../lib/store.svelte.js';
   import {readinessView, modelStep} from '../lib/catalog.js';
   import {api, post, enc, noteStatus} from '../lib/api.js';
   import {relTime, clock, sessionOptions, redactText, shortId, liveSession} from '../lib/format.js';
@@ -41,6 +43,9 @@
   // Streaming (M7.26): the turn being streamed, its AbortController, whether the list follows the stream, operator choices per thinking block and per approval.
   let streaming = $state(false), follow = $state(true), thinkOpen = $state({}), decisions = $state({}), rev = $state(0);
   let abortCtl = null;
+  let snapshots = $state([]), restore = $state(null), rewindNote = $state(''), rewindError = $state(''), checkpointError = $state('');
+  const canRestore = $derived(!need('POST', '/checkpoints/id/restore'));
+  const checkpoints = $derived(turnCheckpoints(snapshots));
   const key = $derived(`${ui.project}|${sid}`);
   const turns = $derived(ui.chat[key] ?? []);
   const catalogLine = $derived(skills ? `${commands ? `${commands.length} commands` : 'Type / to load commands'}, ${skills.length} skills${tools && !toolErr ? ` and ${tools.length} tools` : ''} from the controller.` : '');
@@ -77,6 +82,25 @@
     history = null; histErr = ''; if (!sid) return; const id = sid;
     try { const h = await api(`/sessions/${enc(id)}/transcript`); if (id === sid) { history = h; ui.chat[key] = []; } } catch (e) { if (id === sid) histErr = e.message; }
     await scroll();
+  }
+  async function loadCheckpoints() {
+    const id = sid;
+    try { const rows = await api(`/checkpoints?session=${enc(id)}`); if (id === sid) { snapshots = rows; checkpointError = ''; } }
+    catch (e) { if (id === sid) { snapshots = []; checkpointError = e.status === 404 ? 'This controller has no checkpoint endpoint.' : e.message; } }
+  }
+  async function rewind(verb) {
+    if (sending || streaming || !canRestore) return false;
+    if (!sid) { rewindError = 'Start a recorded session to use undo or redo.'; return false; }
+    const id = sid; sending = true; rewindError = ''; rewindNote = '';
+    try {
+      const report = await post(`/sessions/${enc(id)}/${verb}`, {}, 120000);
+      if (id === sid) {
+        rewindNote = `${verb === 'undo' ? 'Undone' : 'Redone'}.${report.kept.length ? ` Kept: ${report.kept.join(', ')}.` : ''}`;
+        await loadHistory(); await loadCheckpoints();
+      }
+      return true;
+    } catch (e) { rewindError = e.message; return false; }
+    finally { sending = false; }
   }
   async function loadCatalogs() {
     skills = null; skillErr = ''; tools = null; toolErr = ''; if (!ui.project) return; const p = ui.project;
@@ -115,6 +139,7 @@
   // M7.31: the inbox opens a chat session here.
   $effect(() => { const s = ui.chatOpenSession; if (s) untrack(() => { sid = s; ui.chatOpenSession = ''; }); });
   $effect(() => { sid; loadHistory(); });
+  $effect(() => { sid; restore = null; snapshots = []; rewindNote = ''; rewindError = ''; checkpointError = ''; if (sid && canRestore) loadCheckpoints(); });
   $effect(() => { sid; usage = null; loadUsage(); });
 
   async function scroll() { await tick(); if (listEl) listEl.scrollTop = listEl.scrollHeight; }
@@ -133,6 +158,7 @@
   // M7.32: att = {ids, records} of the files sent with the message (from the composer chips). Their IDs go out as attachment_ids, and the turn
   // keeps the records for the thumbnails under the message.
   async function send(input, att = null) {
+    if (input.trim() === '/undo' || input.trim() === '/redo') return rewind(input.trim().slice(1));
     // The records come from the composer's state; a plain copy, because the turn is stored with structuredClone.
     const ids = Array.isArray(att?.ids) ? [...att.ids] : [], recs = ids.length ? $state.snapshot(att.records ?? []) : [];
     if ((!input && !ids.length) || sending || streaming || !ui.project) return false;
@@ -146,7 +172,7 @@
     if (!res || res.status === 404 || res.status === 405 || !res.body) {
       try { const r = await post('/chat', body, 120000); store(k, finishTurn(withAtt(streamTurn(input, at, id)), r, now())); if (r?.context && k === key) ctx = r.context; if (sid) loadSessions(); return true; }
       catch (e) { refusal(k, at, input, e.message, recs); return false; }
-      finally { sending = false; await scroll(); loadUsage(); }
+      finally { sending = false; await scroll(); loadUsage(); if (sid && canRestore) loadCheckpoints(); if (sid && k === key && histRows.some(m => m.redoable)) loadHistory(); }
     }
     if (!res.ok) {
       noteStatus('/chat/stream', res.status);
@@ -176,7 +202,7 @@
     } catch (e) {
       if (ctl.signal.aborted) stopTurn(turn, now()); else applyEvent(turn, 'error', `The stream broke: ${e.message}. What arrived is kept.`, now());
     } finally {
-      if (frame) cancelAnimationFrame(frame); flush(); streaming = false; abortCtl = null; loadUsage(); if (sid) loadSessions();
+      if (frame) cancelAnimationFrame(frame); flush(); streaming = false; abortCtl = null; loadUsage(); if (sid) loadSessions(); if (sid && canRestore) loadCheckpoints(); if (sid && k === key && histRows.some(m => m.redoable)) loadHistory();
     }
   }
   function stop() { abortCtl?.abort(); }
@@ -209,6 +235,20 @@
   const cardTitle = id => cards().find(c => c.id === id)?.title ?? '';
   const tone = t => (t === 'bad' ? 'bad' : t === 'warn' ? 'warn' : t === 'ok' ? 'ok' : t === 'unknown' ? 'unknown' : 'info');
 </script>
+
+<style>
+  [data-reverted] > .msg { opacity: .65; }
+</style>
+
+{#snippet restoreButton(turn)}
+  {@const checkpoint = checkpoints.get(turn)}
+  {#if canRestore && checkpoint}
+    <button class="btn ghost small" type="button" disabled={sending || streaming} onclick={() => (restore = checkpoint)}>Restore to before this</button>
+  {/if}
+{/snippet}
+{#if restore}
+  <CheckpointRestore checkpoint={restore} onclose={() => (restore = null)} onrestored={loadHistory} />
+{/if}
 
 {#snippet picker()}
   <ChatPop label="Model and route" bind:open={modelOpen} btnLabel="Model: {targetLabel}. Change model or route" title={targetTitle} data-model-pop>
@@ -285,17 +325,24 @@
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <div class="chat-wrap">
     <ol class="chat" bind:this={listEl} aria-label="Conversation" tabindex="0" onscroll={onListScroll}>
+      {#if rewindError}<li class="chat-note"><p class="note bad" role="alert">{rewindError}</p></li>{/if}
+      {#if rewindNote}<li class="chat-note"><p class="note" role="status">{rewindNote}</p></li>{/if}
+      {#if sid && checkpointError}<li class="chat-note"><p class="hint" role="status">Could not load checkpoints: {checkpointError}</p></li>{/if}
       {#if sid && histErr}<li class="chat-note"><p class="note bad" role="alert">The transcript could not be read: {histErr}</p></li>{/if}
       {#if sid && history === null && !histErr}<li class="chat-note"><p class="hint">Loading the transcript...</p></li>{/if}
       {#if sid && history && !history.length && !turns.length}<li class="chat-note"><p class="hint">The transcript is empty.</p></li>{/if}
       {#if !sid && !turns.length}<li class="chat-note chat-empty"><p class="hint">No messages yet. Type a message, or start with <code>/help</code>. Without a recorded session, messages are kept only in this browser tab.</p>
         <Readiness variant="inline" compact why="Chat answers with a model. Until a usable provider is added, plain messages get an error; slash commands still work." /></li>{/if}
       {#each histRows as m, i (i)}
-        <li class="turn hist">
+        <li class="turn hist" data-reverted={m.reverted || undefined}>
+          {#if m.reverted && (m.role === 'user' || i === 0 || !histRows[i - 1]?.reverted)}
+            <div class="note slim cluster" data-reverted-bar>Reverted{#if canRestore && m.redoable}<button type="button" class="btn ghost small" disabled={sending || streaming} onclick={() => rewind('redo')}>Redo</button>{/if}</div>
+          {/if}
           <div class="msg" data-role={m.role} data-source="transcript">
             <div class="m-head"><span class="m-role" title={ui.zen && m.at ? clock(m.at) : undefined}>{m.role}</span>{#if m.at}{#if ui.zen}<time class="sr" datetime={m.at}>{clock(m.at)}</time>{:else}<time class="faint xs" datetime={m.at} title={clock(m.at)}>{relTime(m.at, ui.now)}</time>{/if}{/if}{#if m.echo}<span class="badge plain" data-echo title="The controller repeated the message: no model reply was generated">echo</span>{/if}</div>
-            <div class="m-body">{#if ui.zen && m.tools.length}<ZenWork stats={callStats(m.tools)} images={callImages(m.tools)}>{#each m.tools as c, k (k)}<ToolCallRow call={c} {cardTitle} />{/each}</ZenWork>{:else}{#each m.tools as c, k (k)}<ToolCallRow call={c} {cardTitle} />{/each}{/if}{#if m.role === 'user'}{#if m.text}<p class="pre-wrap">{redactText(m.text)}</p>{/if}{#if m.attachments?.length}<AttachmentList ids={m.attachments} />{/if}{:else if m.ref}<InteractionCard id={m.ref.id} />{:else if m.role === 'assistant'}<AnswerText text={m.text} label="assistant message" onaction={blockAction} />{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>
+            <div class="m-body">{#if ui.zen && m.tools.length}<ZenWork stats={callStats(m.tools)} images={callImages(m.tools)}>{#each m.tools as c, k (k)}<ToolCallRow call={c} {cardTitle} />{/each}</ZenWork>{:else}{#each m.tools as c, k (k)}<ToolCallRow call={c} {cardTitle} />{/each}{/if}{#if m.role === 'user'}{#if m.text}<p class="pre-wrap">{redactText(m.text)}</p>{/if}{#if m.attachments?.length}<AttachmentList ids={m.attachments} />{/if}{:else if m.ref}{#if m.reverted}<p class="hint">Interaction from a reverted turn.</p>{:else}<InteractionCard id={m.ref.id} />{/if}{:else if m.role === 'assistant'}<AnswerText text={m.text} label="assistant message" onaction={blockAction} disabled={m.reverted} />{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>
           </div>
+          {#if (m.role === 'assistant' || m.role === 'tool') && !m.reverted}{@render restoreButton(m.turn)}{/if}
         </li>
       {/each}
       {#each turns as t, ti (t.id)}
@@ -337,6 +384,7 @@
                   {:else if mi.state === 'echo'}<span class="badge plain" data-echo data-model-state="echo" title={mi.text}>echo</span>
                   {:else if (!t.streamError || t.done) && !ui.zen}<span class="badge wrap m-model" data-tone={mi.state === 'model' ? 'ok' : 'unknown'} data-model-state={mi.state} data-model title={mi.text}><span class="shape" aria-hidden="true"></span>{mi.state === 'model' ? 'model ' : mi.state === 'unknown' ? 'model ' : ''}{mi.label}</span>{/if}
                   {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>
+                {#if !t.streaming}{@render restoreButton(t.messageIndex)}{/if}
                 <div class="m-body">
                   {#if ui.zen}
                     {#each zenParts(t.parts, t.streaming) as g (g.key)}

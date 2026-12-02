@@ -349,6 +349,7 @@ pub struct RunOptions<'a> {
     /// ending the run, so an interactive model can correct its arguments.
     /// Workers keep the default (a tool error ends the run).
     pub tool_errors_to_model: bool,
+    pub checkpoint: Option<crate::checkpoints::RunScope<'a>>,
 }
 
 impl Default for RunOptions<'_> {
@@ -380,6 +381,7 @@ impl Default for RunOptions<'_> {
             system_extra: None,
             observer: None,
             tool_errors_to_model: false,
+            checkpoint: None,
         }
     }
 }
@@ -918,6 +920,13 @@ impl AgentLoop {
                             // parallel is safe.
                             let parallel = calls.len() > 1
                                 && calls.iter().all(|call| {
+                                    if options.checkpoint.is_some()
+                                        && self
+                                            .tools
+                                            .may_write_workspace(&call.name, &call.arguments)
+                                    {
+                                        return false;
+                                    }
                                     // Preserve permission checks and execution order for
                                     // operator tools and tools that consume their results.
                                     if matches!(
@@ -1251,14 +1260,27 @@ impl AgentLoop {
                                         revision: None,
                                     }
                                 } else {
-                                    let executed = match self.tools.call_in_run(
-                                        &call.name,
-                                        &call.arguments,
-                                        ctx,
-                                        &egress,
-                                        tool_run.as_ref(),
-                                        instructions.is_some().then_some(&mut paths),
-                                    ) {
+                                    let mut execute = || {
+                                        self.tools.call_in_run(
+                                            &call.name,
+                                            &call.arguments,
+                                            ctx,
+                                            &egress,
+                                            tool_run.as_ref(),
+                                            instructions.is_some().then_some(&mut paths),
+                                        )
+                                    };
+                                    let outcome = if let Some(scope) =
+                                        options.checkpoint.filter(|_| {
+                                            self.tools
+                                                .may_write_workspace(&call.name, &call.arguments)
+                                        }) {
+                                        scope.store.capture_tool(scope, &ctx.root, steps.len(), &call.name, execute)
+                                            .unwrap_or_else(|error| Err(crate::tools::ToolError::Workspace(format!("Could not capture pre-tool checkpoint: {error}"))))
+                                    } else {
+                                        execute()
+                                    };
+                                    let executed = match outcome {
                                         Ok(executed) => executed,
                                         Err(crate::tools::ToolError::InteractionPending(id)) => {
                                             if let Some(ledger) = options.effects {

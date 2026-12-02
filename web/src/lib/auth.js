@@ -18,6 +18,7 @@ function segments(path) {
 export function minimumRole(method, path) {
   const m = String(method ?? 'GET').toUpperCase(), s = segments(path), area = s[0] ?? '';
   if (area === 'auth') return ['password', 'settings', 'users'].includes(s[1]) ? 'owner' : 'viewer';
+  if (area === 'checkpoints') return 'operator';
   if (m === 'GET' || m === 'HEAD') return 'viewer';
   if (area === 'permissions' && s[1] === 'approvals') return 'operator';
   return ADMIN_AREAS.includes(area) ? 'admin' : 'operator';

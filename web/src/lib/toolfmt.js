@@ -317,28 +317,34 @@ export function runChoices(runs, sessions, current) {
  * message before it, with no tool call between, is marked echo.
  */
 export function chatHistory(entries) {
-  const out = []; let pending = [], pendingAt = null, lastUser = null;
+  const out = []; let pending = [], pendingAt = null, pendingFlags = {}, lastUser = null, turn;
   // M7.32: an "attachments" entry ({"ids": [...]}) right after a user entry becomes that message's attachments.
   for (const e of foldAttachments(entries)) {
     const role = String(e?.role ?? ''), text = String(e?.text ?? '');
-    if (role === 'tool') { if (!pending.length) pendingAt = e?.at ?? null; pending.push(parseToolEntry(text)); continue; }
+    if (role === 'user') turn = e?.index;
+    const flags = {...(turn !== undefined ? {turn} : {}), ...(e?.reverted ? {reverted: true, redoable: !!e.redoable} : {})};
+    if (role === 'tool') {
+      if (!pending.length) { pendingAt = e?.at ?? null; pendingFlags = flags; }
+      pending.push(parseToolEntry(text)); continue;
+    }
     if (role === 'assistant') {
       const echo = !pending.length && lastUser !== null && lastUser.trim() === text.trim() && !text.startsWith('/');
-      out.push({role, at: e?.at, text, tools: pending, echo}); pending = []; lastUser = null; continue;
+      out.push({role, at: e?.at, text, tools: pending, echo, ...flags}); pending = []; lastUser = null; continue;
     }
-    if (pending.length) { out.push({role: 'tool', at: pendingAt, text: '', tools: pending, echo: false}); pending = []; }
+    if (pending.length) { out.push({role: 'tool', at: pendingAt, text: '', tools: pending, echo: false, ...pendingFlags}); pending = []; }
     // M7.31: an interaction entry is JSON {id, kind, title}; the page reads the row by id for its payload and outcome.
     const ref = role === 'interaction' ? parseInteraction(text) : null;
-    out.push({role, at: e?.at, text, tools: [], echo: false, ...(ref ? {ref} : {}), ...(role === 'user' && e?.attachments?.length ? {attachments: e.attachments} : {})}); lastUser = role === 'user' ? text : null;
+    out.push({role, at: e?.at, text, tools: [], echo: false, ...flags, ...(ref ? {ref} : {}), ...(role === 'user' && e?.attachments?.length ? {attachments: e.attachments} : {})}); lastUser = role === 'user' ? text : null;
   }
-  if (pending.length) out.push({role: 'tool', at: pendingAt, text: '', tools: pending, echo: false});
+  if (pending.length) out.push({role: 'tool', at: pendingAt, text: '', tools: pending, echo: false, ...pendingFlags});
   return out;
 }
 
 /** Group transcript entries into rendered items: messages, and tool calls parsed with parseToolEntry. */
 export function transcriptItems(entries) {
   // M7.32: "attachments" entries fold into the user entry before them (attachments: [ids]); i is the index in the folded list.
-  return foldAttachments(entries).map((e, i) => (e?.role === 'tool' ? {i, at: e.at, role: 'tool', call: parseToolEntry(e.text)}
+  let step = 0;
+  return foldAttachments(entries).map((e, i) => (e?.role === 'tool' ? {i, at: e.at, role: 'tool', call: parseToolEntry(e.text), step: step++}
     : e?.role === 'interaction' && parseInteraction(e.text) ? {i, at: e.at, role: 'interaction', text: String(e.text ?? ''), ref: parseInteraction(e.text)}
     : {i, at: e?.at, role: String(e?.role ?? ''), text: String(e?.text ?? ''), ...(e?.role === 'user' && e?.attachments?.length ? {attachments: e.attachments} : {})}));
 }
