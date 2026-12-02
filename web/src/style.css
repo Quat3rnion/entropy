@@ -191,6 +191,13 @@ input[readonly] { background: var(--surface-2); border-style: dashed; color: var
 input:disabled, textarea:disabled, select:disabled { opacity: 0.6; cursor: not-allowed; }
 input[type='checkbox'], input[type='radio'] { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); flex: none; }
 .check { display: inline-flex; align-items: center; gap: var(--s-2); cursor: pointer; min-height: var(--ctl-sm); }
+/* A setting that depends on the one above it: indented to the parent checkbox's label text (16px box + gap). */
+.sub-setting { display: grid; gap: var(--s-1); margin-left: calc(16px + var(--s-2)); }
+.sub-setting > .range-row { margin-left: calc(16px + var(--s-2)); width: min(calc(100% - 16px - var(--s-2)), 22rem); }
+.range-row { display: inline-flex; align-items: center; gap: var(--s-2); min-height: var(--ctl-sm); width: min(100%, 22rem); font-size: var(--fs-sm); color: var(--text-2); }
+.range-row > input[type='range'] { flex: 1; width: auto; min-height: 0; padding: 0; border: 0; background: none; accent-color: var(--accent); }
+.range-row > input[type='range']:focus-visible { outline-offset: 2px; }
+.range-row > output { min-width: 4ch; text-align: right; color: var(--text); font-variant-numeric: tabular-nums; }
 .sel { display: inline-block; } .sel select { width: auto; min-width: 8em; max-width: 100%; }
 .search { flex: 1 1 220px; min-width: 0; display: block; }
 .form { display: grid; gap: var(--s-3); align-content: start; }

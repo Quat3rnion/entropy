@@ -23,6 +23,7 @@
   import {sessionOptions, usageStats, pct, num, shortId, relTime, level, THRESHOLDS, REDACTION_RULES, redactText} from '../lib/format.js';
 
   import {PUBLISH_POLICIES} from '../lib/review.js';
+  import {fireworkAudio} from '../lib/fireworkAudio.js';
   // Every group says whose setting it is. Skills, MCP servers and Plugins are pages of their own in the main navigation, not settings.
   const GROUPS = [
     ['Controller', 'Global', 'These settings belong to the controller and apply to every project.', [['health', 'Health'], ['security', 'Security'], ['auth', 'Access'], ['notifications', 'Notifications'], ['usage', 'Usage'], ['runtime', 'Runtime'], ['lsp', 'Language servers']]],
@@ -241,6 +242,15 @@
               <InfoNote topic="chat density">Comfy shows each message as a block with its own header. Compact shows one line per message, <code>HH:MM nick&gt; text</code>, like an IRC client, so about twice as many messages fit on the screen. It applies to the chat, card transcripts and the Sessions transcript, together with Zen.</InfoNote></div></fieldset>
           <div class="cluster" data-celebrate-setting><label class="check"><input type="checkbox" bind:checked={ui.celebrate}> Celebrate completed cards</label>
             <InfoNote topic="celebrating completed cards">When this browser sees a card move to done, a short fireworks show plays over the page and a note names the card. Cards that were already done when the board loaded never celebrate. With reduced motion turned on in the system, only the note shows.</InfoNote></div>
+          {#if ui.celebrate}
+            <div class="sub-setting" data-firework-sound-setting>
+              <div class="cluster"><label class="check"><input type="checkbox" bind:checked={ui.fireworkSounds} onchange={() => { if (ui.fireworkSounds) fireworkAudio().unlock(); }}> Firework sounds</label>
+                <InfoNote topic="firework sounds">The fireworks also play a launch whistle, a bang and a crackle, made in the browser. Off by default. The browser allows sound only after you click or press a key on the page. There is no sound with reduced motion, in a hidden tab, or when the fireworks are off.</InfoNote></div>
+              {#if ui.fireworkSounds}
+                <label class="range-row" data-firework-volume><span>Volume</span><input type="range" min="0" max="1" step="0.05" bind:value={ui.fireworkVolume} aria-valuetext="{Math.round(ui.fireworkVolume * 100)} percent"><output class="num">{Math.round(ui.fireworkVolume * 100)}%</output></label>
+              {/if}
+            </div>
+          {/if}
           <p class="hint">Saved in this browser.<InfoNote topic="display settings">Every theme uses the same geometry. The choices are saved in this browser.</InfoNote></p>
           <label class="field narrow"><span>Reviewer name</span><input bind:value={ui.reviewer} autocomplete="off" maxlength="120" data-reviewer></label>
           <p class="hint">A label kept in this browser.<InfoNote topic="the reviewer name" data-reviewer-hint>Used when you approve a plan or request changes in Knowledge, and shared with that view. It is kept only in this browser (local storage), not on the controller, and it is a label, not a sign-in.</InfoNote></p>

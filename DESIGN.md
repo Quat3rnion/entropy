@@ -576,6 +576,19 @@ default) turns it off; under `prefers-reduced-motion` only the toast shows. With
 `--info`/`--accent` siren wash at the top (two slow alternations, no flashing) and one burst in the outline of a fireman's helmet. The
 browser battery turns it off (`lib.cjs`); a test sets `celebrate: true` to turn it on.
 
+**Firework sounds (M7.39).** `lib/fireworkAudio.js` synthesises the sounds with the Web Audio API; there are no audio files. Each burst
+gets a launch whistle (a rising sine sweep with band-passed noise) that ends at the burst, the burst (a low-passed noise crack and a falling
+low thump), and a crackle tail (high-passed noise gated by short pops). Each voice goes through a `StereoPannerNode` set from the burst x
+(`x * 2 - 1`), a master gain (the volume, default 0.25) and a `DynamicsCompressor` limiter. `planShow` keeps at most 8 voices at once:
+bursts first, then whistles, then crackles. A Firehouse show starts with a two-tone siren chirp (0.7 s, centred). The nodes of a voice
+are disconnected when it ends; a hidden tab or turning the setting off ends every voice. Control Center → Display "Firework sounds"
+(`fireworkSounds`, off by default) shows only while Celebrate is on; its "Volume" slider (`fireworkVolume`, 0 to 1) shows only while
+sounds are on. Both are kept in `entropy.operator.v2`. Each dependent setting is a `.sub-setting`, indented one checkbox width (16px +
+`--s-2`), so it lines up with the label text of the setting it depends on; a range is a `.range-row` (label, slider, value), without the
+text-input box. The `AudioContext` is made or resumed only in a pointerdown or keydown handler (or the checkbox change) while sounds are
+allowed; a context that stays suspended plays nothing and reports no error. No sound when the setting is off, under reduced motion, in a
+hidden tab, or in the browser battery (`lib.cjs` sets `fireworkSounds` to false; a test sets `fireworkSounds: true`).
+
 **Form rows.**
 - A field: `<label class="field"><span>Name</span><input ...></label>`. A
   group: `<fieldset class="field"><legend>`. A checkbox: `.check`.

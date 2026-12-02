@@ -4,7 +4,7 @@ export const VIEWS = ['board', 'chat', 'queue', 'activity', 'projects', 'files',
 export const BOARD_MODES = ['kanban', 'list', 'graph'];
 
 export const DEFAULTS = {
-  project: '', view: 'board', boardMode: 'kanban', theme: 'dark', themeFollow: false, themeDark: 'entropy-night', themeLight: 'entropy-day', density: 'compact', grouped: true, zen: false, chatDensity: 'comfy', sessionsGrouped: true, celebrate: true,
+  project: '', view: 'board', boardMode: 'kanban', theme: 'dark', themeFollow: false, themeDark: 'entropy-night', themeLight: 'entropy-day', density: 'compact', grouped: true, zen: false, chatDensity: 'comfy', sessionsGrouped: true, celebrate: true, fireworkSounds: false, fireworkVolume: 0.25,
   recents: [], pinned: [], archived: [], archivedProjects: [], filters: {status: [], owner: 'all', priority: 'all', search: '', showArchived: false}
 };
 
@@ -33,6 +33,9 @@ export function sanitize(raw) {
     sessionsGrouped: r.sessionsGrouped !== false,
     // M7.38: fireworks when this browser sees a card move to done (on by default; reduced motion shows only the toast).
     celebrate: r.celebrate !== false,
+    // M7.39: firework sounds (off by default) and their volume, the master gain from 0 to 1.
+    fireworkSounds: r.fireworkSounds === true,
+    fireworkVolume: typeof r.fireworkVolume === 'number' && Number.isFinite(r.fireworkVolume) ? Math.min(1, Math.max(0, r.fireworkVolume)) : DEFAULTS.fireworkVolume,
     pinned: idList(r.pinned), archived: idList(r.archived), archivedProjects: idList(r.archivedProjects),
     recents: Array.isArray(r.recents)
       ? r.recents.filter(x => x && typeof x.id === 'string' && x.id).slice(0, 12).map(x => ({id: x.id, name: str(x.name, '')}))
