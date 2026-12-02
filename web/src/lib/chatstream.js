@@ -35,7 +35,7 @@ export function sseParser(onEvent) {
 /** A new turn that is waiting for its stream. */
 export function streamTurn(input, at, id) {
   return {id, at, input, parts: [], streaming: true, stopped: false, streamError: '', done: false,
-    text: '', tools: [], actions: [], commands: [], skills: [], toolCalls: [], model: null, modelError: null, echo: false};
+    text: '', tools: [], actions: [], commands: [], skills: [], toolCalls: [], model: null, modelError: null, echo: false, context: null};
 }
 
 const closeThinking = (turn, now) => { const p = turn.parts.at(-1); if (p?.kind === 'thinking' && p.endedAt === null) p.endedAt = now; };
@@ -64,6 +64,9 @@ export function applyEvent(turn, name, data, now = 0) {
   } else if (name === 'approval') {
     closeThinking(turn, now); const d = data ?? {};
     parts.push({kind: 'approval', id: str(d.id), name: str(d.name) || 'tool', requestId: str(d.request_id), args: d.arguments ?? {}, decision: '', error: '', orphan: false});
+  } else if (name === 'context') {
+    // M7.27: one per model request; the latest is current. The meter reads it; nothing is added to the parts.
+    if (data && typeof data === 'object') turn.context = {...(turn.context ?? {}), ...data, live: true};
   } else if (name === 'done') {
     finishTurn(turn, data, now);
   } else if (name === 'error') {
@@ -91,6 +94,7 @@ export function finishTurn(turn, response, now = 0) {
   if (!m.modelError && m.text.trim()) turn.parts.push({kind: 'text', text: m.text});
   const thought = typeof r.thinking === 'string' ? r.thinking : '';
   if (thought.trim() && !turn.parts.some(p => p.kind === 'thinking')) turn.parts.unshift({kind: 'thinking', text: thought, startedAt: null, endedAt: null});
+  if (r.context && typeof r.context === 'object') turn.context = r.context;
   turn.done = true; endStream(turn);
   return turn;
 }

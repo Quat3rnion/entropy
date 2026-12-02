@@ -15,7 +15,18 @@ const panel = t => t.page.locator('#cc-panel');
 const at = new Date().toISOString();
 const uniq = p => `${p} ${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
 // A combo near the bottom of the page is scrolled into view first and given a moment, because a scroll event that arrives after the list opened closes it by design.
-const openCombo = async (t, name) => { const c = t.combo(name); await c.scrollIntoViewIfNeeded(); await t.page.waitForTimeout(200); await c.click(); await t.page.locator('ul[role=listbox]').waitFor(); await t.page.waitForTimeout(100); return c; };
+// M7.27: the chat's session and model selects sit in compact popover panels (ChatPop). Open the panel that holds a hidden combo first.
+const reveal = async (t, name) => {
+  const c = t.combo(name); if (await c.isVisible().catch(() => false)) return c;
+  const id = await t.page.evaluate(n => { for (const l of document.querySelectorAll('[data-chat-pop] label')) if (l.textContent.trim() === n) return l.closest('[data-chat-pop]').id; return ''; }, name);
+  if (id) { await t.page.locator(`[aria-controls="${id}"]`).click(); await c.waitFor(); }
+  return c;
+};
+// The session popover holds Start recorded session (M7.27).
+const sessionPop = async t => { if (await t.page.locator('[data-session-pop]').isHidden()) await t.page.getByRole('button', {name: /^Session: /}).click(); await t.page.locator('[data-session-pop]').waitFor(); };
+const modelPop = async t => { if (await t.page.locator('[data-model-pop]').isHidden()) await t.page.getByRole('button', {name: /^Model: /}).click(); await t.page.locator('[data-model-pop]').waitFor(); };
+const startRecorded = async t => { await sessionPop(t); await t.page.getByRole('button', {name: 'Start recorded session'}).click(); };
+const openCombo = async (t, name) => { const c = await reveal(t, name); await c.scrollIntoViewIfNeeded(); await t.page.waitForTimeout(200); await c.click(); await t.page.locator('ul[role=listbox]').waitFor(); await t.page.waitForTimeout(100); return c; };
 const pick = async (t, combo, text) => { await openCombo(t, combo); await t.page.locator('ul[role=listbox]').getByRole('option', {name: text}).first().click(); await t.page.waitForTimeout(250); };
 
 // ================= fakes =================
@@ -348,7 +359,7 @@ const SUITE = suite('orchestrator', [
   }},
   {name: 'chat: Start recorded session creates an orchestrator session through the sessions endpoint and selects it (fake)', needs: ['project'], allowResourceErrors: true, fn: async t => {
     const st = fakeChat(t, {sessions: []}); let made = null; await t.page.route(/\/api\/sessions$/, async r => { if (r.request().method() !== 'POST') return r.fallback(); made = JSON.parse(r.request().postData()); st.sessions = [SESS('ses-new-1', 'Operator chat')]; return json(r, SESS('ses-new-1', 'Operator chat'), 201); });
-    await chatOpen(t); await t.page.getByRole('button', {name: 'Start recorded session'}).click(); await t.page.waitForTimeout(400); assert.deepEqual(made, {agent: 'orchestrator', project: t.data.projectId, goal: 'Operator chat'});
+    await chatOpen(t); await startRecorded(t); await t.page.waitForTimeout(400); assert.deepEqual(made, {agent: 'orchestrator', project: t.data.projectId, goal: 'Operator chat'});
   }},
   {name: 'chat: switching project clears the conversation and the selected session', needs: ['project'], allowResourceErrors: true, fn: async t => {
     fakeChat(t); await t.page.route('**/api/projects', r => r.request().method() === 'GET' ? json(r, [...t.data.projects, {id: 'prj-zzzzzzzz-9999-4999-8999-zzzzzzzzzzzz', name: 'Other project', created_at: at, directory: null, git_url: null, default_branch: null}]) : r.continue());
@@ -360,7 +371,7 @@ const SUITE = suite('orchestrator', [
     const m = await t.page.evaluate(() => { const c = document.querySelector('.chat'), r = c.getBoundingClientRect(); return {w: c.scrollWidth - c.clientWidth, right: r.right}; }); assert.ok(m.w <= 1 && m.right <= 361, JSON.stringify(m)); await t.shot('ch-mobile-wide.png');
   }},
   {name: 'WRITE chat on the real controller: a recorded session records the turn; /goal, /help, an unknown command, a skill and a tool run are answered by the controller and shown', writes: true, needs: ['m79', 'project'], allowResourceErrors: true, fn: async t => {
-    await chatOpen(t); await t.page.getByRole('button', {name: 'Start recorded session'}).click(); await t.page.waitForTimeout(800); assert.equal(await t.combo('Record in session').inputValue(), 'Operator chat', 'the new session was not selected');
+    await chatOpen(t); await startRecorded(t); await t.page.waitForTimeout(800); await reveal(t, 'Record in session'); assert.equal(await t.combo('Record in session').inputValue(), 'Operator chat', 'the new session was not selected');
     // M7.12: a plain message goes to a model. The scratch controller has no provider and no route, so the controller answers with an error and no reply; nothing is an echo any more.
     await send(t, 'hello controller'); await conv(t).locator('[data-model-failed]').waitFor(); assert.match(await conv(t).locator('[data-chat-model-error]').innerText(), /No usable model is configured for chat/); assert.equal(await conv(t).locator('.msg[data-role=assistant]').count(), 0); assert.equal(await conv(t).locator('[data-echo]').count(), 0);
     await send(t, '/goal ship the release'); await conv(t).locator('[data-action=set_goal]').waitFor(); await send(t, '/help'); await conv(t).locator('.msg[data-role=assistant]').nth(1).waitFor(); assert.match(await conv(t).locator('.msg[data-role=assistant]').nth(1).innerText(), /\/goal[\s\S]*\/help/); assert.equal(await conv(t).locator('.msg[data-role=assistant] [data-model-state=control]').count(), 2);
@@ -431,5 +442,5 @@ const SUITE = suite('orchestrator', [
     assert.equal((await call('GET', '/agents/definitions/global')).body.some(a => a.name === name), false);
   }}
 ]);
-SUITE.helpers = {fakeAgents, fakeProviders, PV, PRESETS, defOrch, BLOB, fakeChat, fakePerm, SESS, SK, TOOLS, composer, conv, chatOpen, send, sugg, openCombo, pick, noOverflow, cc, panel, call, HELP};
+SUITE.helpers = {reveal, modelPop, sessionPop, startRecorded, fakeAgents, fakeProviders, PV, PRESETS, defOrch, BLOB, fakeChat, fakePerm, SESS, SK, TOOLS, composer, conv, chatOpen, send, sugg, openCombo, pick, noOverflow, cc, panel, call, HELP};
 module.exports = SUITE;

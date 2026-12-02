@@ -11,10 +11,11 @@
   import {api, post, del, enc} from '../lib/api.js';
   import {humanSize, relTime, outputSpeed, cardOptions, filterOptions, redactText, shortId} from '../lib/format.js';
   import {tokenAt, suggest, applySuggestion} from '../lib/orchestrator.js';
+  import {activeSkills, dropSkill} from '../lib/context.js';
   import {MAX_LABEL, fileProblem, officeKind, imageFileName, isImage, tokenFor, chipsInText, removeToken, insertToken, serializeInput, isSendKey, pickerStep, pickerAccept, pushHistory, historyKey, recall, joinAbs, isAbs, cardRef} from '../lib/attachments.js';
 
   let {text = $bindable(''), sid = '', project = '', commands = null, skills = null, tools = null, sending = false, usage = null, usageErr = '', usageScope = 'all',
-    onsend, onslash, onstart, cmdErr = '', cmdLoading = false, skillErr = '', toolErr = '', catalogLine = '', streaming = false, onstop} = $props();
+    onsend, onslash, onstart, cmdErr = '', cmdLoading = false, skillErr = '', toolErr = '', catalogLine = '', streaming = false, onstop, picker, meter} = $props();
 
   let caret = $state(0), dismissed = $state(false), active = $state(0), area = $state(), fileInput = $state();
   let chips = $state([]), undo = $state(null), records = $state(null), recErr = $state(''), uploading = $state([]), uploadErr = $state(''), dragOver = $state(false);
@@ -27,6 +28,9 @@
   const items = $derived(suggest(token, commands ?? [], skills ?? [], 8, tools ?? []));
   const open = $derived(items.length > 0);
   const live = $derived(chipsInText(text, chips));
+  // M7.27: only the skills this message names ($name) show as chips; removing one removes its tokens from the text.
+  const usedSkills = $derived(activeSkills(text, skills ?? []));
+  function removeSkill(n) { const next = dropSkill(text, n); put(next, Math.min(area?.selectionStart ?? next.length, next.length)); }
   const sp = $derived(outputSpeed(usage));
   const dir = $derived(projectRows().rows.find(r => r.id === project)?.directory ?? '');
 
@@ -166,7 +170,8 @@
   {/if}
   {#if uploading.length}<p class="hint xs" role="status" data-uploading>Uploading {uploading.map(u => u.name).join(', ')}...</p>{/if}
 
-  <div class="composer-box">
+  <!-- M7.27: one bordered surface: the text, then a toolbar inside it. Left: model and route picker, attach, active skill chips. Right: context meter, Send or Stop. -->
+  <div class="composer-box" data-composer-surface>
     {#if open}
       <ul class="suggest" id="sug-{uid}" role="listbox" aria-label={token?.kind === 'command' ? 'Slash commands' : token?.kind === 'tool' ? 'Tools' : 'Skills'}>
         {#each items as it, i (it.name)}
@@ -181,33 +186,42 @@
         aria-activedescendant={open ? `sug-${uid}-${active}` : undefined} aria-haspopup="listbox" spellcheck="false"
         placeholder="Message the orchestrator. / commands, $ skills, @ tools, + attach" oninput={oninput} onkeydown={keydown} onkeyup={sync} onclick={sync} onselect={sync} onpaste={paste}></textarea></label>
     {#if dragOver}<div class="drop-hint" aria-hidden="true">Drop files to attach</div>{/if}
-  </div>
 
-  <div class="c-bar">
-    <div class="plus-wrap">
-      <button type="button" class="btn small" bind:this={plus} aria-haspopup="menu" aria-expanded={menu} aria-label="Attach or reference" onclick={() => (menu ? closeMenu() : openMenu())}>+</button>
-      {#if menu}
-        <!-- svelte-ignore a11y_interactive_supports_focus -->
-        <div class="plus-menu" role="menu" aria-label="Attach or reference" bind:this={menuEl} onkeydown={menuKey}>
-          <button type="button" role="menuitem" aria-disabled={!sid} tabindex="-1" onclick={() => (sid ? pickFile() : null)}>Attach a local file...<span class="faint xs">up to {MAX_LABEL}</span></button>
-          <button type="button" role="menuitem" aria-disabled={!dir} tabindex="-1" onclick={() => (dir ? openRef('file') : null)}>Reference a project file...<span class="faint xs">{dir ? 'inserts its absolute path' : 'the project has no directory'}</span></button>
-          <button type="button" role="menuitem" aria-disabled={!cardChoices().length} tabindex="-1" onclick={() => (cardChoices().length ? openRef('card') : null)}>Reference a card...<span class="faint xs">{cardChoices().length ? 'inserts its title and short id' : 'the project has no cards'}</span></button>
-          {#if !sid}<p class="pm-note xs">Files are stored per recorded session. <button type="button" class="link xs" role="menuitem" tabindex="-1" onclick={() => { closeMenu(false); onstart?.(); }}>Start a recorded session</button></p>{/if}
+    <div class="c-bar" data-composer-toolbar>
+      <div class="c-bar-l">
+        {@render picker?.()}
+        <div class="plus-wrap">
+          <button type="button" class="btn small" bind:this={plus} aria-haspopup="menu" aria-expanded={menu} aria-label="Attach or reference" onclick={() => (menu ? closeMenu() : openMenu())}>+</button>
+          {#if menu}
+            <!-- svelte-ignore a11y_interactive_supports_focus -->
+            <div class="plus-menu" role="menu" aria-label="Attach or reference" bind:this={menuEl} onkeydown={menuKey}>
+              <button type="button" role="menuitem" aria-disabled={!sid} tabindex="-1" onclick={() => (sid ? pickFile() : null)}>Attach a local file...<span class="faint xs">up to {MAX_LABEL}; its content may be sent to the providers you configured</span></button>
+              <button type="button" role="menuitem" aria-disabled={!dir} tabindex="-1" onclick={() => (dir ? openRef('file') : null)}>Reference a project file...<span class="faint xs">{dir ? 'inserts its absolute path' : 'the project has no directory'}</span></button>
+              <button type="button" role="menuitem" aria-disabled={!cardChoices().length} tabindex="-1" onclick={() => (cardChoices().length ? openRef('card') : null)}>Reference a card...<span class="faint xs">{cardChoices().length ? 'inserts its title and short id' : 'the project has no cards'}</span></button>
+              {#if !sid}<p class="pm-note xs">Files are stored per recorded session. <button type="button" class="link xs" role="menuitem" tabindex="-1" onclick={() => { closeMenu(false); onstart?.(); }}>Start a recorded session</button></p>{/if}
+            </div>
+          {/if}
+          <input type="file" multiple hidden bind:this={fileInput} onchange={picked} aria-label="Choose files to attach" data-file-input>
         </div>
-      {/if}
-      <input type="file" multiple hidden bind:this={fileInput} onchange={picked} aria-label="Choose files to attach" data-file-input>
+        {#if usedSkills.length}
+          <ul class="skill-chips plain" aria-label="Skills in this message">
+            {#each usedSkills as n (n)}<li class="skill-chip" data-active-skill={n}><span class="truncate">${n}</span><button type="button" class="sk-x" onclick={() => removeSkill(n)} aria-label="Remove skill {n} from the message">x</button></li>{/each}
+          </ul>
+        {/if}
+      </div>
+      <div class="c-bar-r">
+        {@render meter?.()}
+        <span class="c-keys"><InfoNote topic="the composer" data-limit>Enter sends. Shift+Enter adds a line. Up and Down recall earlier messages. Files up to {MAX_LABEL}. Attached file content may be sent to the providers you configured. Drop files here, paste an image, or use +.{#if catalogLine}{' '}<span data-catalog>{catalogLine}</span> Only a trusted, enabled skill that a message names with <code>$name</code> adds its instructions to the model request (up to 6000 characters).{/if}</InfoNote></span>
+        <!-- While an answer streams, Stop replaces Send (M7.26). Focus stays in the text area, so the next message can be written meanwhile. -->
+        {#if streaming}<button type="button" class="btn small danger" data-stop onclick={() => { onstop?.(); area?.focus(); }}>Stop</button>
+        {:else}<button class="btn primary small" disabled={sending || !text.trim()}>{sending ? 'Sending...' : 'Send'}</button>{/if}
+      </div>
     </div>
-    <!-- While an answer streams, Stop replaces Send (M7.26). Focus stays in the text area, so the next message can be written meanwhile. -->
-    {#if streaming}<button type="button" class="btn small danger" data-stop onclick={() => { onstop?.(); area?.focus(); }}>Stop</button>
-    {:else}<button class="btn primary small" disabled={sending || !text.trim()}>{sending ? 'Sending...' : 'Send'}</button>{/if}
-    <span class="c-keys"><InfoNote topic="composer keys">Enter sends. Shift+Enter adds a line. Up and Down recall earlier messages.</InfoNote></span>
   </div>
-  <p class="hint xs c-limit" data-limit>Files up to {MAX_LABEL}. Attached file content may be sent to the providers you configured. Drop files here, paste an image, or use +.</p>
   {#if uploadErr}<p class="note bad" role="alert" data-upload-error>{uploadErr}</p>{/if}
   {#if cmdErr}<p class="hint err">Slash commands could not be loaded, so they are not suggested: {cmdErr}</p>{:else if cmdLoading}<p class="hint xs" role="status">Loading slash commands from the controller...</p>{/if}
   {#if skillErr}<p class="hint err">Skills could not be loaded, so only the built-in skill is suggested: {skillErr}</p>{/if}
   {#if toolErr}<p class="hint err">Tools could not be loaded, so they are not suggested: {toolErr}</p>{/if}
-  {#if catalogLine}<p class="hint xs c-cat" data-catalog>{catalogLine}<InfoNote topic="skills in chat">Chat recognises every skill of this project, and the user-scope skills that are trusted and enabled. Only a trusted, enabled skill that a message names with <code>$name</code> adds its instructions to the model request (up to 6000 characters). An untrusted skill is recognised, but its instructions are not sent.</InfoNote></p>{/if}
 
   {#if sid}
     <details class="up-list">

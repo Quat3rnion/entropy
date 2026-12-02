@@ -2,6 +2,7 @@ import {api, post, del, readAll, enc} from './api.js';
 import * as prefs from './prefs.js';
 import {shortId, makeReceipt, pushReceipt, toggleIn, applyCard} from './format.js';
 import {readinessTarget} from './catalog.js';
+import {cardContexts} from './context.js';
 
 const storage = typeof localStorage !== 'undefined' ? localStorage : null;
 const initial = prefs.load(storage);
@@ -26,7 +27,7 @@ export const ui = $state({
   sections: null, sectionsError: '', moving: {}, chat: {}, chatHistory: [], chatModel: {},
   cardList: null, cardsError: '', forgeLinks: null, forgeLinksError: '', agents: null, agentsGlobal: null, agentsError: '',
   health: null, usage: null, usageError: '', runs: null, now: Date.now(),
-  stalled: null, stalledError: '', stalledAbsent: false,
+  stalled: null, stalledError: '', stalledAbsent: false, cardCtx: null, cardCtxError: '',
   receipts: [], lastTick: null, readiness: null, readinessError: '', readyDismissed: readDismissed(), createOpen: false,
   busy: false, notice: '', failure: ''
 });
@@ -88,7 +89,7 @@ export async function refreshBoard() {
   const next = await readAll({board: `/board?project=${enc(project)}`, settings: `/projects/${enc(project)}/settings`});
   if (token !== boardToken || project !== ui.project) return;
   ui.board = next.board; ui.settings = next.settings; ui.boardErrors = next.errors; ui.loadedAt = Date.now();
-  refreshMeta(project); refreshCardList(); refreshSections(); refreshForgeLinks(); refreshStalled();
+  refreshMeta(project); refreshCardList(); refreshSections(); refreshForgeLinks(); refreshStalled(); refreshCardContext();
 }
 
 // Stalled running cards (M7.25): the controller decides what is stalled (no heartbeat for 10 minutes by default). An older controller
@@ -104,6 +105,17 @@ export async function refreshStalled() {
     ui.stalled = null; ui.stalledAbsent = /\(404\)$/.test(e.message); ui.stalledError = ui.stalledAbsent ? '' : e.message;
   }
 }
+
+// Context occupancy of the project's cards (M7.27): one read per board refresh, never one per card. Cards never measured are absent.
+export async function refreshCardContext() {
+  const project = ui.project;
+  if (!project) { ui.cardCtx = null; ui.cardCtxError = ''; return; }
+  try {
+    const r = await api(`/projects/${enc(project)}/context`);
+    if (project === ui.project) { ui.cardCtx = cardContexts(r); ui.cardCtxError = ''; }
+  } catch (e) { if (project === ui.project) ui.cardCtxError = e.message; }
+}
+export const cardContextOf = id => ui.cardCtx?.[id] ?? null;
 
 export async function refreshCardList() {
   const project = ui.project;
@@ -186,7 +198,7 @@ export function openProject(id, name = '') {
   const changed = id !== ui.project;
   ui.project = id; ui.recents = prefs.remember(ui.recents, id, name);
   if (changed) {
-    boardToken++; ui.board = null; ui.settings = null; ui.meta = {}; ui.boardErrors = []; ui.cardList = null; ui.cardsError = ''; ui.forgeLinks = null; ui.forgeLinksError = ''; ui.sections = null; ui.sectionsError = ''; ui.stalled = null; ui.stalledError = ''; ui.stalledAbsent = false;
+    boardToken++; ui.board = null; ui.settings = null; ui.meta = {}; ui.boardErrors = []; ui.cardList = null; ui.cardsError = ''; ui.forgeLinks = null; ui.forgeLinksError = ''; ui.sections = null; ui.sectionsError = ''; ui.stalled = null; ui.stalledError = ''; ui.stalledAbsent = false; ui.cardCtx = null; ui.cardCtxError = '';
     selectCard(''); ui.sessions = null; ui.session = '';
     refreshSessions();
     ui.notice = ui.failure = '';

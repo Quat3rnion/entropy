@@ -74,7 +74,7 @@ module.exports = suite('m722', [
   // ---------- 2. chat route switcher ----------
   {name: 'm722 chat: the route switcher shows the orchestrator route with read-only fallbacks; switching POSTs the route with key, scope and fallbacks kept, then confirms with the read-back', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     provs(t, [P1, P2]); const st = fakeRoutes(t, [{key: 'orchestrator', project_id: null, primary: {provider_id: P1.id, model: 'big-1'}, fallbacks: [{provider_id: P2.id, model: 'tiny-3'}]}]);
-    await H.chatOpen(t); const box = t.page.locator('[data-chat-route]'); await box.locator('[data-chat-route-current]').waitFor();
+    await H.chatOpen(t); await H.modelPop(t); const box = t.page.locator('[data-chat-route]'); await box.locator('[data-chat-route-current]').waitFor();
     assert.equal(await box.locator('[data-chat-route-current]').innerText(), 'Main / big-1'); assert.match(await box.locator('[data-chat-route-fallbacks]').innerText(), /Spare \/ tiny-3/);
     assert.match(await box.locator('[data-chat-route-note]').innerText(), /next message uses the new model/); assert.ok(await box.locator('[data-chat-route-save]').isDisabled(), 'Switch is enabled with no change');
     const name = 'Model of the chat route orchestrator'; await H.openCombo(t, name); assert.deepEqual(await options(t), ['Main / big-1', 'Main / small-2', 'Spare / tiny-3']);
@@ -85,7 +85,7 @@ module.exports = suite('m722', [
     await noOverflow(t); await box.scrollIntoViewIfNeeded(); await t.shot(`m722-chat-route-${t.vpName}.png`);
   }},
   {name: 'm722 chat: with no route the switcher creates the global orchestrator route; a refused save and a read-back mismatch are inline alerts', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    provs(t, [P1]); let st = fakeRoutes(t, []); await H.chatOpen(t); const box = t.page.locator('[data-chat-route]'); await box.locator('[data-chat-route-note]').waitFor({state: 'attached'});
+    provs(t, [P1]); let st = fakeRoutes(t, []); await H.chatOpen(t); await H.modelPop(t); const box = t.page.locator('[data-chat-route]'); await box.locator('[data-chat-route-note]').waitFor({state: 'attached'});
     assert.match(await box.locator('[data-chat-route-note]').innerText(), /No chat route yet/); await H.pick(t, 'Model of the chat route orchestrator', /Main \/ big-1/);
     await box.getByRole('button', {name: 'Create route'}).click(); await box.locator('[data-chat-route-done]').waitFor(); assert.deepEqual(st.calls.at(-1).body, {key: 'orchestrator', project_id: null, primary: {provider_id: P1.id, model: 'big-1'}, fallbacks: []});
     await t.page.unroute(/\/api\/model-routes(\/[^/?]+)?(\?.*)?$/); st = fakeRoutes(t, [{key: 'orchestrator', project_id: null, primary: {provider_id: P1.id, model: 'big-1'}, fallbacks: []}], {postError: 'key, provider and model are required'});
@@ -150,7 +150,7 @@ module.exports = suite('m722', [
     assert.equal(await q.locator('[data-queue-error]').count(), 0, 'the live queue read failed'); await noOverflow(t); await q.scrollIntoViewIfNeeded(); await t.shot(`m722-live-queue-${t.vpName}.png`);
     await H.cc(t, 'Agents'); const c = t.combo('Orchestrator model'); await c.waitFor(); await t.page.waitForFunction(() => !document.querySelector('[data-agent-model] input[role=combobox]')?.disabled || document.querySelector('[data-agent-model-empty]'), null, {timeout: 8000});
     await noOverflow(t); await c.scrollIntoViewIfNeeded(); await t.shot(`m722-live-agents-${t.vpName}.png`);
-    await H.chatOpen(t); const box = t.page.locator('[data-chat-route]'); await box.locator('[data-chat-route-state], [data-chat-route-absent], [data-chat-route-error]').first().waitFor();
+    await H.chatOpen(t); await H.modelPop(t); const box = t.page.locator('[data-chat-route]'); await box.locator('[data-chat-route-state], [data-chat-route-absent], [data-chat-route-error]').first().waitFor();
     assert.equal(await box.locator('[data-chat-route-error]').count(), 0); await noOverflow(t); await t.shot(`m722-live-chat-${t.vpName}.png`);
   }}
 ]);

@@ -104,7 +104,7 @@ module.exports = suite('capabilities', [
   // ================= Chat @ list =================
   {name: 'chat: the capability tools come from GET /api/tools records like every other tool and appear in the @ list; nothing is added that the controller did not send', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, fn: async t => {
     const tools = [{name: 'read', description: 'Read a file', input_schema: {}}, {name: 'provider_web_search', description: 'Search', input_schema: {}}, {name: 'provider_image_generate', description: 'Generate', input_schema: {}}, {name: 'provider_image_edit', description: 'Edit', input_schema: {}}];
-    H.fakeChat(t, {tools}); await H.chatOpen(t); assert.equal(await t.page.locator('[data-context=tools]').innerText(), '4 tools'); await H.composer(t).fill('@provider'); const list = H.sugg(t, 'Tools'); await list.waitFor();
+    H.fakeChat(t, {tools}); await H.chatOpen(t); await t.page.locator('[data-catalog]').waitFor({state: 'attached'}); assert.match(await t.page.locator('[data-catalog]').textContent(), / 4 tools/); await H.composer(t).fill('@provider'); const list = H.sugg(t, 'Tools'); await list.waitFor();
     assert.deepEqual(await list.getByRole('option').evaluateAll(es => es.map(e => e.querySelector('b').textContent)), ['@provider_image_edit', '@provider_image_generate', '@provider_web_search']); await t.shot('cap-chat-tools.png');
   }},
   {name: 'live read-only: the real tool list contains the three capability tools, and the Chat @ list shows exactly what the controller sends', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, fn: async t => {

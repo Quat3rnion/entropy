@@ -376,9 +376,26 @@ sanitises with DOMPurify (no script, no `javascript:` links) and redacts
 secrets first. Every remote or agent-written text goes through it, or through
 `redactText` when shown as plain text.
 
-**Composer.** `ChatComposer.svelte` (`.composer`, sticky above the footer,
-`.speed-float`, `.att-chips`, `.plus-menu`, `.suggest`). Reuse the component;
-do not copy its CSS.
+**Composer.** `ChatComposer.svelte` (`.composer`, `.composer-box` with the toolbar inside,
+`.speed-float`, `.att-chips`, `.skill-chips`, `.plus-menu`, `.suggest`). The page passes the `picker` and `meter`
+snippets for the toolbar. Reuse the component; do not copy its CSS.
+
+**Chat layout (M7.27).** Transcript first. The console panel is as tall as the viewport allows: one header row (`.c-head`: title,
+project, the session switcher, a run-state badge), the transcript (`.chat`, takes the rest), and the composer. Nothing sits between
+the header and the transcript: no form fields, no strips. The composer is one bordered surface (`.composer-box[data-composer-surface]`)
+with the text and a toolbar inside it (`.c-bar[data-composer-toolbar]`): left, the model and route picker, `+` and the chips of skills
+the message names; right, the context meter, the composer note and Send or Stop. Selects that do not change per message live in a
+`ChatPop.svelte` panel: a compact button (`.cpop-btn`) that opens a `role=dialog` panel, moves focus into it, and closes on Escape
+(focus returns), a press outside or Tab out. The panel stays in the DOM while closed (`hidden`). Do not list every tool or skill as a
+chip; counts go in the composer note.
+
+**Context meter (M7.27).** `ContextMeter.svelte` shows the latest context snapshot from the controller (`lib/context.js` formats it):
+a 16px ring and `4.2k / 262k · 2%`. Tone: neutral below 75% of the window, `warn` at 75% or more, `bad` at 90% or more; `~` when the
+count is estimated. An unknown window shows `4.2k tokens` with a dashed empty ring and no `role=meter`; no snapshot renders nothing,
+or `not measured` with `empty="text"` where a value slot is expected. Never show 0 for unknown. The full meter is an `InfoNote` trigger
+(`trigger` snippet) whose popup lists model, tokens, window, percent, compactions and the time. `compact` is text only (ring and
+percent, or tokens), for places inside another button such as a kanban tile. Read card snapshots once per board load
+(`GET /api/projects/:id/context`, `ui.cardCtx`), never one request per card.
 
 **Chat messages (M7.26).** A message is a block: a header row (`.m-head`: role, time, model chip, command and skill badges, which
 wrap) above its body (`.m-body`). There is no role gutter. An assistant answer streams from `POST /api/chat/stream`

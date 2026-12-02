@@ -66,3 +66,13 @@ test('argSummary, argsJson, isErrorOutput, atBottom, approvalPath', () => {
   assert.equal(atBottom({scrollHeight: 1000, scrollTop: 690, clientHeight: 300}), true); assert.equal(atBottom({scrollHeight: 1000, scrollTop: 500, clientHeight: 300}), false);
   assert.equal(approvalPath('ap 1', 'approve'), '/permissions/approvals/ap%201/approve'); assert.equal(approvalPath('ap', 'other'), '/permissions/approvals/ap/deny');
 });
+
+test('context events: the latest is kept on the turn; the done answer replaces it; nothing is added to the parts', () => {
+  const t = streamTurn('hi', 'now', 'id');
+  applyEvent(t, 'context', {tokens: 100, window: 1000, estimated: true, compactions: 0});
+  applyEvent(t, 'context', {tokens: 300, window: 1000, estimated: false, compactions: 1});
+  assert.deepEqual(t.context, {tokens: 300, window: 1000, estimated: false, compactions: 1, live: true}); assert.equal(t.parts.length, 0);
+  applyEvent(t, 'done', {text: 'ok', context: {scope: 'chat', scope_id: 'p', model: 'm', tokens: 320, window: 1000, estimated: false, compactions: 1, recorded_at: 'x'}});
+  assert.equal(t.context.tokens, 320); assert.equal(t.context.live, undefined);
+  const u = streamTurn('hi', 'now', 'id2'); applyEvent(u, 'context', {tokens: 5}); applyEvent(u, 'done', {text: 'ok'}); assert.equal(u.context.tokens, 5, 'a done answer without context keeps the last event');
+});

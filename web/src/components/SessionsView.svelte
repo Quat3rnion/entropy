@@ -5,6 +5,7 @@
   import ConfirmButton from './ConfirmButton.svelte';
   import {ui, submit, togglePin, toggleArchive, refreshAgents} from '../lib/store.svelte.js';
   import UsageRing from './UsageRing.svelte';
+  import ContextMeter from './ContextMeter.svelte';
   import UsageTiles from './UsageTiles.svelte';
   import Combo from './Combo.svelte';
   import Markdown from './Markdown.svelte';
@@ -15,7 +16,7 @@
   let top = $state('sessions'), scope = $state(ui.project ? 'project' : 'all');
   let list = $state(null), listErr = $state('');
   let transcript = $state(null), trErr = $state(''), usage = $state(null), usageErr = $state('');
-  let trSource = $state(false);
+  let trSource = $state(false), sctx = $state(undefined), sctxErr = $state('');
   let text = $state(''), inj = $state(null), injErr = $state(''), traces = $state(null), traceErr = $state('');
   let goal = $state(''), agent = $state(''), showNew = $state(false);
   let found = $state(null), foundErr = $state(''), rcErr = $state({id: '', msg: ''});
@@ -63,6 +64,11 @@
     const id = ui.session; usage = null; usageErr = ''; if (!id) return;
     try { const u = await api(`/usage?session=${enc(id)}`); if (id === ui.session) usage = u; } catch (e) { usageErr = e.message; }
   }
+  // M7.27: context occupancy of the selected session (chat sessions record it), one read per selection, never per row.
+  async function loadSessCtx() {
+    const id = ui.session; sctx = undefined; sctxErr = ''; if (!id) return;
+    try { const r = await api(`/context?session=${enc(id)}`); if (id === ui.session) sctx = r; } catch (e) { if (id === ui.session) sctxErr = e.message; }
+  }
   async function loadInj() {
     const id = ui.session; if (!id) { inj = null; return; }
     try { const r = await api(`/sessions/${enc(id)}/injections`); if (id === ui.session) { inj = r; injErr = ''; } }
@@ -73,7 +79,7 @@
   }
   async function loadTraces() { try { traces = await api('/traces'); traceErr = ''; } catch (e) { traceErr = e.message; } }
   $effect(() => { scope; ui.project; loadList(); });
-  $effect(() => { ui.session; rcErr = {id: '', msg: ''}; transcript = null; trErr = ''; inj = null; injErr = ''; loadTranscript(); loadUsage(); loadInj(); });
+  $effect(() => { ui.session; rcErr = {id: '', msg: ''}; transcript = null; trErr = ''; inj = null; injErr = ''; loadTranscript(); loadUsage(); loadInj(); loadSessCtx(); });
   $effect(() => { if (top === 'runs') loadRuns(); });
   $effect(() => { if (top === 'traces' || (top === 'sessions' && ui.session)) loadTraces(); });
   onMount(() => {
@@ -297,6 +303,7 @@
               {#if usage}
                 <UsageTiles summary={usage} label="Usage of this session" />
                 <dl class="kv">
+                  <dt>Context</dt><dd data-session-context>{#if sctxErr}<span class="bad-t" role="alert">Could not be read: {sctxErr}</span>{:else if sctx === undefined}<span class="faint">loading...</span>{:else}<ContextMeter snap={sctx} empty="text" name="Session context" />{/if}</dd>
                   <dt>Records</dt><dd>{num(usage.records)}</dd>
                   <dt>Cache read share</dt><dd>{pct(stats.cacheShare)} <span class="faint">cache read / (input + cache read + cache write)</span></dd>
                 </dl>

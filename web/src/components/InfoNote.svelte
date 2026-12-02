@@ -6,9 +6,10 @@
   // next to the trigger in the DOM, so it is announced in order and its text is present while closed. Content must be text: no controls.
   import {tick} from 'svelte';
   import {placeNote, noteLabel} from '../lib/infonote.js';
-  let {topic, children, open = $bindable(false), ...rest} = $props();
+  // M7.27: `trigger` replaces the round "i" with custom content (the context meter), `triggerLabel` then names the button.
+  let {topic, children, trigger, triggerLabel = '', btnClass = '', open = $bindable(false), ...rest} = $props();
   const uid = 'in-' + Math.random().toString(36).slice(2, 8);
-  const label = $derived(noteLabel(topic));
+  const label = $derived(triggerLabel || noteLabel(topic));
   let btn = $state(), panel = $state(), pos = $state(''), pinned = false, enter, leave;
   const OPEN_DELAY = 300, CLOSE_DELAY = 150;
 
@@ -57,9 +58,9 @@
 </script>
 
 <span class="info-note" data-info-note>
-  <button bind:this={btn} type="button" class="info-btn" aria-label={label} aria-expanded={open} aria-controls={uid} aria-describedby={open ? uid : undefined}
+  <button bind:this={btn} type="button" class={trigger ? btnClass : 'info-btn'} aria-label={label} aria-expanded={open} aria-controls={uid} aria-describedby={open ? uid : undefined}
     data-info-trigger onclick={toggle} onpointerenter={hoverIn} onpointerleave={hoverOut} onblur={e => { if (!panel?.contains(e.relatedTarget)) hide(); }}>
-    <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false"><circle cx="8" cy="4" r="1.3" fill="currentColor"/><rect x="6.9" y="6.5" width="2.2" height="7" rx="1" fill="currentColor"/></svg>
+    {#if trigger}{@render trigger()}{:else}<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false"><circle cx="8" cy="4" r="1.3" fill="currentColor"/><rect x="6.9" y="6.5" width="2.2" height="7" rx="1" fill="currentColor"/></svg>{/if}
   </button>
   <span bind:this={panel} id={uid} role="tooltip" popover="manual" class="info-pop" style={pos} data-info-pop data-open={open}
     onpointerenter={hoverIn} onpointerleave={hoverOut} {...rest}>{@render children?.()}</span>

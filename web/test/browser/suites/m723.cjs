@@ -54,9 +54,9 @@ module.exports = suite('m723', [
     if (await t.page.locator('[data-conc-warn]').count()) assertInset(await inset(t, '[data-conc-warn]'), 'Concurrency warning'); // the explanation is an InfoNote popup since M7.25
     await noOverflow(t);
   }},
-  {name: 'm723 chat: the Model and Route rows under the chat header keep the panel inset at 1440px and at 360px', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    await t.open({view: 'chat'}); const row = t.page.locator('[data-chat-route]'); await row.waitFor();
-    assertInset(await inset(t, '.c-modelbar .eyebrow'), 'Model label'); assertInset(await inset(t, '[data-chat-route] .eyebrow'), 'Route label');
+  {name: 'm723 chat: the Model and Route rows in the model popover (M7.27) keep the panel inset at 1440px and at 360px', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    await t.open({view: 'chat'}); await H.modelPop(t); const row = t.page.locator('[data-chat-route]'); await row.waitFor();
+    assertInset(await inset(t, '[data-model-pop] .c-lab .eyebrow'), 'Model label'); assertInset(await inset(t, '[data-chat-route] .eyebrow'), 'Route label');
     const note = t.page.locator('[data-chat-route] > p').first(); if (await note.count()) assertInset(await inset(t, '[data-chat-route] > p'), 'Route note');
     await row.scrollIntoViewIfNeeded(); await noOverflow(t); await t.shot(`m723-chat-route-${t.vpName}.png`);
   }}

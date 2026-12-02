@@ -136,3 +136,13 @@ controller's chat. It checks incremental deltas and the caret, Thinking (live, c
 auto-scroll with Jump to latest, code block Copy and table scrolling, Model busy and stream errors, and 360px. The live test only opens Chat.
 `fakeChat` in `suites/orchestrator.cjs` answers `/api/chat/stream` with one `done` event built from the same reply as `/api/chat`, so the
 older chat suites see the same turns.
+
+## Transcript-first chat and context meters (M7.27)
+
+`suites/m727.cjs` covers the slim chat: one header row with no form fields and nothing between it and the transcript, the composer toolbar
+(model and route picker, attach, meter, Send), the picker popover by keyboard, the context meter (`GET /api/context` mocked; `event: context`
+fed through `window.__sse` as in m726) with its neutral, warning and error tones, the estimated `~`, an unknown window and the session scope,
+the board's compact meters from one mocked `GET /api/projects/:id/context` (kanban and list), the inspector Context row, and 360px. The live
+test reads the project's real chat snapshot and checks the meter label. The session and model selects now sit in `ChatPop` panels:
+`H.openCombo` and `H.pick` open the panel that holds a hidden combo (`H.reveal`), and `H.modelPop`, `H.sessionPop` and `H.startRecorded`
+open them by hand.

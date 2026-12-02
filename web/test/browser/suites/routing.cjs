@@ -154,7 +154,7 @@ module.exports = suite('routing', [
 
   // ================= Chat: selector =================
   {name: 'chat selector: lists routes and enabled providers from the controller (a disabled provider is not offered), says what it sends, and sends nothing extra when no model is chosen', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
-    const st = await chatSetup(t); await modelSel(t).waitFor(); assert.match(await t.page.locator('[data-model-note]').innerText(), /No model chosen: the controller picks one itself[\s\S]*1 disabled provider is not listed/);
+    const st = await chatSetup(t); await H.reveal(t, 'Model for this chat'); await modelSel(t).waitFor(); assert.match(await t.page.locator('[data-model-note]').innerText(), /No model chosen: the controller picks one itself[\s\S]*1 disabled provider is not listed/);
     const o = await listed(t, 'Model for this chat'); assert.equal(o.length, 3); assert.match(o[0], /Route orchestrator global route \| big-1 \+2 fallbacks/); assert.match(o[1], /Main OpenAI \/ big-1 direct provider \| OpenAI-compatible/); assert.match(o[2], /Claude host \/ claude-x direct provider \| Anthropic Messages/);
     await t.shot(`mr-selector-${t.vpName}.png`); await t.page.keyboard.press('Escape'); await send(t, 'plain'); assert.deepEqual(st.calls.at(-1), {project_id: t.data.projectId, input: 'plain'}); await noOverflow(t);
   }},
@@ -185,7 +185,7 @@ module.exports = suite('routing', [
     const err = 'no usable model: all targets unavailable: prv-1111-aaaa/big-1, prv-2222-bbbb/claude-x';
     await chatSetup(t, {handler: b => ({text: b.input, commands: [], skills: [], tool_calls: [], actions: [], model: null, error: err})}); await send(t, 'will this work'); const sys = conv(t).locator('[data-model-failed]'); await sys.waitFor();
     assert.match(await sys.locator('[data-chat-model-error]').innerText(), /No model answered\.[\s\S]*all targets unavailable: prv-1111-aaaa\/big-1, prv-2222-bbbb\/claude-x/); assert.equal(await conv(t).locator('.msg[data-role=assistant]').count(), 0, 'a reply was shown for an error'); assert.match(await sys.innerText(), /made no reply, so none is shown/);
-    assert.equal(await sys.locator('[data-model-state=error]').count(), 1); assert.equal(await conv(t).locator('[data-echo]').count(), 0); assert.equal(await t.page.locator('[data-recent="No model reply"]').count(), 1); assert.equal((await t.page.locator('[data-recent="No model reply"]').innerText()).includes('no reply'), true);
+    assert.equal(await sys.locator('[data-model-state=error]').count(), 1); assert.equal(await conv(t).locator('[data-echo]').count(), 0); assert.equal(await t.page.locator('[data-recent]').count(), 0, 'M7.27: the Recent actions strip is back');
     const tone = await sys.evaluate(e => getComputedStyle(e).borderLeftColor); const ok = await conv(t).locator('.msg[data-role=user]').first().evaluate(e => getComputedStyle(e).borderLeftColor); assert.notEqual(tone, ok); await t.shot(`mr-error-${t.vpName}.png`); await noOverflow(t);
   }},
   {name: 'chat error: an HTTP error from the controller is still shown as a refused message and keeps the text; a later good reply works', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, fn: async t => {

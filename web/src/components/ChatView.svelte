@@ -3,19 +3,22 @@
   // {text, commands, skills, tool_calls, actions}. Everything shown comes from those answers, from a session transcript or from /api/usage and /api/tools.
   // This page writes no reply of its own. A plain message goes to the model chosen in the selector (a model route or a direct provider, sent as route_key or
   // provider_id); the answer carries `model` (who answered) and `error` (why there is no reply). A controller that reports no model is shown as such, never guessed.
-  import {onMount, tick} from 'svelte';
+  import {onMount, tick, untrack} from 'svelte';
   import Combo from './Combo.svelte';
   import Markdown from './Markdown.svelte';
   import NoProject from './NoProject.svelte';
   import ChatComposer from './ChatComposer.svelte';
   import Readiness from './Readiness.svelte';
   import ChatRouteSwitch from './ChatRouteSwitch.svelte';
+  import ChatPop from './ChatPop.svelte';
+  import ContextMeter from './ContextMeter.svelte';
   import InfoNote from './InfoNote.svelte';
   import {ui, projectLabel, goTo, submit} from '../lib/store.svelte.js';
   import {readinessView, modelStep} from '../lib/catalog.js';
   import {api, post, enc} from '../lib/api.js';
   import {relTime, clock, sessionOptions, redactText, shortId, liveSession} from '../lib/format.js';
-  import {chatModelOptions, chatModelFields, modelInfo} from '../lib/routing.js';
+  import {chatModelOptions, chatModelFields, modelInfo, chatRouteInEffect} from '../lib/routing.js';
+  import {chatContextPath, fromEvent, normalize, pickerTarget, pickerText, windowText} from '../lib/context.js';
   import {isBusy} from '../lib/concurrency.js';
   import {chatSkillRecords, parseHelp, skillCatalog, actionInfo, actionStatus, visibleActions, bound, toolNames} from '../lib/orchestrator.js';
   import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, thinkLabel, argSummary, argsJson, atBottom, approvalPath} from '../lib/chatstream.js';
@@ -40,12 +43,20 @@
   const uid = Math.random().toString(36).slice(2, 7);
   // Every action of this tab, newest first, for the activity rail.
   // A message the controller refused has no actions. A reply that failed for lack of a model keeps its actions (a tool can still have run), so the no-reply row sits before them.
-  const recent = $derived(turns.flatMap((t, ti) => {
-    if (t.error) return [{id: t.id + 'e', turn: t.id, n: ti + 1, title: 'Message refused', status: {label: 'refused', tone: 'bad'}, at: t.at}];
-    const acts = visibleActions(t.actions).map((a, k) => { let ri = 0; for (let j = 0; j < k; j++) if (visibleActions(t.actions)[j].type === 'run_tool') ri++; const info = actionInfo(a);
-      return {id: t.id + k, turn: t.id, n: ti + 1, title: info.type === 'run_tool' ? `@${a.data?.name}` : info.title, status: actionStatus(a, t.tools, ri), at: t.at}; });
-    return t.modelError ? [{id: t.id + 'm', turn: t.id, n: ti + 1, title: isBusy(t.text) || isBusy(t.modelError) ? 'Model busy' : 'No model reply', status: isBusy(t.text) || isBusy(t.modelError) ? {label: 'busy', tone: 'warn'} : {label: 'no reply', tone: 'bad'}, at: t.at}, ...acts] : acts;
-  }).reverse().slice(0, 8));
+  // M7.27: context occupancy of this chat (session scope with a session, else the project's chat), updated live from `event: context`.
+  let ctx = $state(null), ctxErr = $state(''), modelOpen = $state(false), sessOpen = $state(false);
+  const effRoute = $derived(chatRouteInEffect(routes, ui.project));
+  const chatRoute = $derived(effRoute.route ? {...effRoute.route, key: effRoute.key} : null);
+  const target = $derived(pickerTarget(modelSel, routes, providers, chatRoute, normalize(ctx)?.model ?? ''));
+  const targetLabel = $derived(pickerText(target));
+  const targetTitle = $derived(`${target.via === 'default' ? 'No model chosen: the controller picks one.' + (target.model ? ` The latest measured request used ${target.model}.` : '') : `${target.via === 'chat-route' ? `Chat route ${target.route}` : target.via === 'route' ? `Route ${target.route}` : 'Direct provider'}: ${[target.provider, target.model].filter(Boolean).join(' / ')}.`} ${target.via === 'default' ? '' : windowText(target.window) + '.'}`.trim());
+  const waiting = $derived(turns.some(t => t.streaming && t.parts?.some(p => p.kind === 'approval' && !p.orphan && !['approved', 'denied'].includes(decisions[p.requestId]?.state))));
+  const runState = $derived(waiting ? {label: 'waiting for approval', tone: 'warn', k: 'waiting'} : streaming ? {label: 'running', tone: 'info', k: 'running'} : null);
+  async function loadContext() {
+    const path = chatContextPath(ui.project, sid), k = key; ctx = null; ctxErr = ''; if (!path) return;
+    try { const r = await api(path); if (k === key) ctx = r; } catch (e) { if (k === key) ctxErr = e.message; }
+  }
+  $effect(() => { key; untrack(loadContext); });
 
   async function loadSessions() {
     if (!ui.project) return;
@@ -106,7 +117,7 @@
     try { res = await fetch('/api/chat/stream', {method: 'POST', headers: {'Content-Type': 'application/json', Accept: 'text/event-stream'}, body: JSON.stringify(body), signal: ctl.signal}); }
     catch { res = null; }
     if (!res || res.status === 404 || res.status === 405 || !res.body) {
-      try { const r = await post('/chat', body, 120000); store(k, finishTurn(streamTurn(input, at, id), r, now())); if (sid) loadSessions(); return true; }
+      try { const r = await post('/chat', body, 120000); store(k, finishTurn(streamTurn(input, at, id), r, now())); if (r?.context && k === key) ctx = r.context; if (sid) loadSessions(); return true; }
       catch (e) { refusal(k, at, input, e.message); return false; }
       finally { sending = false; await scroll(); loadUsage(); }
     }
@@ -122,7 +133,12 @@
     let frame = 0;
     const flush = () => { frame = 0; store(k, turn); };
     const later = () => { if (!frame) frame = requestAnimationFrame(flush); };
-    const parser = sseParser((name, data) => { applyEvent(turn, name, data, now()); later(); });
+    const parser = sseParser((name, data) => {
+      applyEvent(turn, name, data, now()); later();
+      // The meter follows the stream: each model request reports its prompt size; the done answer carries the recorded snapshot.
+      if (k === key && name === 'context') ctx = fromEvent(normalize(ctx) ?? ctx, data);
+      else if (k === key && name === 'done' && data?.context) ctx = data.context;
+    });
     try {
       const reader = res.body.getReader(), dec = new TextDecoder();
       // done and error end the turn: stop reading then, even if the connection stays open a moment longer.
@@ -152,7 +168,6 @@
     try { const s = await post('/sessions', {agent: orchestrator, project: ui.project, goal: 'Operator chat'}); await loadSessions(); sid = s.id; }
     catch (e) { sessErr = e.message; } finally { starting = false; }
   }
-  async function jump(id) { await tick(); const el = document.getElementById('turn-' + uid + '-' + id); if (el) { el.scrollIntoView({block: 'nearest'}); el.focus(); } }
   // Persisted transcript entries with an "echo" mark when the controller's answer repeats the message before it.
   const histRows = $derived((history ?? []).map((m, i, all) => ({...m, echo: m.role === 'assistant' && i > 0 && all[i - 1].role === 'user' && all[i - 1].text.trim() === m.text.trim() && !m.text.startsWith('/')})));
   const tone = t => (t === 'bad' ? 'bad' : t === 'warn' ? 'warn' : t === 'ok' ? 'ok' : t === 'unknown' ? 'unknown' : 'info');
@@ -160,46 +175,41 @@
   const argsText = a => { const s = JSON.stringify(a ?? {}); return bound(s, 240); };
 </script>
 
+{#snippet picker()}
+  <ChatPop label="Model and route" bind:open={modelOpen} btnLabel="Model: {targetLabel}. Change model or route" title={targetTitle} data-model-pop>
+    {#snippet button()}<span class="truncate cpop-v" data-picker-label>{targetLabel}</span>{/snippet}
+    <div class="cp-sec">
+      <span class="c-lab"><span class="eyebrow">Model</span><InfoNote topic="the chat model" data-model-note>{modelSel ? (modelSel.startsWith('route:') ? 'Sent as route_key: the controller uses the first usable target of this route. When none is usable, it tries the orchestrator route, the route of this project, then the first enabled provider with credentials and a default model.' : 'Sent as provider_id: this provider answers directly, with no fallback. If it is disabled or has no credentials, the controller answers with an error.') : 'No model chosen: the controller picks one itself (the orchestrator route, the route of this project, then the first enabled provider with credentials and a default model). With none of these it answers with an error.'}{#if noRoutes}{' '}This controller has no model routes (HTTP 404), so only direct providers are listed.{/if}{#if disabledCount}{' '}{disabledCount} disabled {disabledCount === 1 ? 'provider is' : 'providers are'} not listed.{/if}</InfoNote>
+        {#if target.via !== 'default'}<span class="faint xs" data-model-window>{windowText(target.window)}</span>{/if}</span>
+      <div class="c-model" data-model-select><Combo label="Model for this chat" hideLabel bind:value={() => modelSel, v => (ui.chatModel[ui.project] = v)} options={modelOpts} clearable loading={routes === null && providers === null && !modelErr}
+        empty="No model route and no enabled provider is loaded. The controller decides, and says if it has no model." placeholder="Model: controller default" /></div>
+    </div>
+    <ChatRouteSwitch {routes} {providers} error={routesErr} absent={noRoutes} onsaved={reloadRoutes} />
+  </ChatPop>
+{/snippet}
+{#snippet meter()}
+  {#if ctxErr}<span class="cm cm-err xs" data-context-error title={ctxErr}><span class="truncate">Context: {ctxErr}</span></span>
+  {:else}<ContextMeter snap={ctx} name="Chat context" />{/if}
+{/snippet}
+
 {#if !ui.project}
   <NoProject text="Chat talks to the orchestrator of one project." />
 {:else}
-<div class="stack">
-  <Readiness variant="inline" compact why="Chat answers with a model. Until a usable provider is added, plain messages get an error; slash commands still work." />
-  <section class="panel console" aria-labelledby="ch-h">
+<div class="stack chat-page">
+  <section class="panel console" aria-labelledby="ch-h" data-chat-console>
+    <!-- M7.27: one compact header row: title, project, session switcher, run state. The model and route live in the composer toolbar. -->
     <header class="c-head">
       <h2 id="ch-h">Chat</h2>
       <span class="c-proj" data-context="project"><span class="truncate">{projectLabel(ui.project)}</span> <code class="faint">{shortId(ui.project)}</code></span>
-      <span class="badge" data-tone={sid ? (sel && liveSession(sel) ? 'ok' : 'info') : 'unknown'} data-context="session"><span class="shape" aria-hidden="true"></span>{sid ? `session ${sel?.status ?? 'selected'}` : 'not recorded'}</span>
-      <div class="c-sess"><Combo label="Record in session" hideLabel bind:value={sid} options={sessionChoices} clearable loading={sessions === null && !sessErr} error={sessErr}
-        empty="This project has no sessions. Start a recorded session, or chat without recording." placeholder="Record in a session (none selected)" /></div>
-      <button class="btn small" disabled={starting} onclick={startSession}>Start recorded session</button>
+      <ChatPop label="Session" bind:open={sessOpen} side="down" align="end" btnLabel="Session: {sid ? (sel?.goal || shortId(sid)) : 'not recorded'}. Change" title={sid ? `Recorded in session ${sid}` : 'Messages are kept only in this browser tab'} data-session-pop>
+        {#snippet button()}<span class="cpop-k">Session</span><span class="truncate cpop-v" data-session-label>{sid ? (sel?.goal || shortId(sid)) : 'not recorded'}</span>{/snippet}
+        <div class="c-sess"><Combo label="Record in session" bind:value={sid} options={sessionChoices} clearable loading={sessions === null && !sessErr} error={sessErr}
+          empty="This project has no sessions. Start a recorded session, or chat without recording." placeholder="Search sessions" onchange={() => (sessOpen = false)} /></div>
+        <div class="cluster"><button type="button" class="btn small" disabled={starting} onclick={async () => { await startSession(); sessOpen = false; }}>Start recorded session</button>
+          <InfoNote topic="recorded sessions">A recorded session keeps the transcript on the controller and allows file uploads. Without one, messages are kept only in this browser tab.</InfoNote></div>
+      </ChatPop>
+      {#if runState || sid}<span class="badge" data-tone={runState ? runState.tone : sel && liveSession(sel) ? 'ok' : 'info'} data-context="session" data-run-state={runState?.k}><span class="shape" aria-hidden="true"></span>{runState ? runState.label : `session ${sel?.status ?? 'selected'}`}</span>{/if}
     </header>
-
-    {#if modelErr}<p class="note bad slim" role="alert" data-model-error>The model choices could not be fully loaded. {modelErr}</p>{/if}
-    <div class="c-modelbar"><span class="c-lab"><span class="eyebrow">Model</span><InfoNote topic="the chat model" data-model-note>{modelSel ? (modelSel.startsWith('route:') ? 'Sent as route_key: the controller uses the first usable target of this route. When none is usable, it tries the orchestrator route, the route of this project, then the first enabled provider with credentials and a default model.' : 'Sent as provider_id: this provider answers directly, with no fallback. If it is disabled or has no credentials, the controller answers with an error.') : 'No model chosen: the controller picks one itself (the orchestrator route, the route of this project, then the first enabled provider with credentials and a default model). With none of these it answers with an error.'}{#if noRoutes}{' '}This controller has no model routes (HTTP 404), so only direct providers are listed.{/if}{#if disabledCount}{' '}{disabledCount} disabled {disabledCount === 1 ? 'provider is' : 'providers are'} not listed.{/if}</InfoNote></span>
-      <div class="c-model" data-model-select><Combo label="Model for this chat" hideLabel bind:value={() => modelSel, v => (ui.chatModel[ui.project] = v)} options={modelOpts} clearable loading={routes === null && providers === null && !modelErr}
-        empty="No model route and no enabled provider is loaded. The controller decides, and says if it has no model." placeholder="Model: controller default" /></div>
-</div>
-    <ChatRouteSwitch {routes} {providers} error={routesErr} absent={noRoutes} onsaved={reloadRoutes} />
-
-    <aside class="c-strip" aria-label="Recent actions">
-      <span class="eyebrow">Recent actions {#if recent.length}<span class="count">{recent.length}</span>{/if}</span>
-      {#if !recent.length}<span class="hint xs">No actions yet.</span><InfoNote topic="recent actions">Actions the controller applies for your messages are listed here, newest first. They are kept for this browser tab only.</InfoNote>
-      {:else}
-        <ol class="plain rail-acts">
-          {#each recent as r (r.id)}
-            <li><button class="ra" data-recent={r.title} onclick={() => jump(r.turn)} aria-label="{r.title}, {r.status.label}, turn {r.n}">
-              <span class="badge" data-tone={tone(r.status.tone)}><span class="shape" aria-hidden="true"></span>{r.status.label}</span>
-              <span class="ra-t truncate">{r.title}</span><span class="faint xs mono">#{r.n}</span></button></li>
-          {/each}
-        </ol>
-      {/if}
-      {#if tools?.length && !toolErr}
-        <details class="c-ctx"><summary data-context="tools">{tools.length} tools</summary>
-          <ul class="tool-chips plain" aria-label="Built-in tools">{#each tools as t (t)}<li><code>{t}</code></li>{/each}</ul></details>
-      {/if}
-      {#if skills}<span class="badge plain" data-context="skills">{skills.length} {skills.length === 1 ? 'skill' : 'skills'}</span>{/if}
-    </aside>
 
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <div class="chat-wrap">
@@ -207,7 +217,8 @@
       {#if sid && histErr}<li class="chat-note"><p class="note bad" role="alert">The transcript could not be read: {histErr}</p></li>{/if}
       {#if sid && history === null && !histErr}<li class="chat-note"><p class="hint">Loading the transcript...</p></li>{/if}
       {#if sid && history && !history.length && !turns.length}<li class="chat-note"><p class="hint">The transcript is empty.</p></li>{/if}
-      {#if !sid && !turns.length}<li class="chat-note"><p class="hint">No messages yet. Type a message, or start with <code>/help</code>. Without a recorded session, messages are kept only in this browser tab.</p></li>{/if}
+      {#if !sid && !turns.length}<li class="chat-note chat-empty"><p class="hint">No messages yet. Type a message, or start with <code>/help</code>. Without a recorded session, messages are kept only in this browser tab.</p>
+        <Readiness variant="inline" compact why="Chat answers with a model. Until a usable provider is added, plain messages get an error; slash commands still work." /></li>{/if}
       {#each histRows as m, i (i)}
         <li class="turn hist">
           <div class="msg" data-role={m.role} data-source="transcript">
@@ -233,7 +244,7 @@
                 <div class="m-head"><span class="m-role">system</span><span class="badge" data-tone="warn" data-model-state="busy"><span class="shape" aria-hidden="true"></span>busy</span>
                   {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>
                 <div class="m-body"><p class="note warn" role="alert" data-chat-model-error data-chat-busy><b>Model busy.</b> {redactText(t.modelError)}</p>
-                  <p class="hint xs">The provider is at its concurrency cap, so the controller did not start this request. Send the message again when a request finishes, choose another model above, or change the cap in Control Center, Providers.</p>
+                  <p class="hint xs">The provider is at its concurrency cap, so the controller did not start this request. Send the message again when a request finishes, choose another model with the model button under the message box, or change the cap in Control Center, Providers.</p>
                   <div class="cluster" data-model-help><button class="btn small" onclick={() => goTo('settings:providers')}>Open Control Center, Providers</button></div></div>
               </div>
             {:else if t.modelError && !t.parts?.length}
@@ -241,7 +252,7 @@
                 <div class="m-head"><span class="m-role">system</span><span class="badge" data-tone="bad" data-model-state="error"><span class="shape" aria-hidden="true"></span>no reply</span>
                   {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>
                 <div class="m-body"><p class="note bad" role="alert" data-chat-model-error><b>No model answered.</b> {redactText(t.modelError)}</p>
-                  <p class="hint xs">The controller made no reply, so none is shown. Choose another model or route above, or check Providers and Model routes in Control Center.</p>
+                  <p class="hint xs">The controller made no reply, so none is shown. Choose another model or route with the model button under the message box, or check Providers and Model routes in Control Center.</p>
                   <div class="cluster" data-model-help>{#if ready.known && modelStep(ready) && !modelStep(ready).done}<button class="btn small primary" onclick={() => goTo('settings:providers')}>Add a model provider</button>{:else}<button class="btn small" onclick={() => goTo('settings:agents')}>Open Control Center, Agents</button>{/if}
                     <button class="btn small" onclick={() => goTo('settings:providers')}>Open Control Center, Providers</button></div>
                   {#if t.text.trim() && t.text.trim() !== t.modelError.trim()}<details class="disclosure"><summary>Text the controller sent with the error</summary><div class="dbody"><pre aria-label="Controller text">{redactText(t.text)}</pre></div></details>{/if}</div>
@@ -357,8 +368,9 @@
     {#if !follow}<button type="button" class="btn small jump-latest" data-jump-latest onclick={jumpLatest}>Jump to latest{streaming ? ' (streaming)' : ''}</button>{/if}
     </div>
 
+    {#if modelErr}<p class="note bad slim c-model-err" role="alert" data-model-error>The model choices could not be fully loaded. {modelErr}</p>{/if}
     <ChatComposer bind:text {sid} project={ui.project} {commands} {skills} {tools} sending={sending || streaming} {streaming} onstop={stop} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={loadCommands}
-      onstart={startSession} {cmdErr} {cmdLoading} {skillErr} {toolErr} {catalogLine} />
+      onstart={startSession} {cmdErr} {cmdLoading} {skillErr} {toolErr} {catalogLine} {picker} {meter} />
   </section>
 </div>
 {/if}

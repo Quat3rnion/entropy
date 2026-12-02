@@ -143,7 +143,7 @@ module.exports = suite('m726', [
   }},
   {name: 'm726 live read-only: Chat opens on the live controller with the composer, model select and conversation; nothing is sent', viewports: ['desktop', 'mobile'], needs: ['project'], noWaitRows: true, fn: async t => {
     const sent = []; t.page.on('request', r => { if (r.method() !== 'GET' && r.url().includes('/api/')) sent.push(r.method() + ' ' + r.url()); });
-    await chatOpen(t); await conv(t).waitFor(); await t.page.locator('[data-model-select]').waitFor(); assert.ok(await composer(t).isVisible());
+    await chatOpen(t); await conv(t).waitFor(); await t.page.getByRole('button', {name: /^Model: /}).waitFor(); await t.page.locator('[data-model-select]').waitFor({state: 'attached'}); assert.ok(await composer(t).isVisible());
     assert.equal(await t.page.locator('[data-stop]').count(), 0); assert.deepEqual(sent, [], 'the page wrote to the controller'); await noOverflow(t); await view(t); await t.shot(`m726-live-${t.vpName}.png`);
   }}
 ]);

@@ -3,7 +3,7 @@
   import StatusMark from './StatusMark.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import EventGroups from './EventGroups.svelte';
-  import {ui, cards, selectCard, cardAction, releaseCard} from '../lib/store.svelte.js';
+  import {ui, cards, selectCard, cardAction, releaseCard, cardContextOf} from '../lib/store.svelte.js';
   import StalledMark from './StalledMark.svelte';
   import {api, enc} from '../lib/api.js';
   import {checkState} from '../lib/checks.js';
@@ -17,6 +17,7 @@
   import CardSchedule from './CardSchedule.svelte';
   import CardAutoRun from './CardAutoRun.svelte';
   import InfoNote from './InfoNote.svelte';
+  import ContextMeter from './ContextMeter.svelte';
   import {shortId, relTime, clock, redactText, runPresence, stallOf} from '../lib/format.js';
 
   // Quick transitions only. Typed operations (specify, block, unblock, changes, complete, archive, contract) are in the Workflow tab.
@@ -97,6 +98,7 @@
             <dt>ID</dt><dd><code>{card.id}</code></dd>
             <dt>Priority</dt><dd>{card.priority}</dd>
             <dt>Created</dt><dd><time datetime={card.created_at} title={clock(card.created_at)}>{relTime(card.created_at)}</time></dd>
+            <dt>Context</dt><dd data-card-context>{#if ui.cardCtxError && !ui.cardCtx}<span class="bad-t" role="alert">Could not be read: {ui.cardCtxError}</span>{:else if ui.cardCtx === null}<span class="faint">loading...</span>{:else}<ContextMeter snap={cardContextOf(card.id)} empty="text" name="Card context" />{/if}</dd>
           </dl>
           <h3>Attempts {d.attempts ? `(${d.attempts.length})` : ''}</h3>
           {#if !d.attempts}<p class="hint err">Attempts unavailable.</p>

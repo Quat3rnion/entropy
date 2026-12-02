@@ -1045,3 +1045,98 @@ dialog.dialog::backdrop { background: rgba(8, 5, 14, 0.6); }
 .md-code-lang { color: var(--text-2); font: var(--fs-xs) var(--font-mono); }
 .md-copy { min-height: 24px; padding: 0 var(--s-2); border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--bg); color: var(--text-2); font: inherit; font-size: var(--fs-xs); cursor: pointer; }
 .md-copy:hover { color: var(--text); border-color: var(--accent); } .md-copy:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+
+/* Transcript-first chat and context meters (M7.27). The chat is one panel as tall as the viewport allows: a one-row header (title, project,
+   session switcher, run state), the transcript that takes the rest, and one bordered composer surface with the text and a toolbar inside it
+   (model and route picker, attach, active skill chips | context meter, keys note, Send or Stop). Popover panels (.cpop-panel) open from a
+   compact button and use the sticky layer of the scale; Combo lists and InfoNote popups still portal above them. Tokens only, no shadows. */
+.chat-page { min-width: 0; }
+.console { height: max(460px, calc(100dvh - var(--chrome-h) - var(--foot-h) - 2 * var(--s-4))); }
+.console > .chat-wrap { flex: 1 1 0; min-height: 200px; display: flex; flex-direction: column; }
+.console .chat { flex: 1 1 0; height: auto; min-height: 0; }
+.console .c-head { flex-wrap: nowrap; position: relative; z-index: var(--z-sticky); }
+.console .c-head h2 { flex: none; }
+.console .c-head .c-proj { flex: 0 1 auto; min-width: 0; }
+.console .c-head .c-proj .truncate { max-width: 20ch; }
+.console .c-head > .badge { flex: none; margin-left: auto; }
+.chat-empty { display: grid; gap: var(--s-3); }
+.c-model-err { margin: 0; border-radius: 0; border-left: 0; border-right: 0; }
+
+.cpop { position: relative; display: inline-flex; min-width: 0; }
+.c-head .cpop { flex: 0 1 auto; }
+.cpop-btn { display: inline-flex; align-items: center; gap: var(--s-2); min-width: 0; max-width: 100%; min-height: var(--ctl-sm); padding: 0 var(--s-2); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--bg); color: var(--text); font-size: var(--fs-sm); cursor: pointer; }
+.cpop-btn:hover { border-color: var(--accent); }
+.cpop-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.cpop.open > .cpop-btn { border-color: var(--accent); background: var(--accent-soft); }
+.cpop-k { flex: none; color: var(--text-2); font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: 0.05em; }
+.cpop-v { min-width: 0; max-width: 28ch; font-family: var(--font-mono); font-size: var(--fs-xs); }
+.cpop-chev { flex: none; width: 0; height: 0; border-top: 5px solid currentColor; border-left: 4px solid transparent; border-right: 4px solid transparent; color: var(--text-2); }
+.cpop-panel { position: absolute; z-index: var(--z-sticky); display: grid; gap: var(--s-2); width: min(420px, calc(100vw - 2 * var(--s-4))); padding: var(--s-3); border: 1px solid var(--line-strong); border-radius: var(--r-md); background: var(--surface); }
+.cpop-panel[hidden] { display: none; }
+.cpop-panel[data-side='up'] { bottom: calc(100% + var(--s-1)); border-bottom: 2px solid var(--accent); }
+.cpop-panel[data-side='down'] { top: calc(100% + var(--s-1)); border-top: 2px solid var(--accent); }
+.cpop-panel[data-align='start'] { left: 0; } .cpop-panel[data-align='end'] { right: 0; }
+.cpop-panel .c-route { padding: var(--s-2) 0 0; border-bottom: 0; border-top: 1px solid var(--line-soft); background: transparent; }
+.cpop-panel .c-route-pick, .cpop-panel .c-model, .cpop-panel .c-sess { flex: 1 1 100%; max-width: none; margin: 0; }
+.cp-sec { display: grid; gap: var(--s-1); min-width: 0; }
+.cp-sec .c-lab { gap: var(--s-1); flex-wrap: wrap; }
+
+/* The composer surface: the box carries the border and the focus ring; the text area inside is borderless. */
+.console .composer { position: relative; bottom: auto; padding: var(--s-3) var(--s-3) var(--s-2); --float-clear: 0px; }
+.console .speed-float { top: -13px; }
+.composer-box[data-composer-surface] { display: grid; gap: 0; border: 1px solid var(--line-strong); border-radius: var(--r-tile); background: var(--bg); }
+.composer-box[data-composer-surface]:hover { border-color: var(--accent); }
+.composer-box[data-composer-surface]:focus-within { border-color: var(--accent); }
+.composer-box[data-composer-surface] textarea { border: 0; border-radius: var(--r-tile) var(--r-tile) 0 0; background: transparent; min-height: 52px; resize: none; padding: var(--s-2) var(--s-3); }
+.composer-box[data-composer-surface] textarea:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.composer-box[data-composer-surface] > .c-bar { justify-content: space-between; padding: var(--s-1) var(--s-2) var(--s-2); }
+.c-bar-l, .c-bar-r { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); min-width: 0; }
+.c-bar-l { flex: 1 1 auto; }
+.c-bar-r { flex: 0 0 auto; margin-left: auto; }
+.c-bar-l > .cpop { flex: 0 1 auto; max-width: 100%; position: static; }
+.c-bar-l .cpop-panel { left: 0; right: auto; width: min(440px, 100%); }
+.c-head .cpop { position: static; }
+.c-head .cpop-panel { right: var(--s-2); left: auto; width: min(420px, calc(100% - 2 * var(--s-2))); }
+.c-bar-l .cpop-v { max-width: 32ch; }
+.c-bar .btn.small, .c-bar .cpop-btn { min-height: var(--ctl-sm); }
+.skill-chips { display: flex; flex-wrap: wrap; gap: var(--s-1); margin: 0; padding: 0; list-style: none; min-width: 0; }
+.skill-chip { display: inline-flex; align-items: center; max-width: 100%; min-width: 0; height: var(--chip-h); border: 1px solid var(--line-strong); border-radius: var(--r-sm); background: var(--surface-2); font: var(--fs-xs) var(--font-mono); }
+.skill-chip > span { padding: 0 var(--s-1) 0 var(--s-2); }
+.sk-x { align-self: stretch; min-width: 24px; padding: 0; border: 0; border-left: 1px solid var(--line); border-radius: 0 var(--r-sm) var(--r-sm) 0; background: transparent; color: var(--text-2); cursor: pointer; font: inherit; }
+.sk-x:hover { color: var(--bad); background: var(--crit-bg); } .sk-x:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+
+/* Context meter: a 16px ring (track plus an arc of the window share) and a mono label. The tone follows the share: neutral, warn at 75%,
+   bad at 90%; the percent text carries the value, so colour is not the only cue. Unknown windows show a dashed empty ring. */
+.cm { position: relative; display: inline-flex; align-items: center; gap: var(--s-1); min-width: 0; color: var(--text-2); font-size: var(--fs-xs); white-space: nowrap; }
+.cm .info-note { min-width: 0; }
+.cm-btn { display: inline-flex; align-items: center; gap: var(--s-1); min-width: 0; min-height: var(--ctl-sm); padding: 0 var(--s-2); border: 1px solid transparent; border-radius: var(--r-md); background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.cm-btn:hover, .cm-btn[aria-expanded='true'] { border-color: var(--line-strong); background: var(--surface-2); color: var(--text); }
+.cm-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.cm-l { font-family: var(--font-mono); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; }
+.cm-ring { flex: none; }
+.cm-track { fill: none; stroke: var(--line-strong); stroke-width: 3; }
+.cm-arc { fill: none; stroke: var(--text-2); stroke-width: 3; stroke-linecap: butt; }
+.cm[data-state='unknown'] .cm-track { stroke-dasharray: 4 3; }
+.cm[data-tone='warn'] { color: var(--warn); } .cm[data-tone='warn'] .cm-arc { stroke: var(--warn); }
+.cm[data-tone='bad'] { color: var(--bad); } .cm[data-tone='bad'] .cm-arc { stroke: var(--bad); }
+.cm[data-tone='warn'] .cm-btn, .cm[data-tone='bad'] .cm-btn { font-weight: 600; }
+.cm-compact { gap: 3px; position: relative; } /* contains its .sr meter, so inside the .kanban scroller it cannot widen the page */
+.cm-compact .cm-ring { width: 12px; height: 12px; }
+.cm-err { max-width: 28ch; color: var(--bad); }
+.info-pop .cm-row { display: grid; grid-template-columns: 6.5em minmax(0, 1fr); gap: 0 var(--s-2); }
+.info-pop .cm-foot { display: block; }
+.info-pop .cm-k { color: var(--muted); }
+.info-pop .cm-foot { margin-top: var(--s-1); padding-top: var(--s-1); border-top: 1px solid var(--line-soft); }
+.k-meta .cm, .cell-sub + .cm, .row-ctx { vertical-align: middle; }
+.row-ctx { display: inline-flex; margin-left: var(--s-2); }
+
+@media (max-width: 760px) {
+  .console { height: max(420px, calc(100dvh - var(--chrome-h) - var(--foot-h) - 2 * var(--s-3))); }
+  .console .c-head { flex-wrap: wrap; gap: var(--s-1) var(--s-2); }
+  .console .c-head .c-proj code { display: none; }
+  .console .c-head .cpop-v { max-width: 16ch; }
+  .console .composer { padding: var(--s-2); }
+  .c-keys { display: inline-flex; }
+  .c-bar-l .cpop-v { max-width: 18ch; }
+  .c-head .cpop-panel { left: var(--s-2); }
+}
