@@ -49,6 +49,7 @@ fn config(base: &str, protocol: ProviderProtocol, auth: AuthSource) -> ProviderC
         models: Vec::new(),
         max_concurrency: None,
         context_windows: Default::default(),
+        modalities: Default::default(),
         enabled: true,
     }
 }

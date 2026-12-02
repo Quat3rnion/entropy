@@ -1,6 +1,7 @@
 //! Controller HTTP API. The web board and the CLI use the same operations;
 //! the handler is a plain function so parity can be tested without a socket.
 
+use crate::chat_attachments::ChatAttachment;
 use crate::controller::Controller;
 use crate::dispatch::Decision;
 use crate::verifier::CheckOutcome;
@@ -1235,6 +1236,11 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
+            ("GET", ["api", "attachments", id]) => match self.controller.attachments.get(id) {
+                Ok(Some(record)) => ok(json!(record)),
+                Ok(None) => not_found(id),
+                Err(err) => bad(&err.to_string()),
+            },
             ("POST", ["api", "chat", "attachments"]) => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
@@ -1485,12 +1491,18 @@ impl Api {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
                 };
-                match self.controller.chat(
+                let attachments = match self.chat_attachments(&payload) {
+                    Ok(records) => records,
+                    Err(err) => return bad(&err),
+                };
+                match self.controller.chat_with(
                     payload["project_id"].as_str().unwrap_or(""),
                     payload["session_id"].as_str(),
                     payload["input"].as_str().unwrap_or(""),
                     payload["provider_id"].as_str(),
                     payload["route_key"].as_str(),
+                    &attachments,
+                    None,
                 ) {
                     Ok(response) => ok(json!(response)),
                     Err(err) => bad(&err),
@@ -1596,11 +1608,13 @@ impl Api {
                 if payload["id"].is_null() {
                     payload["id"] = json!(id);
                 }
-                // A client that does not send context windows keeps the
-                // discovered ones rather than wiping them.
-                if payload.get("context_windows").is_none() {
-                    if let Ok(Some(existing)) = self.controller.providers.get(id) {
+                // Older clients keep the discovered model metadata they omit.
+                if let Ok(Some(existing)) = self.controller.providers.get(id) {
+                    if payload.get("context_windows").is_none() {
                         payload["context_windows"] = json!(existing.context_windows);
+                    }
+                    if payload.get("modalities").is_none() {
+                        payload["modalities"] = json!(existing.modalities);
                     }
                 }
                 let config: crate::provider_config::ProviderConfig =
@@ -2816,6 +2830,32 @@ impl Api {
                 return Err(err.to_string());
             }
         };
+        let attachments = match self.chat_attachments(&payload) {
+            Ok(records) => records,
+            Err(err) => {
+                emit(&frame("error", &json!(err)));
+                return Err(err);
+            }
+        };
+        self.stream_chat_with(&payload, &attachments, emit)
+    }
+
+    fn chat_attachments(&self, payload: &Value) -> Result<Vec<ChatAttachment>, String> {
+        let Some(ids) = payload.get("attachment_ids") else {
+            return Ok(Vec::new());
+        };
+        let ids: Vec<String> = serde_json::from_value(ids.clone())
+            .map_err(|_| "attachment_ids must be an array of strings".to_string())?;
+        self.controller.resolve_chat_attachments(&ids)
+    }
+
+    fn stream_chat_with(
+        &self,
+        payload: &Value,
+        attachments: &[ChatAttachment],
+        emit: &mut dyn FnMut(&str),
+    ) -> Result<(), String> {
+        let frame = |event: &str, data: &Value| format!("event: {event}\ndata: {data}\n\n");
         let mut forward = |event: crate::chat_model::ChatEvent| {
             use crate::chat_model::ChatEvent;
             let text = match event {
@@ -2874,13 +2914,14 @@ impl Api {
             };
             emit(&text);
         };
-        let result = self.controller.chat_streaming(
+        let result = self.controller.chat_with(
             payload["project_id"].as_str().unwrap_or(""),
             payload["session_id"].as_str(),
             payload["input"].as_str().unwrap_or(""),
             payload["provider_id"].as_str(),
             payload["route_key"].as_str(),
-            &mut forward,
+            attachments,
+            Some(&mut forward),
         );
         match result {
             Ok(response) => {
@@ -2993,6 +3034,19 @@ impl Api {
                 let _ = request.respond(json_response(status, text));
                 return;
             }
+            let (payload, attachments) = match serde_json::from_str::<Value>(&body)
+                .map_err(|err| err.to_string())
+                .and_then(|payload| {
+                    self.chat_attachments(&payload)
+                        .map(|records| (payload, records))
+                }) {
+                Ok(input) => input,
+                Err(err) => {
+                    let (status, text) = bad(&err);
+                    let _ = request.respond(json_response(status, text));
+                    return;
+                }
+            };
             // tiny_http's chunked encoder buffers 8 KB before writing, which
             // would hold every small delta. Write the response head and the
             // chunk framing ourselves and flush after each event.
@@ -3011,7 +3065,7 @@ impl Api {
                 return;
             }
             let mut open = true;
-            let _ = self.stream_chat(&body, &mut |frame| {
+            let _ = self.stream_chat_with(&payload, &attachments, &mut |frame| {
                 if !open || frame.is_empty() {
                     return;
                 }
@@ -3032,6 +3086,25 @@ impl Api {
         // Browser screenshots are PNG files, served by id only after the
         // same sign-in and role check as every other read.
         if method == "GET" {
+            if let Some(id) = route
+                .strip_prefix("/api/attachments/")
+                .and_then(|suffix| suffix.strip_suffix("/content"))
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+            {
+                let response = match self.authorize("GET", &route, token.as_deref()) {
+                    Ok(()) => self.attachment_content(id),
+                    Err((status, text)) => json_response(status, text),
+                }
+                .with_header(http_header("X-Content-Type-Options", "nosniff"))
+                .with_header(http_header(
+                    "Content-Security-Policy",
+                    "default-src 'none'; sandbox",
+                ))
+                .with_header(http_header("Cache-Control", "private, max-age=3600"))
+                .with_header(http_header("Vary", "Cookie, Authorization"));
+                let _ = request.respond(response);
+                return;
+            }
             if let Some(id) = route.strip_prefix("/api/screenshots/") {
                 if let Err((status, text)) = self.authorize("GET", &route, token.as_deref()) {
                     let _ = request.respond(json_response(status, text));
@@ -3082,6 +3155,56 @@ impl Api {
         }
         let _ = request.respond(response);
     }
+
+    fn attachment_content(&self, id: &str) -> Response<std::io::Cursor<Vec<u8>>> {
+        let not_found_response = || {
+            let (status, text) = not_found(id);
+            json_response(status, text)
+        };
+        let record = match self.controller.attachments.get(id) {
+            Ok(Some(record)) => record,
+            Ok(None) => return not_found_response(),
+            Err(err) => return json_response(500, json!({"error": err.to_string()}).to_string()),
+        };
+        let bytes = match std::fs::read(&record.path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return not_found_response(),
+            Err(_) => {
+                return json_response(
+                    500,
+                    json!({"error": "attachment could not be read"}).to_string(),
+                )
+            }
+        };
+        let inline = crate::chat_attachments::is_inline_image(&record.mime);
+        let mut response = Response::from_data(bytes).with_header(http_header(
+            "Content-Type",
+            if inline {
+                &record.mime
+            } else {
+                "application/octet-stream"
+            },
+        ));
+        if !inline {
+            let filename: String = record
+                .name
+                .chars()
+                .map(|c| match c {
+                    ' '..='~' if !matches!(c, '"' | '\\' | '/' | '%') => c,
+                    _ => '_',
+                })
+                .collect();
+            response = response.with_header(http_header(
+                "Content-Disposition",
+                &format!("attachment; filename=\"{filename}\""),
+            ));
+        }
+        response
+    }
+}
+
+fn http_header(name: &str, value: &str) -> Header {
+    Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("valid HTTP header")
 }
 
 fn parse_json(text: &str) -> Value {

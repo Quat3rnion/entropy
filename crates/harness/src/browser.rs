@@ -1,13 +1,14 @@
 //! One controller-owned Chromium session, isolated by scope and driven over
 //! a private CDP pipe. No debug port, global browser profile, or shell input.
 
+use crate::chat_attachments::{AttachmentKind, AttachmentStore};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::{fs::PermissionsExt, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,7 @@ enum Scope {
 
 struct Request {
     scope: Scope,
+    attachment_scope: Option<(Arc<AttachmentStore>, String)>,
     args: Value,
     deadline: Instant,
     reply: mpsc::Sender<Result<String, String>>,
@@ -101,6 +103,7 @@ impl Browser {
         project: &str,
         card: Option<&str>,
         session: Option<&str>,
+        attachment_scope: Option<(Arc<AttachmentStore>, String)>,
         args: &Value,
     ) -> Result<String, String> {
         let action = args["action"]
@@ -169,6 +172,7 @@ impl Browser {
         let (reply, receive) = mpsc::channel();
         send.try_send(Request {
             scope,
+            attachment_scope,
             args: args.clone(),
             reply,
             deadline,
@@ -241,7 +245,12 @@ fn serve(recv: mpsc::Receiver<Request>, root: PathBuf, executable: PathBuf) {
                 let (_, page) = active
                     .as_mut()
                     .ok_or("no browser session; use browser open first")?;
-                let result = page.action(&root, &request.args, request.deadline);
+                let result = page.action(
+                    &root,
+                    &request.args,
+                    request.deadline,
+                    request.attachment_scope.as_ref(),
+                );
                 if result.is_err() && (action == "open" || page.failed) {
                     active = None;
                 }
@@ -510,7 +519,13 @@ impl Page {
         Ok(result["result"]["value"].clone())
     }
 
-    fn action(&mut self, root: &Path, args: &Value, deadline: Instant) -> Result<String, String> {
+    fn action(
+        &mut self,
+        root: &Path,
+        args: &Value,
+        deadline: Instant,
+        attachment_scope: Option<&(Arc<AttachmentStore>, String)>,
+    ) -> Result<String, String> {
         let action = args["action"].as_str().expect("validated action");
         if action == "open" {
             self.loaded = None;
@@ -561,9 +576,24 @@ impl Page {
                 let id = format!("shot-{}", uuid::Uuid::new_v4());
                 let dir = root.join("screenshots");
                 std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
-                let path = dir.join(format!("{id}.png"));
-                std::fs::write(&path, png).map_err(|err| err.to_string())?;
-                Ok(json!({"id":id,"path":path,"title":title}).to_string())
+                let name = format!("{id}.png");
+                let path = dir.join(&name);
+                std::fs::write(&path, &png).map_err(|err| err.to_string())?;
+                let (store, session) =
+                    attachment_scope.ok_or("no attachment session for screenshot")?;
+                let record = store
+                    .store_bytes(
+                        session,
+                        &name,
+                        "image/png",
+                        &png,
+                        AttachmentKind::Screenshot,
+                    )
+                    .map_err(|err| err.to_string())?;
+                Ok(
+                    json!({"id":id,"path":path,"title":title,"attachment_id":record.id})
+                        .to_string(),
+                )
             }
             "click" | "type" => {
                 // The selector is a JSON string, not executable Javascript.

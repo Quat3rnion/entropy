@@ -1,0 +1,118 @@
+M59: Chat image attachments
+===========================
+
+Backend task: t_54fa00f4 (parent t_25696520)
+No new dependencies. No web edits, staging, commits, or pushes.
+
+Contract
+--------
+1. Attachment records keep their existing fields and add kind: upload,
+   generated, or screenshot. Existing database rows and JSON records that
+   omit kind default to upload. AttachmentStore adds get(id) and
+   store_bytes(session_id, name, mime, bytes, kind). New files use only their
+   generated ID as a path component; the session scope stays in the record.
+2. GET /api/attachments/:id returns the same record JSON as the list.
+   GET /api/attachments/:id/content returns raw bytes. Unknown IDs return
+   404. Both reads require Viewer when panel sign-in is on; unauthenticated
+   requests get 401. Existing upload and delete routes remain Operator
+   writes. PNG, JPEG, WebP, and GIF use their registered MIME type inline.
+   Other content, including SVG, uses application/octet-stream and
+   Content-Disposition: attachment; filename="<sanitised name>".
+   The content route sends X-Content-Type-Options: nosniff,
+   Content-Security-Policy: default-src 'none'; sandbox, and
+   Cache-Control: private, max-age=3600; it varies the cache by the
+   Cookie and Authorization headers.
+3. Browser screenshot output adds attachment_id to its existing id, path,
+   and title JSON fields. It still writes the legacy PNG and
+   GET /api/screenshots/:id still works.
+4. provider_image_generate and provider_image_edit write the workspace
+   copy and a generated attachment. Tool output adds both lines:
+     attachment_id: <id>
+     embed: ![<short prompt>](attachment:<id>)
+5. Agent-made attachments use the chat session ID, chat:<project_id>
+   for sessionless chat, or the card-run session ID.
+6. POST /api/chat and POST /api/chat/stream accept an optional array of
+   strings, attachment_ids. Unknown IDs, malformed arrays, or more than
+   eight supported images return HTTP 400 before inference. Image-only
+   turns can send empty input. Supported image types have a 10 MiB limit.
+   For each attachment the model sees [attachment <id>: <name>].
+   Non-vision models see [image <name> attached; this model cannot see images].
+   Non-image attachments supply attachment "<name>": <absolute path>.
+7. Provider discovery reads architecture.input_modalities, input_modalities,
+   or modalities.input. It stores a modalities map by model ID. PUT keeps
+   it when omitted. Missing metadata stays unknown; no support is inferred
+   from the protocol or model name. The operator can use an exact
+   capability:vision:<model> marker to opt a model in.
+8. ModelMessage::UserImages carries text and in-memory ImageInput values.
+   OpenAI gets text and image_url data-URL parts; Anthropic gets text and
+   base64 image source blocks; Gemini gets text and inlineData parts.
+   The context estimate counts 256 tokens per image and compaction keeps
+   image parts of retained turns. Internal diagnostics, traces, transcripts,
+   and SSE events do not serialize image payloads. Image-bearing chat
+   request failures omit upstream response bodies that can echo the image.
+9. Vision adapters get [image from <tool>] and the image immediately after
+   a tool result, or after the full result batch for simultaneous calls.
+   The loop keeps the latest two tool images and replaces older ones with
+   [earlier image omitted]. Non-vision adapters get no additional message.
+10. Recorded chat writes role "attachments" with text {"ids":[...]}
+    immediately after the user entry in the same transaction. Tool entries
+    keep the attachment ID in their output. Later recorded chat turns can
+    resolve the user attachments again from the stored IDs.
+11. The chat system prompt and image tool descriptions teach the
+    ![alt](attachment:ID) form and tell the model not to invent IDs.
+
+No requested API fields, routes, or event shapes changed from the
+contract. The content route adds Vary for cache isolation.
+
+Verification
+------------
+RED: m59-red-content.log showed missing metadata (404) and the legacy kind
+was null. m59-red-discovery.log showed the missing modalities map.
+m59-red-chat.log showed invalid IDs returned 200 and missing vision parts.
+m59-red-tools.log showed missing attachment IDs in provider-image and
+Chromium tool output. Build logs are under /arboretum.
+
+GREEN: TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-m59-target
+cargo test -p harness --test m59_images
+  content_routes_require_auth_and_serve_only_safe_types_inline ... pass
+  legacy_attachment_rows_default_to_upload ... pass
+  discovery_records_reported_modalities_and_put_keeps_them ... pass
+  non_vision_chat_gets_a_text_note_and_invalid_requests_are_400 ... pass
+  vision_chat_uploads_send_image_parts_and_record_ids_not_payloads ... pass
+  anthropic_and_gemini_encode_user_images ... pass
+  generated_and_edited_images_are_saved_and_only_latest_two_feed_back ... pass
+  screenshot_is_a_scoped_attachment_and_legacy_png_route_still_works ... pass
+  image_only_stream_and_provider_errors_never_return_the_payload ... pass
+  card_run_images_use_the_card_run_session ... pass
+Live local Chromium was exercised. Model and image providers were mocks.
+
+Workspace: TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-m59-target
+cargo test --workspace --no-fail-fast
+The workspace runs on a scratch copy of the same crates and lockfiles so
+tests do not overwrite unrelated tracked evidence. The crate trees match.
+101 groups passed (97 integration and 4 unit/doc), 387 tests passed,
+0 failed, 0 ignored. m38_lsp passed 5/5 in the workspace run; no rerun
+was needed. Full log: /arboretum/m59-workspace.log.
+
+cargo fmt --all, cargo fmt --all -- --check, and
+git diff --check -- crates docs/evidence/M59-images.txt passed.
+
+Files
+-----
+crates/cli/src/main.rs
+crates/harness/src/{agent,browser,card_run,chat_attachments,chat_model,
+chat_tools,compaction,controller,provider_capabilities,provider_config,
+server,sessions,tools}.rs
+crates/harness/tests/{m23_real_chat,m25_provider_probe,m51_chat_stream,
+m59_images}.rs
+docs/evidence/M59-images.txt
+
+Caveats
+-------
+The latest-two tool-image window applies to a running agent loop, not to
+new chat turns after that loop ends. Recorded tool rows retain IDs for UI
+display. Recorded user-upload parts can be reloaded while the files exist.
+The inline allowlist uses the declared MIME type; it is not image validation.
+Provider-specific model limits can be lower than the controller limit.
+Standalone ToolRegistry use without a controller attachment scope still
+keeps the workspace copy but does not have a session attachment to register.

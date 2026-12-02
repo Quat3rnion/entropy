@@ -62,6 +62,7 @@ fn provider(base: &str, protocol: ProviderProtocol) -> harness::provider_config:
         models: Vec::new(),
         max_concurrency: None,
         context_windows: Default::default(),
+        modalities: Default::default(),
         enabled: true,
     }
 }

@@ -78,6 +78,26 @@ fn is_event_stream(response: &reqwest::blocking::Response) -> bool {
         .is_some_and(|value| value.starts_with("text/event-stream"))
 }
 
+/// Providers can echo rejected request bodies. Do not return an upstream
+/// error body when the request included image bytes.
+fn request_status_error(
+    status: u16,
+    body: &str,
+    secret: Option<&str>,
+    messages: &[ModelMessage],
+) -> ChatModelError {
+    if messages
+        .iter()
+        .any(|message| matches!(message, ModelMessage::UserImages { .. }))
+    {
+        ChatModelError::Http(format!(
+            "HTTP {status}: provider rejected a request containing images"
+        ))
+    } else {
+        status_error(status, body, secret)
+    }
+}
+
 /// Send one turn with tools. Reasoning and answer increments go to `sink`.
 pub fn converse(
     provider: &ProviderConfig,
@@ -109,6 +129,13 @@ fn openai_messages(messages: &[ModelMessage]) -> Vec<Value> {
         .map(|message| match message {
             ModelMessage::System(text) => json!({"role": "system", "content": text}),
             ModelMessage::User(text) => json!({"role": "user", "content": text}),
+            ModelMessage::UserImages { text, images } => {
+                let mut content = vec![json!({"type":"text","text":text})];
+                content.extend(images.iter().map(|image| json!({
+                    "type":"image_url","image_url":{"url":format!("data:{};base64,{}", image.mime, image.data_base64)}
+                })));
+                json!({"role":"user","content":content})
+            }
             ModelMessage::Assistant { text, tool_calls } => {
                 let mut value = json!({
                     "role": "assistant",
@@ -176,13 +203,13 @@ fn openai(
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
         let raw = response.text().unwrap_or_default();
-        return Err(status_error(status, &raw, secret));
+        return Err(request_status_error(status, &raw, secret, messages));
     }
     let mut acc = Accumulator::new(sink);
     let mut sample = UsageSample::default();
     // index -> (id, name, arguments text)
     let mut calls: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
-    let mut usage = |usage: &Value, sample: &mut UsageSample| {
+    let usage = |usage: &Value, sample: &mut UsageSample| {
         if usage.is_object() {
             sample.input_tokens = usage["prompt_tokens"].as_u64().unwrap_or(0);
             sample.output_tokens = usage["completion_tokens"].as_u64().unwrap_or(0);
@@ -305,6 +332,13 @@ fn anthropic_messages(messages: &[ModelMessage]) -> Vec<Value> {
         match message {
             ModelMessage::System(_) => {}
             ModelMessage::User(text) => push("user", vec![json!({"type": "text", "text": text})]),
+            ModelMessage::UserImages { text, images } => {
+                let mut blocks = vec![json!({"type":"text","text":text})];
+                blocks.extend(images.iter().map(|image| json!({
+                    "type":"image","source":{"type":"base64","media_type":image.mime,"data":image.data_base64},
+                })));
+                push("user", blocks);
+            }
             ModelMessage::Assistant { text, tool_calls } => {
                 let mut blocks = Vec::new();
                 if !text.is_empty() {
@@ -361,7 +395,7 @@ fn anthropic(
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
         let raw = response.text().unwrap_or_default();
-        return Err(status_error(status, &raw, secret));
+        return Err(request_status_error(status, &raw, secret, messages));
     }
     let mut acc = Accumulator::new(sink);
     let mut sample = UsageSample::default();
@@ -492,6 +526,15 @@ fn gemini(
             ModelMessage::User(text) => {
                 contents.push(json!({"role": "user", "parts": [{"text": text}]}))
             }
+            ModelMessage::UserImages { text, images } => {
+                let mut parts = vec![json!({"text":text})];
+                parts.extend(images.iter().map(|image| {
+                    json!({
+                        "inlineData":{"mimeType":image.mime,"data":image.data_base64}
+                    })
+                }));
+                contents.push(json!({"role":"user","parts":parts}));
+            }
             ModelMessage::Assistant { text, tool_calls } => {
                 let mut parts = Vec::new();
                 if !text.is_empty() {
@@ -542,7 +585,7 @@ fn gemini(
         .text()
         .map_err(|err| ChatModelError::Decode(err.to_string()))?;
     if !(200..300).contains(&status) {
-        return Err(status_error(status, &raw, secret));
+        return Err(request_status_error(status, &raw, secret, messages));
     }
     let parsed: Value =
         serde_json::from_str(&raw).map_err(|err| ChatModelError::Decode(err.to_string()))?;
@@ -594,6 +637,8 @@ pub fn message_tokens(message: &ModelMessage) -> usize {
         ModelMessage::System(text) | ModelMessage::User(text) => {
             crate::compaction::estimate_tokens(text)
         }
+        ModelMessage::UserImages { text, images } => crate::compaction::estimate_tokens(text)
+            .saturating_add(images.len().saturating_mul(crate::compaction::IMAGE_TOKENS)),
         ModelMessage::ToolResult { output, .. } => crate::compaction::estimate_tokens(output),
         ModelMessage::Assistant { text, tool_calls } => {
             crate::compaction::estimate_tokens(text)
@@ -688,6 +733,10 @@ impl ProviderAdapter {
 impl ModelAdapter for ProviderAdapter {
     fn route(&self) -> InferenceRoute {
         Self::route_for(&self.provider)
+    }
+
+    fn accepts_images(&self) -> bool {
+        self.provider.accepts_images(&self.provider.model)
     }
 
     fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {

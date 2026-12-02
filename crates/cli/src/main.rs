@@ -821,6 +821,7 @@ fn bugfix(dir: &PathBuf, adapter: &str, offline: bool) -> Result<(), String> {
             providers: Some(controller.providers.as_ref()),
             agent: Some("cli-worker".to_string()),
             project: Some(card.project_id.clone()),
+            attachment_scope: None,
         },
         board: Some(controller.board.clone()),
         journal: Some(journal.clone()),

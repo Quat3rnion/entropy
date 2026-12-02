@@ -4,14 +4,15 @@
 //! the same directory. A disconnected client cannot cause a second run: the
 //! dispatcher reserves one attempt, and the journal records one intent.
 
+use crate::agent::ModelMessage;
 use crate::agents::AgentRegistry;
 use crate::auth::AuthStore;
 use crate::board::Board;
 use crate::board::CardStatus;
 use crate::boards::BoardRegistry;
 use crate::budget::{Budget, BudgetLedger};
-use crate::chat_attachments::AttachmentStore;
-use crate::chat_model::{self, ChatMessage};
+use crate::chat_attachments::{is_inline_image, AttachmentStore, ChatAttachment, MAX_BYTES};
+use crate::chat_model;
 use crate::dispatch::{Decision, Dispatcher, WaitReason};
 use crate::effect::EffectLedger;
 use crate::extension_catalog::ExtensionManager;
@@ -447,7 +448,10 @@ impl Controller {
         provider: &ProviderConfig,
         secret: Option<String>,
         system: &str,
-        history: &[ChatMessage],
+        input: &str,
+        attachments: &[ChatAttachment],
+        transcript: &[crate::sessions::TranscriptEntry],
+        answers: &[crate::interactions::Interaction],
         sink: Option<&mut dyn FnMut(chat_model::ChatEvent)>,
     ) -> Result<ChatTurn, String> {
         let agent = self.agents.global().map_err(|e| e.to_string())?;
@@ -507,20 +511,44 @@ impl Controller {
             local_only: false,
             offline: false,
         };
-        let (earlier, goal) = match history.split_last() {
-            Some((last, earlier)) => (earlier, last.content.clone()),
-            None => (&history[..0], String::new()),
-        };
-        let earlier: Vec<crate::agent::ModelMessage> = earlier
-            .iter()
-            .map(|message| match message.role.as_str() {
-                "assistant" => crate::agent::ModelMessage::Assistant {
-                    text: message.content.clone(),
+        let vision = provider.accepts_images(&provider.model);
+        let mut earlier = Vec::new();
+        if !answers.is_empty() {
+            earlier.push(ModelMessage::User(crate::interactions::operator_answers(
+                answers,
+            )));
+        }
+        for (index, entry) in transcript.iter().enumerate() {
+            match entry.role.as_str() {
+                "assistant" => earlier.push(ModelMessage::Assistant {
+                    text: entry.text.clone(),
                     tool_calls: Vec::new(),
-                },
-                _ => crate::agent::ModelMessage::User(message.content.clone()),
-            })
-            .collect();
+                }),
+                "user" => {
+                    let records = transcript
+                        .get(index + 1)
+                        .filter(|next| next.role == "attachments")
+                        .and_then(|next| {
+                            serde_json::from_str::<RecordedAttachments>(&next.text).ok()
+                        })
+                        .map(|row| {
+                            row.ids
+                                .iter()
+                                .filter_map(|id| self.attachments.get(id).ok().flatten())
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    let (text, images) = chat_user_parts(&entry.text, &records, vision);
+                    earlier.push(if images.is_empty() {
+                        ModelMessage::User(text)
+                    } else {
+                        ModelMessage::UserImages { text, images }
+                    });
+                }
+                _ => {}
+            }
+        }
+        let (goal, images) = chat_user_parts(input, attachments, vision);
         let root = self
             .board
             .project(project_id)
@@ -544,6 +572,10 @@ impl Controller {
                 schedules: Some(self.schedules.clone()),
                 agent: Some(agent.name.clone()),
                 project: Some(project_id.to_string()),
+                attachment_scope: Some((
+                    self.attachments.clone(),
+                    attachment_scope(project_id, session_id),
+                )),
             },
             board: Some(self.board.clone()),
             journal: Journal::open(&self.dir.join("journal.db"))
@@ -569,6 +601,7 @@ impl Controller {
                     permissions: Some(self.permissions.as_ref()),
                     plugins: Some(self.plugins.as_ref()),
                     history: Some(&earlier),
+                    user_images: &images,
                     system_extra: Some(system),
                     observer: Some(&observer),
                     context_budget: Some(budget),
@@ -1674,6 +1707,7 @@ impl Controller {
                 for (model, window) in &probe.context_windows {
                     provider.context_windows.insert(model.clone(), *window);
                 }
+                provider.modalities.extend(probe.modalities.clone());
                 if !markers.is_empty() {
                     provider.models.extend(markers);
                 }
@@ -1775,7 +1809,15 @@ impl Controller {
         provider_id: Option<&str>,
         route_key: Option<&str>,
     ) -> Result<orchestrator::ChatResponse, String> {
-        self.chat_with(project_id, session_id, input, provider_id, route_key, None)
+        self.chat_with(
+            project_id,
+            session_id,
+            input,
+            provider_id,
+            route_key,
+            &[],
+            None,
+        )
     }
 
     /// Chat with the answer streamed: each reasoning or answer increment goes
@@ -1796,17 +1838,46 @@ impl Controller {
             input,
             provider_id,
             route_key,
+            &[],
             Some(sink),
         )
     }
 
-    fn chat_with(
+    pub(crate) fn resolve_chat_attachments(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<ChatAttachment>, String> {
+        let mut attachments = Vec::with_capacity(ids.len());
+        let mut images = 0;
+        for id in ids {
+            let record = self
+                .attachments
+                .get(id)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("attachment not found: {id}"))?;
+            if is_inline_image(&record.mime) {
+                images += 1;
+                if images > 8 {
+                    return Err("a message can contain at most 8 images".into());
+                }
+                if record.size == 0 || record.size > MAX_BYTES {
+                    return Err("image attachments must be between 1 byte and 10 MB".into());
+                }
+            }
+            attachments.push(record);
+        }
+        Ok(attachments)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn chat_with(
         &self,
         project_id: &str,
         session_id: Option<&str>,
         input: &str,
         provider_id: Option<&str>,
         route_key: Option<&str>,
+        attachments: &[ChatAttachment],
         sink: Option<&mut dyn FnMut(chat_model::ChatEvent)>,
     ) -> Result<orchestrator::ChatResponse, String> {
         if let Some(id) = session_id {
@@ -1876,33 +1947,26 @@ impl Controller {
             }
         };
 
-        let mut history: Vec<ChatMessage> = Vec::new();
         let answers = if is_command {
             Vec::new()
         } else {
             self.interactions
                 .deferred_answers(project_id, None, session_id)?
         };
-        if !answers.is_empty() {
-            history.push(ChatMessage::user(crate::interactions::operator_answers(
-                &answers,
-            )));
-        }
+        let transcript = session_id
+            .and_then(|id| self.sessions.transcript(id).ok())
+            .unwrap_or_default();
         if let Some(id) = session_id {
-            if let Ok(entries) = self.sessions.transcript(id) {
-                for entry in entries {
-                    match entry.role.as_str() {
-                        "assistant" => history.push(ChatMessage::assistant(entry.text)),
-                        "user" => history.push(ChatMessage::user(entry.text)),
-                        _ => {}
-                    }
-                }
-            }
-        }
-        history.push(ChatMessage::user(input));
-
-        if let Some(id) = session_id {
-            let _ = self.sessions.append(id, "user", input);
+            self.sessions
+                .append_chat_user(
+                    id,
+                    input,
+                    &attachments
+                        .iter()
+                        .map(|record| record.id.as_str())
+                        .collect::<Vec<_>>(),
+                )
+                .map_err(|err| err.to_string())?;
         }
 
         if !is_command {
@@ -1943,7 +2007,7 @@ impl Controller {
                     // The loop prefixes the orchestrator prompt and supplies
                     // the tool schemas. Add chat-specific guidance and context.
                     let system = format!(
-                        "You are answering the operator in Entropy chat. Be concise and concrete. Call the tools you were given to inspect and change the project; never claim a tool result you did not receive. Never invent project state; say plainly when information is missing. Use the memory tool for durable preferences, corrections and lessons; skills you create need operator approval. Skills available: {}.\n{CHAT_INTERACTIONS}\n{memory_context}{skill_context}",
+                        "You are answering the operator in Entropy chat. Be concise and concrete. Call the tools you were given to inspect and change the project; never claim a tool result you did not receive. Never invent project state; say plainly when information is missing. Use the memory tool for durable preferences, corrections and lessons; skills you create need operator approval. Skills available: {}.\nShow an image in your answer with ![alt](attachment:ID) using an attachment ID from a tool result or the user's message. Never invent an attachment ID.\n{CHAT_INTERACTIONS}\n{memory_context}{skill_context}",
                         skills.join(", ")
                     );
                     match self.providers.resolve_secret(&provider.id) {
@@ -1978,7 +2042,16 @@ impl Controller {
                             };
                             let _ = &permit;
                             let outcome = self.chat_agent_turn(
-                                project_id, session_id, &provider, secret, &system, &history, sink,
+                                project_id,
+                                session_id,
+                                &provider,
+                                secret,
+                                &system,
+                                input,
+                                attachments,
+                                &transcript,
+                                &answers,
+                                sink,
                             );
                             match outcome {
                                 Ok(turn) => {
@@ -2090,6 +2163,10 @@ impl Controller {
                             schedules: Some(self.schedules.clone()),
                             agent: Some("orchestrator".to_string()),
                             project: Some(project_id.to_string()),
+                            attachment_scope: Some((
+                                self.attachments.clone(),
+                                attachment_scope(project_id, session_id),
+                            )),
                         },
                         board: Some(self.board.clone()),
                         journal: Some(Arc::new(
@@ -2221,6 +2298,46 @@ impl Controller {
         self.budgets.cancel(card_id).map_err(|e| e.to_string())?;
         Ok(())
     }
+}
+
+#[derive(serde::Deserialize)]
+struct RecordedAttachments {
+    ids: Vec<String>,
+}
+
+fn chat_user_parts(
+    input: &str,
+    attachments: &[ChatAttachment],
+    vision: bool,
+) -> (String, Vec<crate::agent::ImageInput>) {
+    use std::fmt::Write;
+    let mut text = input.to_string();
+    let mut images = Vec::new();
+    for record in attachments {
+        let name = record.name.replace(['\r', '\n'], " ");
+        let _ = write!(text, "\n[attachment {}: {name}]", record.id);
+        if !is_inline_image(&record.mime) {
+            let path =
+                std::path::absolute(&record.path).unwrap_or_else(|_| PathBuf::from(&record.path));
+            let _ = write!(text, "\nattachment \"{name}\": {}", path.display());
+        } else if !vision {
+            let _ = write!(
+                text,
+                "\n[image {name} attached; this model cannot see images]"
+            );
+        } else if let Ok(image) = record.image_input() {
+            images.push(image);
+        } else {
+            let _ = write!(text, "\n[image {name} attached; image data is unavailable]");
+        }
+    }
+    (text, images)
+}
+
+fn attachment_scope(project_id: &str, session_id: Option<&str>) -> String {
+    session_id
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("chat:{project_id}"))
 }
 
 /// One chat answer produced through the agent loop.

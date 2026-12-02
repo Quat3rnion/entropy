@@ -256,6 +256,31 @@ impl SessionRegistry {
         Ok(())
     }
 
+    /// Keep a user's attachment references adjacent to their text even if
+    /// other turns or tools are writing to the same transcript.
+    pub(crate) fn append_chat_user(
+        &self,
+        id: &str,
+        text: &str,
+        ids: &[&str],
+    ) -> Result<(), SessionError> {
+        if ids.is_empty() {
+            return self.append(id, "user", text);
+        }
+        let mut conn = self.lock()?;
+        (|| -> rusqlite::Result<()> {
+            let tx = conn.transaction()?;
+            let at = Utc::now().to_rfc3339();
+            let refs = serde_json::json!({"ids": ids}).to_string();
+            tx.execute(
+                "INSERT INTO transcript (session_id, at, role, text) VALUES (?1, ?2, 'user', ?3), (?1, ?2, 'attachments', ?4)",
+                params![id, at, text, refs],
+            )?;
+            tx.execute("UPDATE sessions SET updated_at = ?1 WHERE id = ?2", params![at, id])?;
+            tx.commit()
+        })().map_err(|err| SessionError::Io(format!("append: {err}")))
+    }
+
     /// Record that `session_id` is a run of `card_id`.
     pub fn link_card(&self, card_id: &str, session_id: &str) -> Result<(), SessionError> {
         self.lock()?

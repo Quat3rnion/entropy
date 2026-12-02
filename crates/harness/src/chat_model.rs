@@ -438,6 +438,7 @@ pub struct ProviderProbe {
     /// Context window per model id, when the models listing reports one
     /// (context_length, max_model_len, max_input_tokens, inputTokenLimit...).
     pub context_windows: std::collections::BTreeMap<String, u64>,
+    pub modalities: std::collections::BTreeMap<String, Vec<String>>,
     pub error: Option<String>,
 }
 
@@ -482,6 +483,7 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
             status: 0,
             models: Vec::new(),
             context_windows: Default::default(),
+            modalities: Default::default(),
             error: Some("provider has no endpoint".to_string()),
         };
     };
@@ -496,6 +498,7 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
                 status: 0,
                 models: Vec::new(),
                 context_windows: Default::default(),
+                modalities: Default::default(),
                 error: Some(err.to_string()),
             }
         }
@@ -519,6 +522,7 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
                 status: 0,
                 models: Vec::new(),
                 context_windows: Default::default(),
+                modalities: Default::default(),
                 error: Some(TraceStore::redact(&err.to_string())),
             }
         }
@@ -532,6 +536,7 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
                 status,
                 models: Vec::new(),
                 context_windows: Default::default(),
+                modalities: Default::default(),
                 error: Some(err.to_string()),
             }
         }
@@ -542,6 +547,7 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
             status,
             models: Vec::new(),
             context_windows: Default::default(),
+            modalities: Default::default(),
             error: Some(status_error(status, &raw, secret).to_string()),
         };
     }
@@ -553,6 +559,7 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
                 status,
                 models: Vec::new(),
                 context_windows: Default::default(),
+                modalities: Default::default(),
                 error: Some(format!("models response could not be read: {err}")),
             }
         }
@@ -564,6 +571,7 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
         .unwrap_or_default();
     let mut models = Vec::new();
     let mut context_windows = std::collections::BTreeMap::new();
+    let mut modalities = std::collections::BTreeMap::new();
     for row in &rows {
         // Gemini lists "models/<id>" under "name".
         let id = row["id"].as_str().or_else(|| {
@@ -576,6 +584,23 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
             if let Some(window) = context_window_of(row) {
                 context_windows.insert(id.to_string(), window);
             }
+            if let Some(kinds) = [
+                &row["architecture"]["input_modalities"],
+                &row["input_modalities"],
+                &row["modalities"]["input"],
+            ]
+            .into_iter()
+            .find_map(Value::as_array)
+            {
+                modalities.insert(
+                    id.to_string(),
+                    kinds
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect(),
+                );
+            }
         }
     }
     ProviderProbe {
@@ -583,6 +608,7 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
         status,
         models,
         context_windows,
+        modalities,
         error: None,
     }
 }

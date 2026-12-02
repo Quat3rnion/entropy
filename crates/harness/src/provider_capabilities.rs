@@ -200,6 +200,10 @@ fn gemini_image(
     let status = response.status().as_u16();
     let text = response.text().map_err(|e| e.to_string())?;
     if !(200..300).contains(&status) {
+        // Image edit errors can echo the base64 input. Never put it in tool history.
+        if input_image.is_some() {
+            return Err(format!("Gemini image edit returned HTTP {status}"));
+        }
         return Err(format!(
             "Gemini returned HTTP {status}: {}",
             crate::traces::TraceStore::redact(&text)
@@ -353,13 +357,7 @@ fn openai_image_edit(
     let status = response.status().as_u16();
     let text = response.text().map_err(|e| e.to_string())?;
     if !(200..300).contains(&status) {
-        return Err(format!(
-            "image editing returned HTTP {status}: {}",
-            crate::traces::TraceStore::redact(&text)
-                .chars()
-                .take(300)
-                .collect::<String>()
-        ));
+        return Err(format!("image editing returned HTTP {status}"));
     }
     let parsed: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let data = parsed["data"]

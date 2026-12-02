@@ -89,6 +89,7 @@ fn tool_context<'a>(
             providers: Some(controller.providers.as_ref()),
             agent: Some("controller".to_string()),
             project: Some(card.project_id.clone()),
+            attachment_scope: None,
         },
         board: Some(controller.board.clone()),
         journal: Some(Arc::new(crate::journal::Journal::open_in_memory().unwrap())),
@@ -220,7 +221,7 @@ pub fn run_card(
         .run_for_card(card_id)
         .map_err(|error| error.to_string())?
         .ok_or("reserved card has no worker run")?;
-    let ctx = tool_context(controller, &card, directory.clone());
+    let mut ctx = tool_context(controller, &card, directory.clone());
     let mut policy = policy_for(controller, &card, run);
     policy.offline |= run.offline;
     // Without an injected router the run uses the configured provider, the
@@ -320,6 +321,7 @@ pub fn run_card(
         .ok();
     if let Some(session) = &session {
         let _ = controller.sessions.link_card(&card.id, &session.id);
+        ctx.services.attachment_scope = Some((controller.attachments.clone(), session.id.clone()));
     }
     let options = RunOptions {
         agent: run.agent.as_ref(),

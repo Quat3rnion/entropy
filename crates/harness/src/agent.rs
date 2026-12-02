@@ -11,7 +11,6 @@ use crate::model_routing::{ModelRouteStore, ModelTarget};
 use crate::provider_config::{AuthStatus, ProviderKind, ProviderStore};
 use crate::sessions::{InjectionKind, SessionRegistry, SessionStatus};
 use crate::tool_permissions::{PermissionStore, ToolPermission};
-use crate::tools::ToolServices;
 use crate::tools::{ToolContext, ToolEgress, ToolRegistry, ToolResult};
 use crate::traces::{TraceEvent, TraceOutcome, TraceStore};
 use crate::usage::{UsageLedger, UsageRecord, UsageSample};
@@ -113,6 +112,10 @@ impl std::error::Error for AgentError {}
 pub enum ModelMessage {
     System(String),
     User(String),
+    UserImages {
+        text: String,
+        images: Vec<ImageInput>,
+    },
     /// The model's own turn. Tool protocols require the call that a result
     /// answers to precede that result in the history.
     Assistant {
@@ -123,6 +126,20 @@ pub enum ModelMessage {
         id: String,
         output: String,
     },
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ImageInput {
+    pub mime: String,
+    pub data_base64: String,
+}
+
+impl fmt::Debug for ImageInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImageInput")
+            .field("mime", &self.mime)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -141,6 +158,9 @@ pub enum ModelResponse {
 pub trait ModelAdapter: Send {
     fn route(&self) -> InferenceRoute;
     fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError>;
+    fn accepts_images(&self) -> bool {
+        false
+    }
     /// Usage observed by this adapter for its replies. Defaults to unknown.
     fn sample(&self) -> UsageSample {
         UsageSample::default()
@@ -299,6 +319,8 @@ pub struct RunOptions<'a> {
     /// Earlier conversation turns placed between the system prompt and the
     /// goal (interactive chat).
     pub history: Option<&'a [ModelMessage]>,
+    /// Image data for the initial user turn. Never included in logs.
+    pub user_images: &'a [ImageInput],
     /// Extra system text appended after the agent's own prompt (memory and
     /// approved-skill context for chat).
     pub system_extra: Option<&'a str>,
@@ -333,6 +355,7 @@ impl Default for RunOptions<'_> {
             interactions: None,
             context_budget: None,
             history: None,
+            user_images: &[],
             system_extra: None,
             observer: None,
             tool_errors_to_model: false,
@@ -589,7 +612,15 @@ impl AgentLoop {
                 if let Some(history) = options.history {
                     messages.extend(history.iter().cloned());
                 }
-                messages.push(ModelMessage::User(goal.to_string()));
+                messages.push(if options.user_images.is_empty() {
+                    ModelMessage::User(goal.to_string())
+                } else {
+                    ModelMessage::UserImages {
+                        text: goal.to_string(),
+                        images: options.user_images.to_vec(),
+                    }
+                });
+                let mut tool_image_positions = VecDeque::new();
                 let mut steps = Vec::new();
                 loop {
                     if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
@@ -640,39 +671,27 @@ impl AgentLoop {
                     // The system prompt and the recent window survive; the elided
                     // middle is summarized so constraints and open work survive.
                     if let Some(budget) = options.context_budget {
-                        let tokens: usize = messages
-                            .iter()
-                            .map(|message| match message {
-                                ModelMessage::System(text) | ModelMessage::User(text) => {
-                                    crate::compaction::estimate_tokens(text)
-                                }
-                                ModelMessage::ToolResult { output, .. } => {
-                                    crate::compaction::estimate_tokens(output)
-                                }
-                                ModelMessage::Assistant { text, tool_calls } => {
-                                    crate::compaction::estimate_tokens(text)
-                                        + crate::compaction::estimate_tokens(
-                                            &serde_json::to_string(tool_calls).unwrap_or_default(),
-                                        )
-                                }
-                            })
-                            .sum();
+                        let tokens: usize =
+                            messages.iter().map(crate::chat_tools::message_tokens).sum();
                         if tokens > budget {
                             let compact_messages: Vec<crate::compaction::CompactMessage> = messages
                                 .iter()
-                                .filter(|message| !matches!(message, ModelMessage::System(_)))
-                                .map(|message| crate::compaction::CompactMessage {
-                                    id: String::new(),
+                                .enumerate()
+                                .filter(|(_, message)| !matches!(message, ModelMessage::System(_)))
+                                .map(|(index, message)| crate::compaction::CompactMessage {
+                                    id: index.to_string(),
                                     role: match message {
-                                        ModelMessage::User(_) => "user".to_string(),
+                                        ModelMessage::User(_) | ModelMessage::UserImages { .. } => {
+                                            "user".to_string()
+                                        }
                                         ModelMessage::ToolResult { .. } => "tool".to_string(),
                                         ModelMessage::System(_) => "system".to_string(),
                                         ModelMessage::Assistant { .. } => "assistant".to_string(),
                                     },
                                     text: match message {
-                                        ModelMessage::System(text) | ModelMessage::User(text) => {
-                                            text.clone()
-                                        }
+                                        ModelMessage::System(text)
+                                        | ModelMessage::User(text)
+                                        | ModelMessage::UserImages { text, .. } => text.clone(),
                                         ModelMessage::ToolResult { output, .. } => output.clone(),
                                         // Compaction drops call ids, so a kept
                                         // call is replayed as plain text, like
@@ -692,10 +711,16 @@ impl AgentLoop {
                                                 .to_string()
                                         }
                                     },
-                                    images: 0,
+                                    images: match message {
+                                        ModelMessage::UserImages { images, .. } => images.len(),
+                                        _ => 0,
+                                    },
                                     thinking: None,
                                     // Keep the goal and the latest tool results.
-                                    protected: matches!(message, ModelMessage::User(_)),
+                                    protected: matches!(
+                                        message,
+                                        ModelMessage::User(_) | ModelMessage::UserImages { .. }
+                                    ),
                                 })
                                 .collect();
                             let result = crate::compaction::compact(
@@ -709,6 +734,7 @@ impl AgentLoop {
                                     "[context summary] {summary}"
                                 )));
                             }
+                            let mut remapped_positions = VecDeque::new();
                             for kept in &result.kept {
                                 if kept.role == "tool" {
                                     // Tool results lose their call ids in the
@@ -719,6 +745,13 @@ impl AgentLoop {
                                         "[tool result] {}",
                                         kept.text
                                     )));
+                                } else if kept.images > 0 {
+                                    let index: usize =
+                                        kept.id.parse().expect("compaction kept original index");
+                                    if tool_image_positions.contains(&index) {
+                                        remapped_positions.push_back(compacted.len());
+                                    }
+                                    compacted.push(messages[index].clone());
                                 } else {
                                     compacted.push(ModelMessage::User(kept.text.clone()));
                                 }
@@ -746,6 +779,7 @@ impl AgentLoop {
                                 None,
                             );
                             messages = compacted;
+                            tool_image_positions = remapped_positions;
                         }
                     }
 
@@ -795,6 +829,7 @@ impl AgentLoop {
                                 text: String::new(),
                                 tool_calls: calls.clone(),
                             });
+                            let mut feedback = Vec::new();
                             for call in &calls {
                                 notify(
                                     options.observer,
@@ -822,6 +857,8 @@ impl AgentLoop {
                                             | "secret_request"
                                             | "notify"
                                             | "browser"
+                                            | "provider_image_generate"
+                                            | "provider_image_edit"
                                     ) || (call.name == "managed_shell"
                                         && call.arguments.get("secret_env").is_some())
                                     {
@@ -1217,6 +1254,16 @@ impl AgentLoop {
                                     id: call.id,
                                     output: result.output.clone(),
                                 });
+                                if adapter.accepts_images() {
+                                    if let Some(image) = ctx.tool_image(&call.name, &result.output)
+                                    {
+                                        if feedback.len() >= 2 {
+                                            let index = feedback.len() - 2;
+                                            feedback[index] = None;
+                                        }
+                                        feedback.push(Some((call.name.clone(), image)));
+                                    }
+                                }
                                 emit_trace(
                                     options.traces,
                                     &trace_id,
@@ -1229,6 +1276,25 @@ impl AgentLoop {
                                 steps.push(Step {
                                     tool: Some(call.name),
                                     result,
+                                });
+                            }
+                            // Protocols require all results for a multi-tool
+                            // call before the next user content.
+                            for item in feedback {
+                                let Some((name, image)) = item else {
+                                    messages
+                                        .push(ModelMessage::User("[earlier image omitted]".into()));
+                                    continue;
+                                };
+                                if tool_image_positions.len() == 2 {
+                                    let index = tool_image_positions.pop_front().unwrap();
+                                    messages[index] =
+                                        ModelMessage::User("[earlier image omitted]".into());
+                                }
+                                tool_image_positions.push_back(messages.len());
+                                messages.push(ModelMessage::UserImages {
+                                    text: format!("[image from {name}]"),
+                                    images: vec![image],
                                 });
                             }
                         }

@@ -54,6 +54,7 @@ fn provider(base: String, protocol: ProviderProtocol, auth: AuthSource) -> Provi
         models: Vec::new(),
         max_concurrency: None,
         context_windows: Default::default(),
+        modalities: Default::default(),
         enabled: true,
     }
 }

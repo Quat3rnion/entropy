@@ -3,6 +3,7 @@
 
 use crate::attribution::AttributionError;
 use crate::board::Board;
+use crate::chat_attachments::{AttachmentKind, AttachmentStore};
 use crate::execution::{Isolation, ManagedProcess};
 use crate::extension_catalog::{ExtensionKind, ExtensionManager, ExtensionScope};
 use crate::journal::Journal;
@@ -62,6 +63,7 @@ pub struct ToolServices<'a> {
     pub providers: Option<&'a crate::provider_config::ProviderStore>,
     pub agent: Option<String>,
     pub project: Option<String>,
+    pub attachment_scope: Option<(Arc<AttachmentStore>, String)>,
 }
 
 pub struct ToolContext<'a> {
@@ -72,6 +74,37 @@ pub struct ToolContext<'a> {
     pub services: ToolServices<'a>,
     pub board: Option<Arc<Board>>,
     pub journal: Option<Arc<Journal>>,
+}
+
+impl ToolContext<'_> {
+    pub(crate) fn tool_image(&self, tool: &str, output: &str) -> Option<crate::agent::ImageInput> {
+        let (store, session) = self.services.attachment_scope.as_ref()?;
+        let (id, kind) = match tool {
+            "browser" => (
+                serde_json::from_str::<Value>(output).ok()?["attachment_id"]
+                    .as_str()?
+                    .to_string(),
+                AttachmentKind::Screenshot,
+            ),
+            "provider_image_generate" | "provider_image_edit" => (
+                output
+                    .lines()
+                    .rev()
+                    .find_map(|line| line.strip_prefix("attachment_id: "))?
+                    .to_string(),
+                AttachmentKind::Generated,
+            ),
+            _ => return None,
+        };
+        let record = store.get(&id).ok().flatten()?;
+        if record.kind != kind
+            || &record.session_id != session
+            || !crate::chat_attachments::is_inline_image(&record.mime)
+        {
+            return None;
+        }
+        record.image_input().ok()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -372,7 +405,13 @@ impl Builtin {
             Self::Browser => {
                 return controller
                     .browser
-                    .call(project, scope.card_id, scope.session_id, args)
+                    .call(
+                        project,
+                        scope.card_id,
+                        scope.session_id,
+                        ctx.services.attachment_scope.clone(),
+                        args,
+                    )
                     .map_err(ToolError::Workspace)
                     .and_then(make_result)
             }
@@ -1827,7 +1866,7 @@ fn call_provider_capability(
             let result =
                 crate::provider_capabilities::provider_image_generate(store, preferred, prompt)
                     .map_err(ToolError::Workspace)?;
-            store_image_and_render(&result, ctx)
+            store_image_and_render(&result, ctx, prompt)?
         }
         crate::provider_capabilities::Capability::ImageEdit => {
             let prompt = string_arg(args, "prompt")?;
@@ -1848,7 +1887,7 @@ fn call_provider_capability(
                 &base64::engine::general_purpose::STANDARD.encode(&data),
             )
             .map_err(ToolError::Workspace)?;
-            store_image_and_render(&result, ctx)
+            store_image_and_render(&result, ctx, prompt)?
         }
     };
     Ok(ToolResult {
@@ -1860,33 +1899,68 @@ fn call_provider_capability(
 
 /// Store a generated image under the workspace's .entropy-images directory and
 /// return a bounded render naming the stored path.
-fn store_image_and_render(result: &Value, ctx: &ToolContext) -> String {
+fn store_image_and_render(
+    result: &Value,
+    ctx: &ToolContext,
+    prompt: &str,
+) -> Result<String, ToolError> {
     let data = result["data_base64"].as_str().unwrap_or("");
     let mime = result["mime"].as_str().unwrap_or("image/png");
     use base64::Engine;
-    let stored = base64::engine::general_purpose::STANDARD
+    if data.len() > crate::chat_attachments::MAX_BYTES.div_ceil(3) * 4 {
+        return Err(ToolError::Workspace("generated image exceeds 10 MB".into()));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
         .decode(data)
-        .ok()
-        .and_then(|bytes| {
-            let dir = ctx.root.join(".entropy-images");
-            std::fs::create_dir_all(&dir).ok()?;
-            let extension = match mime {
-                "image/jpeg" => "jpg",
-                "image/webp" => "webp",
-                _ => "png",
-            };
-            let path = dir.join(format!(
-                "gen-{}.{}",
-                crate::types::revision_of(&bytes)
-                    .chars()
-                    .take(12)
-                    .collect::<String>(),
-                extension
-            ));
-            std::fs::write(&path, &bytes).ok()?;
-            Some(path.strip_prefix(&ctx.root).unwrap().display().to_string())
-        });
-    crate::provider_capabilities::render_image_result(result, stored.as_deref())
+        .map_err(|_| ToolError::Workspace("image provider returned invalid base64".into()))?;
+    if bytes.is_empty() || bytes.len() > crate::chat_attachments::MAX_BYTES {
+        return Err(ToolError::Workspace(
+            "generated image must be between 1 byte and 10 MB".into(),
+        ));
+    }
+    let extension = match mime {
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    };
+    let name = format!(
+        "gen-{}.{}",
+        &crate::types::revision_of(&bytes)[..12],
+        extension
+    );
+    let dir = ctx.root.join(".entropy-images");
+    std::fs::create_dir_all(&dir)
+        .and_then(|_| std::fs::write(dir.join(&name), &bytes))
+        .map_err(|e| ToolError::Io(format!("store workspace image: {e}")))?;
+    let reference = format!(".entropy-images/{name}");
+    let mut output = crate::provider_capabilities::render_image_result(result, Some(&reference));
+    if let Some((store, session)) = &ctx.services.attachment_scope {
+        let record = store
+            .store_bytes(session, &name, mime, &bytes, AttachmentKind::Generated)
+            .map_err(|e| ToolError::Io(e.to_string()))?;
+        let alt: String = prompt
+            .chars()
+            .map(|c| {
+                if c.is_whitespace() || c.is_control() || matches!(c, '[' | ']' | '\\') {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .take(80)
+            .collect();
+        let alt = if alt.trim().is_empty() {
+            "Generated image"
+        } else {
+            alt.trim()
+        };
+        output.push_str(&format!(
+            "\nattachment_id: {id}\nembed: ![{alt}](attachment:{id})",
+            id = record.id
+        ));
+    }
+    Ok(output)
 }
 
 fn string_arg<'a>(value: &'a Value, key: &str) -> Result<&'a str, ToolError> {
@@ -2282,7 +2356,7 @@ pub fn schema(name: &str) -> Option<Value> {
             json!(["title"]),
         ),
         "browser" => (
-            "Use the controller's headless Chromium session to inspect an HTTP(S) page. Open requires url, click and type require a CSS selector, and type also requires text. Read returns bounded visible text and next_offset. Screenshot saves a PNG and returns its ID, path and page title. Close releases the browser when finished. Requires network egress.",
+            "Use the controller's headless Chromium session to inspect an HTTP(S) page. Open requires url, click and type require a CSS selector, and type also requires text. Read returns bounded visible text and next_offset. Screenshot saves a PNG and returns its ID, path, page title, and attachment_id. Show the image with ![alt](attachment:ID) using the returned attachment_id; never invent an ID. Close releases the browser when finished. Requires network egress.",
             json!({
                 "action":{"type":"string","enum":["open","screenshot","read","click","type","close"]},
                 "url":{"type":"string"}, "selector":{"type":"string"}, "text":{"type":"string"},
@@ -2343,7 +2417,7 @@ pub fn schema(name: &str) -> Option<Value> {
             json!(["query"]),
         ),
         "provider_image_generate" => (
-            "Generate an image through a capable provider (Gemini image models, [OI] image models). The controller routes to the configured capable provider. Returns the stored image path.",
+            "Generate an image through a capable provider (Gemini image models, [OI] image models). Returns the stored image path and attachment_id. Show the image with ![alt](attachment:ID) using that attachment ID; never invent an ID.",
             json!({
                 "prompt": {"type": "string", "description": "What the image should show"},
                 "provider_id": {"type": "string", "description": "Optional: use this specific capable provider"}
@@ -2351,7 +2425,7 @@ pub fn schema(name: &str) -> Option<Value> {
             json!(["prompt"]),
         ),
         "provider_image_edit" => (
-            "Edit an existing image through a capable provider: pass the image path in the workspace and an edit instruction. Returns the stored result path.",
+            "Edit an existing image through a capable provider: pass the image path in the workspace and an edit instruction. Returns the stored image path and attachment_id. Show the image with ![alt](attachment:ID) using that attachment ID; never invent an ID.",
             json!({
                 "image_path": {"type": "string", "description": "Relative path of the image to edit"},
                 "prompt": {"type": "string", "description": "The edit instruction"},

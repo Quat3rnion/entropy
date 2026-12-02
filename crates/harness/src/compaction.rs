@@ -52,7 +52,7 @@ pub fn estimate_tokens(text: &str) -> usize {
 const ELIDE_THRESHOLD: usize = 240;
 const RECENT_MESSAGES: usize = 4;
 // Image dimensions are not available. Use a fixed estimate per image block.
-const IMAGE_TOKENS: usize = 256;
+pub(crate) const IMAGE_TOKENS: usize = 256;
 
 fn message_tokens(messages: &[CompactMessage]) -> usize {
     messages.iter().fold(0, |tokens, message| {

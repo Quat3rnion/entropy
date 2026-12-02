@@ -12,7 +12,33 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use uuid::Uuid;
 
-const MAX_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 10 * 1024 * 1024;
+
+pub(crate) fn is_inline_image(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+    )
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    #[default]
+    Upload,
+    Generated,
+    Screenshot,
+}
+
+impl AttachmentKind {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Upload => "upload",
+            Self::Generated => "generated",
+            Self::Screenshot => "screenshot",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatAttachment {
@@ -24,6 +50,28 @@ pub struct ChatAttachment {
     pub sha256: String,
     pub path: String,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub kind: AttachmentKind,
+}
+
+impl ChatAttachment {
+    pub(crate) fn image_input(&self) -> Result<crate::agent::ImageInput, std::io::Error> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(&self.path)?
+            .take((MAX_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.is_empty() || bytes.len() > MAX_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid image size",
+            ));
+        }
+        Ok(crate::agent::ImageInput {
+            mime: self.mime.clone(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,19 +100,35 @@ impl AttachmentStore {
     pub fn open(dir: &Path) -> Result<Self, AttachmentError> {
         std::fs::create_dir_all(dir.join("attachments"))
             .map_err(|e| AttachmentError::Io(e.to_string()))?;
-        let conn = Connection::open(dir.join("attachments.db"))
+        let mut conn = Connection::open(dir.join("attachments.db"))
             .map_err(|e| AttachmentError::Io(e.to_string()))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              CREATE TABLE IF NOT EXISTS chat_attachments (
                  id TEXT PRIMARY KEY, session_id TEXT NOT NULL, name TEXT NOT NULL,
                  mime TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL,
-                 path TEXT NOT NULL, created_at TEXT NOT NULL
+                 path TEXT NOT NULL, created_at TEXT NOT NULL,
+                 kind TEXT NOT NULL DEFAULT 'upload'
              );",
         )
         .map_err(|e| AttachmentError::Io(e.to_string()))?;
+        (|| -> rusqlite::Result<()> {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let has_kind: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('chat_attachments') WHERE name = 'kind')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_kind {
+                tx.execute("ALTER TABLE chat_attachments ADD COLUMN kind TEXT NOT NULL DEFAULT 'upload'", [])?;
+            }
+            tx.commit()
+        })().map_err(|e| AttachmentError::Io(e.to_string()))?;
         Ok(Self {
-            root: dir.to_path_buf(),
+            root: dir
+                .join("attachments")
+                .canonicalize()
+                .map_err(|e| AttachmentError::Io(e.to_string()))?,
             conn: Mutex::new(conn),
         })
     }
@@ -84,6 +148,26 @@ impl AttachmentStore {
         mime: &str,
         encoded: &str,
     ) -> Result<ChatAttachment, AttachmentError> {
+        // Reject oversized input before allocating its decoded bytes.
+        if encoded.len() > MAX_BYTES.div_ceil(3) * 4 {
+            return Err(AttachmentError::Invalid(format!(
+                "file exceeds {MAX_BYTES} bytes"
+            )));
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|e| AttachmentError::Invalid(format!("invalid base64: {e}")))?;
+        self.store_bytes(session_id, name, mime, &bytes, AttachmentKind::Upload)
+    }
+
+    pub fn store_bytes(
+        &self,
+        session_id: &str,
+        name: &str,
+        mime: &str,
+        bytes: &[u8],
+        kind: AttachmentKind,
+    ) -> Result<ChatAttachment, AttachmentError> {
         if name.contains('/') || name.contains('\\') || name.contains("..") {
             return Err(AttachmentError::Invalid("unsafe file name".to_string()));
         }
@@ -92,20 +176,15 @@ impl AttachmentStore {
             .map(|value| value.to_string_lossy().to_string())
             .filter(|value| !value.is_empty() && !value.starts_with('.'))
             .ok_or_else(|| AttachmentError::Invalid("unsafe file name".to_string()))?;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .map_err(|e| AttachmentError::Invalid(format!("invalid base64: {e}")))?;
         if bytes.is_empty() || bytes.len() > MAX_BYTES {
             return Err(AttachmentError::Invalid(format!(
                 "file size must be between 1 and {MAX_BYTES} bytes"
             )));
         }
         let id = format!("att-{}", Uuid::new_v4());
-        let dir = self.root.join("attachments").join(session_id);
-        std::fs::create_dir_all(&dir).map_err(|e| AttachmentError::Io(e.to_string()))?;
-        let path = dir.join(&id);
-        std::fs::write(&path, &bytes).map_err(|e| AttachmentError::Io(e.to_string()))?;
-        let digest = sha2::Sha256::digest(&bytes)
+        let path = self.root.join(&id);
+        std::fs::write(&path, bytes).map_err(|e| AttachmentError::Io(e.to_string()))?;
+        let digest = sha2::Sha256::digest(bytes)
             .iter()
             .fold(String::new(), |mut out, byte| {
                 out.push_str(&format!("{byte:02x}"));
@@ -120,11 +199,12 @@ impl AttachmentStore {
             sha256: digest,
             path: path.to_string_lossy().to_string(),
             created_at: Utc::now(),
+            kind,
         };
         let conn = self.lock()?;
         conn.execute(
-            "INSERT INTO chat_attachments (id, session_id, name, mime, size, sha256, path, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO chat_attachments (id, session_id, name, mime, size, sha256, path, created_at, kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 record.id,
                 record.session_id,
@@ -133,7 +213,8 @@ impl AttachmentStore {
                 record.size as i64,
                 record.sha256,
                 record.path,
-                record.created_at.to_rfc3339()
+                record.created_at.to_rfc3339(),
+                record.kind.key()
             ],
         )
         .map_err(|e| AttachmentError::Io(e.to_string()))?;
@@ -143,6 +224,7 @@ impl AttachmentStore {
     fn parse(row: &rusqlite::Row<'_>) -> Result<ChatAttachment, rusqlite::Error> {
         let created: String = row.get(7)?;
         let size: i64 = row.get(4)?;
+        let kind: String = row.get(8)?;
         Ok(ChatAttachment {
             id: row.get(0)?,
             session_id: row.get(1)?,
@@ -152,6 +234,12 @@ impl AttachmentStore {
             sha256: row.get(5)?,
             path: row.get(6)?,
             created_at: created.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+            kind: match kind.as_str() {
+                "upload" => AttachmentKind::Upload,
+                "generated" => AttachmentKind::Generated,
+                "screenshot" => AttachmentKind::Screenshot,
+                _ => return Err(rusqlite::Error::InvalidQuery),
+            },
         })
     }
 
@@ -159,12 +247,12 @@ impl AttachmentStore {
         let conn = self.lock()?;
         let (sql, param): (&str, Option<&str>) = match session_id {
             Some(id) => (
-                "SELECT id, session_id, name, mime, size, sha256, path, created_at
+                "SELECT id, session_id, name, mime, size, sha256, path, created_at, kind
                  FROM chat_attachments WHERE session_id = ?1 ORDER BY created_at",
                 Some(id),
             ),
             None => (
-                "SELECT id, session_id, name, mime, size, sha256, path, created_at
+                "SELECT id, session_id, name, mime, size, sha256, path, created_at, kind
                  FROM chat_attachments ORDER BY created_at",
                 None,
             ),
@@ -179,6 +267,18 @@ impl AttachmentStore {
         }
         .map_err(|e| AttachmentError::Io(e.to_string()))?;
         rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| AttachmentError::Io(e.to_string()))
+    }
+
+    pub fn get(&self, id: &str) -> Result<Option<ChatAttachment>, AttachmentError> {
+        self.lock()?
+            .query_row(
+                "SELECT id, session_id, name, mime, size, sha256, path, created_at, kind
+             FROM chat_attachments WHERE id = ?1",
+                params![id],
+                Self::parse,
+            )
+            .optional()
             .map_err(|e| AttachmentError::Io(e.to_string()))
     }
 
