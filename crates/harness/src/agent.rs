@@ -10,7 +10,7 @@ use crate::lifecycle::{Lifecycle, TerminalKind};
 use crate::model_routing::{ModelRouteStore, ModelTarget};
 use crate::provider_config::{AuthStatus, ProviderKind, ProviderStore};
 use crate::sessions::{InjectionKind, SessionRegistry, SessionStatus};
-use crate::tool_permissions::{PermissionStore, ToolPermission};
+use crate::tool_permissions::{ApprovalScope, CallAuthorization, CallPolicy, PermissionStore};
 use crate::tools::{ToolContext, ToolEgress, ToolRegistry, ToolResult};
 use crate::traces::{TraceEvent, TraceOutcome, TraceStore};
 use crate::usage::{ToolCount, UsageDetails, UsageKind, UsageLedger, UsageRecord, UsageSample};
@@ -567,6 +567,18 @@ impl AgentLoop {
             });
         let attempt_id = format!("attempt-{}", uuid::Uuid::new_v4());
         let session_id = options.session_id.map(str::to_string);
+        let call_policy = options.permissions.map(|store| CallPolicy {
+            store,
+            scope: ApprovalScope {
+                project: ctx.services.project.as_deref(),
+                session: options
+                    .session_id
+                    .or_else(|| options.interactions.and_then(|scope| scope.session_id)),
+                caller: &ctx.card_id,
+            },
+            agent: &agent_name,
+            ctx,
+        });
         let mut system = match options.agent {
             Some(agent) => format!("{}\n\n{}", agent.soul_md, agent.system_prompt),
             None => "You are a harness worker. Use tools, then finish with text.".to_string(),
@@ -916,6 +928,7 @@ impl AgentLoop {
                                             | "secret_request"
                                             | "notify"
                                             | "browser"
+                                            | "agent_message"
                                             | "provider_image_generate"
                                             | "provider_image_edit"
                                     ) || (call.name == "managed_shell"
@@ -928,13 +941,11 @@ impl AgentLoop {
                                             || agent.tool_allow.contains(&call.name)
                                     });
                                     allowed
-                                        && (options.permissions.is_none()
-                                            || options.permissions.and_then(|store| {
-                                                store.get(&agent_name).ok().map(|set| {
-                                                    set.evaluate(&call.name)
-                                                        == ToolPermission::Allow
-                                                })
-                                            }) == Some(true))
+                                        && call_policy.as_ref().is_none_or(|policy| {
+                                            policy.check(&call.name, &call.arguments).is_ok_and(
+                                                |check| !check.denied && check.ask.is_empty(),
+                                            )
+                                        })
                                 });
                             if parallel {
                                 // Scoped threads borrow the real context, so
@@ -1104,142 +1115,89 @@ impl AgentLoop {
                                     });
                                     continue;
                                 }
-                                let arguments_hash = crate::types::revision_of(
-                                    call.arguments.to_string().as_bytes(),
-                                );
-                                if let Some(store) = options.permissions {
-                                    let rule = store.get(&agent_name).ok();
-                                    let decision = rule
-                                        .as_ref()
-                                        .map(|set| set.evaluate(&call.name))
-                                        .unwrap_or(ToolPermission::Deny);
-                                    match decision {
-                                        ToolPermission::Deny => {
-                                            count.errors += 1;
-                                            return Err(AgentError::Tool(format!(
-                                                "tool {} is denied for agent {}",
-                                                call.name, agent_name
-                                            )));
-                                        }
-                                        ToolPermission::Ask => {
-                                            match store.decision(
+                                if let Some(policy) = &call_policy {
+                                    let wait = options
+                                        .approval_wait
+                                        .unwrap_or(std::time::Duration::from_secs(45));
+                                    let authorization =
+                                        policy.authorize(
+                                            &call.name,
+                                            &call.arguments,
+                                            wait,
+                                            |request| {
+                                                emit_trace(
+                                                    options.traces,
+                                                    &trace_id,
+                                                    &attempt_id,
+                                                    &agent_name,
+                                                    "tool.awaiting_approval",
+                                                    &call.name,
+                                                    None,
+                                                );
+                                                notify(
+                                            options.observer,
+                                            crate::chat_model::ChatEvent::AwaitingApproval {
+                                                id: call.id.clone(),
+                                                name: call.name.clone(),
+                                                request_id: request.id.clone(),
+                                                arguments: call.arguments.clone(),
+                                                resources: request.resources.clone(),
+                                                remember_options: request.remember_options.clone(),
+                                            },
+                                        );
+                                            },
+                                        );
+                                    match authorization {
+                                        Ok(CallAuthorization::Allowed) => {}
+                                        Ok(CallAuthorization::Approved) => {
+                                            emit_trace(
+                                                options.traces,
+                                                &trace_id,
+                                                &attempt_id,
                                                 &agent_name,
+                                                "tool.approved_in_run",
                                                 &call.name,
-                                                &arguments_hash,
-                                            ) {
-                                                Ok(Some(true)) => {}
-                                                Ok(Some(false)) => {
-                                                    count.errors += 1;
-                                                    return Err(AgentError::Tool(format!(
-                                                        "tool {} was denied by the operator",
-                                                        call.name
-                                                    )));
-                                                }
-                                                _ => {
-                                                    let request_id = store
-                                                        .request(
-                                                            &agent_name,
-                                                            &call.name,
-                                                            &arguments_hash,
-                                                        )
-                                                        .map(|request| request.id)
-                                                        .unwrap_or_default();
-                                                    emit_trace(
-                                                        options.traces,
-                                                        &trace_id,
-                                                        &attempt_id,
-                                                        &agent_name,
-                                                        "tool.awaiting_approval",
-                                                        &call.name,
-                                                        None,
-                                                    );
-                                                    notify(
-                                                        options.observer,
-                                                        crate::chat_model::ChatEvent::AwaitingApproval {
-                                                            id: call.id.clone(),
-                                                            name: call.name.clone(),
-                                                            request_id: request_id.clone(),
-                                                            arguments: call.arguments.clone(),
-                                                        },
-                                                    );
-                                                    // Wait a bounded window for the
-                                                    // operator to decide before
-                                                    // deferring: an interactive
-                                                    // operator usually answers in
-                                                    // seconds, and proceeding in-run
-                                                    // keeps the loop coherent.
-                                                    let wait = options.approval_wait.unwrap_or(
-                                                        std::time::Duration::from_secs(45),
-                                                    );
-                                                    let decided = store
-                                                        .wait_for_decision(
-                                                            &agent_name,
-                                                            &call.name,
-                                                            &arguments_hash,
-                                                            std::time::Instant::now() + wait,
-                                                        )
-                                                        .unwrap_or(None);
-                                                    match decided {
-                                                        Some(true) => {
-                                                            emit_trace(
-                                                                options.traces,
-                                                                &trace_id,
-                                                                &attempt_id,
-                                                                &agent_name,
-                                                                "tool.approved_in_run",
-                                                                &call.name,
-                                                                None,
-                                                            );
-                                                            // Fall through to execution.
-                                                        }
-                                                        Some(false) => {
-                                                            count.errors += 1;
-                                                            return Err(AgentError::Tool(format!(
-                                                            "tool {} was denied by the operator",
-                                                            call.name
-                                                        )));
-                                                        }
-                                                        None => {
-                                                            let result = ToolResult {
-                                                                output: format!(
-                                                                "tool {} awaits operator approval",
-                                                                call.name
-                                                            ),
-                                                                log_handle: None,
-                                                                revision: None,
-                                                            };
-                                                            notify(
-                                                                options.observer,
-                                                                crate::chat_model::ChatEvent::ToolResult {
-                                                                    id: call.id.clone(),
-                                                                    name: call.name.clone(),
-                                                                    output: result.output.clone(),
-                                                                },
-                                                            );
-                                                            record_tool(
-                                                                options.sessions,
-                                                                session_id.as_deref(),
-                                                                &call.name,
-                                                                &call.arguments,
-                                                                &result.output,
-                                                            );
-                                                            messages.push(
-                                                                ModelMessage::ToolResult {
-                                                                    id: call.id,
-                                                                    output: result.output.clone(),
-                                                                },
-                                                            );
-                                                            steps.push(Step {
-                                                                tool: Some(call.name),
-                                                                result,
-                                                            });
-                                                            continue;
-                                                        }
-                                                    }
-                                                }
-                                            }
+                                                None,
+                                            );
                                         }
-                                        ToolPermission::Allow => {}
+                                        Err(err) => {
+                                            count.errors += 1;
+                                            return Err(AgentError::Tool(err));
+                                        }
+                                        Ok(CallAuthorization::Pending(_)) => {
+                                            let result = ToolResult {
+                                                output: format!(
+                                                    "tool {} awaits operator approval",
+                                                    call.name
+                                                ),
+                                                log_handle: None,
+                                                revision: None,
+                                            };
+                                            notify(
+                                                options.observer,
+                                                crate::chat_model::ChatEvent::ToolResult {
+                                                    id: call.id.clone(),
+                                                    name: call.name.clone(),
+                                                    output: result.output.clone(),
+                                                },
+                                            );
+                                            record_tool(
+                                                options.sessions,
+                                                session_id.as_deref(),
+                                                &call.name,
+                                                &call.arguments,
+                                                &result.output,
+                                            );
+                                            messages.push(ModelMessage::ToolResult {
+                                                id: call.id,
+                                                output: result.output.clone(),
+                                            });
+                                            steps.push(Step {
+                                                tool: Some(call.name),
+                                                result,
+                                            });
+                                            continue;
+                                        }
                                     }
                                 }
                                 emit_trace(

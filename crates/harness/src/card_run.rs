@@ -365,6 +365,8 @@ pub fn run_card(
         .map_err(|error| error.to_string())?
         .ok_or("reserved card has no worker run")?;
     let mut ctx = tool_context(controller, &card, directory.clone());
+    ctx.owner.clone_from(&agent_name);
+    ctx.services.agent = Some(agent_name.clone());
     let mut policy = policy_for(controller, &card, run);
     let mut settings = controller
         .board
@@ -452,10 +454,9 @@ pub fn run_card(
     if !controller.permissions.saved(&agent_name).unwrap_or(true) {
         let _ = controller.permissions.set(
             &agent_name,
-            &crate::tool_permissions::PermissionSet {
-                default: crate::tool_permissions::ToolPermission::Allow,
-                rules: Vec::new(),
-            },
+            &crate::tool_permissions::PermissionSet::new(
+                crate::tool_permissions::ToolPermission::Allow,
+            ),
         );
     }
     // Each run gets a session, linked to the card, so its transcript (model

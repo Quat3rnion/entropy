@@ -17,6 +17,7 @@ fn scratch_db_path() -> PathBuf {
 fn most_specific_rule_wins_or_default_applies() {
     let mut set = PermissionSet {
         default: Ask,
+        order: None,
         rules: [
             ("files.*", Deny),
             ("files.read*", Allow),
@@ -24,10 +25,7 @@ fn most_specific_rule_wins_or_default_applies() {
             ("files.read", Ask),
         ]
         .into_iter()
-        .map(|(pattern, permission)| ToolRule {
-            pattern: pattern.into(),
-            permission,
-        })
+        .map(|(pattern, permission)| ToolRule::legacy(pattern, permission))
         .collect(),
     };
 
@@ -36,13 +34,7 @@ fn most_specific_rule_wins_or_default_applies() {
     assert_eq!(set.evaluate("files.read.secret.token"), Deny);
     assert_eq!(set.evaluate("files.write"), Deny);
     assert_eq!(set.evaluate("other"), Ask);
-    set.rules.insert(
-        0,
-        ToolRule {
-            pattern: "*".into(),
-            permission: Allow,
-        },
-    );
+    set.rules.insert(0, ToolRule::legacy("*", Allow));
     assert_eq!(set.evaluate("other"), Allow);
     assert_eq!(set.evaluate("files.write"), Deny);
 }
@@ -70,6 +62,7 @@ fn stores_policy_per_agent_and_denies_when_unset() {
 
     let replacement = PermissionSet {
         default: Ask,
+        order: None,
         rules: vec![],
     };
     store.set("agent-a", &replacement).unwrap();
@@ -166,10 +159,8 @@ fn policies_and_approval_records_survive_reopen() {
     let path = scratch_db_path();
     let set = PermissionSet {
         default: Deny,
-        rules: vec![ToolRule {
-            pattern: "files.*".into(),
-            permission: Ask,
-        }],
+        order: None,
+        rules: vec![ToolRule::legacy("files.*", Ask)],
     };
     let (approved, pending) = {
         let store = PermissionStore::open(&path).unwrap();

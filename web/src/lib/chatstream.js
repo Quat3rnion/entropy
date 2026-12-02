@@ -63,7 +63,7 @@ export function applyEvent(turn, name, data, now = 0) {
     else parts.push({kind: 'tool', id: str(d.id), name: str(d.name) || 'tool', args: null, state: isErrorOutput(d.output) ? 'error' : 'done', output: str(d.output), truncated: d.truncated === true});
   } else if (name === 'approval') {
     closeThinking(turn, now); const d = data ?? {};
-    parts.push({kind: 'approval', id: str(d.id), name: str(d.name) || 'tool', requestId: str(d.request_id), args: d.arguments ?? {}, decision: '', error: '', orphan: false});
+    parts.push({kind: 'approval', id: str(d.id), name: str(d.name) || 'tool', requestId: str(d.request_id), args: d.arguments ?? {}, resources: Array.isArray(d.resources) ? d.resources : [], options: Array.isArray(d.remember_options) ? d.remember_options : [], decision: '', error: '', orphan: false});
   } else if (name === 'context') {
     // M7.27: one per model request; the latest is current. The meter reads it; nothing is added to the parts.
     if (data && typeof data === 'object') turn.context = {...(turn.context ?? {}), ...data, live: true};

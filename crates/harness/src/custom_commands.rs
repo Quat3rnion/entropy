@@ -3,7 +3,7 @@
 use crate::agents::AgentDefinition;
 use crate::chat_model::ChatEvent;
 use crate::controller::Controller;
-use crate::tool_permissions::{ApprovalState, ToolPermission};
+use crate::tool_permissions::{ApprovalScope, CallAuthorization, CallPolicy};
 use crate::tools::{NetworkPolicy, ToolContext, ToolEgress, ToolRegistry};
 use serde::Serialize;
 use serde_json::json;
@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const TEMPLATE_LIMIT: usize = 128 * 1024;
 const INCLUDE_LIMIT: usize = 32 * 1024;
@@ -366,6 +366,7 @@ pub(crate) fn run_shell(
     agent: &AgentDefinition,
     registry: &ToolRegistry,
     ctx: &ToolContext<'_>,
+    session: Option<&str>,
     shell: &str,
     sink: &mut Option<&mut dyn FnMut(ChatEvent)>,
 ) -> Result<String, String> {
@@ -383,42 +384,30 @@ pub(crate) fn run_shell(
     if let Some(reason) = controller.plugins.emit("tool_call", &event, true).blocked {
         return Err(format!("{TOOL} blocked by plugin: {reason}"));
     }
-    let permissions = &controller.permissions;
-    let policy = || permissions.get(&agent.name).map(|set| set.evaluate(TOOL));
-    let denied = || format!("{TOOL} is denied for agent {}", agent.name);
-    match policy()? {
-        ToolPermission::Deny => return Err(denied()),
-        ToolPermission::Allow => {}
-        ToolPermission::Ask => {
-            let hash = crate::types::revision_of(args.to_string().as_bytes());
-            let request = permissions.request(&agent.name, TOOL, &hash)?;
-            let decision = match request.state {
-                ApprovalState::Approved => Some(true),
-                ApprovalState::Denied => Some(false),
-                ApprovalState::Pending => {
-                    if let Some(sink) = sink {
-                        sink(ChatEvent::AwaitingApproval {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            name: TOOL.into(),
-                            request_id: request.id.clone(),
-                            arguments: args.clone(),
-                        });
-                    }
-                    permissions.wait_for_decision(
-                        &agent.name,
-                        TOOL,
-                        &hash,
-                        Instant::now() + Duration::from_secs(45),
-                    )?
-                }
-            };
-            match decision {
-                Some(true) if policy()? != ToolPermission::Deny => {}
-                Some(true) => return Err(denied()),
-                Some(false) => return Err(format!("{TOOL} was denied by the operator")),
-                None => return Err(format!("{TOOL} awaits operator approval ({})", request.id)),
-            }
+    let policy = CallPolicy {
+        store: &controller.permissions,
+        scope: ApprovalScope {
+            project: ctx.services.project.as_deref(),
+            session,
+            caller: &ctx.card_id,
+        },
+        agent: &agent.name,
+        ctx,
+    };
+    let decision = policy.authorize(TOOL, &args, Duration::from_secs(45), |request| {
+        if let Some(sink) = sink {
+            sink(ChatEvent::AwaitingApproval {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: TOOL.into(),
+                request_id: request.id.clone(),
+                arguments: args.clone(),
+                resources: request.resources.clone(),
+                remember_options: request.remember_options.clone(),
+            });
         }
+    })?;
+    if let CallAuthorization::Pending(id) = decision {
+        return Err(format!("{TOOL} awaits operator approval ({id})"));
     }
     registry
         .call(

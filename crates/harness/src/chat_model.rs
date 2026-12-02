@@ -90,6 +90,8 @@ pub enum ChatEvent {
         name: String,
         request_id: String,
         arguments: Value,
+        resources: Vec<crate::tool_permissions::PermissionResource>,
+        remember_options: Vec<crate::tool_permissions::Remember>,
     },
     Interaction {
         id: String,

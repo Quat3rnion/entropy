@@ -4,24 +4,28 @@
   import InfoNote from './InfoNote.svelte';
   import {onMount} from 'svelte';
   import Combo from './Combo.svelte';
-  import ConfirmButton from './ConfirmButton.svelte';
-  import {ui, submit, need, refreshAgents} from '../lib/store.svelte.js';
+  import ApprovalChoices from './ApprovalChoices.svelte';
+  import {ui, submit, need, refreshAgents, projectLabel} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
   const adminNeed = $derived(need('POST', '/permissions'));
   import {api, put, post, enc} from '../lib/api.js';
   import {relTime, clock, shortId} from '../lib/format.js';
   import {savedState} from '../lib/catalog.js';
-  import {PERMISSIONS, permissionSet, patternProblem, rulesProblem, evaluatePermission, permissionPayload, sameSet, permissionAgents} from '../lib/orchestrator.js';
+  import {PERMISSIONS, PERMISSION_FIELDS, permissionOrder, permissionSet, patternProblem, rulesProblem, evaluatePermission, permissionPayload, sameSet, permissionAgents} from '../lib/orchestrator.js';
+  const fieldNames = {path: 'Path', command: 'Command', host: 'Host', server: 'MCP server', name: 'MCP tool name', skill: 'Skill', agent: 'Subagent'};
+  const examples = {path: 'src/**', command: 'git push*', host: '*.github.com', server: 'docs-*', name: 'search', skill: 'deploy-*', agent: 'reviewer'};
 
   let agent = $state(''), saved = $state(null), setErr = $state(''), def = $state('deny'), rules = $state([]), loading = $state(false);
   let savedFlag = $state('unknown'), savedErr = $state(''), defSel = $state();
   let pending = $state(null), pendErr = $state(''), decideErr = $state(''), filter = $state('all'), probe = $state('');
   const choices = $derived(permissionAgents({orchestrator: ui.agentsGlobal?.name ?? 'orchestrator', agents: ui.agents ?? []}));
-  const draft = $derived({default: def, rules});
+  const order = $derived(permissionOrder(rules, saved?.order));
+  const draft = $derived({default: def, rules, order});
   const firstSave = $derived(savedFlag === 'unsaved');
-  const dirty = $derived(!!saved && !sameSet(saved, {default: def, rules: rules.map(r => ({pattern: r.pattern.trim(), permission: r.permission}))}));
-  const problem = $derived(rulesProblem(rules));
-  const preview = $derived(probe.trim() ? evaluatePermission(draft, probe.trim()) : null);
+  const dirty = $derived(!!saved && !sameSet(saved, draft));
+  const problem = $derived(rulesProblem(rules, order));
+  let probeResource = $state({});
+  const preview = $derived(probe.trim() ? evaluatePermission(draft, probe.trim(), {...probeResource, project: ui.project}) : null);
   const shown = $derived((pending ?? []).filter(r => filter === 'all' || r.agent === filter));
   const agentsInPending = $derived([...new Set((pending ?? []).map(r => r.agent))].sort());
 
@@ -40,9 +44,18 @@
   onMount(() => { refreshAgents(); loadPending(); const t = setInterval(() => !document.hidden && !ui.busy && loadPending(), 5000); return () => clearInterval(t); });
   $effect(() => { agent; loadSet(); });
 
-  const save = () => submit(async () => { const r = await put(`/permissions/${enc(agent)}`, permissionPayload(def, rules)); await loadSet(); return r; }, `Permissions saved for ${agent}.`, agent);
-  const decide = (r, verb) => submit(async () => { await post(`/permissions/approvals/${enc(r.id)}/${verb}`, {}); }, `${verb === 'approve' ? 'Approved' : 'Denied'} ${r.tool} for ${r.agent}.`, r.agent).then(async ok => { decideErr = ok ? '' : ui.failure; await loadPending(); return ok; });
-  const addRule = () => (rules = [...rules, {pattern: '', permission: 'ask'}]);
+  const save = () => submit(async () => { const r = await put(`/permissions/${enc(agent)}`, permissionPayload(def, rules, order)); await loadSet(); return r; }, `Permissions saved for ${agent}.`, agent);
+  const decide = (r, verb, remember) => submit(async () => { await post(`/permissions/approvals/${enc(r.id)}/${verb}`, verb === 'approve' && r.remember_options?.length ? {remember} : {}); }, `${verb === 'approve' ? 'Approved' : 'Denied'} ${r.tool} for ${r.agent}.`, r.agent).then(async ok => {
+    decideErr = ok ? '' : ui.failure;
+    if (ok && remember === 'project' && agent === r.agent && !dirty) await loadSet();
+    await loadPending(); return ok;
+  });
+  function addRule() {
+    // Preserve the old exact/prefix priority when the first ordered rule is added.
+    const priority = r => r.pattern?.endsWith('*') ? Array.from(r.pattern).length : Infinity;
+    const prior = order === 'legacy' ? [...rules].reverse().sort((a, b) => priority(a) - priority(b)) : rules;
+    rules = [...prior, {tool: '', permission: 'ask'}];
+  }
   const dropRule = i => (rules = rules.filter((_, j) => j !== i));
   const move = (i, d) => { const j = i + d; if (j < 0 || j >= rules.length) return; const x = [...rules]; [x[i], x[j]] = [x[j], x[i]]; rules = x; };
   const tone = p => (p === 'allow' ? 'ok' : p === 'ask' ? 'warn' : 'bad');
@@ -67,13 +80,18 @@
           <p class="note info" role="status" data-saved-state="saved"><b>Saved policy.</b> A policy was saved for {agent}{saved?.default === 'deny' && !saved?.rules.length ? ', and it deliberately denies everything' : ''}.</p>
         {:else if savedErr}<p class="note warn" role="status" data-saved-state="unknown">Whether a policy was saved for {agent} could not be read ({savedErr}), so the page does not say which it is.</p>{/if}
         <div class="rule-explain item-card" data-explain>
-          <h3 class="eyebrow">How a rule is chosen</h3>
+          <h3 class="eyebrow">How a rule is chosen <InfoNote topic="rule order">Last match wins for ordered policies. Put broad rules first and exceptions below them. Adding an ordered rule converts a legacy policy without changing the priority of its existing rules.</InfoNote></h3>
+          {#if order === 'last_match'}
+            <p><b>Last match wins.</b> The controller checks rules from top to bottom. If no rule matches, the default applies. Use <code>*</code> for zero or more characters and <code>?</code> for one character. Empty resource fields match any value.</p>
+          {:else}
+          <p><b>Legacy policy.</b> This policy uses exact names and prefixes.</p>
           <ol class="plain steps-list">
             <li><b>An exact name wins.</b> The rule <code>read_file</code> beats <code>read*</code> for the tool <code>read_file</code>.</li>
             <li><b>Otherwise the longest prefix wins.</b> A pattern ending in <code>*</code> is a prefix. <code>read_f*</code> beats <code>read*</code>. Only a trailing <code>*</code> is a wildcard.</li>
             <li><b>Equal prefixes: the first rule wins.</b> Order matters only here, so a repeated pattern does nothing.</li>
             <li><b>No rule matches: the default applies.</b></li>
           </ol>
+          {/if}
         </div>
         <form class="form" onsubmit={e => { e.preventDefault(); if (!problem && (dirty || firstSave)) save(); }} aria-label="Policy for {agent}">
           <label class="field narrow"><span>Default when no rule matches</span>
@@ -82,10 +100,16 @@
           {#if !rules.length}<p class="hint">No rules. Every tool gets the default.</p>{/if}
           <ol class="plain rules" aria-label="Rules for {agent}">
             {#each rules as r, i (i)}
-              {@const bad = patternProblem(r.pattern)}
+              {@const legacy = typeof r.pattern === 'string'}
+              {@const bad = legacy ? patternProblem(r.pattern) : ''}
               <li class="rule" data-rule={i}>
-                <label class="field grow"><span>Tool pattern</span>
-                  <input bind:value={r.pattern} autocomplete="off" spellcheck="false" placeholder="read* or read_file" aria-invalid={r.pattern !== '' && bad ? 'true' : undefined}></label>
+                {#if legacy}
+                  <label class="field grow"><span>Tool pattern <small class="faint">(legacy)</small></span>
+                    <input bind:value={r.pattern} autocomplete="off" spellcheck="false" placeholder="read* or read_file" aria-invalid={r.pattern !== '' && bad ? 'true' : undefined}></label>
+                {:else}
+                  <label class="field grow"><span>Tool pattern</span>
+                    <input bind:value={r.tool} readonly={r.literal} autocomplete="off" spellcheck="false" placeholder="attributed_edit"></label>
+                {/if}
                 <label class="field"><span>Permission</span>
                   <select bind:value={r.permission}>{#each PERMISSIONS as p (p)}<option value={p}>{p}</option>{/each}</select></label>
                 <span class="cluster rule-acts">
@@ -93,6 +117,19 @@
                   <button type="button" class="btn small ghost" disabled={i === rules.length - 1} onclick={() => move(i, 1)} aria-label="Move rule {i + 1} down">Down</button>
                   <button type="button" class="btn small" onclick={() => dropRule(i)} aria-label="Remove rule {i + 1}">Remove</button></span>
                 {#if r.pattern !== '' && bad}<p class="hint bad-t">{bad}</p>{/if}
+                {#if !legacy}
+                  <details class="rule-resource" open={PERMISSION_FIELDS.some(field => !!r[field])}>
+                    <summary class="small">Resource matchers{r.literal ? ' (exact approval)' : ''}{r.project ? ` · ${projectLabel(r.project)}` : ''}</summary>
+                    <div class="stack tight">
+                      {#each PERMISSION_FIELDS.filter(field => !r.literal || r[field]) as field (field)}
+                        <label class="field"><span>{fieldNames[field]}</span><input bind:value={r[field]} readonly={r.literal} autocomplete="off" spellcheck="false" placeholder={examples[field]}></label>
+                      {/each}
+                      {#if r.tool === 'browser' || r.host}
+                        <p class="hint">For Browser, a host rule applies to the URL passed to Open. It does not check redirect targets or later navigation. Those follow the project's browser allowlist.</p>
+                      {/if}
+                    </div>
+                  </details>
+                {/if}
               </li>
             {/each}
           </ol>
@@ -104,9 +141,17 @@
         </form>
 
         <div class="item-card" data-preview>
-          <h3 class="eyebrow">Check a tool name</h3>
+          <h3 class="eyebrow">Check a tool and resource</h3>
           <label class="field narrow"><span>Tool name</span><input bind:value={probe} autocomplete="off" spellcheck="false" placeholder="read_file"></label>
-          {#if preview}<p class="note {tone(preview.permission) === 'ok' ? 'ok' : tone(preview.permission) === 'bad' ? 'bad' : 'warn'}" role="status" data-verdict><b>{preview.permission}</b>: {preview.why}. This uses the policy as edited above, not yet saved.</p>{/if}
+          {#if probe.trim() && rules.some(r => r.tool)}
+            <details><summary class="small">Normalized resource (optional)</summary>
+              <p class="hint">Enter one path, command part, host, or other resource as the controller sees it.</p>
+              {#each PERMISSION_FIELDS.filter(field => rules.some(r => r[field])) as field (field)}
+                <label class="field narrow"><span>Preview {fieldNames[field].toLowerCase()}</span><input bind:value={probeResource[field]} autocomplete="off" spellcheck="false"></label>
+              {/each}
+            </details>
+          {/if}
+          {#if preview}<p class="note {tone(preview.permission) === 'ok' ? 'ok' : tone(preview.permission) === 'bad' ? 'bad' : 'warn'}" role="status" data-verdict><b>{preview.permission}</b>: {preview.why}. This uses the draft policy and the current project.</p>{/if}
         </div>
       {/if}
     </div>
@@ -128,9 +173,12 @@
             <li class="item-card" data-approval={r.id}>
               <div class="between"><span class="cluster"><span class="badge" data-tone="warn"><span class="shape" aria-hidden="true"></span>pending</span><b>{r.agent}</b> asks to run <code>{r.tool}</code></span>
                 <time class="faint xs" datetime={r.created_at} title={clock(r.created_at)}>{relTime(r.created_at, ui.now)}</time></div>
-              <dl class="kv small-kv"><dt>Arguments hash</dt><dd><code class="wrap-any">{r.arguments_hash || 'none'}</code></dd><dt>Request</dt><dd><code class="faint">{shortId(r.id)}</code></dd></dl>
+              <dl class="kv small-kv">
+                {#if r.project}<dt>Project</dt><dd>{projectLabel(r.project)}</dd>{/if}
+                <dt>Arguments hash</dt><dd><code class="wrap-any">{r.arguments_hash || 'none'}</code></dd><dt>Request</dt><dd><code class="faint">{shortId(r.id)}</code></dd>
+              </dl>
               <div class="cluster">
-                <ConfirmButton small danger={false} label="Approve" confirmLabel="Confirm approve" disabled={ui.busy} onconfirm={() => decide(r, 'approve')} />
+                <ApprovalChoices resources={r.resources} options={r.remember_options} disabled={ui.busy} confirm onapprove={remember => decide(r, 'approve', remember)} />
                 <button class="btn small danger" disabled={ui.busy} onclick={() => decide(r, 'deny')} aria-label="Deny {r.tool} for {r.agent}">Deny</button></div>
             </li>
           {/each}
@@ -140,3 +188,8 @@
     </div>
   </section>
 </div>
+
+<style>
+  .rule-resource { grid-column: 1 / -1; min-width: 0; }
+  .rule-resource .stack { margin-block-start: var(--s-2); }
+</style>

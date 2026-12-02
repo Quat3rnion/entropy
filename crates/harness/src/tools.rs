@@ -1129,20 +1129,43 @@ impl Builtin {
                 })
             }
             Self::AgentMessage => {
+                if args.get("project").is_some() || args.get("worker").is_some() {
+                    return Err(ToolError::BadArguments(
+                        "messaging project and sender are set by the controller".into(),
+                    ));
+                }
                 let messaging = ctx
                     .services
                     .messaging
                     .as_ref()
                     .ok_or_else(|| ToolError::Workspace("no messaging service".to_string()))?;
-                let project = Self::arg_str(args, "project")?;
-                let worker = Self::arg_str(args, "worker")?;
+                let project = ctx
+                    .services
+                    .project
+                    .as_deref()
+                    .ok_or_else(|| ToolError::Workspace("no messaging project".into()))?;
                 let tool: crate::messaging::MessagingTool =
                     serde_json::from_value(args.get("tool").cloned().ok_or_else(|| {
                         ToolError::BadArguments("missing 'tool' object".to_string())
                     })?)
                     .map_err(|e| ToolError::BadArguments(e.to_string()))?;
+                use crate::messaging::{Channel, MessagingTool};
+                if let MessagingTool::Join { channel } | MessagingTool::Post { channel, .. } = &tool
+                {
+                    if let Channel::Feature(card) = channel {
+                        // A chat session is not a card, even though its tool
+                        // context uses a synthetic workspace card ID.
+                        let card_id =
+                            run.map_or(Some(ctx.card_id.as_str()), |run| run.interaction.card_id);
+                        if card_id != Some(card.as_str()) {
+                            return Err(ToolError::BadArguments(
+                                "feature channel must be the caller's card".into(),
+                            ));
+                        }
+                    }
+                }
                 let identity = messaging
-                    .worker(project, worker)
+                    .worker(project, &ctx.owner)
                     .map_err(ToolError::Workspace)?;
                 let result = identity.call(tool).map_err(ToolError::Workspace)?;
                 Ok(ToolResult {
@@ -2477,7 +2500,11 @@ pub fn schema(name: &str) -> Option<Value> {
             json!([]),
         ),
         "session_recover" => ("Report the next recovery action for this card's journal.", json!({}), json!([])),
-        "agent_message" => ("Send or read worker-to-worker messages.", json!({"project": {"type": "string"}, "worker": {"type": "string"}, "tool": {"type": "object"}}), json!(["project", "worker", "tool"])),
+        "agent_message" => (
+            "Send or read messages in this project as the current worker. Use the project channel or the current card's feature channel. A question can name another worker in this project.",
+            json!({"tool": {"type": "object", "description": "Object with a tool discriminator: join, post, ask, unread, take_wake, or process. An ask uses recipient and body."}}),
+            json!(["tool"]),
+        ),
         "memory" => (
             "Save, patch or remove durable memories with provenance. One idea per entry; never secrets.",
             json!({"target": {"type": "string", "description": "user or memory"}, "operations": {"type": "array", "description": "add/patch/remove operations, at most 32"}}),

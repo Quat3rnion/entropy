@@ -49,23 +49,59 @@ provider list in the UI. A route's model overrides the provider's default.
 
 ## Tool permissions
 
-Each agent has a permission set: a `default` of `allow`, `ask` or `deny`, plus
-ordered rules of `{pattern, permission}`. The most specific matching pattern
-wins; exact matches beat wildcards, and longer patterns beat shorter ones.
+Each agent has a permission set with a `default` of `allow`, `ask` or `deny`,
+an `order` and a list of `rules`. With `order: "last_match"`, the last matching
+rule wins. The default applies when no rule matches. For example:
 
-`deny` returns an error before execution. `ask` creates an approval request and
-defers the tool until an operator approves or denies it. `allow` executes
-immediately. The agent's `tool_allow` list is enforced first; permissions and
-approvals are enforced in the agent loop for every tool call.
+```json
+{
+  "default": "ask",
+  "order": "last_match",
+  "rules": [
+    {"tool": "attributed_edit", "path": "src/**", "permission": "allow"},
+    {"tool": "attributed_edit", "path": "src/private/**", "permission": "deny"},
+    {"tool": "managed_shell", "command": "git push*", "permission": "deny"},
+    {"tool": "mcp", "server": "docs", "name": "lookup_*", "permission": "allow"}
+  ]
+}
+```
+
+`*` matches zero or more characters, including `/`. `?` matches one character.
+The match covers the full value. A rule with no resource fields matches the
+tool alone. Old sets of `{pattern, permission}` rules load as `legacy`: exact
+names beat prefixes, longer prefixes win, and the first rule wins a tie.
+
+The controller resolves file paths relative to the project, follows symlinks
+for matching, and rejects `..` and paths outside the project. Each shell
+command part is checked separately. Any denial blocks the call. Shell rules
+match command text, not all behavior of the program it runs. When a command
+rule applies, the controller rejects unsupported syntax such as shell
+substitution or control statements. Prefer a narrow allowlist. A Browser host
+rule applies to the URL passed to Open. It does not
+check redirect targets or later navigation; those follow the project's
+browser allowlist. A `web_search` host rule matches the configured search
+provider, not sites mentioned in queries or search results. `web_fetch` and
+subagent target matching have no live dispatcher in this version.
+
+`deny` blocks execution. `ask` makes the tool wait for the operator. A one-time
+approval permits one matching call. Session and project approvals save exact
+tool and resource matches when the request has a recognized resource and scope.
+A project approval adds an Allow rule to the agent's policy for that project.
+Remove or reorder the rule in Tool permissions. These decisions do not replace
+the agent's `tool_allow` list or the project's sandbox rules.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/permissions/:agent` | Read the policy. |
-| PUT | `/api/permissions/:agent` | Write `{default, rules}`. |
+| PUT | `/api/permissions/:agent` | Write `{default, order, rules}`. Old payloads still work. |
 | POST | `/api/permissions/:agent/request` | Create `{tool, arguments_hash}`. |
 | GET | `/api/permissions/pending?agent=` | Pending approvals. |
-| POST | `/api/permissions/approvals/:id/approve` | Approve. |
+| POST | `/api/permissions/approvals/:id/approve` | Approve with `{"remember":"once"}`, `"session"` or `"project"`. An empty body means `once`. |
 | POST | `/api/permissions/approvals/:id/deny` | Deny. |
+
+`agent_message` binds the sender and project to the caller. It cannot read or
+advance a different worker's inbox. A question can name another worker in the
+same project. A feature channel must belong to the caller's card.
 
 ## Language servers
 
