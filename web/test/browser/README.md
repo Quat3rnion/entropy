@@ -260,3 +260,18 @@ open the board, the rail's All projects link, keyboard and the palette, the 404 
 create form open, the grouped sessions (order, counts, nested children with the subagent badge, collapse by keyboard, project filter) and
 the flat switch kept across a reload. The live test compares the rows with the real summary. Create, enroll and clone moved to the Projects
 page, so `t.openCreateForm()` opens that page and `t.createForm()` is the form's panel.
+
+## Chat density (M7.37)
+
+`suites/m737.cjs` covers the Comfy / Compact chat density. The stream is fed through `window.__sse` (as in m726); card and session
+transcripts and an image are mocked with `page.route`, so the pass writes nothing. It checks the header toggle (`aria-pressed`, stored as
+`chatDensity` in `entropy.operator.v2`, kept across a reload, apart from the board `density`), the palette entries and Control Center →
+Display; that Comfy markup equals the snapshots in `test/fixtures/m737-comfy-live.html` and `m737-comfy-recorded.html` (ids, times and
+durations normalised); the compact metrics for 12 short turns (rows per viewport against Comfy, line height, one line per message, no
+card border, background, padding or radius, an aligned text column, nick colours and `>` / `*` markers, a hairline between turns); inline
+blocks under the text column (thinking, a one-line tool row, a subagent, a message row, an approval, an image thumbnail), a hanging indent,
+Zen on top; 360px (time visually hidden but kept in `<time>` and the title, a narrow nick column, no overflow) and the keyboard; nick
+contrast in Entropy Night and Catppuccin Latte; and the card and Sessions transcripts. The snapshots were recorded from the build before
+this change (the tracked `web/dist` of main 411fa21). Record them again only when the Comfy layout changes on purpose:
+`M737_RECORD=1 GREP='m737 comfy' npm run test:browser` against that reference build.
+

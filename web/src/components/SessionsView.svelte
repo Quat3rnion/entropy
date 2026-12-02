@@ -17,6 +17,8 @@
   import {parseEntry as parseInteraction} from '../lib/interactions.js';
   import ZenToggle from './ZenToggle.svelte';
   import ZenWork from './ZenWork.svelte';
+  import ChatDensityToggle from './ChatDensityToggle.svelte';
+  import LineHead from './LineHead.svelte';
   import AttachmentList from './AttachmentList.svelte';
   import TransferredFiles from './TransferredFiles.svelte';
   import MessageRow from './MessageRow.svelte';
@@ -193,7 +195,7 @@
 {#snippet entry(t, zen)}
   {@const j = trSource ? null : entryJson(t.text)}{@const wide = !trSource && /^\s*[{[]/.test(t.text) && j === null && /(?<![\w.])-?\d{16,}(?![\w.])/.test(t.text)}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-  <li data-role={t.role}><div class="between"><b title={zen ? clock(t.at) : undefined}>{t.role}</b>{#if zen}<time class="sr" datetime={t.at}>{clock(t.at)}</time>{:else}<time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time>{/if}</div>
+  <li data-role={t.role}>{#if ui.chatDensity === 'compact'}<LineHead role={t.role} at={t.at} {zen} />{:else}<div class="between"><b title={zen ? clock(t.at) : undefined}>{t.role}</b>{#if zen}<time class="sr" datetime={t.at}>{clock(t.at)}</time>{:else}<time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time>{/if}</div>{/if}
       {#if isSubEntry(t) && !trSource}<SubagentBlock part={parseSubagentEntry(t.text)} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />
       {:else if isMsgEntry(t) && !trSource}{@const m = parseMessageEntry(t.text)}<MessageRow msg={m} readBy={sReads?.get(m.id)} />
       {:else if t.role === 'tool' && isMessagingLine(entryCall(t)) && !trSource}<MessageCall call={entryCall(t)} reads={sReads} />
@@ -330,6 +332,7 @@
           <section class="panel" aria-labelledby="tr-h">
             <header><h2 id="tr-h">Transcript</h2>
               <div class="seg small" role="group" aria-label="Transcript view"><button aria-pressed={!trSource} onclick={() => (trSource = false)}>Rendered</button><button aria-pressed={trSource} onclick={() => (trSource = true)}>Source</button></div>
+              <ChatDensityToggle />
               <ZenToggle note={false} />
               {#if live(sel)}<span class="faint small">Live: refreshes every 3 seconds. Markdown is rendered safely; secrets are redacted.</span>{:else}<span class="faint small">Markdown is rendered safely; secrets are redacted.</span>{/if}</header>
             <div class="body flush">
@@ -338,7 +341,7 @@
               {:else if !transcript.length}<p class="hint" style="padding:var(--s-4)">The transcript is empty.</p>
               {:else}
                 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-                <ol class="transcript" aria-label="Transcript" tabindex="0">
+                <ol class="transcript" aria-label="Transcript" tabindex="0" data-chat-density={ui.chatDensity === 'compact' ? 'compact' : undefined}>
                   {#if ui.zen && !trSource}
                     {#each zenRuns(shown(transcript), x => x.role === 'tool' || isSubEntry(x) || isMsgEntry(x)) as g (g.key)}
                       {#if g.work}{@const calls = g.items.map(x => entryCall(x.item))}<li data-role="tool" data-zen-group><ZenWork stats={callStats(calls)} images={callImages(calls.filter(c => c.kind !== 'subagent' && c.kind !== 'message'))}>{#each calls as c, k (k)}{#if c.kind === 'subagent'}<SubagentBlock part={c} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />{:else if c.kind === 'message'}<MessageRow msg={c} readBy={sReads?.get(c.id)} />{:else if isMessagingLine(c)}<MessageCall call={c} reads={sReads} />{:else}<ToolCallRow call={c} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />{/if}{/each}</ZenWork></li>

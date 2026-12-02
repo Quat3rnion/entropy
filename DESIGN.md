@@ -529,6 +529,22 @@ answers only: each run of consecutive thinking blocks and tool calls is one `Zen
 default, that expands to the same rows. Approvals, errors, Model busy and Stop stay visible; a tool error tints the line. Message headers drop
 the time and model chip (they move to the role's `title` and a screen-reader `time`). Zen off renders exactly as without it.
 
+**Chat density (M7.37).** One browser setting (`ui.chatDensity`, `chatDensity` in `entropy.operator.v2`: `comfy` or `compact`, default
+`comfy`). It is separate from the board's row `density`. The switch is a `ChatDensityToggle` (a `Compact` button with `aria-pressed`) beside
+Zen in the chat header (`.c-modes`), the card Transcript and the Sessions transcript header; the palette has "Chat density: Compact/Comfy"
+and Control Center → Display has a Comfy / Compact choice. Comfy is the M7.26 block layout, and its markup must not change
+(`test/fixtures/m737-comfy-*.html`). Compact sets `data-chat-density="compact"` on the list (`.chat`, `.ctr-list`, `.transcript`) and
+draws each message head with `LineHead.svelte` (`.cl-h`): `HH:MM nick>` in fixed columns (`--cl-time`, `--cl-nick`, `--cl-head`), the
+text column beside it, so wrapped text hangs under the text column. The nick is the role (or an agent name), ellipsised, tinted with a tone
+from `lib/chatline.js` (user `--accent`, assistant `--info`, system `--warn`, tool `--ok`, actions `--review`; other names hash into
+info, ok, review, warn), with a `>` marker for the operator, `*` for the assistant and `:` for other lines. No message cards, borders or
+padding blocks; a `--line-soft` hairline between turns; line height 1.4. Thinking, tool rows (one line, the summary ellipsises),
+subagent blocks, message rows, interaction and approval cards, openui blocks and images (thumbnails, at most 7.5rem wide) stay inline under
+the text column with a left status bar and no box. Badges of the comfy header (streaming, stopped, echo, commands, skills) move to a
+`.cl-tags` line at the end of the body; the model and the turn number go to the head's `title` and screen-reader text. Zen stacks on top:
+the time is then visually hidden. Below 420px the time is visually hidden too (it stays a `<time>` and in the `title`) and the nick
+column narrows. Screen readers hear the time and the role of each line.
+
 **Interactions and openui-lang (M7.31).** An agent request to the operator (question, rendered page, secret) is an
 `InteractionCard.svelte` (`.ia`, warn left border while pending), the same in the chat stream, recorded chats, card transcripts, the
 inspector and the Inbox dialog. Like approvals, it stays visible in Zen. A ```` ```openui-lang ```` fence in an answer is drawn in place by
