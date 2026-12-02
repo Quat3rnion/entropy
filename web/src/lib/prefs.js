@@ -4,11 +4,12 @@ export const VIEWS = ['board', 'chat', 'queue', 'activity', 'files', 'git', 'git
 export const BOARD_MODES = ['kanban', 'list', 'graph'];
 
 export const DEFAULTS = {
-  project: '', view: 'board', boardMode: 'kanban', theme: 'dark', density: 'compact', grouped: true, zen: false,
+  project: '', view: 'board', boardMode: 'kanban', theme: 'dark', themeFollow: false, themeDark: 'entropy-night', themeLight: 'entropy-day', density: 'compact', grouped: true, zen: false,
   recents: [], pinned: [], archived: [], filters: {status: [], owner: 'all', priority: 'all', search: '', showArchived: false}
 };
 
 const str = (v, d) => (typeof v === 'string' ? v : d);
+const themeId = (v, d) => (typeof v === 'string' && /^[a-z0-9-]{1,80}$/.test(v) ? v : d);
 const idList = v => (Array.isArray(v) ? [...new Set(v.filter(x => typeof x === 'string' && x))].slice(-200) : []);
 
 export function sanitize(raw) {
@@ -18,6 +19,10 @@ export function sanitize(raw) {
     project: str(r.project, ''),
     view: VIEWS.includes(r.view) ? r.view : DEFAULTS.view,
     theme: r.theme === 'light' ? 'light' : 'dark',
+    // M7.35: follow the system or keep the fixed mode in theme; the dark and light theme of the pair (ids are checked against the known
+    // themes by lib/themes.js pairOf, so a deleted custom theme falls back to Entropy Night or Day).
+    themeFollow: r.themeFollow === true,
+    themeDark: themeId(r.themeDark, DEFAULTS.themeDark), themeLight: themeId(r.themeLight, DEFAULTS.themeLight),
     density: r.density === 'comfortable' ? 'comfortable' : 'compact',
     boardMode: BOARD_MODES.includes(r.boardMode) ? r.boardMode : DEFAULTS.boardMode,
     grouped: r.grouped !== false,

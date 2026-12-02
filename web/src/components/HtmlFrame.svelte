@@ -6,17 +6,18 @@
   // as CSS variables so the page can match the panel.
   import {onMount} from 'svelte';
   import {SANDBOX, THEME_TOKENS, buildSrcdoc, bridgeMessage} from '../lib/interactions.js';
-  import {ui} from '../lib/store.svelte.js';
+  import {activeTheme} from '../lib/store.svelte.js';
   let {html = '', title = 'Rendered page', canSubmit = false, pending = false, onsubmit = null} = $props();
   let frame = $state(), height = $state(160);
   const channel = Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, '0')).join('');
   function tokens() {
     const cs = getComputedStyle(document.documentElement), out = {};
-    for (const k of THEME_TOKENS) { const v = cs.getPropertyValue(k).trim(); if (v) out[k] = v; }
+    const theme = activeTheme().tokens; // colours from the active theme itself, so a switch never reads the previous values
+    for (const k of THEME_TOKENS) { const v = theme[k.slice(2)] ?? cs.getPropertyValue(k).trim(); if (v) out[k] = v; }
     return out;
   }
   // The theme is read again when it changes; the page then reloads with the new tokens.
-  const doc = $derived((ui.theme, buildSrcdoc(html, {channel, canSubmit, tokens: tokens()})));
+  const doc = $derived((activeTheme().id, buildSrcdoc(html, {channel, canSubmit, tokens: tokens()})));
   onMount(() => {
     const on = ev => {
       const m = bridgeMessage(ev, {source: frame?.contentWindow, channel, pending, canSubmit: canSubmit && !!onsubmit});

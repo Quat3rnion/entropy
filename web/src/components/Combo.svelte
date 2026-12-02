@@ -105,7 +105,7 @@
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <li id="{uid}-o{i}" role="option" aria-selected={chosen.includes(o.value)} class:on={i === active} class:sel={chosen.includes(o.value)}
           onmousedown={e => e.preventDefault()} onclick={() => pick(o)} onmousemove={() => (active = i)}>
-          <span class="o-l truncate">{o.label}</span>{#if o.sub}<span class="o-s truncate">{o.sub}</span>{/if}
+          {#if o.swatches}<span class="o-sw" aria-hidden="true">{#each o.swatches as c, j (j)}<i style:background={c}></i>{/each}</span>{/if}<span class="o-l truncate">{o.label}</span>{#if o.sub}<span class="o-s truncate">{o.sub}</span>{/if}
         </li>
       {:else}<li class="none" role="option" aria-selected="false" aria-disabled="true">No loaded option matches "{q}". {options.length} loaded.</li>{/each}
     </ul>

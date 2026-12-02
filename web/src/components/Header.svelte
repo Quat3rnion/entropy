@@ -1,11 +1,13 @@
 <script>
-  import {ui, focusProjects, projectLabel} from '../lib/store.svelte.js';
+  import {ui, focusProjects, projectLabel, activeTheme, themePair, useMode} from '../lib/store.svelte.js';
   import {connection, shortId} from '../lib/format.js';
   import {viewLabel} from '../lib/nav.js';
   import UserMenu from './UserMenu.svelte';
   import Inbox from './Inbox.svelte';
   const pname = $derived(ui.project ? projectLabel(ui.project) : '');
   const conn = $derived(connection(ui.health, ui.now));
+  // M7.35: a quick switch between the dark and light theme of the pair chosen in Display settings.
+  const cur = $derived(activeTheme()), pair = $derived(themePair());
 </script>
 
 <header class="topbar">
@@ -22,9 +24,10 @@
   <span class="conn hide-s" data-tone={conn.tone} title={ui.health?.error ? ui.health.error : 'Measured by this browser: GET /api/health'}>
     <span class="shape" aria-hidden="true"></span><span class="conn-t">{conn.text}</span>{#if ui.health?.ms != null && !ui.health.error}<span class="faint num hide-s">{ui.health.ms} ms</span>{/if}
   </span>
-  <div class="seg hide-s" role="group" aria-label="Theme">
-    <button aria-pressed={ui.theme === 'dark'} onclick={() => (ui.theme = 'dark')}>Dark</button>
-    <button aria-pressed={ui.theme === 'light'} onclick={() => (ui.theme = 'light')}>Light</button>
+  <div class="seg hide-s" role="group" aria-label="Theme" data-theme-switch title="Theme in use: {cur.name}{ui.themeFollow ? ' (follows the system)' : ''}">
+    <button aria-pressed={cur.mode === 'dark'} onclick={() => useMode('dark')} title="Use {pair.dark.name}" aria-describedby="theme-now">Dark</button>
+    <button aria-pressed={cur.mode === 'light'} onclick={() => useMode('light')} title="Use {pair.light.name}" aria-describedby="theme-now">Light</button>
+    <span class="sr" id="theme-now">Theme in use: {cur.name}</span>
   </div>
   <Inbox />
   <UserMenu />
