@@ -15,6 +15,9 @@ echo "installing to $PREFIX"
 install -d "$PREFIX/bin" "$PREFIX/web" "$STATE"
 install -m 0755 target/release/entropy-cli "$PREFIX/bin/entropy"
 install -m 0755 target/release/entropy-server "$PREFIX/bin/entropy-server"
+if ! git describe --always --dirty > "$PREFIX/VERSION" 2>/dev/null; then
+  printf 'unknown\n' > "$PREFIX/VERSION"
+fi
 if [ -d "$ROOT/web/dist" ]; then
   cp -a "$ROOT/web/dist/." "$PREFIX/web/"
 fi
