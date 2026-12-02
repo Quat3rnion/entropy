@@ -43,7 +43,7 @@ const layoutAudit = () => {
     const a = e.getBoundingClientRect(), b = box.getBoundingClientRect(); if (a.right <= b.right + 0.5 && a.left >= b.left - 0.5) continue;
     let sc = false; for (let p = e.parentElement; p && p !== box; p = p.parentElement) if (/(auto|scroll|hidden)/.test(getComputedStyle(p).overflowX)) sc = true; if (!sc) out.push(`${nm(e)} sticks out of ${nm(box)}`);
   }
-  const ALLOW = '.seg.scroll, .kanban, .table-wrap, .jobs .chips, pre, .c-strip, .md table, .mem-scroll, .graph-box, .pk-crumbs, .tree, textarea, input, select, .nav';
+  const ALLOW = '.seg.scroll, .kanban, .table-wrap, .hm-scroll, .jobs .chips, pre, .c-strip, .md table, .mem-scroll, .graph-box, .pk-crumbs, .tree, textarea, input, select, .nav';
   for (const e of document.querySelectorAll('main *, .rail *, dialog *, .drawer *')) { if (!vis(e) || e.matches(ALLOW)) continue; if (/(auto|scroll)/.test(getComputedStyle(e).overflowX) && e.scrollWidth > e.clientWidth + 1) out.push(`${nm(e)} scrolls sideways by ${e.scrollWidth - e.clientWidth}px`); }
   for (const e of document.querySelectorAll('.seg.scroll:not(.nav)')) if (vis(e) && e.scrollWidth > e.clientWidth && e.scrollWidth - e.clientWidth <= 14) out.push(`${nm(e)} scrolls for only ${e.scrollWidth - e.clientWidth}px`);
   for (const row of document.querySelectorAll('.badges, .between, .cluster, .k-meta')) {
@@ -88,7 +88,7 @@ module.exports = suite('alignment', [
   }},
   {name: 'layout: on every page and Control Center panel no control sticks out of its card, no box scrolls sideways by accident, badges in a row share a baseline, and the Get started steps share one column', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await t.page.route(/\/api\/readiness$/, r => json(r, READY)); await t.page.addInitScript(() => localStorage.removeItem('entropy.readiness.dismissed')); await t.open(); if (t.vp.width <= 760) { await t.page.getByRole('button', {name: 'Open navigation'}).click(); await t.page.waitForTimeout(350); await layoutOk(t, 'rail'); await t.page.keyboard.press('Escape'); }
-    for (const v of ['board', 'chat', 'queue', 'activity', 'files', 'git', 'gitlab', 'knowledge', 'memory', 'skills', 'mcp', 'plugins', 'sessions']) { await t.go(v); await t.page.waitForTimeout(450); await layoutOk(t, v); await noOverflow(t); }
+    for (const v of ['board', 'chat', 'queue', 'activity', 'files', 'git', 'gitlab', 'knowledge', 'memory', 'skills', 'mcp', 'plugins', 'sessions', 'stats']) { await t.go(v); await t.page.waitForTimeout(450); await layoutOk(t, v); await noOverflow(t); }
     await t.go('memory'); await t.page.locator('#mp-dreams').click(); await t.page.waitForTimeout(350); await layoutOk(t, 'memory/dreams');
     await t.go('git'); await t.page.waitForTimeout(500); const gc = t.page.locator('[data-git-timeline] .git-open').first(); if (await gc.count()) { await gc.click(); await t.page.locator('[data-git-commit] .udiff, [data-git-commit] [data-commit-error], [data-git-commit] [data-diff-empty]').first().waitFor({timeout: 15000}); await layoutOk(t, 'git/commit'); await noOverflow(t); }
     for (const id of ['branches', 'stashes']) { if (await t.page.locator('#git-' + id).count()) { await t.page.locator('#git-' + id).click(); await t.page.waitForTimeout(400); await layoutOk(t, 'git/' + id); await noOverflow(t); } }

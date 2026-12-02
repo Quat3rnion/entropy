@@ -178,7 +178,7 @@
 
     {:else if ui.cc === 'usage'}
       <section class="panel" aria-labelledby="u-h">
-        <header><h2 id="u-h">Usage, all sessions</h2><a class="btn small" href="/api/usage/export" target="_blank" rel="noopener">Open raw usage export (JSON)</a></header>
+        <header><h2 id="u-h">Usage, all sessions</h2><span class="cluster"><button class="btn small" onclick={() => { ui.view = 'stats'; setTimeout(() => document.getElementById('stats-prices')?.scrollIntoView({block: 'start'}), 400); }} data-open-stats>Open Stats and Prices</button><a class="btn small" href="/api/usage/export" target="_blank" rel="noopener">Open raw usage export (JSON)</a></span></header>
         <div class="body">
           {#if ui.usageError}<p class="note bad" role="alert">{ui.usageError}</p>{:else if !ui.usage}<p class="hint">Loading usage...</p>
           {:else}

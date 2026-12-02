@@ -293,6 +293,49 @@ See `docs/schedules.md` for target and cadence shapes.
 | GET, POST | `/api/notifications`, `/api/notifications/:id/read` | Notification inbox. |
 | POST | `/api/otlp/export` | Force an OTLP export. |
 
+## Statistics and prices
+
+The Stats view (web, M7.33) uses these routes. The full contract and the accounting rules are in
+`docs/evidence/M60-stats.txt`.
+
+| Method | Path | Role | Purpose |
+| --- | --- | --- | --- |
+| GET | `/api/stats` | viewer | Usage statistics for a range: totals, series, groups, tools and a daily heatmap. |
+| GET | `/api/pricing` | viewer | Catalog status (`fetched_at`, `last_error`, `providers_known`, `models_known`) and the `overrides`. |
+| GET | `/api/pricing/lookup?provider=ID&model=ID` | viewer | The price that applies now: `{price, source, priced}`. |
+| PUT | `/api/pricing/overrides` | admin | Add or replace an override. Returns the override. |
+| DELETE | `/api/pricing/overrides?provider=ID&model=ID` | admin | Remove an override. Returns `{deleted}`. |
+| POST | `/api/pricing/refresh` | admin | Start a models.dev download. Returns 202 `{queued}`; `false` means a refresh is already running. |
+
+`GET /api/stats` query parameters. Encode each value with `encodeURIComponent`:
+
+| Parameter | Values |
+| --- | --- |
+| `from`, `to` | RFC 3339 or `YYYY-MM-DD` (UTC midnight). Both bounds are inclusive. The default is the last 30 days. |
+| `range` | `all` for all history. Do not send `from` or `to` with it. `from=all` is not valid. |
+| `project` | A project ID, or `all`. |
+| `provider`, `model` | A provider ID and a bare model ID. |
+| `kind` | `chat`, `card` or `schedule`. |
+| `bucket` | `hour`, `day` or `week`. The default comes from the range: 2 days or less `hour`, 90 days or less `day`, else `week`. |
+
+A bad value, a reversed range, or more than 400 days without `range=all` gives 400 `{error}`.
+
+Response rules:
+
+- Buckets and heatmap dates are UTC. Weeks start on Monday. There is no time zone parameter.
+- `totals.cost` and `by_model[].cost` are `{input, output, cache_read, cache_write, reasoning, total}`. Each field is a
+  number in USD or `null`. In `series`, `series_by_model[].points`, `heatmap` and the other groups, `cost` is a number
+  or `null`.
+- Unknown is `null`, never 0. A group that has only unpriced requests has `cost: null`. A group with some unpriced
+  requests has the known subtotal; `totals.unpriced_requests` and `series[].unpriced` give the count. An empty bucket
+  has cost 0.
+- Ratios (`error_rate`, `cache_hit_rate`, `priced_share`) are 0 to 1, or `null` when there is no denominator.
+- `tokens` is `input + output + cache_read + cache_write`.
+- `by_model[].price_source` is `models.dev:<provider>/<model>`, `override`, `reported` or `unknown`.
+  `by_model[].priced` is true when a record of the model has a known cost.
+- `by_project[].project_id` is `null` for work with no project ("Unassigned").
+- Prices are USD per 1M tokens.
+
 ## Authentication
 
 | Method | Path | Purpose |

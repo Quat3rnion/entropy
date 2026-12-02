@@ -1,0 +1,141 @@
+<script>
+  // Prices (M7.33): the models.dev catalog status, a refresh, and the price overrides of this controller. Writes need the admin role
+  // (lib/auth.js mirrors the controller). Provider and model are chosen from loaded lists: providers from GET /api/providers, models
+  // from that provider's discovered models, the models the statistics saw, and the existing overrides. Never typed.
+  import {untrack, tick} from 'svelte';
+  import Combo from './Combo.svelte';
+  import InfoNote from './InfoNote.svelte';
+  import RoleNeed from './RoleNeed.svelte';
+  import ConfirmButton from './ConfirmButton.svelte';
+  import {api, put, post, del, enc} from '../lib/api.js';
+  import {ui, need, submit} from '../lib/store.svelte.js';
+  import {relTime} from '../lib/format.js';
+  import {discoveredModels} from '../lib/capabilities.js';
+  import {PRICE_FIELDS, emptyOverride, overrideProblem, overrideBody, overrideForm, lookupText, fmtPrice, fmtInt} from '../lib/stats.js';
+  let {providers = null, providersError = '', byModel = [], prefill = null, onchanged} = $props();
+
+  let pricing = $state(null), err = $state(''), absent = $state(false), loading = $state(false);
+  let open = $state(false), f = $state(emptyOverride()), saveErr = $state(''), rowErr = $state({}), refreshMsg = $state(''), refreshErr = $state('');
+  let look = $state(null), lookErr = $state(''), lookToken = 0, formEl = $state();
+  const adminNeed = $derived(need('PUT', '/pricing/overrides'));
+  const problem = $derived(overrideProblem(f));
+  const overrides = $derived(Array.isArray(pricing?.overrides) ? pricing.overrides : []);
+  const editing = $derived(overrides.some(o => o.provider_id === f.provider_id && o.model_id === f.model_id));
+
+  async function load() {
+    loading = true;
+    try { pricing = await api('/pricing'); err = ''; absent = false; }
+    catch (e) { if (e.status === 404) { absent = true; err = ''; } else err = e.message; }
+    finally { loading = false; }
+  }
+  $effect(() => { untrack(load); });
+
+  const providerName = id => (providers ?? []).find(p => p.id === id)?.name ?? byModel.find(m => m.provider_id === id)?.provider_name ?? id;
+  const providerOpts = $derived.by(() => {
+    const m = new Map();
+    for (const p of providers ?? []) m.set(p.id, {value: p.id, label: p.name || p.id, sub: p.id});
+    for (const r of byModel) if (r.provider_id && !m.has(r.provider_id)) m.set(r.provider_id, {value: r.provider_id, label: r.provider_name || r.provider_id, sub: 'seen in statistics'});
+    for (const o of overrides) if (!m.has(o.provider_id)) m.set(o.provider_id, {value: o.provider_id, label: o.provider_id, sub: 'has an override'});
+    return [...m.values()];
+  });
+  const modelOpts = $derived.by(() => {
+    if (!f.provider_id) return [];
+    const m = new Map();
+    for (const id of discoveredModels((providers ?? []).find(p => p.id === f.provider_id)?.models)) m.set(id, {value: id, label: id, sub: 'discovered'});
+    for (const r of byModel) if (r.provider_id === f.provider_id && r.model_id && !m.has(r.model_id)) m.set(r.model_id, {value: r.model_id, label: r.model_id, sub: 'seen in statistics'});
+    for (const o of overrides) if (o.provider_id === f.provider_id && !m.has(o.model_id)) m.set(o.model_id, {value: o.model_id, label: o.model_id, sub: 'has an override'});
+    return [...m.values()];
+  });
+
+  // The price that applies now for the chosen provider and model.
+  $effect(() => {
+    const p = f.provider_id, m = f.model_id; look = null; lookErr = '';
+    if (!p || !m || absent) return;
+    const t = ++lookToken;
+    api(`/pricing/lookup?provider=${enc(p)}&model=${enc(m)}`).then(r => { if (t === lookToken) look = r; }, e => { if (t === lookToken) lookErr = e.message; });
+  });
+
+  // "Set price" from the statistics: open the form with the provider and model chosen.
+  $effect(() => {
+    const p = prefill; if (!p) return;
+    untrack(() => { const have = overrides.find(o => o.provider_id === p.provider_id && o.model_id === p.model_id); f = have ? overrideForm(have) : {...emptyOverride(), provider_id: p.provider_id, model_id: p.model_id}; open = true; saveErr = ''; });
+    tick().then(() => { formEl?.scrollIntoView({block: 'start'}); formEl?.querySelector('input[data-price=input]')?.focus(); });
+  });
+
+  function edit(o) { f = overrideForm(o); open = true; saveErr = ''; tick().then(() => formEl?.querySelector('input[data-price=input]')?.focus()); }
+  function startAdd() { f = emptyOverride(); open = true; saveErr = ''; }
+  async function save() {
+    saveErr = '';
+    const ok = await submit(async () => { try { await put('/pricing/overrides', overrideBody(f)); } catch (e) { saveErr = e.message; throw e; } await load(); }, 'Price override saved.', `${f.provider_id}/${f.model_id}`);
+    if (ok) { open = false; onchanged?.(); }
+  }
+  async function remove(o) {
+    const k = `${o.provider_id}/${o.model_id}`; rowErr = {...rowErr, [k]: ''};
+    const ok = await submit(async () => { try { await del(`/pricing/overrides?provider=${enc(o.provider_id)}&model=${enc(o.model_id)}`); } catch (e) { rowErr = {...rowErr, [k]: e.message}; throw e; } await load(); }, 'Price override removed.', k);
+    if (ok) { onchanged?.(); document.getElementById('pr-add')?.focus(); }
+  }
+  async function refresh() {
+    refreshMsg = ''; refreshErr = '';
+    await submit(async () => { try { const r = await post('/pricing/refresh', {}); refreshMsg = r?.queued === false ? 'A refresh is already running.' : 'Refresh queued. The catalog updates in the background.'; } catch (e) { refreshErr = e.message; throw e; } setTimeout(load, 3000); }, 'Price refresh requested.', 'models.dev');
+  }
+  const fieldPrice = (o, k) => (o[k] === null || o[k] === undefined ? '—' : fmtPrice(o[k]));
+</script>
+
+<section class="panel" id="stats-prices" aria-labelledby="pr-h" data-prices>
+  <header><span class="cluster"><h2 id="pr-h">Prices</h2><InfoNote topic="prices">Costs use the price per 1M tokens of each model. The controller reads prices from the <b>models.dev</b> catalog; an override on this controller wins over the catalog, and a cost the provider reported wins over both. A request whose model has no price is <b>unpriced</b>: its cost is unknown and is never counted as $0.</InfoNote></span>
+    <span class="cluster">
+      <button class="btn small" onclick={load} disabled={loading}>Reload</button>
+      <button class="btn small" onclick={refresh} disabled={ui.busy || !!adminNeed || absent} data-prices-refresh>Refresh models.dev</button><RoleNeed need={adminNeed} what="refreshing prices" />
+    </span></header>
+  <div class="body">
+    {#if absent}<p class="note warn" role="status" data-prices-absent>This controller has no pricing endpoint (404). Prices and overrides need a newer controller.</p>
+    {:else if err}<div class="note bad" role="alert"><p>Prices could not be read: {err}</p><button class="btn small" onclick={load}>Retry</button></div>
+    {:else if !pricing}<p class="hint">Loading prices...</p>
+    {:else}
+      <dl class="kv small-kv" data-prices-status>
+        <dt>models.dev</dt><dd>{pricing.fetched_at ? `fetched ${relTime(pricing.fetched_at, ui.now)} (${pricing.fetched_at})` : 'never fetched'}</dd>
+        <dt>Known</dt><dd>{fmtInt(pricing.models_known)} models from {fmtInt(pricing.providers_known)} providers</dd>
+        {#if pricing.last_error}<dt>Last error</dt><dd><span class="bad-t wrap-any" data-prices-error>{pricing.last_error}</span></dd>{/if}
+      </dl>
+      {#if refreshMsg}<p class="note ok slim" role="status">{refreshMsg}</p>{/if}
+      {#if refreshErr}<p class="note bad slim" role="alert" data-row-error>{refreshErr}</p>{/if}
+      <div class="between"><h3 class="small">Overrides <span class="count">{overrides.length}</span></h3>
+        <span class="cluster"><button class="btn small primary" id="pr-add" onclick={startAdd} disabled={!!adminNeed}>Add override</button><RoleNeed need={adminNeed} what="adding a price override" /></span></div>
+      {#if !overrides.length}<p class="hint" data-prices-empty>No overrides. Every price comes from models.dev or from the provider.</p>
+      {:else}
+        <ul class="plain stack tight" data-overrides>
+          {#each overrides as o (o.provider_id + '/' + o.model_id)}
+            {@const k = `${o.provider_id}/${o.model_id}`}
+            <li class="item-card" data-override={k}>
+              <div class="between"><b class="wrap-any">{providerName(o.provider_id)} · {o.model_id}</b>{#if o.free}<span class="badge" data-tone="ok"><span class="shape" aria-hidden="true"></span>free</span>{/if}</div>
+              {#if !o.free}<p class="small muted num">{PRICE_FIELDS.map(([pk, l]) => `${l} ${fieldPrice(o, pk)}`).join(' · ')} per 1M</p>{/if}
+              <div class="cluster row-acts"><button class="btn small" onclick={() => edit(o)} disabled={!!adminNeed}>Edit</button>
+                <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(o)} /><RoleNeed need={adminNeed} what="deleting a price override" /></div>
+              {#if rowErr[k]}<p class="note bad slim" role="alert" data-row-error>{rowErr[k]}</p>{/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+      {#if open}
+        <form class="form pr-form" bind:this={formEl} aria-labelledby="pr-form-h" onsubmit={e => { e.preventDefault(); if (!problem) save(); }} data-override-form>
+          <h3 id="pr-form-h" class="small">{editing ? 'Edit override' : 'New override'}</h3>
+          <div class="split">
+            <Combo label="Override provider" bind:value={f.provider_id} options={providerOpts} loading={providers === null && !providersError} error={providersError} empty="No providers are configured." placeholder="Search providers" fallback={f.provider_id} onchange={() => (f.model_id = '')} />
+            <Combo label="Override model" bind:value={f.model_id} options={modelOpts} disabled={!f.provider_id} empty={f.provider_id ? 'This provider has no known models. Run Test on it in Control Center, Providers.' : 'Choose a provider first.'} placeholder="Search models" fallback={f.model_id} />
+          </div>
+          {#if look}<p class="hint" data-lookup>Price now: {lookupText(look)}</p>{:else if lookErr}<p class="hint bad-t" data-lookup>Price lookup failed: {lookErr}</p>{/if}
+          <label class="check"><input type="checkbox" bind:checked={f.free} data-price-free> Free (no cost for this model)</label>
+          <fieldset class="field" disabled={f.free}><legend>USD per 1M tokens</legend>
+            <div class="pr-prices">
+              {#each PRICE_FIELDS as [k, l] (k)}<label class="field"><span>{l}{k === 'input' || k === 'output' ? '' : ' (optional)'}</span><input type="text" inputmode="decimal" autocomplete="off" bind:value={f[k]} data-price={k}></label>{/each}
+            </div>
+          </fieldset>
+          {#if problem}<p class="hint bad-t" data-problem>{problem}</p>{/if}
+          {#if saveErr}<p class="note bad slim" role="alert" data-row-error>{saveErr}</p>{/if}
+          <div class="cluster"><button class="btn primary" type="submit" disabled={!!problem || ui.busy || !!adminNeed} data-override-save>Save override</button><RoleNeed need={adminNeed} what="saving a price override" />
+            <button class="btn" type="button" onclick={() => { open = false; document.getElementById('pr-add')?.focus(); }}>Cancel</button></div>
+        </form>
+      {/if}
+    {/if}
+  </div>
+</section>

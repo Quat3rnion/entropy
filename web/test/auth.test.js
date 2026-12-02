@@ -23,7 +23,7 @@ test('minimumRole mirrors the controller table for /api paths, short paths and b
   assert.equal(minimumRole('post', 'providers'), 'admin');
   assert.equal(minimumRole('POST', 'cards'), 'operator');
   assert.equal(minimumRole(undefined, '/providers'), 'viewer');
-  assert.equal(ADMIN_AREAS.length, 16);
+  assert.equal(ADMIN_AREAS.length, 17);
 });
 
 test('canDo: each role against every row; no role (sign-in off) allows everything; an unknown role allows nothing above viewer', () => {

@@ -65,7 +65,7 @@ Groups, and where a new view goes:
 | Work | Board, Chat, Queue, Activity | Cards and their flow: planning, dispatching, talking to the orchestrator, watching events |
 | Code | Files, Git, GitLab | The project's checkout, its history and its forge |
 | Intelligence | Knowledge, Memory, Skills, MCP servers, Plugins | What agents know and what they can use |
-| Ops | Sessions, Control Center | Running sessions, and configuration of the controller and the browser |
+| Ops | Sessions, Stats, Control Center | Running sessions, usage statistics and cost, and configuration of the controller and the browser |
 
 - Within a group, order views from the most used to the least used. Control
   Center stays last.
@@ -144,7 +144,7 @@ implicit column past the panel.
 
 - Nothing may overflow the document sideways, and the header never scrolls.
   Only these scroll sideways inside themselves: `.seg.scroll`, `.kanban`, `.table-wrap`, `.jobs .chips`,
-  `pre`, `.c-strip`, `.md table`, `.mem-scroll`, `.graph-box`, `.pk-crumbs`,
+  `pre`, `.c-strip`, `.md table`, `.mem-scroll`, `.graph-box`, `.pk-crumbs`, `.hm-scroll`,
   `.tree`.
 - Controls grow to `--ctl` 40px (touch). Row actions (`.row-acts`) fill the
   row.
@@ -275,6 +275,8 @@ Svelte components are in `web/src/components/`. Pure helpers are in
 ```
 
 `.table-wrap.free` removes the height cap. `tr.grp th` is a group header.
+A compact numeric table with sortable headers (`table.data.st-table`, M7.33 Stats) does not reflow at 640px: it keeps its
+columns and scrolls sideways inside its `.table-wrap`, so the sort buttons stay usable. Its cells still carry `data-label`.
 `tr[aria-selected='true']` is the selected row.
 
 **Tabs.** `<Tabs {tabs} bind:value={tab} label="Git views" idPrefix="git" />`,
