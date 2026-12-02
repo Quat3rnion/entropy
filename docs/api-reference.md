@@ -34,6 +34,9 @@ enough. See [Authentication](#authentication) for the role table.
 | POST | `/api/cards/:id/move` | Move a card to another section. |
 | POST | `/api/cards/:id/{ready,pause,cancel,resume,review,done}` | Card lifecycle actions. No body is necessary. The controller checks the source state. |
 | POST | `/api/cards/:id/{specify,block,unblock,changes,reopen-review,archive,complete,contract,link,unlink}` | Card workflow. |
+| GET, POST | `/api/cards/:id/review/comments` | Read the verified candidate, comments, and review history, or add a comment to the current attempt. |
+| PATCH, DELETE | `/api/cards/:id/review/comments/:cid` | Set `resolved` to `true` or `false`. Only the author can edit `body` or delete the comment. |
+| POST | `/api/cards/:id/review/{request-changes,approve}` | Request changes with `{summary}`, or approve with `{note?}`. |
 | POST | `/api/cards/:id/auto-run` | Reserve, run and verify a card. Body `{max_attempts?}` (default 3, maximum 10). Returns the outcome and final card state. |
 | GET | `/api/projects/:id/stalled?minutes=` | Running cards without recent worker activity. Default age: 10 minutes; range: 0 to 1440. Returns rows with `card_id`, `title`, `attempt_id`, `last_seen` and `reason`. |
 | POST | `/api/cards/:id/release` | Finish the open attempt and free the slot of a Running card. Returns the card to Ready; does not start a new attempt. |
@@ -43,6 +46,28 @@ enough. See [Authentication](#authentication) for the role table.
 | GET | `/api/projects/:id/sections` | Sections. |
 | POST | `/api/projects/:id/sections` | Create a section. |
 | DELETE | `/api/sections/:id` | Delete a section. |
+
+### Card review and publication
+
+To add a comment, send `{attempt_id, body, path?, line?, side?}`. Use the path
+and line in the verified diff. `side` defaults to `new`; use `old` for a
+deleted line. Omit the path and line to add a general comment. The controller
+sets the author. It retains comments on prior attempts and sets `outdated`
+when the line no longer matches the current diff. Review writes require the
+operator role when sign-in is on.
+
+Both decisions accept `attempt_id` to reject a stale form. Request changes
+returns the card to Ready if automatic runs are enabled and no parent blocks
+it. Otherwise the card goes to Todo. The next run receives the summary and
+unresolved comments, with a bounded diff excerpt for each inline comment.
+
+Project settings include `publish_policy`. An admin can change it with
+`PATCH /api/projects/:id/settings`. Values are `patch_only` (default),
+`draft_pr`, `approval`, and `auto_merge`. Approve accepts `publish_policy`
+to reject a decision if the policy changed. With `patch_only`, approval
+completes the card if its completion contract is satisfied. In the other modes,
+approval records a publication request and keeps the card in Review. It does
+not start a forge operation.
 
 ### Project formatter settings
 

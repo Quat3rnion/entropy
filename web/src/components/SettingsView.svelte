@@ -18,11 +18,11 @@
   import ProjectLocation from './ProjectLocation.svelte';
   import PathField from './PathField.svelte';
   import SshNote from './SshNote.svelte';
-  import {ui, need, submit, refreshHealth, refreshUsage, refreshAgents, projectRows, projectLabel, locateProject, goTo} from '../lib/store.svelte.js';
+  import {ui, need, submit, refreshBoard, refreshHealth, refreshUsage, refreshAgents, projectRows, projectLabel, locateProject, goTo} from '../lib/store.svelte.js';
   import {api, post, put, enc} from '../lib/api.js';
   import {sessionOptions, usageStats, pct, num, shortId, relTime, level, THRESHOLDS, REDACTION_RULES, redactText} from '../lib/format.js';
 
-  const POLICY = {patch_only: 'Export a local patch.', draft_pr_mr: 'Open a draft pull or merge request.', human_approval: 'Require human approval before merge.', auto_merge: 'Allow merge after required checks pass.'};
+  import {PUBLISH_POLICIES} from '../lib/review.js';
   // Every group says whose setting it is. Skills, MCP servers and Plugins are pages of their own in the main navigation, not settings.
   const GROUPS = [
     ['Controller', 'Global', 'These settings belong to the controller and apply to every project.', [['health', 'Health'], ['security', 'Security'], ['auth', 'Access'], ['notifications', 'Notifications'], ['usage', 'Usage'], ['runtime', 'Runtime'], ['lsp', 'Language servers']]],
@@ -44,6 +44,19 @@
   let probeText = $state('Authorization: Bearer abcd1234efgh5678 and token=hunter2 plus sk-abcdefghijkl');
   const stats = $derived(usageStats(ui.usage));
   const current = $derived(projectRows().rows.find(r => r.id === ui.project));
+  const settingsPath = $derived(`/projects/${enc(ui.project)}/settings`);
+  const currentPolicy = $derived(ui.settings?.publish_policy);
+  const policyNeed = $derived(need('PATCH', settingsPath));
+  let policyChoice = $state('');
+  $effect(() => { ui.project; policyChoice = currentPolicy ?? ''; });
+  async function savePolicy() {
+    if (policyNeed || !PUBLISH_POLICIES[policyChoice] || policyChoice === currentPolicy) return;
+    const path = settingsPath, publish_policy = policyChoice;
+    await submit(async () => {
+      await api(path, {method: 'PATCH', body: JSON.stringify({publish_policy})});
+      await refreshBoard();
+    }, 'Publication policy saved.', projectLabel(ui.project));
+  }
   let relocate = $state('');
   const lat = $derived(ui.health?.error ? 'bad' : level(ui.health?.ms, THRESHOLDS.latencyMs));
   const plain = typeof location !== 'undefined' && location.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
@@ -93,7 +106,7 @@
             <dt>Origin</dt><dd><code>{typeof location !== 'undefined' ? location.origin : 'unknown'}</code>, same-origin <code>/api</code> proxy</dd>
             <dt>Sign-in</dt><dd data-security-signin>{ui.auth.required ? 'On' : 'Off'}{ui.auth.env_forced ? ' (forced by ENTROPY_REQUIRE_AUTH)' : ''}. {ui.auth.required ? 'Every request needs a session, and roles are enforced.' : 'Who may reach /api is decided by the network path.'} The session is an HttpOnly cookie that this page cannot read. <button class="btn small ghost" onclick={() => (ui.cc = 'auth')}>Open Access</button></dd>
             <dt>Trust</dt><dd>Enforced by the controller. This page is a management surface and not a security boundary. Tool allowlists, claims, budgets and publication policy are never decided here.</dd>
-            <dt>Publication policy</dt><dd>{#if !ui.project}Open a project to read it.{:else if ui.settings}<code>{ui.settings.policy ?? 'unavailable'}</code>, enforced by {ui.settings.enforced_by ?? 'unavailable'}{:else}Unavailable.{/if}</dd>
+            <dt>Publication policy</dt><dd>{#if !ui.project}Open a project to read it.{:else if currentPolicy}<code>{currentPolicy}</code>, enforced by {ui.settings.enforced_by ?? 'unavailable'}{:else}Unavailable.{/if}</dd>
           </dl>
         </div>
       </section>
@@ -160,11 +173,23 @@
         <header><h2 id="p-h">Publication policy</h2></header>
         <div class="body">
           {#if !ui.project}<p class="hint">Open a project to read its policy.</p>
-          {:else if ui.settings}
-            <dl class="kv"><dt>Policy</dt><dd><code>{ui.settings.policy ?? 'Unavailable'}</code></dd><dt>Meaning</dt><dd>{POLICY[ui.settings.policy] ?? 'Unknown policy'}</dd>
+          {:else if currentPolicy}
+            <dl class="kv"><dt>Policy</dt><dd><code>{currentPolicy}</code></dd><dt>Meaning</dt><dd>{PUBLISH_POLICIES[currentPolicy]?.detail ?? 'Unknown policy'}</dd>
               <dt>Enforced by</dt><dd>{ui.settings.enforced_by ?? 'Unavailable'}</dd><dt>Project ID</dt><dd><code>{ui.project}</code></dd></dl>
-            <p class="hint">Read-only.<InfoNote topic="the publication policy">This page cannot change the policy. The controller enforces it.</InfoNote></p>
-          {:else}<p class="hint err">Settings unavailable.</p>{/if}
+            {#if policyNeed}<p class="hint">Only admins can change this policy.<RoleNeed need={policyNeed} what="changing publication policy" /></p>
+            {:else}
+              <form class="form" onsubmit={e => { e.preventDefault(); savePolicy(); }}>
+                <label class="field"><span>Publication mode</span>
+                  <select bind:value={policyChoice} disabled={ui.busy}>
+                    {#each Object.entries(PUBLISH_POLICIES) as [key, policy] (key)}
+                      <option value={key}>{policy.label}</option>
+                    {/each}
+                  </select>
+                </label>
+                <div><button class="btn" disabled={ui.busy || !PUBLISH_POLICIES[policyChoice] || policyChoice === currentPolicy}>Save publication policy</button></div>
+              </form>
+            {/if}
+          {:else}<p class="hint err">Publication policy unavailable.</p>{/if}
         </div>
       </section>
 

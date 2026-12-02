@@ -2130,28 +2130,44 @@ impl Api {
                 let configuration = if method == "GET" {
                     board.project_configuration(project_id)
                 } else {
-                    let payload = match serde_json::from_str::<serde_json::Map<String, Value>>(body)
-                    {
-                        Ok(payload) => payload,
-                        Err(err) => return bad(&err.to_string()),
+                    let mut payload =
+                        match serde_json::from_str::<serde_json::Map<String, Value>>(body) {
+                            Ok(payload) => payload,
+                            Err(err) => return bad(&err.to_string()),
+                        };
+                    let mode = match payload.remove("publish_policy") {
+                        Some(value) => match value.as_str().and_then(crate::policy::Policy::from_key) {
+                            Some(mode) => Some(mode),
+                            None => return bad("publish_policy must be patch_only, draft_pr, approval, or auto_merge"),
+                        },
+                        None => None,
                     };
-                    board.update_project_configuration(project_id, |instructions, settings, fmt| {
-                        apply_project_settings(
-                            instructions,
-                            settings,
-                            fmt,
-                            payload,
-                            method == "PATCH",
-                        )
-                    })
+                    board.update_project_configuration_and_policy(
+                        project_id,
+                        mode,
+                        |instructions, settings, fmt| {
+                            apply_project_settings(
+                                instructions,
+                                settings,
+                                fmt,
+                                payload,
+                                method == "PATCH",
+                            )
+                        },
+                    )
                 };
                 let (instructions, settings, formatters) = match configuration {
                     Ok(configuration) => configuration,
                     Err(error) => return bad(&error.to_string()),
                 };
+                let policy = match board.publication_mode(project_id) {
+                    Ok(policy) => policy.key(),
+                    Err(error) => return bad(&error.to_string()),
+                };
                 ok(json!({
                     "project_id": project_id,
-                    "policy": "draft_pr_mr",
+                    "policy": policy,
+                    "publish_policy": policy,
                     "enforced_by": "controller",
                     "instructions": instructions,
                     "offline": settings.offline,
@@ -2962,7 +2978,118 @@ impl Api {
         if method == "POST" && route == "/api/messages" {
             return self.send_json_message(body, token);
         }
+        let parts: Vec<_> = route.trim_matches('/').split('/').collect();
+        if let ["api", "cards", card, "review", action, rest @ ..] = parts.as_slice() {
+            return self.handle_review(method, card, action, rest, body, token);
+        }
         self.handle_inner(method, path, body)
+    }
+
+    fn handle_review(
+        &self,
+        method: &str,
+        card: &str,
+        action: &str,
+        rest: &[&str],
+        body: &str,
+        token: Option<&str>,
+    ) -> (u16, String) {
+        use crate::board::{review::Reviewer, BoardError};
+        use crate::policy::Policy;
+        let board = &self.controller.board;
+        let actor = match token
+            .map(|token| self.controller.auth.session(token))
+            .transpose()
+        {
+            Ok(actor) => actor.flatten(),
+            Err(err) => return (500, json!({"error": err}).to_string()),
+        };
+        let actor = match actor.as_ref() {
+            Some(actor) => Reviewer {
+                id: &actor.id,
+                name: &actor.name,
+            },
+            None if !self.auth_required() => Reviewer {
+                id: "local-operator",
+                name: "operator",
+            },
+            None => return (401, json!({"error": "sign in required"}).to_string()),
+        };
+        let result = match (method, action, rest) {
+            ("GET", "comments", []) => board.review_state(card).map(|state| ok(state)),
+            ("POST", "comments", []) => {
+                let new = match serde_json::from_str(body) {
+                    Ok(new) => new,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                board
+                    .add_review_comment(card, new, actor)
+                    .map(|row| (201, json!(row).to_string()))
+            }
+            ("PATCH", "comments", [id]) => {
+                let patch = match serde_json::from_str(body) {
+                    Ok(patch) => patch,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                board
+                    .update_review_comment(card, id, patch, actor)
+                    .map(|row| ok(json!(row)))
+            }
+            ("DELETE", "comments", [id]) => board
+                .delete_review_comment(card, id, actor)
+                .map(|()| ok(json!({"deleted": true}))),
+            ("POST", action @ ("request-changes" | "approve"), []) => {
+                #[derive(serde::Deserialize)]
+                struct Decision {
+                    attempt_id: Option<String>,
+                    publish_policy: Option<String>,
+                    summary: Option<String>,
+                    note: Option<String>,
+                }
+                let decision: Decision =
+                    match serde_json::from_str(if body.trim().is_empty() { "{}" } else { body }) {
+                        Ok(decision) => decision,
+                        Err(err) => return bad(&err.to_string()),
+                    };
+                let expected_attempt = decision.attempt_id.as_deref();
+                if action == "request-changes" {
+                    let auto_run = match self.controller.overrides.get(card) {
+                        Ok(row) => row.is_some_and(|row| row.auto_run),
+                        Err(err) => return bad(&err.to_string()),
+                    };
+                    board.request_review_changes(
+                        card,
+                        decision.summary.as_deref().unwrap_or_default(),
+                        expected_attempt,
+                        actor,
+                        auto_run,
+                    )
+                } else {
+                    let expected_policy = match decision.publish_policy.as_deref() {
+                        Some(key) => match Policy::from_key(key) {
+                            Some(mode) => Some(mode),
+                            None => return bad("unknown publish_policy"),
+                        },
+                        None => None,
+                    };
+                    board.approve_review(
+                        card,
+                        decision.note.as_deref().unwrap_or_default(),
+                        expected_attempt,
+                        expected_policy,
+                        actor,
+                    )
+                }
+                .map(|card| ok(json!(card)))
+            }
+            _ => return not_found("not found"),
+        };
+        result.unwrap_or_else(|err| match err {
+            BoardError::NotFound(_) => not_found(&err.to_string()),
+            BoardError::ReviewConflict(_) => (409, json!({"error": err.to_string()}).to_string()),
+            BoardError::ReviewForbidden(_) => (403, json!({"error": err.to_string()}).to_string()),
+            _ => bad(&err.to_string()),
+        })
     }
 
     #[cfg(target_os = "linux")]

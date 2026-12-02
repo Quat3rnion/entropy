@@ -25,6 +25,13 @@ pub struct ProjectPolicy {
 }
 
 impl ProjectPolicy {
+    pub(crate) const DEFAULT_REVIEW_CHECK: &str = "cargo test --quiet";
+
+    pub(crate) fn with_mode(mut self, mode: Policy) -> Self {
+        self.mode = mode;
+        self
+    }
+
     /// Define checks in execution order and name their governing files or directories.
     pub fn new<C: Into<String>, P: Into<String>>(
         mode: Policy,
@@ -67,6 +74,27 @@ impl ProjectPolicy {
                 || path
                     .strip_prefix(governing)
                     .is_some_and(|suffix| suffix.starts_with('/'))
+        })
+    }
+}
+
+impl Policy {
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::PatchOnly => "patch_only",
+            Self::DraftPrMr => "draft_pr",
+            Self::HumanApproval => "approval",
+            Self::AutoMerge => "auto_merge",
+        }
+    }
+
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        Some(match key {
+            "patch_only" => Self::PatchOnly,
+            "draft_pr" => Self::DraftPrMr,
+            "approval" => Self::HumanApproval,
+            "auto_merge" => Self::AutoMerge,
+            _ => return None,
         })
     }
 }

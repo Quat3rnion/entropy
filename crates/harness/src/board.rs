@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, Weak};
 use uuid::Uuid;
 
+pub(crate) mod review;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CardStatus {
@@ -142,6 +144,8 @@ pub enum BoardError {
     RunningChild(String),
     MissingCompletionChecks(Vec<String>),
     InvalidCompletionMetadata(String),
+    ReviewConflict(String),
+    ReviewForbidden(String),
     Corrupt(String),
     Io(String),
 }
@@ -164,6 +168,7 @@ impl fmt::Display for BoardError {
                 )
             }
             Self::InvalidCompletionMetadata(msg) => write!(f, "invalid completion metadata: {msg}"),
+            Self::ReviewConflict(msg) | Self::ReviewForbidden(msg) => f.write_str(msg),
             Self::Corrupt(msg) => write!(f, "corrupt board: {msg}"),
             Self::Io(msg) => write!(f, "board error: {msg}"),
         }
@@ -246,6 +251,8 @@ impl Board {
               );",
         )
         .map_err(|e| BoardError::Io(e.to_string()))?;
+        review::initialize(&conn)?;
+        crate::publish::initialize_policy(&conn).map_err(board_io)?;
         for column in [
             "directory",
             "git_url",
@@ -512,11 +519,31 @@ impl Board {
         Self::read_project_configuration(&*self.lock()?, id)
     }
 
+    pub(crate) fn publication_mode(
+        &self,
+        project: &str,
+    ) -> Result<crate::policy::Policy, BoardError> {
+        review::publication_mode(&*self.lock()?, project)
+    }
+
     /// Apply a settings change against one row version, with no partial write
     /// if validation fails or a concurrent PATCH updates another field.
     pub(crate) fn update_project_configuration(
         &self,
         id: &str,
+        update: impl FnOnce(
+            &mut Vec<String>,
+            &mut crate::sandbox::ProjectSettings,
+            &mut crate::formatters::Settings,
+        ) -> Result<(), BoardError>,
+    ) -> Result<ProjectConfiguration, BoardError> {
+        self.update_project_configuration_and_policy(id, None, update)
+    }
+
+    pub(crate) fn update_project_configuration_and_policy(
+        &self,
+        id: &str,
+        policy: Option<crate::policy::Policy>,
         update: impl FnOnce(
             &mut Vec<String>,
             &mut crate::sandbox::ProjectSettings,
@@ -550,6 +577,10 @@ impl Board {
             params![paths_json, settings_json, formatter_json, id],
         )
         .map_err(board_io)?;
+        if let Some(mode) = policy {
+            crate::publish::set_project_mode(&tx, id, mode)
+                .map_err(|err| BoardError::Io(err.to_string()))?;
+        }
         tx.commit().map_err(board_io)?;
         Ok((paths, settings, formatters))
     }
@@ -769,7 +800,10 @@ impl Board {
     }
 
     fn promote_if_clear(conn: &Connection, card: &mut Card) -> Result<bool, BoardError> {
-        if card.status != CardStatus::Todo || Self::has_open_parent(conn, &card.id)? {
+        if card.status != CardStatus::Todo
+            || Self::has_open_parent(conn, &card.id)?
+            || review::held_for_manual_rework(conn, &card.id)?
+        {
             return Ok(false);
         }
         if Self::clear_active_block(conn, &card.id)? {
@@ -838,24 +872,29 @@ impl Board {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
         let mut card = Self::card_in(&tx, id)?;
-        let allowed = matches!(
-            (card.status, to),
-            (CardStatus::Draft, CardStatus::Ready)
-                | (CardStatus::Ready, CardStatus::Running)
-                | (CardStatus::Ready, CardStatus::Paused)
-                | (CardStatus::Ready, CardStatus::Canceled)
-                | (CardStatus::Running, CardStatus::Blocked)
-                | (CardStatus::Running, CardStatus::Paused)
-                | (CardStatus::Running, CardStatus::Canceled)
-                | (CardStatus::Running, CardStatus::Review)
-                | (CardStatus::Paused, CardStatus::Ready)
-                | (CardStatus::Blocked, CardStatus::Ready)
-                | (CardStatus::Review, CardStatus::Review)
-                | (
-                    CardStatus::Done | CardStatus::Blocked | CardStatus::Canceled,
-                    CardStatus::Archived
-                )
-        );
+        let manual_rework = card.status == CardStatus::Todo
+            && to == CardStatus::Ready
+            && review::held_for_manual_rework(&tx, id)?
+            && !Self::has_open_parent(&tx, id)?;
+        let allowed = manual_rework
+            || matches!(
+                (card.status, to),
+                (CardStatus::Draft, CardStatus::Ready)
+                    | (CardStatus::Ready, CardStatus::Running)
+                    | (CardStatus::Ready, CardStatus::Paused)
+                    | (CardStatus::Ready, CardStatus::Canceled)
+                    | (CardStatus::Running, CardStatus::Blocked)
+                    | (CardStatus::Running, CardStatus::Paused)
+                    | (CardStatus::Running, CardStatus::Canceled)
+                    | (CardStatus::Running, CardStatus::Review)
+                    | (CardStatus::Paused, CardStatus::Ready)
+                    | (CardStatus::Blocked, CardStatus::Ready)
+                    | (CardStatus::Review, CardStatus::Review)
+                    | (
+                        CardStatus::Done | CardStatus::Blocked | CardStatus::Canceled,
+                        CardStatus::Archived
+                    )
+            );
         if !allowed {
             return Err(BoardError::InvalidTransition {
                 from: card.status,
@@ -871,6 +910,10 @@ impl Board {
             Self::unblock_in(&tx, &mut card, Some(&source), kind)?;
         } else {
             Self::move_card(&tx, &mut card, to, kind, to.as_str())?;
+        }
+        if manual_rework {
+            tx.execute("DELETE FROM review_manual_queue WHERE card_id = ?1", [id])
+                .map_err(board_io)?;
         }
         if to == CardStatus::Archived {
             Self::clear_active_block(&tx, id)?;
@@ -1151,6 +1194,7 @@ impl Board {
                 to: CardStatus::Ready,
             });
         }
+        review::require_not_pending(&tx, id)?;
         let to = if Self::has_open_parent(&tx, id)? {
             CardStatus::Todo
         } else {
@@ -1226,6 +1270,21 @@ impl Board {
                 to: CardStatus::Done,
             });
         }
+        if card.status == CardStatus::Review {
+            review::require_legacy_review(&tx, id)?;
+        }
+        Self::complete_in(&tx, &mut card, summary, metadata_json)?;
+        tx.commit().map_err(board_io)?;
+        Ok(card)
+    }
+
+    fn complete_in(
+        conn: &Connection,
+        card: &mut Card,
+        summary: &str,
+        metadata_json: &str,
+    ) -> Result<(), BoardError> {
+        let id = &card.id;
         let metadata: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(metadata_json)
                 .map_err(|e| BoardError::InvalidCompletionMetadata(e.to_string()))?;
@@ -1235,7 +1294,7 @@ impl Board {
                 BoardError::InvalidCompletionMetadata(format!("checks_passed: {e}"))
             })?,
         };
-        let required: Option<String> = tx
+        let required: Option<String> = conn
             .query_row(
                 "SELECT required_checks FROM completion_contracts WHERE card_id = ?1",
                 params![id],
@@ -1254,18 +1313,17 @@ impl Board {
                 return Err(BoardError::MissingCompletionChecks(missing));
             }
         }
-        tx.execute(
+        conn.execute(
             "INSERT INTO card_handoffs (card_id, summary, metadata_json, created_at)
              VALUES (?1, ?2, ?3, ?4)",
             params![id, summary, metadata_json, Utc::now().to_rfc3339()],
         )
         .map_err(board_io)?;
-        tx.execute("DELETE FROM blocks WHERE card_id = ?1", params![id])
+        conn.execute("DELETE FROM blocks WHERE card_id = ?1", params![id])
             .map_err(board_io)?;
-        Self::move_card(&tx, &mut card, CardStatus::Done, "card.done", "done")?;
-        Self::release_children(&tx, id)?;
-        tx.commit().map_err(board_io)?;
-        Ok(card)
+        // Releasing children depends on the persisted parent being done.
+        Self::move_card(conn, card, CardStatus::Done, "card.done", "done")?;
+        Self::release_children(conn, &card.id)
     }
 
     pub fn events(&self, id: &str) -> Result<Vec<Event>, BoardError> {
@@ -1590,6 +1648,7 @@ impl Board {
         attempt_id: &str,
         detail: &str,
         failure: Option<&str>,
+        candidate: Option<review::Candidate<'_>>,
     ) -> Result<CardStatus, BoardError> {
         let mut conn = self.lock()?;
         let tx = conn
@@ -1631,6 +1690,9 @@ impl Board {
             Self::event(&tx, &card.id, "attempt.released", attempt_id)?;
             card = Self::block_in(&tx, &card.id, BlockKind::Transient, reason)?;
         } else {
+            if let Some(candidate) = candidate {
+                review::record_candidate(&tx, &card.id, attempt_id, candidate)?;
+            }
             Self::move_card(&tx, &mut card, CardStatus::Review, "card.review", "review")?;
         }
         tx.commit().map_err(board_io)?;

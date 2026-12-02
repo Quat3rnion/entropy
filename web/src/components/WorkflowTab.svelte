@@ -6,7 +6,8 @@
   import StatusMark from './StatusMark.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import ContractPanel from './ContractPanel.svelte';
-  import {ui, cardChoices, workflow, dispatchTick, moveCard} from '../lib/store.svelte.js';
+  import CardReview from './CardReview.svelte';
+  import {ui, cardChoices, workflow, dispatchTick, moveCard, need} from '../lib/store.svelte.js';
   import {checkState} from '../lib/checks.js';
   import {statusActions, activeBlock, blockHistory, nextBlock, unblockTarget, openParentsOf, BLOCK_KINDS, BLOCK_RECURRENCE_LIMIT,
     contractFrom, completionMetadata, buildColumns, sectionOptions, likelyMove, missingChecks, recipientOptions, relTime, shortId} from '../lib/format.js';
@@ -20,6 +21,10 @@
   const recorded = $derived((checks ?? []).map(c => ({...c, state: checkState(c)})));
   const passedNames = $derived(recorded.filter(c => c.state === 'passed').map(c => c.name));
   const openParents = $derived(openParentsOf(card, cards));
+  let review = $state(null);
+  const reviewReadOnly = $derived(!!need('POST', '/cards/card/review/approve'));
+  const legacyReview = $derived(!!review && !review.attempt_id && !reviewReadOnly);
+  const hasReview = $derived(card.status === 'review' || !!review?.attempt_id || events?.some(event => event.kind.startsWith('review.')));
   const reviewers = $derived([{value: 'operator', label: 'operator', sub: 'this page: the human reviewer'},
     ...recipientOptions({agents: ui.agents ?? [], global: ui.agentsGlobal, runs: ui.runs ?? [], sessions: ui.sessions ?? []})]);
 
@@ -113,6 +118,7 @@
     <section class="stack tight" aria-label="Promote">
       <h3>Promote to ready</h3>
       {#if openParents.length}<p class="note warn">{openParents.length} open {openParents.length === 1 ? 'parent holds' : 'parents hold'} this card in todo. It is promoted automatically when they are done or archived, or when the last one is unlinked (Links tab).</p>
+      {:else if review?.manual_rework}<p class="hint">Start the next run when the card is ready for rework.</p>
       {:else}<p class="hint">No open parent.<InfoNote topic="promotion" data-promote-note>The controller promotes this card to ready the next time it plans the board: at the next board read (this page reads every 5 seconds) or at a dispatch tick. There is no per-card promote endpoint. A dispatch tick also reserves ready cards of this project.</InfoNote></p>
         <div><button class="btn small" disabled={ui.busy} onclick={dispatchTick}>Run dispatch tick</button></div>{/if}
     </section>
@@ -142,10 +148,11 @@
     </section>
   {/if}
 
-  {#if actions.includes('changes') || actions.includes('reopen')}
+  {#if hasReview}
     <section class="stack tight" aria-label="Review">
       <h3>Review</h3>
-      {#if actions.includes('changes')}
+      <CardReview {card} bind:review />
+      {#if legacyReview && actions.includes('changes')}
         <form class="form" onsubmit={e => { e.preventDefault(); changes(); }}>
           <Combo label="Reviewer" bind:value={reviewer} options={reviewers} empty="No reviewer can be offered." placeholder="Search reviewers" />
           <label class="field"><span>Rationale</span><textarea rows="3" required bind:value={rationale}></textarea></label>
@@ -153,14 +160,14 @@
           <div><button class="btn" disabled={ui.busy || !reviewer || !rationale.trim()}>Request changes</button></div>
         </form>
       {/if}
-      {#if actions.includes('reopen')}
+      {#if legacyReview && actions.includes('reopen')}
         <div class="cluster"><button class="btn small" disabled={ui.busy} onclick={reopen} title="The controller accepts this only while the card is in review">Reopen review</button>
           <InfoNote topic="reopening a review">Records review.reopened. The controller accepts it only while the card is in review.</InfoNote></div>
       {/if}
     </section>
   {/if}
 
-  {#if actions.includes('complete')}
+  {#if actions.includes('complete') && (card.status !== 'review' || legacyReview)}
     <section class="stack tight" aria-label="Complete">
       <h3>Complete this card</h3>
       <form class="form" onsubmit={e => { e.preventDefault(); complete(); }}>

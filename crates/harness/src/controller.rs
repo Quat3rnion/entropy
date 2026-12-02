@@ -412,22 +412,9 @@ impl Controller {
     ) -> Result<crate::card_run::CardRunOutcome, String> {
         let outcome =
             crate::card_run::run_card(self, card_id, &crate::card_run::CardRunPolicy::default())?;
-        // Count recent failed automatic runs from the card's event log; the
-        // failure records land here from run_card's block_card call.
-        // Consecutive failures: the board's blocks table counts identical
-        // failure blocks; a run that fails re-records the block and bumps
-        // the count. Count all failure blocks recorded for this card.
-        let failures = self
-            .board
-            .blocks(card_id)
-            .map(|blocks| {
-                blocks
-                    .iter()
-                    .filter(|block| block.kind != crate::board::BlockKind::NeedsInput)
-                    .map(|block| block.count)
-                    .sum()
-            })
-            .unwrap_or(0u32);
+        // Review decisions and block recurrence are not failed runs. Count
+        // recorded run outcomes since the last verified candidate instead.
+        let failures = crate::card_run::consecutive_failures(&self.board, card_id)?;
         if (outcome.status == "failed" || outcome.status == "blocked") && failures >= max_attempts {
             let reason = format!("circuit breaker: {failures} consecutive failed runs");
             // Record the breaker's block so the card ends Blocked with the

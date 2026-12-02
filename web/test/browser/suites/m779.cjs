@@ -1,0 +1,142 @@
+// Stateful review and settings mocks: all writes stay inside the browser route fixtures.
+const {suite, assert, Skip} = require('../lib.cjs');
+const {json} = require('./_shared.cjs');
+const {noOverflow} = require('./orchestrator.cjs').helpers;
+
+const current = 'attempt-current', prior = 'attempt-prior';
+const at = '2026-01-01T00:00:00Z';
+const patch = `diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,3 @@
+ fn calc() {
+-    let result = 7;
++    let result = ${'70'.padEnd(180, '0')};
+ }
+`;
+const reviewOf = policy => ({
+  attempt_id: current, patch, truncated: false, checks: {regression: 'passed', base: 'passed'},
+  attempts: [{id: prior, number: 1}, {id: current, number: 2}],
+  comments: [{id: 'old', attempt_id: prior, author: 'Rae', created_at: at, path: 'src/lib.rs', side: 'new', line: 2,
+    body: 'This belongs to the first attempt.', outdated: true, resolved_at: null}],
+  history: [{kind: 'review.changes_requested', at, attempt_id: prior, reviewer: 'Rae', summary: 'Use a different result.'}],
+  publish_policy: policy, publish_requested: null, manual_rework: false,
+});
+
+async function mock(t, {role = 'operator', policy = 'patch_only'} = {}) {
+  const fixture = t.data.cards.find(c => c.status === 'review');
+  if (!fixture) throw new Skip('needs a seeded review card');
+  const card = {...fixture}, state = reviewOf(policy), calls = [], settingsWrites = [];
+  const cardPath = `/api/cards/${card.id}`;
+  await t.page.route('**/api/auth/state', r => json(r, {required: true, has_users: true, principal: {id: 'rae', name: 'Rae', role}}));
+  await t.page.route('**/api/projects/*/settings', async r => {
+    if (r.request().method() === 'PATCH') {
+      settingsWrites.push(r.request().postDataJSON());
+      state.publish_policy = settingsWrites.at(-1).publish_policy;
+    }
+    return json(r, {project_id: card.project_id, publish_policy: state.publish_policy, enforced_by: 'controller'});
+  });
+  await t.page.route(`**${cardPath}`, r => json(r, card));
+  await t.page.route(`**${cardPath}/review/**`, r => {
+    const method = r.request().method(), action = new URL(r.request().url()).pathname.slice(`${cardPath}/review/`.length);
+    if (method === 'GET') return json(r, state);
+    const payload = r.request().postDataJSON();
+    calls.push({method, action, payload});
+    if (method === 'POST' && action === 'comments') {
+      const added = {id: `new-${calls.length}`, line: null, ...payload, author: 'Rae', created_at: at, resolved_at: null};
+      state.comments.push(added);
+      return json(r, added);
+    }
+    if (method === 'PATCH') {
+      const row = state.comments.find(row => `comments/${row.id}` === action);
+      row.resolved_at = payload.resolved ? at : null;
+      return json(r, row);
+    }
+    if (action === 'request-changes') {
+      state.history.push({kind: 'review.changes_requested', attempt_id: current, at, reviewer: 'Rae', summary: payload.summary});
+      state.manual_rework = true; card.status = 'todo';
+      return json(r, card);
+    }
+    assert.equal(action, 'approve');
+    state.publish_requested = {attempt_id: current, policy: state.publish_policy};
+    for (const comment of state.comments) comment.resolved_at = at;
+    return json(r, card);
+  });
+  return {card, state, calls, settingsWrites};
+}
+
+async function inspect(t, card) {
+  await t.open(); await t.openDrawer(card.title);
+  await t.page.getByRole('tab', {name: 'Workflow'}).click();
+  const review = t.page.getByRole('region', {name: 'Review', exact: true});
+  await review.getByRole('heading', {name: 'Candidate diff'}).waitFor();
+  return review;
+}
+
+async function settings(t) {
+  await t.open({view: 'settings'});
+  await t.page.getByRole('button', {name: 'Publication policy', exact: true}).click();
+  return t.page.getByRole('region', {name: 'Publication policy', exact: true});
+}
+
+module.exports = suite('m779', [
+  {name: 'm779 keyboard inline and general comments, unresolved list, outdated history and request changes', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {
+    const {card, calls} = await mock(t), r = await inspect(t, card);
+    const line = r.getByRole('button', {name: 'Comment on src/lib.rs:2', exact: true});
+    await line.focus(); await line.press('Enter');
+    const draft = r.getByRole('textbox', {name: 'Comment on src/lib.rs:2'});
+    await draft.waitFor();
+    assert.equal(await draft.evaluate(el => el === document.activeElement), true);
+    await draft.fill('Keep the result small.');
+    await r.getByRole('button', {name: 'Add inline comment'}).click();
+    const thread = r.locator('[data-review-thread="src/lib.rs:2"]');
+    await thread.getByText('Keep the result small.').waitFor();
+    assert.deepEqual(calls[0].payload, {attempt_id: current, path: 'src/lib.rs', side: 'new', line: 2, body: 'Keep the result small.'});
+    await thread.getByRole('button', {name: 'Resolve', exact: true}).click();
+    await thread.getByRole('button', {name: 'Unresolve', exact: true}).click();
+    await thread.getByRole('button', {name: 'Resolve', exact: true}).waitFor();
+    await r.getByRole('textbox', {name: 'General comment', exact: true}).fill('Add a test.');
+    await r.getByRole('button', {name: 'Add general comment'}).click();
+    const backlog = r.getByRole('list', {name: 'Unresolved comments'});
+    await backlog.getByText(/Add a test/).waitFor();
+    await r.getByText('Attempt 1', {exact: true}).click();
+    await r.locator('[data-review-comment=old]').getByText('Outdated', {exact: true}).waitFor();
+    await noOverflow(t);
+    await t.shot(`m779-review-${t.vpName}.png`);
+    await r.getByRole('textbox', {name: 'Summary', exact: true}).fill('Review again.');
+    await r.getByRole('button', {name: 'Request changes', exact: true}).click();
+    await r.getByText(/This card stays in Todo/).waitFor();
+    assert.deepEqual(calls.at(-1).payload, {attempt_id: current, summary: 'Review again.'});
+  }},
+  {name: 'm779 publish approval requires confirmation and displays the recorded pending policy', needs: ['cards'], fn: async t => {
+    const {card, calls} = await mock(t, {policy: 'draft_pr'}), r = await inspect(t, card);
+    await r.getByRole('button', {name: 'Approve', exact: true}).click();
+    assert.equal(calls.length, 0);
+    await r.getByRole('button', {name: 'Confirm publication request'}).click();
+    await r.getByText('Approved: waiting for publish (Draft PR or MR).').waitFor();
+    assert.deepEqual(calls[0].payload, {attempt_id: current, publish_policy: 'draft_pr', note: ''});
+  }},
+  {name: 'm779 viewer can read review but cannot add or decide', needs: ['cards'], fn: async t => {
+    const {card, calls} = await mock(t, {role: 'viewer'}), r = await inspect(t, card);
+    await r.getByText('The operator role is required to review this card.').waitFor();
+    assert.equal(await r.getByRole('button').count(), 0);
+    await r.getByText('Attempt 1', {exact: true}).click();
+    await r.getByText('This belongs to the first attempt.').waitFor();
+    assert.equal(calls.length, 0);
+  }},
+  {name: 'm779 admin can save a project publication mode and reads the new value', needs: ['cards'], fn: async t => {
+    const {settingsWrites} = await mock(t, {role: 'admin'}), r = await settings(t);
+    await r.getByText('patch_only', {exact: true}).waitFor();
+    await r.getByRole('combobox', {name: 'Publication mode'}).selectOption('approval');
+    await r.getByRole('button', {name: 'Save publication policy'}).click();
+    await r.getByText('approval', {exact: true}).waitFor();
+    assert.deepEqual(settingsWrites, [{publish_policy: 'approval'}]);
+  }},
+  {name: 'm779 operator can read publication mode but cannot change it', needs: ['cards'], fn: async t => {
+    const {settingsWrites} = await mock(t), r = await settings(t);
+    await r.getByText('patch_only', {exact: true}).waitFor();
+    await r.getByText('Only admins can change this policy.').waitFor();
+    assert.equal(await r.getByRole('combobox').count(), 0);
+    assert.equal(settingsWrites.length, 0);
+  }},
+]);

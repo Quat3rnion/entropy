@@ -11,7 +11,7 @@ budgets stay with their views because they are not global settings.
 | Security | Read-only connection and trust information, plus a local redaction preview. |
 | Access | Panel sign-in. While no user exists: create the first owner. An owner: the sign-in switch, the user list with Remove, and the form to add a user or change a password and role. Other users: their name, role and Sign out. Passwords are write-only. See "Sign-in and roles" below. |
 | Project location | Enroll, replace, create or clone a project. |
-| Publication policy | Read-only; no mutation endpoint exists. |
+| Publication policy | Project setting. An admin can select a local patch, a draft PR or MR, human approval, or auto-merge. The controller records publication requests for approved attempts; this setting does not start a forge operation by itself. |
 | Agents | Orchestrator singleton, global and project definitions, and model routes with ordered fallbacks. |
 | Tool permissions | Per-agent default, ordered rules and approval decisions. |
 | Providers | Provider fields, auth source, protocol, test, discovered models and enabled state. |

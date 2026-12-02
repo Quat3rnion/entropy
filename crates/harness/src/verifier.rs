@@ -35,6 +35,12 @@ pub(crate) struct FailedExcerpts {
     pub candidate: String,
 }
 
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CandidatePatch {
+    pub text: String,
+    pub truncated: bool,
+}
+
 fn run(
     dir: &std::path::Path,
     command: &str,
@@ -127,8 +133,9 @@ pub fn verify_with_deltas(
         deltas,
         regression_command,
         &Sandbox::default(),
+        false,
     )
-    .map(|(proof, _)| proof)
+    .map(|(proof, _, _)| proof)
 }
 
 pub(crate) fn verify_with_evidence(
@@ -137,7 +144,8 @@ pub(crate) fn verify_with_evidence(
     deltas: &[Delta],
     regression_command: &str,
     sandbox: &Sandbox,
-) -> Result<(Verification, FailedExcerpts), String> {
+    capture_patch: bool,
+) -> Result<(Verification, FailedExcerpts, Option<CandidatePatch>), String> {
     let head = repo.git(&["rev-parse", "--verify", "HEAD"]);
     if !head.status.success() {
         return Err(format!(
@@ -160,15 +168,21 @@ pub(crate) fn verify_with_evidence(
             }
             std::fs::write(&target, &delta.after).map_err(|e| e.to_string())?;
         }
-        Ok(run(
-            &candidate_dir,
-            regression_command,
-            sandbox,
-            &mut sandbox_notices,
+        let patch = capture_patch
+            .then(|| candidate_patch(&candidate_dir, deltas))
+            .transpose()?;
+        Ok((
+            run(
+                &candidate_dir,
+                regression_command,
+                sandbox,
+                &mut sandbox_notices,
+            ),
+            patch,
         ))
     })();
     let cleanup = remove_checkout(repo, &candidate_dir);
-    let (candidate, candidate_output) = checked?;
+    let ((candidate, candidate_output), patch) = checked?;
     cleanup?;
     let applied = deltas;
     let candidate_revision = if applied.is_empty() {
@@ -210,7 +224,77 @@ pub(crate) fn verify_with_evidence(
             base: base_output,
             candidate: candidate_output,
         },
+        patch,
     ))
+}
+
+/// Read the candidate before the check can generate files or otherwise change
+/// the checkout. Use the verifier's temporary index, never the live project.
+fn candidate_patch(dir: &std::path::Path, deltas: &[Delta]) -> Result<CandidatePatch, String> {
+    if !deltas.is_empty() {
+        let paths: std::collections::BTreeSet<_> = deltas.iter().map(|d| &d.path).collect();
+        for batch in paths.into_iter().collect::<Vec<_>>().chunks(100) {
+            let add = crate::execution::checkout_git(dir)
+                .map_err(|err| err.to_string())?
+                .args([
+                    "--literal-pathspecs",
+                    "add",
+                    "--intent-to-add",
+                    "--force",
+                    "--",
+                ])
+                .args(batch)
+                .output()
+                .map_err(|err| err.to_string())?;
+            if !add.status.success() {
+                return Err(format!(
+                    "record candidate paths: {}",
+                    output_tail(&String::from_utf8_lossy(&add.stderr))
+                ));
+            }
+        }
+    }
+    let output = crate::execution::checkout_git(dir)
+        .map_err(|err| err.to_string())?
+        .args([
+            "-c",
+            "core.quotePath=true",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--output-indicator-new=+",
+            "--output-indicator-old=-",
+            "--output-indicator-context= ",
+            "--unified=3",
+            "--inter-hunk-context=0",
+            "HEAD",
+            "--",
+        ])
+        .output()
+        .map_err(|err| err.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "record candidate diff: {}",
+            output_tail(&String::from_utf8_lossy(&output.stderr))
+        ));
+    }
+    const LIMIT: usize = 256 * 1024;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let truncated = text.len() > LIMIT;
+    let text = if truncated {
+        let end = crate::instructions::floor_boundary(&text, LIMIT);
+        &text[..text[..end].rfind('\n').map_or(0, |line| line + 1)]
+    } else {
+        &text
+    };
+    Ok(CandidatePatch {
+        text: text.into(),
+        truncated,
+    })
 }
 
 fn remove_checkout(repo: &DisposableRepo, dir: &std::path::Path) -> Result<(), String> {
