@@ -5,7 +5,7 @@
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use aes_gcm::aead::{Aead, Generate, Nonce, Tag};
 use aes_gcm::{Aes256Gcm, Key, KeyInit};
@@ -27,6 +27,7 @@ pub struct EncryptedSecret {
 
 pub struct SecretStore {
     cipher: Aes256Gcm,
+    named: PathBuf,
 }
 
 impl SecretStore {
@@ -42,7 +43,52 @@ impl SecretStore {
         };
         Ok(Self {
             cipher: Aes256Gcm::new(&key),
+            named: dir.join("secrets.db"),
         })
+    }
+
+    fn named_connection(&self) -> Result<rusqlite::Connection, String> {
+        let conn = rusqlite::Connection::open(&self.named).map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS secrets (
+                project TEXT NOT NULL, name TEXT NOT NULL, encrypted TEXT NOT NULL,
+                PRIMARY KEY(project, name)
+            );",
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(conn)
+    }
+
+    pub(crate) fn save_named(&self, project: &str, name: &str, value: &str) -> Result<(), String> {
+        if value.is_empty() || value.contains('\0') || value.len() > 32_768 {
+            return Err("secret must be nonempty, at most 32768 bytes, and contain no NUL".into());
+        }
+        let encrypted = serde_json::to_string(&self.encrypt(value)?).map_err(|e| e.to_string())?;
+        self.named_connection()?
+            .execute(
+                "INSERT INTO secrets (project, name, encrypted) VALUES (?1, ?2, ?3)
+             ON CONFLICT(project, name) DO UPDATE SET encrypted=excluded.encrypted",
+                rusqlite::params![project, name, encrypted],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn resolve_named(&self, project: &str, name: &str) -> Result<String, String> {
+        let encrypted: String = self
+            .named_connection()?
+            .query_row(
+                "SELECT encrypted FROM secrets WHERE project=?1 AND name=?2",
+                rusqlite::params![project, name],
+                |row| row.get(0),
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    format!("no stored secret named {name} in this project")
+                }
+                _ => e.to_string(),
+            })?;
+        self.decrypt(&serde_json::from_str(&encrypted).map_err(|e| e.to_string())?)
     }
 
     pub fn encrypt(&self, plaintext: &str) -> Result<EncryptedSecret, String> {

@@ -17,6 +17,9 @@ pub enum NotificationKind {
     Blocked,
     Failed,
     Published,
+    Info,
+    Warning,
+    Error,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +80,9 @@ impl NotificationStore {
             NotificationKind::Blocked => "blocked",
             NotificationKind::Failed => "failed",
             NotificationKind::Published => "published",
+            NotificationKind::Info => "info",
+            NotificationKind::Warning => "warning",
+            NotificationKind::Error => "error",
         };
         let notice = Notification {
             id: format!("note-{}", Uuid::new_v4()),
@@ -128,6 +134,9 @@ impl NotificationStore {
                         "blocked" => NotificationKind::Blocked,
                         "failed" => NotificationKind::Failed,
                         "published" => NotificationKind::Published,
+                        "info" => NotificationKind::Info,
+                        "warning" => NotificationKind::Warning,
+                        "error" => NotificationKind::Error,
                         _ => NotificationKind::Completed,
                     },
                     title: row.get(3)?,

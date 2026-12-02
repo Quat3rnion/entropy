@@ -152,6 +152,7 @@ pub struct ManagedProcess<'a> {
     pub isolation: Isolation,
     /// Base branch for an isolated worktree; defaults to HEAD.
     pub worktree_base: Option<String>,
+    secret_env: HashMap<String, String>,
 }
 
 impl<'a> ManagedProcess<'a> {
@@ -163,12 +164,31 @@ impl<'a> ManagedProcess<'a> {
             allowed: Vec::new(),
             isolation: Isolation::Confined,
             worktree_base: None,
+            secret_env: HashMap::new(),
         }
     }
 
     pub fn allow_path(mut self, path: &str) -> Self {
         self.allowed.push(path.to_string());
         self
+    }
+
+    pub(crate) fn with_secret_env(mut self, name: &str, value: String) -> Self {
+        self.secret_env.insert(name.into(), value);
+        self
+    }
+
+    pub(crate) fn redact_output(&self, output: &str) -> String {
+        if self.secret_env.is_empty() {
+            return output.to_string();
+        }
+        let mut values: Vec<_> = self.secret_env.values().collect();
+        values.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
+        let mut output = output.to_string();
+        for value in values {
+            output = output.replace(value, "[REDACTED]");
+        }
+        crate::traces::TraceStore::redact(&output)
     }
 
     pub fn with_isolation(mut self, isolation: Isolation) -> Self {
@@ -310,6 +330,7 @@ impl<'a> ManagedProcess<'a> {
         cmd.arg("--")
             .arg(program)
             .args(args)
+            .envs(&self.secret_env)
             .output()
             .map_err(|e| ClaimError::Io(format!("cannot start bwrap at {BWRAP}: {e}")))
     }
@@ -327,6 +348,7 @@ impl<'a> ManagedProcess<'a> {
             Command::new(program)
                 .args(args)
                 .current_dir(root)
+                .envs(&self.secret_env)
                 .output()
                 .map_err(|e| ClaimError::Io(format!("run {program}: {e}")))?
         };
@@ -374,7 +396,15 @@ impl<'a> ManagedProcess<'a> {
         let mut applied = Vec::new();
         let mut denied = Vec::new();
         for path in changed {
-            if let Some(bytes) = after.get(&path).filter(|_| self.allowed.contains(&path)) {
+            if let Some(bytes) = after.get(&path).filter(|bytes| {
+                self.allowed.contains(&path)
+                    && !self.secret_env.values().any(|value| {
+                        path.contains(value)
+                            || bytes
+                                .windows(value.len())
+                                .any(|chunk| chunk == value.as_bytes())
+                    })
+            }) {
                 let content = std::str::from_utf8(bytes)
                     .map_err(|e| ClaimError::Io(format!("read {path}: {e}")))?;
                 // Rewind the shared file to its claimed base before recording,
@@ -416,10 +446,16 @@ impl<'a> ManagedProcess<'a> {
         Ok(ProcessOutcome {
             isolation: self.isolation,
             exit_status,
-            stdout,
-            stderr,
-            applied_paths: applied,
-            denied_paths: denied,
+            stdout: self.redact_output(&stdout),
+            stderr: self.redact_output(&stderr),
+            applied_paths: applied
+                .into_iter()
+                .map(|path| self.redact_output(&path))
+                .collect(),
+            denied_paths: denied
+                .into_iter()
+                .map(|path| self.redact_output(&path))
+                .collect(),
             revision,
         })
     }

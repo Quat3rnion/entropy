@@ -19,7 +19,7 @@ use std::time::Duration;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CardRunOutcome {
     pub card_id: String,
-    /// ran | blocked | failed | already_running
+    /// Includes `waiting_for_operator` when an interaction pauses the run.
     pub status: String,
     /// done | review | blocked | running (unchanged)
     pub card_state: CardStatus,
@@ -126,6 +126,37 @@ pub fn run_card(
             steps_summary: Vec::new(),
         });
     }
+    if card.status == CardStatus::Blocked {
+        let pending = controller.interactions.list(crate::interactions::Filter {
+            card: Some(card_id),
+            state: Some(crate::interactions::State::Pending),
+            ..Default::default()
+        })?;
+        let item = pending
+            .into_iter()
+            .find_map(|item| {
+                match controller
+                    .board
+                    .owns_interaction_block(card_id, &item.block_reason())
+                {
+                    Ok(true) => Some(Ok(item)),
+                    Ok(false) => None,
+                    Err(error) => Some(Err(error.to_string())),
+                }
+            })
+            .transpose()?;
+        if let Some(item) = item {
+            return Ok(CardRunOutcome {
+                card_id: card.id,
+                status: "waiting_for_operator".into(),
+                card_state: card.status,
+                steps: 0,
+                checks: json!({}),
+                error: Some(item.block_reason()),
+                steps_summary: Vec::new(),
+            });
+        }
+    }
     let directory = controller
         .board
         .project(&card.project_id)
@@ -184,8 +215,14 @@ pub fn run_card(
         .as_ref()
         .map(|agent| agent.name.clone())
         .unwrap_or_else(|| "worker".to_string());
+    let worker = controller
+        .lifecycle
+        .run_for_card(card_id)
+        .map_err(|error| error.to_string())?
+        .ok_or("reserved card has no worker run")?;
     let ctx = tool_context(controller, &card, directory.clone());
     let mut policy = policy_for(controller, &card, run);
+    policy.offline |= run.offline;
     // Without an injected router the run uses the configured provider, the
     // same model chat uses, and holds a concurrency permit for its duration.
     let mut _permit = None;
@@ -253,7 +290,15 @@ pub fn run_card(
             ),
         },
     };
-    let goal = format!("{}\n\n{}", card.title, card.body);
+    let answers =
+        controller
+            .interactions
+            .deferred_answers(&card.project_id, Some(card_id), None)?;
+    let mut goal = format!("{}\n\n{}", card.title, card.body);
+    if !answers.is_empty() {
+        goal.push_str("\n\n");
+        goal.push_str(&crate::interactions::operator_answers(&answers));
+    }
     // The operator chose "allow everything" for workers; seed that once so
     // enforcing the store does not deny every tool. A saved set (edited in
     // Agents) is never overwritten.
@@ -281,6 +326,14 @@ pub fn run_card(
         providers: Some(controller.providers.as_ref()),
         permissions: Some(&controller.permissions),
         approval_wait: run.approval_wait,
+        interaction_wait: run.approval_wait,
+        interactions: Some(crate::tools::InteractionContext {
+            controller,
+            card_id: Some(card_id),
+            session_id: session.as_ref().map(|session| session.id.as_str()),
+        }),
+        lifecycle: Some(&controller.lifecycle),
+        run_id: Some(&worker.id),
         route_key: Some(&card.id),
         context_budget,
         sessions: session.as_ref().map(|_| controller.sessions.as_ref()),
@@ -294,7 +347,54 @@ pub fn run_card(
     let steps = loop_.run_with(&goal, policy, &ctx, options);
 
     let steps = match steps {
-        Ok(steps) => steps,
+        Ok(steps) => {
+            controller.interactions.mark_delivered(&answers)?;
+            steps
+        }
+        Err(crate::agent::AgentError::InteractionPending(id)) => {
+            let item = controller
+                .interactions
+                .get(&id)?
+                .ok_or("interaction not found")?;
+            let reason = item.block_reason();
+            let released = controller
+                .board
+                .release_for_interaction(&worker.attempt_id, &reason)
+                .map_err(|error| error.to_string())?;
+            if released {
+                // The answer can arrive after the bounded wait but before the
+                // board block. Check again after committing the block.
+                let item = controller
+                    .interactions
+                    .get(&id)?
+                    .ok_or("interaction not found")?;
+                if item.state == crate::interactions::State::Pending {
+                    let _ = controller.notifications.append(
+                        crate::notifications::NotificationKind::Question,
+                        "Waiting for the operator",
+                        &reason,
+                        Some(card_id),
+                        item.session_id.as_deref(),
+                    );
+                } else {
+                    controller.resume_interaction(&item)?;
+                }
+                controller.interactions.mark_delivered(&answers)?;
+            }
+            return Ok(CardRunOutcome {
+                card_id: card.id,
+                status: "waiting_for_operator".into(),
+                card_state: controller
+                    .board
+                    .card(card_id)
+                    .map_err(|error| error.to_string())?
+                    .status,
+                steps: 0,
+                checks: json!({}),
+                error: Some(reason),
+                steps_summary: Vec::new(),
+            });
+        }
         Err(err) => {
             // The run failed: block the card with the reason so the operator
             // sees it, instead of leaving it running.

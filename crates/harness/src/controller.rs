@@ -45,6 +45,16 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+const CHAT_INTERACTIONS: &str = r#"Use question for decisions that belong to the operator. Give a short header and clear options.
+Use render for a mockup or custom visual. Use await=now only when the answer changes this turn; use later for feedback that does not block work, and none to show only.
+For data, tables, charts, or steps, put an `openui-lang` fenced block in the reply. Start with `root = Stack([...])`; write one `name = Component(args)` statement per line. Use positional arguments only; make every element reachable from root.
+Layout: Stack, Row, Card, Tabs, Tab, Details.
+Content: Text, Badge, Callout, KeyValue, Table, Stat, Progress, Steps.
+Charts: BarChart, LineChart, Series.
+Input: Choice, Input, DateInput, Slider, Button. Button actions arrive as the next user message.
+Never ask for a secret in chat. Use secret_request; refer to the returned name, not the value.
+Use notify when you are blocked on the operator or when long work is done."#;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -78,6 +88,10 @@ pub struct Controller {
     pub knowledge: Arc<KnowledgeStore>,
     pub overrides: Arc<OverrideStore>,
     pub notifications: Arc<NotificationStore>,
+    pub interactions: crate::interactions::InteractionStore,
+    pub discord: crate::discord::Bridge,
+    pub browser: crate::browser::Browser,
+    interaction_wait: Option<std::time::Duration>,
     pub explorer: FileExplorer,
     pub sections: Arc<SectionStore>,
     pub providers: Arc<ProviderStore>,
@@ -142,6 +156,12 @@ impl Controller {
                 NotificationStore::open(&dir.join("notifications.db"))
                     .map_err(|e| e.to_string())?,
             ),
+            interactions: crate::interactions::InteractionStore::open(
+                &dir.join("interactions.db"),
+            )?,
+            discord: crate::discord::Bridge::new(),
+            browser: crate::browser::Browser::new(dir),
+            interaction_wait: None,
             explorer: FileExplorer::new(FileExplorer::default_roots()),
             sections: Arc::new(
                 SectionStore::open(&dir.join("sections.db")).map_err(|e| e.to_string())?,
@@ -206,6 +226,33 @@ impl Controller {
         let root = scratch_root();
         std::fs::create_dir_all(&root).ok();
         root.join(format!("controller-{name}-{}", Uuid::new_v4()))
+    }
+
+    pub fn with_interaction_wait(mut self, wait: std::time::Duration) -> Self {
+        self.interaction_wait = Some(wait);
+        self
+    }
+
+    pub(crate) fn resume_interaction(
+        &self,
+        item: &crate::interactions::Interaction,
+    ) -> Result<(), String> {
+        if let Some(card) = &item.card_id {
+            let unblocked = self
+                .board
+                .unblock_interaction(card, &item.block_reason())
+                .map_err(|error| error.to_string())?;
+            if unblocked {
+                if let Some(session) = &item.session_id {
+                    if !self.sessions.is_stopped(session) {
+                        let _ = self
+                            .sessions
+                            .set_status(session, crate::sessions::SessionStatus::Completed);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Reconcile intents left by a crash before any new dispatch. The observer
@@ -351,7 +398,13 @@ impl Controller {
         let failures = self
             .board
             .blocks(card_id)
-            .map(|blocks| blocks.iter().map(|block| block.count).sum())
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter(|block| block.kind != crate::board::BlockKind::NeedsInput)
+                    .map(|block| block.count)
+                    .sum()
+            })
             .unwrap_or(0u32);
         if (outcome.status == "failed" || outcome.status == "blocked") && failures >= max_attempts {
             let reason = format!("circuit breaker: {failures} consecutive failed runs");
@@ -520,6 +573,12 @@ impl Controller {
                     observer: Some(&observer),
                     context_budget: Some(budget),
                     tool_errors_to_model: true,
+                    interactions: Some(crate::tools::InteractionContext {
+                        controller: self,
+                        card_id: None,
+                        session_id,
+                    }),
+                    interaction_wait: self.interaction_wait,
                     ..crate::agent::RunOptions::default()
                 };
                 let outcome = loop_.run_with(&goal, policy, &ctx, options);
@@ -600,6 +659,27 @@ impl Controller {
                 continue;
             }
             let card_run = self.sessions.is_card_run(&session.id).unwrap_or(false);
+            if card_run && session.status == crate::sessions::SessionStatus::Waiting {
+                let parked = self
+                    .interactions
+                    .list(crate::interactions::Filter {
+                        session: Some(&session.id),
+                        ..Default::default()
+                    })
+                    .is_ok_and(|items| {
+                        items.into_iter().any(|item| {
+                            item.card_id.as_ref().is_some_and(|card| {
+                                self.board
+                                    .owns_interaction_block(card, &item.block_reason())
+                                    .unwrap_or(false)
+                            }) && (item.state == crate::interactions::State::Pending
+                                || self.resume_interaction(&item).is_ok())
+                        })
+                    });
+                if parked {
+                    continue;
+                }
+            }
             let orphaned = self.board.project(&session.project).is_err();
             if (card_run || orphaned)
                 && self
@@ -1729,6 +1809,16 @@ impl Controller {
         route_key: Option<&str>,
         sink: Option<&mut dyn FnMut(chat_model::ChatEvent)>,
     ) -> Result<orchestrator::ChatResponse, String> {
+        if let Some(id) = session_id {
+            let session = self
+                .sessions
+                .get(id)
+                .map_err(|error| error.to_string())?
+                .ok_or("chat session not found")?;
+            if session.project != project_id {
+                return Err("chat session belongs to another project".into());
+            }
+        }
         let mut skills: Vec<String> = self
             .extensions
             .list(
@@ -1787,6 +1877,17 @@ impl Controller {
         };
 
         let mut history: Vec<ChatMessage> = Vec::new();
+        let answers = if is_command {
+            Vec::new()
+        } else {
+            self.interactions
+                .deferred_answers(project_id, None, session_id)?
+        };
+        if !answers.is_empty() {
+            history.push(ChatMessage::user(crate::interactions::operator_answers(
+                &answers,
+            )));
+        }
         if let Some(id) = session_id {
             if let Ok(entries) = self.sessions.transcript(id) {
                 for entry in entries {
@@ -1839,11 +1940,10 @@ impl Controller {
                             ));
                         }
                     }
-                    // The agent loop prefixes the orchestrator's own prompt;
-                    // this adds the chat-specific context. Tools are given to
-                    // the model natively, so the prompt names none.
+                    // The loop prefixes the orchestrator prompt and supplies
+                    // the tool schemas. Add chat-specific guidance and context.
                     let system = format!(
-                        "You are answering the operator in Entropy chat. Be concise and concrete. Call the tools you were given to inspect and change the project; never claim a tool result you did not receive. Never invent project state; say plainly when information is missing. Use the memory tool for durable preferences, corrections and lessons; skills you create need operator approval. Skills available: {}.\n{memory_context}{skill_context}",
+                        "You are answering the operator in Entropy chat. Be concise and concrete. Call the tools you were given to inspect and change the project; never claim a tool result you did not receive. Never invent project state; say plainly when information is missing. Use the memory tool for durable preferences, corrections and lessons; skills you create need operator approval. Skills available: {}.\n{CHAT_INTERACTIONS}\n{memory_context}{skill_context}",
                         skills.join(", ")
                     );
                     match self.providers.resolve_secret(&provider.id) {
@@ -1882,6 +1982,7 @@ impl Controller {
                             );
                             match outcome {
                                 Ok(turn) => {
+                                    self.interactions.mark_delivered(&answers)?;
                                     response.text = turn.text;
                                     response.thinking = turn.thinking;
                                     response.context = turn.context;

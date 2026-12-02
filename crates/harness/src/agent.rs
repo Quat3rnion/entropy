@@ -85,6 +85,7 @@ pub enum AgentError {
     Offline(String),
     ScriptExhausted,
     Tool(String),
+    InteractionPending(String),
     NoAdapter(InferenceRoute),
     /// The run panicked mid-flight: the session is marked unknown and waits
     /// for an operator decision; it is never replayed automatically.
@@ -98,6 +99,7 @@ impl fmt::Display for AgentError {
             Self::Offline(what) => write!(f, "offline project refuses outbound {what}"),
             Self::ScriptExhausted => write!(f, "scripted model has no more responses"),
             Self::Tool(msg) => write!(f, "tool error: {msg}"),
+            Self::InteractionPending(id) => write!(f, "waiting for interaction {id}"),
             Self::NoAdapter(route) => write!(f, "no adapter for {route:?}"),
             Self::Panicked(what) => {
                 write!(f, "run panicked ({what}); session marked unknown")
@@ -285,6 +287,10 @@ pub struct RunOptions<'a> {
     /// How long an Ask-gated tool waits in-run for an operator decision
     /// before deferring. Default 45 seconds; zero disables waiting.
     pub approval_wait: Option<std::time::Duration>,
+    /// Operator interaction wait. Defaults to 10 minutes in chat and 45
+    /// seconds for card runs unless the caller sets a policy.
+    pub interaction_wait: Option<std::time::Duration>,
+    pub interactions: Option<crate::tools::InteractionContext<'a>>,
     /// Context pressure bound in estimated tokens. When the conversation
     /// passes it, the loop compacts mechanically (soft compaction keeps the
     /// summary and the recent window) and continues. None disables in-loop
@@ -323,6 +329,8 @@ impl Default for RunOptions<'_> {
             route_key: None,
             plugins: None,
             approval_wait: None,
+            interaction_wait: None,
+            interactions: None,
             context_budget: None,
             history: None,
             system_extra: None,
@@ -472,6 +480,20 @@ impl AgentLoop {
             .agent
             .map(|a| a.name.clone())
             .unwrap_or_else(|| "worker".to_string());
+        let tool_run = options
+            .interactions
+            .map(|interaction| crate::tools::ToolRun {
+                interaction,
+                agent: &agent_name,
+                wait: options.interaction_wait.unwrap_or_else(|| {
+                    std::time::Duration::from_secs(if interaction.card_id.is_some() {
+                        45
+                    } else {
+                        600
+                    })
+                }),
+                observer: options.observer,
+            });
         let attempt_id = format!("attempt-{}", uuid::Uuid::new_v4());
         let session_id = options.session_id.map(str::to_string);
         let mut system = match options.agent {
@@ -790,6 +812,21 @@ impl AgentLoop {
                             // parallel is safe.
                             let parallel = calls.len() > 1
                                 && calls.iter().all(|call| {
+                                    // Preserve permission checks and execution order for
+                                    // operator tools and tools that consume their results.
+                                    if matches!(
+                                        call.name.as_str(),
+                                        "question"
+                                            | "ask_operator"
+                                            | "render"
+                                            | "secret_request"
+                                            | "notify"
+                                            | "browser"
+                                    ) || (call.name == "managed_shell"
+                                        && call.arguments.get("secret_env").is_some())
+                                    {
+                                        return false;
+                                    }
                                     options.permissions.is_none()
                                         || options.permissions.and_then(|store| {
                                             store.get(&agent_name).ok().map(|set| {
@@ -1115,13 +1152,20 @@ impl AgentLoop {
                                         revision: None,
                                     }
                                 } else {
-                                    let executed = match self.tools.call(
+                                    let executed = match self.tools.call_in_run(
                                         &call.name,
                                         &call.arguments,
                                         ctx,
                                         &egress,
+                                        tool_run.as_ref(),
                                     ) {
                                         Ok(executed) => executed,
+                                        Err(crate::tools::ToolError::InteractionPending(id)) => {
+                                            if let Some(ledger) = options.effects {
+                                                let _ = ledger.complete(&key, &id);
+                                            }
+                                            return Err(AgentError::InteractionPending(id));
+                                        }
                                         Err(error) if options.tool_errors_to_model => ToolResult {
                                             output: format!("error: {error}"),
                                             log_handle: None,
@@ -1247,11 +1291,13 @@ impl AgentLoop {
         if let (Some(lifecycle), Some(run_id)) = (options.lifecycle, options.run_id) {
             let kind = if result.is_err() {
                 TerminalKind::Blocked
-            } else if result.as_ref().is_ok_and(|completed| {
-                completed
-                    .iter()
-                    .any(|step| step.tool.as_deref() == Some("ask_operator"))
-            }) {
+            } else if options.interactions.is_none()
+                && result.as_ref().is_ok_and(|completed| {
+                    completed
+                        .iter()
+                        .any(|step| step.tool.as_deref() == Some("ask_operator"))
+                })
+            {
                 TerminalKind::Review
             } else {
                 TerminalKind::Completed
@@ -1267,6 +1313,8 @@ impl AgentLoop {
                 // A panicking run is reconciled by an operator, not replayed:
                 // unknown beats the generic failed marking.
                 SessionStatus::Unknown
+            } else if matches!(result, Err(AgentError::InteractionPending(_))) {
+                SessionStatus::Waiting
             } else if result.is_ok() {
                 SessionStatus::Completed
             } else {

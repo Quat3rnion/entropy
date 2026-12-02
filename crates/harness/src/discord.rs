@@ -73,6 +73,20 @@ impl Bridge {
         Self::default()
     }
 
+    pub(crate) fn notify_session(&self, session: &str, text: &str) {
+        let threads = self
+            .bindings
+            .lock()
+            .expect("bindings lock")
+            .values()
+            .filter(|binding| binding.session_id == session && !binding.locked)
+            .map(|binding| binding.thread_id.clone())
+            .collect::<Vec<_>>();
+        for thread in threads {
+            let _ = self.post(&thread, text, None);
+        }
+    }
+
     /// Bind one thread to exactly one orchestrator session.
     pub fn bind(
         &self,

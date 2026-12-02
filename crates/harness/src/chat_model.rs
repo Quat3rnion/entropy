@@ -89,6 +89,15 @@ pub enum ChatEvent {
         request_id: String,
         arguments: Value,
     },
+    Interaction {
+        id: String,
+        kind: crate::interactions::Kind,
+        payload: Value,
+    },
+    InteractionResolved {
+        id: String,
+        state: crate::interactions::State,
+    },
     /// Context occupancy after a model request: prompt plus completion of
     /// that request, against the model's window when known.
     Context {

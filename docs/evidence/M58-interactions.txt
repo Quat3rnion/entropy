@@ -1,0 +1,134 @@
+M58 backend: operator interactions
+
+Changes
+-------
+New: crates/harness/src/interactions.rs (SQLite store and wait),
+crates/harness/src/browser.rs (private Chromium CDP pipe), and
+crates/harness/tests/m58_interactions.rs.
+
+Updated under crates/harness/src/: agent.rs, board.rs, card_run.rs,
+chat_model.rs, controller.rs, discord.rs, execution.rs, lib.rs,
+notifications.rs, secret_store.rs, server.rs, tools.rs.
+No web changes, new dependencies, or changes to Cargo.lock.
+
+UI contract
+-----------
+GET /api/interactions?project=ID&card=ID&session=ID&state=pending
+returns a JSON array. All three ID filters are optional and intersect.
+State defaults to pending; state=all includes all states.
+GET /api/interactions/:id returns a single row or 404. Reads need Viewer.
+
+Example row (render with answer):
+{"id":"intr-…","kind":"render","project_id":"proj-…","card_id":null,"session_id":"ses-…","agent":"orchestrator","payload":{"title":"Layout","html":"<p>Example</p>","await":"now"},"state":"answered","answer":{"button":"Accept"},"summary":"Layout approved","created_at":"2026-12-01T12:00:00Z","answered_at":"2026-12-01T12:01:00Z"}
+
+kind: question | render | secret.
+state: pending | answered | declined | expired. A wait timeout leaves the
+row pending; the API does not currently expire pending interactions.
+card_id, session_id, answer, summary and answered_at can be null.
+
+Payloads:
+  question: {"questions":[{"question":"Which color?","header":"Color","options":[{"label":"Blue","description":"Use blue"}],"multiple":true}]}
+    1-4 questions; multiple defaults to false and may be omitted.
+    ask_operator produces one question with header "Question" and options [].
+  render: {"title":"Layout","html":"<p>Example</p>","await":"now"}
+    Use exactly one of html or ui. An example ui value is
+    "root = Stack([])". Both are bounded at 200,000 bytes. await is
+    now | later | none. none creates an answered row with answer=null.
+    HTML must run in an isolated, network-free frame.
+  secret: {"label":"API token","reason":"Required by the API","env":"API_TOKEN","placeholder":"token-...","save_as":"api-token"}
+    placeholder and save_as may be omitted. There is never a value field
+    in the payload. When save_as is omitted, the named secret uses the ID.
+
+POST /api/interactions/:id/answer:
+  question: {"answer":{"answers":[["Blue"],"Free text for another question"],"note":"Optional note"}}
+    One array entry per question; each is a string or an array of its
+    chosen labels. The optional note is a string.
+  render: {"answer":{"button":"Accept","values":{"size":"Large"}},"summary":"Layout approved"}
+    answer can be any JSON value; summary is optional.
+POST /api/interactions/:id/decline: no body required ({} also works).
+POST /api/interactions/:id/secret: {"value":"…"}
+  Accepts only secret interactions. The response row contains
+  "answer":{"name":"api-token"}; it never contains the value.
+
+Mutations need Operator and return the updated row (200), an error response
+{"error":"…"} for invalid data or the wrong endpoint (400), a missing
+row (404), or an interaction no longer pending (409).
+
+Live SSE frames:
+  event: interaction
+  data: {"id":"intr-…","kind":"question","payload":{"questions":[…]}}
+
+  event: interaction_resolved
+  data: {"id":"intr-…","state":"answered"}
+
+Resolution emits answered or declined when a waiting operator responds,
+pending on timeout, and answered immediately for a display-only render.
+A render with await=later has no waiting stream to emit resolution; use
+the mutation response or GET to fetch its latest state.
+
+Recorded transcript entry:
+  {"at":"2026-12-01T12:00:00Z","role":"interaction","text":"{\"id\":\"intr-…\",\"kind\":\"question\",\"title\":\"Color\"}"}
+Fetch by ID for payload and outcome. title is the first question header,
+render title, or secret label.
+
+Card auto-run returns status "waiting_for_operator" and card_state
+"blocked" on timeout. In a race with an answer it can already be ready.
+Answer or decline returns the card to its eligible state and does not run
+it. The next normal run receives `Operator answers:` in its goal.
+
+Operational notes
+-----------------
+Browser uses native Chromium CDP over a private pipe instead of a debug
+port. headless_chrome 1.0.22 and chromiumoxide 0.9.1 were checked; no
+dependency was needed. The browser process has a private sandboxed
+Chromium profile under /arboretum, one active scope per controller, a
+20-second action deadline and a 5-minute idle timeout. It requires a
+sandbox-capable executable. Set ENTROPY_CHROMIUM to override discovery.
+Online browser browsing uses the controller host's network. Offline and
+local-only tool policy denies browser egress.
+The screenshot path is a controller-local path. This change does not
+expose screenshots through a public serving route.
+
+The Discord bridge in this repository is an in-memory outbox for bound
+sessions, not a Discord network sender. notify appends to that outbox
+when the chat/card session has a binding.
+
+Named secrets are encrypted at rest and project-scoped. The shell redacts
+exact values, as well as the formats TraceStore already recognizes.
+Redaction is not a sandbox for arbitrary transformations or side effects
+of a command entrusted with the credential.
+
+Test output
+-----------
+Builds used TMPDIR=/arboretum and CARGO_TARGET_DIR=/arboretum/entropy-m58-target
+with CARGO_PROFILE_TEST_DEBUG=0, CARGO_INCREMENTAL=0 and CARGO_BUILD_JOBS=3.
+
+RED: cargo test -p harness --test m58_interactions
+test result: FAILED. 0 passed; 6 failed (missing interactions/tools).
+
+GREEN: cargo test -p harness --test m58_interactions
+  offline_card_refuses_browser_egress ... ok
+  render_rejects_external_resources ... ok
+  notify_creates_notification ... ok
+  question_decline_reaches_the_model ... ok
+  question_waits_for_api_answer_and_emits_resolved_frame ... ok
+  browser_refuses_invalid_url_and_reports_missing_chromium ... ok
+  streaming_http_does_not_block_the_answer_request ... ok
+  secret_endpoint_and_shell_do_not_disclose_value ... ok
+  timed_out_question_stays_pending_and_is_injected_once ... ok
+  card_releases_attempt_and_resumes_with_operator_answer ... ok
+  renders_now_later_and_display_only ... ok
+  chromium_opens_reads_screenshots_and_closes ... ok
+  interaction_routes_require_operator_for_mutations ... ok
+test result: ok. 13 passed; 0 failed; 0 ignored.
+
+Workspace: cargo test --workspace
+100 groups passed (96 integration plus 4 empty unit/doc groups).
+Total: 376 passed; 0 failed; 0 ignored.
+
+cargo fmt --all and cargo fmt --all -- --check: passed.
+git diff --check -- crates docs/evidence/M58-interactions.txt: passed.
+
+Browser live: Playwright's Chromium 1248 (Chrome for Testing
+156.0.8078.4) opened a tiny_http loopback page, read its visible text,
+typed into an input, clicked a button, wrote a valid PNG, and closed.

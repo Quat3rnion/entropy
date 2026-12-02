@@ -817,6 +817,42 @@ impl Board {
         Ok(card)
     }
 
+    /// Resolve only the active block owned by this interaction, not another
+    /// operator block that may have superseded it.
+    pub(crate) fn unblock_interaction(&self, id: &str, reason: &str) -> Result<bool, BoardError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        let Some(source) = Self::interaction_block(&tx, id, reason)? else {
+            return Ok(false);
+        };
+        let mut card = Self::card_in(&tx, id)?;
+        Self::unblock_in(&tx, &mut card, Some(&source), "card.unblocked")?;
+        tx.commit().map_err(board_io)?;
+        Ok(true)
+    }
+
+    pub(crate) fn owns_interaction_block(
+        &self,
+        id: &str,
+        reason: &str,
+    ) -> Result<bool, BoardError> {
+        Ok(Self::interaction_block(&*self.lock()?, id, reason)?.is_some())
+    }
+
+    fn interaction_block(
+        conn: &Connection,
+        id: &str,
+        reason: &str,
+    ) -> Result<Option<String>, BoardError> {
+        conn.query_row(
+            "SELECT blocks.source_phase FROM blocks JOIN cards ON cards.id=blocks.card_id
+             WHERE cards.status='blocked' AND card_id=?1 AND kind='needs_input' AND reason=?2 AND active",
+            params![id, reason], |row| row.get(0),
+        ).optional().map_err(board_io)
+    }
+
     fn active_block_source(conn: &Connection, id: &str) -> Result<Option<String>, BoardError> {
         conn.query_row(
             "SELECT source_phase FROM blocks WHERE card_id = ?1 AND active",
@@ -1323,6 +1359,24 @@ impl Board {
     /// Returns false when the attempt is already finished, so a stale worker
     /// cannot requeue a successor's run.
     pub fn retry_attempt(&self, attempt_id: &str) -> Result<bool, BoardError> {
+        self.release_attempt_with_block(attempt_id, None)
+    }
+
+    /// Release the attempt and park the card in one transaction. A ready
+    /// card must not be reserved between these two effects.
+    pub(crate) fn release_for_interaction(
+        &self,
+        attempt_id: &str,
+        reason: &str,
+    ) -> Result<bool, BoardError> {
+        self.release_attempt_with_block(attempt_id, Some(reason))
+    }
+
+    fn release_attempt_with_block(
+        &self,
+        attempt_id: &str,
+        reason: Option<&str>,
+    ) -> Result<bool, BoardError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(board_io)?;
         let payload: Option<String> = tx
@@ -1356,14 +1410,33 @@ impl Board {
                 to: CardStatus::Ready,
             });
         }
-        card.status = if Self::has_open_parent(&tx, &card.id)? {
-            CardStatus::Todo
-        } else {
-            CardStatus::Ready
-        };
-        Self::save(&tx, &card)?;
         Self::event(&tx, &card.id, "attempt.released", attempt_id)?;
-        Self::event(&tx, &card.id, "card.requeued", card.status.as_str())?;
+        if let Some(reason) = reason {
+            let block = Block {
+                card_id: card.id.clone(),
+                kind: BlockKind::NeedsInput,
+                reason: reason.into(),
+                count: 1,
+                source_phase: card.status,
+                created_at: Utc::now(),
+            };
+            tx.execute(
+                "INSERT INTO blocks (card_id, kind, reason, count, source_phase, created_at, active)
+                 VALUES (?1, 'needs_input', ?2, 1, ?3, ?4, 1)",
+                params![card.id, reason, block.source_phase.as_str(), block.created_at.to_rfc3339()],
+            ).map_err(board_io)?;
+            let detail =
+                serde_json::to_string(&block).map_err(|e| BoardError::Corrupt(e.to_string()))?;
+            Self::move_card(&tx, &mut card, CardStatus::Blocked, "card.blocked", &detail)?;
+        } else {
+            card.status = if Self::has_open_parent(&tx, &card.id)? {
+                CardStatus::Todo
+            } else {
+                CardStatus::Ready
+            };
+            Self::save(&tx, &card)?;
+            Self::event(&tx, &card.id, "card.requeued", card.status.as_str())?;
+        }
         tx.commit().map_err(board_io)?;
         Ok(true)
     }

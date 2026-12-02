@@ -1,0 +1,596 @@
+//! One controller-owned Chromium session, isolated by scope and driven over
+//! a private CDP pipe. No debug port, global browser profile, or shell input.
+
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{mpsc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const IDLE: Duration = Duration::from_secs(5 * 60);
+const TIMEOUT: Duration = Duration::from_secs(20);
+const MISSING: &str = "no Chromium found; set ENTROPY_CHROMIUM";
+const MAX_FRAME: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Scope {
+    Card(String, String),
+    Chat(String, Option<String>),
+}
+
+struct Request {
+    scope: Scope,
+    args: Value,
+    deadline: Instant,
+    reply: mpsc::Sender<Result<String, String>>,
+}
+
+struct Worker {
+    send: mpsc::SyncSender<Request>,
+    join: JoinHandle<()>,
+}
+
+pub struct Browser {
+    root: PathBuf,
+    executable: Option<PathBuf>,
+    worker: Mutex<Option<Worker>>,
+}
+
+fn executable(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+pub fn find_chromium() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("ENTROPY_CHROMIUM") {
+        let path = PathBuf::from(path);
+        return executable(&path).then_some(path);
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            for name in ["chromium", "chromium-browser", "google-chrome"] {
+                let path = dir.join(name);
+                if executable(&path) {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    let cache = std::env::var_os("PLAYWRIGHT_BROWSERS_PATH")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cache/ms-playwright")))?;
+    let dirs = std::fs::read_dir(cache).ok()?.flatten();
+    dirs.filter_map(|entry| {
+        let name = entry.file_name();
+        let (kind, version) = name.to_str()?.rsplit_once('-')?;
+        let path = match kind {
+            "chromium" => entry.path().join("chrome-linux64/chrome"),
+            "chromium_headless_shell" => entry
+                .path()
+                .join("chrome-headless-shell-linux64/chrome-headless-shell"),
+            _ => return None,
+        };
+        Some((version.parse::<u32>().ok()?, kind == "chromium", path))
+    })
+    .filter(|(_, _, path)| executable(path))
+    .max()
+    .map(|(_, _, path)| path)
+}
+
+impl Browser {
+    pub fn new(root: &Path) -> Self {
+        Self {
+            root: root.into(),
+            executable: None,
+            worker: Mutex::new(None),
+        }
+    }
+
+    pub fn with_executable(root: &Path, executable: PathBuf) -> Self {
+        let mut browser = Self::new(root);
+        browser.executable = Some(executable);
+        browser
+    }
+
+    pub(crate) fn call(
+        &self,
+        project: &str,
+        card: Option<&str>,
+        session: Option<&str>,
+        args: &Value,
+    ) -> Result<String, String> {
+        let action = args["action"]
+            .as_str()
+            .ok_or("browser action is required")?;
+        match action {
+            "open" => {
+                let url = args["url"]
+                    .as_str()
+                    .filter(|url| url.len() <= 4096)
+                    .ok_or("browser URL is required (up to 4096 bytes)")?;
+                let url =
+                    url::Url::parse(url).map_err(|_| "browser allows only http and https URLs")?;
+                if !matches!(url.scheme(), "http" | "https")
+                    || url.host().is_none()
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                {
+                    return Err(
+                        "browser allows only http and https URLs without embedded credentials"
+                            .into(),
+                    );
+                }
+            }
+            "click" | "type" => {
+                args["selector"]
+                    .as_str()
+                    .filter(|selector| !selector.is_empty() && selector.len() <= 1024)
+                    .ok_or("a CSS selector is required (up to 1024 bytes)")?;
+                if action == "type" {
+                    args["text"]
+                        .as_str()
+                        .filter(|text| text.len() <= 4096)
+                        .ok_or("browser text is required (up to 4096 bytes)")?;
+                }
+            }
+            "read" | "screenshot" | "close" => {}
+            _ => return Err("unsupported browser action".into()),
+        }
+        let deadline = Instant::now() + TIMEOUT;
+        let scope = match card {
+            Some(id) => Scope::Card(project.into(), id.into()),
+            None => Scope::Chat(project.into(), session.map(str::to_string)),
+        };
+        let send = {
+            let mut slot = self.worker.lock().map_err(|err| err.to_string())?;
+            if slot.is_none() {
+                if action != "open" {
+                    return Err("no browser session; use browser open first".into());
+                }
+                let path = match &self.executable {
+                    Some(path) => executable(path).then(|| path.clone()),
+                    None => find_chromium(),
+                }
+                .ok_or(MISSING)?;
+                let root = self.root.canonicalize().map_err(|err| err.to_string())?;
+                let (send, recv) = mpsc::sync_channel(8);
+                let join = thread::Builder::new()
+                    .name("entropy-browser".into())
+                    .spawn(move || serve(recv, root, path))
+                    .map_err(|err| err.to_string())?;
+                *slot = Some(Worker { send, join });
+            }
+            slot.as_ref().expect("browser worker exists").send.clone()
+        };
+        let (reply, receive) = mpsc::channel();
+        send.try_send(Request {
+            scope,
+            args: args.clone(),
+            reply,
+            deadline,
+        })
+        .map_err(|_| "browser is busy")?;
+        receive
+            .recv_timeout(TIMEOUT + Duration::from_secs(1))
+            .map_err(|_| "browser action timed out")?
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        if let Some(worker) = self
+            .worker
+            .get_mut()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+        {
+            drop(worker.send);
+            let _ = worker.join.join();
+        }
+    }
+}
+
+fn serve(recv: mpsc::Receiver<Request>, root: PathBuf, executable: PathBuf) {
+    let mut active: Option<(Scope, Page)> = None;
+    let mut last_used = Instant::now();
+    loop {
+        let request = if active.is_some() {
+            match recv.recv_timeout(IDLE.saturating_sub(last_used.elapsed())) {
+                Ok(request) => request,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    active = None;
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match recv.recv() {
+                Ok(request) => request,
+                Err(_) => break,
+            }
+        };
+        if request.deadline <= Instant::now() {
+            let _ = request.reply.send(Err("browser action timed out".into()));
+            continue;
+        }
+        if last_used.elapsed() >= IDLE {
+            active = None;
+        }
+        let action = request.args["action"].as_str().expect("validated action");
+        let result = if active
+            .as_ref()
+            .is_some_and(|(scope, _)| scope != &request.scope)
+        {
+            Err("browser in use by another session or card".into())
+        } else if action == "close" {
+            active = None;
+            Ok("browser closed".into())
+        } else {
+            let open = if active.is_none() && action == "open" {
+                Page::launch(&executable, request.deadline)
+                    .map(|page| active = Some((request.scope, page)))
+            } else {
+                Ok(())
+            };
+            open.and_then(|()| {
+                last_used = Instant::now();
+                let (_, page) = active
+                    .as_mut()
+                    .ok_or("no browser session; use browser open first")?;
+                let result = page.action(&root, &request.args, request.deadline);
+                if result.is_err() && (action == "open" || page.failed) {
+                    active = None;
+                }
+                result
+            })
+        };
+        let _ = request.reply.send(result);
+    }
+}
+
+struct Page {
+    child: Child,
+    profile: PathBuf,
+    send: Option<mpsc::SyncSender<Vec<u8>>>,
+    receive: mpsc::Receiver<Value>,
+    reader: Option<JoinHandle<()>>,
+    writer: Option<JoinHandle<()>>,
+    session: String,
+    next_id: u64,
+    loaded: Option<String>,
+    failed: bool,
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        self.send.take();
+        // Chromium and its children share this process group; kill the
+        // group, not just the parent that owns the debugging pipe.
+        let _ = Command::new("/usr/bin/kill")
+            .args(["-KILL", "--", &format!("-{}", self.child.id())])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        let _ = std::fs::remove_dir_all(&self.profile);
+    }
+}
+
+impl Page {
+    fn launch(binary: &Path, deadline: Instant) -> Result<Self, String> {
+        let binary = binary.canonicalize().map_err(|_| MISSING)?;
+        // Chromium creates a Unix socket underneath TMPDIR. Keep the path
+        // short even when the controller state is deeply nested.
+        let scratch = Path::new("/arboretum");
+        if !scratch.is_dir() {
+            return Err("Chromium scratch directory /arboretum is unavailable".into());
+        }
+        let profile = scratch.join(format!("entropy-cdp-{}", uuid::Uuid::new_v4()));
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&profile)
+            .map_err(|err| err.to_string())?;
+        // Chromium expects read/write descriptors 3 and 4. Remap the child
+        // pipes with a fixed script; the executable and flags are argv, not code.
+        let child = Command::new("/bin/bash")
+            .args([
+                "-c",
+                "exec \"$@\" 3<&0 4>&1 </dev/null >/dev/null",
+                "entropy-chromium",
+            ])
+            .arg(binary)
+            .args([
+                "--headless",
+                "--remote-debugging-pipe",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-default-apps",
+                "--disable-breakpad",
+                "--disable-crash-reporter",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--window-size=1280,800",
+                "about:blank",
+            ])
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .current_dir(&profile)
+            .env_clear()
+            .env("HOME", &profile)
+            .env("TMPDIR", &profile)
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn();
+        let mut child = match child {
+            Ok(child) => child,
+            Err(error) => {
+                let _ = std::fs::remove_dir(&profile);
+                return Err(format!("could not start Chromium: {error}"));
+            }
+        };
+        let mut input = child.stdin.take().expect("piped input");
+        let output = child.stdout.take().expect("piped output");
+        let (send, writes) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (frames, receive) = mpsc::sync_channel(128);
+        let mut page = Self {
+            child,
+            profile,
+            send: Some(send),
+            receive,
+            reader: None,
+            writer: None,
+            session: String::new(),
+            next_id: 1,
+            loaded: None,
+            failed: false,
+        };
+        page.writer = Some(
+            thread::Builder::new()
+                .spawn(move || {
+                    for frame in writes {
+                        if input.write_all(&frame).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|err| err.to_string())?,
+        );
+        page.reader = Some(
+            thread::Builder::new()
+                .spawn(move || {
+                    let mut reader = BufReader::new(output);
+                    let mut buf = Vec::new();
+                    loop {
+                        buf.clear();
+                        if (&mut reader)
+                            .take(MAX_FRAME)
+                            .read_until(0, &mut buf)
+                            .is_err()
+                            || buf.pop() != Some(0)
+                        {
+                            break;
+                        }
+                        let Ok(frame) = serde_json::from_slice::<Value>(&buf) else {
+                            break;
+                        };
+                        if (frame["id"].is_number() || frame["method"] == "Page.lifecycleEvent")
+                            && frames.try_send(frame).is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|err| err.to_string())?,
+        );
+        let target = page
+            .cdp(
+                "Target.createTarget",
+                json!({"url":"about:blank"}),
+                false,
+                deadline,
+            )
+            .map_err(|err| format!("Chromium could not start its CDP session: {err}"))?;
+        let session = page.cdp(
+            "Target.attachToTarget",
+            json!({"targetId":target["targetId"],"flatten":true}),
+            false,
+            deadline,
+        )?;
+        page.session = session["sessionId"]
+            .as_str()
+            .ok_or("Chromium returned no page session")?
+            .into();
+        page.cdp("Page.enable", json!({}), true, deadline)?;
+        page.cdp(
+            "Page.setLifecycleEventsEnabled",
+            json!({"enabled":true}),
+            true,
+            deadline,
+        )?;
+        page.cdp("Network.enable", json!({}), true, deadline)?;
+        page.cdp(
+            "Network.setBlockedURLs",
+            json!({"urls":["file:*","filesystem:*","ftp:*","chrome:*","chrome-extension:*"]}),
+            true,
+            deadline,
+        )?;
+        Ok(page)
+    }
+
+    fn next(&mut self, deadline: Instant) -> Result<Value, String> {
+        if Instant::now() >= deadline {
+            self.failed = true;
+            return Err("Chromium CDP timed out".into());
+        }
+        self.receive
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|err| {
+                self.failed = true;
+                match err {
+                    mpsc::RecvTimeoutError::Timeout => "Chromium CDP timed out".into(),
+                    mpsc::RecvTimeoutError::Disconnected => "Chromium closed its CDP pipe".into(),
+                }
+            })
+    }
+
+    fn remember_load(&mut self, frame: &Value) {
+        if frame["sessionId"] == self.session
+            && frame["method"] == "Page.lifecycleEvent"
+            && frame["params"]["name"] == "load"
+        {
+            self.loaded = frame["params"]["loaderId"].as_str().map(str::to_string);
+        }
+    }
+
+    fn cdp(
+        &mut self,
+        method: &str,
+        params: Value,
+        page: bool,
+        deadline: Instant,
+    ) -> Result<Value, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut request = json!({"id":id,"method":method,"params":params});
+        if page {
+            request["sessionId"] = json!(self.session);
+        }
+        let mut frame = request.to_string().into_bytes();
+        frame.push(0);
+        self.send
+            .as_ref()
+            .expect("open CDP writer")
+            .try_send(frame)
+            .map_err(|_| {
+                self.failed = true;
+                "Chromium CDP pipe is unavailable"
+            })?;
+        loop {
+            let frame = self.next(deadline)?;
+            if frame["id"] == id {
+                return match frame.get("error") {
+                    Some(err) => Err(format!(
+                        "Chromium {method} failed: {}",
+                        err["message"].as_str().unwrap_or("unknown error")
+                    )),
+                    None => Ok(frame["result"].clone()),
+                };
+            }
+            self.remember_load(&frame);
+        }
+    }
+
+    fn evaluate(&mut self, expression: &str, deadline: Instant) -> Result<Value, String> {
+        let result = self.cdp(
+            "Runtime.evaluate",
+            json!({"expression":expression,"returnByValue":true}),
+            true,
+            deadline,
+        )?;
+        if result.get("exceptionDetails").is_some() {
+            return Err("browser could not access the page or selector".into());
+        }
+        Ok(result["result"]["value"].clone())
+    }
+
+    fn action(&mut self, root: &Path, args: &Value, deadline: Instant) -> Result<String, String> {
+        let action = args["action"].as_str().expect("validated action");
+        if action == "open" {
+            self.loaded = None;
+            let page = self.cdp("Page.navigate", json!({"url": args["url"]}), true, deadline)?;
+            if page.get("errorText").is_some() || page["isDownload"] == true {
+                return Err("Chromium could not open the URL".into());
+            }
+            if let Some(loader_id) = page["loaderId"].as_str() {
+                while self.loaded.as_deref() != Some(loader_id) {
+                    let frame = self.next(deadline)?;
+                    self.remember_load(&frame);
+                }
+            }
+        }
+        // Do not expose data from pages that navigated to a system URL.
+        let title = self.evaluate(
+            "['http:', 'https:'].includes(location.protocol) ? document.title.slice(0, 500) : null",
+            deadline,
+        )?;
+        let title = title
+            .as_str()
+            .ok_or("browser allows only http and https pages")?;
+        match action {
+            "open" => Ok(json!({"title":title}).to_string()),
+            "read" => {
+                let offset = args["offset"].as_u64().unwrap_or(0).min(u32::MAX.into());
+                let visible = self.evaluate(&format!(
+                    "(() => {{ const t = document.body?.innerText || ''; const start = Math.min({offset}, t.length);\
+                      const end = Math.min(start + 6000, t.length);\
+                      return {{text:t.slice(start,end), offset:start, next_offset:end < t.length ? end : null}}; }})()"
+                ), deadline)?;
+                Ok(json!({"title":title,"text":visible["text"],"offset":visible["offset"],"next_offset":visible["next_offset"]}).to_string())
+            }
+            "screenshot" => {
+                let screenshot = self.cdp(
+                    "Page.captureScreenshot",
+                    json!({"format":"png","captureBeyondViewport":false}),
+                    true,
+                    deadline,
+                )?;
+                let png = STANDARD
+                    .decode(
+                        screenshot["data"]
+                            .as_str()
+                            .ok_or("Chromium returned no screenshot")?,
+                    )
+                    .map_err(|err| err.to_string())?;
+                let id = format!("shot-{}", uuid::Uuid::new_v4());
+                let dir = root.join("screenshots");
+                std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+                let path = dir.join(format!("{id}.png"));
+                std::fs::write(&path, png).map_err(|err| err.to_string())?;
+                Ok(json!({"id":id,"path":path,"title":title}).to_string())
+            }
+            "click" | "type" => {
+                // The selector is a JSON string, not executable Javascript.
+                let method = if action == "click" { "click" } else { "focus" };
+                let found = self.evaluate(&format!(
+                    "(() => {{ const element = document.querySelector({}); if (!element || !element.getClientRects().length) return false; element.{method}(); return true; }})()",
+                    args["selector"]
+                ), deadline)?;
+                if found != true {
+                    return Err("browser selector did not match a visible element".into());
+                }
+                if action == "type" {
+                    self.cdp(
+                        "Input.insertText",
+                        json!({"text":args["text"]}),
+                        true,
+                        deadline,
+                    )?;
+                }
+                Ok(if action == "click" {
+                    "clicked"
+                } else {
+                    "typed"
+                }
+                .into())
+            }
+            _ => unreachable!(),
+        }
+    }
+}

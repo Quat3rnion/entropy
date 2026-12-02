@@ -26,6 +26,7 @@ pub enum ToolError {
     BadArguments(String),
     Workspace(String),
     Io(String),
+    InteractionPending(String),
 }
 
 impl fmt::Display for ToolError {
@@ -36,6 +37,7 @@ impl fmt::Display for ToolError {
             Self::BadArguments(msg) => write!(f, "bad arguments: {msg}"),
             Self::Workspace(msg) => write!(f, "workspace error: {msg}"),
             Self::Io(msg) => write!(f, "tool error: {msg}"),
+            Self::InteractionPending(id) => write!(f, "waiting for interaction {id}"),
         }
     }
 }
@@ -72,6 +74,20 @@ pub struct ToolContext<'a> {
     pub journal: Option<Arc<Journal>>,
 }
 
+#[derive(Clone, Copy)]
+pub struct InteractionContext<'a> {
+    pub controller: &'a crate::controller::Controller,
+    pub card_id: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+}
+
+pub(crate) struct ToolRun<'a> {
+    pub interaction: InteractionContext<'a>,
+    pub agent: &'a str,
+    pub wait: std::time::Duration,
+    pub observer: Option<&'a (dyn Fn(crate::chat_model::ChatEvent) + Sync)>,
+}
+
 /// Network policy for tool egress, separate from model inference routing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetworkPolicy {
@@ -105,6 +121,11 @@ pub enum Builtin {
     GitDiff,
     WebLookup,
     AskOperator,
+    Question,
+    Render,
+    SecretRequest,
+    Notify,
+    Browser,
     BoardInspect,
     SessionRecover,
     AgentMessage,
@@ -137,6 +158,11 @@ impl Builtin {
             Self::GitDiff => "git_diff",
             Self::WebLookup => "web_lookup",
             Self::AskOperator => "ask_operator",
+            Self::Question => "question",
+            Self::Render => "render",
+            Self::SecretRequest => "secret_request",
+            Self::Notify => "notify",
+            Self::Browser => "browser",
             Self::BoardInspect => "board_inspect",
             Self::SessionRecover => "session_recover",
             Self::AgentMessage => "agent_message",
@@ -169,6 +195,11 @@ impl Builtin {
             Self::GitDiff,
             Self::WebLookup,
             Self::AskOperator,
+            Self::Question,
+            Self::Render,
+            Self::SecretRequest,
+            Self::Notify,
+            Self::Browser,
             Self::BoardInspect,
             Self::SessionRecover,
             Self::AgentMessage,
@@ -188,13 +219,238 @@ impl Builtin {
     }
 
     pub fn needs_network(self) -> bool {
-        matches!(self, Self::WebLookup | Self::Mcp | Self::WebSearch)
+        matches!(
+            self,
+            Self::WebLookup | Self::Mcp | Self::WebSearch | Self::Browser
+        )
     }
 
     fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
         args.get(key)
             .and_then(Value::as_str)
             .ok_or_else(|| ToolError::BadArguments(format!("missing string '{key}'")))
+    }
+
+    fn call_interaction(
+        self,
+        args: &Value,
+        ctx: &ToolContext,
+        run: &ToolRun<'_>,
+    ) -> Result<ToolResult, ToolError> {
+        use crate::chat_model::ChatEvent;
+        use crate::interactions::{Kind, State};
+        use crate::notifications::NotificationKind;
+
+        let scope = run.interaction;
+        let controller = scope.controller;
+        let project = ctx
+            .services
+            .project
+            .as_deref()
+            .ok_or_else(|| ToolError::Workspace("no project".into()))?;
+        let make_result = |output| {
+            Ok(ToolResult {
+                output,
+                log_handle: None,
+                revision: None,
+            })
+        };
+        let (kind, payload) = match self {
+            Self::AskOperator => {
+                let prompt = Self::arg_str(args, "prompt")?;
+                (
+                    Kind::Question,
+                    json!({"questions":[{"question":prompt,"header":"Question","options":[]}]}),
+                )
+            }
+            Self::Question => {
+                let questions: Vec<QuestionInput> =
+                    serde_json::from_value(args["questions"].clone())
+                        .map_err(|_| ToolError::BadArguments("invalid questions array".into()))?;
+                if !(1..=4).contains(&questions.len())
+                    || questions.iter().any(|question| !question.valid())
+                {
+                    return Err(ToolError::BadArguments("provide 1-4 questions, each with question text, a short header and unique option labels".into()));
+                }
+                (Kind::Question, json!({"questions": questions}))
+            }
+            Self::Render => {
+                let title = required_text(args, "title", 120)?;
+                let mode = Self::arg_str(args, "await")?;
+                if !matches!(mode, "now" | "later" | "none") {
+                    return Err(ToolError::BadArguments(
+                        "await must be now, later, or none".into(),
+                    ));
+                }
+                let payload = match (args.get("html"), args.get("ui")) {
+                    (Some(html), None) => {
+                        let html = html
+                            .as_str()
+                            .filter(|html| !html.trim().is_empty() && html.len() <= 200_000)
+                            .ok_or_else(|| {
+                                ToolError::BadArguments(
+                                    "html must be nonempty and at most 200 KB".into(),
+                                )
+                            })?;
+                        validate_render_html(html)?;
+                        json!({"title":title,"html":html,"await":mode})
+                    }
+                    (None, Some(ui)) => {
+                        let ui = ui
+                            .as_str()
+                            .filter(|ui| !ui.trim().is_empty() && ui.len() <= 200_000)
+                            .ok_or_else(|| {
+                                ToolError::BadArguments(
+                                    "ui must be nonempty and at most 200 KB".into(),
+                                )
+                            })?;
+                        json!({"title":title,"ui":ui,"await":mode})
+                    }
+                    _ => {
+                        return Err(ToolError::BadArguments(
+                            "provide exactly one of html or ui".into(),
+                        ))
+                    }
+                };
+                (Kind::Render, payload)
+            }
+            Self::SecretRequest => {
+                let label = required_text(args, "label", 120)?;
+                let reason = required_text(args, "reason", 1000)?;
+                let env = Self::arg_str(args, "env")?;
+                if !is_env_name(env) {
+                    return Err(ToolError::BadArguments("invalid environment name".into()));
+                }
+                let mut payload = json!({"label":label,"reason":reason,"env":env});
+                if args.get("placeholder").is_some() {
+                    payload["placeholder"] = json!(required_text(args, "placeholder", 80)?);
+                }
+                if args.get("save_as").is_some() {
+                    let name = Self::arg_str(args, "save_as")?;
+                    if !is_secret_name(name) {
+                        return Err(ToolError::BadArguments("invalid stored secret name".into()));
+                    }
+                    payload["save_as"] = json!(name);
+                }
+                (Kind::Secret, payload)
+            }
+            Self::Notify => {
+                let title = required_text(args, "title", 120)?;
+                let body = if args.get("body").is_some() {
+                    required_text(args, "body", 500)?
+                } else {
+                    ""
+                };
+                let level = if args.get("level").is_some() {
+                    Self::arg_str(args, "level")?
+                } else {
+                    "info"
+                };
+                let kind = match level {
+                    "info" => NotificationKind::Info,
+                    "warning" => NotificationKind::Warning,
+                    "error" => NotificationKind::Error,
+                    _ => {
+                        return Err(ToolError::BadArguments(
+                            "level must be info, warning, or error".into(),
+                        ))
+                    }
+                };
+                let title = crate::traces::TraceStore::redact(title);
+                let body = crate::traces::TraceStore::redact(body);
+                let notice = controller
+                    .notifications
+                    .append(kind, &title, &body, scope.card_id, scope.session_id)
+                    .map_err(ToolError::Workspace)?;
+                if let Some(session) = scope.session_id {
+                    controller
+                        .discord
+                        .notify_session(session, &format!("{title}\n{body}"));
+                }
+                return make_result(format!("notification sent ({})", notice.id));
+            }
+            Self::Browser => {
+                return controller
+                    .browser
+                    .call(project, scope.card_id, scope.session_id, args)
+                    .map_err(ToolError::Workspace)
+                    .and_then(make_result)
+            }
+            _ => unreachable!(),
+        };
+        let item = controller
+            .interactions
+            .create(
+                kind,
+                project,
+                scope.card_id,
+                scope.session_id,
+                run.agent,
+                payload,
+            )
+            .map_err(ToolError::Workspace)?;
+        // Persist the entry before sending the live event: a reconnect can
+        // fetch the same row and see its current state.
+        if let Some(session) = scope.session_id {
+            let entry = json!({"id":item.id,"kind":kind,"title":item.title()});
+            controller
+                .sessions
+                .append(session, "interaction", &entry.to_string())
+                .map_err(|e| ToolError::Workspace(e.to_string()))?;
+        }
+        if let Some(observer) = run.observer {
+            observer(ChatEvent::Interaction {
+                id: item.id.clone(),
+                kind,
+                payload: item.payload.clone(),
+            });
+        }
+        if kind == Kind::Render && item.payload["await"] == "later" {
+            return make_result(format!(
+                "render shown; an answer can arrive later ({})",
+                item.id
+            ));
+        }
+        let item = if item.state == State::Pending {
+            controller
+                .interactions
+                .wait(&item.id, run.wait)
+                .map_err(ToolError::Workspace)?
+        } else {
+            item
+        };
+        if let Some(observer) = run.observer {
+            observer(ChatEvent::InteractionResolved {
+                id: item.id.clone(),
+                state: item.state,
+            });
+        }
+        if item.state == State::Pending {
+            if scope.card_id.is_some() {
+                return Err(ToolError::InteractionPending(item.id));
+            }
+            let secs = run.wait.as_secs();
+            let interval = if secs >= 60 && secs % 60 == 0 {
+                let minutes = secs / 60;
+                format!("{minutes} minute{}", if minutes == 1 { "" } else { "s" })
+            } else if secs > 0 {
+                format!("{secs} second{}", if secs == 1 { "" } else { "s" })
+            } else {
+                format!("{} milliseconds", run.wait.as_millis())
+            };
+            let what = match kind {
+                Kind::Question => "question",
+                Kind::Render => "render",
+                Kind::Secret => "secret request",
+            };
+            return make_result(format!(
+                "no answer within {interval}; the {what} stays open"
+            ));
+        }
+        if kind == Kind::Render && item.payload["await"] == "none" {
+            return make_result(format!("render displayed ({})", item.id));
+        }
+        make_result(item.output())
     }
 
     fn git(ctx: &ToolContext, args: &[&str]) -> ToolResult {
@@ -217,7 +473,12 @@ impl Builtin {
         }
     }
 
-    fn call(self, args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+    fn call(
+        self,
+        args: &Value,
+        ctx: &ToolContext,
+        run: Option<&ToolRun<'_>>,
+    ) -> Result<ToolResult, ToolError> {
         match self {
             Self::Read => {
                 let path = Self::arg_str(args, "path")?;
@@ -586,13 +847,45 @@ impl Builtin {
                 for path in &allow {
                     process = process.allow_path(path);
                 }
+                if let Some(mapping) = args.get("secret_env") {
+                    let run =
+                        run.ok_or_else(|| ToolError::Workspace("secret store unavailable".into()))?;
+                    let project = ctx
+                        .services
+                        .project
+                        .as_deref()
+                        .ok_or_else(|| ToolError::Workspace("no project".into()))?;
+                    let mapping = mapping.as_object().ok_or_else(|| {
+                        ToolError::BadArguments(
+                            "secret_env must map environment names to stored secret names".into(),
+                        )
+                    })?;
+                    for (env, name) in mapping {
+                        if !is_env_name(env) {
+                            return Err(ToolError::BadArguments("invalid environment name".into()));
+                        }
+                        let name = name
+                            .as_str()
+                            .filter(|name| is_secret_name(name))
+                            .ok_or_else(|| {
+                                ToolError::BadArguments("invalid stored secret name".into())
+                            })?;
+                        let value = run
+                            .interaction
+                            .controller
+                            .secrets
+                            .resolve_named(project, name)
+                            .map_err(ToolError::Workspace)?;
+                        process = process.with_secret_env(env, value);
+                    }
+                }
                 // A wall-clock guard so a hung command cannot stall the loop.
                 let guard = std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(timeout_secs));
                 });
                 let outcome = process
                     .run("sh", &["-c", command])
-                    .map_err(|e| ToolError::Workspace(e.to_string()))?;
+                    .map_err(|e| ToolError::Workspace(process.redact_output(&e.to_string())))?;
                 drop(guard);
                 const SHELL_CAP: usize = 64 * 1024;
                 let mut stdout: String = outcome.stdout.chars().take(SHELL_CAP).collect();
@@ -672,7 +965,17 @@ impl Builtin {
                     "web_lookup (no capable search provider configured; enable the web-search plugin or mark a Gemini provider capable)".to_string(),
                 ))
             }
+            Self::Question | Self::Render | Self::SecretRequest | Self::Notify | Self::Browser => {
+                let run = run.ok_or_else(|| {
+                    ToolError::Workspace("operator tools require a controller run".into())
+                })?;
+                self.call_interaction(args, ctx, run)
+            }
+            // Standalone registries still support legacy journal recovery.
             Self::AskOperator => {
+                if let Some(run) = run {
+                    return self.call_interaction(args, ctx, run);
+                }
                 let prompt = Self::arg_str(args, "prompt")?;
                 let journal = ctx
                     .journal
@@ -787,6 +1090,89 @@ impl Builtin {
             ),
         }
     }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct QuestionInput {
+    question: String,
+    header: String,
+    options: Vec<QuestionOption>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    multiple: bool,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct QuestionOption {
+    label: String,
+    description: String,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+impl QuestionInput {
+    fn valid(&self) -> bool {
+        !self.question.trim().is_empty()
+            && self.question.len() <= 4000
+            && !self.header.trim().is_empty()
+            && self.header.chars().count() <= 30
+            && self.options.len() <= 20
+            && self.options.iter().enumerate().all(|(index, option)| {
+                !option.label.trim().is_empty()
+                    && option.label.len() <= 100
+                    && option.description.len() <= 1000
+                    && !self.options[..index]
+                        .iter()
+                        .any(|prior| prior.label == option.label)
+            })
+    }
+}
+
+fn is_env_name(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        && value.len() <= 128
+}
+
+fn is_secret_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+fn required_text<'a>(args: &'a Value, key: &str, max: usize) -> Result<&'a str, ToolError> {
+    args[key]
+        .as_str()
+        .filter(|value| !value.trim().is_empty() && value.chars().count() <= max)
+        .ok_or_else(|| ToolError::BadArguments(format!("{key} must be text, 1-{max} characters")))
+}
+
+fn validate_render_html(html: &str) -> Result<(), ToolError> {
+    // Render documents are self-contained. Deny src/href on these tags
+    // regardless of encoding or scheme (also covers relative and data URLs).
+    // The UI must additionally render HTML in an isolated, network-free frame.
+    let tags = regex_lite::Regex::new(
+        r#"(?i)<(script|link)(?:[\t\r\n\x0C />])(?:[^"'<>]|"[^"]*"|'[^']*')*"#,
+    )
+    .expect("render tag regex");
+    let attributes =
+        regex_lite::Regex::new(r"(?i)(?:[\t\r\n\x0C /]|['\x22])(?:src|href)[\t\r\n\x0C ]*=")
+            .expect("render attribute regex");
+    if tags
+        .find_iter(html)
+        .any(|tag| attributes.is_match(tag.as_str()))
+    {
+        return Err(ToolError::BadArguments(
+            "render HTML must not load external scripts or stylesheets".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn knowledge_scope(ctx: &ToolContext, target: &str) -> Result<MemoryScope, ToolError> {
@@ -1748,13 +2134,24 @@ impl ToolRegistry {
         ctx: &ToolContext,
         egress: &ToolEgress,
     ) -> Result<ToolResult, ToolError> {
+        self.call_in_run(name, args, ctx, egress, None)
+    }
+
+    pub(crate) fn call_in_run(
+        &self,
+        name: &str,
+        args: &Value,
+        ctx: &ToolContext,
+        egress: &ToolEgress,
+        run: Option<&ToolRun<'_>>,
+    ) -> Result<ToolResult, ToolError> {
         let builtin = self.known.get(name).copied().ok_or_else(|| {
             ToolError::Missing(format!("{name} (available: {})", self.names().join(", ")))
         })?;
         if !egress.allows(builtin.needs_network()) {
             return Err(ToolError::EgressDenied(name.to_string()));
         }
-        builtin.call(args, ctx)
+        builtin.call(args, ctx, run)
     }
 }
 
@@ -1806,11 +2203,13 @@ pub fn schema(name: &str) -> Option<Value> {
             json!(["path"]),
         ),
         "managed_shell" => (
-            "Run one shell command in the workspace with confined writes. Only allowed paths are applied; other changes are denied and reported. Times out; output is truncated with a notice.",
+            "Run one shell command in the workspace with confined writes. Only allowed paths are applied; other changes are denied and reported. Set secret_env to pass stored secrets by name for this command only. Never put secret values in arguments. Output is bounded.",
             json!({
                 "command": {"type": "string", "description": "Shell command"},
                 "allowed": {"type": "array", "description": "Paths the command may write"},
-                "timeout": {"type": "integer", "description": "Seconds (1-900, default 120)"}
+                "timeout": {"type": "integer", "description": "Seconds (1-900, default 120)"},
+                "secret_env": {"type":"object","additionalProperties":{"type":"string"},
+                    "description":"Map each environment variable name to a secret stored in this project."}
             }),
             json!(["command"]),
         ),
@@ -1836,9 +2235,60 @@ pub fn schema(name: &str) -> Option<Value> {
             json!(["query"]),
         ),
         "ask_operator" => (
-            "Ask the human operator a question and pause for their answer. Use when a decision is theirs, not for information you can find yourself.",
-            json!({"prompt": {"type": "string", "description": "The question, with the options you considered"}}),
+            "Ask the operator one free-text question. Alias for question with no options. Use question for a decision with options.",
+            json!({"prompt": {"type": "string", "description": "The question to ask"}}),
             json!(["prompt"]),
+        ),
+        "question" => (
+            "Ask the operator for a decision that belongs to them, not information you can find yourself. Returns selected labels or free text and an optional note. If unanswered, the interaction stays open.",
+            json!({"questions":{"type":"array", "minItems":1, "maxItems":4, "items":{
+                "type":"object", "required":["question","header","options"], "properties":{
+                    "question":{"type":"string","description":"Full question text"},
+                    "header":{"type":"string","maxLength":30,"description":"Short label for the question"},
+                    "options":{"type":"array","maxItems":20,"items":{"type":"object","required":["label","description"],"properties":{
+                        "label":{"type":"string","description":"Unique choice label"},
+                        "description":{"type":"string","description":"What this choice means"}
+                    }}},
+                    "multiple":{"type":"boolean","description":"Permit multiple selections; default false"}
+                }
+            }}}),
+            json!(["questions"]),
+        ),
+        "render" => (
+            "Show a mockup or custom visual. Supply exactly one of self-contained HTML (no external scripts/stylesheets) and an openui-lang program. Use await=now to wait for a decision, later to continue and receive the answer on a future turn, or none for display only. Put data, tables, charts and steps in openui-lang blocks in your reply.",
+            json!({
+                "title":{"type":"string","maxLength":120},
+                "html":{"type":"string","description":"One self-contained HTML document, up to 200 KB"},
+                "ui":{"type":"string","description":"One complete openui-lang program, without fences, up to 200 KB"},
+                "await":{"type":"string","enum":["now","later","none"]}
+            }),
+            json!(["title","await"]),
+        ),
+        "secret_request" => (
+            "Ask the operator to enter a credential privately. The tool returns the stored name, never the value. Pass that name to managed_shell secret_env for a command that needs it. Never ask for credentials in chat.",
+            json!({
+                "label":{"type":"string","maxLength":120,"description":"What credential is needed"},
+                "reason":{"type":"string","maxLength":1000,"description":"Why the credential is needed and where to find it"},
+                "env":{"type":"string","description":"Name of the environment variable for the credential"},
+                "placeholder":{"type":"string","maxLength":80,"description":"Example format only, not an actual credential"},
+                "save_as":{"type":"string","description":"Optional name under which to store it in this project; otherwise the controller generates one"}
+            }),
+            json!(["label","reason","env"]),
+        ),
+        "notify" => (
+            "Send an operator notification without waiting. Use when blocked on the operator or when long work is done, not for routine progress.",
+            json!({"title":{"type":"string","maxLength":120},"body":{"type":"string","maxLength":500},
+                "level":{"type":"string","enum":["info","warning","error"],"description":"Default info"}}),
+            json!(["title"]),
+        ),
+        "browser" => (
+            "Use the controller's headless Chromium session to inspect an HTTP(S) page. Open requires url, click and type require a CSS selector, and type also requires text. Read returns bounded visible text and next_offset. Screenshot saves a PNG and returns its ID, path and page title. Close releases the browser when finished. Requires network egress.",
+            json!({
+                "action":{"type":"string","enum":["open","screenshot","read","click","type","close"]},
+                "url":{"type":"string"}, "selector":{"type":"string"}, "text":{"type":"string"},
+                "offset":{"type":"integer","minimum":0,"description":"Read offset from the preceding next_offset, default 0"}
+            }),
+            json!(["action"]),
         ),
         "board_inspect" => (
             "List the current project's cards (id, status, priority, title), or read one card's status and priority when card_id is given.",
