@@ -1,0 +1,39 @@
+# Entropy
+
+Entropy is a self-hosted harness where agents do development and sysadmin work on kanban cards, under an operator's control.
+
+## Workstations
+
+**Workstation**:
+The persistent, isolated computer an agent sees: its own root filesystem layer, its home, and its terminals. There is one workstation per agent per project, and it lasts across sessions and card runs.
+_Avoid_: container, VM, box, sandbox (the sandbox is how the controller confines a command, not what the agent sees)
+
+**Home**:
+The agent's own writable home folder on its workstation. User-space tools, caches and dotfiles persist there.
+_Avoid_: profile dir, user dir
+
+**Terminal**:
+A named shell context in a session. It keeps its terminal state between commands, but each command still runs as a new, short-lived process. A session has the terminal `default`, and the agent can open other named terminals, up to four in total.
+_Avoid_: shell session, console, pty
+
+**Terminal state**:
+What a terminal remembers between commands: the working folder, the exported environment variables, the shell functions and aliases, and the shell options. Background processes and secret values are never part of it.
+_Avoid_: environment (that word alone means only variables)
+
+**Terminal profile**:
+The setup that runs when a terminal starts, before the session's own changes. A project defines it in a file in the repository.
+_Avoid_: rc file, init script
+
+**Terminal brief**:
+The short description of an agent's terminals and workstation given at the start of a session or card run.
+_Avoid_: status dump, environment report
+
+## Messaging
+
+**Inbox**:
+The folder in an agent's home where files sent to it in messages are delivered.
+_Avoid_: downloads, drop folder
+
+**Transferred file**:
+A file attached to an agent message. The controller stores it once by content and delivers it to each recipient's inbox.
+_Avoid_: upload, attachment (attachment means a file the operator adds to chat)
