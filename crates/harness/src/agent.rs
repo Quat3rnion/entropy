@@ -363,6 +363,22 @@ fn notify(
     }
 }
 
+/// Persist one tool call with its result as a structured transcript entry:
+/// role "tool", text JSON {name, arguments, output}. Readers format it;
+/// the raw JSON stays available.
+fn record_tool(
+    sessions: Option<&SessionRegistry>,
+    session_id: Option<&str>,
+    name: &str,
+    arguments: &serde_json::Value,
+    output: &str,
+) {
+    if let (Some(sessions), Some(id)) = (sessions, session_id) {
+        let entry = serde_json::json!({"name": name, "arguments": arguments, "output": output});
+        let _ = sessions.append(id, "tool", &entry.to_string());
+    }
+}
+
 impl AgentLoop {
     pub fn new(router: InferenceRouter, tools: ToolRegistry) -> Self {
         Self { router, tools }
@@ -837,6 +853,13 @@ impl AgentLoop {
                                             output: step.result.output.clone(),
                                         },
                                     );
+                                    record_tool(
+                                        options.sessions,
+                                        session_id.as_deref(),
+                                        &call.name,
+                                        &call.arguments,
+                                        &step.result.output,
+                                    );
                                     messages.push(ModelMessage::ToolResult {
                                         id: call.id.clone(),
                                         output: step.result.output.clone(),
@@ -889,6 +912,13 @@ impl AgentLoop {
                                             name: call.name.clone(),
                                             output: result.output.clone(),
                                         },
+                                    );
+                                    record_tool(
+                                        options.sessions,
+                                        session_id.as_deref(),
+                                        &call.name,
+                                        &call.arguments,
+                                        &result.output,
                                     );
                                     messages.push(ModelMessage::ToolResult {
                                         id: call.id,
@@ -1009,6 +1039,13 @@ impl AgentLoop {
                                                                     output: result.output.clone(),
                                                                 },
                                                             );
+                                                            record_tool(
+                                                                options.sessions,
+                                                                session_id.as_deref(),
+                                                                &call.name,
+                                                                &call.arguments,
+                                                                &result.output,
+                                                            );
                                                             messages.push(
                                                                 ModelMessage::ToolResult {
                                                                     id: call.id,
@@ -1125,16 +1162,17 @@ impl AgentLoop {
                                         output: result.output.clone(),
                                     },
                                 );
+                                record_tool(
+                                    options.sessions,
+                                    session_id.as_deref(),
+                                    &call.name,
+                                    &call.arguments,
+                                    &result.output,
+                                );
                                 messages.push(ModelMessage::ToolResult {
                                     id: call.id,
                                     output: result.output.clone(),
                                 });
-                                if let (Some(sessions), Some(id)) = (options.sessions, &session_id)
-                                {
-                                    sessions
-                                        .append(id, "tool", &result.output)
-                                        .map_err(|e| AgentError::Tool(e.to_string()))?;
-                                }
                                 emit_trace(
                                     options.traces,
                                     &trace_id,

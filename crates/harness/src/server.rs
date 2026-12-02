@@ -259,6 +259,27 @@ impl Api {
                 }
             }
             // One scope: ?card=ID, ?session=ID or ?project=ID (project chat).
+            // Latest run transcript of a card: {session, entries, runs}, or
+            // null when the card never ran with a recorded session.
+            ("GET", ["api", "cards", card_id, "transcript"]) => {
+                let sessions = &self.controller.sessions;
+                let runs = match sessions.card_sessions(card_id) {
+                    Ok(runs) => runs,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let chosen = query_param(path, "session")
+                    .filter(|id| runs.contains(id))
+                    .or_else(|| runs.first().cloned());
+                match chosen {
+                    None => ok(Value::Null),
+                    Some(id) => match (sessions.get(&id), sessions.transcript(&id)) {
+                        (Ok(session), Ok(entries)) => {
+                            ok(json!({"session": session, "entries": entries, "runs": runs}))
+                        }
+                        (Err(err), _) | (_, Err(err)) => bad(&err.to_string()),
+                    },
+                }
+            }
             ("GET", ["api", "context"]) => {
                 let scope = [
                     ("card", "card"),

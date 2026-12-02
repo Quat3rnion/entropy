@@ -295,6 +295,21 @@ fn a_default_card_run_uses_the_configured_provider() {
         .expect("card context recorded");
     assert!(context.tokens > 0, "{context:?}");
     assert_eq!(context.model, "model-x");
+
+    // The run's transcript is linked to the card, with structured tool rows.
+    let api = harness::server::Api::new(controller.clone());
+    let (status, body) = api.handle("GET", &format!("/api/cards/{}/transcript", card.id), "");
+    assert_eq!(status, 200, "{body}");
+    let transcript: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let tool = transcript["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["role"] == "tool")
+        .expect("tool entry recorded");
+    let row: serde_json::Value = serde_json::from_str(tool["text"].as_str().unwrap()).unwrap();
+    assert_eq!(row["name"], "attributed_edit");
+    assert_eq!(row["arguments"]["path"], "src/lib.rs");
 }
 
 #[test]

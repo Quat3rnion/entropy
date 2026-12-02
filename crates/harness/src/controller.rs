@@ -526,8 +526,39 @@ impl Controller {
             });
             // Forward events on this thread while the loop runs; the channel
             // closes when the loop's adapter and observer are dropped.
-            if let Some(sink) = sink {
-                for event in receiver.iter() {
+            // Recorded sessions keep each tool call with its result, so a
+            // reloaded transcript shows the same rows as the live stream.
+            let mut calls: std::collections::HashMap<String, (String, serde_json::Value)> =
+                std::collections::HashMap::new();
+            let mut sink = sink;
+            for event in receiver.iter() {
+                if let Some(id) = session_id {
+                    match &event {
+                        chat_model::ChatEvent::ToolCall {
+                            id: call,
+                            name,
+                            arguments,
+                        } => {
+                            calls.insert(call.clone(), (name.clone(), arguments.clone()));
+                        }
+                        chat_model::ChatEvent::ToolResult {
+                            id: call,
+                            name,
+                            output,
+                        } => {
+                            let arguments = calls
+                                .remove(call)
+                                .map(|(_, arguments)| arguments)
+                                .unwrap_or(serde_json::Value::Null);
+                            let entry = serde_json::json!({
+                                "name": name, "arguments": arguments, "output": output
+                            });
+                            let _ = self.sessions.append(id, "tool", &entry.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(sink) = sink.as_mut() {
                     sink(event);
                 }
             }

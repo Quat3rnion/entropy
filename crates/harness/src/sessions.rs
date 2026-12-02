@@ -110,6 +110,10 @@ impl SessionRegistry {
                  id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
                  at TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS card_sessions (
+                 card_id TEXT NOT NULL, session_id TEXT NOT NULL PRIMARY KEY,
+                 created_at TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS injections (
                  id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT NOT NULL,
                  text TEXT NOT NULL, state TEXT NOT NULL,
@@ -250,6 +254,34 @@ impl SessionRegistry {
         )
         .map_err(|e| SessionError::Io(e.to_string()))?;
         Ok(())
+    }
+
+    /// Record that `session_id` is a run of `card_id`.
+    pub fn link_card(&self, card_id: &str, session_id: &str) -> Result<(), SessionError> {
+        self.lock()?
+            .execute(
+                "INSERT OR IGNORE INTO card_sessions (card_id, session_id, created_at)
+                 VALUES (?1, ?2, ?3)",
+                params![card_id, session_id, Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| SessionError::Io(format!("link card: {e}")))?;
+        Ok(())
+    }
+
+    /// Run sessions of a card, newest first.
+    pub fn card_sessions(&self, card_id: &str) -> Result<Vec<String>, SessionError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_id FROM card_sessions WHERE card_id = ?1
+                 ORDER BY created_at DESC, rowid DESC",
+            )
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![card_id], |row| row.get(0))
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        rows.collect::<Result<Vec<String>, _>>()
+            .map_err(|e| SessionError::Io(e.to_string()))
     }
 
     pub fn transcript(&self, id: &str) -> Result<Vec<TranscriptEntry>, SessionError> {

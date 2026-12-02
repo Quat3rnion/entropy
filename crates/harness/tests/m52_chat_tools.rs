@@ -245,3 +245,25 @@ fn an_ask_gated_tool_waits_for_approval_in_chat() {
         |e| matches!(e, ChatEvent::ToolResult { output, .. } if output.contains("hello from notes"))
     ));
 }
+
+/// A recorded chat session keeps each tool call with its result.
+#[test]
+fn a_recorded_chat_session_keeps_tool_rows() {
+    let (base, _seen) = serve(vec![CALL_READ, ANSWER]);
+    let (controller, project) = controller_with_project("m52-record", &base);
+    let session = controller
+        .sessions
+        .create("orchestrator", &project, "Operator chat")
+        .unwrap();
+    let response = controller
+        .chat(&project, Some(&session.id), "read notes", None, None)
+        .unwrap();
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let entries = controller.sessions.transcript(&session.id).unwrap();
+    let roles: Vec<&str> = entries.iter().map(|e| e.role.as_str()).collect();
+    assert_eq!(roles[..3], ["user", "tool", "assistant"], "{entries:?}");
+    let row: Value = serde_json::from_str(&entries[1].text).unwrap();
+    assert_eq!(row["name"], "read");
+    assert_eq!(row["arguments"]["path"], "notes.txt");
+    assert!(row["output"].as_str().unwrap().contains("hello from notes"));
+}

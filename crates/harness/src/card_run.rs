@@ -266,6 +266,15 @@ pub fn run_card(
             },
         );
     }
+    // Each run gets a session, linked to the card, so its transcript (model
+    // turns, tool calls and results) can be read back from the card.
+    let session = controller
+        .sessions
+        .create(&agent_name, &card.project_id, &card.title)
+        .ok();
+    if let Some(session) = &session {
+        let _ = controller.sessions.link_card(&card.id, &session.id);
+    }
     let options = RunOptions {
         agent: run.agent.as_ref(),
         providers: Some(controller.providers.as_ref()),
@@ -273,6 +282,8 @@ pub fn run_card(
         approval_wait: run.approval_wait,
         route_key: Some(&card.id),
         context_budget,
+        sessions: session.as_ref().map(|_| controller.sessions.as_ref()),
+        session_id: session.as_ref().map(|session| session.id.as_str()),
         traces: Some(controller.traces.as_ref()),
         usage: Some(controller.usage.as_ref()),
         ..RunOptions::default()
