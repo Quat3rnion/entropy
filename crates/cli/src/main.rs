@@ -822,6 +822,7 @@ fn bugfix(dir: &PathBuf, adapter: &str, offline: bool) -> Result<(), String> {
             agent: Some("cli-worker".to_string()),
             project: Some(card.project_id.clone()),
             attachment_scope: None,
+            state_dir: Some(controller.dir.clone()),
         },
         board: Some(controller.board.clone()),
         journal: Some(journal.clone()),

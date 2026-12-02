@@ -580,6 +580,12 @@ fn browser_refuses_invalid_url_and_reports_missing_chromium() {
         );
         ctl
     });
+    let mut settings = controller.board.project_settings(&project).unwrap();
+    settings.sandbox.browser_allowlist = vec!["127.0.0.1:12345".into()];
+    controller
+        .board
+        .set_project_settings(&project, &settings)
+        .unwrap();
     chat(Arc::new(Api::new(controller)), &project, &session)
         .1
         .join()
@@ -629,7 +635,8 @@ fn chromium_opens_reads_screenshots_and_closes() {
         return;
     }
     let site = Server::http("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", site.server_addr());
+    let address = site.server_addr().to_string();
+    let url = format!("http://{address}");
     std::thread::spawn(move || {
         if let Some(request) = site.recv_timeout(Duration::from_secs(15)).unwrap() {
             let _ = request.respond(Response::from_string("<title>M58 Page</title><p>Hello Chromium</p><input id='field'><button id='save' onclick=\"document.querySelector('p').innerText=document.querySelector('input').value\">Save</button>").with_header(
@@ -651,6 +658,12 @@ fn chromium_opens_reads_screenshots_and_closes() {
         json!({"content":"Done"}),
     ]);
     let (controller, project, session) = setup(&base);
+    let mut settings = controller.board.project_settings(&project).unwrap();
+    settings.sandbox.browser_allowlist = vec![address];
+    controller
+        .board
+        .set_project_settings(&project, &settings)
+        .unwrap();
     let output = chat(Arc::new(Api::new(controller.clone())), &project, &session)
         .1
         .join()

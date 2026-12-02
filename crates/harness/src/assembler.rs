@@ -8,7 +8,7 @@ use crate::types::{revision_of, scratch_root, Revision};
 use crate::verifier::{CheckOutcome, Verification};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 use uuid::Uuid;
 
 /// An actionable problem the integration owner must resolve.
@@ -134,6 +134,7 @@ impl FeatureCandidate {
                     candidate: outcome(output.as_ref()),
                     shared_tree: CheckOutcome::NotRun,
                     dirty_false_positive: false,
+                    sandbox_notices: Vec::new(),
                 },
                 output,
             ))
@@ -300,11 +301,10 @@ fn git(repo: &DisposableRepo, args: &[&str]) -> Result<Vec<u8>, String> {
 }
 
 fn check(dir: &Path, command: &str) -> Option<Output> {
-    Command::new("sh")
-        .args(["-c", command])
-        .current_dir(dir)
-        .output()
+    crate::sandbox::Sandbox::default()
+        .output(dir, "sh", ["-c", command])
         .ok()
+        .map(|worker| worker.output)
 }
 
 fn outcome(output: Option<&Output>) -> CheckOutcome {

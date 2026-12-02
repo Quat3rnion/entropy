@@ -634,6 +634,7 @@ dependencies = [
  "base64",
  "chrono",
  "glob",
+ "libc",
  "lsp-types",
  "mlua",
  "regex-lite",

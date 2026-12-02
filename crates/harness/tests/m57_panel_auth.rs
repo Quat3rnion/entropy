@@ -133,6 +133,25 @@ fn roles_limit_actions_when_sign_in_is_on() {
     // Operator: work, not configuration.
     let (status, body) = api.handle_with_auth("POST", "/api/projects", &project, Some(&operator));
     assert!((200..300).contains(&status), "{status} {body}");
+    let project = parsed(&body);
+    let settings = format!("/api/projects/{}/settings", project["id"].as_str().unwrap());
+    assert_eq!(
+        api.handle_with_auth("GET", &settings, "", Some(&viewer)).0,
+        200
+    );
+    for method in ["PUT", "PATCH"] {
+        let body = r#"{"sandbox":{"mode":"off"}}"#;
+        assert_eq!(
+            api.handle_with_auth(method, &settings, body, Some(&operator))
+                .0,
+            403
+        );
+        assert_eq!(
+            api.handle_with_auth(method, &settings, body, Some(&admin))
+                .0,
+            200
+        );
+    }
     let provider = json!({"name": "p", "kind": "local", "model": "m", "endpoint": "http://127.0.0.1:9", "auth": {"type": "none"}}).to_string();
     assert_eq!(
         api.handle_with_auth("POST", "/api/providers", &provider, Some(&operator))

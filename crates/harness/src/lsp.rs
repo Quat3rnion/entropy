@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -329,6 +329,8 @@ pub struct DiagnosticReport {
     pub diagnostics: Vec<DiagnosticRow>,
     pub error: Option<String>,
     pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfined: Option<String>,
 }
 
 fn language_of(path: &Path) -> &'static str {
@@ -372,6 +374,7 @@ struct ServerProcess {
     stdin: ChildStdin,
     reader: Receiver<Value>,
     next_id: u64,
+    unconfined: Option<String>,
 }
 
 impl Drop for ServerProcess {
@@ -394,15 +397,11 @@ impl ServerProcess {
         executable: &Path,
         args: &[String],
         root: &Path,
+        sandbox: &crate::sandbox::Sandbox,
     ) -> Result<(Self, Arc<Mutex<HashMap<String, Vec<DiagnosticRow>>>>), LspError> {
-        let mut child = Command::new(executable)
-            .args(args)
-            .current_dir(root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| LspError::Spawn(e.to_string()))?;
+        let (mut child, unconfined) = sandbox
+            .spawn(root, &executable.to_string_lossy(), args, &[])
+            .map_err(LspError::Spawn)?;
         let stdin = child
             .stdin
             .take()
@@ -421,6 +420,7 @@ impl ServerProcess {
                 stdin,
                 reader: rx,
                 next_id: 1,
+                unconfined,
             },
             cache,
         ))
@@ -583,6 +583,22 @@ pub fn diagnose(
     relative_path: &str,
     text: Option<&str>,
 ) -> Result<DiagnosticReport, LspError> {
+    diagnose_in(
+        settings,
+        root,
+        relative_path,
+        text,
+        &crate::sandbox::Sandbox::default(),
+    )
+}
+
+pub(crate) fn diagnose_in(
+    settings: &LspSettings,
+    root: &Path,
+    relative_path: &str,
+    text: Option<&str>,
+    sandbox: &crate::sandbox::Sandbox,
+) -> Result<DiagnosticReport, LspError> {
     let clean = relative_path.trim_start_matches('/');
     if clean.contains("..") {
         return Err(LspError::Protocol(format!(
@@ -594,6 +610,13 @@ pub fn diagnose(
         return Err(LspError::Protocol(format!(
             "no such file in the workspace: {relative_path}"
         )));
+    }
+    if let (Ok(root), Ok(file)) = (root.canonicalize(), absolute.canonicalize()) {
+        if !file.starts_with(root) {
+            return Err(LspError::Protocol(format!(
+                "path '{relative_path}' escapes the workspace"
+            )));
+        }
     }
     let language = language_of(&absolute);
     if language == "unknown" {
@@ -608,7 +631,7 @@ pub fn diagnose(
         None => std::fs::read_to_string(&absolute)
             .map_err(|e| LspError::Protocol(format!("read {relative_path}: {e}")))?,
     };
-    let (mut process, cache) = ServerProcess::spawn(&executable, &server.args, root)?;
+    let (mut process, cache) = ServerProcess::spawn(&executable, &server.args, root, sandbox)?;
     let uri = file_url(root, relative_path_path(&relative_path))?;
     process
         .rpc(
@@ -701,6 +724,7 @@ pub fn diagnose(
         diagnostics: rows,
         error: None,
         hint,
+        unconfined: process.unconfined.clone(),
     })
 }
 

@@ -1,0 +1,736 @@
+//! Process isolation for worker commands. Workspace layout and attribution
+//! are independent: bubblewrap does not decide which deltas are accepted.
+
+use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Required,
+    BestEffort,
+    Off,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Network {
+    #[default]
+    None,
+    Host,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Policy {
+    pub mode: Mode,
+    pub network: Network,
+    pub browser_allowlist: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProjectSettings {
+    pub offline: bool,
+    pub local_only: bool,
+    pub sandbox: Policy,
+}
+
+impl ProjectSettings {
+    pub fn network_forbidden(&self) -> bool {
+        self.offline || self.local_only
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Sandbox {
+    pub settings: ProjectSettings,
+    pub state_dir: Option<PathBuf>,
+}
+
+pub(crate) struct WorkerOutput {
+    pub output: Output,
+    pub unconfined: Option<String>,
+}
+
+impl WorkerOutput {
+    pub fn notice(&self) -> String {
+        self.unconfined
+            .as_ref()
+            .map(|reason| format!("unconfined: {reason}\n"))
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub struct Runtime {
+    pub available: bool,
+    pub mechanism: &'static str,
+    pub version: Option<String>,
+    pub reason: Option<String>,
+}
+
+pub fn runtime() -> Runtime {
+    detect().1
+}
+
+fn bwrap_path() -> PathBuf {
+    std::env::var_os("ENTROPY_BWRAP")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/bwrap"))
+}
+
+fn unavailable(version: Option<String>, reason: String) -> Runtime {
+    Runtime {
+        available: false,
+        mechanism: "none",
+        version,
+        reason: Some(reason),
+    }
+}
+
+#[cfg(target_os = "linux")]
+const WRITES: &str = "write-file,remove-dir,remove-file,make-char,make-dir,make-reg,make-sock,make-fifo,make-block,make-sym,refer,truncate,ioctl-dev";
+const RUSTUP_HOME: &str = "/tmp/rustup";
+const CARGO_HOME: &str = "/tmp/cargo";
+
+#[cfg(target_os = "linux")]
+fn landlock(command: &mut Command, paths: &[&Path]) {
+    // Run the Landlock launcher inside the new mount namespace, immediately
+    // before the worker exec. Restricting bwrap itself would prevent it from
+    // making the new mount tree and its device nodes.
+    command
+        .args(["/usr/bin/setpriv", "--no-new-privs", "--landlock-access"])
+        .arg(format!("fs:{WRITES}"));
+    for path in paths {
+        command
+            .arg("--landlock-rule")
+            .arg(format!("path-beneath:{WRITES}:{}", path.display()));
+    }
+    for device in ["/dev/null", "/dev/zero", "/dev/tty"] {
+        command
+            .arg("--landlock-rule")
+            .arg(format!("path-beneath:write-file,ioctl-dev:{device}"));
+    }
+    command.arg("--");
+}
+
+#[cfg(target_os = "linux")]
+fn base_command(bwrap: &Path, host_network: bool) -> Command {
+    let mut command = Command::new(bwrap);
+    command.env_clear().args([
+        "--unshare-all",
+        "--unshare-user",
+        "--disable-userns",
+        "--die-with-parent",
+        "--new-session",
+    ]);
+    if host_network {
+        command.arg("--share-net");
+    }
+    command
+}
+
+#[cfg(target_os = "linux")]
+fn detect() -> (PathBuf, Runtime) {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Option<(PathBuf, Runtime)>>> = OnceLock::new();
+    let path = bwrap_path();
+    let mut cached = CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some((cached_path, status)) = &*cached {
+        if *cached_path == path {
+            return (path, status.clone());
+        }
+    }
+    let result = (|| {
+        if !path.is_absolute() {
+            return unavailable(None, "ENTROPY_BWRAP must be an absolute path".into());
+        }
+        let version = match Command::new(&path).arg("--version").env_clear().output() {
+            Ok(out) if out.status.success() => {
+                Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            }
+            Ok(out) => return unavailable(None, format!("bwrap --version: {}", diagnostic(&out))),
+            Err(err) => return unavailable(None, format!("bwrap unavailable: {err}")),
+        };
+        let probe = || {
+            let mut cmd = base_command(&path, false);
+            for dir in ["/usr", "/bin", "/lib", "/lib64"] {
+                cmd.args(["--ro-bind-try", dir, dir]);
+            }
+            cmd.args(["--dev", "/dev", "--tmpfs", "/tmp", "--"]);
+            cmd
+        };
+        match probe().arg("/usr/bin/true").output() {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                return unavailable(version, format!("bwrap cannot start: {}", diagnostic(&out)))
+            }
+            Err(err) => return unavailable(version, format!("bwrap cannot start: {err}")),
+        }
+        let mut command = probe();
+        landlock(&mut command, &[Path::new("/tmp")]);
+        let landlock_ok = command
+            .arg("/usr/bin/true")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        Runtime {
+            available: true,
+            mechanism: if landlock_ok {
+                "bwrap+landlock"
+            } else {
+                "bwrap"
+            },
+            version,
+            reason: (!landlock_ok).then(|| "Landlock or setpriv is unavailable".to_string()),
+        }
+    })();
+    *cached = Some((path.clone(), result.clone()));
+    (path, result)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect() -> (PathBuf, Runtime) {
+    (
+        bwrap_path(),
+        unavailable(None, "worker sandbox requires Linux".into()),
+    )
+}
+
+fn diagnostic(out: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.trim().is_empty() {
+        out.status.to_string()
+    } else {
+        stderr.trim().chars().take(500).collect()
+    }
+}
+
+/// Do not let a secret mapping replace sandbox control variables or the
+/// dynamic loader environment of the trusted Landlock launcher.
+pub(crate) fn reserved_env(name: &str) -> bool {
+    name.starts_with("LD_")
+        || name.starts_with("ENTROPY_WORKER_VALUE_")
+        || matches!(
+            name,
+            "GLIBC_TUNABLES"
+                | "PATH"
+                | "HOME"
+                | "TMPDIR"
+                | "CARGO_HOME"
+                | "CARGO_TARGET_DIR"
+                | "RUSTUP_HOME"
+                | "RUSTUP_TOOLCHAIN"
+        )
+}
+
+impl Sandbox {
+    pub fn assert_root(&self, root: &Path) -> Result<(), String> {
+        self.mount_paths(root).map(|_| ())
+    }
+
+    fn mount_paths(&self, root: &Path) -> Result<(PathBuf, Vec<PathBuf>), String> {
+        let root = root
+            .canonicalize()
+            .map_err(|err| format!("resolve workspace: {err}"))?;
+        let protected = self
+            .state_dir
+            .clone()
+            .into_iter()
+            .chain(std::env::var_os("ENTROPY_STATE_DIR").map(PathBuf::from))
+            .map(|path| path.canonicalize().unwrap_or(path))
+            .collect::<Vec<_>>();
+        check_mount(&protected, &root)?;
+        Ok((root, protected))
+    }
+
+    fn fallback_reason(&self, reason: String) -> Result<String, String> {
+        if self.settings.sandbox.mode == Mode::Required || self.settings.network_forbidden() {
+            return Err(format!("worker sandbox required: {reason}"));
+        }
+        Ok(reason)
+    }
+
+    fn unconfined_command<S: AsRef<OsStr>>(
+        root: &Path,
+        program: &str,
+        args: &[S],
+        target: &str,
+    ) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.args(args).current_dir(root).env_clear();
+        for key in ["PATH", "HOME", "LANG", "TERM", "CARGO_HOME", "RUSTUP_HOME"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.env("CARGO_TARGET_DIR", root.join(target));
+        cmd
+    }
+
+    pub fn spawn(
+        &self,
+        root: &Path,
+        program: &str,
+        args: &[String],
+        secrets: &[(&str, &str)],
+    ) -> Result<(Child, Option<String>), String> {
+        let (root, protected) = self.mount_paths(root)?;
+        let reason = if self.settings.sandbox.mode == Mode::Off {
+            "project sandbox.mode is off".into()
+        } else {
+            let (bwrap, status) = detect();
+            #[cfg(target_os = "linux")]
+            if status.available {
+                let invocation = self.command(
+                    &bwrap,
+                    &status,
+                    &root,
+                    program,
+                    args,
+                    secrets,
+                    None,
+                    "target",
+                    &|path| check_mount(&protected, path),
+                )?;
+                return invocation.spawn().map(|child| (child, None));
+            }
+            status.reason.unwrap_or_else(|| "bwrap unavailable".into())
+        };
+        let reason = self.fallback_reason(reason)?;
+        let child = Self::unconfined_command(&root, program, args, "target")
+            .envs(secrets.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| format!("unconfined: {reason}; run {program}: {err}"))?;
+        Ok((child, Some(reason)))
+    }
+
+    pub fn output<I, S>(&self, root: &Path, program: &str, args: I) -> Result<WorkerOutput, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let args = args
+            .into_iter()
+            .map(|arg| arg.as_ref().to_owned())
+            .collect::<Vec<_>>();
+        self.run(root, program, &args, &[], None, "target")
+    }
+
+    pub fn run<S: AsRef<OsStr>>(
+        &self,
+        root: &Path,
+        program: &str,
+        args: &[S],
+        secrets: &[(&str, &str)],
+        writable_files: Option<&[PathBuf]>,
+        target: &str,
+    ) -> Result<WorkerOutput, String> {
+        let (root, protected) = self.mount_paths(root)?;
+        let check_mount = |path: &Path| check_mount(&protected, path);
+
+        let mode = self.settings.sandbox.mode;
+        let reason = if mode == Mode::Off {
+            "project sandbox.mode is off".to_string()
+        } else {
+            let (bwrap, status) = detect();
+            #[cfg(target_os = "linux")]
+            if status.available {
+                let invocation = self.command(
+                    &bwrap,
+                    &status,
+                    &root,
+                    program,
+                    args,
+                    secrets,
+                    writable_files,
+                    target,
+                    &check_mount,
+                )?;
+                match invocation.output() {
+                    Ok(output) => {
+                        return Ok(WorkerOutput {
+                            output,
+                            unconfined: None,
+                        })
+                    }
+                    Err(error) => error,
+                }
+            } else {
+                status.reason.unwrap_or_else(|| "bwrap unavailable".into())
+            }
+            #[cfg(not(target_os = "linux"))]
+            status.reason.unwrap_or_else(|| "bwrap unavailable".into())
+        };
+        let reason = self.fallback_reason(reason)?;
+        // An explicit opt-out cannot promise filesystem or network isolation.
+        // Do not pass ambient controller credentials even in this mode.
+        let output = Self::unconfined_command(&root, program, args, target)
+            .envs(secrets.iter().copied())
+            .output()
+            .map_err(|err| format!("unconfined: {reason}; run {program}: {err}"))?;
+        Ok(WorkerOutput {
+            output,
+            unconfined: Some(reason),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn command<S: AsRef<OsStr>>(
+        &self,
+        bwrap: &Path,
+        status: &Runtime,
+        root: &Path,
+        program: &str,
+        args: &[S],
+        secrets: &[(&str, &str)],
+        writable_files: Option<&[PathBuf]>,
+        target: &str,
+        check_mount: &impl Fn(&Path) -> Result<(), String>,
+    ) -> Result<Invocation, String> {
+        use std::io::{Seek, Write};
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let network =
+            !self.settings.network_forbidden() && self.settings.sandbox.network == Network::Host;
+        let mut command = base_command(bwrap, network);
+        command.args([
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--remount-ro",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--dir",
+            "/tmp/home",
+            "--dir",
+            CARGO_HOME,
+            "--dir",
+            RUSTUP_HOME,
+        ]);
+        let mut bind_ro = |source: &Path, dest: &Path| -> Result<(), String> {
+            match source.canonicalize() {
+                Ok(source) => {
+                    check_mount(&source)?;
+                    command.arg("--ro-bind").arg(source).arg(dest);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(format!("inspect mount {}: {err}", source.display())),
+            }
+            Ok(())
+        };
+        for path in [
+            "/usr",
+            "/bin",
+            "/lib",
+            "/lib64",
+            "/etc/ld.so.cache",
+            "/etc/hosts",
+            "/etc/nsswitch.conf",
+            "/etc/passwd",
+            "/etc/group",
+            "/etc/ssl/certs",
+            "/etc/ca-certificates/extracted",
+            "/etc/pki/tls/certs",
+        ] {
+            bind_ro(Path::new(path), Path::new(path))?;
+        }
+        if network {
+            bind_ro(Path::new("/etc/resolv.conf"), Path::new("/etc/resolv.conf"))?;
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let cargo = std::env::var_os("CARGO_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|home| home.join(".cargo")));
+        let rustup = std::env::var_os("RUSTUP_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|home| home.join(".rustup")));
+        if let Some(cargo) = &cargo {
+            // Do not mount Cargo config or credentials.
+            for sub in ["bin", "registry", "git"] {
+                bind_ro(&cargo.join(sub), &Path::new(CARGO_HOME).join(sub))?;
+            }
+        }
+        if let Some(rustup) = &rustup {
+            for sub in ["toolchains", "settings.toml"] {
+                bind_ro(&rustup.join(sub), &Path::new(RUSTUP_HOME).join(sub))?;
+            }
+        }
+        let mut path = vec![Path::new(CARGO_HOME).join("bin")];
+        if let Some(host_path) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&host_path) {
+                if dir.starts_with("/usr") || dir == Path::new("/bin") {
+                    path.push(dir);
+                } else if dir.file_name() == Some(OsStr::new("bin"))
+                    && (dir.join("node").is_file() || dir.join("npm").is_file())
+                {
+                    // A version-manager Node install has bin/ and lib/node_modules
+                    // under one prefix. Do not expose arbitrary PATH directories.
+                    if let Some(prefix) = dir.parent().filter(|p| {
+                        p.is_absolute() && p.file_name().is_some() && home.as_deref() != Some(*p)
+                    }) {
+                        bind_ro(&prefix.join("bin"), &dir)?;
+                        let modules = prefix.join("lib/node_modules");
+                        bind_ro(&modules, &modules)?;
+                        path.push(dir);
+                    }
+                }
+            }
+        }
+        path.extend([PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
+        let cargo_bin = cargo.as_ref().map(|cargo| cargo.join("bin"));
+        let program_path = Path::new(program);
+        let program = cargo_bin
+            .as_ref()
+            .and_then(|bin| program_path.strip_prefix(bin).ok())
+            .map(|suffix| Path::new(CARGO_HOME).join("bin").join(suffix))
+            .unwrap_or_else(|| program_path.to_owned());
+        command
+            .arg(if writable_files.is_none() {
+                "--bind"
+            } else {
+                "--ro-bind"
+            })
+            .arg(root)
+            .arg(root);
+        // Git metadata is controller-owned; worker commands may not plant a
+        // future hook or change repository configuration.
+        let git = root.join(".git");
+        if git
+            .symlink_metadata()
+            .is_ok_and(|meta| !meta.file_type().is_symlink())
+        {
+            command.arg("--ro-bind").arg(&git).arg(&git);
+            if let Some((common, metadata)) = linked_git_metadata(root, &git) {
+                check_mount(&common)?;
+                if !metadata.starts_with(&common) {
+                    return Err("worktree Git metadata is outside the common Git directory".into());
+                }
+                command.arg("--ro-bind").arg(&common).arg(&common);
+            }
+        }
+        for file in writable_files.into_iter().flatten() {
+            command.arg("--bind").arg(file).arg(file);
+        }
+        command
+            .args([
+                "--remount-ro",
+                "/",
+                "--setenv",
+                "HOME",
+                "/tmp/home",
+                "--setenv",
+                "TMPDIR",
+                "/tmp",
+                "--setenv",
+                "CARGO_HOME",
+                CARGO_HOME,
+                "--setenv",
+                "RUSTUP_HOME",
+                RUSTUP_HOME,
+                "--setenv",
+                "GIT_OPTIONAL_LOCKS",
+                "0",
+                "--setenv",
+                "GIT_CONFIG_NOSYSTEM",
+                "1",
+            ])
+            .arg("--setenv")
+            .arg("PATH")
+            .arg(std::env::join_paths(path).map_err(|err| err.to_string())?)
+            .arg("--setenv")
+            .arg("CARGO_TARGET_DIR")
+            .arg(root.join(target));
+        for name in ["LANG", "TERM"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.arg("--setenv").arg(name).arg(value);
+            }
+        }
+        command.arg("--chdir").arg(root);
+        let mut secret_fd = None;
+        if !secrets.is_empty() {
+            // A private, anonymous file supplies bwrap arguments without
+            // putting the secret values in any process's argv.
+            let fd =
+                unsafe { libc::memfd_create(c"entropy-worker-env".as_ptr(), libc::MFD_CLOEXEC) };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+            for (index, (name, value)) in secrets.iter().enumerate() {
+                if reserved_env(name) || name.contains('\0') || value.contains('\0') {
+                    return Err("invalid or reserved sandbox environment name/value".into());
+                }
+                write!(file, "--setenv\0ENTROPY_WORKER_VALUE_{index}\0{value}\0")
+                    .map_err(|err| err.to_string())?;
+            }
+            file.rewind().map_err(|err| err.to_string())?;
+            command.arg("--args").arg(file.as_raw_fd().to_string());
+            secret_fd = Some(file);
+        }
+        let (status_read, status_write) = std::os::unix::net::UnixStream::pair()
+            .map_err(|err| format!("create sandbox status channel: {err}"))?;
+        command
+            .arg("--json-status-fd")
+            .arg(status_write.as_raw_fd().to_string());
+        command.arg("--");
+        if status.mechanism == "bwrap+landlock" {
+            // For the legacy file-only layout, the read-only worktree mount
+            // and writable file mounts enforce the narrower write boundary.
+            landlock(&mut command, &[root, Path::new("/tmp")]);
+        }
+        if !secrets.is_empty() {
+            // Export named secrets only after the trusted launcher has run;
+            // no caller-selected variable affects dynamic linking or startup
+            // of that launcher or of this non-interactive shell.
+            command.args([
+                "/bin/bash", "--noprofile", "--norc", "-c",
+                "while [ \"$1\" != -- ]; do export \"$1=${!2}\"; unset \"$2\"; shift 2; done; shift; exec \"$@\"",
+                "entropy-worker-secrets",
+            ]);
+            for (index, (name, _)) in secrets.iter().enumerate() {
+                command
+                    .arg(name)
+                    .arg(format!("ENTROPY_WORKER_VALUE_{index}"));
+            }
+            command.arg("--");
+        }
+        command.arg(program).args(args);
+        Ok(Invocation {
+            command,
+            status_read,
+            status_write,
+            secret_fd,
+        })
+    }
+}
+
+fn check_mount(protected: &[PathBuf], path: &Path) -> Result<(), String> {
+    if protected
+        .iter()
+        .any(|state| state.starts_with(path) || path.starts_with(state))
+    {
+        Err(format!(
+            "sandbox mount overlaps controller state: {}",
+            path.display()
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linked_git_metadata(root: &Path, git: &Path) -> Option<(PathBuf, PathBuf)> {
+    if !git.is_file() || git.metadata().ok()?.len() > 4096 {
+        return None;
+    }
+    let entry = std::fs::read_to_string(git).ok()?;
+    let metadata = root
+        .join(entry.trim().strip_prefix("gitdir: ")?)
+        .canonicalize()
+        .ok()?;
+    let common_file = metadata.join("commondir");
+    if common_file.metadata().ok()?.len() > 4096 {
+        return None;
+    }
+    let relative = std::fs::read_to_string(common_file).ok()?;
+    let common = metadata.join(relative.trim()).canonicalize().ok()?;
+    // Only mount the standard Git worktrees layout, not arbitrary gitdir
+    // references from a model-controlled or enrolled .git file.
+    if common.file_name() != Some(OsStr::new(".git"))
+        || metadata.parent()? != common.join("worktrees")
+        || !common.join("objects").is_dir()
+    {
+        return None;
+    }
+    Some((common, metadata))
+}
+
+#[cfg(target_os = "linux")]
+struct Invocation {
+    command: Command,
+    status_read: std::os::unix::net::UnixStream,
+    status_write: std::os::unix::net::UnixStream,
+    secret_fd: Option<std::fs::File>,
+}
+
+#[cfg(target_os = "linux")]
+impl Invocation {
+    fn prepare(&mut self) {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        let status_fd = self.status_write.as_raw_fd();
+        let secret_fd = self.secret_fd.as_ref().map(AsRawFd::as_raw_fd);
+        // Only bwrap inherits these process setup descriptors. It consumes
+        // --args and closes its status descriptor before the command exec.
+        unsafe {
+            self.command.pre_exec(move || {
+                for fd in [Some(status_fd), secret_fd].into_iter().flatten() {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+
+    fn spawn(mut self) -> Result<Child, String> {
+        use std::io::{BufRead, BufReader};
+        self.prepare();
+        let mut child = self
+            .command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| format!("cannot start bwrap: {err}"))?;
+        drop(self.status_write);
+        let mut status = String::new();
+        let _ = self
+            .status_read
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        if BufReader::new(self.status_read)
+            .read_line(&mut status)
+            .is_ok()
+            && status.contains("\"child-pid\"")
+        {
+            return Ok(child);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        Err("bwrap could not start the language server".into())
+    }
+
+    fn output(mut self) -> Result<Output, String> {
+        use std::io::Read;
+        self.prepare();
+        let out = self
+            .command
+            .output()
+            .map_err(|err| format!("cannot start bwrap: {err}"))?;
+        let _ = self.status_write.shutdown(std::net::Shutdown::Write);
+        let mut data = String::new();
+        // Never retry user code based on its exit code or stderr. bwrap
+        // reports a child PID on the private channel once setup succeeds.
+        if self.status_read.read_to_string(&mut data).is_err()
+            || data.lines().any(|line| line.contains("\"child-pid\""))
+            || out.status.success()
+        {
+            return Ok(out);
+        }
+        Err(format!("bwrap cannot start: {}", diagnostic(&out)))
+    }
+}

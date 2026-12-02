@@ -33,6 +33,7 @@ impl Api {
         let parts: Vec<&str> = route.trim_matches('/').split('/').collect();
         match (method, parts.as_slice()) {
             ("GET", ["api", "health"]) => ok(json!({"status": "ok"})),
+            ("GET", ["api", "sandbox"]) => ok(json!(crate::sandbox::runtime())),
             ("POST", ["api", "projects"]) => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(v) => v,
@@ -1960,31 +1961,33 @@ impl Api {
                     .collect();
                 ok(json!({"cards": cards, "decisions": decisions}))
             }
-            ("GET" | "PATCH", ["api", "projects", project_id, "settings"]) => {
-                if method == "PATCH" {
-                    let instructions: Vec<String> = match serde_json::from_str::<Value>(body)
-                        .and_then(|payload| serde_json::from_value(payload["instructions"].clone()))
+            (method @ ("GET" | "PUT" | "PATCH"), ["api", "projects", project_id, "settings"]) => {
+                let board = &self.controller.board;
+                let configuration = if method == "GET" {
+                    board.project_configuration(project_id)
+                } else {
+                    let payload = match serde_json::from_str::<serde_json::Map<String, Value>>(body)
                     {
-                        Ok(paths) => paths,
-                        Err(_) => return bad("instructions must be an array of strings"),
+                        Ok(payload) => payload,
+                        Err(err) => return bad(&err.to_string()),
                     };
-                    if let Err(error) = self
-                        .controller
-                        .board
-                        .set_project_instructions(project_id, &instructions)
-                    {
-                        return bad(&error.to_string());
-                    }
-                }
-                match self.controller.board.project(project_id) {
-                    Ok(project) => ok(json!({
-                        "project_id": project_id,
-                        "policy": "draft_pr_mr",
-                        "enforced_by": "controller",
-                        "instructions": project.instructions
-                    })),
-                    Err(error) => bad(&error.to_string()),
-                }
+                    board.update_project_configuration(project_id, |instructions, settings| {
+                        apply_project_settings(instructions, settings, payload, method == "PATCH")
+                    })
+                };
+                let (instructions, settings) = match configuration {
+                    Ok(configuration) => configuration,
+                    Err(error) => return bad(&error.to_string()),
+                };
+                ok(json!({
+                    "project_id": project_id,
+                    "policy": "draft_pr_mr",
+                    "enforced_by": "controller",
+                    "instructions": instructions,
+                    "offline": settings.offline,
+                    "local_only": settings.local_only,
+                    "sandbox": settings.sandbox,
+                }))
             }
             ("GET", ["api", "cards", card_id, "workspace"]) => ok(json!({
                 "card_id": card_id,
@@ -3061,6 +3064,9 @@ impl Api {
             std::thread::sleep(std::time::Duration::from_secs(60));
         });
         let server = tiny_http::Server::http(addr).map_err(|e| e.to_string())?;
+        if let Some(address) = server.server_addr().to_ip() {
+            self.controller.browser.set_controller_address(address);
+        }
         for request in server.incoming_requests() {
             let api = Arc::clone(self);
             std::thread::spawn(move || api.respond(request));
@@ -3294,6 +3300,38 @@ fn http_header(name: &str, value: &str) -> Header {
 
 fn parse_json(text: &str) -> Value {
     serde_json::from_str(text).unwrap_or(Value::Null)
+}
+
+fn apply_project_settings(
+    instructions: &mut Vec<String>,
+    settings: &mut crate::sandbox::ProjectSettings,
+    mut payload: serde_json::Map<String, Value>,
+    partial: bool,
+) -> Result<(), crate::board::BoardError> {
+    use crate::board::BoardError;
+    if let Some(value) = payload.remove("instructions") {
+        *instructions = serde_json::from_value(value)
+            .map_err(|_| BoardError::Io("instructions must be an array of strings".into()))?;
+    }
+    let worker = if partial {
+        let Value::Object(mut current) = json!(settings) else {
+            unreachable!("project settings serialize to an object");
+        };
+        if let Some(Value::Object(fields)) = payload.get_mut("sandbox") {
+            let mut sandbox = current.remove("sandbox").expect("sandbox settings");
+            sandbox
+                .as_object_mut()
+                .expect("sandbox settings object")
+                .append(fields);
+            payload.insert("sandbox".into(), sandbox);
+        }
+        current.extend(payload);
+        Value::Object(current)
+    } else {
+        Value::Object(payload)
+    };
+    *settings = serde_json::from_value(worker).map_err(|err| BoardError::Io(err.to_string()))?;
+    Ok(())
 }
 
 /// Least role a request needs when sign-in is on. Reads are for viewers;

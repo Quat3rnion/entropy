@@ -53,7 +53,8 @@ fn web_lookup_uses_a_capable_provider_and_reports_when_none_exists() {
 #[test]
 fn web_lookup_runs_a_grounded_search_when_a_gemini_provider_is_capable() {
     let server = Server::http("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", server.server_addr());
+    let address = server.server_addr().to_string();
+    let base = format!("http://{address}");
     std::thread::spawn(move || {
         while let Ok(request) = server.recv() {
             let reply = json!({
@@ -90,6 +91,11 @@ fn web_lookup_runs_a_grounded_search_when_a_gemini_provider_is_capable() {
 
     let root = PathBuf::from("/arboretum/entropy-lookup-run");
     std::fs::create_dir_all(&root).unwrap();
+    let board = Arc::new(harness::board::Board::open_in_memory().unwrap());
+    let project = board.create_project("web lookup").unwrap().id;
+    let mut settings = board.project_settings(&project).unwrap();
+    settings.sandbox.browser_allowlist = vec![address];
+    board.set_project_settings(&project, &settings).unwrap();
     let ctx = ToolContext {
         root: root.clone(),
         workspace: Arc::new(harness::workspace::Workspace::new(root.clone())),
@@ -97,9 +103,10 @@ fn web_lookup_runs_a_grounded_search_when_a_gemini_provider_is_capable() {
         owner: "A".to_string(),
         services: ToolServices {
             providers: Some(&store),
+            project: Some(project),
             ..ToolServices::default()
         },
-        board: None,
+        board: Some(board),
         journal: None,
     };
     let result = ToolRegistry::builtins()

@@ -1032,7 +1032,12 @@ impl AgentLoop {
                                         &attempt_id,
                                         &agent_name,
                                         "tool.completed",
-                                        &call.name,
+                                        step.result
+                                            .output
+                                            .lines()
+                                            .next()
+                                            .filter(|line| line.starts_with("unconfined: "))
+                                            .unwrap_or(&call.name),
                                         None,
                                     );
                                     steps.push(step);
@@ -1381,7 +1386,14 @@ impl AgentLoop {
                                     &attempt_id,
                                     &agent_name,
                                     "tool.result",
-                                    &format!("{} bytes", result.output.len()),
+                                    result
+                                        .output
+                                        .lines()
+                                        .next()
+                                        .filter(|line| line.starts_with("unconfined: "))
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| format!("{} bytes", result.output.len()))
+                                        .as_str(),
                                     result.revision.clone(),
                                 );
                                 steps.push(Step {

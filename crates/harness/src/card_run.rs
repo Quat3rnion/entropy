@@ -94,6 +94,7 @@ fn tool_context<'a>(
             agent: Some("controller".to_string()),
             project: Some(card.project_id.clone()),
             attachment_scope: None,
+            state_dir: Some(controller.dir.clone()),
         },
         board: Some(controller.board.clone()),
         journal: Some(Arc::new(crate::journal::Journal::open_in_memory().unwrap())),
@@ -364,7 +365,14 @@ pub fn run_card(
         .ok_or("reserved card has no worker run")?;
     let mut ctx = tool_context(controller, &card, directory.clone());
     let mut policy = policy_for(controller, &card, run);
-    policy.offline |= run.offline;
+    let mut settings = controller
+        .board
+        .project_settings(&card.project_id)
+        .map_err(|err| err.to_string())?;
+    policy.offline |= run.offline || settings.offline;
+    policy.local_only |= settings.local_only;
+    settings.offline |= policy.offline;
+    settings.local_only |= policy.local_only;
     // Without an injected router the run uses the configured provider, the
     // same model chat uses, and holds a concurrency permit for its duration.
     let mut _permit = None;
@@ -372,7 +380,7 @@ pub fn run_card(
     let loop_ = match &run.router_builder {
         Some(builder) => AgentLoop::new(builder(), ToolRegistry::builtins()),
         None => match controller.agent_provider(&card.project_id, &card.id, &agent_name) {
-            Some(provider) if !run.offline => {
+            Some(provider) if !policy.offline => {
                 match controller.gate.try_acquire(&provider.id) {
                     Ok(permit) => _permit = Some(permit),
                     Err(busy) => {
@@ -566,8 +574,26 @@ pub fn run_card(
     };
     // Verify the deltas in clean checkouts.
     let repo = crate::fixture::DisposableRepo::wrap(directory.clone());
-    let verification =
-        crate::verifier::verify_with_evidence(&repo, &card.id, &deltas, "cargo test --quiet");
+    let sandbox = crate::sandbox::Sandbox {
+        settings,
+        state_dir: Some(controller.dir.clone()),
+    };
+    let verification = crate::verifier::verify_with_evidence(
+        &repo,
+        &card.id,
+        &deltas,
+        "cargo test --quiet",
+        &sandbox,
+    );
+    if let Ok((verification, _)) = &verification {
+        for notice in verification
+            .sandbox_notices
+            .iter()
+            .filter(|note| note.starts_with("unconfined: "))
+        {
+            let _ = controller.board.record_sandbox_event(&card.id, notice);
+        }
+    }
     let outcome_name = |outcome: Option<&crate::verifier::CheckOutcome>| match outcome {
         Some(crate::verifier::CheckOutcome::Passed) => "passed",
         Some(crate::verifier::CheckOutcome::Failed) => "failed",
@@ -577,6 +603,7 @@ pub fn run_card(
         "regression": outcome_name(verification.as_ref().ok().map(|(v, _)| &v.candidate)),
         "base": outcome_name(verification.as_ref().ok().map(|(v, _)| &v.base)),
         "candidate_revision": verification.as_ref().ok().map(|(v, _)| v.candidate_revision.clone()).unwrap_or_default(),
+        "sandbox_notices": verification.as_ref().ok().map(|(v, _)| &v.sandbox_notices),
     });
 
     let steps_summary: Vec<Value> = steps
