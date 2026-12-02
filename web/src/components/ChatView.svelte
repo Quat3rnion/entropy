@@ -18,6 +18,8 @@
   import InteractionCard from './InteractionCard.svelte';
   import ZenToggle from './ZenToggle.svelte';
   import ZenWork from './ZenWork.svelte';
+  import ChatDensityToggle from './ChatDensityToggle.svelte';
+  import LineHead from './LineHead.svelte';
   import CheckpointRestore from './CheckpointRestore.svelte';
   import {turnCheckpoints} from '../lib/checkpoints.js';
   import {zenParts, workStats, callStats} from '../lib/zen.js';
@@ -284,6 +286,8 @@
   // Raw data is opt-in (M7.28): approval arguments and action JSON show only after Raw.
   let rawOn = $state({});
   const cardTitle = id => cards().find(c => c.id === id)?.title ?? '';
+  // M7.37: Compact chat density draws each message head as one `HH:MM nick>` line (LineHead); Comfy keeps the M7.26 blocks unchanged.
+  const dense = $derived(ui.chatDensity === 'compact');
   const tone = t => (t === 'bad' ? 'bad' : t === 'warn' ? 'warn' : t === 'ok' ? 'ok' : t === 'unknown' ? 'unknown' : 'info');
 </script>
 
@@ -380,12 +384,12 @@
           <InfoNote topic="recorded sessions">A recorded session keeps the transcript on the controller and allows file uploads. Without one, messages are kept only in this browser tab.</InfoNote></div>
       </ChatPop>
       {#if runState || eff}<span class="badge" data-tone={runState ? runState.tone : sel && liveSession(sel) ? 'ok' : 'info'} data-context="session" data-run-state={runState?.k}><span class="shape" aria-hidden="true"></span>{runState ? runState.label : sid ? `session ${sel?.status ?? 'selected'}` : 'recorded'}</span>{/if}
-      <ZenToggle />
+      <span class="c-modes"><ChatDensityToggle /><ZenToggle /></span>
     </header>
 
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <div class="chat-wrap">
-    <ol class="chat" bind:this={listEl} aria-label="Conversation" tabindex="0" onscroll={onListScroll}>
+    <ol class="chat" bind:this={listEl} aria-label="Conversation" tabindex="0" onscroll={onListScroll} data-chat-density={dense ? 'compact' : undefined}>
       {#if rewindError}<li class="chat-note"><p class="note bad" role="alert">{rewindError}</p></li>{/if}
       {#if rewindNote}<li class="chat-note"><p class="note" role="status">{rewindNote}</p></li>{/if}
       {#if sid && checkpointError}<li class="chat-note"><p class="hint" role="status">Could not load checkpoints: {checkpointError}</p></li>{/if}
@@ -400,7 +404,8 @@
             <div class="note slim cluster" data-reverted-bar>Reverted{#if canRestore && m.redoable}<button type="button" class="btn ghost small" disabled={sending || streaming} onclick={() => rewind('redo')}>Redo</button>{/if}</div>
           {/if}
           <div class="msg" data-role={m.role} data-source="transcript">
-            <div class="m-head"><span class="m-role" title={ui.zen && m.at ? clock(m.at) : undefined}>{m.role}</span>{#if m.at}{#if ui.zen}<time class="sr" datetime={m.at}>{clock(m.at)}</time>{:else}<time class="faint xs" datetime={m.at} title={clock(m.at)}>{relTime(m.at, ui.now)}</time>{/if}{/if}{#if m.echo}<span class="badge plain" data-echo title="The controller repeated the message: no model reply was generated">echo</span>{/if}</div>
+            {#if dense}<LineHead role={m.role} at={m.at} zen={ui.zen} extra={m.echo ? 'echo: the controller repeated the message, no model reply was generated' : ''} />{:else}
+            <div class="m-head"><span class="m-role" title={ui.zen && m.at ? clock(m.at) : undefined}>{m.role}</span>{#if m.at}{#if ui.zen}<time class="sr" datetime={m.at}>{clock(m.at)}</time>{:else}<time class="faint xs" datetime={m.at} title={clock(m.at)}>{relTime(m.at, ui.now)}</time>{/if}{/if}{#if m.echo}<span class="badge plain" data-echo title="The controller repeated the message: no model reply was generated">echo</span>{/if}</div>{/if}
             <div class="m-body">{#if ui.zen && m.tools.length}<ZenWork stats={callStats(m.tools)} images={callImages(m.tools)}>{#each m.tools as c, k (k)}{@render histCall(c)}{/each}</ZenWork>{:else}{#each m.tools as c, k (k)}{@render histCall(c)}{/each}{/if}{#if m.role === 'user'}{#if m.text}<p class="pre-wrap">{redactText(m.text)}</p>{/if}{#if m.attachments?.length}<AttachmentList ids={m.attachments} />{/if}{:else if m.ref}{#if m.reverted}<p class="hint">Interaction from a reverted turn.</p>{:else}<InteractionCard id={m.ref.id} />{/if}{:else if m.role === 'assistant'}<AnswerText text={m.text} label="assistant message" onaction={blockAction} disabled={m.reverted} />{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>
           </div>
           {#if (m.role === 'assistant' || m.role === 'tool') && !m.reverted}{@render restoreButton(m.turn)}{/if}
@@ -409,27 +414,31 @@
       {#each turns as t, ti (t.id)}
         <li class="turn" id="turn-{uid}-{t.id}" tabindex="-1" aria-label="Turn {ti + 1}">
           <div class="msg" data-role="user" data-source="turn">
-            <div class="m-head"><span class="m-role" title={ui.zen ? `${clock(t.at)} · turn ${ti + 1}` : undefined}>user</span>{#if ui.zen}<time class="sr" datetime={t.at}>{clock(t.at)}</time>{:else}<time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time><span class="faint xs mono">#{ti + 1}</span>{/if}</div>
+            {#if dense}<LineHead role="user" at={t.at} zen={ui.zen} extra="turn {ti + 1}" />{:else}
+            <div class="m-head"><span class="m-role" title={ui.zen ? `${clock(t.at)} · turn ${ti + 1}` : undefined}>user</span>{#if ui.zen}<time class="sr" datetime={t.at}>{clock(t.at)}</time>{:else}<time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time><span class="faint xs mono">#{ti + 1}</span>{/if}</div>{/if}
             <div class="m-body">{#if t.input}<p class="pre-wrap">{redactText(t.input)}</p>{/if}{#if t.attachments?.length}<AttachmentList records={t.attachments} />{/if}</div>
           </div>
           {#if t.error}
             <div class="msg" data-role="system" data-source="turn">
-              <div class="m-head"><span class="m-role">system</span></div>
+              {#if dense}<LineHead role="system" at={t.at} zen={ui.zen} />{:else}
+              <div class="m-head"><span class="m-role">system</span></div>{/if}
               <div class="m-body"><p class="note bad" role="alert" data-chat-error>The controller refused this message: {t.error}</p></div>
             </div>
           {:else}
             {#if t.modelError && !t.parts?.length && (isBusy(t.text) || isBusy(t.modelError))}
               <div class="msg" data-role="system" data-source="turn" data-model-failed data-model-busy>
+                {#if dense}<LineHead role="system" at={t.at} zen={ui.zen} extra="model busy" />{:else}
                 <div class="m-head"><span class="m-role">system</span><span class="badge" data-tone="warn" data-model-state="busy"><span class="shape" aria-hidden="true"></span>busy</span>
-                  {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>
+                  {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>{/if}
                 <div class="m-body"><p class="note warn" role="alert" data-chat-model-error data-chat-busy><b>Model busy.</b> {redactText(t.modelError)}</p>
                   <p class="hint xs">The provider is at its concurrency cap, so the controller did not start this request. Send the message again when a request finishes, choose another model with the model button under the message box, or change the cap in Control Center, Providers.</p>
                   <div class="cluster" data-model-help><button class="btn small" onclick={() => goTo('settings:providers')}>Open Control Center, Providers</button></div></div>
               </div>
             {:else if t.modelError && !t.parts?.length}
               <div class="msg" data-role="system" data-source="turn" data-model-failed>
+                {#if dense}<LineHead role="system" at={t.at} zen={ui.zen} extra="no reply" />{:else}
                 <div class="m-head"><span class="m-role">system</span><span class="badge" data-tone="bad" data-model-state="error"><span class="shape" aria-hidden="true"></span>no reply</span>
-                  {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>
+                  {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>{/if}
                 <div class="m-body"><p class="note bad" role="alert" data-chat-model-error><b>No model answered.</b> {redactText(t.modelError)}</p>
                   <p class="hint xs">The controller made no reply, so none is shown. Choose another model or route with the model button under the message box, or check Providers and Model routes in Control Center.</p>
                   <div class="cluster" data-model-help>{#if ready.known && modelStep(ready) && !modelStep(ready).done}<button class="btn small primary" onclick={() => goTo('settings:providers')}>Add a model provider</button>{:else}<button class="btn small" onclick={() => goTo('settings:agents')}>Open Control Center, Agents</button>{/if}
@@ -439,12 +448,13 @@
             {:else if t.parts?.length || t.streaming || t.stopped || t.streamError || t.text.trim()}
               {@const mi = modelInfo(t)}
               <div class="msg" data-role="assistant" data-source="turn" data-streaming={t.streaming ? 'true' : undefined} data-stopped={t.stopped ? 'true' : undefined} aria-busy={t.streaming}>
+                {#if dense}<LineHead role="assistant" at={t.at} zen={ui.zen} extra={mi.state === 'echo' ? 'echo' : mi.text} />{:else}
                 <div class="m-head"><span class="m-role" title={ui.zen ? [clock(t.at), mi.state === 'echo' ? '' : mi.text].filter(Boolean).join(' · ') : undefined}>assistant</span>{#if ui.zen}<time class="sr" datetime={t.at}>{clock(t.at)}</time>{:else}<time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time>{/if}
                   {#if t.streaming}<span class="badge" data-tone="info" data-stream-state="streaming"><span class="shape" aria-hidden="true"></span>streaming</span>
                   {:else if t.stopped && !t.done}<span class="badge" data-tone="warn" data-stream-state="stopped"><span class="shape" aria-hidden="true"></span>stopped</span>
                   {:else if mi.state === 'echo'}<span class="badge plain" data-echo data-model-state="echo" title={mi.text}>echo</span>
                   {:else if (!t.streamError || t.done) && !ui.zen}<span class="badge wrap m-model" data-tone={mi.state === 'model' ? 'ok' : 'unknown'} data-model-state={mi.state} data-model title={mi.text}><span class="shape" aria-hidden="true"></span>{mi.state === 'model' ? 'model ' : mi.state === 'unknown' ? 'model ' : ''}{mi.label}</span>{/if}
-                  {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>
+                  {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>{/if}
                 {#if !t.streaming}{@render restoreButton(t.messageIndex)}{/if}
                 <div class="m-body">
                   {#if ui.zen}
@@ -466,6 +476,11 @@
                   {#if t.streamError}<p class="note bad" role="alert" data-stream-error>{t.streamError}</p>{/if}
                   {#if t.stopped && t.stopVia === 'controller'}<p class="hint xs" data-stopped-note data-stop-via="controller">Stopped by you. The controller stopped the run and its subagents; what arrived is kept.</p>
                   {:else if t.stopped}<p class="hint xs" data-stopped-note>Stopped by you. What arrived is kept{t.done ? '' : '; the controller may still finish the run, but this page no longer listens'}.</p>{/if}
+                  {#if dense && (t.streaming || (t.stopped && !t.done) || mi.state === 'echo' || t.commands?.length || t.skills?.length)}<div class="cl-tags" data-line-tags>
+                    {#if t.streaming}<span class="badge" data-tone="info" data-stream-state="streaming"><span class="shape" aria-hidden="true"></span>streaming</span>
+                    {:else if t.stopped && !t.done}<span class="badge" data-tone="warn" data-stream-state="stopped"><span class="shape" aria-hidden="true"></span>stopped</span>
+                    {:else if mi.state === 'echo'}<span class="badge plain" data-echo data-model-state="echo" title={mi.text}>echo</span>{/if}
+                    {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>{/if}
                   {#if t.recordingStarted}<p class="note info slim" role="status" data-recording-started>Recording started with this message. A subagent needs a recorded session, so the controller made one; earlier messages of this tab are not in it.</p>{/if}
                 </div>
               </div>
@@ -474,10 +489,11 @@
             {#each t.tools as tool, k (k)}
               {@const legacy = tool.ok === null && /bytes of output$/.test(tool.output)}
               <div class="msg" data-role="tool" data-source="turn" data-tool={tool.name} data-ok={String(tool.ok)}>
+                {#if dense}<LineHead role="tool" at={t.at} zen={ui.zen} extra="{tool.ok === true ? 'succeeded' : tool.ok === false ? 'failed' : 'ran'}{tool.truncated ? ', truncated by the controller' : ''}" />{:else}
                 <div class="m-head"><span class="m-role">tool</span>
                   <span class="badge" data-tone="warn"><span class="shape" aria-hidden="true"></span>@{tool.name}</span>
                   <span class="badge" data-tone={tool.ok === true ? 'ok' : tool.ok === false ? 'bad' : 'info'} data-tool-status><span class="shape" aria-hidden="true"></span>{tool.ok === true ? 'succeeded' : tool.ok === false ? 'failed' : 'ran'}</span>
-                  {#if tool.truncated}<span class="badge" data-tone="warn" data-truncated>truncated by the controller</span>{/if}</div>
+                  {#if tool.truncated}<span class="badge" data-tone="warn" data-truncated>truncated by the controller</span>{/if}</div>{/if}
                 <div class="m-body" data-tool-output>
                   <ToolCallRow call={{name: tool.name, args: tool.args, output: tool.output, truncated: tool.truncated}} phase={tool.ok === false ? 'error' : 'done'} truncLimit="1200" {cardTitle} />
                   {#if legacy}<p class="hint xs">This controller reports only a byte count, not the tool's own output.</p>{/if}
@@ -489,7 +505,8 @@
             {:else}{@render turnTools()}{/if}
             {#if visibleActions(t.actions).length}
               <div class="msg actions" data-role="system" data-source="turn">
-                <div class="m-head"><span class="m-role">actions</span><span class="faint xs">applied by the controller</span></div>
+                {#if dense}<LineHead role="actions" at={t.at} zen={ui.zen} extra="applied by the controller" />{:else}
+                <div class="m-head"><span class="m-role">actions</span><span class="faint xs">applied by the controller</span></div>{/if}
                 <div class="m-body">
                   <ul class="plain stack tight" aria-label="Orchestrator actions">
                     {#each visibleActions(t.actions) as a, k (k)}

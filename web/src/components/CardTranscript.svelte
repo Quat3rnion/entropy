@@ -8,6 +8,8 @@
   import InfoNote from './InfoNote.svelte';
   import ZenToggle from './ZenToggle.svelte';
   import ZenWork from './ZenWork.svelte';
+  import ChatDensityToggle from './ChatDensityToggle.svelte';
+  import LineHead from './LineHead.svelte';
   import AttachmentList from './AttachmentList.svelte';
   import CheckpointRestore from './CheckpointRestore.svelte';
   import {callImages} from '../lib/images.js';
@@ -46,6 +48,8 @@
   const runs = $derived(Array.isArray(data?.runs) ? data.runs : []);
   const choices = $derived(runChoices(runs, sessions, data?.session));
   const toolCount = $derived(items.filter(x => x.role === 'tool').length);
+  // M7.37: Compact chat density draws each entry head as one `HH:MM nick>` line.
+  const dense = $derived(ui.chatDensity === 'compact');
   const cardTitle = id => cards().find(c => c.id === id)?.title ?? '';
   let token = 0;
   async function load(session = '') {
@@ -96,7 +100,8 @@
 
 {#snippet msg(it, zen)}
   <div class="ctr-msg" data-role={it.role}>
-    <div class="between"><b class="xs" title={zen && it.at ? clock(it.at) : undefined}>{it.role}</b>{#if it.at}{#if zen}<time class="sr" datetime={it.at}>{clock(it.at)}</time>{:else}<time class="faint xs" datetime={it.at} title={clock(it.at)}>{relTime(it.at, ui.now)}</time>{/if}{/if}</div>
+    {#if dense}<LineHead role={it.role} at={it.at} {zen} />{:else}
+    <div class="between"><b class="xs" title={zen && it.at ? clock(it.at) : undefined}>{it.role}</b>{#if it.at}{#if zen}<time class="sr" datetime={it.at}>{clock(it.at)}</time>{:else}<time class="faint xs" datetime={it.at} title={clock(it.at)}>{relTime(it.at, ui.now)}</time>{/if}{/if}</div>{/if}
     {#if it.role === 'user' || it.role === 'system'}{#if it.text}<p class="pre-wrap small">{redactText(it.text)}</p>{/if}{#if it.attachments?.length}<AttachmentList ids={it.attachments} />{/if}{:else if it.ref}<InteractionCard id={it.ref.id} where="card" />{:else}<AnswerText text={it.text} label="{it.role} message" compact />{/if}
   </div>
 {/snippet}
@@ -117,10 +122,10 @@
       {/if}
       <div class="ctr-head"><p class="hint xs" data-transcript-session>Session <code title={data.session?.id}>{shortId(data.session?.id)}</code>{#if data.session?.status}, {data.session.status}{/if}{#if data.session?.created_at}, started <time datetime={data.session.created_at} title={clock(data.session.created_at)}>{relTime(data.session.created_at, ui.now)}</time>{/if}.
         <InfoNote topic="card transcripts">Each run of this card records a session. Tool calls show a summary; expand one for its formatted output, and press Raw for the exact arguments and output.</InfoNote></p>
-        <ZenToggle note={false} /></div>
+        <span class="cluster"><ChatDensityToggle /><ZenToggle note={false} /></span></div>
       {#if !items.length}<p class="hint">This run recorded no entries.</p>
       {:else}
-        <ol class="ctr-list" aria-label="Run transcript">
+        <ol class="ctr-list" aria-label="Run transcript" data-chat-density={dense ? 'compact' : undefined}>
           {#if ui.zen}
             {#each zenItems as g (g.key)}
               {#if g.work}<li data-role="tool" data-zen-group><ZenWork stats={callStats(g.items.map(x => x.item.call ?? x.item.sub ?? x.item.msg))} images={callImages(g.items.map(x => x.item.call).filter(Boolean))}>{#each g.items as x (x.item.i)}{@render tool(x.item)}{/each}</ZenWork></li>

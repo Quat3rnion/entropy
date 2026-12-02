@@ -1658,3 +1658,78 @@ button.badge.pj-chip:hover { border-color: var(--line-strong); }
 .sess-tools > .combo { flex: 1 1 220px; min-width: 0; }
 /* The facts are short numbers and words, so they keep label and value side by side on a phone. */
 @media (max-width: 640px) { .kv.pj-facts { grid-template-columns: max-content minmax(0, 1fr); gap: var(--s-1) var(--s-3); } .kv.pj-facts dd { margin-bottom: 0; } }
+
+/* Chat density (M7.37). One browser setting (ui.chatDensity): Comfy is the M7.26 block layout and is not changed by these rules; Compact
+   is set on the transcript list as data-chat-density='compact' (chat, card transcript, Sessions transcript). Each message is one line
+   `HH:MM nick> text`: a fixed head column (LineHead, .cl-h) and the text column beside it, so wrapped text hangs under the text column.
+   No message cards, borders or padding blocks; a hairline between turns; thinking, tool rows, subagent blocks, message rows, interaction
+   and approval cards, images and openui blocks stay inline in compact forms under the text column. Nick colours are theme tones that every
+   built-in theme keeps at 4.5:1 on --bg and --surface (test/chatline.test.js). Below 420px the time is visually hidden (screen readers
+   and the title keep it) and the nick column narrows. */
+.dens-btn { flex: none; }
+.c-modes { display: inline-flex; flex: none; align-items: center; gap: var(--s-1); }
+.console .c-head > .c-modes { margin-left: auto; }
+.console .c-head > .badge + .c-modes { margin-left: 0; }
+[data-chat-density='compact'] { --cl-time: 2.75rem; --cl-nick: 7rem; --cl-head: calc(var(--cl-time) + var(--cl-nick) + var(--s-2)); line-height: 1.4; }
+.cl-h { display: flex; align-items: baseline; justify-content: flex-end; gap: var(--s-2); width: var(--cl-head); min-width: 0; font: var(--fs-sm)/1.4 var(--font-mono); white-space: nowrap; }
+.cl-time { flex: 0 0 var(--cl-time); color: var(--muted); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
+.cl-time.cl-zen { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
+.cl-nick { display: flex; justify-content: flex-end; flex: 0 0 var(--cl-nick); width: var(--cl-nick); min-width: 0; color: var(--tone, var(--text-2)); font-weight: 600; }
+.cl-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.cl-mark { flex: none; padding-left: 1px; }
+.cl-nick[data-nick-tone='accent'] { --tone: var(--accent); } .cl-nick[data-nick-tone='info'] { --tone: var(--info); }
+.cl-nick[data-nick-tone='ok'] { --tone: var(--ok); } .cl-nick[data-nick-tone='warn'] { --tone: var(--warn); }
+.cl-nick[data-nick-tone='review'] { --tone: var(--review); }
+.cl-tags { display: flex; flex-wrap: wrap; gap: var(--s-1); min-width: 0; }
+/* The line grid: the head in column 1, everything else in column 2 (the text column). */
+[data-chat-density='compact'] .msg, .transcript[data-chat-density='compact'] > li, .ctr-list[data-chat-density='compact'] .ctr-msg {
+  display: grid; grid-template-columns: var(--cl-head) minmax(0, 1fr); column-gap: var(--s-2); align-items: baseline; min-width: 0; }
+[data-chat-density='compact'] .msg > :not(.cl-h), .transcript[data-chat-density='compact'] > li > :not(.cl-h), .ctr-list[data-chat-density='compact'] .ctr-msg > :not(.cl-h) { grid-column: 2; min-width: 0; }
+[data-chat-density='compact'] .cl-h { grid-column: 1; grid-row: 1; }
+[data-chat-density='compact'] .msg > .btn { order: 1; justify-self: start; }
+/* No cards: no tint, no left bar, no padding block; a hairline between turns only. */
+.chat[data-chat-density='compact'] .turn { border-bottom: 1px solid var(--line-soft); padding: 2px 0; }
+.chat[data-chat-density='compact'] .turn:last-child { border-bottom: 0; }
+[data-chat-density='compact'] .msg, [data-chat-density='compact'] .msg[data-role] { padding: 0 var(--s-3); border: 0; background: none; }
+[data-chat-density='compact'] .msg + .msg { border-top: 0; }
+[data-chat-density='compact'] .m-body { gap: 2px; }
+[data-chat-density='compact'] .msg[data-role='user'] .m-body > p { font: inherit; }
+[data-chat-density='compact'] .msg[data-role='user'] .m-body > p::before { content: none; }
+.transcript[data-chat-density='compact'] > li { padding: 1px var(--s-3); border-bottom: 0; background: none; }
+.transcript[data-chat-density='compact'] > li[data-role='user'], .transcript[data-chat-density='compact'] > li[data-role='operator'] { background: none; border-top: 1px solid var(--line-soft); }
+.transcript[data-chat-density='compact'] > li:first-child { border-top: 0; }
+.ctr-list[data-chat-density='compact'] { gap: 1px; --cl-nick: 5.25rem; } /* the inspector is narrow */
+.ctr-list[data-chat-density='compact'] .ctr-msg { padding: 0; border: 0; border-radius: 0; background: none; }
+.ctr-list[data-chat-density='compact'] > li:not(:has(> .ctr-msg)) { padding-left: calc(var(--cl-head) + var(--s-2)); }
+.ctr-list[data-chat-density='compact'] > li[data-role='user'] { border-top: 1px solid var(--line-soft); padding-top: 1px; }
+.ctr-list[data-chat-density='compact'] > li:first-child { border-top: 0; }
+.ctr-list[data-chat-density='compact'] .ctr-msg > .pre-wrap { margin: 0; font-size: inherit; }
+/* Tight text. */
+[data-chat-density='compact'] .md { line-height: 1.4; }
+[data-chat-density='compact'] .md p, [data-chat-density='compact'] .md ul, [data-chat-density='compact'] .md ol, [data-chat-density='compact'] .md blockquote,
+[data-chat-density='compact'] .md figure, [data-chat-density='compact'] .md table, [data-chat-density='compact'] .md hr { margin-bottom: var(--s-1); }
+[data-chat-density='compact'] .md .md-h { margin: var(--s-2) 0 var(--s-1); }
+/* Inline blocks in their compact forms: the one-line collapsed row, a left status bar, no box. */
+[data-chat-density='compact'] .think { padding-left: var(--s-2); }
+[data-chat-density='compact'] .think-t, [data-chat-density='compact'] .zen-t { min-height: 0; font-size: var(--fs-xs); }
+[data-chat-density='compact'] .tcall, [data-chat-density='compact'] section.sub { border-width: 0 0 0 2px; border-radius: 0; background: none; }
+[data-chat-density='compact'] .tcall > summary, [data-chat-density='compact'] .sub-t { min-height: 0; padding: 0 var(--s-2); }
+/* The collapsed tool row stays one line: the summary text ellipsises (the row's accessible name keeps all of it; expanding shows it). */
+[data-chat-density='compact'] .tcall > summary { flex-wrap: nowrap; overflow: hidden; }
+[data-chat-density='compact'] .tcall > summary > .tc-s { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[data-chat-density='compact'] .tcall > summary > :is(.tc-chips, .tc-foot) { flex: 0 1 auto; flex-wrap: nowrap; min-width: 0; overflow: hidden; }
+[data-chat-density='compact'] .tcall > summary .badge { flex: none; white-space: nowrap; }
+[data-chat-density='compact'] .tcall > summary > :is(.tc-chips, .tc-foot) > .badge { flex: 0 1 auto; min-width: 3ch; overflow: hidden; text-overflow: ellipsis; }
+[data-chat-density='compact'] .tcall > summary > .tc-s code.tc-t { white-space: nowrap; }
+[data-chat-density='compact'] .msgl { gap: 2px; padding: 0 var(--s-2); border-width: 0 0 0 2px; border-radius: 0; }
+[data-chat-density='compact'] .ia, [data-chat-density='compact'] .appr { gap: var(--s-1); padding: var(--s-1) var(--s-2); border-width: 0 0 0 3px; border-radius: 0; }
+[data-chat-density='compact'] .oui-card { padding: var(--s-2); }
+[data-chat-density='compact'] .zen-b { gap: 2px; }
+/* Images are thumbnails; the lightbox still opens the full image. */
+[data-chat-density='compact'] .cimg:not([data-size='mini']) { max-width: min(100%, 7.5rem); }
+@media (max-width: 760px) { [data-chat-density='compact'] { --cl-nick: 5.5rem; } [data-chat-density='compact'] .msg, .transcript[data-chat-density='compact'] > li { padding-inline: var(--s-2); } }
+@media (max-width: 419.98px) {
+  [data-chat-density='compact'] { --cl-time: 0px; --cl-nick: 5.25rem; --cl-head: var(--cl-nick); }
+  .cl-time { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
+  .cl-h { gap: 0; }
+}

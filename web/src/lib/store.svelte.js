@@ -67,7 +67,7 @@ if (typeof document !== 'undefined') {
       try { if (storage && storage.getItem(REVIEWER_KEY) !== ui.reviewer.trim()) storage.setItem(REVIEWER_KEY, ui.reviewer.trim()); } catch { /* storage may be unavailable */ }
       prefs.save(storage, $state.snapshot({
         project: ui.project, view: ui.view, boardMode: ui.boardMode, theme: ui.theme, themeFollow: ui.themeFollow, themeDark: ui.themeDark, themeLight: ui.themeLight, density: ui.density,
-        grouped: ui.grouped, zen: ui.zen, sessionsGrouped: ui.sessionsGrouped, recents: ui.recents, pinned: ui.pinned, archived: ui.archived, archivedProjects: ui.archivedProjects, filters: ui.filters
+        grouped: ui.grouped, zen: ui.zen, chatDensity: ui.chatDensity, sessionsGrouped: ui.sessionsGrouped, recents: ui.recents, pinned: ui.pinned, archived: ui.archived, archivedProjects: ui.archivedProjects, filters: ui.filters
       }));
     });
   });

@@ -3,6 +3,7 @@
   import {NAV} from '../lib/nav.js';
   import {ui, dispatchTick, openProject, selectCard, cards, projectRows, activeTheme, useMode, useTheme} from '../lib/store.svelte.js';
   import {allThemes} from '../lib/themes.js';
+  import {paletteLabel, otherChatDensity} from '../lib/chatline.js';
   let q = $state(''), idx = $state(0), input = $state(), opener;
   const commands = $derived([
     ...NAV.map(([id, l]) => ({label: `Go to ${l}`, run: () => (ui.view = id)})),
@@ -13,6 +14,7 @@
     {label: 'Theme: Follow system', run: () => (ui.themeFollow = true), off: ui.themeFollow},
     ...allThemes(ui.customThemes).map(t => ({key: `theme:${t.id}`, label: `Theme: ${t.name}${t.builtin ? '' : ' (custom)'}`, run: () => useTheme(t)})),
     {label: ui.density === 'compact' ? 'Use comfortable density' : 'Use compact density', run: () => (ui.density = ui.density === 'compact' ? 'comfortable' : 'compact')},
+    {key: 'chat-density', label: paletteLabel(ui.chatDensity), run: () => (ui.chatDensity = otherChatDensity(ui.chatDensity))},
     {label: ui.zen ? 'Turn Zen mode off (show every step)' : 'Turn Zen mode on (answers only)', run: () => (ui.zen = !ui.zen)},
     ...projectRows().rows.map(r => ({label: `Open project ${r.name || r.id.replace(/^prj-/, '').slice(0, 8)}`, run: () => openProject(r.id, r.name)})),
     ...cards().slice(0, 80).map(c => ({label: `Card: ${c.title}`, run: () => { ui.view = 'board'; selectCard(c.id); }}))
