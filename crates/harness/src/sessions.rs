@@ -474,6 +474,43 @@ impl SessionRegistry {
             .map_err(|e| SessionError::Io(e.to_string()))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn recent_shell_commands(
+        &self,
+        id: &str,
+        terminal: &str,
+    ) -> Result<Vec<String>, SessionError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT substr(json_extract(text, '$.arguments.command'), 1, 240),
+                    json_type(text, '$.arguments.secret_env') IS NOT NULL
+             FROM transcript
+             WHERE session_id=?1 AND role='tool' AND rewind_id IS NULL
+               AND CASE WHEN json_valid(text) THEN json_extract(text, '$.name')='managed_shell'
+                    AND coalesce(json_extract(text, '$.arguments.terminal'), 'default')=?2
+                    AND json_type(text, '$.arguments.command')='text' ELSE 0 END
+             ORDER BY id DESC LIMIT 8",
+            )
+            .map_err(|err| SessionError::Io(err.to_string()))?;
+        let commands = stmt
+            .query_map(params![id, terminal], |row| {
+                let hidden: bool = row.get(1)?;
+                let text: String = row.get(0)?;
+                Ok(if hidden {
+                    "[REDACTED command]".into()
+                } else {
+                    crate::terminal::redact(&text, &[])
+                })
+            })
+            .map_err(|err| SessionError::Io(err.to_string()))?;
+        let mut commands = commands
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| SessionError::Io(err.to_string()))?;
+        commands.reverse();
+        Ok(commands)
+    }
+
     /// Queue an injection. The caller receives a stable ID and can check its
     /// delivery state; a replayed ID never creates a second injection.
     pub fn inject(

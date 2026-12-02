@@ -1,5 +1,6 @@
 """Snapshot state and check the complete inventory before restore."""
 
+import fcntl
 import hashlib
 import json
 import os
@@ -51,19 +52,20 @@ def sqlite_quote(path):
     return f'"{escaped}"'
 
 
-def snapshot(source, dest, links=None):
+def snapshot(source, dest, links=None, skip=(), worker_data=False, overlay=False):
     if links is None:
         links = {}
     dest.mkdir()
+    whiteout_parent = False
     for path in sorted(source.iterdir()):
-        if path.name.endswith(SIDECARS):
+        if path.name in skip or (not worker_data and path.name.endswith(SIDECARS)):
             continue
         target = dest / path.name
         status = path.lstat()
         mode = status.st_mode
         if stat.S_ISDIR(mode):
-            snapshot(path, target, links)
-        elif stat.S_ISREG(mode) and is_database(path):
+            snapshot(path, target, links, worker_data=worker_data, overlay=overlay)
+        elif stat.S_ISREG(mode) and not worker_data and is_database(path):
             sqlite(path, f".backup {sqlite_quote(target)}")
             # .backup can copy a WAL-mode header. Make this copy independent
             # of WAL and SHM files, even when a reader opens it later.
@@ -78,11 +80,73 @@ def snapshot(source, dest, links=None):
                 subprocess.run(["cp", "-a", "--", path, target], check=True)
                 if status.st_nlink > 1:
                     links[key] = target
-        else:
+        elif overlay and stat.S_ISCHR(mode) and status.st_rdev == 0:
+            # Overlayfs permits an xattr whiteout as well as the kernel's
+            # native device marker. The backup stays ordinary files.
+            target.touch(mode=0o600)
+            os.setxattr(target, "user.overlay.whiteout", b"y")
+            whiteout_parent = True
+        elif not worker_data:
             raise ValueError(f"Cannot back up special file: {path}")
     if os.geteuid() == 0:
         subprocess.run(["chown", "--reference", source, dest], check=True)
     shutil.copystat(source, dest)
+    if whiteout_parent and "user.overlay.opaque" not in os.listxattr(dest):
+        os.setxattr(dest, "user.overlay.opaque", b"x")
+
+
+def snapshot_workstations(state, dest):
+    """The general state snapshot skips runtime mount directories."""
+    source = state / "workstations"
+    if not source.is_dir():
+        return
+    # Use the project's saved setting, including before its next command.
+    config_db = dest.parent / "board.db"
+    if not config_db.is_file():
+        raise ValueError("The workstation backup requires the saved project configuration.")
+    has_settings = sqlite(config_db,
+                          "SELECT count(*) FROM pragma_table_info('projects') WHERE name = 'worker_settings';")
+    config = sqlite(config_db, """
+        SELECT id FROM projects
+        WHERE json_extract(worker_settings, '$.workstation.cache_only') = 1;
+    """) if has_settings == "1" else ""
+    cache_only = set(config.splitlines())
+    per_agent = {}
+    if has_settings == "1":
+        policy = sqlite(config_db, """
+            SELECT coalesce(json_group_object(id, json_extract(worker_settings,
+                '$.workstation.cache_only_agents')), '{}') FROM projects;
+        """)
+        per_agent = json.loads(policy)
+    dest.mkdir(mode=0o700)
+    for project in sorted(source.iterdir()):
+        if not project.is_dir() or project.is_symlink() or project.name in cache_only:
+            continue
+        project_dest = dest / project.name
+        for workstation in sorted(project.iterdir()):
+            if not workstation.is_dir() or workstation.is_symlink():
+                continue
+            if not (workstation / "identity").is_file():
+                continue
+            if (workstation / "identity").read_text() in (per_agent.get(project.name) or []):
+                continue
+            target = project_dest / workstation.name
+            project_dest.mkdir(mode=0o700, exist_ok=True)
+            target.mkdir(mode=0o700)
+            # Use the same lock order as the controller. A live command or
+            # overlay merge must not change a tree while it is copied.
+            with (workstation / "home.lock").open("a") as home_lock, \
+                    (workstation / "base.lock").open("a") as base_lock:
+                fcntl.flock(home_lock, fcntl.LOCK_EX)
+                fcntl.flock(base_lock, fcntl.LOCK_EX)
+                for name in ("home", "upper"):
+                    src = workstation / name
+                    if src.is_dir() and not src.is_symlink():
+                        snapshot(src, target / name, worker_data=True, overlay=(name == "upper"))
+                for name in ("identity", "generation", "conflicts.json", "quota-blocked"):
+                    src = workstation / name
+                    if src.is_file() and not src.is_symlink():
+                        shutil.copy2(src, target / name)
 
 
 def inventory(root):
@@ -90,10 +154,15 @@ def inventory(root):
         for path in sorted(directory.iterdir()):
             if directory == root and path.name == MANIFEST:
                 continue
-            if path.name.endswith(SIDECARS):
+            if path.name.endswith(SIDECARS) and not is_worker_data(path.relative_to(root)):
                 raise ValueError(f"Unexpected SQLite sidecar: {path}")
             status = path.lstat()
             entry = {"path": path.relative_to(root).as_posix()}
+            if is_worker_data(entry["path"]) and not stat.S_ISLNK(status.st_mode):
+                attrs = {key: os.getxattr(path, key).hex() for key in os.listxattr(path)
+                         if key.startswith("user.overlay.")}
+                if attrs:
+                    entry["overlay_xattrs"] = attrs
             if stat.S_ISDIR(status.st_mode):
                 yield {**entry, "type": "directory"}
                 yield from walk(path)
@@ -112,9 +181,13 @@ def inventory(root):
     return list(walk(root))
 
 
+def is_worker_data(path):
+    return Path(path).parts[:2] == ("state", "workstations")
+
+
 def check_databases(root, files):
     for entry in files:
-        if entry["type"] == "file":
+        if entry["type"] == "file" and not is_worker_data(entry["path"]):
             path = root / entry["path"]
             if is_database(path):
                 entry["sqlite_integrity_check"] = check_database(path)
@@ -133,7 +206,8 @@ def create(state, logs, dest, version):
     dest.mkdir(parents=True, exist_ok=True)
     target = Path(tempfile.mkdtemp(prefix=started.strftime("%Y%m%dT%H%M%S-"), dir=dest))
     print(f"Backing up {state} to {target}", flush=True)
-    snapshot(state, target / "state")
+    snapshot(state, target / "state", skip={"workstations"})
+    snapshot_workstations(state, target / "state" / "workstations")
     if logs.is_dir():
         snapshot(logs, target / "logs")
     for name in PARTS:

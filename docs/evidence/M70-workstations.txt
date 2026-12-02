@@ -1,0 +1,66 @@
+M70/M71: Agent workstations and persistent terminals
+2026-12-02 | lane/workstation | based on 4613fff
+
+API
+- GET /api/workstations?project=<id> (viewer): returns the agent, home and
+  overlay sizes in bytes, quota, overlay availability, terminal summaries,
+  recent commands and overlay conflicts.
+- POST /api/workstations/:project/:agent/reset {"part":"overlay|home|all"}
+  (admin): resets the selected part. The panel asks for confirmation.
+- POST /api/workstations/:project/:agent/snapshot (admin): returns {"id":"ws-..."}.
+  The controller writes <state>/workstation-snapshots/<id>.tar.
+- POST /api/workstations/:project/:agent/prune (admin): removes Cargo, npm and
+  pip caches from the home.
+- Project settings accept workstation.quota_bytes (default 5,000,000,000),
+  reset_overlay_on_card_run, cache_only (project-wide) and cache_only_agents.
+  Backups omit cache-only workstations and temporary runs.
+- managed_shell accepts terminal (default: "default") and prints a state
+  footer. The terminal tool can list, show, reset or close named terminals.
+
+Verification
+- RED: `cargo test -p harness --test m70_workstations --test m71_terminals
+  --no-fail-fast` reproduced a 404 from the workstation list, lost shell
+  functions/aliases, and a read-only install path.
+- GREEN: same focused suites passed 13/13 and cover durable installs and home, cross-agent
+  isolation, invisible controller state, quota, reset, pruning, snapshot,
+  roles, parallel merge/conflict, and the home-only fallback. They also cover
+  cwd and export replay, functions, aliases/options, named terminal limits,
+  profile success and failure, secret_env/redaction, rejection of PATH
+  entries (including symlink escapes), initial chat/card model briefs,
+  and checkpoint rollback of cwd. An additional isolated M70 probe removed
+  a lower-layer file, verified the host copy stayed intact, and verified the
+  private deletion persisted across sessions.
+- `cargo test --workspace --no-fail-fast` passed after fixing bubblewrap
+  overlay remount/cleanup races. m38_lsp: 5/5. m61_sandbox: 9/9, including
+  the Chromium redirect test. Initial m58_interactions and m59_images mock
+  timeouts passed on isolated serial reruns (14/14 and 10/10) and on the
+  final workspace run. m60_stats passed after the probe-cleanup fix. Total:
+  445 tests (excluding two subprocess summaries). The last focused run
+  adds the whiteout test.
+- `cargo fmt --all -- --check` and `git diff --check` passed.
+- `ENTROPY_BIN=<debug entropy-server> scripts/test-backup.sh` passed:
+  backup/restore preserved home, overlay contents and a private whiteout,
+  omitted cache-only projects and agents and active run copies, and checked
+  all 33 restored controller databases.
+- `npm test` 321/321; `npm run build` passed (existing large chunk warning).
+- `SUITES=m770 GREP='m770 ' SKIP_BUILD=1 test/browser/scratch.sh` 11/11.
+  Against the real scratch controller, a separate Chromium smoke test
+  showed a workstation and its terminal cwd, made a snapshot, confirmed
+  an overlay reset, and verified the next shell kept cwd and export but
+  the install was gone. The browser suite itself mocks the workstation API
+  for deterministic role, error and layout tests. web/dist was restored.
+
+Constraints
+- Bubblewrap 0.13.1 could not overlay the host root on this host, and
+  exposing the whole root would weaken the sandbox. The writable install
+  locations are /usr/local (overlay), /opt (private mount), and the agent's
+  home. Other host paths keep the existing sandbox policy. Without overlay
+  support a confined worker keeps only the persistent home. With the
+  existing explicit unconfined opt-out there is no workstation mount.
+- Quota enforcement measures after a command and refuses further commands
+  while over the limit. It is not a kernel quota and cannot stop the current
+  command from going over. The home lock covers the whole managed command
+  (and profile) so common tool caches cannot be changed concurrently.
+- The checkpoint restores terminal state and tracked workspace changes,
+  not home or overlay content. A failing profile starts with clean shell
+  state; it cannot undo external side effects that the profile already made.

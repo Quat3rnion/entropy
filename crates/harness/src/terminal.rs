@@ -1,0 +1,816 @@
+//! Terminal state is data held by the controller and replayed only as a
+//! worker. Nothing the worker emits is evaluated in a controller process.
+
+use crate::sandbox::{Sandbox, WorkerOutput};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Seek, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::net::UnixStream;
+use std::path::{Component, Path, PathBuf};
+
+pub(crate) const DEFAULT: &str = "default";
+const MAX_TERMINALS: usize = 4;
+const STATE_LIMIT: u64 = 128 * 1024;
+const PROFILE: &str = "builtin source ./.entropy/terminal.sh";
+const SHELL: &str = r#"
+__entropy_restore=$1 __entropy_state=$2 __entropy_command=$3
+shift 3
+declare -A __entropy_baseline=()
+while IFS= read -r __entropy_key; do
+    __entropy_baseline[$__entropy_key]=${!__entropy_key}
+done < <(compgen -e)
+__entropy_original_path=$PATH
+__entropy_root=$(builtin pwd -P)
+__entropy_home=$HOME
+__entropy_path_valid() {
+    local __entropy_value=$1 __entropy_dir __entropy_existing __entropy_physical
+    local -a __entropy_dirs
+    [[ -n $__entropy_value && $__entropy_value != :* && $__entropy_value != *: && $__entropy_value != *::* ]] || return 1
+    IFS=: builtin read -r -a __entropy_dirs <<< "$__entropy_value"
+    ((${#__entropy_dirs[@]} <= 64)) || return 1
+    for __entropy_dir in "${__entropy_dirs[@]}"; do
+        [[ $__entropy_dir == /* && /$__entropy_dir/ != */../* && /$__entropy_dir/ != */./* ]] || return 1
+        case ":$__entropy_original_path:" in
+            *":$__entropy_dir:"*) continue ;;
+        esac
+        __entropy_existing=$__entropy_dir
+        while [[ $__entropy_existing != / && ! -d $__entropy_existing ]]; do
+            [[ ! -L $__entropy_existing ]] || return 1
+            __entropy_existing=${__entropy_existing%/*}
+            [[ -n $__entropy_existing ]] || __entropy_existing=/
+        done
+        __entropy_physical=$(builtin cd -P -- "$__entropy_existing" 2>/dev/null && builtin pwd -P) || return 1
+        case "$__entropy_physical/" in
+            "$__entropy_root/"*|"$__entropy_home/"*|/usr/local/*|/opt/*|/tmp/rustup/toolchains/*) ;;
+            *) return 1 ;;
+        esac
+    done
+}
+__entropy_finish() {
+    local __entropy_rc=$?
+    trap - EXIT
+    local __entropy_options
+    __entropy_options="$(builtin shopt -p; builtin set +o)" || :
+    if [[ $- == *e* ]]; then
+        __entropy_options+=$'\nset -o errexit'
+    fi
+    set +x +v +e +u
+    {
+        builtin printf '%s\0' "$(builtin pwd -P)"
+        if [[ ${__entropy_path_refused:-} == yes ]] || ! __entropy_path_valid "${PATH:-}"; then
+            builtin printf 'path-refused\0'
+            PATH=$__entropy_original_path
+        else
+            builtin printf 'path-ok\0'
+        fi
+        builtin declare -f
+        builtin printf '\0'
+        builtin alias -p
+        builtin printf '\0'
+        builtin printf '%s\0' "$__entropy_options"
+    } >&"$__entropy_state"
+    while IFS= read -r __entropy_key; do
+        if [[ ! -v __entropy_baseline[$__entropy_key] || "${!__entropy_key}" != "${__entropy_baseline[$__entropy_key]}" ]]; then
+            builtin printf 'set\0%s\0%s\0' "$__entropy_key" "${!__entropy_key}" >&"$__entropy_state"
+        fi
+    done < <(builtin compgen -e)
+    for __entropy_key in "${!__entropy_baseline[@]}"; do
+        if [[ ! -v $__entropy_key ]]; then
+            builtin printf 'unset\0%s\0\0' "$__entropy_key" >&"$__entropy_state"
+        fi
+    done
+    return "$__entropy_rc"
+}
+builtin printf '%s\0' "$__entropy_original_path" >&"$__entropy_state"
+shopt -s expand_aliases
+builtin source /dev/fd/"$__entropy_restore"
+builtin eval "exec $__entropy_restore<&-"
+if ! __entropy_path_valid "${PATH:-}"; then PATH=$__entropy_original_path __entropy_path_refused=yes; fi
+case "$(builtin pwd -P)/" in
+    "$__entropy_root/"*|"$__entropy_home/"*) ;;
+    *) builtin cd -P -- "$__entropy_root" ;;
+esac
+trap '__entropy_finish' EXIT
+builtin eval -- "$__entropy_command"
+"#;
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct State {
+    cwd: String,
+    env: BTreeMap<String, Option<String>>,
+    script: String,
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub(crate) struct Summary {
+    pub session: String,
+    pub name: String,
+    pub cwd: String,
+    pub env_count: usize,
+    pub venv: Option<String>,
+    pub last_command: Option<String>,
+    pub exit_code: Option<i32>,
+    pub recent_commands: Vec<String>,
+}
+
+pub(crate) struct Terminal {
+    connection: Connection,
+    project: String,
+    agent: String,
+    session: String,
+    name: String,
+}
+
+fn db(state_dir: &Path) -> Result<Connection, String> {
+    let connection = Connection::open(state_dir.join("terminals.db")).map_err(error)?;
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(error)?;
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS terminal_states(
+            project TEXT NOT NULL, agent TEXT NOT NULL, session TEXT NOT NULL, name TEXT NOT NULL,
+            state TEXT, summary TEXT NOT NULL,
+            PRIMARY KEY (project, agent, session, name)
+        );",
+        )
+        .map_err(error)?;
+    Ok(connection)
+}
+
+fn name_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 40
+        && name
+            .as_bytes()
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(b))
+}
+
+pub(crate) fn error(err: impl std::fmt::Display) -> String {
+    err.to_string()
+}
+
+fn list(
+    connection: &Connection,
+    project: &str,
+    agent: &str,
+    session: Option<&str>,
+) -> Result<Vec<Summary>, String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT summary FROM terminal_states
+         WHERE project=?1 AND agent=?2 AND (?3 IS NULL OR session=?3)
+         ORDER BY rowid DESC LIMIT 100",
+        )
+        .map_err(error)?;
+    let rows = statement
+        .query_map(params![project, agent, session], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(error)?;
+    rows.map(|row| serde_json::from_str(&row.map_err(error)?).map_err(error))
+        .collect()
+}
+
+pub(crate) fn summaries(
+    state_dir: &Path,
+    project: &str,
+    agent: &str,
+    session: Option<&str>,
+) -> Result<Vec<Summary>, String> {
+    list(&db(state_dir)?, project, agent, session)
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Snapshot {
+    session: String,
+    rows: Vec<(String, String, String, Option<String>, String)>,
+}
+
+pub(crate) fn snapshot(state_dir: &Path, session: &str) -> Result<Snapshot, String> {
+    let db = db(state_dir)?;
+    let mut stmt = db
+        .prepare(
+            "SELECT project, agent, name, state, summary FROM terminal_states WHERE session=?1",
+        )
+        .map_err(error)?;
+    let rows = stmt
+        .query_map([session], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .map_err(error)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(error)?;
+    Ok(Snapshot {
+        session: session.into(),
+        rows,
+    })
+}
+
+impl Snapshot {
+    pub(crate) fn capture_current(&self, state_dir: &Path) -> Result<Self, String> {
+        snapshot(state_dir, &self.session)
+    }
+
+    pub(crate) fn restore(&self, state_dir: &Path) -> Result<(), String> {
+        let mut db = db(state_dir)?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(error)?;
+        tx.execute(
+            "DELETE FROM terminal_states WHERE session=?1",
+            [&self.session],
+        )
+        .map_err(error)?;
+        for (project, agent, name, state, summary) in &self.rows {
+            tx.execute(
+                "INSERT INTO terminal_states VALUES (?1,?2,?3,?4,?5,?6)",
+                params![project, agent, self.session, name, state, summary],
+            )
+            .map_err(error)?;
+        }
+        tx.commit().map_err(error)
+    }
+}
+
+pub(crate) fn end_run(state_dir: &Path, session: &str) -> Result<(), String> {
+    db(state_dir)?
+        .execute(
+            "UPDATE terminal_states SET state=NULL WHERE session=?1",
+            [session],
+        )
+        .map(|_| ())
+        .map_err(error)
+}
+
+fn initial_summary(session: &str, name: &str) -> Summary {
+    Summary {
+        session: session.into(),
+        name: name.into(),
+        cwd: ".".into(),
+        ..Summary::default()
+    }
+}
+
+impl Terminal {
+    pub(crate) fn open(
+        state_dir: &Path,
+        project: &str,
+        agent: &str,
+        session: &str,
+        name: &str,
+    ) -> Result<Self, String> {
+        if !name_valid(name) {
+            return Err(
+                "invalid terminal name (use 1–40 letters, numbers, underscores or hyphens)".into(),
+            );
+        }
+        let mut connection = db(state_dir)?;
+        let tx = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(error)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO terminal_states VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+            params![
+                project,
+                agent,
+                session,
+                DEFAULT,
+                serde_json::to_string(&initial_summary(session, DEFAULT)).map_err(error)?
+            ],
+        )
+        .map_err(error)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO terminal_states VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+            params![
+                project,
+                agent,
+                session,
+                name,
+                serde_json::to_string(&initial_summary(session, name)).map_err(error)?
+            ],
+        )
+        .map_err(error)?;
+        let count: i64 = tx
+            .query_row(
+                "SELECT count(*) FROM terminal_states WHERE project=?1 AND agent=?2 AND session=?3",
+                params![project, agent, session],
+                |row| row.get(0),
+            )
+            .map_err(error)?;
+        if count > MAX_TERMINALS as i64 {
+            return Err(format!(
+                "at most {MAX_TERMINALS} terminals per session, including default"
+            ));
+        }
+        tx.commit().map_err(error)?;
+        Ok(Self {
+            connection,
+            project: project.into(),
+            agent: agent.into(),
+            session: session.into(),
+            name: name.into(),
+        })
+    }
+
+    pub(crate) fn manage(
+        state_dir: &Path,
+        project: &str,
+        agent: &str,
+        session: &str,
+        name: &str,
+        action: &str,
+    ) -> Result<serde_json::Value, String> {
+        use serde_json::json;
+        if !name_valid(name) {
+            return Err("invalid terminal name".into());
+        }
+        let db = db(state_dir)?;
+        let mut rows = list(&db, project, agent, Some(session))?;
+        if !rows.iter().any(|row| row.name == DEFAULT) {
+            rows.push(initial_summary(session, DEFAULT));
+        }
+        match action {
+            "list" => Ok(json!(rows)),
+            "show" => rows
+                .into_iter()
+                .find(|row| row.name == name)
+                .map(|row| json!(row))
+                .ok_or_else(|| "terminal not found".into()),
+            "reset" | "close" => {
+                if action == "close" && name == DEFAULT {
+                    return Err("the default terminal cannot close; reset it instead".into());
+                }
+                if !rows.iter().any(|row| row.name == name) {
+                    return Err("terminal not found".into());
+                }
+                db.execute(
+                    "DELETE FROM terminal_states WHERE project=?1 AND agent=?2 AND session=?3 AND name=?4",
+                    params![project, agent, session, name],
+                ).map_err(error)?;
+                // A reset keeps the existing terminal slot; a close releases it.
+                if action == "reset" {
+                    Self::open(state_dir, project, agent, session, name)?;
+                }
+                Ok(json!({"terminal": name, "action": action}))
+            }
+            _ => Err("terminal action must be list, show, reset or close".into()),
+        }
+    }
+
+    fn load(&self) -> Result<(Option<State>, Summary), String> {
+        let (state, summary): (Option<String>, String) = self.connection.query_row(
+            "SELECT state, summary FROM terminal_states WHERE project=?1 AND agent=?2 AND session=?3 AND name=?4",
+            params![self.project, self.agent, self.session, self.name],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(error)?.ok_or("terminal closed")?;
+        Ok((
+            state
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(error)?,
+            serde_json::from_str(&summary).map_err(error)?,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run(
+        &self,
+        sandbox: &Sandbox,
+        root: &Path,
+        command: &str,
+        timeout: u64,
+        secrets: &[(&str, &str)],
+        writable: Option<&[PathBuf]>,
+        workstation: Option<&crate::workstation::Run>,
+    ) -> Result<(WorkerOutput, String), String> {
+        let root = root.canonicalize().map_err(error)?;
+        let root = root.as_path();
+        let _home_guard = workstation
+            .map(crate::workstation::Run::before_command)
+            .transpose()?;
+        let (saved, mut summary) = self.load()?;
+        let mut notice = String::new();
+        let clean = State::default();
+        let profile = root.join(".entropy/terminal.sh");
+        let mut initial = None;
+        if saved.is_none()
+            && sandbox.confined()
+            && profile.canonicalize().ok().as_deref() == Some(profile.as_path())
+            && profile.is_file()
+        {
+            match invoke(
+                sandbox,
+                root,
+                &clean,
+                PROFILE,
+                30,
+                &[],
+                writable,
+                workstation,
+            ) {
+                Ok((worker, state, profile_notice))
+                    if worker.unconfined.is_none()
+                        && worker.output.status.success()
+                        && state.is_some() =>
+                {
+                    initial = state;
+                    notice.push_str(&profile_notice);
+                }
+                _ => notice.push_str("\n[terminal profile failed; started clean]"),
+            }
+            if let Some(ws) = workstation {
+                let after = ws.quota_notice();
+                if !after.is_empty() {
+                    return Err(after);
+                }
+            }
+        }
+        let prior = saved.as_ref().or(initial.as_ref()).unwrap_or(&clean);
+        let (worker, captured, step_notice) = invoke(
+            sandbox,
+            root,
+            prior,
+            command,
+            timeout,
+            secrets,
+            writable,
+            workstation,
+        )?;
+        notice.push_str(&step_notice);
+        if let Some(ws) = workstation {
+            notice.push_str(&ws.quota_notice());
+            if !ws.overlay() {
+                notice.push_str("\n[workstation overlay unavailable; home only]");
+            }
+        }
+        let state = captured.as_ref().unwrap_or(prior);
+        summary.cwd = display_path(&state.cwd, root);
+        summary.env_count = state.env.len();
+        summary.venv = state
+            .env
+            .get("VIRTUAL_ENV")
+            .and_then(|item| item.as_deref())
+            .map(|value| display_path(value, root));
+        let last = if secrets.is_empty() {
+            redact(command, secrets)
+        } else {
+            "[REDACTED command]".into()
+        };
+        let last: String = last.chars().take(240).collect();
+        summary.last_command = Some(last.clone());
+        summary.exit_code = Some(worker.output.status.code().unwrap_or(-1));
+        summary.recent_commands.push(last);
+        if summary.recent_commands.len() > 8 {
+            summary.recent_commands.remove(0);
+        }
+        self.connection.execute(
+            "UPDATE terminal_states SET state=?5, summary=?6 WHERE project=?1 AND agent=?2 AND session=?3 AND name=?4",
+            params![self.project, self.agent, self.session, self.name, serde_json::to_string(state).map_err(error)?, serde_json::to_string(&summary).map_err(error)?],
+        ).map_err(error)?;
+        let venv = summary
+            .venv
+            .as_ref()
+            .map(|v| format!(" · venv {v}"))
+            .unwrap_or_default();
+        let exit = summary.exit_code.unwrap_or(-1);
+        Ok((
+            worker,
+            format!(
+                "{notice}\n[terminal {} · cwd {} · env +{}{venv} · exit {exit}]",
+                summary.name, summary.cwd, summary.env_count
+            ),
+        ))
+    }
+}
+
+pub(crate) fn redact(value: &str, secrets: &[(&str, &str)]) -> String {
+    let mut result = crate::traces::TraceStore::redact(value);
+    let mut values: Vec<_> = secrets
+        .iter()
+        .map(|(_, value)| *value)
+        .filter(|value| !value.is_empty())
+        .collect();
+    values.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
+    for value in values {
+        result = result.replace(value, "[REDACTED]");
+    }
+    // An inline assignment of a secret-like name may use arbitrary shell
+    // syntax; omit the whole command rather than guessing where it ends.
+    if result
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(secret_name)
+    {
+        return "[REDACTED command]".into();
+    }
+    result
+}
+
+fn display_path(value: &str, root: &Path) -> String {
+    let text = Path::new(value)
+        .strip_prefix(root)
+        .ok()
+        .and_then(Path::to_str)
+        .unwrap_or(value);
+    if text.is_empty() {
+        return ".".into();
+    }
+    let safe: String = redact(text, &[])
+        .chars()
+        .filter(|ch| !ch.is_control() && !matches!(ch, ']' | '·'))
+        .take(120)
+        .collect();
+    if safe.is_empty() {
+        ".".into()
+    } else {
+        safe
+    }
+}
+
+fn env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|ch| ch == b'_' || ch.is_ascii_alphabetic())
+        && bytes.all(|ch| ch == b'_' || ch.is_ascii_alphanumeric())
+}
+
+fn secret_name(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    [
+        "PASSWORD",
+        "PASSWD",
+        "SECRET",
+        "TOKEN",
+        "CREDENTIAL",
+        "API_KEY",
+        "PRIVATE_KEY",
+    ]
+    .iter()
+    .any(|part| name.contains(part))
+}
+
+fn quoted(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn admissible_path(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+        && !path
+            .as_os_str()
+            .as_encoded_bytes()
+            .split(|byte| *byte == b'/')
+            .any(|component| component == b".")
+}
+
+fn allowed_path(value: &str, baseline: &str, root: &Path, home: Option<&Path>) -> bool {
+    value.split(':').all(|dir| {
+        let path = Path::new(dir);
+        admissible_path(path)
+            && (baseline.split(':').any(|entry| entry == dir)
+                || path.starts_with(root)
+                || home.is_some_and(|home| path.starts_with(home))
+                || ["/usr/local", "/opt", "/tmp/rustup/toolchains"]
+                    .iter()
+                    .any(|base| path.starts_with(base)))
+    })
+}
+
+fn launch_script(state: &State) -> Result<File, String> {
+    let fd = unsafe { libc::memfd_create(c"entropy-terminal-replay".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(error(std::io::Error::last_os_error()));
+    }
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    if !state.cwd.is_empty() {
+        writeln!(
+            file,
+            "builtin cd -- {} 2>/dev/null || :",
+            quoted(&state.cwd)
+        )
+        .map_err(error)?;
+    }
+    for (name, value) in &state.env {
+        if let Some(value) = value {
+            writeln!(file, "builtin export {name}={}", quoted(value)).map_err(error)?;
+        } else {
+            writeln!(file, "builtin unset {name}").map_err(error)?;
+        }
+    }
+    file.write_all(state.script.as_bytes()).map_err(error)?;
+    file.rewind().map_err(error)?;
+    Ok(file)
+}
+
+fn parse(
+    data: &[u8],
+    root: &Path,
+    home: Option<&Path>,
+    secrets: &[(&str, &str)],
+) -> Option<(State, Vec<String>, bool)> {
+    let data = std::str::from_utf8(data).ok()?;
+    let mut fields = data.split_terminator('\0');
+    let base_path = fields.next()?;
+    let cwd = fields.next()?;
+    let path_refused = fields.next()?;
+    let functions = fields.next()?;
+    let aliases = fields.next()?;
+    let options = fields.next()?;
+    let mut blocked = path_refused == "path-refused";
+    let mut state = State::default();
+    let mut sensitive: Vec<_> = secrets
+        .iter()
+        .map(|(_, value)| value.to_string())
+        .filter(|v| !v.is_empty())
+        .collect();
+    let mut proposed = Vec::new();
+    while let Some(action) = fields.next() {
+        let name = fields.next()?;
+        let value = fields.next()?;
+        if !env_name(name) || name.starts_with("__entropy_") {
+            continue;
+        }
+        if secret_name(name) || secrets.iter().any(|(key, _)| *key == name) {
+            if !value.is_empty() {
+                sensitive.push(value.into());
+            }
+            continue;
+        }
+        if crate::sandbox::reserved_env(name) && name != "PATH"
+            || matches!(
+                name,
+                "_" | "SHLVL" | "PWD" | "OLDPWD" | "CDPATH" | "PROMPT_COMMAND" | "IFS"
+            )
+        {
+            continue;
+        }
+        if name == "PATH" && (action != "set" || !allowed_path(value, base_path, root, home)) {
+            blocked = true;
+            continue;
+        }
+        proposed.push((name, (action == "set").then_some(value)));
+    }
+    // Redaction must also cover common token shapes exported under an
+    // otherwise ordinary name, including copies of such values in stdout.
+    for (_, value) in &proposed {
+        if let Some(value) =
+            value.filter(|value| crate::traces::TraceStore::redact(value) != *value)
+        {
+            sensitive.push(value.to_owned());
+        }
+    }
+    let safe = |value: &str| {
+        !sensitive.iter().any(|secret| value.contains(secret))
+            && crate::traces::TraceStore::redact(value) == value
+    };
+    let path = Path::new(cwd);
+    if admissible_path(path)
+        && safe(cwd)
+        && (path.starts_with(root) || home.is_some_and(|home| path.starts_with(home)))
+    {
+        state.cwd = cwd.into();
+    }
+    for (name, value) in proposed {
+        if value.is_none_or(safe) {
+            state.env.insert(name.into(), value.map(str::to_owned));
+        }
+    }
+    // `declare -f` includes our recorder and any command's functions. Remove
+    // the recorder by its exact prefix; its definitions have no nested body
+    // closing brace at column 1.
+    let mut internal = false;
+    for line in functions.split_inclusive('\n') {
+        if line.starts_with("__entropy_") {
+            internal = true;
+        }
+        if internal {
+            if line == "}\n" {
+                internal = false;
+            }
+            continue;
+        }
+        state.script.push_str(line);
+    }
+    if !safe(&state.script)
+        || state
+            .script
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(secret_name)
+    {
+        state.script.clear();
+    }
+    if safe(aliases)
+        && !aliases
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(secret_name)
+    {
+        state.script.push_str(aliases);
+    }
+    // Do not replay command execution modes that interfere with the wrapper.
+    for line in options.lines().filter(|line| {
+        (line.starts_with("shopt -s ")
+            || line.starts_with("shopt -u ")
+            || line.starts_with("set -o ")
+            || line.starts_with("set +o "))
+            && line.split_whitespace().count() == 3
+            && line.split_whitespace().last().is_some_and(|name| {
+                env_name(name) && !matches!(name, "noexec" | "verbose" | "xtrace" | "posix")
+            })
+    }) {
+        state.script.push_str(line);
+        state.script.push('\n');
+    }
+    Some((state, sensitive, blocked))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invoke(
+    sandbox: &Sandbox,
+    root: &Path,
+    initial: &State,
+    command: &str,
+    timeout: u64,
+    secrets: &[(&str, &str)],
+    writable: Option<&[PathBuf]>,
+    workstation: Option<&crate::workstation::Run>,
+) -> Result<(WorkerOutput, Option<State>, String), String> {
+    let replay = launch_script(initial)?;
+    let (read, write) = UnixStream::pair().map_err(error)?;
+    let write: File = std::os::fd::OwnedFd::from(write).into();
+    let args = vec![
+        "--kill-after=1s".into(),
+        format!("{timeout}s"),
+        "/bin/bash".into(),
+        "--noprofile".into(),
+        "--norc".into(),
+        "-c".into(),
+        SHELL.into(),
+        "entropy-terminal".into(),
+        replay.as_raw_fd().to_string(),
+        write.as_raw_fd().to_string(),
+        command.to_owned(),
+    ];
+    let read = std::thread::spawn(move || {
+        let mut data = Vec::new();
+        read.take(STATE_LIMIT + 1).read_to_end(&mut data)?;
+        Ok::<_, std::io::Error>(data)
+    });
+    let worker = sandbox.run_terminal(
+        root,
+        &args,
+        secrets,
+        writable,
+        &[&replay, &write],
+        workstation,
+    );
+    drop(write);
+    let mut worker = worker?;
+    let data = read
+        .join()
+        .map_err(|_| "terminal state reader failed")?
+        .map_err(error)?;
+    let result = if data.len() as u64 <= STATE_LIMIT {
+        parse(
+            &data,
+            root,
+            workstation.map(crate::workstation::Run::home_mount),
+            secrets,
+        )
+    } else {
+        None
+    };
+    let Some((state, sensitive, blocked)) = result else {
+        return Ok((worker, None, "\n[terminal state not recorded]".into()));
+    };
+    for stream in [&mut worker.output.stdout, &mut worker.output.stderr] {
+        let mut output = String::from_utf8_lossy(stream).into_owned();
+        if !sensitive.is_empty() {
+            let mut sensitive = sensitive.clone();
+            sensitive.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
+            for value in &sensitive {
+                output = output.replace(value, "[REDACTED]");
+            }
+        }
+        *stream = crate::traces::TraceStore::redact(&output).into_bytes();
+    }
+    let notice = if blocked {
+        "\n[PATH change refused: use workspace, home or toolchain folders]"
+    } else {
+        ""
+    };
+    Ok((worker, Some(state), notice.into()))
+}

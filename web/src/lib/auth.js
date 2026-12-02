@@ -5,7 +5,7 @@ export const ROLE_ORDER = ['viewer', 'operator', 'admin', 'owner'];
 export const rank = role => ROLE_ORDER.indexOf(role);
 
 // Areas that need the admin role for a write (crates/harness/src/server.rs, minimum_role).
-export const ADMIN_AREAS = ['providers', 'permissions', 'plugins', 'mcp', 'extensions', 'registry', 'skills', 'schedules', 'model-routes', 'concurrency', 'lsp', 'agents', 'otlp', 'maintenance', 'settings', 'sections', 'pricing'];
+export const ADMIN_AREAS = ['providers', 'permissions', 'plugins', 'mcp', 'extensions', 'registry', 'skills', 'schedules', 'model-routes', 'concurrency', 'lsp', 'agents', 'otlp', 'maintenance', 'settings', 'sections', 'pricing', 'workstations'];
 
 // The path may be '/api/providers/x', '/providers/x?y=1' or a bare area such as 'providers'.
 function segments(path) {

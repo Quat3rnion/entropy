@@ -78,6 +78,8 @@ pub mod skills;
 pub mod slash_commands;
 mod stats;
 pub mod store;
+#[cfg(target_os = "linux")]
+mod terminal;
 pub mod tool_permissions;
 pub mod tools;
 pub mod traces;
@@ -86,3 +88,5 @@ pub mod usage;
 pub mod verifier;
 pub mod web_search;
 pub mod workspace;
+#[cfg(target_os = "linux")]
+mod workstation;

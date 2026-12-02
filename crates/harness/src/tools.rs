@@ -121,6 +121,8 @@ pub(crate) struct ToolRun<'a> {
     pub agent: &'a str,
     pub wait: std::time::Duration,
     pub observer: Option<&'a (dyn Fn(crate::chat_model::ChatEvent) + Sync)>,
+    #[cfg(target_os = "linux")]
+    pub workstation: Option<&'a crate::workstation::Run>,
 }
 
 /// Network policy for tool egress, separate from model inference routing.
@@ -151,6 +153,7 @@ pub enum Builtin {
     Diagnostics,
     Edit,
     Shell,
+    Terminal,
     Tests,
     GitStatus,
     GitDiff,
@@ -188,6 +191,7 @@ impl Builtin {
             Self::Diagnostics => "diagnostics",
             Self::Edit => "attributed_edit",
             Self::Shell => "managed_shell",
+            Self::Terminal => "terminal",
             Self::Tests => "tests",
             Self::GitStatus => "git_status",
             Self::GitDiff => "git_diff",
@@ -225,6 +229,7 @@ impl Builtin {
             Self::Diagnostics,
             Self::Edit,
             Self::Shell,
+            Self::Terminal,
             Self::Tests,
             Self::GitStatus,
             Self::GitDiff,
@@ -271,6 +276,7 @@ impl Builtin {
             | Self::GitStatus
             | Self::GitDiff
             | Self::Mcp => true,
+            Self::Terminal => matches!(args["action"].as_str(), Some("reset" | "close")),
             Self::SkillManage => matches!(
                 args["action"].as_str(),
                 Some("create" | "patch" | "delete" | "write_file" | "remove_file")
@@ -961,9 +967,52 @@ impl Builtin {
                     })
                     .unwrap_or_default();
                 let timeout_secs = args["timeout"].as_u64().unwrap_or(120).clamp(1, 900);
+                #[cfg(target_os = "linux")]
+                let terminal = terminal_scope(ctx, run, sandbox)
+                    .filter(|_| sandbox.confined())
+                    .map(|(state, project, agent, session)| {
+                        crate::terminal::Terminal::open(
+                            state,
+                            project,
+                            agent,
+                            session,
+                            terminal_name(args)?,
+                        )
+                        .map_err(ToolError::Workspace)
+                    })
+                    .transpose()?;
+                #[cfg(target_os = "linux")]
+                let run_overlay = run.and_then(|run| run.workstation);
+                #[cfg(target_os = "linux")]
+                let temporary_overlay = if run_overlay.is_none() && sandbox.confined() {
+                    terminal_scope(ctx, run, sandbox)
+                        .map(|(state, project, agent, _)| {
+                            crate::workstation::Workstation::open(
+                                state,
+                                project,
+                                agent,
+                                &sandbox.settings.workstation,
+                                true,
+                            )?
+                            .begin(sandbox, false)
+                        })
+                        .transpose()
+                        .map_err(ToolError::Workspace)?
+                } else {
+                    None
+                };
                 let mut process = ManagedProcess::new(&ctx.workspace, &ctx.card_id, &ctx.owner)
                     .with_sandbox(sandbox.clone())
                     .with_isolation(Isolation::Confined);
+                #[cfg(target_os = "linux")]
+                {
+                    process = process.with_terminal(
+                        terminal.as_ref(),
+                        command,
+                        timeout_secs,
+                        run_overlay.or(temporary_overlay.as_ref()),
+                    );
+                }
                 for path in &allow {
                     process = process.allow_path(path);
                 }
@@ -999,14 +1048,32 @@ impl Builtin {
                         process = process.with_secret_env(env, value);
                     }
                 }
-                // A wall-clock guard so a hung command cannot stall the loop.
-                let guard = std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(timeout_secs));
-                });
                 let outcome = process
-                    .run("sh", &["-c", command])
+                    .run(
+                        "/usr/bin/timeout",
+                        &[
+                            "--kill-after=1s",
+                            &format!("{timeout_secs}s"),
+                            "sh",
+                            "-c",
+                            command,
+                        ],
+                    )
                     .map_err(|e| ToolError::Workspace(process.redact_output(&e.to_string())))?;
-                drop(guard);
+                #[cfg(target_os = "linux")]
+                let merge_notice = temporary_overlay
+                    .as_ref()
+                    .map(|overlay| match overlay.finish() {
+                        Ok(conflicts) if conflicts.is_empty() => String::new(),
+                        Ok(conflicts) => format!(
+                            "\n[workstation overlay conflicts: {}]",
+                            conflicts.join(", ")
+                        ),
+                        Err(err) => format!("\n[workstation overlay not merged: {err}]"),
+                    })
+                    .unwrap_or_default();
+                #[cfg(not(target_os = "linux"))]
+                let merge_notice = "";
                 const SHELL_CAP: usize = 64 * 1024;
                 let mut stdout: String = outcome.stdout.chars().take(SHELL_CAP).collect();
                 let stderr: String = outcome.stderr.chars().take(8_000).collect();
@@ -1015,7 +1082,7 @@ impl Builtin {
                 }
                 Ok(ToolResult {
                     output: format!(
-                        "{}exit {} applied {:?} denied {:?}\n{}{}{}",
+                        "{}exit {} applied {:?} denied {:?}\n{}{}{}{}{}",
                         outcome
                             .unconfined
                             .as_ref()
@@ -1034,11 +1101,40 @@ impl Builtin {
                             "\n[non-zero exit; inspect stderr and fix before retrying]".to_string()
                         } else {
                             String::new()
-                        }
+                        },
+                        merge_notice,
+                        outcome.terminal_footer
                     ),
                     log_handle: Some(format!("shell-{}", outcome.revision)),
                     revision: Some(outcome.revision),
                 })
+            }
+            Self::Terminal => {
+                #[cfg(target_os = "linux")]
+                {
+                    let (state, project, agent, session) = terminal_scope(ctx, run, sandbox)
+                        .ok_or_else(|| {
+                            ToolError::Workspace(
+                                "terminal state unavailable without a project and session".into(),
+                            )
+                        })?;
+                    let output = crate::terminal::Terminal::manage(
+                        state,
+                        project,
+                        agent,
+                        session,
+                        terminal_name(args)?,
+                        Self::arg_str(args, "action")?,
+                    )
+                    .map_err(ToolError::Workspace)?;
+                    Ok(ToolResult {
+                        output: output.to_string(),
+                        log_handle: None,
+                        revision: None,
+                    })
+                }
+                #[cfg(not(target_os = "linux"))]
+                Err(ToolError::Workspace("terminal state requires Linux".into()))
             }
             Self::Tests => {
                 let command = Self::arg_str(args, "command").unwrap_or("cargo test --quiet");
@@ -1249,6 +1345,40 @@ impl Builtin {
             ),
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn terminal_name(args: &Value) -> Result<&str, ToolError> {
+    match args.get("terminal") {
+        None => Ok(crate::terminal::DEFAULT),
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| ToolError::BadArguments("terminal must be a name".into())),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn terminal_scope<'a>(
+    ctx: &'a ToolContext<'_>,
+    run: Option<&'a ToolRun<'_>>,
+    sandbox: &'a Sandbox,
+) -> Option<(&'a Path, &'a str, &'a str, &'a str)> {
+    let state = sandbox.state_dir.as_deref()?;
+    let project = ctx.services.project.as_deref()?;
+    let agent = run
+        .map(|run| run.agent)
+        .or(ctx.services.agent.as_deref())
+        .unwrap_or(&ctx.owner);
+    let session = run
+        .and_then(|run| run.interaction.session_id)
+        .or_else(|| {
+            ctx.services
+                .attachment_scope
+                .as_ref()
+                .map(|(_, session)| session.as_str())
+        })
+        .unwrap_or(&ctx.card_id);
+    Some((state, project, agent, session))
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -2560,15 +2690,24 @@ pub fn schema(name: &str) -> Option<Value> {
             json!(["path"]),
         ),
         "managed_shell" => (
-            "Run one shell command in the workspace with confined writes. Only allowed paths are applied; other changes are denied and reported. Set secret_env to pass stored secrets by name for this command only. Never put secret values in arguments. Output is bounded.",
+            "Run one Bash command in a named terminal (default: default). Cwd and shell state persist in the session. Workspace changes are attributed only to allowed paths. Set secret_env to pass stored secrets by name for this command only.",
             json!({
                 "command": {"type": "string", "description": "Shell command"},
+                "terminal": {"type": "string", "description": "Terminal name; opens it on first use (max 4 including default)"},
                 "allowed": {"type": "array", "description": "Paths the command may write"},
                 "timeout": {"type": "integer", "description": "Seconds (1-900, default 120)"},
                 "secret_env": {"type":"object","additionalProperties":{"type":"string"},
                     "description":"Map each environment variable name to a secret stored in this project."}
             }),
             json!(["command"]),
+        ),
+        "terminal" => (
+            "List, show, reset, or close a terminal in this session. Reset reloads the profile on the next command. You cannot close default.",
+            json!({
+                "action": {"type": "string", "enum": ["list", "show", "reset", "close"]},
+                "terminal": {"type": "string", "description": "Name, default: default"}
+            }),
+            json!(["action"]),
         ),
         "diagnostics" => (
             "Get real compiler/language-server diagnostics. With a path: runs the LSP server for that file's language and returns its diagnostics (error/warning/info/hint) after opening the file. Without a path: runs cargo check for whole-workspace Rust diagnostics.",

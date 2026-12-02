@@ -1,4 +1,4 @@
-//! Workspace-only checkpoints. Git owns the object format, but none of the
+//! Workspace and terminal checkpoints. Git owns the file object format, but none of the
 //! project repository's index, refs, settings, hooks, or filters are used.
 
 use chrono::{DateTime, Duration, Utc};
@@ -52,6 +52,7 @@ pub struct Checkpoint {
     pub created_at: String,
     pub tool: String,
     pub changed: Vec<String>,
+    pub terminal_state_id: Option<String>,
     #[serde(skip)]
     pub(crate) root: PathBuf,
     #[serde(skip)]
@@ -98,12 +99,19 @@ struct Change {
 pub(crate) struct Plan {
     pub(crate) root: PathBuf,
     changes: BTreeMap<String, Change>,
+    #[cfg(target_os = "linux")]
+    #[serde(default)]
+    terminal: Option<crate::terminal::Snapshot>,
 }
 
 impl Plan {
     pub(crate) fn merge(&mut self, previous: Self) {
         if self.root.as_os_str().is_empty() {
             self.root = previous.root;
+        }
+        #[cfg(target_os = "linux")]
+        if previous.terminal.is_some() {
+            self.terminal = previous.terminal;
         }
         for (path, change) in previous.changes {
             self.changes.entry(path).or_insert(change);
@@ -147,7 +155,8 @@ pub struct Checkpoints {
 
 const COLUMNS: &str =
     "id, session_id, card_id, attempt_id, message_index, step, before_tree, created_at,
-     tool, changed, root, after_tree";
+     tool, changed, root, after_tree,
+     (SELECT id FROM checkpoint_terminal_states WHERE id=checkpoints.id)";
 
 impl Checkpoints {
     pub fn open(state: &Path) -> Result<Self> {
@@ -168,7 +177,8 @@ impl Checkpoints {
                  created_at TEXT NOT NULL, tool TEXT NOT NULL, changed TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS checkpoints_session ON checkpoints (session_id, seq);
-             CREATE INDEX IF NOT EXISTS checkpoints_card ON checkpoints (card_id, seq);",
+             CREATE INDEX IF NOT EXISTS checkpoints_card ON checkpoints (card_id, seq);
+             CREATE TABLE IF NOT EXISTS checkpoint_terminal_states (id TEXT PRIMARY KEY, state TEXT NOT NULL);",
         )
         .map_err(error)?;
         Ok(Self {
@@ -211,22 +221,30 @@ impl Checkpoints {
         }
         let _lease = self.workspace_lease(&root)?;
         let repo = self.repo(&root);
+        #[cfg(target_os = "linux")]
+        let terminal = scope
+            .session
+            .map(|session| {
+                crate::terminal::snapshot(self.dir.parent().expect("state directory"), session)
+            })
+            .transpose()?;
         let pending = {
-            let conn = self.lock()?;
+            let mut conn = self.lock()?;
+            let tx = conn.transaction().map_err(error)?;
             repo.init()?;
             let before = repo.capture()?;
             let id = format!("cp-{}", Uuid::new_v4());
             repo.pin(&id, "before", &before.tree)?;
             let (card, attempt) = scope.card.unzip();
             let step = if let Some(index) = scope.message_index {
-                conn.query_row(
+                tx.query_row(
                     "SELECT coalesce(max(step) + 1, 0) FROM checkpoints WHERE session_id=?1 AND message_index=?2",
                     params![scope.session, index], |row| row.get::<_, i64>(0),
                 ).map_err(error)?
             } else {
                 step as i64
             };
-            conn.execute(
+            tx.execute(
                 "INSERT INTO checkpoints (id, root, session_id, card_id, attempt_id,
                     message_index, step, before_tree, created_at, tool, changed)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'[]')",
@@ -244,6 +262,15 @@ impl Checkpoints {
                 ],
             )
             .map_err(error)?;
+            #[cfg(target_os = "linux")]
+            if let Some(terminal) = terminal {
+                tx.execute(
+                    "INSERT INTO checkpoint_terminal_states VALUES (?1, ?2)",
+                    params![id, serde_json::to_string(&terminal).map_err(error)?],
+                )
+                .map_err(error)?;
+            }
+            tx.commit().map_err(error)?;
             Pending { id, before }
         };
         let result = run();
@@ -297,6 +324,7 @@ impl Checkpoints {
             changed,
             root: PathBuf::from(row.get::<_, String>(10)?),
             after: row.get(11)?,
+            terminal_state_id: row.get(12)?,
         })
     }
 
@@ -385,6 +413,7 @@ impl Checkpoints {
         Ok(Plan {
             root: first.root.clone(),
             changes,
+            ..Plan::default()
         })
     }
 
@@ -438,25 +467,50 @@ impl Checkpoints {
             return Ok(Default::default());
         };
         let _lease = self.workspace_lease(&first.root)?;
-        let _conn = self.lock()?;
-        self.apply(&self.plan(&rows)?, force, false)
+        let conn = self.lock()?;
+        let (report, reverse) = self.apply(&self.plan(&rows)?, force, false)?;
+        #[cfg(target_os = "linux")]
+        let reverse = if let Some(id) = first.terminal_state_id.as_deref() {
+            let mut reverse = reverse;
+            let state_dir = self.dir.parent().expect("state directory");
+            let data: String = conn
+                .query_row(
+                    "SELECT state FROM checkpoint_terminal_states WHERE id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .map_err(error)?;
+            let target: crate::terminal::Snapshot = serde_json::from_str(&data).map_err(error)?;
+            reverse.terminal = Some(target.capture_current(state_dir)?);
+            target.restore(state_dir)?;
+            reverse
+        } else {
+            reverse
+        };
+        let _ = &conn;
+        Ok((report, reverse))
     }
 
     pub(crate) fn redo(&self, plan: &Plan, force: bool) -> Result<RestoreReport> {
-        if plan.changes.is_empty() {
-            return Ok(RestoreReport::default());
+        let mut report = RestoreReport::default();
+        if !plan.changes.is_empty() {
+            let _lease = self.workspace_lease(&plan.root)?;
+            let _conn = self.lock()?;
+            self.repo(&plan.root).check_redo_objects(plan)?;
+            report = self.apply(plan, force, false)?.0;
         }
-        let _lease = self.workspace_lease(&plan.root)?;
-        let _conn = self.lock()?;
-        self.repo(&plan.root).check_redo_objects(plan)?;
-        self.apply(plan, force, false).map(|(report, _)| report)
+        #[cfg(target_os = "linux")]
+        if let Some(terminal) = &plan.terminal {
+            terminal.restore(self.dir.parent().expect("state directory"))?;
+        }
+        Ok(report)
     }
 
     fn apply(&self, plan: &Plan, force: bool, dry: bool) -> Result<(RestoreReport, Plan)> {
         let mut report = RestoreReport::default();
         let mut redo = Plan {
             root: plan.root.clone(),
-            changes: BTreeMap::new(),
+            ..Plan::default()
         };
         if plan.changes.is_empty() {
             return Ok((report, redo));
@@ -556,6 +610,11 @@ impl Checkpoints {
             n += conn
                 .execute("DELETE FROM checkpoints WHERE id=?1", [&row.id])
                 .map_err(error)?;
+            conn.execute(
+                "DELETE FROM checkpoint_terminal_states WHERE id=?1",
+                [&row.id],
+            )
+            .map_err(error)?;
         }
         for entry in fs::read_dir(&self.dir).map_err(error)? {
             let path = entry.map_err(error)?.path();

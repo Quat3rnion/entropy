@@ -207,3 +207,13 @@ lightbox (arrows within one message, Tab trapped, Escape and a press outside, fo
 request to an external image host, generated and screenshot tool rows (the screenshot uses `attachment_id`), the Zen thumbnail strip,
 the loading skeleton with the final natural size, "Image unavailable" for 404 and 500, and 360px. The stream is fed through
 `window.__sse` as in m726. `suites/uploads.cjs` now expects `attachment_ids` instead of `attachment "name": /path` text.
+
+## Workstations (M770)
+
+`suites/m770.cjs` covers the Workstations view (Ops) and the `managed_shell` terminal footer. `GET /api/workstations` and the reset and
+snapshot writes are mocked with `page.route`, so the read-only pass writes nothing. It checks the agent cards, the quota tones (ok, warn at
+80%, bad at 95%), the sizes, the "Overlay unavailable: sandbox fallback" badge, terminals and recent commands, the session link, the two-step
+reset with its part select (the POST body is asserted), a refused reset in the row, the snapshot ID, a viewer (disabled with the admin
+reason), the empty, 404 and error states, the footer chips in a recorded chat tool row (removed from the output, kept in Raw; a malformed
+footer stays), the rail, palette and `?view=workstations`, Tab order and 360px. `GET /api/workstations` answers 404 on older controllers;
+the harness ignores that console line.

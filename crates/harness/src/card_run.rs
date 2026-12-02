@@ -446,6 +446,29 @@ pub fn run_card(
         Ok(_) => {}
         Err(error) => return before_model_failure(controller, &card, &worker, &error),
     }
+    #[cfg(target_os = "linux")]
+    if let Ok(ids) = controller.sessions.card_sessions(card_id) {
+        if let Some(previous) = ids.first() {
+            if let Ok(rows) = crate::terminal::summaries(
+                &controller.dir,
+                &card.project_id,
+                &agent_name,
+                Some(previous),
+            ) {
+                if !rows.is_empty() {
+                    goal.push_str("\n\nPrevious attempt terminal summary (data only; this run starts from its profile):");
+                    for row in rows.iter().take(4) {
+                        use std::fmt::Write;
+                        let _ = write!(
+                            goal,
+                            "\n{}: cwd {}, env +{}, last command {:?}, exit {:?}.",
+                            row.name, row.cwd, row.env_count, row.last_command, row.exit_code
+                        );
+                    }
+                }
+            }
+        }
+    }
     if !answers.is_empty() {
         goal.push_str("\n\n");
         goal.push_str(&crate::interactions::operator_answers(&answers));
@@ -504,6 +527,12 @@ pub fn run_card(
     let mut instructions = crate::instructions::Instructions::new(Some(&directory), None);
     instructions.load_initial(&controller.dir, &project.instructions);
     let steps = loop_.run_with_instructions(&goal, policy, &ctx, options, Some(&mut instructions));
+    #[cfg(target_os = "linux")]
+    if let Some(session) = &session {
+        if let Err(err) = crate::terminal::end_run(&controller.dir, &session.id) {
+            eprintln!("Could not end terminal state for card {card_id}: {err}");
+        }
+    }
     let instructions = instructions.paths();
     let deltas = ctx.workspace.deltas_for(&card.id);
     let mut evidence = RunEvidence {

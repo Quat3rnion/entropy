@@ -74,6 +74,31 @@ start() {
 
 start "$state"
 project="$(post /api/projects '{"name":"Backup test"}' | jq -er '.id')"
+cache_project="$(post /api/projects '{"name":"Cache-only workstation"}' | jq -er '.id')"
+request -X PATCH -H 'Content-Type: application/json' \
+  -d '{"workstation":{"cache_only":true}}' "$url/api/projects/$cache_project/settings" >/dev/null
+for id in "$project" "$cache_project"; do
+  workstation="$state/workstations/$id/worker"
+  mkdir -p "$workstation/home" "$workstation/upper" "$workstation/runs/active"
+  printf worker > "$workstation/identity"
+  printf 'saved home' > "$workstation/home/note"
+  printf 'saved overlay' > "$workstation/upper/example"
+  printf 'not durable' > "$workstation/runs/active/copy"
+done
+request -X PATCH -H 'Content-Type: application/json' \
+  -d '{"workstation":{"cache_only_agents":["temporary"]}}' "$url/api/projects/$project/settings" >/dev/null
+mkdir -p "$state/workstations/$project/temporary/home"
+printf temporary > "$state/workstations/$project/temporary/identity"
+printf 'cache only' > "$state/workstations/$project/temporary/home/note"
+lower_file="$(find /usr/local/bin -maxdepth 1 -type f -print -quit)"
+overlay_upper="$state/workstations/$project/worker/upper/local"
+mkdir -p "$overlay_upper/bin" "$scratch/overlay-work"
+bwrap --unshare-all --unshare-user --disable-userns --as-pid-1 \
+  --ro-bind /usr /usr --ro-bind-try /lib64 /lib64 \
+  --overlay-src /usr/local --overlay "$overlay_upper" "$scratch/overlay-work" /usr/local \
+  -- /usr/bin/rm -- "$lower_file"
+chmod u+rwx "$scratch/overlay-work/work"
+[ -f "$lower_file" ]
 cards="/api/projects/$project/cards"
 card="$(post "$cards" '{"title":"Before backup","body":"must survive"}' | jq -er '.id')"
 note() {
@@ -173,6 +198,11 @@ jq -e --arg probe "state/$probe" '
     .size > 0 and (.sha256 | length == 64))
 ' "$backup/MANIFEST.json" >/dev/null
 [ "$(sqlite3 -batch -readonly "$backup/state/$probe" 'SELECT n FROM probe;')" = 42 ]
+[ "$(cat "$backup/state/workstations/$project/worker/home/note")" = "saved home" ]
+[ "$(cat "$backup/state/workstations/$project/worker/upper/example")" = "saved overlay" ]
+[ ! -e "$backup/state/workstations/$project/worker/runs" ]
+[ ! -e "$backup/state/workstations/$cache_project" ]
+[ ! -e "$backup/state/workstations/$project/temporary" ]
 [ -z "$(find "$backup" \( -name '*-wal' -o -name '*-shm' \) -print -quit)" ]
 after="$(cat "$scratch/writes")"
 [ "$after" -gt "$before" ]
@@ -246,6 +276,14 @@ ENTROPY_STATE_DIR="$restored" "$ROOT/scripts/restore.sh" "$scratch/backups/lates
 [ "$(readlink "$restored/nested/link")" = 'plain file' ]
 [ "$(cat "$restored/nested/link")" = 'regular attachment' ]
 [ "$(sqlite3 -batch -readonly "$restored/$probe" 'SELECT n FROM probe;')" = 42 ]
+[ "$(cat "$restored/workstations/$project/worker/home/note")" = "saved home" ]
+mkdir "$scratch/restore-overlay-work"
+bwrap --unshare-all --unshare-user --disable-userns --as-pid-1 \
+  --ro-bind /usr /usr --ro-bind-try /lib64 /lib64 \
+  --overlay-src /usr/local \
+  --overlay "$restored/workstations/$project/worker/upper/local" "$scratch/restore-overlay-work" /usr/local \
+  -- /usr/bin/test ! -e "$lower_file"
+chmod u+rwx "$scratch/restore-overlay-work/work"
 start "$restored"
 request "$url/api/projects" | jq -e --arg id "$project" 'any(.[]; .id == $id)' >/dev/null
 request "$url$cards" | jq -e --arg id "$card" 'any(.[]; .id == $id)' >/dev/null
