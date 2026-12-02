@@ -1,6 +1,7 @@
 //! One controller-owned Chromium session, isolated by scope and driven over
 //! a private CDP pipe. No debug port, global browser profile, or shell input.
 
+use crate::browser_proxy::{Destinations, Proxy};
 use crate::chat_attachments::{AttachmentKind, AttachmentStore};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
@@ -27,6 +28,7 @@ struct Request {
     scope: Scope,
     attachment_scope: Option<(Arc<AttachmentStore>, String)>,
     args: Value,
+    destinations: Destinations,
     deadline: Instant,
     reply: mpsc::Sender<Result<String, String>>,
 }
@@ -40,6 +42,7 @@ pub struct Browser {
     root: PathBuf,
     executable: Option<PathBuf>,
     worker: Mutex<Option<Worker>>,
+    controller_address: Mutex<Option<std::net::SocketAddr>>,
 }
 
 fn executable(path: &Path) -> bool {
@@ -89,6 +92,12 @@ impl Browser {
             root: root.into(),
             executable: None,
             worker: Mutex::new(None),
+            controller_address: Mutex::new(
+                std::env::var("ENTROPY_LISTEN")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .or_else(|| "127.0.0.1:8080".parse().ok()),
+            ),
         }
     }
 
@@ -98,14 +107,32 @@ impl Browser {
         browser
     }
 
-    pub(crate) fn call(
+    pub(crate) fn set_controller_address(&self, address: std::net::SocketAddr) {
+        if let Ok(mut current) = self.controller_address.lock() {
+            *current = Some(address);
+        }
+    }
+
+    pub(crate) fn destinations(&self, allowlist: &[String]) -> Result<Destinations, String> {
+        Ok(Destinations {
+            controller: *self
+                .controller_address
+                .lock()
+                .map_err(|err| err.to_string())?,
+            allowlist: allowlist.to_vec(),
+        })
+    }
+
+    pub fn call(
         &self,
         project: &str,
         card: Option<&str>,
         session: Option<&str>,
         attachment_scope: Option<(Arc<AttachmentStore>, String)>,
         args: &Value,
+        allowlist: &[String],
     ) -> Result<String, String> {
+        let destinations = self.destinations(allowlist)?;
         let action = args["action"]
             .as_str()
             .ok_or("browser action is required")?;
@@ -115,18 +142,7 @@ impl Browser {
                     .as_str()
                     .filter(|url| url.len() <= 4096)
                     .ok_or("browser URL is required (up to 4096 bytes)")?;
-                let url =
-                    url::Url::parse(url).map_err(|_| "browser allows only http and https URLs")?;
-                if !matches!(url.scheme(), "http" | "https")
-                    || url.host().is_none()
-                    || !url.username().is_empty()
-                    || url.password().is_some()
-                {
-                    return Err(
-                        "browser allows only http and https URLs without embedded credentials"
-                            .into(),
-                    );
-                }
+                destinations.check_url(url)?;
             }
             "click" | "type" => {
                 args["selector"]
@@ -174,6 +190,7 @@ impl Browser {
             scope,
             attachment_scope,
             args: args.clone(),
+            destinations,
             reply,
             deadline,
         })
@@ -199,7 +216,7 @@ impl Drop for Browser {
 }
 
 fn serve(recv: mpsc::Receiver<Request>, root: PathBuf, executable: PathBuf) {
-    let mut active: Option<(Scope, Page)> = None;
+    let mut active: Option<(Scope, Destinations, Page)> = None;
     let mut last_used = Instant::now();
     loop {
         let request = if active.is_some() {
@@ -227,22 +244,28 @@ fn serve(recv: mpsc::Receiver<Request>, root: PathBuf, executable: PathBuf) {
         let action = request.args["action"].as_str().expect("validated action");
         let result = if active
             .as_ref()
-            .is_some_and(|(scope, _)| scope != &request.scope)
+            .is_some_and(|(scope, _, _)| scope != &request.scope)
         {
             Err("browser in use by another session or card".into())
         } else if action == "close" {
             active = None;
             Ok("browser closed".into())
         } else {
+            if active
+                .as_ref()
+                .is_some_and(|(_, policy, _)| policy != &request.destinations)
+            {
+                active = None;
+            }
             let open = if active.is_none() && action == "open" {
-                Page::launch(&executable, request.deadline)
-                    .map(|page| active = Some((request.scope, page)))
+                Page::launch(&executable, request.destinations.clone(), request.deadline)
+                    .map(|page| active = Some((request.scope, request.destinations, page)))
             } else {
                 Ok(())
             };
             open.and_then(|()| {
                 last_used = Instant::now();
-                let (_, page) = active
+                let (_, _, page) = active
                     .as_mut()
                     .ok_or("no browser session; use browser open first")?;
                 let result = page.action(
@@ -272,6 +295,7 @@ struct Page {
     next_id: u64,
     loaded: Option<String>,
     failed: bool,
+    proxy: Proxy,
 }
 
 impl Drop for Page {
@@ -298,8 +322,13 @@ impl Drop for Page {
 }
 
 impl Page {
-    fn launch(binary: &Path, deadline: Instant) -> Result<Self, String> {
+    fn launch(
+        binary: &Path,
+        destinations: Destinations,
+        deadline: Instant,
+    ) -> Result<Self, String> {
         let binary = binary.canonicalize().map_err(|_| MISSING)?;
+        let proxy = Proxy::start(destinations).map_err(|err| format!("browser proxy: {err}"))?;
         // Chromium creates a Unix socket underneath TMPDIR. Keep the path
         // short even when the controller state is deeply nested.
         let scratch = Path::new("/arboretum");
@@ -333,10 +362,15 @@ impl Page {
                 "--disable-crash-reporter",
                 "--disable-dev-shm-usage",
                 "--disable-gpu",
+                "--disable-quic",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                "--proxy-bypass-list=<-loopback>",
+                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
                 "--window-size=1280,800",
-                "about:blank",
             ])
+            .arg(format!("--proxy-server=http://{}", proxy.address()))
             .arg(format!("--user-data-dir={}", profile.display()))
+            .arg("about:blank")
             .current_dir(&profile)
             .env_clear()
             .env("HOME", &profile)
@@ -369,6 +403,7 @@ impl Page {
             next_id: 1,
             loaded: None,
             failed: false,
+            proxy,
         };
         page.writer = Some(
             thread::Builder::new()
@@ -529,9 +564,13 @@ impl Page {
         let action = args["action"].as_str().expect("validated action");
         if action == "open" {
             self.loaded = None;
+            self.proxy.take_blocked();
             let page = self.cdp("Page.navigate", json!({"url": args["url"]}), true, deadline)?;
             if page.get("errorText").is_some() || page["isDownload"] == true {
-                return Err("Chromium could not open the URL".into());
+                return Err(self
+                    .proxy
+                    .take_blocked()
+                    .unwrap_or_else(|| "Chromium could not open the URL".into()));
             }
             if let Some(loader_id) = page["loaderId"].as_str() {
                 while self.loaded.as_deref() != Some(loader_id) {

@@ -563,7 +563,8 @@ fn screenshot_is_a_scoped_attachment_and_legacy_png_route_still_works() {
         return;
     }
     let site = Server::http("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", site.server_addr());
+    let address = site.server_addr().to_string();
+    let url = format!("http://{address}");
     std::thread::spawn(move || {
         let request = site.recv_timeout(Duration::from_secs(15)).unwrap().unwrap();
         let _ = request.respond(
@@ -580,6 +581,12 @@ fn screenshot_is_a_scoped_attachment_and_legacy_png_route_still_works() {
     ]);
     let controller = controller("m59-screenshot");
     let project = controller.board.create_project("browser").unwrap().id;
+    let mut settings = controller.board.project_settings(&project).unwrap();
+    settings.sandbox.browser_allowlist = vec![address];
+    controller
+        .board
+        .set_project_settings(&project, &settings)
+        .unwrap();
     let provider = provider(&controller, &base, ProviderProtocol::OpenAI);
     let api = Api::new(controller.clone());
     let mut frames = Vec::new();

@@ -634,6 +634,12 @@ pub struct WorktreeStatus {
 pub fn worktree_status(directory: &std::path::Path) -> Result<WorktreeStatus, String> {
     let run = |args: &[&str]| -> Result<String, String> {
         let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+            ])
             .args(args)
             .current_dir(directory)
             .output()
@@ -729,7 +735,13 @@ pub fn diff_against(
     base: &str,
 ) -> Result<BTreeMap<String, String>, String> {
     let out = std::process::Command::new("git")
-        .args(["diff", "--name-only", base])
+        .args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            base,
+        ])
         .current_dir(directory)
         .output()
         .map_err(|e| e.to_string())?;
@@ -742,7 +754,7 @@ pub fn diff_against(
             continue;
         }
         let patch = std::process::Command::new("git")
-            .args(["diff", base, "--", name])
+            .args(["diff", "--no-ext-diff", "--no-textconv", base, "--", name])
             .current_dir(directory)
             .output()
             .map_err(|e| e.to_string())?;

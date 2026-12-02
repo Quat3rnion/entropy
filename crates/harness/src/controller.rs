@@ -525,10 +525,14 @@ impl Controller {
             .map(|window| (window as usize).saturating_mul(3) / 4)
             .unwrap_or(96_000);
         let record = adapter.record();
+        let project_settings = self
+            .board
+            .project_settings(project_id)
+            .map_err(|err| err.to_string())?;
         let policy = crate::agent::ProjectPolicy {
             inference: crate::chat_tools::ProviderAdapter::route_for(provider),
-            local_only: false,
-            offline: false,
+            local_only: project_settings.local_only,
+            offline: project_settings.offline,
         };
         let vision = provider.accepts_images(&provider.model);
         let mut earlier = Vec::new();
@@ -600,6 +604,7 @@ impl Controller {
                 schedules: Some(self.schedules.clone()),
                 agent: Some(agent.name.clone()),
                 project: Some(project_id.to_string()),
+                state_dir: Some(self.dir.clone()),
                 attachment_scope: Some((
                     self.attachments.clone(),
                     attachment_scope(project_id, session_id),
@@ -2230,6 +2235,7 @@ impl Controller {
                             schedules: Some(self.schedules.clone()),
                             agent: Some("orchestrator".to_string()),
                             project: Some(project_id.to_string()),
+                            state_dir: Some(self.dir.clone()),
                             attachment_scope: Some((
                                 self.attachments.clone(),
                                 attachment_scope(project_id, session_id),

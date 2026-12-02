@@ -1,0 +1,117 @@
+M61 - Worker sandbox and browser destinations
+============================================
+
+Reproduction
+------------
+Environment: Linux, bubblewrap 0.13.1, Landlock via util-linux setpriv.
+The combined bwrap and Landlock launch probe succeeded on this host.
+Build environment: TMPDIR=/arboretum,
+CARGO_TARGET_DIR=/arboretum/entropy-wt-sandbox-target,
+CARGO_PROFILE_DEV_DEBUG=0, CARGO_BUILD_JOBS=4.
+
+RED: cargo test -p harness --test m61_sandbox -- --nocapture
+Before the hub had process confinement, managed_shell ran successfully but
+the disposable fixture recorded (host write, state read, host connection)
+as (true, true, true). Expected (false, false, false). Exit 101.
+
+GREEN: same command after worker confinement. The command still completed,
+and the three observations were (false, false, false). Exit 0.
+The expanded m61 suite checks Rust build and tests, named secret
+delivery and output redaction, required/best-effort/off behavior with an
+absent bwrap, trace marking, host versus isolated network and offline
+overrides, browser destination denial, allowlisted navigation, and a
+redirect that could not reach a second loopback listener, and read-only
+Git status from an isolated worktree with checkout filters disabled.
+
+Focused compatibility: m61_sandbox 8/8, m45_card_run 9/9,
+m3_4_verifier 2/2, m1_4_execution 5/5, m26_knowledge_tools 8/8,
+m32_registry_mcp 7/7, m42_gap_fixes 5/5, m58_interactions 14/14,
+and m59_images 10/10. The browser checks used installed Chromium.
+
+Isolated reruns under an exclusive build-queue slot:
+  cargo test -p harness --test m38_lsp -- --test-threads=1: 5/5 passed.
+  cargo test -p harness --test m44_parallel_tools -- --test-threads=1: 3/3 passed.
+
+Final workspace: cargo test --workspace --no-fail-fast passed 401 tests
+across 103 targets (0 failed, 0 ignored; the M61 child check is not counted
+twice). Both m38_lsp and m44_parallel_tools also passed in this run.
+cargo fmt --all -- --check and git diff --check passed.
+
+API and policy
+--------------
+GET /api/sandbox reports available, mechanism ("bwrap+landlock", "bwrap",
+or "none"), version, and reason. It probes namespace startup, not just
+the presence of an executable. ENTROPY_BWRAP is an absolute, operator-set
+override for the launcher.
+
+GET and PUT /api/projects/{project}/settings keep the existing publish
+policy response and add these durable settings:
+  sandbox.mode: required (default), best_effort, off
+  sandbox.network: none (default), host
+  sandbox.browser_allowlist: exact host:port entries, default []
+  offline: boolean, default false
+  local_only: boolean, default false
+PUT replaces worker settings; omitted fields take defaults. When HTTP
+sign-in is enabled, a settings write requires the admin role. Offline and
+local-only override sandbox.network and prevent an unconfined fallback.
+Without those stronger flags, selecting an unconfined mode gives up
+namespace and network isolation; results and traces say "unconfined: ...".
+The controller's own browser listen address cannot be allowlisted. A
+wildcard listener reserves its port for all addresses.
+
+Isolation details
+-----------------
+Worker commands receive the workspace, a private tmpfs and HOME, private
+/proc and /dev, /usr and system executable/library directories read-only,
+and individual /etc files for NSS, dynamic linking, DNS (host mode), and
+TLS roots. /etc/shadow, the controller state and secret store, ambient
+credentials, normal user-home contents, and Cargo configuration and
+credentials are not mounted. Installed Rust toolchains, Cargo cached
+registry/git data and executables, and detected Node bin/modules are
+read-only. Cargo and rustup have private temporary metadata directories;
+CARGO_TARGET_DIR is inside the workspace. Dependency downloads and custom
+host toolchains are not guaranteed to work; install or vendor dependencies
+before running a default no-network project. Worktree Git metadata is
+read-only for worker commands.
+
+Landlock is installed inside bubblewrap, before exec of the worker
+command, so applying its rules does not interfere with namespace mounting.
+If a usable Landlock launcher is absent, the advertised mechanism is
+bwrap; bwrap remains mandatory by default. No command is retried
+unconfined because of its exit code or stderr. Named secrets are passed
+using an anonymous descriptor, not bwrap's argv or the ambient environment.
+
+Chromium uses a mandatory HTTP/CONNECT proxy with implicit loopback bypass
+disabled. The proxy checks every DNS answer, then connects to a checked
+numeric address. Fresh requests, including redirects and subresources,
+pass through the proxy; Chromium does not resolve destination names itself.
+HTTP CONNECT keeps TLS end-to-end. QUIC and non-proxied WebRTC UDP are
+disabled. web_lookup requests use the same destination check and pinned
+resolution, and do not follow redirects. There is no built-in web_fetch.
+
+The process sandbox does not replace the claim service. Shared-tree
+snapshot/restore and isolated-worktree delta application still apply.
+Operator-side provider endpoints (except the guarded web_lookup path),
+the operator-configured web-search plugin, HTTP MCP servers, and explicit
+operator MCP connection probes are not worker subprocesses. Agent-invoked stdio
+MCP does run in the workspace sandbox, so its executable must be visible
+there and its network needs must match project policy. Enrolled checkout
+roots are also an operator trust decision: a pre-existing hardlink inside an enrolled checkout is not
+equivalent to a separate file. Network host mode deliberately grants access
+to the host network from shell commands; the browser policy is separate.
+
+Change map
+----------
+crates/harness/src/sandbox.rs: process launch, mounts, environment, Landlock,
+network modes, and runtime probe.
+crates/harness/src/browser.rs and browser_proxy.rs: Chromium policy and
+DNS-pinned proxy; provider_capabilities.rs reuses the destination guard.
+crates/harness/src/execution.rs, tools.rs, lsp.rs, mcp_runtime.rs,
+verifier.rs, assembler.rs, fixture.rs and gitlab.rs: worker dispatch,
+attribution, checks and Git callback controls.
+crates/harness/src/board.rs, server.rs, controller.rs, card_run.rs,
+agent.rs and crates/cli/src/main.rs: project settings, run scopes and
+observability.
+crates/harness/tests/m61_sandbox.rs: sandbox integration evidence;
+m42_gap_fixes.rs, m58_interactions.rs and m59_images.rs: explicit loopback
+fixture allowlists. Cargo.lock, Cargo.toml and lib.rs wire libc and modules.

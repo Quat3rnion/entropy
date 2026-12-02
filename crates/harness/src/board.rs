@@ -233,7 +233,13 @@ impl Board {
               );",
         )
         .map_err(|e| BoardError::Io(e.to_string()))?;
-        for column in ["directory", "git_url", "default_branch", "instructions"] {
+        for column in [
+            "directory",
+            "git_url",
+            "default_branch",
+            "instructions",
+            "worker_settings",
+        ] {
             let exists = conn
                 .prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name = ?1")
                 .and_then(|mut stmt| stmt.exists(params![column]))
@@ -363,7 +369,90 @@ impl Board {
         id: &str,
         instructions: &[String],
     ) -> Result<(), BoardError> {
-        if instructions
+        self.update_project_configuration(id, |paths, _| {
+            *paths = instructions.to_vec();
+            Ok(())
+        })
+        .map(|_| ())
+    }
+
+    pub fn project_settings(
+        &self,
+        id: &str,
+    ) -> Result<crate::sandbox::ProjectSettings, BoardError> {
+        let conn = self.lock()?;
+        let settings: Option<String> = conn
+            .query_row(
+                "SELECT worker_settings FROM projects WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(|err| match err {
+                rusqlite::Error::QueryReturnedNoRows => BoardError::NotFound(id.into()),
+                _ => BoardError::Io(err.to_string()),
+            })?;
+        settings
+            .map(|json| serde_json::from_str(&json).map_err(|err| BoardError::Io(err.to_string())))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
+    pub fn set_project_settings(
+        &self,
+        id: &str,
+        settings: &crate::sandbox::ProjectSettings,
+    ) -> Result<(), BoardError> {
+        self.update_project_configuration(id, |_, current| {
+            *current = settings.clone();
+            Ok(())
+        })
+        .map(|_| ())
+    }
+
+    fn read_project_configuration(
+        conn: &Connection,
+        id: &str,
+    ) -> Result<(Vec<String>, crate::sandbox::ProjectSettings), BoardError> {
+        let (paths, settings): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT instructions, worker_settings FROM projects WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(board_io)?
+            .ok_or_else(|| BoardError::NotFound(id.into()))?;
+        let paths = serde_json::from_str(paths.as_deref().unwrap_or("[]"))
+            .map_err(|err| BoardError::Corrupt(err.to_string()))?;
+        let settings = serde_json::from_str(settings.as_deref().unwrap_or("{}"))
+            .map_err(|err| BoardError::Corrupt(err.to_string()))?;
+        Ok((paths, settings))
+    }
+
+    pub(crate) fn project_configuration(
+        &self,
+        id: &str,
+    ) -> Result<(Vec<String>, crate::sandbox::ProjectSettings), BoardError> {
+        Self::read_project_configuration(&*self.lock()?, id)
+    }
+
+    /// Apply a settings change against one row version, with no partial write
+    /// if validation fails or a concurrent PATCH updates another field.
+    pub(crate) fn update_project_configuration(
+        &self,
+        id: &str,
+        update: impl FnOnce(
+            &mut Vec<String>,
+            &mut crate::sandbox::ProjectSettings,
+        ) -> Result<(), BoardError>,
+    ) -> Result<(Vec<String>, crate::sandbox::ProjectSettings), BoardError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        let (mut paths, mut settings) = Self::read_project_configuration(&tx, id)?;
+        update(&mut paths, &mut settings)?;
+        if paths
             .iter()
             .any(|path| !crate::instructions::valid_pattern(path))
         {
@@ -371,20 +460,27 @@ impl Board {
                 "instructions must be valid relative file or glob patterns".into(),
             ));
         }
-        let payload = serde_json::to_string(instructions)
-            .map_err(|error| BoardError::Io(error.to_string()))?;
-        if self
-            .lock()?
-            .execute(
-                "UPDATE projects SET instructions = ?1 WHERE id = ?2",
-                params![payload, id],
-            )
-            .map_err(board_io)?
-            == 0
-        {
-            return Err(BoardError::NotFound(id.into()));
-        }
-        Ok(())
+        crate::browser_proxy::validate_allowlist(&settings.sandbox.browser_allowlist)
+            .map_err(BoardError::Io)?;
+        let paths_json =
+            serde_json::to_string(&paths).map_err(|err| BoardError::Io(err.to_string()))?;
+        let settings_json =
+            serde_json::to_string(&settings).map_err(|err| BoardError::Io(err.to_string()))?;
+        tx.execute(
+            "UPDATE projects SET instructions = ?1, worker_settings = ?2 WHERE id = ?3",
+            params![paths_json, settings_json, id],
+        )
+        .map_err(board_io)?;
+        tx.commit().map_err(board_io)?;
+        Ok((paths, settings))
+    }
+
+    pub(crate) fn record_sandbox_event(
+        &self,
+        card_id: &str,
+        detail: &str,
+    ) -> Result<(), BoardError> {
+        Self::event(&*self.lock()?, card_id, "sandbox.unconfined", detail)
     }
 
     /// Remove a project that was created but never enrolled successfully.

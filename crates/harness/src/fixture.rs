@@ -3,7 +3,7 @@
 use crate::types::{scratch_root, ClaimError, FileClaim, Revision};
 use crate::workspace::Workspace;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use uuid::Uuid;
 
 /// A throwaway repository with a committed baseline and an uncommitted
@@ -67,8 +67,12 @@ impl DisposableRepo {
     }
 
     pub fn git(&self, args: &[&str]) -> Output {
-        Command::new("git")
-            .args(args)
+        let mut git = if args.starts_with(&["worktree", "add"]) {
+            crate::execution::checkout_git(&self.root).expect("inspect Git checkout filters")
+        } else {
+            crate::execution::controller_git()
+        };
+        git.args(args)
             .current_dir(&self.root)
             .output()
             .expect("run git")

@@ -25,6 +25,7 @@ rusqlite.workspace = true
 tiny_http.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.191"
 rustix.workspace = true
 
 [dev-dependencies]

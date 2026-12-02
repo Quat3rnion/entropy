@@ -6,6 +6,7 @@
 //! docs/evidence/M1.4-isolation.md.
 
 use crate::attribution::AttributionError;
+use crate::sandbox::Sandbox;
 use crate::types::{scratch_root, ClaimError, FileClaim, Revision};
 use crate::workspace::Workspace;
 use std::collections::HashMap;
@@ -13,7 +14,7 @@ use std::fmt;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
 use std::sync::Mutex;
 use uuid::Uuid;
 
@@ -67,16 +68,17 @@ impl WorktreeGuard {
         } else {
             format!("entropy/{card}")
         };
-        let out = Command::new("git")
+        let out = checkout_git(main_repo)
+            .map_err(|e| ClaimError::Io(format!("git worktree configuration: {e}")))?
             .args([
                 "worktree",
                 "add",
                 "-b",
                 &branch,
+                "--",
                 root.to_str().unwrap(),
                 base,
             ])
-            .current_dir(main_repo)
             .output()
             .map_err(|e| ClaimError::Io(format!("git worktree: {e}")))?;
         if !out.status.success() {
@@ -96,7 +98,7 @@ impl WorktreeGuard {
 impl Drop for WorktreeGuard {
     fn drop(&mut self) {
         if self.registered {
-            let _ = Command::new("git")
+            let _ = controller_git()
                 .args(["worktree", "remove", "--force", self.root.to_str().unwrap()])
                 .current_dir(&self.main_repo)
                 .output();
@@ -114,7 +116,7 @@ pub enum Isolation {
     Exclusive,
     /// Run in a separate worktree and apply only claimed paths back.
     IsolatedWorktree,
-    /// Mount the host read-only, except for allowed files claimed by this owner.
+    /// Mount the workspace read-only, except for files claimed by this owner.
     Bubblewrap,
 }
 
@@ -132,6 +134,65 @@ impl fmt::Display for Isolation {
 
 static EXCLUSIVE: Mutex<()> = Mutex::new(());
 
+/// Controller-side Git operations must not run repository callbacks. Worker
+/// Git tools run inside the sandbox; these commands provision or tear down
+/// the filesystem that those tools will see.
+pub(crate) fn controller_git() -> Command {
+    let mut command = Command::new("git");
+    command.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+    ]);
+    command
+}
+
+pub(crate) fn checkout_git(root: &Path) -> std::io::Result<Command> {
+    // Worktree checkout can invoke a configured filter for a tracked
+    // .gitattributes entry even with all hooks disabled. Neutralize all
+    // available drivers; later worker commands can use them in the sandbox.
+    let filters = controller_git()
+        .current_dir(root)
+        .args([
+            "config",
+            "--null",
+            "--name-only",
+            "--get-regexp",
+            r"^filter\..*\.",
+        ])
+        .output()?;
+    if !filters.status.success() && filters.status.code() != Some(1) {
+        return Err(std::io::Error::other(
+            "could not inspect Git checkout filters",
+        ));
+    }
+    let mut command = controller_git();
+    let mut names = std::collections::BTreeSet::new();
+    for key in filters
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|key| !key.is_empty())
+    {
+        let key = std::str::from_utf8(key).map_err(std::io::Error::other)?;
+        if let Some((driver, _)) = key.rsplit_once('.') {
+            names.insert(driver);
+        }
+    }
+    for driver in names {
+        for (key, value) in [
+            ("process", ""),
+            ("smudge", ""),
+            ("clean", ""),
+            ("required", "false"),
+        ] {
+            command.arg("-c").arg(format!("{driver}.{key}={value}"));
+        }
+    }
+    command.current_dir(root);
+    Ok(command)
+}
+
 #[derive(Debug, Clone)]
 pub struct ProcessOutcome {
     pub isolation: Isolation,
@@ -141,6 +202,7 @@ pub struct ProcessOutcome {
     pub applied_paths: Vec<String>,
     pub denied_paths: Vec<String>,
     pub revision: Revision,
+    pub unconfined: Option<String>,
 }
 
 /// A child process whose writes are checked against the workspace claims.
@@ -153,6 +215,7 @@ pub struct ManagedProcess<'a> {
     /// Base branch for an isolated worktree; defaults to HEAD.
     pub worktree_base: Option<String>,
     secret_env: HashMap<String, String>,
+    sandbox: Sandbox,
 }
 
 impl<'a> ManagedProcess<'a> {
@@ -165,6 +228,7 @@ impl<'a> ManagedProcess<'a> {
             isolation: Isolation::Confined,
             worktree_base: None,
             secret_env: HashMap::new(),
+            sandbox: Sandbox::default(),
         }
     }
 
@@ -175,6 +239,11 @@ impl<'a> ManagedProcess<'a> {
 
     pub(crate) fn with_secret_env(mut self, name: &str, value: String) -> Self {
         self.secret_env.insert(name.into(), value);
+        self
+    }
+
+    pub(crate) fn with_sandbox(mut self, sandbox: Sandbox) -> Self {
+        self.sandbox = sandbox;
         self
     }
 
@@ -244,6 +313,23 @@ impl<'a> ManagedProcess<'a> {
         changed
     }
 
+    fn rewind_existing(root: &Path, path: &str, original: &[u8]) -> Result<(), ClaimError> {
+        let file = root.join(path);
+        let canonical_root = root
+            .canonicalize()
+            .map_err(|err| ClaimError::Io(err.to_string()))?;
+        if file.canonicalize().ok() != Some(canonical_root.join(path))
+            || !file
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.nlink() == 1)
+        {
+            return Err(ClaimError::Io(format!(
+                "cannot restore {path}: unsafe file"
+            )));
+        }
+        std::fs::write(file, original).map_err(|e| ClaimError::Io(format!("restore {path}: {e}")))
+    }
+
     fn restore_removed(root: &Path, path: &str, original: &[u8]) -> Result<(), ClaimError> {
         let root = root
             .canonicalize()
@@ -264,36 +350,15 @@ impl<'a> ManagedProcess<'a> {
             .map_err(|e| ClaimError::Io(format!("restore {path}: {e}")))
     }
 
-    fn bubblewrap(
+    fn writable_files(
         &self,
         root: &Path,
         before: &HashMap<String, Vec<u8>>,
-        program: &str,
-        args: &[&str],
-    ) -> Result<Output, ClaimError> {
-        const BWRAP: &str = "/usr/bin/bwrap";
-        std::fs::metadata(BWRAP)
-            .map_err(|e| ClaimError::Io(format!("bwrap unavailable at {BWRAP}: {e}")))?;
+    ) -> Result<Vec<PathBuf>, ClaimError> {
         let root = root
             .canonicalize()
             .map_err(|e| ClaimError::Io(format!("resolve workspace: {e}")))?;
-        let mut cmd = Command::new(BWRAP);
-        cmd.args([
-            "--die-with-parent",
-            "--new-session",
-            "--unshare-pid",
-            "--ro-bind",
-            "/",
-            "/",
-            "--dev",
-            "/dev",
-            "--proc",
-            "/proc",
-            "--remount-ro",
-            "/proc",
-        ])
-        .arg("--chdir")
-        .arg(&root);
+        let mut files = Vec::new();
         for path in &self.allowed {
             if !before.contains_key(path) {
                 return Err(ClaimError::Io(format!(
@@ -325,38 +390,9 @@ impl<'a> ManagedProcess<'a> {
                     "bubblewrap: {path} must be a regular file without symlink or hardlink aliases"
                 )));
             }
-            cmd.arg("--bind").arg(&file).arg(&file);
+            files.push(file);
         }
-        cmd.arg("--")
-            .arg(program)
-            .args(args)
-            .envs(&self.secret_env)
-            .output()
-            .map_err(|e| ClaimError::Io(format!("cannot start bwrap at {BWRAP}: {e}")))
-    }
-
-    fn invoke(
-        &self,
-        root: &Path,
-        before: &HashMap<String, Vec<u8>>,
-        program: &str,
-        args: &[&str],
-    ) -> Result<(i32, String, String), ClaimError> {
-        let out = if self.isolation == Isolation::Bubblewrap {
-            self.bubblewrap(root, before, program, args)?
-        } else {
-            Command::new(program)
-                .args(args)
-                .current_dir(root)
-                .envs(&self.secret_env)
-                .output()
-                .map_err(|e| ClaimError::Io(format!("run {program}: {e}")))?
-        };
-        Ok((
-            out.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&out.stdout).to_string(),
-            String::from_utf8_lossy(&out.stderr).to_string(),
-        ))
+        Ok(files)
     }
 
     /// Run the command, keeping only allowed changes and recording them as
@@ -388,8 +424,34 @@ impl<'a> ManagedProcess<'a> {
             .map(|g| g.root.as_path())
             .unwrap_or(&self.ws.root);
 
+        self.sandbox
+            .assert_root(actual_root)
+            .map_err(ClaimError::Io)?;
         let before = Self::snapshot(actual_root)?;
-        let (exit_status, stdout, stderr) = self.invoke(actual_root, &before, program, args)?;
+        let writable_files = if self.isolation == Isolation::Bubblewrap {
+            Some(self.writable_files(actual_root, &before)?)
+        } else {
+            None
+        };
+        let secrets = self
+            .secret_env
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect::<Vec<_>>();
+        let child = self
+            .sandbox
+            .run(
+                actual_root,
+                program,
+                args,
+                &secrets,
+                writable_files.as_deref(),
+                "target",
+            )
+            .map_err(ClaimError::Io)?;
+        let exit_status = child.output.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&child.output.stdout);
+        let stderr = String::from_utf8_lossy(&child.output.stderr);
         let after = Self::snapshot(actual_root)?;
         let changed = Self::changes(&before, &after);
 
@@ -410,9 +472,10 @@ impl<'a> ManagedProcess<'a> {
                 // Rewind the shared file to its claimed base before recording,
                 // so the delta is validated against the version the worker
                 // actually started from.
-                if let Some(original) = before.get(&path) {
-                    std::fs::write(self.ws.root.join(&path), original)
-                        .map_err(|e| ClaimError::Io(format!("rewind {path}: {e}")))?;
+                if self.isolation != Isolation::IsolatedWorktree {
+                    if let Some(original) = before.get(&path) {
+                        Self::rewind_existing(&self.ws.root, &path, original)?;
+                    }
                 }
                 self.ws.edit(self.card_id, &path, self.owner, content)?;
                 applied.push(path);
@@ -424,8 +487,7 @@ impl<'a> ManagedProcess<'a> {
                 if self.isolation != Isolation::IsolatedWorktree {
                     if let Some(original) = before.get(&path) {
                         if after.contains_key(&path) {
-                            std::fs::write(self.ws.root.join(&path), original)
-                                .map_err(|e| ClaimError::Io(format!("restore {path}: {e}")))?;
+                            Self::rewind_existing(&self.ws.root, &path, original)?;
                         } else {
                             Self::restore_removed(&self.ws.root, &path, original)?;
                         }
@@ -446,8 +508,8 @@ impl<'a> ManagedProcess<'a> {
         Ok(ProcessOutcome {
             isolation: self.isolation,
             exit_status,
-            stdout: self.redact_output(&stdout),
-            stderr: self.redact_output(&stderr),
+            stdout: self.redact_output(stdout.as_ref()),
+            stderr: self.redact_output(stderr.as_ref()),
             applied_paths: applied
                 .into_iter()
                 .map(|path| self.redact_output(&path))
@@ -457,6 +519,7 @@ impl<'a> ManagedProcess<'a> {
                 .map(|path| self.redact_output(&path))
                 .collect(),
             revision,
+            unconfined: child.unconfined,
         })
     }
 }

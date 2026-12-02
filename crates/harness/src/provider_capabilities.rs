@@ -105,7 +105,12 @@ pub fn pick_provider(
 
 /// Gemini grounded search: generateContent with the google_search tool.
 /// Returns the model's grounded answer plus citation URLs.
-fn gemini_search(provider: &ProviderConfig, secret: &str, query: &str) -> Result<Value, String> {
+fn gemini_search(
+    provider: &ProviderConfig,
+    secret: &str,
+    query: &str,
+    destinations: Option<&crate::browser_proxy::Destinations>,
+) -> Result<Value, String> {
     let base = provider
         .endpoint
         .as_deref()
@@ -120,8 +125,11 @@ fn gemini_search(provider: &ProviderConfig, secret: &str, query: &str) -> Result
         "contents": [{"parts": [{"text": query}]}],
         "tools": [{"google_search": {}}],
     });
-    let response = client()
-        .map_err(|e| e.to_string())?
+    let client = match destinations {
+        Some(policy) => policy.client(&url, TIMEOUT)?,
+        None => client()?,
+    };
+    let response = client
         .post(&url)
         .header("x-goog-api-key", secret)
         .json(&body)
@@ -403,13 +411,22 @@ pub fn provider_search(
     preferred: Option<&str>,
     query: &str,
 ) -> Result<Value, String> {
+    provider_search_in(store, preferred, query, None)
+}
+
+pub(crate) fn provider_search_in(
+    store: &ProviderStore,
+    preferred: Option<&str>,
+    query: &str,
+    destinations: Option<&crate::browser_proxy::Destinations>,
+) -> Result<Value, String> {
     if query.trim().is_empty() {
         return Err("query is required".to_string());
     }
     let provider = pick_provider(store, Capability::Search, preferred)?;
     let secret = resolve_secret(store, &provider)?;
     match provider.protocol {
-        ProviderProtocol::Gemini => gemini_search(&provider, &secret, query),
+        ProviderProtocol::Gemini => gemini_search(&provider, &secret, query, destinations),
         _ => Err(format!(
             "{} does not support native web search; use the web-search plugin (SearXNG, Brave, Tavily) instead",
             provider.name

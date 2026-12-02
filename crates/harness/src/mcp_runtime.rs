@@ -139,7 +139,10 @@ impl McpTransport for HttpTransport {
     }
 }
 
-fn open_transport(config: &Value) -> Result<Box<dyn McpTransport>, String> {
+fn open_transport(
+    config: &Value,
+    worker: Option<(&crate::sandbox::Sandbox, &std::path::Path)>,
+) -> Result<(Box<dyn McpTransport>, Option<String>), String> {
     if let Some(url) = config["url"].as_str().filter(|value| !value.is_empty()) {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             return Err("MCP url must start with http:// or https://".to_string());
@@ -152,50 +155,64 @@ fn open_transport(config: &Value) -> Result<Box<dyn McpTransport>, String> {
                 }
             }
         }
-        return Ok(Box::new(HttpTransport {
-            url: url.to_string(),
-            headers,
-            session: None,
-            client: reqwest::blocking::Client::builder()
-                .timeout(TIMEOUT)
-                .build()
-                .map_err(|e| e.to_string())?,
-        }));
+        return Ok((
+            Box::new(HttpTransport {
+                url: url.to_string(),
+                headers,
+                session: None,
+                client: reqwest::blocking::Client::builder()
+                    .timeout(TIMEOUT)
+                    .build()
+                    .map_err(|e| e.to_string())?,
+            }),
+            None,
+        ));
     }
     let command = config["command"]
         .as_str()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "MCP record has no command or url".to_string())?;
-    let mut cmd = Command::new(command);
-    for arg in config["args"].as_array().cloned().unwrap_or_default() {
-        if let Some(arg) = arg.as_str() {
-            cmd.arg(arg);
-        }
-    }
-    // A minimal environment: the server sees only PATH, HOME and the names the
-    // operator declared. Nothing else leaks from the controller process.
-    cmd.env_clear();
-    for name in ["PATH", "HOME"] {
-        if let Ok(value) = std::env::var(name) {
-            cmd.env(name, value);
-        }
-    }
-    for name in config["env_names"].as_array().cloned().unwrap_or_default() {
-        if let Some(name) = name.as_str() {
+    let args = config["args"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let secrets = config["env_names"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|name| std::env::var(name).ok().map(|value| (name, value)))
+        .collect::<Vec<_>>();
+    let secrets = secrets
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect::<Vec<_>>();
+    let (mut child, unconfined) = if let Some((sandbox, root)) = worker {
+        sandbox.spawn(root, command, &args, &secrets)?
+    } else {
+        // An explicit operator connection probe is not a worker invocation.
+        let scratch = crate::types::scratch_root().join("mcp");
+        std::fs::create_dir_all(&scratch).map_err(|err| err.to_string())?;
+        let mut cmd = Command::new(command);
+        cmd.args(args).env_clear();
+        for name in ["PATH", "HOME"] {
             if let Ok(value) = std::env::var(name) {
                 cmd.env(name, value);
             }
         }
-    }
-    let scratch = crate::types::scratch_root().join("mcp");
-    let _ = std::fs::create_dir_all(&scratch);
-    cmd.current_dir(&scratch)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("could not start '{command}': {e}"))?;
+        let child = cmd
+            .envs(secrets)
+            .current_dir(&scratch)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("could not start '{command}': {e}"))?;
+        (child, None)
+    };
     let stdin = child.stdin.take().ok_or("no stdin")?;
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let (tx, rx) = mpsc::channel();
@@ -206,11 +223,14 @@ fn open_transport(config: &Value) -> Result<Box<dyn McpTransport>, String> {
             }
         }
     });
-    Ok(Box::new(StdioTransport {
-        child,
-        stdin,
-        lines: rx,
-    }))
+    Ok((
+        Box::new(StdioTransport {
+            child,
+            stdin,
+            lines: rx,
+        }),
+        unconfined,
+    ))
 }
 
 /// HTTP header name for a declared environment variable such as
@@ -277,8 +297,8 @@ fn list_tools(transport: &mut dyn McpTransport) -> Result<Vec<Value>, String> {
 
 /// Connect, negotiate and list tools. Never calls a tool.
 pub fn probe(config: &Value) -> McpProbe {
-    let mut transport = match open_transport(config) {
-        Ok(transport) => transport,
+    let mut transport = match open_transport(config, None) {
+        Ok((transport, _)) => transport,
         Err(err) => return McpProbe::failure(err),
     };
     let init = match handshake(transport.as_mut()) {
@@ -300,15 +320,31 @@ pub fn probe(config: &Value) -> McpProbe {
 /// Call one tool. The caller must already have checked trust and that an
 /// operator classified the tool as read-only.
 pub fn call_tool(config: &Value, tool: &str, arguments: &Value) -> Result<Value, String> {
+    call_tool_in(config, tool, arguments, None).map(|(result, _)| result)
+}
+
+pub(crate) fn call_tool_in(
+    config: &Value,
+    tool: &str,
+    arguments: &Value,
+    worker: Option<(&crate::sandbox::Sandbox, &std::path::Path)>,
+) -> Result<(Value, Option<String>), String> {
     if !arguments.is_object() {
         return Err("tool arguments must be an object".to_string());
     }
-    let mut transport = open_transport(config)?;
-    handshake(transport.as_mut())?;
-    rpc(
-        transport.as_mut(),
-        20,
-        "tools/call",
-        json!({"name": tool, "arguments": arguments}),
-    )
+    let (mut transport, notice) = open_transport(config, worker)?;
+    let result = handshake(transport.as_mut()).and_then(|_| {
+        rpc(
+            transport.as_mut(),
+            20,
+            "tools/call",
+            json!({"name": tool, "arguments": arguments}),
+        )
+    });
+    match result {
+        Ok(result) => Ok((result, notice)),
+        Err(err) => Err(notice
+            .map(|why| format!("unconfined: {why}\n{err}"))
+            .unwrap_or(err)),
+    }
 }
