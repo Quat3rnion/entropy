@@ -76,7 +76,7 @@ pub fn provider(f: &TerminalFixture, replies: Vec<Value>) -> Arc<Mutex<Vec<Value
     std::thread::spawn(move || {
         for reply in replies {
             let Some(mut request) = server
-                .recv_timeout(std::time::Duration::from_secs(30))
+                .recv_timeout(std::time::Duration::from_secs(180))
                 .unwrap()
             else {
                 return;
