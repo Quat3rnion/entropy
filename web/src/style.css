@@ -54,6 +54,10 @@
   --crit-bg: rgba(255, 107, 122, 0.12); --crit-line: rgba(255, 107, 122, 0.6);
   --info-bg: rgba(108, 184, 245, 0.08); --info-line: rgba(108, 184, 245, 0.45);
   --header-bg: rgba(13, 10, 20, 0.88);
+  /* M7.35 theme tokens. lib/themes.js holds every theme as a full token set (Entropy Night is this block) and the store sets them on :root. */
+  --scrim: rgba(8, 5, 14, 0.6); --on-bad: #1a0509; --review-bg: rgba(232, 166, 242, 0.1); --selection: rgba(182, 156, 255, 0.32);
+  --code-bg: #1e182b; --code-text: #ece8f5; --mark-bg: rgba(245, 181, 68, 0.3); --diff-add-bg: rgba(61, 220, 151, 0.09); --diff-del-bg: rgba(255, 107, 122, 0.12);
+  --scrollbar-thumb: #706390; --scrollbar-track: transparent;
 }
 :root[data-theme='light'] {
   color-scheme: light;
@@ -67,10 +71,15 @@
   --crit-bg: rgba(194, 40, 59, 0.07); --crit-line: rgba(194, 40, 59, 0.55);
   --info-bg: rgba(31, 116, 189, 0.06); --info-line: rgba(31, 116, 189, 0.4);
   --header-bg: rgba(246, 244, 251, 0.9);
+  --scrim: rgba(8, 5, 14, 0.6); --on-bad: #ffffff; --review-bg: rgba(138, 47, 154, 0.07); --selection: rgba(91, 43, 181, 0.2);
+  --code-bg: #f0ecf8; --code-text: #1b1430; --mark-bg: rgba(163, 95, 0, 0.3); --diff-add-bg: rgba(15, 122, 79, 0.07); --diff-del-bg: rgba(194, 40, 59, 0.07);
+  --scrollbar-thumb: #8e83a7; --scrollbar-track: transparent;
 }
 :root[data-density='comfortable'] { --row-py: 12px; }
 
 *, *::before, *::after { box-sizing: border-box; }
+::selection { background: var(--selection); }
+html { scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track); }
 html { background: var(--bg); color: var(--text); font-family: var(--font-sans); font-size: 100%; -webkit-text-size-adjust: 100%; scroll-padding-top: calc(var(--chrome-h) + 12px); scroll-padding-bottom: calc(var(--foot-h) + 12px); }
 body { margin: 0; font-size: 0.875rem; line-height: 1.45; -webkit-font-smoothing: antialiased; overflow-wrap: anywhere; }
 h1, h2, h3, h4 { margin: 0; font-weight: 600; line-height: 1.25; }
@@ -80,7 +89,7 @@ h4 { font-size: var(--fs-sm); color: var(--text-2); font-weight: 600; }
 p { margin: 0; }
 a { color: var(--accent); }
 code, kbd, pre, .mono { font-family: var(--font-mono); font-size: 0.92em; }
-code { background: var(--surface-2); border-radius: var(--r-sm); padding: 0 4px; }
+code { background: var(--code-bg); border-radius: var(--r-sm); padding: 0 4px; }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 button, input, select, textarea { font: inherit; color: inherit; }
 ul.plain, ol.plain { list-style: none; margin: 0; padding: 0; }
@@ -152,7 +161,7 @@ ul.plain, ol.plain { list-style: none; margin: 0; padding: 0; }
 .btn.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.08); }
 .btn.danger { color: var(--bad); border-color: var(--crit-line); background: transparent; }
 .btn.danger:hover:not(:disabled) { background: var(--crit-bg); border-color: var(--bad); }
-.btn.armed { background: var(--bad); border-color: var(--bad); color: #1a0509; }
+.btn.armed { background: var(--bad); border-color: var(--bad); color: var(--on-bad); }
 .btn.ghost { background: transparent; border-color: transparent; }
 .btn.ghost:hover:not(:disabled) { border-color: var(--line); background: transparent; }
 .btn.small { min-height: var(--ctl-sm); padding: 0 var(--s-2); }
@@ -261,7 +270,7 @@ table.data td.num, table.data th.num { text-align: right; }
 .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--s-1) var(--s-4); margin: 0; }
 .kv dt { color: var(--text-2); } .kv dd { margin: 0; min-width: 0; }
 @media (max-width: 640px) { .kv { grid-template-columns: minmax(0, 1fr); gap: 0; } .kv dd { margin-bottom: var(--s-2); } }
-pre.block, pre { margin: 0; padding: var(--s-3); background: var(--bg); border: 1px solid var(--line-soft); border-radius: var(--r-sm); font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1.5; overflow: auto; max-width: 100%; max-height: 420px; white-space: pre-wrap; overflow-wrap: anywhere; }
+pre.block, pre { margin: 0; padding: var(--s-3); background: var(--bg); color: var(--code-text); border: 1px solid var(--line-soft); border-radius: var(--r-sm); font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1.5; overflow: auto; max-width: 100%; max-height: 420px; white-space: pre-wrap; overflow-wrap: anywhere; }
 pre.md { max-height: 320px; }
 
 /* Lists of records inside panels */
@@ -367,7 +376,7 @@ details.disclosure.flat > summary { padding-left: 14px; }
 .main { position: relative; min-width: 0; padding: var(--s-4); isolation: isolate; }
 .main:focus { outline: none; }
 .view-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s-1) var(--s-3); }
-.scrim { position: fixed; inset: 0; background: rgba(8, 5, 14, 0.6); z-index: var(--z-modal-scrim); } .rail-scrim { display: none; z-index: var(--z-scrim); }
+.scrim { position: fixed; inset: 0; background: var(--scrim); z-index: var(--z-modal-scrim); } .rail-scrim { display: none; z-index: var(--z-scrim); }
 
 .foot { position: sticky; bottom: 0; z-index: var(--z-foot); display: flex; flex-wrap: wrap; align-items: center; gap: 2px var(--s-4); padding: 6px var(--s-4); min-height: var(--foot-h); background: var(--header-bg); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); border-top: 1px solid var(--line-soft); font-size: var(--fs-xs); color: var(--text-2); }
 .foot .item { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
@@ -712,7 +721,7 @@ form.install { margin-top: var(--s-2); padding-top: var(--s-2); border-top: 1px 
 /* Native modal dialog (Dialog.svelte): UA margins, insets and padding are reset so the existing .dialog position rules apply */
 dialog.dialog { margin: 0; padding: 0; right: auto; bottom: auto; color: var(--text); }
 dialog.dialog:not([open]) { display: none; }
-dialog.dialog::backdrop { background: rgba(8, 5, 14, 0.6); }
+dialog.dialog::backdrop { background: var(--scrim); }
 .ac-ico, .ac-open .faint { white-space: nowrap; flex: none; } .ac-open .ac-n { flex: 0 1 auto; min-width: 0; }
 
 /* Model routes and the chat model selector (M7.12) */
@@ -903,8 +912,8 @@ dialog.dialog::backdrop { background: rgba(8, 5, 14, 0.6); }
 .gg-node.merge { background: var(--accent); } .gg-node.root { border-style: dashed; }
 .udiff { white-space: pre; overflow-wrap: normal; max-height: 520px; padding: var(--s-2) 0; }
 .udiff .dl { display: block; padding: 0 var(--s-3) 0 calc(var(--s-3) - 3px); min-width: max-content; border-left: 3px solid transparent; }
-.udiff .dl[data-k='add'] { background: var(--ok-bg); color: var(--text); border-left-color: var(--ok); }
-.udiff .dl[data-k='del'] { background: var(--crit-bg); color: var(--text); border-left-color: var(--bad); }
+.udiff .dl[data-k='add'] { background: var(--diff-add-bg); color: var(--text); border-left-color: var(--ok); }
+.udiff .dl[data-k='del'] { background: var(--diff-del-bg); color: var(--text); border-left-color: var(--bad); }
 .udiff .dl[data-k='hunk'] { background: var(--info-bg); color: var(--info); }
 .udiff .dl[data-k='meta'] { color: var(--muted); }
 .diff figcaption .link { margin-left: auto; }
@@ -1538,7 +1547,7 @@ th[aria-sort] .th-dir { color: var(--accent-text); }
 .tc-fname { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); min-width: 0; }
 .tc-b pre.tc-hits { white-space: pre; overflow: auto; max-height: 420px; }
 .tc-hit[data-match='false'] { color: var(--muted); }
-.tc-hits mark { background: color-mix(in srgb, var(--warn) 30%, transparent); color: var(--text); border-radius: 2px; padding: 0 1px; }
+.tc-hits mark { background: var(--mark-bg); color: var(--text); border-radius: 2px; padding: 0 1px; }
 .tc-gap { color: var(--muted); }
 .tc-sym, .tc-gs, .tc-mcp, .tc-change { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1) var(--s-2); min-width: 0; padding: 2px 0; }
 .tc-sym > code:first-of-type { flex: 1 1 20ch; min-width: 0; }
@@ -1581,3 +1590,36 @@ th[aria-sort] .th-dir { color: var(--accent-text); }
 /* The image grid column may shrink: a loading skeleton keeps its expected width (M7.32), which overflowed a 360px row before the image arrived. */
 .tc-shot { grid-template-columns: minmax(0, 1fr); }
 @media (prefers-reduced-motion: reduce) { .tcall .spin { animation-duration: 0s; } }
+/* Themes (M7.35). lib/themes.js sets every colour token on :root; these rules only lay out the theme settings, the editor and its preview.
+   The preview pane carries the draft tokens as its own custom properties, so it is painted with the draft while the page keeps its theme. */
+.combo-list li:has(> .o-sw) { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: var(--s-2); align-items: center; }
+.combo-list li:has(> .o-sw) > .o-s { grid-column: 2; }
+.o-sw, .th-sw { display: inline-flex; flex: none; border: 1px solid var(--line); border-radius: var(--r-sm); overflow: hidden; }
+.o-sw > i, .th-sw > i { display: block; width: 8px; height: 16px; }
+.combo-list li:has(> .o-sw) > .o-sw { grid-row: span 2; }
+.th-pick { display: flex; align-items: flex-end; gap: var(--s-2); min-width: 0; }
+.th-pick > .combo { flex: 1 1 auto; min-width: 0; }
+.th-pick > .th-sw { margin-bottom: calc((var(--ctl) - 18px) / 2); }
+.th-pick:has(.combo .hint) > .th-sw { align-self: center; margin-bottom: 0; }
+.th-dup { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--s-2) var(--s-3); min-width: 0; }
+.th-dup > .combo { flex: 1 1 240px; min-width: 0; }
+.th-editor { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap-block); min-width: 0; container-type: inline-size; container-name: theditor; }
+.th-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap-section); min-width: 0; }
+@container theditor (min-width: 760px) { .th-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; } .th-preview-wrap { position: sticky; top: calc(var(--chrome-h) + var(--s-3)); } }
+.th-form, .th-preview-wrap { min-width: 0; }
+.th-tokens { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap-in); }
+.th-tok { display: grid; grid-template-columns: var(--ctl) minmax(0, 1fr); gap: 2px var(--s-2); align-items: end; min-width: 0; }
+.th-tok > .th-msg { grid-column: 2; margin: 0; }
+.th-tok > input[type='color'].th-color { width: var(--ctl); height: var(--ctl); min-height: 0; padding: 3px; border: 1px solid var(--line-strong); border-radius: var(--r-md); background: var(--bg); cursor: pointer; }
+.th-color::-webkit-color-swatch-wrapper { padding: 0; } .th-color::-webkit-color-swatch { border: 1px solid var(--line); border-radius: var(--r-sm); }
+.th-color::-moz-color-swatch { border: 1px solid var(--line); border-radius: var(--r-sm); }
+.th-color:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.th-val > span:first-child { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--s-2); }
+.th-preview { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap-in); padding: var(--s-3); border: 1px solid var(--line); border-radius: var(--r-tile); background: var(--bg); color: var(--text); min-width: 0; }
+.th-preview .msg { border-radius: var(--r-sm); }
+.th-preview .note.slim { margin: 0; }
+.th-chart { display: flex; align-items: flex-end; gap: var(--s-1); height: 56px; padding: var(--s-1) var(--s-2); border: 1px solid var(--line-soft); border-radius: var(--r-sm); background: var(--surface); }
+.th-chart > span { flex: 1 1 0; border-radius: 2px 2px 0 0; }
+.th-preview .th-focus { justify-self: start; outline: 2px solid var(--focus); outline-offset: 2px; }
+.th-preview .udiff { max-height: none; }
+@media (max-width: 760px) { .th-pick { flex-wrap: wrap; } }

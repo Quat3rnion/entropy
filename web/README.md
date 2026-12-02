@@ -13,7 +13,7 @@ Set `ENTROPY_CONTROLLER` to the address of the running controller. Vite forwards
 
 ## Layout
 
-The look follows the Model Brewery workbench (`docs/visual-direction.md`): IBM Plex Sans (self-hosted through `@fontsource-variable/ibm-plex-sans`), a purple-tinted dark palette with a light theme of the same geometry, flat bordered panels, no general shadows, and `--s-1..--s-6` and `--r-sm..--r-pill` tokens in `src/style.css`.
+The look follows the Model Brewery workbench (`docs/visual-direction.md`): IBM Plex Sans (self-hosted through `@fontsource-variable/ibm-plex-sans`), a purple-tinted dark palette (Entropy Night) with a light theme of the same geometry (Entropy Day), 23 more built-in themes and custom themes (M7.35, `src/lib/themes.js`; see `DESIGN.md`, Theme), flat bordered panels, no general shadows, and `--s-1..--s-6` and `--r-sm..--r-pill` tokens in `src/style.css`.
 
 - Sticky translucent header, one row at every width: Menu (760px or less), brand mark, the current project, the current view's name, a text connection status measured from `GET /api/health`, and a Dark or Light segmented control, all in one row (M7.11). **Dispatch** and **Commands** (`Ctrl K` still works) moved to the left sidebar. When cards are running or sessions are live, an active-job strip sits under the header. It holds no view tabs and never scrolls sideways (M7.18).
 - Left rail navigation (M7.18, `RailNav.svelte`): every view in four groups (Work, Code, Intelligence, Ops; `NAV_GROUPS` in `src/lib/nav.js`). The current view has `aria-current="page"`. The nav is one tab stop: arrows move, and Enter opens a view. At 760px or less it is in the rail drawer that Menu opens. The palette lists the same views. See `../DESIGN.md`, Navigation.

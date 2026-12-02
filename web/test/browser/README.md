@@ -238,3 +238,14 @@ anatomy (family icon and accent, status, summary, chips), keyboard expand, Raw e
 bodies (failing tests first, diagnostics by severity, grep highlights, git groups, web cards, memory changes, MCP content types), side by
 side diffs at desktop and unified only at 360px, honest empty and error states, Zen folding, and no sideways overflow at 360px. A row
 holds one `summary`; tests use `row.locator(':scope > summary')`.
+
+## Themes (M7.35)
+
+`suites/m735.cjs` covers the theme engine. It switches every built-in theme with the palette command ("Theme: <name>", keyboard
+only), checks every token on `:root`, the page background and the Files family accent, and saves a chat and a board screenshot per theme
+(`m735-<id>-chat.png`, `m735-<id>-board.png`; the chat turn is fed through `window.__sse` as in m726). Follow system uses
+`page.emulateMedia({colorScheme})`. The no-flash checks hold the app bundle back with `page.route` and read the page right after
+the document loads, so only `public/theme-init.js` can have set the theme. It also covers export and import (a download and the pasted
+file give the same tokens; a bad file lists every error), the editor (an inline contrast warning, the preview painted with the draft,
+an invalid value, the confirm below AA, the AAA block for a high contrast theme), the header switch, and 360px by keyboard. Themes
+live in `localStorage`, so the suite writes nothing to the controller.

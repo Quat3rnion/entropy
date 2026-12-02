@@ -228,23 +228,67 @@ Modal dialogs use native `<dialog>` (top layer).
 
 ### Theme
 
-Dark first. The palette lives in `:root, :root[data-theme='dark']`, with
-overrides in `:root[data-theme='light']`. The store sets
-`document.documentElement.dataset.theme` and `.dataset.density` from
-`ui.theme` and `ui.density`, and `prefs.js` stores them in localStorage
-(`entropy.operator.v2`). Use only the semantic variables:
+Dark first. A theme (M7.35) is a full set of the semantic colour tokens below,
+defined in `web/src/lib/themes.js` (`TOKENS`, `TOKEN_GROUPS`, `BUILTINS`). The
+store applies the active theme as custom properties on `:root` (inline style)
+and sets `data-theme` to its mode (`dark` or `light`), `data-theme-id` to its
+id, and `data-density`. `style.css` still holds Entropy Night in
+`:root, :root[data-theme='dark']` and Entropy Day in `:root[data-theme='light']`,
+so the page is correct before the theme script runs.
 
-- Surfaces: `--bg`, `--surface`, `--surface-2`
+- **Choice.** `prefs.js` stores `theme` (the fixed mode), `themeFollow`,
+  `themeDark` and `themeLight` in `entropy.operator.v2`. Follow system uses the
+  dark theme when `prefers-color-scheme` is dark and the light theme otherwise.
+  The header Dark and Light buttons switch between the two themes of the pair
+  and stop following the system. Control Center → Display has Follow system or
+  Fixed, with searchable selects that show swatches. The palette has
+  "Theme: <name>" for every theme and "Theme: Follow system".
+- **No flash.** The store caches both themes of the pair with all their tokens in
+  `entropy.theme.v1` (`cacheOf`). `public/theme-init.js` (an external file, so a
+  strict CSP cannot block it) reads the cache and sets the tokens before the
+  first paint. It accepts only colour values.
+- **Built-ins.** Entropy Night and Day (the original palette), Firehouse Night
+  and Day (original), Catppuccin Latte, Frappé, Macchiato and Mocha, Solarized
+  Dark and Light, Monokai Classic and Pro, Dracula, Nord, Gruvbox Dark and
+  Light, Tokyo Night, Storm and Day, One Dark, Rosé Pine, Moon and Dawn, High
+  Contrast Dark and Light. Each cites its published palette in a comment. Where
+  an official colour is too faint for text on its background, the palette
+  writes `fit(colour, background, ratio)`: the colour moves toward white or
+  black only until it reaches the ratio.
+- **Contrast rules** (`contrastChecks`, tested for every built-in in
+  `test/themes.test.js`): text 4.5:1 (7:1 for a theme with `contrast: 'aaa'`)
+  for text, text-2 and muted on the surfaces, accent on bg, accent-text on
+  accent, code text, each tone on its tint (tints measured over `--surface`),
+  text on each tint, on-bad on bad; 3:1 for focus on bg and surface,
+  line-strong on bg, and every chart colour on bg and surface. A new token or a
+  new palette must keep the suite green.
+- **Custom themes.** Duplicate any theme, edit it (every token, grouped, with a
+  live preview and the contrast checks beside the tokens), import and export
+  JSON (`{"format": "entropy-theme", "version": 1, "name", "mode", "contrast",
+  "tokens"}`), delete. They are stored in this browser only
+  (`entropy.themes.custom.v1`); to share one, export the file. Missing tokens
+  take the value of Entropy Night or Day, with a warning. Below AA, Save asks
+  for a confirmation; a high contrast theme cannot be saved below AAA.
+
+Use only the semantic variables:
+
+- Surfaces: `--bg`, `--surface`, `--surface-2`, `--header-bg` (may be
+  translucent), `--scrim` (behind dialogs and the rail sheet)
 - Lines: `--line`, `--line-soft`, `--line-strong`
 - Text: `--text`, `--text-2`, `--muted`
-- Accent: `--accent`, `--accent-text`, `--accent-soft`, `--focus`
+- Accent: `--accent`, `--accent-text`, `--accent-soft`, `--focus`, `--selection`
 - Status: `--ok`, `--warn`, `--bad`, `--info`, `--review`, with the tints
-  `--ok-bg`/`--ok-line`, `--warn-bg`/`--warn-line`, `--crit-bg`/`--crit-line`
-  and `--info-bg`/`--info-line`
+  `--ok-bg`/`--ok-line`, `--warn-bg`/`--warn-line`, `--crit-bg`/`--crit-line`,
+  `--info-bg`/`--info-line` and `--review-bg`; `--on-bad` is text on `--bad`
+  (an armed button)
 - Charts (M7.31): `--chart-1` .. `--chart-6`, one per series in this order.
-  They map to the palette (accent, info, ok, warn, review, bad), so a chart
-  follows the theme. A chart is inline SVG with a `title`, a `desc` and a
-  "Data table" disclosure; colour is never the only way to read a value.
+  They are explicit colours in every theme (Entropy maps them to accent, info,
+  ok, warn, review, bad), and they are also the tool family accents (M7.34). A
+  chart is inline SVG with a `title`, a `desc` and a "Data table" disclosure;
+  colour is never the only way to read a value.
+- Code: `--code-bg` (inline code), `--code-text` (`pre`), `--mark-bg` (search
+  hits), `--diff-add-bg`, `--diff-del-bg`, `--scrollbar-thumb`,
+  `--scrollbar-track`
 
 No colour literals in components. **No shadows.** The older rules have a few
 `box-shadow` values: inset accent bars on selected rows, and the running

@@ -1,14 +1,17 @@
 <script>
   import {tick} from 'svelte';
   import {NAV} from '../lib/nav.js';
-  import {ui, dispatchTick, openProject, selectCard, cards, projectRows} from '../lib/store.svelte.js';
+  import {ui, dispatchTick, openProject, selectCard, cards, projectRows, activeTheme, useMode, useTheme} from '../lib/store.svelte.js';
+  import {allThemes} from '../lib/themes.js';
   let q = $state(''), idx = $state(0), input = $state(), opener;
   const commands = $derived([
     ...NAV.map(([id, l]) => ({label: `Go to ${l}`, run: () => (ui.view = id)})),
     {label: 'Switch board to Kanban', run: () => { ui.view = 'board'; ui.boardMode = 'kanban'; }},
     {label: 'Switch board to Graph', run: () => { ui.view = 'board'; ui.boardMode = 'graph'; }},
     {label: 'Run dispatch tick', run: dispatchTick, off: !ui.project || ui.busy},
-    {label: ui.theme === 'dark' ? 'Use light theme' : 'Use dark theme', run: () => (ui.theme = ui.theme === 'dark' ? 'light' : 'dark')},
+    {label: activeTheme().mode === 'dark' ? 'Use light theme' : 'Use dark theme', run: () => useMode(activeTheme().mode === 'dark' ? 'light' : 'dark')},
+    {label: 'Theme: Follow system', run: () => (ui.themeFollow = true), off: ui.themeFollow},
+    ...allThemes(ui.customThemes).map(t => ({key: `theme:${t.id}`, label: `Theme: ${t.name}${t.builtin ? '' : ' (custom)'}`, run: () => useTheme(t)})),
     {label: ui.density === 'compact' ? 'Use comfortable density' : 'Use compact density', run: () => (ui.density = ui.density === 'compact' ? 'comfortable' : 'compact')},
     {label: ui.zen ? 'Turn Zen mode off (show every step)' : 'Turn Zen mode on (answers only)', run: () => (ui.zen = !ui.zen)},
     ...projectRows().rows.map(r => ({label: `Open project ${r.name || r.id.replace(/^prj-/, '').slice(0, 8)}`, run: () => openProject(r.id, r.name)})),
@@ -33,7 +36,7 @@
     <input bind:this={input} bind:value={q} oninput={() => (idx = 0)} placeholder="Type a command, project or card" role="combobox" aria-expanded="true"
       aria-controls="pal-list" aria-activedescendant={shown[idx] ? `pal-${idx}` : undefined} autocomplete="off" aria-label="Command">
     <ul id="pal-list" role="listbox" aria-label="Commands">
-      {#each shown as c, i (c.label)}
+      {#each shown as c, i (c.key ?? c.label)}
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <li id="pal-{i}" role="option" aria-selected={i === idx} class:on={i === idx}
           onclick={() => { ui.palette = false; c.run(); }} onmousemove={() => (idx = i)}>{c.label}</li>

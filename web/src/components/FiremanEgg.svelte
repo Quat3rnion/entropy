@@ -2,6 +2,10 @@
   // Hidden fun. Opens only on the Konami code or 7 quick clicks on the header logo; closes on Escape, any click, or after 8 s.
   import {tick} from 'svelte';
   import {konami, clickCounter} from '../lib/egg.js';
+  import {activeTheme} from '../lib/store.svelte.js';
+  // M7.35: with a Firehouse theme the spray and the stage take the theme's own accents (red, siren blue, hose yellow, reflective tape).
+  const fire = $derived(activeTheme().id.startsWith('firehouse'));
+  const FIRE = ['var(--info)', 'var(--accent)', 'var(--chart-6)', 'var(--warn)', 'var(--info)', 'var(--review)'];
 
   const keys = konami(), clicks = clickCounter();
   let open = $state(false), returnTo = null, closeBtn = $state();
@@ -43,7 +47,7 @@
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div class="egg" role="dialog" aria-modal="true" aria-label="Easter egg: dancing fireman" tabindex="-1" data-egg onclick={hide}>
     <div class="egg-panel">
-      <div class="stage" aria-hidden="true">
+      <div class="stage" aria-hidden="true" data-firehouse={fire || undefined}>
         <div class="beams"></div>
         <svg viewBox="-40 0 320 300" width="320" height="300" focusable="false">
           <defs>
@@ -70,7 +74,7 @@
             <path d="M90 126 L72 150 L60 156" fill="none" stroke="#e0a77a" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
             <path d="M60 158 L40 146" stroke="#8a8f99" stroke-width="8" stroke-linecap="round"/>
             <g class="spray">
-              {#each drops as p}<circle cx="38" cy="144" r={p.r} fill={p.c} style="--dx:{p.dx}px; --dy:{p.dy}px; animation-delay:{p.d}s"/>{/each}
+              {#each drops as p, i (i)}<circle cx="38" cy="144" r={p.r} fill={p.c} style="{fire ? `fill:${FIRE[i % FIRE.length]}; ` : ''}--dx:{p.dx}px; --dy:{p.dy}px; animation-delay:{p.d}s"/>{/each}
               <path class="spark" d="M-6 104l3 7 7 3-7 3-3 7-3-7-7-3 7-3z" fill="#fff6c2"/>
               <path class="spark s2" d="M8 78l2 5 5 2-5 2-2 5-2-5-5-2 5-2z" fill="#b5f5ff"/>
             </g>
@@ -109,6 +113,8 @@
   .egg { position: fixed; inset: 0; z-index: var(--z-modal); display: grid; place-items: center; padding: var(--s-3); background: rgba(8, 5, 14, 0.72); outline: none; }
   .egg-panel { width: min(420px, 100%); display: grid; justify-items: center; gap: var(--s-2); padding: var(--s-4); background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--r-card); text-align: center; }
   .stage { position: relative; width: 100%; aspect-ratio: 320 / 300; max-height: 52vh; overflow: hidden; border-radius: var(--r-tile); background: radial-gradient(circle at 50% 35%, #3a1450 0%, #170a26 70%); }
+  .stage[data-firehouse] { background: radial-gradient(circle at 50% 35%, color-mix(in srgb, var(--accent) 40%, var(--bg)) 0%, var(--bg) 72%); }
+  .stage[data-firehouse] .beams { background: repeating-conic-gradient(from 0deg, color-mix(in srgb, var(--accent) 24%, transparent) 0 10deg, transparent 10deg 30deg, color-mix(in srgb, var(--info) 22%, transparent) 30deg 40deg, transparent 40deg 60deg, color-mix(in srgb, var(--warn) 20%, transparent) 60deg 70deg, transparent 70deg 90deg); }
   .stage svg { position: relative; width: 100%; height: 100%; display: block; }
   .beams { position: absolute; inset: -50%; background: repeating-conic-gradient(from 0deg, rgba(255, 95, 162, 0.22) 0 10deg, transparent 10deg 30deg, rgba(127, 211, 255, 0.2) 30deg 40deg, transparent 40deg 60deg, rgba(255, 210, 63, 0.18) 60deg 70deg, transparent 70deg 90deg); animation: egg-spin 9s linear infinite; }
   .egg-cap { margin: 0; font-size: var(--fs-lg); font-weight: 600; color: var(--text); }

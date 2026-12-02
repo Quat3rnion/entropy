@@ -4,6 +4,7 @@ import * as prefs from './prefs.js';
 import {shortId, makeReceipt, pushReceipt, toggleIn, applyCard} from './format.js';
 import {readinessTarget} from './catalog.js';
 import {cardContexts} from './context.js';
+import * as themes from './themes.js';
 
 const storage = typeof localStorage !== 'undefined' ? localStorage : null;
 const initial = prefs.load(storage);
@@ -18,8 +19,10 @@ if (urlProject) initial.project = urlProject.trim();
 const urlView = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('view') : '';
 if (urlView && prefs.VIEWS.includes(urlView)) initial.view = urlView;
 
+const systemQuery = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: dark)') : null;
 export const ui = $state({
   ...initial,
+  customThemes: themes.loadCustom(storage), systemDark: systemQuery ? systemQuery.matches : true,
   rail: false, palette: false, cc: 'health',
   selected: '', tab: 'overview',
   board: null, settings: null, boardErrors: [], meta: {}, detail: null, loadedAt: 0,
@@ -37,10 +40,16 @@ export const ui = $state({
 
 if (typeof document !== 'undefined') {
   $effect.root(() => {
+    // M7.35: apply the active theme's tokens on :root, and cache the pair for public/theme-init.js (first paint without a flash).
     $effect(() => {
-      document.documentElement.dataset.theme = ui.theme;
-      document.documentElement.dataset.density = ui.density;
+      const root = document.documentElement, t = activeTheme();
+      root.dataset.theme = t.mode; root.dataset.themeId = t.id; root.style.colorScheme = t.mode;
+      for (const k of themes.TOKENS) root.style.setProperty(`--${k}`, t.tokens[k]);
+      root.dataset.density = ui.density;
+      try { storage?.setItem(themes.CACHE_KEY, JSON.stringify(themes.cacheOf(themePrefs(), ui.customThemes))); } catch { /* storage may be unavailable */ }
     });
+    $effect(() => { themes.saveCustom(storage, $state.snapshot(ui.customThemes)); });
+    systemQuery?.addEventListener?.('change', e => { ui.systemDark = e.matches; });
     let seeded = false;
     $effect(() => {
       const view = ui.view, url = new URL(location.href);
@@ -57,12 +66,23 @@ if (typeof document !== 'undefined') {
     $effect(() => {
       try { if (storage && storage.getItem(REVIEWER_KEY) !== ui.reviewer.trim()) storage.setItem(REVIEWER_KEY, ui.reviewer.trim()); } catch { /* storage may be unavailable */ }
       prefs.save(storage, $state.snapshot({
-        project: ui.project, view: ui.view, boardMode: ui.boardMode, theme: ui.theme, density: ui.density,
+        project: ui.project, view: ui.view, boardMode: ui.boardMode, theme: ui.theme, themeFollow: ui.themeFollow, themeDark: ui.themeDark, themeLight: ui.themeLight, density: ui.density,
         grouped: ui.grouped, zen: ui.zen, recents: ui.recents, pinned: ui.pinned, archived: ui.archived, filters: ui.filters
       }));
     });
   });
 }
+
+// ---------- themes (M7.35) ----------
+const themePrefs = () => ({theme: ui.theme, themeFollow: ui.themeFollow, themeDark: ui.themeDark, themeLight: ui.themeLight});
+/** The theme in use now. */
+export const activeTheme = () => themes.activeTheme(themePrefs(), ui.customThemes, ui.systemDark);
+/** The dark and light theme of the pair. */
+export const themePair = () => themes.pairOf(themePrefs(), ui.customThemes);
+/** Pin one theme: it becomes its mode's half of the pair and system following stops. */
+export function useTheme(t) { Object.assign(ui, themes.chooseFixed(themePrefs(), t)); }
+/** The header quick switch: the dark or light theme of the pair, fixed. */
+export function useMode(mode) { ui.themeFollow = false; ui.theme = mode === 'light' ? 'light' : 'dark'; }
 
 let boardToken = 0, detailToken = 0;
 const ACTIVE = new Set(['ready', 'running', 'paused', 'blocked', 'review']);

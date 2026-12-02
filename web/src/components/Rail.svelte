@@ -3,7 +3,7 @@
   import ProjectEnroll from './ProjectEnroll.svelte';
   import Readiness from './Readiness.svelte';
   import RailNav from './RailNav.svelte';
-  import {ui, cards, dispatchTick, projectFocusTarget, openProject, closeProject, selectCard, projectRows} from '../lib/store.svelte.js';
+  import {ui, cards, dispatchTick, projectFocusTarget, openProject, closeProject, selectCard, projectRows, activeTheme, themePair, useMode} from '../lib/store.svelte.js';
   import {tick} from 'svelte';
   import {shortId, relTime, liveSession, shortPath, remoteLabel, filterProjects} from '../lib/format.js';
   const inWork = $derived(cards().filter(c => ['running', 'review', 'blocked', 'paused'].includes(c.status)));
@@ -119,8 +119,8 @@
 
   <div class="rail-tools show-s" role="group" aria-label="Interface tools">
     <div class="seg" role="group" aria-label="Theme">
-      <button aria-pressed={ui.theme === 'dark'} onclick={() => (ui.theme = 'dark')}>Dark</button>
-      <button aria-pressed={ui.theme === 'light'} onclick={() => (ui.theme = 'light')}>Light</button>
+      <button aria-pressed={activeTheme().mode === 'dark'} onclick={() => useMode('dark')} title="Use {themePair().dark.name}">Dark</button>
+      <button aria-pressed={activeTheme().mode === 'light'} onclick={() => useMode('light')} title="Use {themePair().light.name}">Light</button>
     </div>
   </div>
   <div class="cluster rail-foot">

@@ -1,5 +1,6 @@
 <script>
   import InfoNote from './InfoNote.svelte';
+  import ThemeSettings from './ThemeSettings.svelte';
   import {onMount} from 'svelte';
   import AccessPanel from './AccessPanel.svelte';
   import RoleNeed from './RoleNeed.svelte';
@@ -205,17 +206,16 @@
       <section class="panel" aria-labelledby="d-h">
         <header><h2 id="d-h">Display</h2></header>
         <div class="body">
-          <fieldset class="field"><legend>Theme</legend>
-            <div class="cluster"><label class="check"><input type="radio" name="theme" value="dark" bind:group={ui.theme}> Dark</label>
-              <label class="check"><input type="radio" name="theme" value="light" bind:group={ui.theme}> Light</label></div></fieldset>
+          <ThemeSettings part="choice" />
           <fieldset class="field"><legend>Row density</legend>
             <div class="cluster"><label class="check"><input type="radio" name="dens" value="compact" bind:group={ui.density}> Compact</label>
               <label class="check"><input type="radio" name="dens" value="comfortable" bind:group={ui.density}> Comfortable</label></div></fieldset>
-          <p class="hint">Saved in this browser.<InfoNote topic="display settings">Both themes use the same geometry. The choices are saved in this browser.</InfoNote></p>
+          <p class="hint">Saved in this browser.<InfoNote topic="display settings">Every theme uses the same geometry. The choices are saved in this browser.</InfoNote></p>
           <label class="field narrow"><span>Reviewer name</span><input bind:value={ui.reviewer} autocomplete="off" maxlength="120" data-reviewer></label>
           <p class="hint">A label kept in this browser.<InfoNote topic="the reviewer name" data-reviewer-hint>Used when you approve a plan or request changes in Knowledge, and shared with that view. It is kept only in this browser (local storage), not on the controller, and it is a label, not a sign-in.</InfoNote></p>
         </div>
       </section>
+      <ThemeSettings part="custom" />
     {/if}
     </div>
   </div>
