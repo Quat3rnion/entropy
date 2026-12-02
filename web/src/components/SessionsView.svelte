@@ -3,12 +3,14 @@
   import {onMount} from 'svelte';
   import Tabs from './Tabs.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
-  import {ui, submit, togglePin, toggleArchive, refreshAgents} from '../lib/store.svelte.js';
+  import {ui, submit, togglePin, toggleArchive, refreshAgents, cards} from '../lib/store.svelte.js';
   import UsageRing from './UsageRing.svelte';
   import ContextMeter from './ContextMeter.svelte';
   import UsageTiles from './UsageTiles.svelte';
   import Combo from './Combo.svelte';
   import Markdown from './Markdown.svelte';
+  import ToolCallRow from './ToolCallRow.svelte';
+  import {parseToolEntry} from '../lib/toolfmt.js';
   import {api, post, enc} from '../lib/api.js';
   import {relTime, clock, shortId, usageStats, pct, num, sessionRows, splitInjections, redactText, liveSession, sessionOptions, runOptions, recipientOptions, agentOptions} from '../lib/format.js';
   import {sessionSearchPath, searchProblem, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, UNKNOWN_HINT} from '../lib/sessions.js';
@@ -243,7 +245,8 @@
                   {#each transcript as t, i (i)}
                     {@const j = trSource ? null : entryJson(t.text)}{@const wide = !trSource && /^\s*[{[]/.test(t.text) && j === null && /(?<![\w.])-?\d{16,}(?![\w.])/.test(t.text)}
                     <li data-role={t.role}><div class="between"><b>{t.role}</b><time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time></div>
-                      {#if j}<details class="disclosure"><summary>Structured payload ({t.text.length} chars)</summary><div class="dbody"><pre>{redactText(j)}</pre></div></details>{:else if wide}<p class="hint xs">Shown exactly as sent: this JSON holds integers too large to be reformatted without changing them.</p><pre class="md-plain" tabindex="0" aria-label="{t.role} message, original text">{redactText(t.text)}</pre>{:else}<Markdown text={t.text} source={trSource} label="{t.role} message" />{/if}</li>
+                      {#if t.role === 'tool' && !trSource}<ToolCallRow call={parseToolEntry(t.text)} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />
+                      {:else if j}<details class="disclosure"><summary>Structured payload ({t.text.length} chars)</summary><div class="dbody"><pre>{redactText(j)}</pre></div></details>{:else if wide}<p class="hint xs">Shown exactly as sent: this JSON holds integers too large to be reformatted without changing them.</p><pre class="md-plain" tabindex="0" aria-label="{t.role} message, original text">{redactText(t.text)}</pre>{:else}<Markdown text={t.text} source={trSource} label="{t.role} message" />{/if}</li>
                   {/each}
                 </ol>
               {/if}

@@ -16,6 +16,7 @@
   import ContractPanel from './ContractPanel.svelte';
   import CardSchedule from './CardSchedule.svelte';
   import CardAutoRun from './CardAutoRun.svelte';
+  import CardTranscript from './CardTranscript.svelte';
   import InfoNote from './InfoNote.svelte';
   import ContextMeter from './ContextMeter.svelte';
   import {shortId, relTime, clock, redactText, runPresence, stallOf} from '../lib/format.js';
@@ -117,6 +118,7 @@
               {/each}
             </ul>
           {/if}
+          <CardTranscript {card} />
           <CardSchedule {card} />
           <h3>Action log (this tab)</h3>
           <Receipts target={card.title} limit={5} />

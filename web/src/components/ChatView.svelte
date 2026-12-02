@@ -13,15 +13,17 @@
   import ChatPop from './ChatPop.svelte';
   import ContextMeter from './ContextMeter.svelte';
   import InfoNote from './InfoNote.svelte';
-  import {ui, projectLabel, goTo, submit} from '../lib/store.svelte.js';
+  import ToolCallRow from './ToolCallRow.svelte';
+  import {ui, projectLabel, goTo, submit, cards} from '../lib/store.svelte.js';
   import {readinessView, modelStep} from '../lib/catalog.js';
   import {api, post, enc} from '../lib/api.js';
   import {relTime, clock, sessionOptions, redactText, shortId, liveSession} from '../lib/format.js';
   import {chatModelOptions, chatModelFields, modelInfo, chatRouteInEffect} from '../lib/routing.js';
   import {chatContextPath, fromEvent, normalize, pickerTarget, pickerText, windowText} from '../lib/context.js';
   import {isBusy} from '../lib/concurrency.js';
-  import {chatSkillRecords, parseHelp, skillCatalog, actionInfo, actionStatus, visibleActions, bound, toolNames} from '../lib/orchestrator.js';
-  import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, thinkLabel, argSummary, argsJson, atBottom, approvalPath} from '../lib/chatstream.js';
+  import {chatSkillRecords, parseHelp, skillCatalog, actionInfo, actionStatus, visibleActions, toolNames} from '../lib/orchestrator.js';
+  import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, thinkLabel, argsJson, atBottom, approvalPath} from '../lib/chatstream.js';
+  import {chatHistory, toolSummary, summaryText} from '../lib/toolfmt.js';
 
   let sessions = $state(null), sessErr = $state(''), sid = $state(''), history = $state(null), histErr = $state('');
   let commands = $state(null), cmdErr = $state(''), cmdLoading = $state(false), skills = $state(null), skillErr = $state(''), tools = $state(null), toolErr = $state('');
@@ -160,19 +162,19 @@
     decisions[rid] = ok ? {state: verb === 'approve' ? 'approved' : 'denied', verb, error: ''} : {state: 'failed', verb, error: ui.failure || 'Another action is still running. Try again when it finishes.'};
   }
   const thinkShown = (t, i, p) => thinkOpen[t.id + ':' + i] ?? (p.endedAt === null && p.startedAt !== null);
-  const toolTone = p => (p.state === 'error' ? 'bad' : p.state === 'done' ? 'ok' : p.state === 'pending' ? 'info' : 'unknown');
-  const toolLabel = p => ({pending: 'running', done: 'done', error: 'error', stopped: 'stopped', no_result: 'no result'})[p.state] ?? p.state;
   const lastIsText = t => t.parts?.at(-1)?.kind === 'text';
   async function startSession() {
     if (starting || !ui.project) return; starting = true;
     try { const s = await post('/sessions', {agent: orchestrator, project: ui.project, goal: 'Operator chat'}); await loadSessions(); sid = s.id; }
     catch (e) { sessErr = e.message; } finally { starting = false; }
   }
-  // Persisted transcript entries with an "echo" mark when the controller's answer repeats the message before it.
-  const histRows = $derived((history ?? []).map((m, i, all) => ({...m, echo: m.role === 'assistant' && i > 0 && all[i - 1].role === 'user' && all[i - 1].text.trim() === m.text.trim() && !m.text.startsWith('/')})));
+  // Persisted transcript entries (M7.28): tool rows recorded between a message and the answer sit inside the answer, as in the live stream; an
+  // "echo" mark when the controller's answer repeats the message before it.
+  const histRows = $derived(chatHistory(history));
+  // Raw data is opt-in (M7.28): approval arguments and action JSON show only after Raw.
+  let rawOn = $state({});
+  const cardTitle = id => cards().find(c => c.id === id)?.title ?? '';
   const tone = t => (t === 'bad' ? 'bad' : t === 'warn' ? 'warn' : t === 'ok' ? 'ok' : t === 'unknown' ? 'unknown' : 'info');
-  const lineCount = s => (s ? s.split('\n').length : 0);
-  const argsText = a => { const s = JSON.stringify(a ?? {}); return bound(s, 240); };
 </script>
 
 {#snippet picker()}
@@ -222,8 +224,8 @@
       {#each histRows as m, i (i)}
         <li class="turn hist">
           <div class="msg" data-role={m.role} data-source="transcript">
-            <div class="m-head"><span class="m-role">{m.role}</span><time class="faint xs" datetime={m.at} title={clock(m.at)}>{relTime(m.at, ui.now)}</time>{#if m.echo}<span class="badge plain" data-echo title="The controller repeated the message: no model reply was generated">echo</span>{/if}</div>
-            <div class="m-body">{#if m.role === 'user'}<p class="pre-wrap">{redactText(m.text)}</p>{:else}<Markdown text={m.text} label="{m.role} message" />{/if}</div>
+            <div class="m-head"><span class="m-role">{m.role}</span>{#if m.at}<time class="faint xs" datetime={m.at} title={clock(m.at)}>{relTime(m.at, ui.now)}</time>{/if}{#if m.echo}<span class="badge plain" data-echo title="The controller repeated the message: no model reply was generated">echo</span>{/if}</div>
+            <div class="m-body">{#each m.tools as c, k (k)}<ToolCallRow call={c} {cardTitle} />{/each}{#if m.role === 'user'}<p class="pre-wrap">{redactText(m.text)}</p>{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>
           </div>
         </li>
       {/each}
@@ -278,26 +280,16 @@
                     {:else if p.kind === 'text'}
                       <div class="m-text" data-answer><Markdown text={p.text} label="assistant message" copy /></div>
                     {:else if p.kind === 'tool'}
-                      {@const sum = argSummary(p.args)}
-                      <details class="tcall" data-tool-call={p.name} data-state={p.state}>
-                        <summary aria-label="Tool {p.name}, {toolLabel(p)}{sum ? `, ${sum}` : ''}">
-                          {#if p.state === 'pending'}<span class="spin" aria-hidden="true"></span>{:else}<span class="badge" data-tone={toolTone(p)}><span class="shape" aria-hidden="true"></span>{toolLabel(p)}</span>{/if}
-                          <code class="tc-n">{p.name}</code>{#if sum}<span class="tc-a faint">{sum}</span>{/if}</summary>
-                        <div class="tc-b">
-                          {#if p.args !== null}<p class="eyebrow">Arguments</p><pre aria-label="Arguments of {p.name}">{argsJson(p.args)}</pre>{/if}
-                          {#if p.state === 'pending'}<p class="hint xs" role="status">Waiting for the result...</p>
-                          {:else if p.state === 'stopped'}<p class="hint xs">Stopped before the result arrived.</p>
-                          {:else if p.state === 'no_result'}<p class="hint xs">The stream ended without a result for this call.</p>
-                          {:else}<p class="eyebrow">Result</p><pre class:tc-err={p.state === 'error'} aria-label="Result of {p.name}" data-tool-result>{redactText(p.output) || '(no output)'}</pre>
-                            {#if p.truncated}<p class="hint xs" data-truncated>The controller cut this result at 4000 characters.</p>{/if}{/if}
-                        </div>
-                      </details>
+                      <ToolCallRow call={{name: p.name, args: p.args, output: p.output, truncated: p.truncated}} phase={p.state} truncLimit="4000" {cardTitle} />
                     {:else if p.kind === 'approval'}
-                      {@const d = decisions[p.requestId]}
+                      {@const d = decisions[p.requestId]}{@const rk = 'appr:' + t.id + ':' + i}{@const cmd = typeof p.args?.command === 'string' ? p.args.command : ''}
                       <div class="appr" data-chat-approval={p.requestId} data-state={d?.state ?? (p.orphan ? 'orphan' : 'pending')}>
                         <div class="between"><span class="cluster"><span class="badge" data-tone="warn"><span class="shape" aria-hidden="true"></span>approval</span><b>Allow <code>{p.name}</code>?</b></span>
                           <InfoNote topic="tool approvals">The tool policy says Ask for this tool, so the controller waits for your decision before it runs the call. The run waits about 45 seconds, then reports that the tool awaits approval.</InfoNote></div>
-                        <pre aria-label="Arguments of {p.name}">{argsJson(p.args)}</pre>
+                        <p class="tc-s" data-approval-summary>{summaryText(toolSummary(p.name, p.args, {cardTitle}))}</p>
+                        {#if cmd}<pre class="tc-cmd" aria-label="Command">{redactText(cmd)}</pre>{/if}
+                        <div class="tc-raw-bar"><button type="button" class="btn small ghost" aria-pressed={!!rawOn[rk]} data-raw-toggle onclick={() => (rawOn[rk] = !rawOn[rk])}>Raw</button></div>
+                        {#if rawOn[rk]}<pre aria-label="Arguments of {p.name}, exact" data-raw-args>{redactText(argsJson(p.args))}</pre>{/if}
                         <div class="cluster">
                           <button type="button" class="btn small primary" data-approve disabled={!p.requestId || ['sending', 'approved', 'denied'].includes(d?.state)} onclick={() => decide(p, 'approve')}>Approve</button>
                           <button type="button" class="btn small danger" data-deny disabled={!p.requestId || ['sending', 'approved', 'denied'].includes(d?.state)} onclick={() => decide(p, 'deny')}>Deny</button>
@@ -322,18 +314,14 @@
               </div>
             {/if}
             {#each t.tools as tool, k (k)}
-              {@const b = bound(tool.output)}{@const a = argsText(tool.args)}{@const legacy = tool.ok === null && /bytes of output$/.test(tool.output)}
+              {@const legacy = tool.ok === null && /bytes of output$/.test(tool.output)}
               <div class="msg" data-role="tool" data-source="turn" data-tool={tool.name} data-ok={String(tool.ok)}>
                 <div class="m-head"><span class="m-role">tool</span>
                   <span class="badge" data-tone="warn"><span class="shape" aria-hidden="true"></span>@{tool.name}</span>
                   <span class="badge" data-tone={tool.ok === true ? 'ok' : tool.ok === false ? 'bad' : 'info'} data-tool-status><span class="shape" aria-hidden="true"></span>{tool.ok === true ? 'succeeded' : tool.ok === false ? 'failed' : 'ran'}</span>
                   {#if tool.truncated}<span class="badge" data-tone="warn" data-truncated>truncated by the controller</span>{/if}</div>
-                <div class="m-body">
-                  <p class="m-args" title="Arguments sent to the tool"><span class="faint xs">arguments</span> <code>{a.text}{a.cut ? '...' : ''}</code></p>
-                  {#if tool.output}
-                    <div data-tool-output><Markdown text={b.text} label="{tool.name} output" compact toggle start="source" /></div>
-                    <p class="hint xs">{lineCount(tool.output)} {lineCount(tool.output) === 1 ? 'line' : 'lines'}, {tool.output.length} characters{#if b.cut}. <span data-cut>Shown {b.text.length} characters; {b.cut} more were cut.</span>{/if}{#if tool.truncated}. The controller cut the output at 1200 characters.{/if}</p>
-                  {:else}<p class="hint">The controller returned no output for this run.</p>{/if}
+                <div class="m-body" data-tool-output>
+                  <ToolCallRow call={{name: tool.name, args: tool.args, output: tool.output, truncated: tool.truncated}} phase={tool.ok === false ? 'error' : 'done'} truncLimit="1200" {cardTitle} />
                   {#if legacy}<p class="hint xs">This controller reports only a byte count, not the tool's own output.</p>{/if}
                 </div>
               </div>
@@ -344,13 +332,14 @@
                 <div class="m-body">
                   <ul class="plain stack tight" aria-label="Orchestrator actions">
                     {#each visibleActions(t.actions) as a, k (k)}
-                      {@const info = actionInfo(a)}{@const ri = visibleActions(t.actions).slice(0, k).filter(x => x.type === 'run_tool').length}{@const st = actionStatus(a, t.tools, ri)}
+                      {@const info = actionInfo(a)}{@const ri = visibleActions(t.actions).slice(0, k).filter(x => x.type === 'run_tool').length}{@const st = actionStatus(a, t.tools, ri)}{@const rk = 'act:' + t.id + ':' + k}
                       <li data-action={info.type}>
                         <details class="disclosure">
                           <summary><span class="badge" data-tone={tone(info.tone)}><span class="shape" aria-hidden="true"></span>{info.title}</span> <span class="badge" data-tone={tone(st.tone)} data-status={st.label}>{st.label}</span> <span class="truncate">{info.detail}</span></summary>
                           <div class="dbody">
                             <p class="hint">{#if info.type === 'run_tool'}The tool result is in the tool message above.{:else}The controller applies this itself and does not report whether it worked. Check the board or the session for the result.{/if}</p>
-                            <pre aria-label="{info.title} as returned">{info.json}</pre>
+                            <div class="tc-raw-bar"><button type="button" class="btn small ghost" aria-pressed={!!rawOn[rk]} data-raw-toggle onclick={() => (rawOn[rk] = !rawOn[rk])}>Raw</button></div>
+                            {#if rawOn[rk]}<pre aria-label="{info.title} as returned" data-raw-action>{redactText(info.json)}</pre>{/if}
                             {#if info.type === 'ask_approval'}<div><button class="btn small" onclick={() => { ui.view = 'settings'; ui.cc = 'permissions'; }}>Open tool permissions</button></div>{/if}
                             {#if ['dispatch', 'ready_card', 'create_card'].includes(info.type)}<div><button class="btn small" onclick={() => (ui.view = 'board')}>Open the board</button></div>{/if}
                           </div>

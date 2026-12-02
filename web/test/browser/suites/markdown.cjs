@@ -110,7 +110,7 @@ module.exports = suite('markdown', [
   }},
   {name: 'structured JSON payloads keep their disclosure and are not parsed as Markdown', needs: ['sessions'], fn: async t => {
     await openTranscript(t, [msg('tool', '{"a": "# not a heading", "b": [1, 2]}')]); const li = tr(t).locator('li[data-role=tool]');
-    assert.match(await li.locator('summary').innerText(), /Structured payload/); assert.equal(await li.locator('.md').count(), 0);
+    assert.equal(await li.locator('[data-tool-call][data-legacy]').count(), 1, 'M7.28: a tool entry is a tool row'); assert.equal(await li.locator('.md').count(), 0);
   }},
   {name: 'steer and queue text in pending injections and in the delivery history render Markdown', needs: ['sessions'], fn: async t => {
     const inj = [{id: 'inj-1', kind: 'steer', text: 'Prefer a **fenced reserve**; run `cargo test`.\n\n- check the lease\n- <script>window.__pwned = 11</script>', state: 'pending', created_at: at, delivered_at: null, session_id: 's'},

@@ -43,7 +43,7 @@ test('@tool completion: tool names after a non-word character; accepting starts 
 });
 test('actions become inspectable cards; none is hidden; unknown commands are marked bad', () => {
   const list = [{type: 'none'}, {type: 'set_goal', data: 'ship'}, {type: 'unknown_command', data: '/nope'}, {type: 'run_tool', data: {name: 'read', arguments: {}}}, {type: 'ask_approval', data: {id: 'abcdef123456'}}, {type: 'weird'}];
-  assert.equal(visibleActions(list).length, 5); assert.equal(actionInfo(list[1]).detail, 'ship'); assert.equal(actionInfo(list[2]).tone, 'bad'); assert.equal(actionInfo(list[3]).detail, '@read {}'); assert.match(actionInfo(list[4]).detail, /Tool permissions/); assert.equal(actionInfo(list[5]).title, 'weird'); assert.equal(visibleActions(null).length, 0);
+  assert.equal(visibleActions(list).length, 5); assert.equal(actionInfo(list[1]).detail, 'ship'); assert.equal(actionInfo(list[2]).tone, 'bad'); assert.equal(actionInfo(list[3]).detail, '@read: Read'); assert.equal(actionInfo({type: 'run_tool', data: {name: 'read', arguments: {path: 'a.rs'}}}).detail, '@read: Read a.rs'); assert.match(actionInfo(list[4]).detail, /Tool permissions/); assert.equal(actionInfo(list[5]).title, 'weird'); assert.equal(visibleActions(null).length, 0);
 });
 test('a turn marks an echo and never invents text; a command answer is not an echo', () => {
   assert.equal(makeTurn('hello', {text: 'hello', commands: [], actions: []}).echo, true); assert.equal(makeTurn('/help', {text: '/goal: x', commands: ['/help'], actions: [{type: 'none'}]}).echo, false);

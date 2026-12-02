@@ -27,7 +27,7 @@ export const ui = $state({
   sections: null, sectionsError: '', moving: {}, chat: {}, chatHistory: [], chatModel: {},
   cardList: null, cardsError: '', forgeLinks: null, forgeLinksError: '', agents: null, agentsGlobal: null, agentsError: '',
   health: null, usage: null, usageError: '', runs: null, now: Date.now(),
-  stalled: null, stalledError: '', stalledAbsent: false, cardCtx: null, cardCtxError: '',
+  stalled: null, stalledError: '', stalledAbsent: false, cardCtx: null, cardCtxError: '', transcriptRev: 0,
   receipts: [], lastTick: null, readiness: null, readinessError: '', readyDismissed: readDismissed(), createOpen: false,
   busy: false, notice: '', failure: ''
 });

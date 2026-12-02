@@ -405,6 +405,14 @@ after the answer starts), each tool call is a `details.tcall` row (spinner while
 the stream only while it is scrolled to the bottom; otherwise Jump to latest shows. Pass `copy` to `Markdown` to give code blocks a
 language label and a Copy button.
 
+**Tool calls and raw data (M7.28).** Every tool call is a `ToolCallRow.svelte` (`details.tcall`): in the chat stream, recorded chat
+sessions, card run transcripts (`CardTranscript.svelte` in the inspector Overview) and the Sessions view. `lib/toolfmt.js` makes the
+summary from the arguments (for example `Read src/lib.rs (lines 1–200)`, `Run cargo test`, `List cards`) and the expanded view per tool
+(numbered code with a language, a diff, a terminal block with the exit status, a table, pretty JSON). Blocks longer than 20 lines show
+"Show all N lines". A recorded entry is JSON `{name, arguments, output}`; plain text from an older controller is the output of an unknown
+tool. Raw machine data (exact arguments, exact output, action JSON) is never visible by default: it shows only after the row's `Raw`
+button (`aria-pressed`), with Copy. Editors of configuration JSON are not raw data and stay as they are.
+
 **Form rows.**
 - A field: `<label class="field"><span>Name</span><input ...></label>`. A
   group: `<fieldset class="field"><legend>`. A checkbox: `.check`.

@@ -146,3 +146,13 @@ the board's compact meters from one mocked `GET /api/projects/:id/context` (kanb
 test reads the project's real chat snapshot and checks the meter label. The session and model selects now sit in `ChatPop` panels:
 `H.openCombo` and `H.pick` open the panel that holds a hidden combo (`H.reveal`), and `H.modelPop`, `H.sessionPop` and `H.startRecorded`
 open them by hand.
+
+## Tool calls (M7.28)
+
+`suites/m728.cjs` covers `ToolCallRow`: summaries per builtin and no raw JSON by default (no `{"` in visible text), the expanded views (read
+as numbered code with a language, shell as a terminal with the exit status, board_inspect as a table, edit as a diff), Raw with the exact JSON
+and Copy, long output with Show all, approvals and actions behind Raw, a recorded chat session (tool rows inside the answer; legacy plain and
+malformed entries), the card transcript in the inspector (`GET /api/cards/:id/transcript` mocked: run picker, older run by `?session=`, Never
+ran, an inline error), the Sessions view, keyboard (Enter opens a row, Tab reaches Raw and Copy) and 360px. The stream is fed through
+`window.__sse` as in m726. The live test opens a recorded chat session when the project has one, and compares one card's transcript state
+with the controller. Tool rows now hide their output until expanded, so older suites click `.tcall summary` before they read the output.

@@ -1,5 +1,6 @@
 // Pure helpers for the Chat view, tool permissions and agent scopes (M7.9). No network, no DOM.
 import {shortId} from './format.js';
+import {toolSummary, summaryText, parseArgs} from './toolfmt.js';
 
 // ================= Chat =================
 export const MAX_TOOL_LINE = 1200;
@@ -94,7 +95,8 @@ export function actionInfo(a) {
     case 'cancel': return {...base, tone: 'warn', detail: 'The controller marked the selected session stopped.'};
     case 'ready_card': return {...base, detail: `Card ${shortId(d)}`};
     case 'create_card': return {...base, detail: `${d?.title ?? ''} (priority ${d?.priority ?? 0})`};
-    case 'run_tool': return {...base, tone: 'warn', detail: `@${d?.name ?? '?'} ${Object.keys(d?.arguments ?? {}).length ? JSON.stringify(d.arguments) : '{}'}`};
+    // M7.28: a summary of the call, not its raw arguments; the exact action is behind Raw.
+    case 'run_tool': return {...base, tone: 'warn', detail: `@${d?.name ?? '?'}: ${summaryText(toolSummary(d?.name ?? '', parseArgs(d?.arguments ?? {})))}`};
     case 'ask_approval': return {...base, tone: 'warn', detail: `Approval ${shortId(d?.id)} waits for an operator decision in Control Center, Tool permissions.`};
     case 'unknown_command': return {...base, tone: 'bad', detail: `${d ?? ''} was not executed.`};
     default: return base;

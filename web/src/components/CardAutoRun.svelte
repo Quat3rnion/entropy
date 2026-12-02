@@ -2,6 +2,7 @@
   // Run automatically (M7.22): POST /api/cards/:id/auto-run {max_attempts}. The controller readies and reserves the card, runs the agent loop, verifies
   // and lands it on review, or blocks it; after max_attempts failed runs in a row its circuit breaker blocks the card. Not destructive, so no confirm.
   // The outcome is shown as the controller sent it; a check it did not report is not_run.
+  import {tick} from 'svelte';
   import InfoNote from './InfoNote.svelte';
   import {ui, submit, refreshDetail, refreshBoard} from '../lib/store.svelte.js';
   import {post, enc} from '../lib/api.js';
@@ -20,11 +21,17 @@
       if (id !== card.id) return r;
       view = autoRunView(r);
       if (r?.card_state && ui.detail?.card?.id === id) ui.detail.card.status = r.card_state;
-      refreshDetail(); refreshBoard();
+      refreshDetail(); refreshBoard(); ui.transcriptRev = (ui.transcriptRev ?? 0) + 1;
       return r;
     }, r => `Automatic run of ${card.title}: ${r?.status ?? 'no status'}.`, card.title);
     if (!ok && id === card.id) err = ui.failure;
     running = false;
+  }
+  // M7.28: steps_summary names only the tools; the transcript in the Overview tab has each call with its arguments and output.
+  async function showTranscript() {
+    ui.tab = 'overview'; await tick();
+    const el = document.getElementById('card-transcript'); if (!el) return;
+    el.open = true; el.scrollIntoView({block: 'start', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'}); el.querySelector('summary')?.focus({preventScroll: true});
   }
 </script>
 
@@ -45,7 +52,7 @@
       {#if view.error}<p data-autorun-controller-error><b>Controller:</b> {view.error}</p>{/if}
       <dl class="kv small-kv">
         <dt>Card state</dt><dd><code data-autorun-state>{view.state || 'not reported'}</code></dd>
-        <dt>Steps</dt><dd>{view.steps ?? 'not reported'}{#if view.tools.length}{' '}<span class="faint">({view.tools.join(', ')})</span>{/if}</dd>
+        <dt>Steps</dt><dd>{view.steps ?? 'not reported'}{#if view.tools.length}{' '}<button type="button" class="link xs" data-autorun-transcript onclick={showTranscript}>Show the tool calls in the transcript</button>{/if}</dd>
         {#each view.checks as c (c.name)}<dt>{c.name === 'base' ? 'Base check' : 'Regression check'}</dt><dd><code class="state {c.state}" data-autorun-check={c.name}>{c.state}</code></dd>{/each}
         <dt>Candidate</dt><dd>{#if view.revision}<code title={view.revision}>{shortId(view.revision)}</code>{:else}<span class="muted">not reported</span>{/if}</dd>
       </dl>

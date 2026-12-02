@@ -65,14 +65,14 @@ module.exports = suite('m726', [
     await open(t); await ask(t, 'inspect'); const a = asst(t); await a.waitFor();
     await ev(t, 'delta', 'Let me look.'); await ev(t, 'tool_call', {id: 'c1', name: 'board_inspect', arguments: {project: 'this', limit: 20}}); await ev(t, 'tool_call', {id: 'c2', name: 'read', arguments: {path: 'missing.rs'}});
     const r1 = a.locator('[data-tool-call=board_inspect]'), r2 = a.locator('[data-tool-call=read]'); await r2.waitFor();
-    assert.equal(await r1.locator('.spin').count(), 1, 'no spinner while pending'); assert.match(await r1.locator('summary').innerText(), /board_inspect\s*project: this, limit: 20/);
+    assert.equal(await r1.locator('.spin').count(), 1, 'no spinner while pending'); assert.match(await r1.locator('summary').innerText(), /List cards/); // M7.28: a summary, not the raw arguments
     await ev(t, 'tool_result', {id: 'c1', name: 'board_inspect', output: '5 cards in project:\n' + 'card '.repeat(50), truncated: true}); await ev(t, 'tool_result', {id: 'c2', name: 'read', output: 'error: No such file', truncated: false});
     await t.page.waitForFunction(() => !document.querySelector('[data-tool-call] .spin'));
     assert.equal(await r1.getAttribute('data-state'), 'done'); assert.equal(await r2.getAttribute('data-state'), 'error'); assert.equal(await r2.locator('.badge').getAttribute('data-tone'), 'bad');
     await ev(t, 'delta', 'There are 5 cards.'); await ev(t, 'done', DONE('There are 5 cards.', {tool_calls: ['board_inspect', 'read']})); await t.page.waitForFunction(() => !document.querySelector('[data-streaming]'));
     const order = await a.locator('.m-body > *').evaluateAll(es => es.map(e => e.dataset.toolCall ? 'tool:' + e.dataset.toolCall : 'answer' in e.dataset ? 'text' : e.tagName.toLowerCase()).filter(x => x !== 'p'));
     assert.deepEqual(order, ['text', 'tool:board_inspect', 'tool:read', 'text']); assert.match(await a.locator('[data-answer]').first().innerText(), /Let me look\./); assert.match(await a.locator('[data-answer]').last().innerText(), /There are 5 cards\./);
-    await r1.locator('summary').focus(); await t.page.keyboard.press('Enter'); await r1.locator('[data-tool-result]').waitFor(); assert.match(await r1.locator('pre').first().innerText(), /"limit": 20/); assert.match(await r1.locator('[data-truncated]').innerText(), /4000 characters/);
+    await r1.locator('summary').focus(); await t.page.keyboard.press('Enter'); await r1.locator('[data-tool-result]').waitFor(); await r1.locator('[data-raw-toggle]').click(); assert.match(await r1.locator('[data-raw-args]').innerText(), /"limit": 20/); assert.match(await r1.locator('[data-truncated]').innerText(), /4000 characters/);
     await r2.locator('summary').click(); assert.ok(await r2.locator('pre.tc-err').isVisible(), 'error output is not error-toned'); await noOverflow(t); await view(t); await t.shot(`m726-tools-${t.vpName}.png`);
   }},
   {name: 'm726 approval: the card shows tool and arguments; Approve and Deny call the endpoints, show the outcome and disable; an unanswered card says the run continued', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
@@ -80,7 +80,7 @@ module.exports = suite('m726', [
     await open(t); await ask(t, 'run it'); const a = asst(t); await a.waitFor();
     await ev(t, 'approval', {id: 'c1', name: 'bash', request_id: 'apr-1111', arguments: {command: 'ls -la'}}); await ev(t, 'approval', {id: 'c2', name: 'write_file', request_id: 'apr-2222', arguments: {path: 'a.txt'}});
     const c1 = a.locator('[data-chat-approval=apr-1111]'), c2 = a.locator('[data-chat-approval=apr-2222]'); await c2.waitFor();
-    assert.match(await c1.innerText(), /Allow bash\?[\s\S]*"command": "ls -la"/); await view(t); await t.shot(`m726-approval-${t.vpName}.png`);
+    assert.match(await c1.innerText(), /Allow bash\?[\s\S]*Run ls -la/); await view(t); await t.shot(`m726-approval-${t.vpName}.png`);
     await c1.locator('[data-approve]').click(); await c1.locator('[data-decision]').waitFor(); assert.match(await c1.locator('[data-decision]').innerText(), /Approved/);
     assert.ok(await c1.locator('[data-approve]').isDisabled() && await c1.locator('[data-deny]').isDisabled(), 'buttons stay enabled after a decision');
     await c2.locator('[data-deny]').click(); await c2.locator('[data-decision]').waitFor(); assert.match(await c2.locator('[data-decision]').innerText(), /Denied/);
