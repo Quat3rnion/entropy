@@ -50,6 +50,7 @@ fn config(base: &str, protocol: ProviderProtocol, auth: AuthSource) -> ProviderC
         max_concurrency: None,
         context_windows: Default::default(),
         modalities: Default::default(),
+        models_dev_provider: None,
         enabled: true,
     }
 }

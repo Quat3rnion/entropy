@@ -40,7 +40,7 @@ use crate::tool_permissions::PermissionStore;
 use crate::tools::{ToolContext, ToolEgress, ToolRegistry};
 use crate::traces::TraceStore;
 use crate::types::{scratch_root, Revision};
-use crate::usage::{UsageLedger, UsageRecord};
+use crate::usage::{UsageKind, UsageLedger};
 use crate::workspace::Workspace;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -83,6 +83,7 @@ pub struct Controller {
     pub sessions: Arc<SessionRegistry>,
     pub traces: Arc<TraceStore>,
     pub usage: Arc<UsageLedger>,
+    pub pricing: Arc<crate::pricing::Pricing>,
     pub messaging: Arc<Messaging>,
     pub effects: Arc<EffectLedger>,
     pub lifecycle: Arc<Lifecycle>,
@@ -138,6 +139,7 @@ impl Controller {
             ),
             traces: Arc::new(TraceStore::open(&dir.join("traces.db")).map_err(|e| e.to_string())?),
             usage: Arc::new(UsageLedger::open(&dir.join("usage.db")).map_err(|e| e.to_string())?),
+            pricing: crate::pricing::Pricing::open(dir)?,
             messaging: Arc::new(
                 Messaging::open(&dir.join("messaging.db")).map_err(|e| e.to_string())?,
             ),
@@ -219,7 +221,12 @@ impl Controller {
             board,
             dir: dir.to_path_buf(),
         };
+        controller.usage.backfill(
+            &dir.join("sessions.db"),
+            &controller.providers.list().map_err(|e| e.to_string())?,
+        )?;
         controller.reconcile_orphan_sessions();
+        controller.pricing.refresh_if_stale();
         Ok(controller)
     }
 
@@ -337,7 +344,16 @@ impl Controller {
                     },
                     None => {}
                 }
-                let response = self.chat(&schedule.project_id, None, text, None, None);
+                let response = self.chat_with_kind(
+                    &schedule.project_id,
+                    None,
+                    text,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    UsageKind::Schedule,
+                );
                 let (ok, detail) = match response {
                     Ok(response) => match response.error {
                         Some(error) => (false, error),
@@ -453,6 +469,7 @@ impl Controller {
         transcript: &[crate::sessions::TranscriptEntry],
         answers: &[crate::interactions::Interaction],
         sink: Option<&mut dyn FnMut(chat_model::ChatEvent)>,
+        kind: UsageKind,
     ) -> Result<ChatTurn, String> {
         let agent = self.agents.global().map_err(|e| e.to_string())?;
         // The operator chose "allow everything" for the orchestrator; seed
@@ -588,6 +605,7 @@ impl Controller {
                 let _ = sender.send(event);
             }
         };
+        let usage_session = attachment_scope(project_id, session_id);
 
         let (result, steps) = std::thread::scope(|scope| {
             let run = scope.spawn(|| {
@@ -598,6 +616,9 @@ impl Controller {
                 let options = crate::agent::RunOptions {
                     agent: Some(&agent),
                     traces: Some(self.traces.as_ref()),
+                    usage: Some(self.usage.as_ref()),
+                    usage_kind: kind,
+                    usage_session_id: Some(&usage_session),
                     permissions: Some(self.permissions.as_ref()),
                     plugins: Some(self.plugins.as_ref()),
                     history: Some(&earlier),
@@ -670,7 +691,6 @@ impl Controller {
             text: record.last_text,
             thinking: Some(record.thinking).filter(|text| !text.is_empty()),
             tools_used: steps.into_iter().filter_map(|step| step.tool).collect(),
-            sample: record.sample,
         })
     }
 
@@ -1614,6 +1634,14 @@ impl Controller {
     /// removed per store. Called from the server sweep; never touches cards,
     /// links, memory entries or plugin settings.
     pub fn prune_history(&self, keep_days: u64) -> Result<Value, String> {
+        self.prune_history_inner(keep_days, true)
+    }
+
+    pub(crate) fn prune_operational_history(&self, keep_days: u64) -> Result<Value, String> {
+        self.prune_history_inner(keep_days, false)
+    }
+
+    fn prune_history_inner(&self, keep_days: u64, include_usage: bool) -> Result<Value, String> {
         let cutoff = (chrono::Utc::now() - chrono::Duration::days(keep_days as i64)).to_rfc3339();
         let mut report = json!({});
         let apply = |_name: &str, conn: &rusqlite::Connection, table: &str, column: &str| -> u64 {
@@ -1652,9 +1680,10 @@ impl Controller {
                 report["traces"] = json!(apply("traces", conn, "trace_sessions", "started_at"));
             }
         }
-        {
+        if include_usage {
             let conn = rusqlite::Connection::open(self.dir.join("usage.db")).ok();
             if let Some(conn) = &conn {
+                let _ = conn.pragma_update(None, "foreign_keys", true);
                 report["usage"] = json!(apply("usage", conn, "usage_records", "recorded_at"));
             }
         }
@@ -1880,6 +1909,30 @@ impl Controller {
         attachments: &[ChatAttachment],
         sink: Option<&mut dyn FnMut(chat_model::ChatEvent)>,
     ) -> Result<orchestrator::ChatResponse, String> {
+        self.chat_with_kind(
+            project_id,
+            session_id,
+            input,
+            provider_id,
+            route_key,
+            attachments,
+            sink,
+            UsageKind::Chat,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn chat_with_kind(
+        &self,
+        project_id: &str,
+        session_id: Option<&str>,
+        input: &str,
+        provider_id: Option<&str>,
+        route_key: Option<&str>,
+        attachments: &[ChatAttachment],
+        sink: Option<&mut dyn FnMut(chat_model::ChatEvent)>,
+        kind: UsageKind,
+    ) -> Result<orchestrator::ChatResponse, String> {
         if let Some(id) = session_id {
             let session = self
                 .sessions
@@ -2052,6 +2105,7 @@ impl Controller {
                                 &transcript,
                                 &answers,
                                 sink,
+                                kind,
                             );
                             match outcome {
                                 Ok(turn) => {
@@ -2073,15 +2127,6 @@ impl Controller {
                                         ),
                                         false,
                                     );
-                                    let _ = self.usage.record(&UsageRecord {
-                                        id: format!("use-{}", Uuid::new_v4()),
-                                        session_id: session_id.unwrap_or("chat").to_string(),
-                                        attempt_id: format!("chat-{}", Uuid::new_v4()),
-                                        agent: "orchestrator".to_string(),
-                                        model: label,
-                                        sample: turn.sample,
-                                        recorded_at: chrono::Utc::now(),
-                                    });
                                 }
                                 Err(err) => {
                                     response.error = Some(err.clone());
@@ -2346,5 +2391,4 @@ struct ChatTurn {
     text: String,
     thinking: Option<String>,
     tools_used: Vec<String>,
-    sample: crate::usage::UsageSample,
 }

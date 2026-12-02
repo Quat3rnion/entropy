@@ -1616,6 +1616,9 @@ impl Api {
                     if payload.get("modalities").is_none() {
                         payload["modalities"] = json!(existing.modalities);
                     }
+                    if payload.get("models_dev_provider").is_none() {
+                        payload["models_dev_provider"] = json!(existing.models_dev_provider);
+                    }
                 }
                 let config: crate::provider_config::ProviderConfig =
                     match serde_json::from_value(payload) {
@@ -2016,6 +2019,63 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            ("GET", ["api", "stats"]) => {
+                match crate::stats::report(&self.controller, |key| query_param_text(path, key)) {
+                    Ok(report) => ok(report),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "pricing"]) => {
+                let mut status = json!(self.controller.pricing.status());
+                match self.controller.pricing.overrides() {
+                    Ok(overrides) => {
+                        status["overrides"] = json!(overrides);
+                        ok(status)
+                    }
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "pricing", "lookup"]) => {
+                let Some((provider, model)) = pricing_keys(path) else {
+                    return bad("provider and model are required");
+                };
+                let config = match self.controller.providers.get(&provider) {
+                    Ok(config) => config,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self.controller.pricing.overrides() {
+                    Ok(overrides) => ok(json!(self.controller.pricing.lookup(
+                        &overrides,
+                        &provider,
+                        config.as_ref(),
+                        &model,
+                    ))),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("PUT", ["api", "pricing", "overrides"]) => {
+                let price: crate::pricing::PriceOverride = match serde_json::from_str(body) {
+                    Ok(price) => price,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self.controller.pricing.set_override(&price) {
+                    Ok(()) => ok(json!(price)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("DELETE", ["api", "pricing", "overrides"]) => {
+                let Some((provider, model)) = pricing_keys(path) else {
+                    return bad("provider and model are required");
+                };
+                match self.controller.pricing.delete_override(&provider, &model) {
+                    Ok(deleted) => ok(json!({"deleted": deleted})),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "pricing", "refresh"]) => match self.controller.pricing.refresh() {
+                Ok(started) => (202, json!({"queued": started}).to_string()),
+                Err(err) => bad(&err),
+            },
             ("GET", ["api", "usage"]) => {
                 let project = query_param(path, "project");
                 let agent = query_param(path, "agent");
@@ -2971,8 +3031,9 @@ impl Api {
             if let Err(err) = controller.auto_sweep() {
                 eprintln!("auto sweep failed: {err}");
             }
-            // Retention sweep: keep 30 days of operational history.
-            let _ = controller.prune_history(30);
+            // Keep 30 days of operational history; usage remains available
+            // to the stats API until the operator explicitly prunes it.
+            let _ = controller.prune_operational_history(30);
             std::thread::sleep(std::time::Duration::from_secs(60));
         });
         let server = tiny_http::Server::http(addr).map_err(|e| e.to_string())?;
@@ -3234,7 +3295,7 @@ fn minimum_role(method: &str, route: &str) -> crate::auth::Role {
     match area {
         "providers" | "permissions" | "plugins" | "mcp" | "extensions" | "registry" | "skills"
         | "schedules" | "model-routes" | "concurrency" | "lsp" | "agents" | "otlp"
-        | "maintenance" | "settings" | "sections" => Role::Admin,
+        | "maintenance" | "settings" | "sections" | "pricing" => Role::Admin,
         _ => Role::Operator,
     }
 }
@@ -3369,6 +3430,12 @@ fn query_param(path: &str, key: &str) -> Option<String> {
 /// A query parameter that carries human text: percent-decoded, `+` as space.
 fn query_param_text(path: &str, key: &str) -> Option<String> {
     query_param(path, key).map(|value| percent_decode(&value))
+}
+
+fn pricing_keys(path: &str) -> Option<(String, String)> {
+    let provider = query_param_text(path, "provider").filter(|v| !v.trim().is_empty())?;
+    let model = query_param_text(path, "model").filter(|v| !v.trim().is_empty())?;
+    Some((provider, model))
 }
 
 /// Percent-decode one query value; `+` is a space. Invalid escapes are kept

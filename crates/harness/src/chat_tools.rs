@@ -31,6 +31,37 @@ pub struct Turn {
     pub thinking: String,
     pub tool_calls: Vec<ToolCall>,
     pub sample: UsageSample,
+    pub reasoning_tokens: u64,
+    pub ttft_ms: Option<u64>,
+}
+
+struct FirstToken {
+    started: Instant,
+    elapsed: std::cell::Cell<Option<u64>>,
+    streaming: bool,
+}
+
+impl FirstToken {
+    fn new(started: Instant, response: &reqwest::blocking::Response) -> Self {
+        Self {
+            started,
+            elapsed: std::cell::Cell::new(None),
+            streaming: is_event_stream(response),
+        }
+    }
+
+    fn mark(&self) {
+        if self.streaming && self.elapsed.get().is_none() {
+            self.elapsed
+                .set(Some((self.started.elapsed().as_millis() as u64).max(1)));
+        }
+    }
+
+    fn observe(&self, event: &ChatEvent) {
+        if matches!(event, ChatEvent::Thinking(text) | ChatEvent::Delta(text) if !text.is_empty()) {
+            self.mark();
+        }
+    }
 }
 
 /// Tool schemas in our neutral shape ({name, description, input_schema}) with
@@ -205,24 +236,42 @@ fn openai(
         let raw = response.text().unwrap_or_default();
         return Err(request_status_error(status, &raw, secret, messages));
     }
-    let mut acc = Accumulator::new(sink);
+    let first = FirstToken::new(started, &response);
+    let mut observe = |event| {
+        first.observe(&event);
+        sink(event);
+    };
+    let mut acc = Accumulator::new(&mut observe);
     let mut sample = UsageSample::default();
+    let mut reasoning_tokens = 0;
     // index -> (id, name, arguments text)
     let mut calls: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
-    let usage = |usage: &Value, sample: &mut UsageSample| {
+    let mut usage = |usage: &Value, sample: &mut UsageSample| {
         if usage.is_object() {
             sample.input_tokens = usage["prompt_tokens"].as_u64().unwrap_or(0);
             sample.output_tokens = usage["completion_tokens"].as_u64().unwrap_or(0);
             sample.cache_read_tokens = usage["prompt_tokens_details"]["cached_tokens"]
                 .as_u64()
                 .unwrap_or(0);
+            sample.cache_write_tokens = usage["prompt_tokens_details"]["cache_write_tokens"]
+                .as_u64()
+                .unwrap_or(0);
+            reasoning_tokens = usage["completion_tokens_details"]["reasoning_tokens"]
+                .as_u64()
+                .unwrap_or(0);
+            sample.cost = usage["cost"].as_f64().filter(|v| *v >= 0.0);
         }
     };
-    if is_event_stream(&response) {
-        read_sse(response, |_, data| {
+    if first.streaming {
+        let mut stream_error = false;
+        read_sse(response, |event, data| {
             let Ok(chunk) = serde_json::from_str::<Value>(data) else {
                 return;
             };
+            if event == Some("error") || chunk["error"].is_object() {
+                stream_error = true;
+                return;
+            }
             let delta = &chunk["choices"][0]["delta"];
             for key in ["reasoning_content", "reasoning"] {
                 if let Some(text) = delta[key].as_str() {
@@ -238,6 +287,7 @@ fn openai(
                 .flatten()
                 .enumerate()
             {
+                first.mark();
                 let index = call["index"].as_u64().unwrap_or(position as u64);
                 let entry = calls.entry(index).or_default();
                 if let Some(id) = call["id"].as_str() {
@@ -252,6 +302,11 @@ fn openai(
             }
             usage(&chunk["usage"], &mut sample);
         })?;
+        if stream_error {
+            return Err(ChatModelError::Http(
+                "provider returned an error in the stream".into(),
+            ));
+        }
     } else {
         let raw = response
             .text()
@@ -308,6 +363,8 @@ fn openai(
             })
             .collect(),
         sample: completion.sample,
+        reasoning_tokens,
+        ttft_ms: first.elapsed.get(),
     })
 }
 
@@ -397,26 +454,40 @@ fn anthropic(
         let raw = response.text().unwrap_or_default();
         return Err(request_status_error(status, &raw, secret, messages));
     }
-    let mut acc = Accumulator::new(sink);
+    let first = FirstToken::new(started, &response);
+    let mut observe = |event| {
+        first.observe(&event);
+        sink(event);
+    };
+    let mut acc = Accumulator::new(&mut observe);
     let mut sample = UsageSample::default();
     // block index -> (id, name, partial json)
     let mut calls: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
-    if is_event_stream(&response) {
-        read_sse(response, |_, data| {
+    if first.streaming {
+        let mut stream_error = false;
+        read_sse(response, |name, data| {
             let Ok(event) = serde_json::from_str::<Value>(data) else {
                 return;
             };
             let index = event["index"].as_u64().unwrap_or(0);
+            if name == Some("error") || event["type"] == "error" {
+                stream_error = true;
+                return;
+            }
             match event["type"].as_str() {
                 Some("message_start") => {
                     let usage = &event["message"]["usage"];
                     sample.input_tokens = usage["input_tokens"].as_u64().unwrap_or(0);
                     sample.cache_read_tokens =
                         usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                    sample.cache_write_tokens =
+                        usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+                    sample.cost = usage["cost"].as_f64().filter(|v| *v >= 0.0);
                 }
                 Some("content_block_start") => {
                     let block = &event["content_block"];
                     if block["type"] == "tool_use" {
+                        first.mark();
                         calls.insert(
                             index,
                             (
@@ -425,6 +496,10 @@ fn anthropic(
                                 String::new(),
                             ),
                         );
+                    } else if block["type"] == "thinking" {
+                        acc.reasoning(block["thinking"].as_str().unwrap_or(""));
+                    } else if block["type"] == "text" {
+                        acc.content(block["text"].as_str().unwrap_or(""));
                     }
                 }
                 Some("content_block_delta") => {
@@ -448,10 +523,18 @@ fn anthropic(
                     if let Some(output) = event["usage"]["output_tokens"].as_u64() {
                         sample.output_tokens = output;
                     }
+                    if let Some(cost) = event["usage"]["cost"].as_f64().filter(|v| *v >= 0.0) {
+                        sample.cost = Some(cost);
+                    }
                 }
                 _ => {}
             }
         })?;
+        if stream_error {
+            return Err(ChatModelError::Http(
+                "provider returned an error in the stream".into(),
+            ));
+        }
     } else {
         let raw = response
             .text()
@@ -482,6 +565,13 @@ fn anthropic(
         }
         sample.input_tokens = parsed["usage"]["input_tokens"].as_u64().unwrap_or(0);
         sample.output_tokens = parsed["usage"]["output_tokens"].as_u64().unwrap_or(0);
+        sample.cache_read_tokens = parsed["usage"]["cache_read_input_tokens"]
+            .as_u64()
+            .unwrap_or(0);
+        sample.cache_write_tokens = parsed["usage"]["cache_creation_input_tokens"]
+            .as_u64()
+            .unwrap_or(0);
+        sample.cost = parsed["usage"]["cost"].as_f64().filter(|v| *v >= 0.0);
     }
     sample.latency_ms = (started.elapsed().as_millis() as u64).max(1);
     let completion = acc.finish(sample);
@@ -498,6 +588,8 @@ fn anthropic(
             })
             .collect(),
         sample: completion.sample,
+        reasoning_tokens: 0,
+        ttft_ms: first.elapsed.get(),
     })
 }
 
@@ -610,13 +702,18 @@ fn gemini(
             }
         }
     }
+    let usage = &parsed["usageMetadata"];
+    let reasoning_tokens = usage["thoughtsTokenCount"].as_u64().unwrap_or(0);
     let sample = UsageSample {
-        input_tokens: parsed["usageMetadata"]["promptTokenCount"]
+        input_tokens: usage["promptTokenCount"].as_u64().unwrap_or(0),
+        // Gemini candidate tokens exclude thoughts, but both are billed as
+        // output. Canonical total output includes reasoning for all adapters.
+        output_tokens: usage["candidatesTokenCount"]
             .as_u64()
-            .unwrap_or(0),
-        output_tokens: parsed["usageMetadata"]["candidatesTokenCount"]
-            .as_u64()
-            .unwrap_or(0),
+            .unwrap_or(0)
+            .saturating_add(reasoning_tokens),
+        cache_read_tokens: usage["cachedContentTokenCount"].as_u64().unwrap_or(0),
+        cost: usage["cost"].as_f64().filter(|v| *v >= 0.0),
         latency_ms: (started.elapsed().as_millis() as u64).max(1),
         ..UsageSample::default()
     };
@@ -626,6 +723,8 @@ fn gemini(
         thinking: completion.thinking,
         tool_calls,
         sample: completion.sample,
+        reasoning_tokens,
+        ttft_ms: None,
     })
 }
 
@@ -661,6 +760,10 @@ pub struct AdapterRecord {
     pub thinking: String,
     pub sample: UsageSample,
     pub turns: usize,
+    pub requests: u64,
+    pub errors: u64,
+    pub reasoning_tokens: u64,
+    pub ttft_ms: Option<u64>,
     /// Context occupancy at the latest request (not a sum across turns).
     pub context_tokens: u64,
     pub context_estimated: bool,
@@ -739,6 +842,20 @@ impl ModelAdapter for ProviderAdapter {
         self.provider.accepts_images(&self.provider.model)
     }
 
+    fn usage_provider(&self) -> Option<&ProviderConfig> {
+        Some(&self.provider)
+    }
+
+    fn usage_measurements(&self) -> Option<crate::agent::InferenceMeasurements> {
+        let record = self.record.lock().ok()?;
+        Some(crate::agent::InferenceMeasurements {
+            requests: record.requests,
+            errors: record.errors,
+            reasoning_tokens: record.reasoning_tokens,
+            ttft_ms: record.ttft_ms,
+        })
+    }
+
     fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
         // The agent loop has no turn limit of its own; a model that keeps
         // calling tools is stopped here with an honest error.
@@ -761,23 +878,37 @@ impl ModelAdapter for ProviderAdapter {
                 let _ = sender.send(event);
             }
         };
-        let turn = converse(
+        let started = Instant::now();
+        let turn = match converse(
             &self.provider,
             self.secret.as_deref(),
             messages,
             &self.tools,
             &mut sink,
-        )
-        .map_err(|err| AgentError::Tool(err.to_string()))?;
+        ) {
+            Ok(turn) => turn,
+            Err(err) => {
+                if let Ok(mut record) = self.record.lock() {
+                    record.requests += 1;
+                    record.errors += 1;
+                    record.sample.latency_ms += (started.elapsed().as_millis() as u64).max(1);
+                }
+                return Err(AgentError::Tool(err.to_string()));
+            }
+        };
         // Context occupancy of this request. Providers that report usage give
         // the real prompt size; otherwise count locally and say so.
-        let (context_tokens, estimated) = if turn.sample.input_tokens > 0 {
+        let (context_tokens, estimated) = if turn.sample.input_tokens > 0
+            || turn.sample.output_tokens > 0
+            || turn.sample.cache_read_tokens > 0
+            || turn.sample.cache_write_tokens > 0
+        {
             (
                 // OpenAI's prompt_tokens already include cached tokens;
                 // Anthropic reports cache reads apart from input_tokens.
                 turn.sample.input_tokens
                     + if self.provider.protocol == ProviderProtocol::Anthropic {
-                        turn.sample.cache_read_tokens
+                        turn.sample.cache_read_tokens + turn.sample.cache_write_tokens
                     } else {
                         0
                     }
@@ -841,9 +972,28 @@ impl ModelAdapter for ProviderAdapter {
                 }
                 record.thinking.push_str(&turn.thinking);
             }
-            record.sample.input_tokens += turn.sample.input_tokens;
+            let first_request = record.requests == 0;
+            if first_request {
+                record.ttft_ms = turn.ttft_ms;
+            }
+            record.requests += 1;
+            record.reasoning_tokens += turn.reasoning_tokens;
+            record.sample.cost = if record.turns == 0 {
+                turn.sample.cost
+            } else {
+                record.sample.cost.zip(turn.sample.cost).map(|(a, b)| a + b)
+            };
+            record.sample.input_tokens += if self.provider.protocol == ProviderProtocol::Anthropic {
+                turn.sample.input_tokens
+            } else {
+                turn.sample
+                    .input_tokens
+                    .saturating_sub(turn.sample.cache_read_tokens)
+                    .saturating_sub(turn.sample.cache_write_tokens)
+            };
             record.sample.output_tokens += turn.sample.output_tokens;
             record.sample.cache_read_tokens += turn.sample.cache_read_tokens;
+            record.sample.cache_write_tokens += turn.sample.cache_write_tokens;
             record.sample.latency_ms += turn.sample.latency_ms;
             record.turns += 1;
         }

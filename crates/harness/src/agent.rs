@@ -13,10 +13,10 @@ use crate::sessions::{InjectionKind, SessionRegistry, SessionStatus};
 use crate::tool_permissions::{PermissionStore, ToolPermission};
 use crate::tools::{ToolContext, ToolEgress, ToolRegistry, ToolResult};
 use crate::traces::{TraceEvent, TraceOutcome, TraceStore};
-use crate::usage::{UsageLedger, UsageRecord, UsageSample};
+use crate::usage::{ToolCount, UsageDetails, UsageKind, UsageLedger, UsageRecord, UsageSample};
 use chrono::Utc;
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::Mutex;
 
@@ -155,6 +155,14 @@ pub enum ModelResponse {
     ToolCalls(Vec<ToolCall>),
 }
 
+#[derive(Default)]
+pub struct InferenceMeasurements {
+    pub requests: u64,
+    pub errors: u64,
+    pub reasoning_tokens: u64,
+    pub ttft_ms: Option<u64>,
+}
+
 pub trait ModelAdapter: Send {
     fn route(&self) -> InferenceRoute;
     fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError>;
@@ -164,6 +172,12 @@ pub trait ModelAdapter: Send {
     /// Usage observed by this adapter for its replies. Defaults to unknown.
     fn sample(&self) -> UsageSample {
         UsageSample::default()
+    }
+    fn usage_measurements(&self) -> Option<InferenceMeasurements> {
+        None
+    }
+    fn usage_provider(&self) -> Option<&crate::provider_config::ProviderConfig> {
+        None
     }
 }
 
@@ -295,6 +309,8 @@ pub struct RunOptions<'a> {
     pub session_id: Option<&'a str>,
     pub traces: Option<&'a TraceStore>,
     pub usage: Option<&'a UsageLedger>,
+    pub usage_kind: UsageKind,
+    pub usage_session_id: Option<&'a str>,
     pub effects: Option<&'a EffectLedger>,
     pub lifecycle: Option<&'a Lifecycle>,
     pub run_id: Option<&'a str>,
@@ -341,6 +357,8 @@ impl Default for RunOptions<'_> {
             session_id: None,
             traces: None,
             usage: None,
+            usage_kind: UsageKind::Other,
+            usage_session_id: None,
             effects: None,
             lifecycle: None,
             run_id: None,
@@ -602,6 +620,9 @@ impl AgentLoop {
         }
 
         let panic_session = (options.sessions, session_id.clone());
+        let mut requests = 0;
+        let mut inference_errors = 0;
+        let mut usage_tools = BTreeMap::<String, ToolCount>::new();
         let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let result: Result<Vec<Step>, AgentError> = (|| {
                 if let Some(extra) = options.system_extra {
@@ -783,7 +804,10 @@ impl AgentLoop {
                         }
                     }
 
-                    let response = adapter.infer(&messages)?;
+                    requests += 1;
+                    let response = adapter.infer(&messages).inspect_err(|_| {
+                        inference_errors += 1;
+                    })?;
                     match response {
                         ModelResponse::Text(text) => {
                             plugin_event(
@@ -831,6 +855,7 @@ impl AgentLoop {
                             });
                             let mut feedback = Vec::new();
                             for call in &calls {
+                                usage_tools.entry(call.name.clone()).or_default().calls += 1;
                                 notify(
                                     options.observer,
                                     crate::chat_model::ChatEvent::ToolCall {
@@ -864,12 +889,18 @@ impl AgentLoop {
                                     {
                                         return false;
                                     }
-                                    options.permissions.is_none()
-                                        || options.permissions.and_then(|store| {
-                                            store.get(&agent_name).ok().map(|set| {
-                                                set.evaluate(&call.name) != ToolPermission::Ask
-                                            })
-                                        }) == Some(true)
+                                    let allowed = options.agent.is_none_or(|agent| {
+                                        agent.tool_allow.is_empty()
+                                            || agent.tool_allow.contains(&call.name)
+                                    });
+                                    allowed
+                                        && (options.permissions.is_none()
+                                            || options.permissions.and_then(|store| {
+                                                store.get(&agent_name).ok().map(|set| {
+                                                    set.evaluate(&call.name)
+                                                        == ToolPermission::Allow
+                                                })
+                                            }) == Some(true))
                                 });
                             if parallel {
                                 // Scoped threads borrow the real context, so
@@ -905,6 +936,15 @@ impl AgentLoop {
                                             })
                                             .collect()
                                     });
+                                for (call, outcome) in calls.iter().zip(&outcomes) {
+                                    if outcome
+                                        .as_ref()
+                                        .map_or(true, |r| r.output.starts_with("error:"))
+                                    {
+                                        usage_tools.entry(call.name.clone()).or_default().errors +=
+                                            1;
+                                    }
+                                }
                                 for (call, outcome) in calls.iter().zip(outcomes) {
                                     let result = match outcome {
                                         Ok(result) => result,
@@ -952,10 +992,12 @@ impl AgentLoop {
                                 continue;
                             }
                             for call in calls {
+                                let count = usage_tools.entry(call.name.clone()).or_default();
                                 if let Some(agent) = options.agent {
                                     if !agent.tool_allow.is_empty()
                                         && !agent.tool_allow.contains(&call.name)
                                     {
+                                        count.errors += 1;
                                         return Err(AgentError::Tool(format!(
                                             "tool {} is not allowed for agent {}",
                                             call.name, agent.name
@@ -971,6 +1013,7 @@ impl AgentLoop {
                                     }),
                                     true,
                                 ) {
+                                    count.errors += 1;
                                     let result = ToolResult {
                                         output: format!(
                                             "tool {} blocked by plugin: {reason}",
@@ -1015,10 +1058,11 @@ impl AgentLoop {
                                         .unwrap_or(ToolPermission::Deny);
                                     match decision {
                                         ToolPermission::Deny => {
+                                            count.errors += 1;
                                             return Err(AgentError::Tool(format!(
                                                 "tool {} is denied for agent {}",
                                                 call.name, agent_name
-                                            )))
+                                            )));
                                         }
                                         ToolPermission::Ask => {
                                             match store.decision(
@@ -1028,10 +1072,11 @@ impl AgentLoop {
                                             ) {
                                                 Ok(Some(true)) => {}
                                                 Ok(Some(false)) => {
+                                                    count.errors += 1;
                                                     return Err(AgentError::Tool(format!(
                                                         "tool {} was denied by the operator",
                                                         call.name
-                                                    )))
+                                                    )));
                                                 }
                                                 _ => {
                                                     let request_id = store
@@ -1091,6 +1136,7 @@ impl AgentLoop {
                                                             // Fall through to execution.
                                                         }
                                                         Some(false) => {
+                                                            count.errors += 1;
                                                             return Err(AgentError::Tool(format!(
                                                             "tool {} was denied by the operator",
                                                             call.name
@@ -1209,7 +1255,8 @@ impl AgentLoop {
                                             revision: None,
                                         },
                                         Err(error) => {
-                                            return Err(AgentError::Tool(error.to_string()))
+                                            count.errors += 1;
+                                            return Err(AgentError::Tool(error.to_string()));
                                         }
                                     };
                                     if let Some(ledger) = options.effects {
@@ -1226,6 +1273,9 @@ impl AgentLoop {
                                     }
                                     executed
                                 };
+                                if result.output.starts_with("error:") {
+                                    count.errors += 1;
+                                }
                                 plugin_event(
                                     options.plugins,
                                     "tool_result",
@@ -1391,20 +1441,65 @@ impl AgentLoop {
             }
         }
         if let Some(ledger) = options.usage {
-            let model = options
+            let fallback_model = options
                 .agent
                 .map(|a| a.model.clone())
                 .filter(|m| !m.is_empty())
                 .unwrap_or_else(|| format!("{:?}", policy.inference));
-            let _ = ledger.record(&UsageRecord {
-                id: format!("usage-{}", uuid::Uuid::new_v4()),
-                session_id: session_id.clone().unwrap_or_default(),
-                attempt_id: attempt_id.clone(),
-                agent: agent_name,
-                model,
-                sample: adapter.sample(),
-                recorded_at: Utc::now(),
-            });
+            let provider = adapter.usage_provider().or(selected_provider.as_ref());
+            let model_id = adapter
+                .usage_provider()
+                .map(|p| &p.model)
+                .or(selected_model.as_ref().map(|m| &m.model))
+                .or(provider.map(|p| &p.model));
+            let model = provider
+                .zip(model_id)
+                .map(|(p, m)| format!("{}:{m}", p.name))
+                .unwrap_or_else(|| fallback_model.clone());
+            let metrics = adapter
+                .usage_measurements()
+                .unwrap_or(InferenceMeasurements {
+                    requests,
+                    errors: inference_errors,
+                    ..Default::default()
+                });
+            if metrics.requests > 0 {
+                let _ = ledger.record_with_details(
+                    &UsageRecord {
+                        id: format!("usage-{}", uuid::Uuid::new_v4()),
+                        session_id: options
+                            .usage_session_id
+                            .map(str::to_string)
+                            .or(session_id)
+                            .unwrap_or_default(),
+                        attempt_id,
+                        agent: agent_name,
+                        model,
+                        sample: adapter.sample(),
+                        recorded_at: Utc::now(),
+                    },
+                    &UsageDetails {
+                        project_id: ctx.services.project.clone(),
+                        provider_id: provider.map(|p| p.id.clone()),
+                        model_id: model_id.cloned().or_else(|| {
+                            options
+                                .agent
+                                .map(|a| a.model.clone())
+                                .filter(|m| !m.is_empty())
+                        }),
+                        kind: options.usage_kind,
+                        card_id: (options.usage_kind == UsageKind::Card)
+                            .then(|| ctx.card_id.clone()),
+                        reasoning_tokens: metrics.reasoning_tokens,
+                        requests: metrics.requests,
+                        errors: metrics.errors,
+                        ttft_ms: metrics.ttft_ms,
+                        tool_calls: usage_tools.values().map(|c| c.calls).sum(),
+                        tool_errors: usage_tools.values().map(|c| c.errors).sum(),
+                        tools: usage_tools,
+                    },
+                );
+            }
         }
         result
     }

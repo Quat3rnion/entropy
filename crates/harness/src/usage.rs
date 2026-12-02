@@ -3,6 +3,7 @@
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{params, types::Type, Connection, Params, Row};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::ops::{Add, AddAssign};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -72,6 +73,74 @@ pub struct UsageRecord {
     pub recorded_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UsageKind {
+    Chat,
+    Card,
+    Schedule,
+    #[default]
+    Other,
+}
+
+impl UsageKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Card => "card",
+            Self::Schedule => "schedule",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ToolCount {
+    pub calls: u64,
+    pub errors: u64,
+}
+
+/// Additional measurements kept separate from the legacy usage export.
+#[derive(Debug, Clone)]
+pub struct UsageDetails {
+    pub project_id: Option<String>,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub kind: UsageKind,
+    pub card_id: Option<String>,
+    pub reasoning_tokens: u64,
+    pub tool_calls: u64,
+    pub tool_errors: u64,
+    pub requests: u64,
+    pub errors: u64,
+    pub ttft_ms: Option<u64>,
+    pub tools: BTreeMap<String, ToolCount>,
+}
+
+impl Default for UsageDetails {
+    fn default() -> Self {
+        Self {
+            project_id: None,
+            provider_id: None,
+            model_id: None,
+            kind: UsageKind::Other,
+            card_id: None,
+            reasoning_tokens: 0,
+            tool_calls: 0,
+            tool_errors: 0,
+            requests: 1,
+            errors: 0,
+            ttft_ms: None,
+            tools: BTreeMap::new(),
+        }
+    }
+}
+
+pub(crate) struct StatsRecord {
+    pub usage: UsageRecord,
+    pub details: UsageDetails,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageSummary {
     pub input_tokens: u64,
@@ -138,7 +207,7 @@ impl UsageLedger {
         Self::initialize(Connection::open_in_memory().map_err(ledger_error)?)
     }
 
-    fn initialize(conn: Connection) -> Result<Self, String> {
+    fn initialize(mut conn: Connection) -> Result<Self, String> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS usage_records (
                  id TEXT NOT NULL PRIMARY KEY,
@@ -165,6 +234,49 @@ impl UsageLedger {
              );",
         )
         .map_err(ledger_error)?;
+        let tx = conn.transaction().map_err(ledger_error)?;
+        let columns = {
+            let mut stmt = tx
+                .prepare("PRAGMA table_info(usage_records)")
+                .map_err(ledger_error)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(ledger_error)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(ledger_error)?
+        };
+        for (name, definition) in [
+            ("project_id", "TEXT"),
+            ("provider_id", "TEXT"),
+            ("model_id", "TEXT"),
+            ("kind", "TEXT NOT NULL DEFAULT 'other'"),
+            ("card_id", "TEXT"),
+            ("reasoning_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("tool_calls", "INTEGER NOT NULL DEFAULT 0"),
+            ("tool_errors", "INTEGER NOT NULL DEFAULT 0"),
+            ("requests", "INTEGER NOT NULL DEFAULT 1"),
+            ("errors", "INTEGER NOT NULL DEFAULT 0"),
+            ("ttft_ms", "INTEGER"),
+        ] {
+            if !columns.iter().any(|column| column == name) {
+                tx.execute(
+                    &format!("ALTER TABLE usage_records ADD COLUMN {name} {definition}"),
+                    [],
+                )
+                .map_err(ledger_error)?;
+            }
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS usage_records_time ON usage_records (recorded_at);
+             CREATE TABLE IF NOT EXISTS usage_tool_counts (
+                 record_id TEXT NOT NULL REFERENCES usage_records(id) ON DELETE CASCADE,
+                 tool TEXT NOT NULL, calls INTEGER NOT NULL, errors INTEGER NOT NULL,
+                 PRIMARY KEY (record_id, tool)
+             );",
+        )
+        .map_err(ledger_error)?;
+        tx.commit().map_err(ledger_error)?;
+        conn.pragma_update(None, "foreign_keys", true)
+            .map_err(ledger_error)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -177,6 +289,14 @@ impl UsageLedger {
     /// Insert a new record. Duplicate IDs and counters outside SQLite's signed
     /// integer range return errors.
     pub fn record(&self, record: &UsageRecord) -> Result<(), String> {
+        self.record_with_details(record, &UsageDetails::default())
+    }
+
+    pub fn record_with_details(
+        &self,
+        record: &UsageRecord,
+        details: &UsageDetails,
+    ) -> Result<(), String> {
         let sample = &record.sample;
         if sample.cost.is_some_and(|cost| !cost.is_finite()) {
             return Err("usage ledger: cost must be finite".into());
@@ -184,31 +304,198 @@ impl UsageLedger {
         let counter = |value| {
             i64::try_from(value).map_err(|_| "usage ledger: counter exceeds SQLite integer range")
         };
-        self.lock()?
-            .execute(
-                "INSERT INTO usage_records (
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(ledger_error)?;
+        tx.execute(
+            "INSERT INTO usage_records (
                      id, session_id, attempt_id, agent, model, input_tokens, output_tokens,
-                     cache_read_tokens, cache_write_tokens, cost, latency_ms, recorded_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                     cache_read_tokens, cache_write_tokens, cost, latency_ms, recorded_at,
+                     project_id, provider_id, model_id, kind, card_id, reasoning_tokens,
+                     tool_calls, tool_errors, requests, errors, ttft_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                           ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+            params![
+                record.id,
+                record.session_id,
+                record.attempt_id,
+                record.agent,
+                record.model,
+                counter(sample.input_tokens)?,
+                counter(sample.output_tokens)?,
+                counter(sample.cache_read_tokens)?,
+                counter(sample.cache_write_tokens)?,
+                sample.cost,
+                counter(sample.latency_ms)?,
+                record
+                    .recorded_at
+                    .to_rfc3339_opts(SecondsFormat::Nanos, true),
+                details.project_id,
+                details.provider_id,
+                details.model_id,
+                details.kind.as_str(),
+                details.card_id,
+                counter(details.reasoning_tokens)?,
+                counter(details.tool_calls)?,
+                counter(details.tool_errors)?,
+                counter(details.requests)?,
+                counter(details.errors)?,
+                details.ttft_ms.map(counter).transpose()?,
+            ],
+        )
+        .map_err(ledger_error)?;
+        for (tool, count) in &details.tools {
+            tx.execute(
+                "INSERT INTO usage_tool_counts VALUES (?1, ?2, ?3, ?4)",
                 params![
                     record.id,
-                    record.session_id,
-                    record.attempt_id,
-                    record.agent,
-                    record.model,
-                    counter(sample.input_tokens)?,
-                    counter(sample.output_tokens)?,
-                    counter(sample.cache_read_tokens)?,
-                    counter(sample.cache_write_tokens)?,
-                    sample.cost,
-                    counter(sample.latency_ms)?,
-                    record
-                        .recorded_at
-                        .to_rfc3339_opts(SecondsFormat::Nanos, true),
+                    tool,
+                    counter(count.calls)?,
+                    counter(count.errors)?
                 ],
             )
             .map_err(ledger_error)?;
-        Ok(())
+        }
+        tx.commit().map_err(ledger_error)
+    }
+
+    pub(crate) fn backfill(
+        &self,
+        sessions_db: &Path,
+        providers: &[crate::provider_config::ProviderConfig],
+    ) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        conn.execute(
+            "ATTACH DATABASE ?1 AS usage_sessions",
+            [sessions_db.to_string_lossy().as_ref()],
+        )
+        .map_err(ledger_error)?;
+        let result = (|| -> rusqlite::Result<()> {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "UPDATE usage_records AS u
+                   SET project_id = COALESCE(u.project_id, NULLIF(s.project, '')),
+                       kind = CASE WHEN u.kind != 'other' THEN u.kind
+                                   WHEN c.card_id IS NOT NULL THEN 'card'
+                                   WHEN u.agent = 'orchestrator' OR s.agent = 'orchestrator' THEN 'chat'
+                                   ELSE u.kind END,
+                       card_id = COALESCE(u.card_id, c.card_id)
+                  FROM usage_sessions.sessions s LEFT JOIN usage_sessions.card_sessions c
+                       ON c.session_id = s.id
+                 WHERE u.session_id = s.id AND (u.project_id IS NULL OR u.kind = 'other');"
+            )?;
+            // Match a unique name and a literal prefix. Use the longest
+            // possible match when names themselves contain colons.
+            let mut names = BTreeMap::<&str, Vec<&str>>::new();
+            for provider in providers {
+                names.entry(&provider.name).or_default().push(&provider.id);
+            }
+            let mut names: Vec<_> = names.into_iter().collect();
+            names.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+            for (name, ids) in names.into_iter().filter(|(_, ids)| ids.len() == 1) {
+                tx.execute(
+                    "UPDATE usage_records SET provider_id = ?1, model_id = substr(model, length(?2) + 1)
+                      WHERE provider_id IS NULL AND substr(model, 1, length(?2)) = ?2
+                        AND length(model) > length(?2)",
+                    params![ids[0], format!("{name}:")],
+                )?;
+            }
+            tx.commit()
+        })();
+        let detach = conn.execute("DETACH DATABASE usage_sessions", []);
+        result.and(detach.map(|_| ())).map_err(ledger_error)
+    }
+
+    pub(crate) fn stats_records(
+        &self,
+        project: Option<&str>,
+        provider: Option<&str>,
+        model: Option<&str>,
+        kind: Option<&str>,
+        from: Option<DateTime<Utc>>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<StatsRecord>, String> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, session_id, attempt_id, agent, model, input_tokens, output_tokens,
+                    cache_read_tokens, cache_write_tokens, cost, latency_ms, recorded_at,
+                    project_id, provider_id, model_id, kind, card_id, reasoning_tokens,
+                    tool_calls, tool_errors, requests, errors, ttft_ms
+             FROM usage_records
+             WHERE (?1 IS NULL OR project_id = ?1) AND (?2 IS NULL OR provider_id = ?2)
+               AND (?3 IS NULL OR COALESCE(model_id, model) = ?3)
+               AND (?4 IS NULL OR kind = ?4)
+               AND (?5 IS NULL OR recorded_at >= ?5) AND recorded_at < ?6
+             ORDER BY recorded_at, id",
+            )
+            .map_err(ledger_error)?;
+        // Bound the scan by UTC dates, then compare parsed timestamps for
+        // exact inclusive endpoints, including old rows with less precision.
+        let from_day = from.map(|t| t.format("%Y-%m-%d").to_string());
+        let next_day = to
+            .date_naive()
+            .succ_opt()
+            .ok_or("invalid end date")?
+            .to_string();
+        let rows = stmt
+            .query_map(
+                params![project, provider, model, kind, from_day, next_day],
+                |row| {
+                    Ok(StatsRecord {
+                        usage: read_record(row)?,
+                        details: UsageDetails {
+                            project_id: row.get(12)?,
+                            provider_id: row.get(13)?,
+                            model_id: row.get(14)?,
+                            kind: match row.get::<_, String>(15)?.as_str() {
+                                "chat" => UsageKind::Chat,
+                                "card" => UsageKind::Card,
+                                "schedule" => UsageKind::Schedule,
+                                _ => UsageKind::Other,
+                            },
+                            card_id: row.get(16)?,
+                            reasoning_tokens: unsigned(row, 17)?,
+                            tool_calls: unsigned(row, 18)?,
+                            tool_errors: unsigned(row, 19)?,
+                            requests: unsigned(row, 20)?,
+                            errors: unsigned(row, 21)?,
+                            ttft_ms: match row.get::<_, Option<i64>>(22)? {
+                                Some(_) => Some(unsigned(row, 22)?),
+                                None => None,
+                            },
+                            tools: BTreeMap::new(),
+                        },
+                    })
+                },
+            )
+            .map_err(ledger_error)?;
+        let mut tools_stmt = conn
+            .prepare("SELECT tool, calls, errors FROM usage_tool_counts WHERE record_id = ?1")
+            .map_err(ledger_error)?;
+        let mut records = Vec::new();
+        for row in rows {
+            let mut row = row.map_err(ledger_error)?;
+            if from.is_some_and(|from| row.usage.recorded_at < from) || row.usage.recorded_at > to {
+                continue;
+            }
+            if row.details.tool_calls > 0 {
+                row.details.tools = tools_stmt
+                    .query_map([&row.usage.id], |r| {
+                        Ok((
+                            r.get(0)?,
+                            ToolCount {
+                                calls: unsigned(r, 1)?,
+                                errors: unsigned(r, 2)?,
+                            },
+                        ))
+                    })
+                    .map_err(ledger_error)?
+                    .collect::<Result<_, _>>()
+                    .map_err(ledger_error)?;
+            }
+            records.push(row);
+        }
+        Ok(records)
     }
 
     /// Store the latest context snapshot for its scope, replacing the last.
@@ -268,6 +555,9 @@ impl UsageLedger {
     }
 
     pub fn summary_for_session(&self, session_id: &str) -> Result<UsageSummary, String> {
+        if session_id == "chat" {
+            return self.summary("WHERE session_id = 'chat' OR session_id GLOB 'chat:*'", []);
+        }
         self.summary("WHERE session_id = ?1", [session_id])
     }
 
@@ -290,21 +580,7 @@ impl UsageLedger {
             )
             .map_err(ledger_error)?;
         let records = stmt
-            .query_map([], |row| {
-                let timestamp: String = row.get(11)?;
-                let recorded_at = timestamp.parse().map_err(|err| {
-                    rusqlite::Error::FromSqlConversionFailure(11, Type::Text, Box::new(err))
-                })?;
-                Ok(UsageRecord {
-                    id: row.get(0)?,
-                    session_id: row.get(1)?,
-                    attempt_id: row.get(2)?,
-                    agent: row.get(3)?,
-                    model: row.get(4)?,
-                    sample: UsageSample::from_row(row, 5)?,
-                    recorded_at,
-                })
-            })
+            .query_map([], read_record)
             .map_err(ledger_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(ledger_error)?;
@@ -345,6 +621,27 @@ impl UsageLedger {
             records,
         })
     }
+}
+
+fn read_record(row: &Row<'_>) -> rusqlite::Result<UsageRecord> {
+    let timestamp: String = row.get(11)?;
+    let recorded_at = timestamp
+        .parse()
+        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(11, Type::Text, Box::new(err)))?;
+    Ok(UsageRecord {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        attempt_id: row.get(2)?,
+        agent: row.get(3)?,
+        model: row.get(4)?,
+        sample: UsageSample::from_row(row, 5)?,
+        recorded_at,
+    })
+}
+
+fn unsigned(row: &Row<'_>, col: usize) -> rusqlite::Result<u64> {
+    let value: i64 = row.get(col)?;
+    u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(col, value))
 }
 
 fn ledger_error(err: impl std::fmt::Display) -> String {

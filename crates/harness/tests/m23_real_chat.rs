@@ -55,6 +55,7 @@ fn provider(base: String, protocol: ProviderProtocol, auth: AuthSource) -> Provi
         max_concurrency: None,
         context_windows: Default::default(),
         modalities: Default::default(),
+        models_dev_provider: None,
         enabled: true,
     }
 }

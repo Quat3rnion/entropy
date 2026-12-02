@@ -80,6 +80,9 @@ pub struct ProviderConfig {
     /// Input modalities reported by discovery or set by the operator per model.
     #[serde(default)]
     pub modalities: std::collections::BTreeMap<String, Vec<String>>,
+    /// Optional explicit provider key in the models.dev price catalog.
+    #[serde(default)]
+    pub models_dev_provider: Option<String>,
     pub enabled: bool,
 }
 
@@ -169,6 +172,10 @@ impl ProviderStore {
             "ALTER TABLE providers ADD COLUMN modalities TEXT NOT NULL DEFAULT '{}'",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE providers ADD COLUMN models_dev_provider TEXT",
+            [],
+        );
         Ok(Self {
             conn: Mutex::new(conn),
             secrets: None,
@@ -222,12 +229,13 @@ impl ProviderStore {
         let auth =
             serde_json::to_string(&config.auth).map_err(|e| ProviderError::Io(e.to_string()))?;
         conn.execute(
-            "INSERT INTO providers (id, name, kind, model, endpoint, auth, protocol, models, enabled, context_windows, modalities)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "INSERT INTO providers (id, name, kind, model, endpoint, auth, protocol, models, enabled, context_windows, modalities, models_dev_provider)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind,
                model=excluded.model, endpoint=excluded.endpoint, auth=excluded.auth,
                protocol=excluded.protocol, models=excluded.models, enabled=excluded.enabled,
-               context_windows=excluded.context_windows, modalities=excluded.modalities",
+               context_windows=excluded.context_windows, modalities=excluded.modalities,
+               models_dev_provider=excluded.models_dev_provider",
             params![
                 config.id,
                 config.name,
@@ -249,7 +257,8 @@ impl ProviderStore {
                 serde_json::to_string(&config.context_windows)
                     .map_err(|e| ProviderError::Io(e.to_string()))?,
                 serde_json::to_string(&config.modalities)
-                    .map_err(|e| ProviderError::Io(e.to_string()))?
+                    .map_err(|e| ProviderError::Io(e.to_string()))?,
+                config.models_dev_provider,
             ],
         )
         .map_err(|e| ProviderError::Io(e.to_string()))?;
@@ -288,6 +297,7 @@ impl ProviderStore {
             max_concurrency: None,
             context_windows: Default::default(),
             modalities: Default::default(),
+            models_dev_provider: None,
             enabled: true,
         })
     }
@@ -295,7 +305,7 @@ impl ProviderStore {
     pub fn list(&self) -> Result<Vec<ProviderConfig>, ProviderError> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare("SELECT id, name, kind, model, endpoint, auth, protocol, models, max_concurrency, enabled, context_windows, modalities FROM providers ORDER BY name")
+            .prepare("SELECT id, name, kind, model, endpoint, auth, protocol, models, max_concurrency, enabled, context_windows, modalities, models_dev_provider FROM providers ORDER BY name")
             .map_err(|e| ProviderError::Io(e.to_string()))?;
         let rows = stmt
             .query_map([], |row| {
@@ -329,6 +339,7 @@ impl ProviderStore {
                         .map(|value| value as u64),
                     context_windows: serde_json::from_str(&windows).unwrap_or_default(),
                     modalities: serde_json::from_str(&modalities).unwrap_or_default(),
+                    models_dev_provider: row.get(12)?,
                     enabled: enabled != 0,
                 })
             })

@@ -342,6 +342,7 @@ pub fn run_card(
         session_id: session.as_ref().map(|session| session.id.as_str()),
         traces: Some(controller.traces.as_ref()),
         usage: Some(controller.usage.as_ref()),
+        usage_kind: crate::usage::UsageKind::Card,
         ..RunOptions::default()
     };
     // The options carry the agent, its permissions and the approval wait;
