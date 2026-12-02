@@ -17,7 +17,7 @@ const VIEWPORTS = {
   desktop: {width: 1440, height: 900}, laptop: {width: 1181, height: 800}, tablet: {width: 1024, height: 768},
   portrait: {width: 768, height: 1024}, mobile: {width: 360, height: 800}
 };
-const VIEWS = ['board', 'chat', 'queue', 'activity', 'git', 'gitlab', 'knowledge', 'memory', 'skills', 'mcp', 'plugins', 'sessions', 'conversations', 'workstations', 'stats', 'settings'];
+const VIEWS = ['board', 'chat', 'queue', 'activity', 'projects', 'git', 'gitlab', 'knowledge', 'memory', 'skills', 'mcp', 'plugins', 'sessions', 'conversations', 'workstations', 'stats', 'settings'];
 
 function chromiumPath() {
   if (process.env.CHROMIUM_PATH) return process.env.CHROMIUM_PATH;
@@ -112,7 +112,9 @@ async function runTest(browser, data, def, vpName) {
     // Views are in the left rail (M7.18). Below 761px the rail is a slide-over, so open it first; choosing a view closes it again.
     async go(view) { await t.openRail(); await page.locator('#view-' + view).click(); await page.waitForLoadState('networkidle').catch(() => {}); await page.waitForTimeout(250); },
     async openRail() { if (vp.width <= 760 && await page.getByRole('button', {name: 'Open navigation'}).getAttribute('aria-expanded') !== 'true') { await page.getByRole('button', {name: 'Open navigation'}).click(); await page.waitForTimeout(260); } },
-    async openCreateForm() { await t.openRail(); const d = t.rail().locator('details.mini'); if (await d.getAttribute('open') === null) await d.locator('summary').click(); },
+    // M7.36: create, enroll and clone are on the Projects page.
+    createForm: () => page.locator('[data-pj-create]'),
+    async openCreateForm() { if (!(await page.locator('[data-pj-create]').count())) await t.go('projects'); const d = page.locator('[data-pj-create] details'); await d.waitFor(); if (await d.getAttribute('open') === null) await d.locator('summary').click(); },
     async openDrawer(title) {
       const row = page.locator('table.data').getByRole('button', {name: title ?? data.cards.find(c => c.status !== 'archived').title, exact: true}).first();
       await row.click(); await page.getByRole('complementary', {name: 'Card inspector'}).waitFor(); await page.waitForTimeout(150);

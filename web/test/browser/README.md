@@ -249,3 +249,14 @@ the document loads, so only `public/theme-init.js` can have set the theme. It al
 file give the same tokens; a bad file lists every error), the editor (an inline contrast warning, the preview painted with the draft,
 an invalid value, the confirm below AA, the AAA block for a high contrast theme), the header switch, and 360px by keyboard. Themes
 live in `localStorage`, so the suite writes nothing to the controller.
+
+## Projects page and grouped sessions (M7.36)
+
+`suites/m736.cjs` covers the Projects page and Sessions grouped by project. `GET /api/projects/summary`, `GET /api/stats` and
+`GET /api/sessions` are mocked with `page.route`, so the read-only pass writes nothing. It checks the rows (folder, branch, dirty and clean,
+status chips, running, stalled, sessions, waiting requests, sandbox; unknown is never 0), the lazy 7-day cost (one stats request per row on
+screen, partial and failed costs), the toolbar alignment, search, sort and the browser-only archived filter, a status chip and a row that
+open the board, the rail's All projects link, keyboard and the palette, the 404 fallback, an error with Retry and the empty state with the
+create form open, the grouped sessions (order, counts, nested children with the subagent badge, collapse by keyboard, project filter) and
+the flat switch kept across a reload. The live test compares the rows with the real summary. Create, enroll and clone moved to the Projects
+page, so `t.openCreateForm()` opens that page and `t.createForm()` is the form's panel.

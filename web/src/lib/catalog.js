@@ -199,7 +199,7 @@ export function restorePlan(run, entryTitle = () => '') {
 export const restoreResult = r => (r && typeof r === 'object' && typeof r.restored === 'number' ? {known: true, restored: r.restored, retracted: Number(r.retracted) || 0} : {known: false});
 
 // ---------- readiness ----------
-export const VIEW_TARGETS = {'settings:providers': {view: 'settings', cc: 'providers', label: 'Control Center, Providers'}, 'settings:location': {view: 'settings', cc: 'location', label: 'Control Center, Project location'}, 'settings:agents': {view: 'settings', cc: 'agents', label: 'Control Center, Agents'}, projects: {view: 'projects', label: 'the Projects panel'}, skills: {view: 'skills', label: 'Skills'}, mcp: {view: 'mcp', label: 'MCP servers'}, plugins: {view: 'plugins', label: 'Plugins'}};
+export const VIEW_TARGETS = {'settings:providers': {view: 'settings', cc: 'providers', label: 'Control Center, Providers'}, 'settings:location': {view: 'settings', cc: 'location', label: 'Control Center, Project location'}, 'settings:agents': {view: 'settings', cc: 'agents', label: 'Control Center, Agents'}, projects: {view: 'projects', label: 'the Projects page'}, skills: {view: 'skills', label: 'Skills'}, mcp: {view: 'mcp', label: 'MCP servers'}, plugins: {view: 'plugins', label: 'Plugins'}};
 export const readinessTarget = view => VIEW_TARGETS[view] ?? null;
 export function readinessView(r) {
   if (!r || typeof r !== 'object' || !Array.isArray(r.steps)) return {known: false, steps: [], ready: false, open: 0, done: 0};

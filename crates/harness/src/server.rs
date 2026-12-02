@@ -161,6 +161,13 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
+            // M7.36: one row per project for the Projects page, so the
+            // browser does not read cards, sessions and interactions per
+            // project. A part that cannot be read is null, never zero.
+            ("GET", ["api", "projects", "summary"]) => match projects_summary(&self.controller) {
+                Ok(rows) => ok(json!(rows)),
+                Err(err) => bad(&err),
+            },
             ("GET", ["api", "projects"]) => match self.controller.board.projects() {
                 Ok(projects) => ok(json!(projects)),
                 Err(err) => bad(&err.to_string()),
@@ -3728,6 +3735,174 @@ fn percent_decode(value: &str) -> String {
         index += 1;
     }
     String::from_utf8_lossy(&out).to_string()
+}
+
+/// Branch and dirty state of a project checkout, read with
+/// `git status -b --porcelain` (no shell, no hooks). `Err` when there is no
+/// directory or Git cannot read it: the caller reports null, not a clean tree.
+fn repo_state(directory: Option<&str>) -> Result<Value, String> {
+    let directory = directory.ok_or_else(|| "no directory enrolled".to_string())?;
+    let out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "-b",
+            "--porcelain",
+        ])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .current_dir(directory)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines();
+    let header = lines
+        .next()
+        .and_then(|line| line.strip_prefix("## "))
+        .unwrap_or("");
+    let name = header.split("...").next().unwrap_or("").trim();
+    let branch = if let Some(rest) = name.strip_prefix("No commits yet on ") {
+        Some(rest.to_string())
+    } else if name.is_empty() || name.starts_with("HEAD") {
+        None
+    } else {
+        Some(name.to_string())
+    };
+    let changed = lines.filter(|line| !line.trim().is_empty()).count();
+    Ok(json!({"branch": branch, "dirty": changed > 0, "changed_files": changed}))
+}
+
+/// Summary rows for `GET /api/projects/summary`. Each count is read once per
+/// project; a part that fails is null with its error in `errors`.
+fn projects_summary(controller: &Controller) -> Result<Vec<Value>, String> {
+    use crate::interactions::{Filter, State};
+    use crate::sessions::SessionStatus;
+    let projects = controller.board.projects().map_err(|e| e.to_string())?;
+    // One read of the event log for every project: the newest event per card.
+    let events = controller.board.all_events().map_err(|e| e.to_string());
+    let mut latest_event: std::collections::HashMap<String, chrono::DateTime<chrono::Utc>> =
+        std::collections::HashMap::new();
+    if let Ok(events) = &events {
+        for event in events {
+            let slot = latest_event
+                .entry(event.card_id.clone())
+                .or_insert(event.at);
+            if event.at > *slot {
+                *slot = event.at;
+            }
+        }
+    }
+    let mut rows = Vec::with_capacity(projects.len());
+    for project in projects {
+        let mut errors = serde_json::Map::new();
+        let cards = controller.board.cards(&project.id);
+        let (by_status, running, card_activity) = match &cards {
+            Ok(cards) => {
+                let mut counts = serde_json::Map::new();
+                for card in cards {
+                    let key = serde_json::to_value(card.status)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .unwrap_or_default();
+                    let n = counts.get(&key).and_then(Value::as_u64).unwrap_or(0);
+                    counts.insert(key, json!(n + 1));
+                }
+                let running = cards
+                    .iter()
+                    .filter(|c| c.status == crate::board::CardStatus::Running)
+                    .count();
+                let latest = cards
+                    .iter()
+                    .filter_map(|c| latest_event.get(&c.id).copied())
+                    .max();
+                (Value::Object(counts), json!(running), latest)
+            }
+            Err(err) => {
+                errors.insert("cards".into(), json!(err.to_string()));
+                (Value::Null, Value::Null, None)
+            }
+        };
+        if let Err(err) = &events {
+            errors.insert("events".into(), json!(err));
+        }
+        let stalled = match controller.stalled_cards(&project.id, chrono::Duration::minutes(10)) {
+            Ok(rows) => json!(rows.len()),
+            Err(err) => {
+                errors.insert("stalled".into(), json!(err));
+                Value::Null
+            }
+        };
+        let (sessions_active, session_activity) = match controller.sessions.list(Some(&project.id))
+        {
+            Ok(list) => (
+                json!(list
+                    .iter()
+                    .filter(|s| matches!(s.status, SessionStatus::Running | SessionStatus::Waiting))
+                    .count()),
+                list.iter().map(|s| s.updated_at).max(),
+            ),
+            Err(err) => {
+                errors.insert("sessions".into(), json!(format!("{err:?}")));
+                (Value::Null, None)
+            }
+        };
+        let interactions_pending = match controller.interactions.list(Filter {
+            project: Some(&project.id),
+            card: None,
+            session: None,
+            state: Some(State::Pending),
+        }) {
+            Ok(items) => json!(items.len()),
+            Err(err) => {
+                errors.insert("interactions".into(), json!(err));
+                Value::Null
+            }
+        };
+        let repo = match repo_state(project.directory.as_deref()) {
+            Ok(repo) => repo,
+            Err(err) => {
+                if project.directory.is_some() {
+                    errors.insert("repo".into(), json!(err));
+                }
+                Value::Null
+            }
+        };
+        let sandbox = match controller.board.project_configuration(&project.id) {
+            Ok((_, settings, _)) => json!({
+                "mode": settings.sandbox.mode,
+                "network": settings.sandbox.network,
+                "offline": settings.offline,
+                "local_only": settings.local_only,
+            }),
+            Err(err) => {
+                errors.insert("settings".into(), json!(err.to_string()));
+                Value::Null
+            }
+        };
+        let last_activity_at = card_activity.into_iter().chain(session_activity).max();
+        rows.push(json!({
+            "id": project.id,
+            "name": project.name,
+            "directory": project.directory,
+            "git_url": project.git_url,
+            "created_at": project.created_at,
+            "repo": repo,
+            "cards": {"by_status": by_status},
+            "running": running,
+            "stalled": stalled,
+            "sessions_active": sessions_active,
+            "interactions_pending": interactions_pending,
+            "last_activity_at": last_activity_at,
+            "sandbox": sandbox,
+            "errors": errors,
+        }));
+    }
+    Ok(rows)
 }
 
 fn ok(value: Value) -> (u16, String) {

@@ -84,8 +84,8 @@ module.exports = suite('a11y', [
   }},
   {name: 'no overflow at 360px with the rail open, the drawer open, a list open and the palette open', viewports: ['mobile'], needs: ['cards'], fn: async t => {
     await t.open(); const sw = async w => { assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth) <= 360, w + ' overflows'); };
-    await t.openRail(); await sw('rail'); await t.openCreateForm(); for (const m of ['Enroll existing checkout', 'Clone from SSH remote']) { await t.rail().getByRole('button', {name: m}).click(); await sw(m); }
-    await t.page.keyboard.press('Escape'); await t.page.waitForTimeout(300);
+    await t.openRail(); await sw('rail'); await t.openCreateForm(); for (const m of ['Enroll existing checkout', 'Clone from SSH remote']) { await t.createForm().getByRole('button', {name: m}).click(); await sw(m); }
+    await t.page.keyboard.press('Escape'); await t.page.waitForTimeout(300); await t.go('board'); // M7.36: the create form is on the Projects page
     await t.combo('Open a card').click(); await sw('combo'); await t.page.keyboard.press('Escape');
     await t.openDrawer(); await sw('drawer'); for (const tab of ['Workflow', 'Links', 'Workspace', 'Patch', 'Checks', 'Activity', 'Publish', 'Knowledge']) { await t.page.getByRole('tablist', {name: 'Card detail'}).getByRole('tab', {name: new RegExp('^' + tab)}).click(); await sw('drawer/' + tab); }
     await t.page.keyboard.press('Control+k'); await t.page.locator('.palette').waitFor(); await sw('palette');

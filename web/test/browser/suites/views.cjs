@@ -1,7 +1,7 @@
 const {suite, assert, VIEWS} = require('../lib.cjs');
 
 const SETTINGS = ['Health', 'Security', 'Project location', 'Publication policy', 'Agents', 'Tool permissions', 'Providers', 'Usage', 'Display', "This tab's action log", 'Access', 'Schedules', 'Notifications', 'Runtime'];
-const heading = {board: 'Cards', chat: 'Chat', queue: 'Dispatch plan', activity: 'Event feed', git: 'Git', gitlab: 'GitLab', knowledge: 'Project knowledge', memory: 'Agent memory', skills: 'Skills', mcp: 'MCP servers', plugins: 'Plugins', sessions: 'Sessions', conversations: 'Conversations', workstations: 'Workstations', stats: 'Statistics', settings: 'Control Center'};
+const heading = {board: 'Cards', chat: 'Chat', queue: 'Dispatch plan', activity: 'Event feed', projects: 'All projects', git: 'Git', gitlab: 'GitLab', knowledge: 'Project knowledge', memory: 'Agent memory', skills: 'Skills', mcp: 'MCP servers', plugins: 'Plugins', sessions: 'Sessions', conversations: 'Conversations', workstations: 'Workstations', stats: 'Statistics', settings: 'Control Center'};
 
 module.exports = suite('views', [
   {name: 'every view loads, has its heading and raises no console or page errors', viewports: ['desktop', 'tablet', 'mobile'], needs: ['project'], fn: async t => {

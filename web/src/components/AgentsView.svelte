@@ -131,7 +131,7 @@
       <button class="btn small primary" disabled={!pid || !!adminNeed} onclick={() => open('project')} aria-label="Add project agent">Add project agent</button></header>
     <div class="body">
       <Combo label="Project" bind:value={pid} options={projectOptions(rows)} loading={ui.projects === null && !ui.projectsError} error={ui.projectsError && !rows.length ? ui.projectsError : ''}
-        empty="The controller has no projects. Create one from the Projects panel in the sidebar." placeholder="Search projects" />
+        empty="The controller has no projects. Create one on the Projects page." placeholder="Search projects" />
       {#if !pid}<p class="hint">Choose a project to see its agents.</p>
       {:else if projErr}<p class="note bad" role="alert">Project agents could not be read. {projErr}</p>
       {:else if !proj}<p class="hint">Loading...</p>

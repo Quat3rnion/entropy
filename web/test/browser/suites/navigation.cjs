@@ -59,13 +59,14 @@ module.exports = suite('navigation', [
     await b.click(); await t.page.waitForTimeout(450); assert.equal(await active(t), 'rail-project-search'); assert.ok(await t.page.evaluate(() => { const r = document.querySelector('.rail').getBoundingClientRect(); return r.left >= 0 && r.width > 100; }), 'the rail is not on screen');
     assert.ok(await t.rail().getByRole('list', {name: 'Projects'}).isVisible());
   }},
-  {name: 'rail switcher: create, enroll and clone sit in the same Projects panel as the list', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
-    await t.open(); await t.openRail(); const panel = t.rail().locator('section[aria-labelledby=rail-projects]'); assert.equal(await panel.locator('.proj-list').count(), 1); await panel.locator('details.mini summary').click();
-    assert.deepEqual(await panel.getByRole('group', {name: 'Project action'}).getByRole('button').allInnerTexts(), ['Create', 'Enroll', 'Clone']); await noOverflow(t); await t.shot(`sw-create-${t.vpName}.png`);
+  {name: 'rail switcher: the Projects panel lists projects and links to the Projects page, where create, enroll and clone sit (M7.36)', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
+    await t.open(); await t.openRail(); const panel = t.rail().locator('section[aria-labelledby=rail-projects]'); assert.equal(await panel.locator('.proj-list').count(), 1); assert.equal(await panel.locator('details.mini').count(), 0);
+    await panel.locator('#rail-all-projects').click(); await t.openCreateForm(); const form = t.createForm();
+    assert.deepEqual(await form.getByRole('group', {name: 'Project action'}).getByRole('button').allInnerTexts(), ['Create', 'Enroll', 'Clone']); await noOverflow(t); await t.shot(`sw-create-${t.vpName}.png`);
   }},
   {name: 'rail switcher states: empty controller, failed read and loading are visible and keep the create actions (mocked)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await t.page.route('**/api/projects', r => r.request().method() === 'GET' ? json(r, []) : r.continue()); await t.open({project: ''});
-    assert.match(await t.rail().innerText(), /The controller has no projects yet\. Create one below\./); assert.equal(await t.rail().locator('details.mini summary').count(), 1); assert.equal(await t.rail().locator('.proj-list').count(), 0);
+    assert.match(await t.rail().innerText(), /The controller has no projects yet\. Create one on the Projects page/); assert.equal(await t.rail().locator('#rail-all-projects').count(), 1); assert.equal(await t.rail().locator('.proj-list').count(), 0);
     await t.page.unroute('**/api/projects'); await t.page.route('**/api/projects', r => r.request().method() === 'GET' ? json(r, {error: 'database is locked'}, 500) : r.continue()); await t.open({project: ''});
     assert.match(await t.rail().locator('.note.bad[role=alert]').innerText(), /Could not read projects from the controller: .*database is locked/); await t.shot('sw-error.png');
     await t.page.unroute('**/api/projects'); let release; const gate = new Promise(r => { release = r; }); await t.page.route('**/api/projects', async r => { if (r.request().method() !== 'GET') return r.continue(); await gate; return r.continue(); });

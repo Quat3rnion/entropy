@@ -161,10 +161,10 @@ module.exports = suite('coherence', [
   }},
 
   // ================= Control Center and naming =================
-  {name: 'control center: groups say who owns the setting with a scope badge, Skills/MCP/Plugins are not settings, project creation points to the Projects panel, and the action log is told apart from plugin receipts and delivery status', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+  {name: 'control center: groups say who owns the setting with a scope badge, Skills/MCP/Plugins are not settings, project creation points to the Projects page, and the action log is told apart from plugin receipts and delivery status', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await t.open({view: 'settings'}); const g = await t.page.locator('.cc-nav .group').evaluateAll(es => es.map(e => ({name: e.querySelector('.eyebrow').textContent.trim(), badge: e.querySelector('[data-scope-badge]').textContent.trim(), title: e.querySelector('[data-scope-badge]').title})));
     assert.deepEqual(g.map(x => [x.name, x.badge]), [['Controller', 'Global'], ['Models and agents', 'Global and project'], ['Project', 'Project'], ['This browser', 'Browser only']]); assert.ok(g.every(x => x.title.length > 20)); await t.shot(`co-cc-${t.vpName}.png`); await noOverflow(t);
-    await t.page.locator('.cc-nav').getByRole('button', {name: 'Project location', exact: true}).click(); await t.page.waitForTimeout(250); assert.match(await t.page.locator('[data-create-elsewhere]').innerText(), /Projects panel[\s\S]*left sidebar/); assert.equal(await t.page.getByRole('heading', {name: /Create, enroll or clone/}).count(), 0);
+    await t.page.locator('.cc-nav').getByRole('button', {name: 'Project location', exact: true}).click(); await t.page.waitForTimeout(250); assert.match(await t.page.locator('[data-create-elsewhere]').innerText(), /Projects page[\s\S]*left sidebar/); assert.equal(await t.page.getByRole('heading', {name: /Create, enroll or clone/}).count(), 0);
     await t.page.locator('.cc-nav').getByRole('button', {name: "This tab's action log", exact: true}).click(); await t.page.waitForTimeout(250); const n = await t.page.locator('[data-log-note]').innerText(); assert.match(n, /not\s+the controller's event log, not the durable receipts that plugins leave[\s\S]*not the delivery status of a message/); assert.equal(await t.page.getByText(/^Action receipts$/).count(), 0); await noOverflow(t);
   }},
 

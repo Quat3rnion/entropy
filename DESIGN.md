@@ -18,7 +18,7 @@ contract, 6 New page checklist.
   header.topbar   .menu (<= 760px) | brand | .proj-now | .view-name | .grow | .conn | Theme .seg
   .jobs           active-job strip (.chip per running card)
 .app (grid: --rail-w | main | optional --drawer-w)
-  nav.rail        "Workspace": RailNav (nav "Views", grouped) | Get started | Projects | Location | In work | Sessions
+  nav.rail        "Workspace": RailNav (nav "Views", grouped) | Get started | Projects (switcher + All projects) | Location | In work | Sessions
   main.main       the view (padding --s-4, 12px at <= 760px; isolation: isolate)
   .drawer         card inspector (floats from 1180px down, full sheet at 760px)
 footer.foot       health line (sticky bottom, --z-foot)
@@ -62,7 +62,7 @@ Groups, and where a new view goes:
 
 | Group | Views | A new view goes here when it is about... |
 | --- | --- | --- |
-| Work | Board, Chat, Queue, Activity | Cards and their flow: planning, dispatching, talking to the orchestrator, watching events |
+| Work | Board, Chat, Queue, Activity, Projects | Cards and their flow: planning, dispatching, talking to the orchestrator, watching events, and the list of every project |
 | Code | Files, Git, GitLab | The project's checkout, its history and its forge |
 | Intelligence | Knowledge, Memory, Skills, MCP servers, Plugins | What agents know and what they can use |
 | Ops | Sessions, Conversations, Workstations, Stats, Control Center | Running sessions, agent messages, agent workstations, usage statistics and cost, and configuration of the controller and the browser |
@@ -420,6 +420,18 @@ row (`.git-list > .git-row`, `.gg`). Lanes come from `layoutGraph()` in
 `lib/git.js`. The node sits a fixed 15px below the row top, so rows of any
 height line up: the upper SVG has a fixed height, and the lower one stretches
 with non-scaling strokes.
+
+**Projects page and grouped sessions (M7.36).** `ProjectsView.svelte` (Work, `?view=projects`) lists every project from one
+`GET /api/projects/summary` (`lib/projects.js` maps it): name and folder, branch with a `dirty` or `clean` badge, card counts as status chips
+that open the board filtered by that status, running, stalled, active sessions, requests waiting for the operator, last activity, the
+7-day cost and the sandbox mode and network. A part the controller could not read is null and shows `unknown`, never 0. The cost is one
+`GET /api/stats?project=ID&from=YYYY-MM-DD` per project, loaded only when its row is on screen, three at a time. Search, sort (activity,
+name, cost; unknown last) and Show (Active, Archived, All) sit in one toolbar grid: labels above, controls on one bottom line. The
+controller has no project archive, so Archive is a browser-only mark (`archivedProjects` in the preferences). Create, enroll and clone
+(`ProjectEnroll`) live on this page; the rail's Projects panel keeps the switcher and links here with All projects. In Sessions, scope
+"All projects" groups sessions under collapsible project headers (running, unknown and total counts; groups with a running session first)
+with a project filter `Combo` and a By project / Flat switch (`sessionsGrouped`). In both layouts a subagent session (`parent_id`) follows
+its parent, indented, with a `subagent` badge (`nestSessions` and `groupSessions` in `lib/sessions.js`).
 
 **Markdown.** `<Markdown text={s} label="..." toggle compact />`. It
 sanitises with DOMPurify (no script, no `javascript:` links) and redacts
