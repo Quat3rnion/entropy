@@ -478,3 +478,29 @@ fn a_queued_schedule_drains_once_at_a_cap_of_one() {
     assert_eq!(report["failed"], 0, "{report}");
     assert_eq!(controller.queue.depth(&provider.id).unwrap(), 0, "{report}");
 }
+
+/// GET /api/queue lists each queued item, so one can be cancelled by id.
+#[test]
+fn queue_api_lists_items_that_can_be_cancelled() {
+    let controller = Arc::new(Controller::open(&Controller::scratch("m46-items"), 1).unwrap());
+    let first = controller
+        .queue
+        .enqueue("prv-a", "schedule", "sch-1", "prj")
+        .unwrap();
+    controller
+        .queue
+        .enqueue("prv-a", "schedule", "sch-2", "prj")
+        .unwrap();
+    let api = Api::new(controller.clone());
+    let (status, body) = api.handle("GET", "/api/queue", "");
+    assert_eq!(status, 200, "{body}");
+    let rows = parsed(&body);
+    let items = rows[0]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{body}");
+    assert_eq!(items[0]["target_id"], "sch-1", "oldest first");
+    let id = items[0]["id"].as_str().unwrap().to_string();
+    let _ = first;
+    let (status, body) = api.handle("DELETE", &format!("/api/queue/{id}"), "");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(controller.queue.depth("prv-a").unwrap(), 1);
+}

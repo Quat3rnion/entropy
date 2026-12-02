@@ -179,6 +179,11 @@ pub fn run_card(
         });
     }
 
+    let agent_name = run
+        .agent
+        .as_ref()
+        .map(|agent| agent.name.clone())
+        .unwrap_or_else(|| "worker".to_string());
     let ctx = tool_context(controller, &card, directory.clone());
     let mut policy = policy_for(controller, &card, run);
     // Without an injected router the run uses the configured provider, the
@@ -187,7 +192,7 @@ pub fn run_card(
     let mut context_budget = None;
     let loop_ = match &run.router_builder {
         Some(builder) => AgentLoop::new(builder(), ToolRegistry::builtins()),
-        None => match controller.chat_provider(&card.project_id, None, Some(&card.id)) {
+        None => match controller.agent_provider(&card.project_id, &card.id, &agent_name) {
             Some(provider) if !run.offline => {
                 match controller.gate.try_acquire(&provider.id) {
                     Ok(permit) => _permit = Some(permit),
@@ -252,11 +257,7 @@ pub fn run_card(
     // The operator chose "allow everything" for workers; seed that once so
     // enforcing the store does not deny every tool. A saved set (edited in
     // Agents) is never overwritten.
-    let agent_name = run
-        .agent
-        .as_ref()
-        .map(|agent| agent.name.clone())
-        .unwrap_or_else(|| "worker".to_string());
+
     if !controller.permissions.saved(&agent_name).unwrap_or(true) {
         let _ = controller.permissions.set(
             &agent_name,

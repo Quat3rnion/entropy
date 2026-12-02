@@ -1290,7 +1290,17 @@ impl Api {
                     let items: Vec<Value> = rows
                         .into_iter()
                         .map(|(provider_id, depth)| {
-                            json!({"provider_id": provider_id, "depth": depth})
+                            // Items in drain order, so the operator can
+                            // cancel one with DELETE /api/queue/:id.
+                            let items: Vec<Value> = self
+                                .controller
+                                .queue
+                                .items(&provider_id)
+                                .unwrap_or_default()
+                                .iter()
+                                .map(crate::provider_queue::item_view)
+                                .collect();
+                            json!({"provider_id": provider_id, "depth": depth, "items": items})
                         })
                         .collect();
                     ok(json!(items))

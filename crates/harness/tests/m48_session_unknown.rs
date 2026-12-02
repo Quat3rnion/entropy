@@ -98,3 +98,41 @@ fn search_route_decodes_the_needle_and_reconcile_refuses_unknown_statuses() {
         "an unrecognized status is refused: {body}"
     );
 }
+
+/// Reopening the controller marks sessions that cannot be live as unknown:
+/// card runs and sessions of a missing project. Chat sessions stay open.
+#[test]
+fn startup_marks_orphan_sessions_unknown() {
+    use harness::sessions::SessionStatus;
+    let dir = Controller::scratch("m48-startup");
+    let (chat, card_run, orphan) = {
+        let controller = Controller::open(&dir, 1).unwrap();
+        let project = controller.board.create_project("demo").unwrap();
+        let card = controller
+            .board
+            .create_card(&project.id, "work", "body", 3, &[])
+            .unwrap();
+        let chat = controller
+            .sessions
+            .create("orchestrator", &project.id, "Operator chat")
+            .unwrap();
+        let card_run = controller
+            .sessions
+            .create("worker", &project.id, "work")
+            .unwrap();
+        controller
+            .sessions
+            .link_card(&card.id, &card_run.id)
+            .unwrap();
+        let orphan = controller
+            .sessions
+            .create("coder", "no-such-project", "inspect new API")
+            .unwrap();
+        (chat.id, card_run.id, orphan.id)
+    };
+    let controller = Controller::open(&dir, 1).unwrap();
+    let status = |id: &str| controller.sessions.get(id).unwrap().unwrap().status;
+    assert_eq!(status(&chat), SessionStatus::Running, "chat stays open");
+    assert_eq!(status(&card_run), SessionStatus::Unknown);
+    assert_eq!(status(&orphan), SessionStatus::Unknown);
+}

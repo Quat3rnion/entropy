@@ -111,7 +111,7 @@ impl Controller {
         // operator grants capabilities deliberately.
         let plugin_store = PluginStore::open(&dir.join("plugins.db")).map_err(|e| e.to_string())?;
         let _ = crate::web_search::bundled::ensure_registered(&plugin_store);
-        Ok(Self {
+        let controller = Self {
             dispatcher: Dispatcher::new(board.clone(), capacity),
             journal: Journal::open(&dir.join("journal.db")).map_err(|e| e.to_string())?,
             budgets: BudgetLedger::open(&dir.join("budget.db")).map_err(|e| e.to_string())?,
@@ -197,7 +197,9 @@ impl Controller {
                 .map_err(|e| e.to_string())?,
             board,
             dir: dir.to_path_buf(),
-        })
+        };
+        controller.reconcile_orphan_sessions();
+        Ok(controller)
     }
 
     pub fn scratch(name: &str) -> PathBuf {
@@ -578,6 +580,46 @@ impl Controller {
             tools_used: steps.into_iter().filter_map(|step| step.tool).collect(),
             sample: record.sample,
         })
+    }
+
+    /// At startup, sessions still marked running or waiting that cannot have
+    /// a live run become unknown, for the operator to reconcile: card-run
+    /// sessions (their loop lived in the previous process) and sessions of a
+    /// project that no longer exists. Recorded chat sessions stay open; they
+    /// span many turns and restarts. Returns how many were marked.
+    pub fn reconcile_orphan_sessions(&self) -> usize {
+        let Ok(sessions) = self.sessions.list(None) else {
+            return 0;
+        };
+        let mut marked = 0;
+        for session in sessions {
+            if !matches!(
+                session.status,
+                crate::sessions::SessionStatus::Running | crate::sessions::SessionStatus::Waiting
+            ) {
+                continue;
+            }
+            let card_run = self.sessions.is_card_run(&session.id).unwrap_or(false);
+            let orphaned = self.board.project(&session.project).is_err();
+            if (card_run || orphaned)
+                && self
+                    .sessions
+                    .set_status(&session.id, crate::sessions::SessionStatus::Unknown)
+                    .is_ok()
+            {
+                let _ = self.sessions.append(
+                    &session.id,
+                    "system",
+                    if card_run {
+                        "controller restarted while this card run was live; outcome unknown"
+                    } else {
+                        "project no longer exists; outcome unknown"
+                    },
+                );
+                marked += 1;
+            }
+        }
+        marked
     }
 
     /// Running cards with no live worker: the open attempt has no worker run,
@@ -1586,14 +1628,38 @@ impl Controller {
         if let Some(id) = provider_id {
             return self.providers.get(id).ok().flatten().filter(&usable);
         }
-        let mut keys: Vec<String> = Vec::new();
+        let mut keys: Vec<&str> = Vec::new();
         if let Some(key) = route_key {
-            keys.push(key.to_string());
+            keys.push(key);
         }
-        keys.push("orchestrator".to_string());
-        keys.push(project_id.to_string());
-        for key in keys {
-            let target = match self.routes.resolve(&key, |target| {
+        keys.push("orchestrator");
+        keys.push(project_id);
+        self.routed_provider(&keys)
+    }
+
+    /// Provider for an agent's card run: routes keyed by the card, then the
+    /// agent's name, then the project, then the first usable provider.
+    pub(crate) fn agent_provider(
+        &self,
+        project_id: &str,
+        card_id: &str,
+        agent: &str,
+    ) -> Option<ProviderConfig> {
+        self.routed_provider(&[card_id, agent, project_id])
+    }
+
+    /// First usable route target among `keys`, in order; otherwise the first
+    /// enabled, authenticated provider with a default model.
+    fn routed_provider(&self, keys: &[&str]) -> Option<ProviderConfig> {
+        let usable = |provider: &ProviderConfig| -> bool {
+            provider.enabled
+                && matches!(
+                    self.providers.auth_status(&provider.id),
+                    Ok(AuthStatus::Present) | Ok(AuthStatus::NotRequired)
+                )
+        };
+        for key in keys.iter().copied().filter(|key| !key.is_empty()) {
+            let target = match self.routes.resolve(key, |target| {
                 self.providers
                     .get(&target.provider_id)
                     .ok()

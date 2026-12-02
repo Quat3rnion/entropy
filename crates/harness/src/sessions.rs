@@ -268,6 +268,18 @@ impl SessionRegistry {
         Ok(())
     }
 
+    /// Whether a session is a card run.
+    pub fn is_card_run(&self, session_id: &str) -> Result<bool, SessionError> {
+        self.lock()?
+            .query_row(
+                "SELECT COUNT(*) FROM card_sessions WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .map_err(|e| SessionError::Io(e.to_string()))
+    }
+
     /// Run sessions of a card, newest first.
     pub fn card_sessions(&self, card_id: &str) -> Result<Vec<String>, SessionError> {
         let conn = self.lock()?;

@@ -383,3 +383,54 @@ fn a_card_run_enforces_the_worker_permission_set() {
         "the saved Deny rule must apply"
     );
 }
+
+/// A model route keyed by the worker agent's name chooses the model for that
+/// agent's card runs (it used to be ignored).
+#[test]
+fn an_agent_keyed_route_picks_the_card_run_model() {
+    let base = serve_card_model(vec![EDIT_CALL, EDIT_DONE]);
+    let repo = repo_fixture("m45-agent-route", 0);
+    let controller = Arc::new(controller_with(&repo));
+    let project = project_with_repo(&controller, &repo);
+    // Listed first by name, and unreachable: the fallback would pick it.
+    controller
+        .providers
+        .create_with_protocol(
+            "aaa-unreachable",
+            harness::provider_config::ProviderKind::Local,
+            "model-a",
+            Some("http://127.0.0.1:9"),
+            harness::provider_config::AuthSource::None,
+            harness::provider_config::ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    let good = controller
+        .providers
+        .create_with_protocol(
+            "zzz-routed",
+            harness::provider_config::ProviderKind::Local,
+            "model-x",
+            Some(&base),
+            harness::provider_config::AuthSource::None,
+            harness::provider_config::ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    controller
+        .routes
+        .upsert(&harness::model_routing::ModelRoute {
+            key: "worker".to_string(),
+            project_id: None,
+            primary: harness::model_routing::ModelTarget {
+                provider_id: good.id.clone(),
+                model: "model-x".to_string(),
+            },
+            fallbacks: Vec::new(),
+        })
+        .unwrap();
+    let card = controller
+        .board
+        .create_card(&project, "bump calc", "make calc return 8", 3, &[])
+        .unwrap();
+    let outcome = controller.auto_run_card(&card.id, 3).unwrap();
+    assert_eq!(outcome.status, "review", "{outcome:?}");
+}

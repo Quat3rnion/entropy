@@ -72,7 +72,7 @@ impl ProviderQueue {
             kind: kind.to_string(),
             target_id: target_id.to_string(),
             project_id: project_id.to_string(),
-            enqueued_at: chrono::Utc::now().to_rfc3339(),
+            enqueued_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
         };
         self.conn
             .lock()
@@ -138,6 +138,31 @@ impl ProviderQueue {
         let rows = stmt
             .query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Every queued item for a provider, oldest first (the drain order).
+    pub fn items(&self, provider_id: &str) -> Result<Vec<QueuedItem>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, provider_id, kind, target_id, project_id, enqueued_at
+                 FROM provider_queue WHERE provider_id = ?1 ORDER BY enqueued_at, id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![provider_id], |row| {
+                Ok(QueuedItem {
+                    id: row.get(0)?,
+                    provider_id: row.get(1)?,
+                    kind: row.get(2)?,
+                    target_id: row.get(3)?,
+                    project_id: row.get(4)?,
+                    enqueued_at: row.get(5)?,
+                })
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
