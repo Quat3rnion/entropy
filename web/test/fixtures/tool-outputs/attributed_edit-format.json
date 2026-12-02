@@ -1,0 +1,14 @@
+{
+  "file": "attributed_edit-format",
+  "name": "attributed_edit",
+  "arguments": {
+    "new_string": "pub fn unused_warning( )   {\n  let _x=5;\n}",
+    "old_string": "pub fn unused_warning() {\n    let x = 5;\n}",
+    "path": "src/lib.rs"
+  },
+  "output": "recorded src/lib.rs at revision 0cba04d3fbc23204478bfe428752b60356f8e626ab56d7d21edefc5470b3f648\n-     let x = 5;\n+     let _x = 5;\n\nformatted with rustfmt",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls attributed_edit; web/test/fixtures/tool-outputs/capture/capture.cjs attributed_edit-format",
+  "note": ""
+}

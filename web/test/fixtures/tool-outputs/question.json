@@ -1,0 +1,61 @@
+{
+  "file": "question",
+  "name": "question",
+  "arguments": {
+    "questions": [
+      {
+        "header": "Runner",
+        "options": [
+          {
+            "description": "Rust only",
+            "label": "cargo"
+          },
+          {
+            "description": "Faster, parallel",
+            "label": "nextest"
+          }
+        ],
+        "question": "Which test runner should the demo use?"
+      }
+    ]
+  },
+  "output": "Which test runner should the demo use? nextest\nNote: CI has it",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls question; web/test/fixtures/tool-outputs/capture/capture.cjs question",
+  "note": "",
+  "other_events": [
+    {
+      "event": "interaction",
+      "data": {
+        "id": "intr-4672dc36-f100-4d2f-8e7e-4f01a2ecb1e3",
+        "kind": "question",
+        "payload": {
+          "questions": [
+            {
+              "header": "Runner",
+              "options": [
+                {
+                  "description": "Rust only",
+                  "label": "cargo"
+                },
+                {
+                  "description": "Faster, parallel",
+                  "label": "nextest"
+                }
+              ],
+              "question": "Which test runner should the demo use?"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "event": "interaction_resolved",
+      "data": {
+        "id": "intr-4672dc36-f100-4d2f-8e7e-4f01a2ecb1e3",
+        "state": "answered"
+      }
+    }
+  ]
+}

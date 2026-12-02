@@ -1,0 +1,37 @@
+{
+  "file": "ask_operator",
+  "name": "ask_operator",
+  "arguments": {
+    "prompt": "Which branch is the release branch?"
+  },
+  "output": "Which branch is the release branch? release/2026",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls ask_operator; web/test/fixtures/tool-outputs/capture/capture.cjs ask_operator",
+  "note": "",
+  "other_events": [
+    {
+      "event": "interaction",
+      "data": {
+        "id": "intr-ac6c1469-edf8-436d-8d34-cef7ac219f14",
+        "kind": "question",
+        "payload": {
+          "questions": [
+            {
+              "header": "Question",
+              "options": [],
+              "question": "Which branch is the release branch?"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "event": "interaction_resolved",
+      "data": {
+        "id": "intr-ac6c1469-edf8-436d-8d34-cef7ac219f14",
+        "state": "answered"
+      }
+    }
+  ]
+}

@@ -86,7 +86,7 @@ test('board_inspect lists become a table; one card becomes facts', () => {
 });
 
 test('git_diff is a diff; JSON is pretty-printed unless big integers would change; errors are text', () => {
-  const d = formatOutput('git_diff', {}, 'diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n'); assert.equal(d.kind, 'diff'); assert.ok(d.lines.some(l => l.k === 'hunk'));
+  const d = formatOutput('git_diff', {}, 'diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n'); assert.equal(d.kind, 'diffs'); assert.ok(d.files[0].lines.some(l => l.k === 'hunk')); assert.deepEqual([d.files[0].add, d.files[0].del], [1, 1]);
   const j = formatOutput('mcp', {}, '{"a":[1,2]}'); assert.equal(j.kind, 'code'); assert.equal(j.lang, 'json'); assert.equal(j.lines.map(l => l.t).join('\n'), '{\n  "a": [\n    1,\n    2\n  ]\n}');
   assert.equal(prettyJson('{"id": 12345678901234567890}'), null); assert.equal(prettyJson('nope'), null);
   const e = formatOutput('read', {path: 'a'}, 'error: read a: No such file'); assert.equal(e.kind, 'text'); assert.equal(e.tone, 'bad');

@@ -1,0 +1,12 @@
+{
+  "file": "glob-empty",
+  "name": "glob",
+  "arguments": {
+    "pattern": "*.zig"
+  },
+  "output": "",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls glob; web/test/fixtures/tool-outputs/capture/capture.cjs glob-empty",
+  "note": ""
+}

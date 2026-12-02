@@ -1,0 +1,12 @@
+{
+  "file": "mcp-list-ok",
+  "name": "mcp",
+  "arguments": {
+    "action": "list"
+  },
+  "output": "[{\"server\":\"capture-docs\",\"tools\":[\"get_logo\",\"search_docs\"]},{\"server\":\"capture-docs-http\",\"tools\":[\"get_logo\",\"search_docs\"]}]",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls mcp; web/test/fixtures/tool-outputs/capture/capture.cjs mcp-list-ok",
+  "note": ""
+}

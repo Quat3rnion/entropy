@@ -1,0 +1,12 @@
+{
+  "file": "web_search",
+  "name": "web_search",
+  "arguments": {
+    "query": "svelte 5 runes"
+  },
+  "output": "error: workspace error: the web-search plugin is not enabled; an operator must grant its capabilities first",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls web_search; web/test/fixtures/tool-outputs/capture/capture.cjs web_search",
+  "note": ""
+}

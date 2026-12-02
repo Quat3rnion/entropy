@@ -1,0 +1,12 @@
+{
+  "file": "tests-cargo",
+  "name": "tests",
+  "arguments": {
+    "command": "cargo test --quiet"
+  },
+  "output": "exit 101\n\nrunning 4 tests\ni.. 3/4\ntests::wrong_sum --- FAILED\n\nfailures:\n\n---- tests::wrong_sum stdout ----\n\nthread 'tests::wrong_sum' (70) panicked at src/lib.rs:38:9:\nassertion `left == right` failed: two and two\n  left: 4\n right: 5\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    tests::wrong_sum\n\ntest result: FAILED. 2 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nwarning: unused variable: `x`\n  --> src/lib.rs:18:9\n   |\n18 |     let x = 5;\n   |         ^ help: if this is intentional, prefix it with an underscore: `_x`\n   |\n   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default\n\nerror: test failed, to rerun pass `--lib`\n",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls tests; web/test/fixtures/tool-outputs/capture/capture.cjs tests-cargo",
+  "note": ""
+}

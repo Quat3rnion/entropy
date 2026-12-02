@@ -1,0 +1,10 @@
+{
+  "file": "board_inspect",
+  "name": "board_inspect",
+  "arguments": {},
+  "output": "2 cards in project prj-968661fb-ed9f-4c8a-aad4-3911bea26dc2:\ncard-5969a31c-03fa-4a68-a70a-908f50751fdb Draft priority 2 Fix the login form\ncard-2e39c9ce-adba-4a47-8737-19dac4ec8437 Draft priority 0 Ship release notes\n",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls board_inspect; web/test/fixtures/tool-outputs/capture/capture.cjs board_inspect",
+  "note": ""
+}

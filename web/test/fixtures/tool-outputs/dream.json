@@ -1,0 +1,13 @@
+{
+  "file": "dream",
+  "name": "dream",
+  "arguments": {
+    "limit": 5,
+    "scope": "project"
+  },
+  "output": "{\"run_id\":\"dream-e865ca0d-7c7a-40dd-99fa-b0cc13ccaf91\",\"phase\":\"full\",\"candidates\":[],\"themes\":0,\"proposals\":[],\"applied\":false,\"created\":[],\"preimages\":[],\"summary\":\"Light staged 0 candidates; REM found 0 themes and 0 proposals; Deep previewed 0 entries.\"}",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls dream; web/test/fixtures/tool-outputs/capture/capture.cjs dream",
+  "note": ""
+}

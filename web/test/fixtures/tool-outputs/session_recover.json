@@ -1,0 +1,10 @@
+{
+  "file": "session_recover",
+  "name": "session_recover",
+  "arguments": {},
+  "output": "Dispatch",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls session_recover; web/test/fixtures/tool-outputs/capture/capture.cjs session_recover",
+  "note": ""
+}

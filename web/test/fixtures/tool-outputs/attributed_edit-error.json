@@ -1,0 +1,14 @@
+{
+  "file": "attributed_edit-error",
+  "name": "attributed_edit",
+  "arguments": {
+    "new_string": "x",
+    "old_string": "no such text",
+    "path": "src/greet.js"
+  },
+  "output": "error: workspace error: old_string was not found in src/greet.js. Closest line: export const greet = (name) => `hi ${name}`;",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls attributed_edit; web/test/fixtures/tool-outputs/capture/capture.cjs attributed_edit-error",
+  "note": ""
+}

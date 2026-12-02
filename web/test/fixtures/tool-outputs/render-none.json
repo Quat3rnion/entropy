@@ -1,0 +1,35 @@
+{
+  "file": "render-none",
+  "name": "render",
+  "arguments": {
+    "await": "none",
+    "title": "Build summary",
+    "ui": "root = Stack([t])\nt = TextContent(\"All green\")"
+  },
+  "output": "render displayed (intr-df5fa790-96b0-4580-9cb9-9351bd77bb49)",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls render; web/test/fixtures/tool-outputs/capture/capture.cjs render-none",
+  "note": "",
+  "other_events": [
+    {
+      "event": "interaction",
+      "data": {
+        "id": "intr-df5fa790-96b0-4580-9cb9-9351bd77bb49",
+        "kind": "render",
+        "payload": {
+          "await": "none",
+          "title": "Build summary",
+          "ui": "root = Stack([t])\nt = TextContent(\"All green\")"
+        }
+      }
+    },
+    {
+      "event": "interaction_resolved",
+      "data": {
+        "id": "intr-df5fa790-96b0-4580-9cb9-9351bd77bb49",
+        "state": "answered"
+      }
+    }
+  ]
+}

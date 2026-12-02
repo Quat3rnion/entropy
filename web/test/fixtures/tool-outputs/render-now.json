@@ -1,0 +1,35 @@
+{
+  "file": "render-now",
+  "name": "render",
+  "arguments": {
+    "await": "now",
+    "title": "Pick a colour",
+    "ui": "root = Stack([b])\nb = Button(\"Red\", \"red\")"
+  },
+  "output": "{\"answer\":{\"button\":\"Red\",\"value\":\"red\",\"values\":{}},\"summary\":\"Red\"}",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls render; web/test/fixtures/tool-outputs/capture/capture.cjs render-now",
+  "note": "",
+  "other_events": [
+    {
+      "event": "interaction",
+      "data": {
+        "id": "intr-dc492b0b-a829-4e0a-bdfe-add39e530780",
+        "kind": "render",
+        "payload": {
+          "await": "now",
+          "title": "Pick a colour",
+          "ui": "root = Stack([b])\nb = Button(\"Red\", \"red\")"
+        }
+      }
+    },
+    {
+      "event": "interaction_resolved",
+      "data": {
+        "id": "intr-dc492b0b-a829-4e0a-bdfe-add39e530780",
+        "state": "answered"
+      }
+    }
+  ]
+}

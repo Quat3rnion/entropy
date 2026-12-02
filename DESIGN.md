@@ -419,6 +419,36 @@ summary from the arguments (for example `Read src/lib.rs (lines 1–200)`, `Run 
 tool. Raw machine data (exact arguments, exact output, action JSON) is never visible by default: it shows only after the row's `Raw`
 button (`aria-pressed`), with Copy. Editors of configuration JSON are not raw data and stay as they are.
 
+**Tool call families (M7.34).** Every tool call row has the same anatomy, in this order on the collapsed line: the family icon
+(`ToolIcon.svelte`, 16px line icon, hidden from assistive technology) in the family accent, the status badge (or the spinner), the summary
+built from the arguments (`[data-tool-summary]`), then summary chips (`[data-tool-chips]`: counts, test totals, severities, approval
+state) and, for `managed_shell`, the terminal footer chips. The left bar is the status colour (running info, done ok, error bad, denied
+and awaiting warn); the accent is only the icon colour, so the accent never carries the status. The summary's `aria-label` reads the
+tool, its family, the status, the summary and every chip. `lib/toolfmt.js` owns the mapping (`familyOf`, `FAMILIES`), the per-family
+parsers and `summaryChips`; the row draws what they return and falls back to plain text when a parser does not recognise the output.
+
+| Family | Tools | Accent | Icon | Expanded view |
+| --- | --- | --- | --- | --- |
+| Files | read, glob, grep, symbol_navigation, ast, diagnostics | `--chart-2` | file | numbered code; folder tree; hits grouped by file with `<mark>`; definitions with kind; structural matches or rewrite diff; diagnostics grouped by severity with `file:line` |
+| Changes | attributed_edit, write | `--chart-3` | edit | unified diff with +/− counts, formatter notice as a badge |
+| Execution | managed_shell, tests, terminal | `--chart-4` | term | terminal with exit badge and sandboxed or unconfined badge; tests add a pass, fail and skip bar with the failing names first (cargo, node:test, vitest or jest, pytest) |
+| Git | git_status, git_diff | `--chart-5` | branch | staged, not staged, untracked and conflict groups; one diff per file |
+| Web | web_search, provider_web_search, web_lookup | `--chart-1` | globe | result cards (title, host link, path, snippet); a grounded answer card |
+| Browser | browser | `--chart-1` | window | page title and address, screenshot, page text |
+| Board and work | board_inspect, schedule, session_recover, agent_message, task | `--chart-2` | board | card table; next-run cards; next-action card; message rows (M775) and subagent blocks (M773) |
+| Knowledge | memory, dream, skill_view, skills_list, skill_manage | `--chart-5` | book | change list with op and scope; proposals with the new entry as added lines; skill Markdown with its approval state |
+| Interaction | question, ask_operator, render, secret_request, notify | `--chart-4` | ask | the answer as pairs (a decline in warn tone; a secret shows only its stored name) |
+| MCP | mcp | `--chart-6` | plug | server and tool chips; result parts by content type: Markdown, pretty JSON, a described image (never drawn) |
+| Images | provider_image_generate, provider_image_edit | `--chart-3` | image | the generated image (M7.32) |
+| Other | anything else | none (muted) | tool | text or pretty JSON |
+
+There are six accents for eleven families, so two families can share an accent; the icon tells them apart. Rules: Raw stays opt-in and
+exact; Zen folds every family into the work line; long lists collapse at 20 lines or items with "Show all"; empty output says what is
+empty (`No files match '*.zig'.`, `The working tree is clean.`); an error keeps the error tone and gets no chips; links out are http(s)
+only, open in a new tab with `rel="noopener noreferrer"`; side by side diffs are an explicit Unified / Side by side choice that shows only
+when the row is 720px or wider (container query), and the unified diff is always used below that. A disclosure inside a row is a button
+with `aria-expanded`, never a nested `<details>`, so `row > summary` stays the one summary of a row.
+
 **Workstations and terminal footers (M770).** `WorkstationsView.svelte` lists one `.item-card` per agent workstation (`lib/workstations.js` maps
 `GET /api/workstations`): a quota bar of home plus overlay against the quota (`ok`, `warn` at 80% or more, `bad` at 95% or more; a missing size
 is unknown, never 0), a warn badge when the overlay is unavailable, the terminals, and Reset (part select plus `ConfirmButton`) and Snapshot

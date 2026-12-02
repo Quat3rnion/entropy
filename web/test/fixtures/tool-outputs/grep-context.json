@@ -1,0 +1,13 @@
+{
+  "file": "grep-context",
+  "name": "grep",
+  "arguments": {
+    "context": 1,
+    "pattern": "fn "
+  },
+  "output": "src/lib.rs:1:/// Adds two numbers.\nsrc/lib.rs:2:pub fn add(a: u32, b: u32) -> u32 {\nsrc/lib.rs:3:a + b\n--\nsrc/lib.rs:10:impl Counter {\nsrc/lib.rs:11:pub fn bump(&mut self) -> u32 {\nsrc/lib.rs:12:self.value = add(self.value, 1);\n--\nsrc/lib.rs:16:\nsrc/lib.rs:17:pub fn unused_warning() {\nsrc/lib.rs:18:let x = 5;\n--\nsrc/lib.rs:25:#[test]\nsrc/lib.rs:26:fn adds() {\nsrc/lib.rs:27:assert_eq!(add(2, 2), 4);\n--\nsrc/lib.rs:30:#[test]\nsrc/lib.rs:31:fn bumps() {\nsrc/lib.rs:32:let mut c = Counter { value: 1 };\n--\nsrc/lib.rs:36:#[test]\nsrc/lib.rs:37:fn wrong_sum() {\nsrc/lib.rs:38:assert_eq!(add(2, 2), 5, \"two and two\");\n--\nsrc/lib.rs:42:#[ignore]\nsrc/lib.rs:43:fn slow_one() {}\nsrc/lib.rs:44:}\n--\n",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls grep; web/test/fixtures/tool-outputs/capture/capture.cjs grep-context",
+  "note": ""
+}

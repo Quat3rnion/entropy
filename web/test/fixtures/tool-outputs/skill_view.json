@@ -1,0 +1,12 @@
+{
+  "file": "skill_view",
+  "name": "skill_view",
+  "arguments": {
+    "name": "demo-release"
+  },
+  "output": "{\"files\":{},\"id\":\"92a95c45-e3de-4a97-a65c-7e0fcf40db0c\",\"instructions\":\"---\\nname: demo-release\\ndescription: Release the demo crate.\\n---\\n# Release\\n\\n1. Run `cargo test`.\\n2. Tag the version.\\n\",\"name\":\"demo-release\",\"scope\":{\"project\":\"prj-968661fb-ed9f-4c8a-aad4-3911bea26dc2\"},\"status\":\"available\",\"trusted\":false}",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls skill_view; web/test/fixtures/tool-outputs/capture/capture.cjs skill_view",
+  "note": ""
+}

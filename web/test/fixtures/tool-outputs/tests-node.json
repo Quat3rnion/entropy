@@ -1,0 +1,12 @@
+{
+  "file": "tests-node",
+  "name": "tests",
+  "arguments": {
+    "command": "node --test tests/"
+  },
+  "output": "exit 1\n✔ adds numbers (0.380252ms)\n✖ fails on purpose (0.429822ms)\n﹣ skipped case (0.05982ms) # not ready\n✔ todo case (0.050811ms) # TODO\nℹ tests 4\nℹ suites 0\nℹ pass 1\nℹ fail 1\nℹ cancelled 0\nℹ skipped 1\nℹ todo 1\nℹ duration_ms 39.002857\n\n✖ failing tests:\n\ntest at tests/math.test.mjs:4:1\n✖ fails on purpose (0.429822ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  2 !== 3\n  \n      at TestContext.<anonymous> (file:///arboretum/entropy-m734/cap/fs/demo/tests/math.test.mjs:4:39)\n      at Test.runInAsyncScope (node:async_hooks:226:14)\n      at Test.run (node:internal/test_runner/test:1402:25)\n      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)\n      at Test.postRun (node:internal/test_runner/test:1542:19)\n      at Test.run (node:internal/test_runner/test:1467:12)\n      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: 2,\n    expected: 3,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n\n",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls tests; web/test/fixtures/tool-outputs/capture/capture.cjs tests-node",
+  "note": ""
+}

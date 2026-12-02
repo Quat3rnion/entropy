@@ -1,0 +1,14 @@
+{
+  "file": "notify",
+  "name": "notify",
+  "arguments": {
+    "body": "cargo test passed",
+    "level": "info",
+    "title": "Build finished"
+  },
+  "output": "notification sent (note-29f61d5d-b510-4c38-9f23-fcc0384193f5)",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls notify; web/test/fixtures/tool-outputs/capture/capture.cjs notify",
+  "note": ""
+}

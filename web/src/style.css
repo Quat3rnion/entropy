@@ -1517,3 +1517,67 @@ th[aria-sort] .th-dir { color: var(--accent-text); }
 .sd-tabs { padding: 0; }
 .msgc-sys .msgc-raw { justify-content: space-between; }
 .msgc-line { display: inline-flex; align-items: center; gap: var(--s-1); min-width: 0; margin: 0; overflow-wrap: anywhere; }
+/* Tool call families (M7.34): one row anatomy for every tool. The family icon takes the family accent (--fam, one of --chart-1 .. --chart-6,
+   set inline from lib/toolfmt.js FAMILIES); the left bar keeps the status colour, so the accent never carries the status. Summary chips follow
+   the summary and wrap at 360px. Bodies: grouped lists, cards and diffs, all on tokens. Side by side diffs only where the row is 720px or wider. */
+.tcall { container-type: inline-size; container-name: tcall; }
+.tc-fam { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 20px; height: 20px; color: var(--fam, var(--muted)); }
+.tc-ico { display: block; }
+.tc-chips { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--s-1); min-width: 0; max-width: 100%; }
+.tc-chips > .badge { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.tc-line { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1) var(--s-2); min-width: 0; }
+.tc-p { margin: 0; overflow-wrap: anywhere; line-height: 1.5; }
+.tc-list { margin: 0; padding: 0; list-style: none; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; min-width: 0; }
+.tc-list > li { min-width: 0; }
+.tc-group { display: grid; gap: var(--s-1); min-width: 0; }
+.tc-gh { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1) var(--s-2); min-width: 0; }
+.tc-loc { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
+.tc-tree > li { display: grid; gap: 2px; padding-left: var(--s-3); }
+.tc-tree > li.tc-dirstart { margin-top: var(--s-1); } .tc-tree > li:first-child { margin-top: 0; }
+.tc-dir { margin-left: calc(-1 * var(--s-3)); font: var(--fs-xs) var(--font-mono); color: var(--text-2); overflow-wrap: anywhere; }
+.tc-fname { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); min-width: 0; }
+.tc-b pre.tc-hits { white-space: pre; overflow: auto; max-height: 420px; }
+.tc-hit[data-match='false'] { color: var(--muted); }
+.tc-hits mark { background: color-mix(in srgb, var(--warn) 30%, transparent); color: var(--text); border-radius: 2px; padding: 0 1px; }
+.tc-gap { color: var(--muted); }
+.tc-sym, .tc-gs, .tc-mcp, .tc-change { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1) var(--s-2); min-width: 0; padding: 2px 0; }
+.tc-sym > code:first-of-type { flex: 1 1 20ch; min-width: 0; }
+.tc-diag { display: grid; gap: 2px; padding: var(--s-1) 0; border-top: 1px solid var(--line-soft); }
+.tc-diag:first-child { border-top: 0; }
+.tc-diag-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s-1) var(--s-2); min-width: 0; }
+.tc-sub-b { justify-self: start; }
+.tc-diag > pre[hidden] { display: none; }
+/* rustc draws carets under columns; wrapping would move them, so the detail scrolls inside its own box. */
+.tc-b .tc-diag > pre { white-space: pre; overflow-wrap: normal; overflow: auto; }
+.tc-card { display: grid; gap: var(--s-1); min-width: 0; padding: var(--s-2); border: 1px solid var(--line-soft); border-radius: var(--r-sm); background: var(--surface); }
+.tc-results, .tc-cards { margin: 0; padding: 0; list-style: none; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-1); }
+@container tcall (min-width: 640px) { .tc-cards { grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr)); } }
+.tc-rt { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+.tc-rh { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s-1) var(--s-2); min-width: 0; font-size: var(--fs-sm); }
+.tc-rh a:focus-visible, .tc-out a:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: var(--r-sm); }
+.tc-chg-b { display: inline-flex; flex: 1 1 16ch; flex-wrap: wrap; align-items: baseline; gap: var(--s-1) var(--s-2); min-width: 0; }
+.tc-tests { display: grid; gap: var(--s-1); min-width: 0; padding: var(--s-2); border: 1px solid var(--line-soft); border-radius: var(--r-sm); background: var(--surface); }
+.tc-failing code { color: var(--text); }
+.tc-failing > li { padding-left: var(--s-2); border-left: 3px solid var(--bad); }
+.tc-md .md-wrap { min-width: 0; }
+.tc-cap-r { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--s-1) var(--s-2); }
+.tc-add { color: var(--ok); } .tc-del { color: var(--bad); }
+.tc-mode { display: none; border: 1px solid var(--line); border-radius: var(--r-sm); overflow: hidden; }
+.tc-mode-b { min-height: var(--chip-h); padding: 0 var(--s-2); border: 0; background: none; color: var(--text-2); font: inherit; font-size: var(--fs-xs); cursor: pointer; }
+.tc-mode-b + .tc-mode-b { border-left: 1px solid var(--line); }
+.tc-mode-b[aria-pressed='true'] { background: var(--accent-soft); color: var(--text); }
+.tc-mode-b:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.tc-split { display: none; }
+@container tcall (min-width: 720px) {
+  .tc-mode { display: inline-flex; }
+  .tc-dfig[data-mode='split'] .tc-uni { display: none; }
+  .tc-dfig[data-mode='split'] .tc-split { display: grid; grid-template-columns: minmax(0, 1fr); max-height: 420px; overflow: auto; margin: 0; border: 1px solid var(--line-soft); border-radius: 0 0 var(--r-sm) var(--r-sm); background: var(--bg); font: var(--fs-xs) var(--font-mono); white-space: pre; }
+  .tc-srow { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .tc-srow > .dl { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .tc-srow > .dl + .dl { border-left-width: 3px; box-sizing: border-box; }
+  .tc-sspan { grid-template-columns: minmax(0, 1fr); }
+}
+.tc-srow > .dl[data-k='none'] { background: var(--surface-2); }
+/* The image grid column may shrink: a loading skeleton keeps its expected width (M7.32), which overflowed a 360px row before the image arrived. */
+.tc-shot { grid-template-columns: minmax(0, 1fr); }
+@media (prefers-reduced-motion: reduce) { .tcall .spin { animation-duration: 0s; } }

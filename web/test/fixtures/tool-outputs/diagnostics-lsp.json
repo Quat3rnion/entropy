@@ -1,0 +1,12 @@
+{
+  "file": "diagnostics-lsp",
+  "name": "diagnostics",
+  "arguments": {
+    "path": "src/lib.rs"
+  },
+  "output": "diagnostics for src/lib.rs via rust-analyzer: status: ok\n17:8:warning [rustc] unused variable: `x`\n`#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default\n17:8:hint [rustc] if this is intentional, prefix it with an underscore: `_x`",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls diagnostics; web/test/fixtures/tool-outputs/capture/capture.cjs diagnostics-lsp",
+  "note": ""
+}

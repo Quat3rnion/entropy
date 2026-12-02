@@ -1,0 +1,10 @@
+{
+  "file": "git_status",
+  "name": "git_status",
+  "arguments": {},
+  "output": "M  README.md\n M src/greet.js\n?? Cargo.lock\n?? notes.txt\n?? target/\n",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls git_status; web/test/fixtures/tool-outputs/capture/capture.cjs git_status",
+  "note": ""
+}

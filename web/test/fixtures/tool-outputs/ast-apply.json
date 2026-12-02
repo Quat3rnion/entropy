@@ -1,0 +1,16 @@
+{
+  "file": "ast-apply",
+  "name": "ast",
+  "arguments": {
+    "action": "rewrite",
+    "apply": true,
+    "lang": "rs",
+    "pattern": "add($A, $B)",
+    "rewrite": "add($B, $A)"
+  },
+  "output": "rewrite applied; no matches remained\nformatted with rustfmt",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls ast; web/test/fixtures/tool-outputs/capture/capture.cjs ast-apply",
+  "note": ""
+}

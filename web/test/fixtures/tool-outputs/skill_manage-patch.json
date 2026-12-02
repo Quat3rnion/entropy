@@ -1,0 +1,15 @@
+{
+  "file": "skill_manage-patch",
+  "name": "skill_manage",
+  "arguments": {
+    "action": "patch",
+    "name": "demo-release",
+    "new_string": "Tag the version and push the tag.",
+    "old_string": "Tag the version."
+  },
+  "output": "{\"id\":\"92a95c45-e3de-4a97-a65c-7e0fcf40db0c\",\"name\":\"demo-release\",\"patched\":true}",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls skill_manage; web/test/fixtures/tool-outputs/capture/capture.cjs skill_manage-patch",
+  "note": ""
+}

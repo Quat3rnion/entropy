@@ -1,0 +1,12 @@
+{
+  "file": "read-eof",
+  "name": "read",
+  "arguments": {
+    "path": "README.md"
+  },
+  "output": "     1\t# Demo\n     2\t\n     3\tA fixture for tool output capture.\n     4\tSecond line.\n[0-4 of 4 lines] (end of file)\n",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls read; web/test/fixtures/tool-outputs/capture/capture.cjs read-eof",
+  "note": ""
+}

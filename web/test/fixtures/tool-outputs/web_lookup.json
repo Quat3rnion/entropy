@@ -1,0 +1,12 @@
+{
+  "file": "web_lookup",
+  "name": "web_lookup",
+  "arguments": {
+    "query": "svelte 5 runes"
+  },
+  "output": "error: egress denied for tool: web_lookup (no capable search provider configured; enable the web-search plugin or mark a Gemini provider capable)",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls web_lookup; web/test/fixtures/tool-outputs/capture/capture.cjs web_lookup",
+  "note": ""
+}

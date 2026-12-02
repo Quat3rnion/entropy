@@ -1,0 +1,12 @@
+{
+  "file": "provider_image_generate-ok",
+  "name": "provider_image_generate",
+  "arguments": {
+    "prompt": "a small red square"
+  },
+  "output": "image generated via capture-images (image/png, ~69 bytes). Stored as .entropy-images/gen-b1ff9c8ea3a7.png. The operator can view it in Files or Chat attachments.\nattachment_id: att-3110ea99-fa00-4760-94c8-2fd4e1bffb1c\nembed: ![a small red square](attachment:att-3110ea99-fa00-4760-94c8-2fd4e1bffb1c)",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls provider_image_generate; web/test/fixtures/tool-outputs/capture/capture.cjs provider_image_generate-ok",
+  "note": ""
+}

@@ -1,0 +1,61 @@
+{
+  "file": "question-declined",
+  "name": "question",
+  "arguments": {
+    "questions": [
+      {
+        "header": "Branch",
+        "options": [
+          {
+            "description": "Delete it",
+            "label": "Yes"
+          },
+          {
+            "description": "Keep it",
+            "label": "No"
+          }
+        ],
+        "question": "Delete the old branch?"
+      }
+    ]
+  },
+  "output": "the operator declined to answer",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls question; web/test/fixtures/tool-outputs/capture/capture.cjs question-declined",
+  "note": "",
+  "other_events": [
+    {
+      "event": "interaction",
+      "data": {
+        "id": "intr-7d945c00-205e-47f0-adb4-914268649b70",
+        "kind": "question",
+        "payload": {
+          "questions": [
+            {
+              "header": "Branch",
+              "options": [
+                {
+                  "description": "Delete it",
+                  "label": "Yes"
+                },
+                {
+                  "description": "Keep it",
+                  "label": "No"
+                }
+              ],
+              "question": "Delete the old branch?"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "event": "interaction_resolved",
+      "data": {
+        "id": "intr-7d945c00-205e-47f0-adb4-914268649b70",
+        "state": "declined"
+      }
+    }
+  ]
+}

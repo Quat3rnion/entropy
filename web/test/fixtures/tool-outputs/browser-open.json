@@ -1,0 +1,13 @@
+{
+  "file": "browser-open",
+  "name": "browser",
+  "arguments": {
+    "action": "open",
+    "url": "https://example.com/"
+  },
+  "output": "error: workspace error: browser could not resolve example.com:443",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls browser; web/test/fixtures/tool-outputs/capture/capture.cjs browser-open",
+  "note": ""
+}
