@@ -10,7 +10,7 @@ use crate::tools::{InteractionContext, ToolContext, ToolError, ToolRegistry, Too
 use crate::types::excerpt as bounded;
 use crate::usage::UsageKind;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,15 +22,69 @@ const MAX_RESULT_BYTES: usize = 8192;
 type Observer<'a> = &'a (dyn Fn(ChatEvent) + Sync);
 
 #[derive(Clone)]
-pub(crate) struct Cancellation(Arc<AtomicBool>);
+pub struct Cancellation(Arc<crate::sessions::SessionSignals>, Option<u64>);
 
 impl Cancellation {
     pub(crate) fn new(registry: &SessionRegistry, id: &str) -> Self {
-        Self(registry.cancellation(id))
+        Self(registry.cancellation(id), None)
     }
 
     pub(crate) fn stopped(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.stopped.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn steering(&self) -> bool {
+        self.0.steering.load(Ordering::Acquire)
+            || self
+                .1
+                .is_some_and(|seen| self.0.generation.load(Ordering::Acquire) != seen)
+    }
+
+    pub(crate) fn for_operation(&self) -> Self {
+        Self(
+            self.0.clone(),
+            Some(self.0.generation.load(Ordering::Acquire)),
+        )
+    }
+
+    pub(crate) fn reason(&self) -> Option<&'static str> {
+        if self.stopped() {
+            Some("session stopped")
+        } else if self.steering() {
+            Some("interrupted by the operator")
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn block_on<T>(
+        token: Option<&Self>,
+        future: impl std::future::Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        use std::task::Poll;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| err.to_string())?;
+        let result = rt.block_on(async {
+            let Some(token) = token else {
+                return future.await;
+            };
+            let mut future = std::pin::pin!(future);
+            let mut wake = tokio::time::interval(Duration::from_millis(50));
+            std::future::poll_fn(|cx| {
+                if let Some(reason) = token.reason() {
+                    return Poll::Ready(Err(reason.into()));
+                }
+                while wake.poll_tick(cx).is_ready() {}
+                future.as_mut().poll(cx)
+            })
+            .await
+        });
+        // Blocking DNS may not be cancellable. The HTTP future has been
+        // dropped; a DNS task must not keep the live turn waiting for it.
+        rt.shutdown_background();
+        result
     }
 }
 

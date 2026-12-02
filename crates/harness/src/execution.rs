@@ -217,6 +217,7 @@ pub struct ManagedProcess<'a> {
     pub worktree_base: Option<String>,
     secret_env: HashMap<String, String>,
     sandbox: Sandbox,
+    cancellation: Option<&'a crate::subagents::Cancellation>,
     #[cfg(target_os = "linux")]
     terminal: Option<(
         &'a crate::terminal::Terminal,
@@ -237,6 +238,7 @@ impl<'a> ManagedProcess<'a> {
             worktree_base: None,
             secret_env: HashMap::new(),
             sandbox: Sandbox::default(),
+            cancellation: None,
             #[cfg(target_os = "linux")]
             terminal: None,
         }
@@ -244,6 +246,14 @@ impl<'a> ManagedProcess<'a> {
 
     pub fn allow_path(mut self, path: &str) -> Self {
         self.allowed.push(path.to_string());
+        self
+    }
+
+    pub(crate) fn with_cancellation(
+        mut self,
+        cancellation: Option<&'a crate::subagents::Cancellation>,
+    ) -> Self {
+        self.cancellation = cancellation;
         self
     }
 
@@ -462,13 +472,14 @@ impl<'a> ManagedProcess<'a> {
             .collect::<Vec<_>>();
         let execute = || {
             self.sandbox
-                .run(
+                .run_interruptible(
                     actual_root,
                     program,
                     args,
                     &secrets,
                     writable_files.as_deref(),
                     "target",
+                    self.cancellation,
                 )
                 .map(|output| (output, String::new()))
         };
@@ -483,6 +494,7 @@ impl<'a> ManagedProcess<'a> {
                     &secrets,
                     writable_files.as_deref(),
                     workstation,
+                    self.cancellation,
                 )
             } else {
                 execute()
@@ -546,6 +558,9 @@ impl<'a> ManagedProcess<'a> {
         )
         .unwrap_or_default();
         drop(guard);
+        if let Some(reason) = child.interrupted {
+            return Err(ClaimError::Io(reason.into()).into());
+        }
         Ok(ProcessOutcome {
             isolation: self.isolation,
             exit_status,

@@ -365,14 +365,14 @@ impl InteractionStore {
             if item.state != State::Pending {
                 return Ok(item);
             }
-            if cancel.is_some_and(|token| token.stopped()) {
+            if let Some(reason) = cancel.and_then(|token| token.reason()) {
                 conn.execute(
                     "UPDATE interactions SET state = 'expired' WHERE id = ?1 AND state = 'pending'",
                     [id],
                 )
                 .map_err(db_error)?;
                 self.changed.notify_all();
-                return Err("session stopped".into());
+                return Err(reason.into());
             }
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {

@@ -184,6 +184,10 @@ pub struct ModelUsage {
 pub trait ModelAdapter: Send {
     fn route(&self) -> InferenceRoute;
     fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError>;
+    /// Text already sent to observers when an inference was interrupted.
+    fn take_partial(&self) -> String {
+        String::new()
+    }
     /// A parent waiting synchronously for task results is not using inference.
     fn yield_provider(&self) {}
     fn accepts_images(&self) -> bool {
@@ -384,6 +388,8 @@ pub struct RunOptions<'a> {
     pub task_attachments: &'a [&'a str],
     #[doc(hidden)]
     pub first_task: Option<ToolCall>,
+    #[doc(hidden)]
+    pub initial_user_recorded: bool,
 }
 
 impl Default for RunOptions<'_> {
@@ -420,6 +426,7 @@ impl Default for RunOptions<'_> {
             task_parent: None,
             task_attachments: &[],
             first_task: None,
+            initial_user_recorded: false,
         }
     }
 }
@@ -722,12 +729,16 @@ impl AgentLoop {
         };
         #[cfg(target_os = "linux")]
         let work = inherited_workstation.or(workstation.as_ref());
-        let cancellation = options.interactions.and_then(|scope| {
-            options
-                .session_id
-                .or(scope.session_id)
-                .map(|id| crate::subagents::Cancellation::new(&scope.controller.sessions, id))
+        let session_scope = options.sessions.zip(options.session_id).or_else(|| {
+            options.interactions.and_then(|scope| {
+                scope
+                    .session_id
+                    .map(|id| (scope.controller.sessions.as_ref(), id))
+            })
         });
+        let cancellation =
+            session_scope.map(|(registry, id)| crate::subagents::Cancellation::new(registry, id));
+        let interrupt = || cancellation.as_ref().and_then(|token| token.reason());
         let tool_run = options
             .interactions
             .map(|interaction| crate::tools::ToolRun {
@@ -812,13 +823,14 @@ impl AgentLoop {
                 })
         };
         let cancelled = || {
-            options.interactions.is_some_and(|scope| {
-                parent
-                    .lock()
-                    .ok()
-                    .and_then(|entry| entry.as_ref().map(|s| s.id.clone()))
-                    .is_some_and(|id| scope.controller.sessions.is_stopped(&id))
-            })
+            cancellation.as_ref().is_some_and(|token| token.stopped())
+                || options.interactions.is_some_and(|scope| {
+                    parent
+                        .lock()
+                        .ok()
+                        .and_then(|entry| entry.as_ref().map(|s| s.id.clone()))
+                        .is_some_and(|id| scope.controller.sessions.is_stopped(&id))
+                })
         };
         let task = |call: &ToolCall| {
             tasks
@@ -872,9 +884,11 @@ impl AgentLoop {
             false,
         );
         if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
-            sessions
-                .append(id, "user", audit_goal)
-                .map_err(|e| AgentError::Tool(e.to_string()))?;
+            if !options.initial_user_recorded {
+                sessions
+                    .append(id, "user", audit_goal)
+                    .map_err(|e| AgentError::Tool(e.to_string()))?;
+            }
         }
         let trace_session = options
             .traces
@@ -945,26 +959,47 @@ impl AgentLoop {
                 let mut steps = Vec::new();
                 let mut first_task = options.first_task.clone();
                 let mut task_ids = std::collections::HashSet::new();
+                let mut turn_complete = false;
+                let mut started = false;
+                let mut checkpoint = options.checkpoint;
                 loop {
                     if cancelled() {
                         return Ok(steps);
                     }
-                    if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
-                        if sessions.is_stopped(id) {
-                            emit_trace(
-                                options.traces,
-                                &trace_id,
-                                &attempt_id,
-                                &agent_name,
-                                "run.stopped",
-                                "",
-                                None,
-                            );
+                    if let Some((sessions, id)) = session_scope {
+                        if sessions
+                            .deliver_injection(id, Some(InjectionKind::Stop), false)
+                            .map_err(|e| AgentError::Tool(e.to_string()))?
+                            .is_some()
+                        {
+                            sessions
+                                .set_status(id, SessionStatus::Stopped)
+                                .map_err(|e| AgentError::Tool(e.to_string()))?;
                             return Ok(steps);
                         }
-                        if let Some(injection) = sessions
-                            .take_injection(id)
-                            .map_err(|e| AgentError::Tool(e.to_string()))?
+                        let steering = cancellation.as_ref().is_some_and(|token| token.steering());
+                        let interrupted = started && !turn_complete && steering;
+                        if interrupted {
+                            let partial = adapter.take_partial();
+                            sessions
+                                .append(id, "assistant_interrupted", &partial)
+                                .map_err(|e| AgentError::Tool(e.to_string()))?;
+                            if !partial.is_empty() {
+                                messages.push(ModelMessage::Assistant {
+                                    text: partial,
+                                    tool_calls: Vec::new(),
+                                });
+                            }
+                        }
+                        let next = if turn_complete {
+                            sessions.deliver_injection(id, None, true)
+                        } else if steering {
+                            sessions.deliver_injection(id, Some(InjectionKind::Steer), true)
+                        } else {
+                            Ok(None)
+                        };
+                        if let Some(injection) =
+                            next.map_err(|e| AgentError::Tool(e.to_string()))?
                         {
                             emit_trace(
                                 options.traces,
@@ -975,21 +1010,31 @@ impl AgentLoop {
                                 &format!("{:?}", injection.kind),
                                 None,
                             );
-                            sessions
-                                .append(id, "user", &injection.text)
-                                .map_err(|e| AgentError::Tool(e.to_string()))?;
-                            match injection.kind {
-                                InjectionKind::Stop => {
-                                    sessions
-                                        .set_status(id, SessionStatus::Stopped)
-                                        .map_err(|e| AgentError::Tool(e.to_string()))?;
-                                    return Ok(steps);
-                                }
-                                InjectionKind::Steer | InjectionKind::Queue => {
-                                    messages.push(ModelMessage::User(injection.text));
-                                }
+                            if injection.kind == InjectionKind::Stop {
+                                sessions
+                                    .set_status(id, SessionStatus::Stopped)
+                                    .map_err(|e| AgentError::Tool(e.to_string()))?;
+                                return Ok(steps);
                             }
+                            messages.push(ModelMessage::User(injection.text.clone()));
+                            if let Some(scope) =
+                                checkpoint.as_mut().filter(|scope| scope.card.is_none())
+                            {
+                                scope.message_index = injection.message_index;
+                            }
+                            notify(
+                                options.observer,
+                                crate::chat_model::ChatEvent::InjectionDelivered {
+                                    injection,
+                                    interrupted,
+                                },
+                            );
+                            first_task = None;
+                            turn_complete = false;
                         }
+                    }
+                    if turn_complete {
+                        return Ok(steps);
                     }
 
                     // Context pressure: when the estimated token count passes
@@ -1110,6 +1155,7 @@ impl AgentLoop {
                     }
 
                     let direct = first_task.is_some();
+                    started = true;
                     let response = if let Some(call) = first_task.take() {
                         ModelResponse::ToolCalls(vec![call])
                     } else {
@@ -1119,6 +1165,9 @@ impl AgentLoop {
                         });
                         if cancelled() {
                             return Ok(steps);
+                        }
+                        if interrupt().is_some() {
+                            continue;
                         }
                         result?
                     };
@@ -1163,7 +1212,7 @@ impl AgentLoop {
                                 serde_json::json!({"agent": agent_name, "session_id": session_id}),
                                 false,
                             );
-                            messages.push(ModelMessage::User(format!("final: {text}")));
+                            adapter.take_partial();
                             if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
                                 sessions
                                     .append(id, "assistant", &text)
@@ -1178,11 +1227,16 @@ impl AgentLoop {
                                 "completed",
                                 None,
                             );
-                            return Ok(steps);
+                            messages.push(ModelMessage::Assistant {
+                                text,
+                                tool_calls: Vec::new(),
+                            });
+                            turn_complete = true;
                         }
                         ModelResponse::ToolCalls(mut calls) => {
                             if calls.is_empty() {
-                                return Ok(steps);
+                                turn_complete = true;
+                                continue;
                             }
                             if calls.iter().any(|call| call.name == "task") {
                                 adapter.yield_provider();
@@ -1270,8 +1324,7 @@ impl AgentLoop {
                                 let track_paths = instructions.is_some();
                                 let task = &task;
                                 let cancelled = &cancelled;
-                                let child_tool_run =
-                                    tool_run.as_ref().filter(|_| options.subagent.is_some());
+                                let child_tool_run = tool_run.as_ref();
                                 let outcomes: Vec<_> = std::thread::scope(|scope| {
                                     let registry = &self.tools;
                                     let handles: Vec<_> = calls
@@ -1280,8 +1333,8 @@ impl AgentLoop {
                                             let egress = &egress;
                                             scope.spawn(move || {
                                                 let mut paths = Default::default();
-                                                let result = if cancelled() {
-                                                    Err(crate::tools::ToolError::Workspace("session stopped".into()))
+                                                let result = if let Some(reason) = interrupt() {
+                                                    Err(crate::tools::ToolError::Interrupted(reason))
                                                 } else if call.name == "task" || child_tool_run.is_some() {
                                                     if let Some(reason) = plugin_event(
                                                         options.plugins, "tool_call",
@@ -1343,6 +1396,13 @@ impl AgentLoop {
                                 for (call, (outcome, paths)) in calls.iter().zip(outcomes) {
                                     let result = match outcome {
                                         Ok(result) => result,
+                                        Err(error) if error == "interrupted by the operator" => {
+                                            ToolResult {
+                                                output: format!("error: {error}"),
+                                                log_handle: None,
+                                                revision: None,
+                                            }
+                                        }
                                         Err(error) if options.tool_errors_to_model => ToolResult {
                                             output: format!("error: {error}"),
                                             log_handle: None,
@@ -1419,6 +1479,29 @@ impl AgentLoop {
                                 if cancelled() {
                                     return Ok(steps);
                                 }
+                                if let Some(reason) = interrupt() {
+                                    let output = format!("error: {reason}");
+                                    notify(
+                                        options.observer,
+                                        crate::chat_model::ChatEvent::ToolResult {
+                                            id: call.id.clone(),
+                                            name: call.name.clone(),
+                                            output: output.clone(),
+                                        },
+                                    );
+                                    record_tool(
+                                        options.sessions,
+                                        session_id.as_deref(),
+                                        &call.name,
+                                        &call.arguments,
+                                        &output,
+                                    );
+                                    messages.push(ModelMessage::ToolResult {
+                                        id: call.id,
+                                        output,
+                                    });
+                                    continue;
+                                }
                                 let count = usage_tools.entry(call.name.clone()).or_default();
                                 if !allows(&call.name) {
                                     count.errors += 1;
@@ -1490,7 +1573,7 @@ impl AgentLoop {
                                             authorized_args,
                                             wait,
                                             ancestors,
-                                            cancelled,
+                                            || interrupt().is_some() || cancelled(),
                                             |request| {
                                                 emit_trace(
                                                     options.traces,
@@ -1527,6 +1610,7 @@ impl AgentLoop {
                                                 None,
                                             );
                                         }
+                                        Err(_) if interrupt().is_some() => {}
                                         Err(err) => {
                                             count.errors += 1;
                                             return Err(AgentError::Tool(err));
@@ -1622,6 +1706,11 @@ impl AgentLoop {
                                     }
                                 } else {
                                     let mut execute = || {
+                                        if let Some(reason) = interrupt() {
+                                            return Err(crate::tools::ToolError::Interrupted(
+                                                reason,
+                                            ));
+                                        }
                                         if call.name == "task" {
                                             return task(&call);
                                         }
@@ -1651,11 +1740,9 @@ impl AgentLoop {
                                             &call.id,
                                         )
                                     };
-                                    let outcome = if let Some(scope) =
-                                        options.checkpoint.filter(|_| {
-                                            self.tools
-                                                .may_write_workspace(&call.name, &call.arguments)
-                                        }) {
+                                    let outcome = if let Some(scope) = checkpoint.filter(|_| {
+                                        self.tools.may_write_workspace(&call.name, &call.arguments)
+                                    }) {
                                         scope.store.capture_tool(scope, &ctx.root, steps.len(), &call.name, execute)
                                             .unwrap_or_else(|error| Err(crate::tools::ToolError::Workspace(format!("Could not capture pre-tool checkpoint: {error}"))))
                                     } else {
@@ -1663,6 +1750,13 @@ impl AgentLoop {
                                     };
                                     let executed = match outcome {
                                         Ok(executed) => executed,
+                                        Err(crate::tools::ToolError::Interrupted(reason)) => {
+                                            ToolResult {
+                                                output: format!("error: {reason}"),
+                                                log_handle: None,
+                                                revision: None,
+                                            }
+                                        }
                                         Err(crate::tools::ToolError::InteractionPending(id)) => {
                                             if let Some(ledger) = options.effects {
                                                 let _ = ledger.complete(&key, &id);
@@ -1788,7 +1882,7 @@ impl AgentLoop {
                                 });
                             }
                             if direct {
-                                return Ok(steps);
+                                turn_complete = interrupt().is_none();
                             }
                             append_tool_images(&mut messages, &mut tool_image_positions, feedback);
                         }

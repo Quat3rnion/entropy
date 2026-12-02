@@ -2423,11 +2423,69 @@ impl Api {
                 let kind = match payload["kind"].as_str().unwrap_or("steer") {
                     "stop" => crate::sessions::InjectionKind::Stop,
                     "queue" => crate::sessions::InjectionKind::Queue,
-                    _ => crate::sessions::InjectionKind::Steer,
+                    "steer" => crate::sessions::InjectionKind::Steer,
+                    _ => return bad("kind must be steer, queue or stop"),
                 };
-                let text = payload["text"].as_str().unwrap_or("");
+                let text = payload["text"].as_str().unwrap_or("").trim();
+                if kind != crate::sessions::InjectionKind::Stop && text.is_empty() {
+                    return bad("a message is required");
+                }
                 match self.controller.sessions.inject(session_id, kind, text) {
+                    Ok(mut injection) if kind == crate::sessions::InjectionKind::Stop => {
+                        if let Err(err) = self.controller.sessions.stop_with_injection(
+                            session_id,
+                            None,
+                            Some(&injection),
+                        ) {
+                            return bad(&err.to_string());
+                        }
+                        injection.state = crate::sessions::InjectionState::Delivered;
+                        injection.delivered_at = Some(chrono::Utc::now());
+                        (201, serde_json::to_string(&injection).unwrap_or_default())
+                    }
                     Ok(injection) => (201, serde_json::to_string(&injection).unwrap_or_default()),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            (method @ ("PATCH" | "DELETE"), ["api", "sessions", session_id, "injections", id]) => {
+                let (mut text, mut before) = (None, None);
+                let payload;
+                if method == "PATCH" {
+                    payload = match serde_json::from_str::<Value>(body) {
+                        Ok(value) => value,
+                        Err(err) => return bad(&err.to_string()),
+                    };
+                    if let Some(value) = payload.get("text") {
+                        text = match value
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                        {
+                            Some(value) => Some(value),
+                            None => return bad("a message is required"),
+                        };
+                    }
+                    if let Some(value) = payload.get("before_id") {
+                        before = if value.is_null() {
+                            Some(None)
+                        } else if let Some(value) = value.as_str() {
+                            Some(Some(value))
+                        } else {
+                            return bad("before_id must be an injection ID or null");
+                        };
+                    }
+                    if text.is_none() && before.is_none() {
+                        return bad("text or before_id is required");
+                    }
+                }
+                match self.controller.sessions.update_queue(
+                    session_id,
+                    id,
+                    text,
+                    before,
+                    method == "DELETE",
+                ) {
+                    Ok(()) => ok(json!({"id":id})),
                     Err(err) => bad(&err.to_string()),
                 }
             }
@@ -3318,13 +3376,42 @@ impl Api {
         emit: &mut dyn FnMut(&str),
     ) -> Result<(), String> {
         let frame = |event: &str, data: &Value| format!("event: {event}\ndata: {data}\n\n");
+        let created = (|| -> Result<_, String> {
+            Ok(
+                if payload["session_id"].as_str().is_none() && payload["record_session"] == true {
+                    let project = payload["project_id"].as_str().unwrap_or("");
+                    self.controller
+                        .board
+                        .project(project)
+                        .map_err(|err| err.to_string())?;
+                    let agent = self.controller.agents.global()?;
+                    Some(
+                        self.controller
+                            .sessions
+                            .create(&agent.name, project, "Operator chat")
+                            .map_err(|err| err.to_string())?,
+                    )
+                } else {
+                    None
+                },
+            )
+        })();
+        let created = match created {
+            Ok(session) => session,
+            Err(error) => {
+                emit(&frame("error", &json!(error)));
+                return Err(error);
+            }
+        };
         let mut forward = |event: crate::chat_model::ChatEvent| {
             let (kind, data) = event.wire();
             emit(&frame(kind, &data));
         };
         let result = self.controller.chat_with(
             payload["project_id"].as_str().unwrap_or(""),
-            payload["session_id"].as_str(),
+            payload["session_id"]
+                .as_str()
+                .or_else(|| created.as_ref().map(|session| session.id.as_str())),
             payload["input"].as_str().unwrap_or(""),
             payload["provider_id"].as_str(),
             payload["route_key"].as_str(),
@@ -3332,7 +3419,10 @@ impl Api {
             Some(&mut forward),
         );
         match result {
-            Ok(response) => {
+            Ok(mut response) => {
+                if let Some(session) = created {
+                    response.session_id = Some(session.id);
+                }
                 emit(&frame("done", &json!(response)));
                 Ok(())
             }
@@ -3492,6 +3582,22 @@ impl Api {
         }
         let mut body = String::new();
         let _ = request.as_reader().read_to_string(&mut body);
+        if method == "GET" {
+            if let Some(card) = route
+                .strip_prefix("/api/cards/")
+                .and_then(|path| path.strip_suffix("/run-stream"))
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+            {
+                if let Err((status, text)) = self.authorize("GET", &route, token.as_deref()) {
+                    let _ = request.respond(json_response(status, text));
+                } else if let Some(stream) = self.controller.card_streams.active(card) {
+                    respond_sse(request, |emit| stream.watch(emit));
+                } else {
+                    let _ = request.respond(Response::empty(204));
+                }
+                return;
+            }
+        }
         if method == "POST" && route == "/api/chat/stream" {
             // Authorize exactly like any other route before streaming.
             if let Err((status, text)) = self.authorize("POST", &route, token.as_deref()) {
@@ -3511,40 +3617,12 @@ impl Api {
                     return;
                 }
             };
-            // tiny_http's chunked encoder buffers 8 KB before writing, which
-            // would hold every small delta. Write the response head and the
-            // chunk framing ourselves and flush after each event.
-            let mut writer = request.into_writer();
-            let head = "HTTP/1.1 200 OK\r\n\
-                        Content-Type: text/event-stream\r\n\
-                        Cache-Control: no-cache\r\n\
-                        X-Accel-Buffering: no\r\n\
-                        Transfer-Encoding: chunked\r\n\
-                        Connection: close\r\n\r\n";
-            if writer
-                .write_all(head.as_bytes())
-                .and_then(|_| writer.flush())
-                .is_err()
-            {
-                return;
-            }
-            let mut open = true;
-            let _ = self.stream_chat_with(&payload, &attachments, &mut |frame| {
-                if !open || frame.is_empty() {
-                    return;
-                }
-                let chunk = format!("{:x}\r\n{frame}\r\n", frame.len());
-                // A client that went away stops the writes, not the run: the
-                // answer is still recorded in the session.
-                open = writer
-                    .write_all(chunk.as_bytes())
-                    .and_then(|_| writer.flush())
-                    .is_ok();
+            respond_sse(request, |emit| {
+                // Losing the browser does not stop the agent.
+                let _ = self.stream_chat_with(&payload, &attachments, &mut |frame| {
+                    emit(frame);
+                });
             });
-            if open {
-                let _ = writer.write_all(b"0\r\n\r\n");
-                let _ = writer.flush();
-            }
             return;
         }
         // Browser screenshots are PNG files, served by id only after the
@@ -3775,6 +3853,37 @@ fn json_response(status: u16, text: String) -> Response<std::io::Cursor<Vec<u8>>
     Response::from_string(text)
         .with_status_code(StatusCode(status))
         .with_header(Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap())
+}
+
+fn respond_sse(request: tiny_http::Request, run: impl FnOnce(&mut dyn FnMut(&str) -> bool)) {
+    // The library chunk encoder buffers small frames. Flush each frame
+    // directly so an idle provider does not hold the last event.
+    let mut writer = request.into_writer();
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+        Cache-Control: no-cache\r\nX-Accel-Buffering: no\r\n\
+        Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    if writer
+        .write_all(head.as_bytes())
+        .and_then(|_| writer.flush())
+        .is_err()
+    {
+        return;
+    }
+    let mut open = true;
+    run(&mut |frame| {
+        if open && !frame.is_empty() {
+            let chunk = format!("{:x}\r\n{frame}\r\n", frame.len());
+            open = writer
+                .write_all(chunk.as_bytes())
+                .and_then(|_| writer.flush())
+                .is_ok();
+        }
+        open
+    });
+    if open {
+        let _ = writer.write_all(b"0\r\n\r\n");
+        let _ = writer.flush();
+    }
 }
 
 fn parse_compaction_method(value: &str) -> crate::compaction::Method {

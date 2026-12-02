@@ -6,6 +6,7 @@
   // are drawn under its header, so they stay visible and can be answered.
   import AnswerText from './AnswerText.svelte';
   import SubagentTranscript from './SubagentTranscript.svelte';
+  import RunGuidance from './RunGuidance.svelte';
   import {STATUS_LABEL, STATUS_TONE, usageText, asksIn} from '../lib/subagents.js';
   import {redactText, shortId} from '../lib/format.js';
   import {ui} from '../lib/store.svelte.js';
@@ -52,6 +53,7 @@
       {#if live}
         {#if part.prompt}<details class="disclosure flat inline sub-prompt"><summary>Task given</summary><div class="dbody"><p class="pre-wrap small">{redactText(part.prompt)}</p></div></details>{/if}
         {#each part.child?.parts ?? [] as p, i (i)}{@render renderPart?.(part.child, p, i)}{/each}
+        {#if running && part.sessionId}<RunGuidance session={part.sessionId} name={agent} revision={part.child?.parts?.filter(p => p.kind === 'guidance').length ?? 0} />{/if}
         {#if running && !(part.child?.parts?.length)}<p class="hint xs" role="status" data-sub-waiting><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span> Starting {agent}...</p>{/if}
         {#if part.child?.streamError}<p class="note bad slim" role="alert" data-sub-error>{part.child.streamError}</p>{/if}
       {:else if part.sessionId}

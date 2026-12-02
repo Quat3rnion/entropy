@@ -622,6 +622,16 @@ impl PluginStore {
         function: &str,
         arguments: &Value,
     ) -> Result<Value, PluginError> {
+        self.call_function_in_run(plugin_id, function, arguments, None)
+    }
+
+    pub(crate) fn call_function_in_run(
+        &self,
+        plugin_id: &str,
+        function: &str,
+        arguments: &Value,
+        cancellation: Option<&crate::subagents::Cancellation>,
+    ) -> Result<Value, PluginError> {
         let record = self
             .get(plugin_id)?
             .ok_or_else(|| PluginError::NotFound(plugin_id.to_string()))?;
@@ -646,7 +656,7 @@ impl PluginStore {
         let sdk = lua
             .create_table()
             .map_err(|e| PluginError::Runtime(e.to_string()))?;
-        self.build_sdk(&lua, &sdk, &record, &capabilities, arguments)?;
+        self.build_sdk(&lua, &sdk, &record, &capabilities, arguments, cancellation)?;
         lua.globals()
             .set("entropy", sdk)
             .map_err(|e| PluginError::Runtime(e.to_string()))?;
@@ -695,6 +705,7 @@ impl PluginStore {
         record: &PluginRecord,
         capabilities: &[String],
         arguments: &Value,
+        cancellation: Option<&crate::subagents::Cancellation>,
     ) -> Result<
         (
             Rc<RefCell<Vec<(String, RegistryKey, bool)>>>,
@@ -720,6 +731,7 @@ impl PluginStore {
             &registrations,
             &logs,
             &staged,
+            cancellation,
         )?;
         let args_value = lua
             .to_value(arguments)
@@ -808,6 +820,7 @@ impl PluginStore {
         registrations: &Rc<RefCell<Vec<PluginRegistration>>>,
         logs: &Rc<RefCell<Vec<String>>>,
         staged: &Rc<RefCell<Vec<(String, Option<Value>)>>>,
+        cancellation: Option<&crate::subagents::Cancellation>,
     ) -> Result<(), PluginError> {
         let make_registrar = |control: bool| {
             let sink = handlers.clone();
@@ -889,8 +902,9 @@ impl PluginStore {
         // http:fetch capability: a bounded host-side HTTP GET the plugin can
         // request. The response body is capped and returned as text.
         if capabilities.iter().any(|cap| cap == "http:fetch") {
+            let cancel = cancellation.cloned();
             let fetch = lua
-                .create_function(|lua, args: LuaValue| {
+                .create_function(move |lua, args: LuaValue| {
                     let table: mlua::Table = match args {
                         LuaValue::Table(table) => table,
                         _ => return Ok(LuaValue::Nil),
@@ -920,22 +934,28 @@ impl PluginStore {
                         .get::<Option<u64>>("timeout")?
                         .unwrap_or(15)
                         .clamp(1, 30);
-                    let client = reqwest::blocking::Client::builder()
-                        .timeout(std::time::Duration::from_secs(timeout_secs))
-                        .build()
+                    let (status, body) =
+                        crate::subagents::Cancellation::block_on(cancel.as_ref(), async {
+                            let client = reqwest::Client::builder()
+                                .timeout(std::time::Duration::from_secs(timeout_secs))
+                                .build()
+                                .map_err(|err| err.to_string())?;
+                            let mut request = client.get(&url);
+                            for (name, value) in &header_pairs {
+                                request = request.header(name.as_str(), value.as_str());
+                            }
+                            let response = request.send().await.map_err(|err| err.to_string())?;
+                            let status = response.status().as_u16();
+                            let body = response
+                                .text()
+                                .await
+                                .map_err(|err| err.to_string())?
+                                .chars()
+                                .take(256 * 1024)
+                                .collect::<String>();
+                            Ok((status, body))
+                        })
                         .map_err(mlua::Error::external)?;
-                    let mut request = client.get(&url);
-                    for (name, value) in &header_pairs {
-                        request = request.header(name.as_str(), value.as_str());
-                    }
-                    let response = request.send().map_err(mlua::Error::external)?;
-                    let status = response.status().as_u16();
-                    let body = response
-                        .text()
-                        .map_err(mlua::Error::external)?
-                        .chars()
-                        .take(256 * 1024)
-                        .collect::<String>();
                     let result = lua.create_table()?;
                     result.set("status", status)?;
                     result.set("body", body)?;
@@ -1039,7 +1059,7 @@ impl PluginStore {
             .create_table()
             .map_err(|e| PluginError::Runtime(e.to_string()))?;
         let (handlers, registrations, logs, staged, plugin_id, scope) =
-            self.build_sdk(&lua, &sdk, record, capabilities, &json!({}))?;
+            self.build_sdk(&lua, &sdk, record, capabilities, &json!({}), None)?;
 
         lua.globals()
             .set("entropy", sdk)

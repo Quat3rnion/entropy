@@ -19,6 +19,7 @@
   import ContractPanel from './ContractPanel.svelte';
   import CardSchedule from './CardSchedule.svelte';
   import CardAutoRun from './CardAutoRun.svelte';
+  import CardLiveRun from './CardLiveRun.svelte';
   import CardTranscript from './CardTranscript.svelte';
   import CardInteractions from './CardInteractions.svelte';
   import TransferredFiles from './TransferredFiles.svelte';
@@ -54,6 +55,8 @@
 
   // Lazy data for the Knowledge and Overview tabs.
   let artifacts = $state(null), artifactErr = $state(''), runs = $state({});
+  let launching = $state('');
+  function markLaunching(id, active) { if (active) launching = id; else if (launching === id) launching = ''; }
   $effect(() => {
     if (ui.tab !== 'knowledge' || !ui.selected || !ui.project) return;
     const id = ui.selected; artifacts = null; artifactErr = '';
@@ -93,7 +96,7 @@
         <ForgeWaitBadge wait={card.waiting_on_forge} reason={card.forge_block_reason} explain />
         {#if card.publish && ui.tab !== 'publish'}<button class="btn small" onclick={() => (ui.tab = 'publish')}>{publicationLabel(card.publish)}</button>{/if}
         <CardInteractions {card} />
-        {#if !NO_AUTORUN.has(card.status)}<CardAutoRun {card} />{/if}
+        {#if !NO_AUTORUN.has(card.status)}<CardAutoRun {card} onrunning={markLaunching} />{/if}
       {:else}<h2 id="insp-title">{d ? 'Card unavailable' : 'Loading card...'}</h2>{/if}
       {#if d?.errors?.length}<p class="note bad" role="alert">{d.errors.join(' | ')}</p>{/if}
       </div>
@@ -127,6 +130,7 @@
               {/each}
             </ul>
           {/if}
+          {#if launching === card.id || card.status === 'running'}{#key card.id}<CardLiveRun {card} />{/key}{/if}
           <CardTranscript {card} />
           <CardSchedule {card} />
           <h3>Action log (this tab)</h3>

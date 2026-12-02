@@ -98,6 +98,18 @@ impl Destinations {
         client.build().map_err(|err| err.to_string())
     }
 
+    pub fn async_client(&self, url: &Url, timeout: Duration) -> Result<reqwest::Client, String> {
+        let addresses = self.resolve(url)?;
+        let mut client = reqwest::Client::builder()
+            .timeout(timeout)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(Host::Domain(host)) = url.host() {
+            client = client.resolve_to_addrs(host, &addresses);
+        }
+        client.build().map_err(|err| err.to_string())
+    }
+
     fn resolve(&self, url: &Url) -> Result<Vec<SocketAddr>, String> {
         let port = url.port_or_known_default().expect("web URL port");
         let host = url.host().expect("web URL host");

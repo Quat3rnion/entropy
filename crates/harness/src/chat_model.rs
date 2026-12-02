@@ -74,6 +74,15 @@ pub enum ChatEvent {
     Thinking(String),
     /// Answer text.
     Delta(String),
+    SessionStarted {
+        session_id: String,
+        message_index: Option<i64>,
+    },
+    SessionEnded,
+    InjectionDelivered {
+        injection: crate::sessions::Injection,
+        interrupted: bool,
+    },
     ModelSwitched {
         from: String,
         to: String,
@@ -141,6 +150,21 @@ impl ChatEvent {
         match self {
             Self::Thinking(text) => ("thinking", json!(text)),
             Self::Delta(text) => ("delta", json!(text)),
+            Self::SessionStarted {
+                session_id,
+                message_index,
+            } => (
+                "session_started",
+                json!({"session_id":session_id,"message_index":message_index}),
+            ),
+            Self::SessionEnded => ("session_ended", Value::Null),
+            Self::InjectionDelivered {
+                injection,
+                interrupted,
+            } => (
+                "injection_delivered",
+                json!({"injection":injection,"interrupted":interrupted}),
+            ),
             Self::ModelSwitched { from, to, reason } => (
                 "model_switched",
                 json!({"from":from,"to":to,"reason":reason}),

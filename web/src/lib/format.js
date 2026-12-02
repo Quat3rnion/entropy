@@ -284,8 +284,9 @@ export function toggleIn(list, id) {
 }
 
 export function splitInjections(list) {
-  const rows = [...(list ?? [])].sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
-  return {pending: rows.filter(r => r.state === 'pending'), settled: rows.filter(r => r.state !== 'pending').reverse()};
+  const rows = list ?? [];
+  return {pending: rows.filter(r => r.state === 'pending'),
+    settled: rows.filter(r => r.state !== 'pending').sort((a, b) => String(b.delivered_at || b.created_at).localeCompare(String(a.delivered_at || a.created_at)))};
 }
 
 // ---- Active jobs for the strip. Only real controller state. ----

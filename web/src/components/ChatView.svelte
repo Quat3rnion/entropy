@@ -31,7 +31,8 @@
   import {chatContextPath, fromEvent, normalize, pickerTarget, pickerText, windowText} from '../lib/context.js';
   import {isBusy} from '../lib/concurrency.js';
   import {chatSkillRecords, skillCatalog, actionInfo, actionStatus, visibleActions, toolNames} from '../lib/orchestrator.js';
-  import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, thinkLabel, argsJson, atBottom, approvalPath} from '../lib/chatstream.js';
+  import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, splitTurn, thinkLabel, argsJson, atBottom, approvalPath} from '../lib/chatstream.js';
+  import {deliveredRole} from '../lib/steering.js';
   import ApprovalChoices from './ApprovalChoices.svelte';
   import {chatHistory, toolSummary, summaryText} from '../lib/toolfmt.js';
   import AttachmentList from './AttachmentList.svelte';
@@ -41,6 +42,7 @@
   import MessageRow from './MessageRow.svelte';
   import MessageCall from './MessageCall.svelte';
   import ChildCardBlock from './ChildCardBlock.svelte';
+  import GuidanceLine from './GuidanceLine.svelte';
   import {messagesPath, readsById, isMessagingLine} from '../lib/messages.js';
   import {allParts, asksIn, agentCompletions} from '../lib/subagents.js';
 
@@ -51,9 +53,11 @@
   // Streaming (M7.26): the turn being streamed, its AbortController, whether the list follows the stream, operator choices per thinking block and per approval.
   let streaming = $state(false), follow = $state(true), thinkOpen = $state({}), decisions = $state({}), rev = $state(0);
   let abortCtl = null;
-  // M773: Stop with a recorded session asks the controller to stop the run (POST /sessions/:id/stop) and keeps reading, so the subagents' finished
+  // Stop with a recorded session asks the controller to stop the run and keeps reading, so the subagents' finished
   // events arrive. stopping is true from the request until the stream ends; stopErr keeps a refusal.
-  let stopping = $state(false), stopErr = $state(''), stopTimer = 0, streamSid = '';
+  let stopping = $state(false), stopErr = $state(''), stopTimer = 0, streamSid = $state(''), streamKey = $state('');
+  let injectErr = $state(''), queueRevision = $state(0);
+  const guidanceSession = $derived(streamKey === key ? streamSid : '');
   let snapshots = $state([]), restore = $state(null), rewindNote = $state(''), rewindError = $state(''), checkpointError = $state('');
   const canRestore = $derived(!need('POST', '/checkpoints/id/restore'));
   const checkpoints = $derived(turnCheckpoints(snapshots));
@@ -72,6 +76,7 @@
   const eff = $derived(sid || bound);
   // A subagent's own session is read-only for chat: the controller refuses POST /api/chat for it.
   const parentOf = $derived(sel?.parent_id || '');
+  const cardRun = $derived(sel?.card_id || '');
   // @agent completion: GET /api/agents?project=ID lists the effective definitions of this project; the global list is the fallback.
   let projAgents = $state(null);
   const agentSugg = $derived(agentCompletions(projAgents?.agents ?? ui.agents, projAgents?.global ?? ui.agentsGlobal, ui.project));
@@ -182,9 +187,9 @@
     if (input.trim() === '/undo' || input.trim() === '/redo') return rewind(input.trim().slice(1));
     // The records come from the composer's state; a plain copy, because the turn is stored with structuredClone.
     const ids = Array.isArray(att?.ids) ? [...att.ids] : [], recs = ids.length ? $state.snapshot(att.records ?? []) : [];
-    if ((!input && !ids.length) || sending || streaming || !ui.project || parentOf) return false;
+    if ((!input && !ids.length) || sending || streaming || !ui.project || parentOf || cardRun) return false;
     sending = true; follow = true; const k = key, at = new Date().toISOString(), id = at + (ui.chat[k]?.length ?? 0);
-    const body = {project_id: ui.project, ...(eff ? {session_id: eff} : {}), ...chatModelFields(modelSel, modelOpts), input, ...(ids.length ? {attachment_ids: ids} : {})};
+    const body = {project_id: ui.project, ...(eff ? {session_id: eff} : !input.trimStart().startsWith('/') ? {record_session: true} : {}), ...chatModelFields(modelSel, modelOpts), input, ...(ids.length ? {attachment_ids: ids} : {})};
     if (ids.length) rememberRecords(recs);
     const withAtt = turn => (ids.length ? Object.assign(turn, {attachments: recs}) : turn);
     const ctl = new AbortController(); let res = null;
@@ -200,7 +205,7 @@
       const detail = await res.json().catch(() => ({})); refusal(k, at, input, `/chat/stream: ${detail.error || res.statusText || 'request failed'} (${res.status})`, recs);
       sending = false; await scroll(); return false;
     }
-    const turn = withAtt(streamTurn(input, at, id)); store(k, turn); abortCtl = ctl; streaming = true; sending = false; streamSid = eff; stopErr = '';
+    const turn = withAtt(streamTurn(input, at, id)); store(k, turn); abortCtl = ctl; streaming = true; sending = false; streamSid = eff; streamKey = k; stopErr = ''; injectErr = '';
     streamTurnRef = turn; read(res, turn, k, ctl);
     return true;
   }
@@ -209,11 +214,22 @@
     const flush = () => { frame = 0; store(k, turn); };
     const later = () => { if (!frame) frame = requestAnimationFrame(flush); };
     const parser = sseParser((name, data) => {
+      if (name === 'injection_delivered' && data?.injection?.id) {
+        if (frame) cancelAnimationFrame(frame);
+        splitTurn(turn, data.interrupted, now()); flush();
+        const row = data.injection;
+        turn = Object.assign(streamTurn(row.text, row.delivered_at, row.id), {inputRole: deliveredRole(row), delivered: true, stopVia: turn.stopVia, messageIndex: row.message_index});
+        streamTurnRef = turn; queueRevision++; later();
+        return;
+      }
       if (name === 'done' && turn.stopVia === 'controller') turn.stopped = true;
+      if (name === 'session_started' && Number.isInteger(data?.message_index)) turn.messageIndex = data.message_index;
+      if (name === 'done' && turn.delivered && Number.isInteger(turn.messageIndex)) data = {...data, message_index: turn.messageIndex};
       applyEvent(turn, name, data, now()); later();
       // M773: the controller recorded a parent session for a sessionless chat; adopt it once, and say so on this turn.
       // The done frame may carry session_id when the controller recorded the root session lazily.
-      const made = name === 'subagent_started' ? turn.parentSession : name === 'done' && typeof data?.session_id === 'string' ? data.session_id : '';
+      const made = name === 'subagent_started' ? turn.parentSession :
+        (name === 'session_started' || name === 'done') && typeof data?.session_id === 'string' ? data.session_id : '';
       if (made && !streamSid && !k.split('|')[1]) {
         streamSid = made; turn.recordingStarted = true; ui.chatBound = {...(ui.chatBound ?? {}), [k.split('|')[0]]: made};
       }
@@ -235,16 +251,25 @@
     }
   }
   // Without a recorded session there is nothing the controller can stop by id: the page stops listening (the fetch is aborted).
-  // With one, POST /sessions/:id/stop stops the run and its subagents, and the stream is read to its end. If that request fails, or the stream
+  // With one, a Stop injection stops the run and its subagents, and the stream is read to its end. If that request fails, or the stream
   // does not end within 20 seconds, the page stops listening as before.
   let streamTurnRef = null;
+  async function inject(kind, text) {
+    const id = guidanceSession;
+    if (!id || stopping) return false;
+    injectErr = '';
+    const ok = await submit(() => post(`/sessions/${enc(id)}/inject`, {kind, text}),
+      kind === 'steer' ? 'Steer requested.' : 'Message queued.', id, {concurrent: true});
+    if (id === guidanceSession) { if (ok) queueRevision++; else injectErr = ui.failure; }
+    return ok;
+  }
   async function stop() {
     const s = streamSid, ctl = abortCtl;
     if (!s || !ctl) { ctl?.abort(); return; }
     if (stopping) return;
     stopping = true; stopErr = '';
     const t = streamTurnRef; if (t) t.stopVia = 'controller';
-    try { await post(`/sessions/${enc(s)}/stop`, {project_id: ui.project}); stopTimer = setTimeout(() => { if (abortCtl === ctl) ctl.abort(); }, 20000); }
+    try { await post(`/sessions/${enc(s)}/inject`, {kind: 'stop'}); stopTimer = setTimeout(() => { if (abortCtl === ctl) ctl.abort(); }, 20000); }
     catch (e) { stopErr = `The controller did not stop the run: ${e.message}. This page stopped listening instead.`; if (t) t.stopVia = ''; ctl.abort(); }
   }
   // M7.31: a Button in an openui-lang block of an answer sends its message as the operator's next chat message.
@@ -327,6 +352,8 @@
     </div>
   {:else if p.kind === 'text'}
     <div class="m-text" data-answer><AnswerText text={p.text} label="assistant message" copy onaction={blockAction} disabled={t.streaming} /></div>
+  {:else if p.kind === 'guidance'}
+    <GuidanceLine {p} />
   {:else if p.kind === 'message'}
     <MessageRow msg={p} readBy={chatReads?.get(p.id)} />
   {:else if p.kind === 'tool' && isMessagingLine(p)}
@@ -381,7 +408,7 @@
         <div class="c-sess"><Combo label="Record in session" bind:value={sid} options={sessionChoices} clearable loading={sessions === null && !sessErr} error={sessErr}
           empty="This project has no sessions. Start a recorded session, or chat without recording." placeholder="Search sessions" onchange={() => (sessOpen = false)} /></div>
         <div class="cluster"><button type="button" class="btn small" disabled={starting} onclick={async () => { await startSession(); sessOpen = false; }}>Start recorded session</button>
-          <InfoNote topic="recorded sessions">A recorded session keeps the transcript on the controller and allows file uploads. Without one, messages are kept only in this browser tab.</InfoNote></div>
+          <InfoNote topic="recorded sessions">A recorded session keeps the transcript on the controller and allows file uploads. A model run starts one if you have not selected a session.</InfoNote></div>
       </ChatPop>
       {#if runState || eff}<span class="badge" data-tone={runState ? runState.tone : sel && liveSession(sel) ? 'ok' : 'info'} data-context="session" data-run-state={runState?.k}><span class="shape" aria-hidden="true"></span>{runState ? runState.label : sid ? `session ${sel?.status ?? 'selected'}` : 'recorded'}</span>{/if}
       <span class="c-modes"><ChatDensityToggle /><ZenToggle /></span>
@@ -396,7 +423,7 @@
       {#if sid && histErr}<li class="chat-note"><p class="note bad" role="alert">The transcript could not be read: {histErr}</p></li>{/if}
       {#if sid && history === null && !histErr}<li class="chat-note"><p class="hint">Loading the transcript...</p></li>{/if}
       {#if sid && history && !history.length && !turns.length}<li class="chat-note"><p class="hint">The transcript is empty.</p></li>{/if}
-      {#if !sid && !turns.length}<li class="chat-note chat-empty"><p class="hint">No messages yet. Type a message, or start with <code>/help</code>. Without a recorded session, messages are kept only in this browser tab.</p>
+      {#if !sid && !turns.length}<li class="chat-note chat-empty"><p class="hint">No messages yet. Type a message, or start with <code>/help</code>. A model run starts a recorded session so you can guide it.</p>
         <Readiness variant="inline" compact why="Chat answers with a model. Until a usable provider is added, plain messages get an error; slash commands still work." /></li>{/if}
       {#each histRows as m, i (i)}
         <li class="turn hist" data-reverted={m.reverted || undefined}>
@@ -406,17 +433,17 @@
           <div class="msg" data-role={m.role} data-source="transcript">
             {#if dense}<LineHead role={m.role} at={m.at} zen={ui.zen} extra={m.echo ? 'echo: the controller repeated the message, no model reply was generated' : ''} />{:else}
             <div class="m-head"><span class="m-role" title={ui.zen && m.at ? clock(m.at) : undefined}>{m.role}</span>{#if m.at}{#if ui.zen}<time class="sr" datetime={m.at}>{clock(m.at)}</time>{:else}<time class="faint xs" datetime={m.at} title={clock(m.at)}>{relTime(m.at, ui.now)}</time>{/if}{/if}{#if m.echo}<span class="badge plain" data-echo title="The controller repeated the message: no model reply was generated">echo</span>{/if}</div>{/if}
-            <div class="m-body">{#if ui.zen && m.tools.length}<ZenWork stats={callStats(m.tools)} images={callImages(m.tools)}>{#each m.tools as c, k (k)}{@render histCall(c)}{/each}</ZenWork>{:else}{#each m.tools as c, k (k)}{@render histCall(c)}{/each}{/if}{#if m.role === 'user'}{#if m.text}<p class="pre-wrap">{redactText(m.text)}</p>{/if}{#if m.attachments?.length}<AttachmentList ids={m.attachments} />{/if}{:else if m.ref}{#if m.reverted}<p class="hint">Interaction from a reverted turn.</p>{:else}<InteractionCard id={m.ref.id} />{/if}{:else if m.role === 'assistant'}<AnswerText text={m.text} label="assistant message" onaction={blockAction} disabled={m.reverted} />{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>
+            <div class="m-body">{#if m.interrupted}<span class="badge" data-tone="warn">interrupted</span>{/if}{#if m.delivered}<span class="badge plain" data-delivered>delivered</span>{/if}{#if ui.zen && m.tools.length}<ZenWork stats={callStats(m.tools)} images={callImages(m.tools)}>{#each m.tools as c, k (k)}{@render histCall(c)}{/each}</ZenWork>{:else}{#each m.tools as c, k (k)}{@render histCall(c)}{/each}{/if}{#if ['user', 'steer', 'queued'].includes(m.role)}{#if m.text}<p class="pre-wrap">{redactText(m.text)}</p>{/if}{#if m.attachments?.length}<AttachmentList ids={m.attachments} />{/if}{:else if m.ref}{#if m.reverted}<p class="hint">Interaction from a reverted turn.</p>{:else}<InteractionCard id={m.ref.id} />{/if}{:else if m.role === 'assistant'}<AnswerText text={m.text} label="assistant message" onaction={blockAction} disabled={m.reverted} />{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>
           </div>
           {#if (m.role === 'assistant' || m.role === 'tool') && !m.reverted}{@render restoreButton(m.turn)}{/if}
         </li>
       {/each}
       {#each turns as t, ti (t.id)}
         <li class="turn" id="turn-{uid}-{t.id}" tabindex="-1" aria-label="Turn {ti + 1}">
-          <div class="msg" data-role="user" data-source="turn">
-            {#if dense}<LineHead role="user" at={t.at} zen={ui.zen} extra="turn {ti + 1}" />{:else}
-            <div class="m-head"><span class="m-role" title={ui.zen ? `${clock(t.at)} · turn ${ti + 1}` : undefined}>user</span>{#if ui.zen}<time class="sr" datetime={t.at}>{clock(t.at)}</time>{:else}<time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time><span class="faint xs mono">#{ti + 1}</span>{/if}</div>{/if}
-            <div class="m-body">{#if t.input}<p class="pre-wrap">{redactText(t.input)}</p>{/if}{#if t.attachments?.length}<AttachmentList records={t.attachments} />{/if}</div>
+          <div class="msg" data-role={t.inputRole || 'user'} data-source="turn">
+            {#if dense}<LineHead role={t.inputRole || 'user'} at={t.at} zen={ui.zen} extra="turn {ti + 1}" />{:else}
+            <div class="m-head"><span class="m-role" title={ui.zen ? `${clock(t.at)} · turn ${ti + 1}` : undefined}>{t.inputRole || 'user'}</span>{#if ui.zen}<time class="sr" datetime={t.at}>{clock(t.at)}</time>{:else}<time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time><span class="faint xs mono">#{ti + 1}</span>{/if}</div>{/if}
+            <div class="m-body">{#if t.delivered}<span class="badge plain" data-delivered>delivered</span>{/if}{#if t.input}<p class="pre-wrap">{redactText(t.input)}</p>{/if}{#if t.attachments?.length}<AttachmentList records={t.attachments} />{/if}</div>
           </div>
           {#if t.error}
             <div class="msg" data-role="system" data-source="turn">
@@ -445,7 +472,7 @@
                     <button class="btn small" onclick={() => goTo('settings:providers')}>Open Control Center, Providers</button></div>
                   {#if t.text.trim() && t.text.trim() !== t.modelError.trim()}<details class="disclosure"><summary>Text the controller sent with the error</summary><div class="dbody"><pre aria-label="Controller text">{redactText(t.text)}</pre></div></details>{/if}</div>
               </div>
-            {:else if t.parts?.length || t.streaming || t.stopped || t.streamError || t.text.trim()}
+            {:else if t.parts?.length || t.streaming || t.stopped || t.interrupted || t.streamError || t.text.trim()}
               {@const mi = modelInfo(t)}
               <div class="msg" data-role="assistant" data-source="turn" data-streaming={t.streaming ? 'true' : undefined} data-stopped={t.stopped ? 'true' : undefined} aria-busy={t.streaming}>
                 {#if dense}<LineHead role="assistant" at={t.at} zen={ui.zen} extra={mi.state === 'echo' ? 'echo' : mi.text} />{:else}
@@ -474,6 +501,7 @@
                     {:else}<p class="note bad" role="alert" data-chat-model-error><b>No model answered.</b> {redactText(t.modelError)}</p>{/if}
                   {/if}
                   {#if t.streamError}<p class="note bad" role="alert" data-stream-error>{t.streamError}</p>{/if}
+                  {#if t.interrupted}<p class="hint xs" data-interrupted>Interrupted by the operator.</p>{/if}
                   {#if t.stopped && t.stopVia === 'controller'}<p class="hint xs" data-stopped-note data-stop-via="controller">Stopped by you. The controller stopped the run and its subagents; what arrived is kept.</p>
                   {:else if t.stopped}<p class="hint xs" data-stopped-note>Stopped by you. What arrived is kept{t.done ? '' : '; the controller may still finish the run, but this page no longer listens'}.</p>{/if}
                   {#if dense && (t.streaming || (t.stopped && !t.done) || mi.state === 'echo' || t.commands?.length || t.skills?.length)}<div class="cl-tags" data-line-tags>
@@ -539,7 +567,8 @@
     {#if parentOf}<div class="note info slim cluster c-child" role="status" data-child-session>Subagent session: read-only. Continue in the parent chat.
       <button type="button" class="btn small" data-open-parent onclick={() => (sid = parentOf)}>Open the parent chat</button></div>{/if}
     {#if stopErr}<p class="note bad slim" role="alert" data-stop-error>{stopErr}</p>{/if}
-    <ChatComposer bind:text sid={eff} agents={agentSugg} {stopping} locked={parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : ''} project={ui.project} {commands} {skills} {tools} sending={sending || streaming} {streaming} onstop={stop} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={loadCommands}
+    {#if injectErr}<p class="note bad slim" role="alert">{injectErr}</p>{/if}
+    <ChatComposer bind:text sid={eff} agents={agentSugg} {stopping} locked={parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : cardRun ? 'Guide this run from the card inspector.' : ''} project={ui.project} {commands} {skills} {tools} sending={sending || (streaming && streamKey !== key)} streaming={streaming && streamKey === key} onstop={stop} oninject={inject} {guidanceSession} {queueRevision} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={loadCommands}
       onstart={startSession} {cmdErr} {cmdLoading} {skillErr} {toolErr} {catalogLine} {picker} {meter} />
   </section>
 </div>

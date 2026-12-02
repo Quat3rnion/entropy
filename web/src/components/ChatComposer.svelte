@@ -16,11 +16,14 @@
   import {humanSize, relTime, outputSpeed, cardOptions, filterOptions, redactText, shortId} from '../lib/format.js';
   import {tokenAt, suggest, applySuggestion, commandWithArguments, commandHint} from '../lib/orchestrator.js';
   import {activeSkills, dropSkill} from '../lib/context.js';
-  import {MAX_LABEL, fileProblem, officeKind, imageFileName, isImage, tokenFor, chipsInText, removeToken, insertToken, serializeInput, isSendKey, pickerStep, pickerAccept, pushHistory, historyKey, recall, joinAbs, isAbs, cardRef} from '../lib/attachments.js';
+  import {MAX_LABEL, fileProblem, officeKind, imageFileName, isImage, tokenFor, chipsInText, removeToken, insertToken, serializeInput, pickerStep, pickerAccept, pushHistory, historyKey, recall, joinAbs, isAbs, cardRef} from '../lib/attachments.js';
+  import {composerAction} from '../lib/steering.js';
+  import PendingQueue from './PendingQueue.svelte';
 
   let {text = $bindable(''), sid = '', project = '', commands = null, skills = null, tools = null, sending = false, usage = null, usageErr = '', usageScope = 'all',
     onsend, onslash, onstart, cmdErr = '', cmdLoading = false, skillErr = '', toolErr = '', catalogLine = '', streaming = false, onstop, picker, meter,
-    agents = [], stopping = false, locked = ''} = $props();
+    agents = [], stopping = false, locked = '', guidanceSession = '', queueRevision = 0, oninject} = $props();
+  let injecting = $state(false);
 
   let caret = $state(0), dismissed = $state(false), active = $state(0), area = $state(), fileInput = $state();
   let chips = $state([]), undo = $state(null), records = $state(null), recErr = $state(''), uploading = $state([]), uploadErr = $state(''), dragOver = $state(false);
@@ -30,7 +33,7 @@
   const uid = Math.random().toString(36).slice(2, 7);
 
   const invokedCommand = $derived(commandWithArguments(text, commands));
-  const token = $derived(dismissed || ['project', 'global'].includes(invokedCommand?.source) ? null : tokenAt(text, caret));
+  const token = $derived(streaming || dismissed || ['project', 'global'].includes(invokedCommand?.source) ? null : tokenAt(text, caret));
   const items = $derived(suggest(token, commands ?? [], skills ?? [], token?.kind === 'command' && !token.query ? Infinity : 8, tools ?? [], agents ?? []));
   const open = $derived(items.length > 0);
   const slashDraft = $derived(text.trimStart().startsWith('/'));
@@ -91,11 +94,26 @@
     }
     const h = historyKey(e, area, hist);
     if (h) { const r = recall(ui.chatHistory, hist, h, text); if (r.text !== text || r.state !== hist) { e.preventDefault(); hist = r.state; put(r.text, r.text.length); } return; }
-    if (isSendKey(e)) { e.preventDefault(); send(); }
+    const action = composerAction(e, streaming);
+    if (action) { e.preventDefault(); send(action); }
   }
 
-  async function send() {
-    if (sending || !text.trim() || !project || opNeed || locked) return;
+  async function send(action = (streaming ? 'queue' : 'send')) {
+    if (sending || injecting || !text.trim() || !project || opNeed || locked) return;
+    const message = text;
+    if (action !== 'send') {
+      if (!guidanceSession || stopping) return;
+      if (live.length) { uploadErr = 'Steer and Queue take text only. Remove the attachments or wait to send.'; return; }
+      injecting = true; uploadErr = '';
+      try {
+        if (await oninject?.(action, message.trim())) {
+          ui.chatHistory = pushHistory(ui.chatHistory, message); hist = {index: null, draft: ''};
+          if (text === message) { text = ''; caret = 0; }
+        }
+      } finally { injecting = false; }
+      await tick(); area?.focus();
+      return;
+    }
     const r = serializeInput(text, chips, records ?? []);
     if (r.missing.length) { uploadErr = `${r.missing.map(c => c.name).join(', ')} is not in the controller's attachment list any more, so it was not sent. Remove it from the message or attach it again.`; return; }
     uploadErr = '';
@@ -201,7 +219,7 @@
   {/if}
   {#if uploading.length}<p class="hint xs" role="status" data-uploading>Uploading {uploading.map(u => u.name).join(', ')}...</p>{/if}
 
-  <!-- M7.27: one bordered surface: the text, then a toolbar inside it. Left: model and route picker, attach, active skill chips. Right: context meter, Send or Stop. -->
+  {#if streaming && guidanceSession}<PendingQueue session={guidanceSession} revision={queueRevision} />{/if}
   <div class="composer-box" data-composer-surface>
     {#if open}
       <ul class="suggest" id="sug-{uid}" role="listbox" aria-label={token?.kind === 'command' ? 'Slash commands' : token?.kind === 'tool' ? (items.some(x => x.kind === 'agent') ? 'Agents and tools' : 'Tools') : 'Skills'}>
@@ -261,9 +279,12 @@
       </div>
       <div class="c-bar-r">
         {@render meter?.()}
-        <span class="c-keys"><InfoNote topic="the composer" data-limit>Enter sends. Shift+Enter adds a line. Up and Down recall earlier messages. Files up to {MAX_LABEL}. Attached file content may be sent to the providers you configured. Drop files here, paste an image, or use +.{#if catalogLine}{' '}<span data-catalog>{catalogLine}</span> Only a trusted, enabled skill that a message names with <code>$name</code> adds its instructions to the model request (up to 6000 characters).{/if}</InfoNote></span>
-        <!-- While an answer streams, Stop replaces Send (M7.26). Focus stays in the text area, so the next message can be written meanwhile. -->
-        {#if streaming}<button type="button" class="btn small danger" data-stop disabled={stopping} aria-busy={stopping} onclick={() => { onstop?.(); area?.focus(); }}>{stopping ? 'Stopping...' : 'Stop'}</button>
+        <span class="c-keys"><InfoNote topic="the composer" data-limit>Enter sends, or queues while the agent runs. Ctrl+Enter or Cmd+Enter interrupts the run with your message. Shift+Enter adds a line. Up and Down recall earlier messages. Files up to {MAX_LABEL}. Attached file content may be sent to the providers you configured. Drop files here, paste an image, or use +.{#if catalogLine}{' '}<span data-catalog>{catalogLine}</span> Only a trusted, enabled skill that a message names with <code>$name</code> adds its instructions to the model request (up to 6000 characters).{/if}</InfoNote></span>
+        {#if streaming}
+          <button type="button" class="btn small" data-steer disabled={injecting || stopping || !!opNeed || !guidanceSession || !text.trim()} onclick={() => send('steer')}>Steer</button>
+          <button type="button" class="btn small" data-queue disabled={injecting || stopping || !!opNeed || !guidanceSession || !text.trim()} onclick={() => send('queue')}>Queue</button>
+          <button type="button" class="btn small danger" data-stop disabled={stopping || !!opNeed} aria-busy={stopping} onclick={() => { onstop?.(); area?.focus(); }}>{stopping ? 'Stopping...' : 'Stop'}</button>
+          <RoleNeed need={opNeed} what="Guide or stop the run" />
         {:else}<button class="btn primary small" disabled={sending || !text.trim() || !!opNeed || !!locked}>{sending ? 'Sending...' : 'Send'}</button><RoleNeed need={opNeed} what="Send" />{/if}
       </div>
     </div>

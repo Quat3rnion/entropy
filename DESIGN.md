@@ -447,7 +447,7 @@ snippets for the toolbar. Reuse the component; do not copy its CSS.
 project, the session switcher, a run-state badge), the transcript (`.chat`, takes the rest), and the composer. Nothing sits between
 the header and the transcript: no form fields, no strips. The composer is one bordered surface (`.composer-box[data-composer-surface]`)
 with the text and a toolbar inside it (`.c-bar[data-composer-toolbar]`): left, the model and route picker, `+` and the chips of skills
-the message names; right, the context meter, the composer note and Send or Stop. Selects that do not change per message live in a
+the message names; right, the context meter, the composer note and Send, or Steer, Queue and Stop during a run. Selects that do not change per message live in a
 `ChatPop.svelte` panel: a compact button (`.cpop-btn`) that opens a `role=dialog` panel, moves focus into it, and closes on Escape
 (focus returns), a press outside or Tab out. The panel stays in the DOM while closed (`hidden`). Do not list every tool or skill as a
 chip; counts go in the composer note.
@@ -464,9 +464,18 @@ percent, or tokens), for places inside another button such as a kanban tile. Rea
 wrap) above its body (`.m-body`). There is no role gutter. An assistant answer streams from `POST /api/chat/stream`
 (`lib/chatstream.js` folds the events into ordered parts): Thinking is a disclosure button (`.think`, open while it streams, closed
 after the answer starts), each tool call is a `details.tcall` row (spinner while pending, error tone when the output starts with
-`error:`), and an approval is an `.appr` card with Approve and Deny. Stop replaces Send while a stream is open. The list follows
+`error:`), and an approval is an `.appr` card with Approve and Deny. The list follows
 the stream only while it is scrolled to the bottom; otherwise Jump to latest shows. Pass `copy` to `Markdown` to give code blocks a
 language label and a Copy button.
+
+**Guide a live run (M81).** Steer interrupts the current turn and starts a new turn. The transcript
+keeps the partial answer and marks it interrupted. Queue starts a new turn after the current turn
+ends. Each queued message gets its own turn. Enter queues during a run; Ctrl+Enter or Cmd+Enter
+steers. When idle, Enter sends. The pending list lets operators edit, move or cancel messages
+until delivery. Delivered messages have a `steer` or `queued` role and a delivered label.
+The card inspector watches `GET /api/cards/:id/run-stream`. It uses the chat event contract for
+thinking, tool results, context, and nested subagents. The guidance field in each subagent block
+targets that child session, not its parent.
 
 **Tool calls and raw data (M7.28).** Every tool call is a `ToolCallRow.svelte` (`details.tcall`): in the chat stream, recorded chat
 sessions, card run transcripts (`CardTranscript.svelte` in the inspector Overview) and the Sessions view. `lib/toolfmt.js` makes the

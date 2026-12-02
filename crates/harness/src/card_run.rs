@@ -9,14 +9,154 @@
 
 use crate::agent::{AgentLoop, ProjectPolicy, RunOptions};
 use crate::board::{Card, CardStatus};
+use crate::chat_model::ChatEvent;
 use crate::tools::{ToolContext, ToolRegistry, ToolServices};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+
+#[derive(Default)]
+pub(crate) struct CardStreams(Mutex<HashMap<String, Arc<CardStream>>>);
+
+struct CardStreamRun<'a> {
+    hub: &'a CardStreams,
+    card: &'a str,
+    stream: Arc<CardStream>,
+}
+
+impl CardStreams {
+    fn start<'a>(&'a self, card: &'a str) -> Option<CardStreamRun<'a>> {
+        let mut streams = self.0.lock().ok()?;
+        if streams.contains_key(card) {
+            return None;
+        }
+        let stream = Arc::new(CardStream::default());
+        streams.insert(card.to_string(), stream.clone());
+        Some(CardStreamRun {
+            hub: self,
+            card,
+            stream,
+        })
+    }
+
+    pub(crate) fn active(&self, card: &str) -> Option<Arc<CardStream>> {
+        self.0.lock().ok()?.get(card).cloned()
+    }
+}
+
+impl Drop for CardStreamRun<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut streams) = self.hub.0.lock() {
+            streams.remove(self.card);
+        }
+        self.stream
+            .finish("error", &json!("The card run ended without a result."));
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CardStream {
+    state: Mutex<CardFrames>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct CardFrames {
+    session: Option<Arc<str>>,
+    frames: VecDeque<Arc<str>>,
+    first: usize,
+    bytes: usize,
+    closed: bool,
+}
+
+impl CardStream {
+    fn event(&self, event: ChatEvent) {
+        let session = matches!(event, ChatEvent::SessionStarted { .. });
+        let (kind, data) = event.wire();
+        self.push(kind, &data, session, false);
+    }
+
+    fn finish(&self, kind: &str, data: &Value) {
+        self.push(kind, data, false, true);
+    }
+
+    fn push(&self, kind: &str, data: &Value, session: bool, close: bool) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.closed {
+            return;
+        }
+        let frame: Arc<str> = format!("event: {kind}\ndata: {data}\n\n").into();
+        if session {
+            state.session = Some(frame);
+        } else {
+            state.bytes += frame.len();
+            state.frames.push_back(frame);
+            while state.frames.len() > 1
+                && (state.bytes > 2 * 1024 * 1024 || state.frames.len() > 4096)
+            {
+                state.bytes -= state.frames.pop_front().unwrap().len();
+                state.first += 1;
+            }
+        }
+        state.closed = close;
+        self.changed.notify_all();
+    }
+
+    /// Replay retained events, then follow the running card. A slow or
+    /// disconnected observer never blocks the agent and cannot restart it.
+    pub(crate) fn watch(&self, emit: &mut dyn FnMut(&str) -> bool) {
+        let (mut next, mut session_sent) = (0, false);
+        loop {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            if (!session_sent && state.session.is_some()) || next < state.first + state.frames.len()
+            {
+                let session = (!session_sent).then(|| state.session.clone()).flatten();
+                session_sent |= session.is_some();
+                let skipped = next < state.first;
+                let frames = state
+                    .frames
+                    .iter()
+                    .skip(next.saturating_sub(state.first))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                next = state.first + state.frames.len();
+                drop(state);
+                if let Some(frame) = session {
+                    if !emit(&frame) {
+                        return;
+                    }
+                }
+                if skipped && !emit("event: history_gap\ndata: null\n\n") {
+                    return;
+                }
+                if !frames.iter().all(|frame| emit(frame)) {
+                    return;
+                }
+                continue;
+            }
+            if state.closed {
+                return;
+            }
+            let Ok((guard, elapsed)) = self.changed.wait_timeout(state, Duration::from_secs(10))
+            else {
+                return;
+            };
+            state = guard;
+            drop(state);
+            if elapsed.timed_out() && !emit(": keepalive\n\n") {
+                return;
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CardRunOutcome {
@@ -295,6 +435,28 @@ pub fn run_card(
     card_id: &str,
     run: &CardRunPolicy,
 ) -> Result<CardRunOutcome, String> {
+    let stream = controller.card_streams.start(card_id);
+    let result = run_card_inner(
+        controller,
+        card_id,
+        run,
+        stream.as_ref().map(|scope| &scope.stream),
+    );
+    if let Some(scope) = stream {
+        match &result {
+            Ok(outcome) => scope.stream.finish("done", &json!(outcome)),
+            Err(error) => scope.stream.finish("error", &json!(error)),
+        }
+    }
+    result
+}
+
+fn run_card_inner(
+    controller: &crate::controller::Controller,
+    card_id: &str,
+    run: &CardRunPolicy,
+    stream: Option<&Arc<CardStream>>,
+) -> Result<CardRunOutcome, String> {
     let card = controller.board.card(card_id).map_err(|e| e.to_string())?;
     if card.status == CardStatus::Running {
         return Ok(CardRunOutcome {
@@ -453,6 +615,29 @@ pub fn run_card(
             ),
         );
     }
+    // Each run gets a linked session. Capture the previous one before linking.
+    #[cfg(target_os = "linux")]
+    let previous_sessions = controller.sessions.card_sessions(card_id);
+    let session = controller
+        .sessions
+        .create(&agent_name, &card.project_id, &card.title)
+        .map_err(|error| error.to_string())?;
+    controller
+        .sessions
+        .link_card(&card.id, &session.id)
+        .map_err(|error| error.to_string())?;
+    ctx.services.attachment_scope = Some((controller.attachments.clone(), session.id.clone()));
+    let cancellation = crate::subagents::Cancellation::new(&controller.sessions, &session.id);
+    let observer = |event: ChatEvent| {
+        if let Some(stream) = stream {
+            stream.event(event);
+        }
+    };
+    observer(ChatEvent::SessionStarted {
+        session_id: session.id.clone(),
+        message_index: None,
+    });
+
     // Without an injected router the run uses the configured provider, the
     // same model chat uses, and holds a concurrency permit for its duration.
     let loop_ = match &run.router_builder {
@@ -462,13 +647,20 @@ pub fn run_card(
                 let permit = match controller.gate.try_acquire_owned(&provider.id) {
                     Ok(permit) => permit,
                     Err(busy) => {
+                        let _ = controller.sessions.fail_running(&session.id);
                         return before_model_failure(controller, &card, &worker, &busy.to_string());
                     }
                 };
                 let secret = match controller.providers.resolve_secret(&provider.id) {
                     Ok(secret) => secret,
                     Err(error) => {
-                        return before_model_failure(controller, &card, &worker, &error.to_string())
+                        let _ = controller.sessions.fail_running(&session.id);
+                        return before_model_failure(
+                            controller,
+                            &card,
+                            &worker,
+                            &error.to_string(),
+                        );
                     }
                 };
                 let allow = run
@@ -483,10 +675,13 @@ pub fn run_card(
                     &[],
                 ) {
                     Ok(schemas) => schemas,
-                    Err(error) => return before_model_failure(controller, &card, &worker, &error),
+                    Err(error) => {
+                        let _ = controller.sessions.fail_running(&session.id);
+                        return before_model_failure(controller, &card, &worker, &error);
+                    }
                 };
                 policy.inference = crate::chat_tools::ProviderAdapter::route_for(&provider);
-                let adapter =
+                let mut adapter =
                     crate::chat_tools::ProviderAdapter::new(provider, secret, schemas, None)
                         .with_failover(
                             permit,
@@ -501,7 +696,11 @@ pub fn run_card(
                             ledger: controller.usage.clone(),
                             scope: "card".to_string(),
                             scope_id: card.id.clone(),
-                        });
+                        })
+                        .with_cancellation(cancellation.clone());
+                if let Some(stream) = stream.cloned() {
+                    adapter = adapter.with_observer(Arc::new(move |event| stream.event(event)));
+                }
                 AgentLoop::new(
                     crate::agent::InferenceRouter::new(vec![Box::new(adapter)]),
                     ToolRegistry::builtins(),
@@ -539,7 +738,7 @@ pub fn run_card(
         goal.push_str(&context);
     }
     #[cfg(target_os = "linux")]
-    if let Ok(ids) = controller.sessions.card_sessions(card_id) {
+    if let Ok(ids) = previous_sessions {
         if let Some(previous) = ids.first() {
             if let Ok(rows) = crate::terminal::summaries(
                 &controller.dir,
@@ -565,16 +764,6 @@ pub fn run_card(
         goal.push_str("\n\n");
         goal.push_str(&crate::interactions::operator_answers(&answers));
     }
-    // Each run gets a session, linked to the card, so its transcript (model
-    // turns, tool calls and results) can be read back from the card.
-    let session = controller
-        .sessions
-        .create(&agent_name, &card.project_id, &card.title)
-        .ok();
-    if let Some(session) = &session {
-        let _ = controller.sessions.link_card(&card.id, &session.id);
-        ctx.services.attachment_scope = Some((controller.attachments.clone(), session.id.clone()));
-    }
     let options = RunOptions {
         agent: run.agent.as_ref(),
         providers: Some(controller.providers.as_ref()),
@@ -584,19 +773,20 @@ pub fn run_card(
         interactions: Some(crate::tools::InteractionContext {
             controller,
             card_id: Some(card_id),
-            session_id: session.as_ref().map(|session| session.id.as_str()),
+            session_id: Some(&session.id),
         }),
         lifecycle: Some(&controller.lifecycle),
         run_id: Some(&worker.id),
         route_key: Some(&card.id),
         checkpoint: Some(crate::checkpoints::RunScope {
             store: &controller.checkpoints,
-            session: session.as_ref().map(|session| session.id.as_str()),
+            session: Some(&session.id),
             card: Some((card_id, &worker.attempt_id)),
             message_index: None,
         }),
-        sessions: session.as_ref().map(|_| controller.sessions.as_ref()),
-        session_id: session.as_ref().map(|session| session.id.as_str()),
+        sessions: Some(&controller.sessions),
+        session_id: Some(&session.id),
+        observer: Some(&observer),
         traces: Some(controller.traces.as_ref()),
         usage: Some(controller.usage.as_ref()),
         usage_kind: crate::usage::UsageKind::Card,
@@ -607,8 +797,9 @@ pub fn run_card(
     let mut instructions = crate::instructions::Instructions::new(Some(&directory), None);
     instructions.load_initial(&controller.dir, &project.instructions);
     let steps = loop_.run_with_instructions(&goal, policy, &ctx, options, Some(&mut instructions));
+    observer(ChatEvent::SessionEnded);
     #[cfg(target_os = "linux")]
-    if let Some(session) = &session {
+    {
         if let Err(err) = crate::terminal::end_run(&controller.dir, &session.id) {
             eprintln!("Could not end terminal state for card {card_id}: {err}");
         }
@@ -623,6 +814,11 @@ pub fn run_card(
     };
 
     let steps = steps.and_then(|steps| {
+        if cancellation.stopped() {
+            return Err(crate::agent::AgentError::Tool(
+                "Session stopped by the operator.".into(),
+            ));
+        }
         controller
             .interactions
             .mark_delivered(&answers)

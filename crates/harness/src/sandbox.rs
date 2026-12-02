@@ -93,6 +93,7 @@ pub(crate) struct Sandbox {
 pub(crate) struct WorkerOutput {
     pub output: Output,
     pub unconfined: Option<String>,
+    pub interrupted: Option<&'static str>,
 }
 
 impl WorkerOutput {
@@ -386,6 +387,20 @@ impl Sandbox {
         writable_files: Option<&[PathBuf]>,
         target: &str,
     ) -> Result<WorkerOutput, String> {
+        self.run_interruptible(root, program, args, secrets, writable_files, target, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_interruptible<S: AsRef<OsStr>>(
+        &self,
+        root: &Path,
+        program: &str,
+        args: &[S],
+        secrets: &[(&str, &str)],
+        writable_files: Option<&[PathBuf]>,
+        target: &str,
+        cancellation: Option<&crate::subagents::Cancellation>,
+    ) -> Result<WorkerOutput, String> {
         let (root, protected) = self.mount_paths(root)?;
         let check_mount = |path: &Path| check_mount(&protected, path);
 
@@ -409,11 +424,12 @@ impl Sandbox {
                     None,
                     &check_mount,
                 )?;
-                match invocation.output() {
-                    Ok(output) => {
+                match invocation.output(cancellation) {
+                    Ok((output, interrupted)) => {
                         return Ok(WorkerOutput {
                             output,
                             unconfined: None,
+                            interrupted,
                         })
                     }
                     Err(error) => error,
@@ -427,13 +443,15 @@ impl Sandbox {
         let reason = self.fallback_reason(reason)?;
         // An explicit opt-out cannot promise filesystem or network isolation.
         // Do not pass ambient controller credentials even in this mode.
-        let output = Self::unconfined_command(&root, program, args, target)
-            .envs(secrets.iter().copied())
-            .output()
-            .map_err(|err| format!("unconfined: {reason}; run {program}: {err}"))?;
+        let (output, interrupted) = command_output(
+            Self::unconfined_command(&root, program, args, target).envs(secrets.iter().copied()),
+            cancellation,
+        )
+        .map_err(|err| format!("unconfined: {reason}; run {program}: {err}"))?;
         Ok(WorkerOutput {
             output,
             unconfined: Some(reason),
+            interrupted,
         })
     }
 
@@ -503,6 +521,7 @@ impl Sandbox {
         writable_files: Option<&[PathBuf]>,
         files: &[&std::fs::File],
         workstation: Option<&crate::workstation::Run>,
+        cancellation: Option<&crate::subagents::Cancellation>,
     ) -> Result<WorkerOutput, String> {
         use std::os::fd::AsRawFd;
 
@@ -512,7 +531,7 @@ impl Sandbox {
         if self.settings.sandbox.mode == Mode::Off || !status.available {
             return Err("terminal state requires a confined worker".into());
         }
-        let output = self
+        let (output, interrupted) = self
             .command(
                 &bwrap,
                 &status,
@@ -526,10 +545,11 @@ impl Sandbox {
                 workstation,
                 &|path| check_mount(&protected, path),
             )?
-            .output()?;
+            .output(cancellation)?;
         Ok(WorkerOutput {
             output,
             unconfined: None,
+            interrupted,
         })
     }
 
@@ -921,13 +941,17 @@ impl Invocation {
         Err("bwrap could not start the language server".into())
     }
 
-    fn output(mut self) -> Result<Output, String> {
+    fn output(
+        mut self,
+        cancellation: Option<&crate::subagents::Cancellation>,
+    ) -> Result<(Output, Option<&'static str>), String> {
         use std::io::Read;
         self.prepare();
-        let out = self
-            .command
-            .output()
+        let (out, interrupted) = command_output(&mut self.command, cancellation)
             .map_err(|err| format!("cannot start bwrap: {err}"))?;
+        if interrupted.is_some() {
+            return Ok((out, interrupted));
+        }
         let _ = self.status_write.shutdown(std::net::Shutdown::Write);
         let mut data = String::new();
         // Never retry user code based on its exit code or stderr. bwrap
@@ -936,8 +960,71 @@ impl Invocation {
             || data.lines().any(|line| line.contains("\"exit-code\""))
             || out.status.success()
         {
-            return Ok(out);
+            return Ok((out, None));
         }
         Err(format!("bwrap cannot start: {}", diagnostic(&out)))
     }
+}
+
+fn command_output(
+    cmd: &mut Command,
+    cancellation: Option<&crate::subagents::Cancellation>,
+) -> std::io::Result<(Output, Option<&'static str>)> {
+    let Some(cancellation) = cancellation else {
+        return cmd.output().map(|output| (output, None));
+    };
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut reason = None;
+    let (mut stdout, mut stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    use std::io::Read;
+    std::thread::scope(|scope| {
+        let output = scope.spawn(move || {
+            let mut buf = Vec::new();
+            stdout.read_to_end(&mut buf).map(|_| buf)
+        });
+        let errors = scope.spawn(move || {
+            let mut buf = Vec::new();
+            stderr.read_to_end(&mut buf).map(|_| buf)
+        });
+        let status = loop {
+            // A descendant can still hold the pipes after the shell exits.
+            // Keep the child unreaped until both pipes close, so a steer can
+            // still kill its process group while there is work left.
+            if output.is_finished() && errors.is_finished() {
+                if let Some(status) = child.try_wait()? {
+                    break status;
+                }
+            }
+            if let Some(message) = cancellation.reason() {
+                reason = Some(message);
+                #[cfg(target_os = "linux")]
+                {
+                    // The unreaped child still owns this process-group ID.
+                    unsafe {
+                        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+                    }
+                }
+                let _ = child.kill();
+                break child.wait()?;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        Ok((
+            Output {
+                status,
+                stdout: output.join().unwrap()?,
+                stderr: errors.join().unwrap()?,
+            },
+            reason,
+        ))
+    })
 }

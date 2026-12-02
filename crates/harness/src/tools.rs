@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolError {
+    Interrupted(&'static str),
     Missing(String),
     EgressDenied(String),
     BadArguments(String),
@@ -34,6 +35,7 @@ pub enum ToolError {
 impl fmt::Display for ToolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Interrupted(reason) => f.write_str(reason),
             Self::Missing(name) => write!(f, "missing tool: {name}"),
             Self::EgressDenied(name) => write!(f, "egress denied for tool: {name}"),
             Self::BadArguments(msg) => write!(f, "bad arguments: {msg}"),
@@ -492,15 +494,21 @@ impl Builtin {
                     .map_err(|err| ToolError::Workspace(err.to_string()))?;
                 return controller
                     .browser
-                    .call(
+                    .call_in_run(
                         project,
                         scope.card_id,
                         scope.session_id,
                         ctx.services.attachment_scope.clone(),
                         args,
                         &settings.sandbox.browser_allowlist,
+                        run.cancellation,
                     )
-                    .map_err(ToolError::Workspace)
+                    .map_err(
+                        |error| match run.cancellation.and_then(|token| token.reason()) {
+                            Some(reason) => ToolError::Interrupted(reason),
+                            None => ToolError::Workspace(error),
+                        },
+                    )
                     .and_then(make_result);
             }
             _ => unreachable!(),
@@ -542,7 +550,22 @@ impl Builtin {
             controller
                 .interactions
                 .wait_in_run(&item.id, run.wait, run.cancellation)
-                .map_err(ToolError::Workspace)?
+                .map_err(|error| {
+                    if let Some(reason) = run
+                        .cancellation
+                        .and_then(|token| token.reason())
+                        .filter(|reason| *reason == error)
+                    {
+                        if let Some(observer) = run.observer {
+                            observer(ChatEvent::InteractionResolved {
+                                id: item.id.clone(),
+                                state: State::Expired,
+                            });
+                        }
+                        return ToolError::Interrupted(reason);
+                    }
+                    ToolError::Workspace(error)
+                })?
         } else {
             item
         };
@@ -1063,6 +1086,7 @@ impl Builtin {
                 };
                 let mut process = ManagedProcess::new(&ctx.workspace, &ctx.card_id, &ctx.owner)
                     .with_sandbox(sandbox.clone())
+                    .with_cancellation(run.and_then(|run| run.cancellation))
                     .with_isolation(Isolation::Confined);
                 #[cfg(target_os = "linux")]
                 {
@@ -1119,7 +1143,13 @@ impl Builtin {
                             command,
                         ],
                     )
-                    .map_err(|e| ToolError::Workspace(process.redact_output(&e.to_string())))?;
+                    .map_err(|e| {
+                        let reason = run.and_then(|run| run.cancellation).and_then(|token| token.reason());
+                        match reason {
+                            Some(reason) if matches!(&e, AttributionError::Claim(crate::types::ClaimError::Io(message)) if message == reason) => ToolError::Interrupted(reason),
+                            _ => ToolError::Workspace(process.redact_output(&e.to_string())),
+                        }
+                    })?;
                 #[cfg(target_os = "linux")]
                 let merge_notice = temporary_overlay
                     .as_ref()
@@ -1199,8 +1229,19 @@ impl Builtin {
             Self::Tests => {
                 let command = Self::arg_str(args, "command").unwrap_or("cargo test --quiet");
                 let out = sandbox
-                    .output(&ctx.root, "sh", ["-c", command])
+                    .run_interruptible(
+                        &ctx.root,
+                        "sh",
+                        &["-c", command],
+                        &[],
+                        None,
+                        "target",
+                        run.and_then(|run| run.cancellation),
+                    )
                     .map_err(ToolError::Workspace)?;
+                if let Some(reason) = out.interrupted {
+                    return Err(ToolError::Interrupted(reason));
+                }
                 Ok(ToolResult {
                     output: format!(
                         "{}exit {}\n{}\n{}",
@@ -1241,7 +1282,12 @@ impl Builtin {
                     },
                 };
                 Ok(ToolResult {
-                    output: crate::web_fetch::fetch(args, destinations, redirect_policy)?,
+                    output: crate::web_fetch::fetch(
+                        args,
+                        destinations,
+                        redirect_policy,
+                        run.and_then(|run| run.cancellation),
+                    )?,
                     log_handle: None,
                     revision: None,
                 })
@@ -1592,7 +1638,7 @@ impl Builtin {
             Self::Schedule => call_schedule(args, ctx),
             Self::Mcp => call_mcp(args, ctx, sandbox),
             Self::Ast => call_ast(args, ctx, sandbox),
-            Self::WebSearch => call_web_search(args, ctx),
+            Self::WebSearch => call_web_search(args, ctx, run.and_then(|run| run.cancellation)),
             Self::ProviderSearch => call_provider_capability(
                 args,
                 ctx,
@@ -2441,7 +2487,11 @@ fn call_schedule(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolErro
 
 /// Run the bundled web-search tool. The plugin must exist, be trusted and
 /// enabled: capability grants gate network egress, not just intent.
-fn call_web_search(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+fn call_web_search(
+    args: &Value,
+    ctx: &ToolContext,
+    cancellation: Option<&crate::subagents::Cancellation>,
+) -> Result<ToolResult, ToolError> {
     let store = ctx
         .services
         .plugins
@@ -2500,9 +2550,16 @@ fn call_web_search(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolEr
         "options": options,
         "resolved_key": resolved_key,
     });
-    let result = store
-        .call_function(crate::web_search::bundled::ID, "entropy_search", &arguments)
-        .map_err(|err| ToolError::Workspace(err.to_string()))?;
+    let result = store.call_function_in_run(
+        crate::web_search::bundled::ID,
+        "entropy_search",
+        &arguments,
+        cancellation,
+    );
+    if let Some(reason) = cancellation.and_then(|token| token.reason()) {
+        return Err(ToolError::Interrupted(reason));
+    }
+    let result = result.map_err(|err| ToolError::Workspace(err.to_string()))?;
     let rendered = crate::web_search::render_plugin_result(&result, &query, count);
     Ok(ToolResult {
         output: rendered,

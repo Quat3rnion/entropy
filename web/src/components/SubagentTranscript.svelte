@@ -29,7 +29,7 @@
     {#if it.role === 'tool'}<ToolCallRow call={it.call} {cardTitle} />
     {:else if it.role === 'subagent'}<SubagentBlock part={it.sub} {onopen} {cardTitle} depth={depth} />
     {:else if it.ref}<InteractionCard id={it.ref.id} />
-    {:else if it.role === 'assistant'}<div class="m-text"><AnswerText text={it.text} label="subagent message" compact /></div>
-    {:else if it.text}<p class="pre-wrap small sub-msg" data-role={it.role}><span class="eyebrow">{it.role === 'user' ? 'task' : it.role}</span> {redactText(it.text)}</p>{/if}
+    {:else if it.role === 'assistant' || it.role === 'assistant_interrupted'}<div class="m-text">{#if it.role === 'assistant_interrupted'}<span class="badge" data-tone="warn" data-interrupted>interrupted</span>{/if}<AnswerText text={it.text} label="subagent message" compact /></div>
+    {:else if it.text}<p class="pre-wrap small sub-msg" data-role={it.role}><span class="eyebrow">{it.role === 'user' ? 'task' : it.role}</span> {#if ['steer', 'queued'].includes(it.role)}<span class="badge plain" data-delivered>delivered</span>{/if} {redactText(it.text)}</p>{/if}
   {/each}
 </div>
