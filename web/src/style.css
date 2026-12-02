@@ -1741,3 +1741,13 @@ button.badge.pj-chip:hover { border-color: var(--line-strong); }
   .cl-time { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
   .cl-h { gap: 0; }
 }
+/* Live run guidance (M81). */
+.pending-queue {
+  grid-template-columns: minmax(0, 1fr);
+  max-block-size: 12rem;
+  overflow-y: auto;
+}
+
+.card-live-run, .run-guidance {
+  grid-template-columns: minmax(0, 1fr);
+}

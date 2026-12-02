@@ -1,6 +1,6 @@
 // M773: subagents. The chat stream is fed one SSE event at a time through window.__sse (as in m726): two parallel subagents and one nested,
 // the task tool call shown as the subagent block (subagent id = tool call id), approvals hoisted from a collapsed block, Zen, Stop through the
-// controller (POST /api/sessions/:id/stop, mocked) with the stream read to its end, a sessionless chat adopting the parent session, a reloaded
+// controller (a Stop injection, mocked) with the stream read to its end, a sessionless chat adopting the parent session, a reloaded
 // transcript whose child is read only when expanded, a read-only child session, the card transcript, the Sessions view, @agent completion,
 // keyboard and 360px. Every write is mocked with page.route; nothing reaches the controller.
 const {suite, assert} = require('../lib.cjs');
@@ -102,13 +102,13 @@ module.exports = suite('m773', [
     await subEv(t, 'c-read', 'subagent_finished', {id: 'c-grep', status: 'done', result_excerpt: 'ok', usage: null}); for (const id of ['c-read', 'c-write']) await finished(t, id, 'done', 'ok'); await ev(t, 'done', DONE('Done.')); await done(t);
     assert.match((await line.locator('[data-zen-label]').innerText()).replace(/\s+/g, ' '), /^Worked · 2 subagents/);
   }},
-  {name: 'm773 stop: with a recorded session Stop posts /sessions/:id/stop with the project, keeps reading, and the children end as stopped', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const stops = []; await t.page.route(/\/api\/sessions\/[^/]+\/stop$/, r => { stops.push([new URL(r.request().url()).pathname, r.request().postDataJSON()]); return json(r, {stopped: true}); });
+  {name: 'm773 stop: with a recorded session Stop injects into the parent, keeps reading, and the children end as stopped', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const stops = []; await t.page.route(/\/api\/sessions\/[^/]+\/inject$/, r => { stops.push([new URL(r.request().url()).pathname, r.request().postDataJSON()]); return json(r, {state: 'delivered'}, 201); });
     await open(t, {chat: {sessions: [H.SESS('ses-m773p', 'Parent chat')], transcript: {'ses-m773p': []}}}); await H.pick(t, 'Record in session', /Parent chat/);
     await ask(t, 'split'); const a = asst(t); await a.waitFor(); await fanOut(t);
     assert.equal((await t.page.evaluate(() => window.__sse.calls))[0].session_id, 'ses-m773p');
     await t.page.locator('[data-stop]').click(); await t.page.waitForFunction(() => document.querySelector('[data-stop]')?.textContent === 'Stopping...');
-    assert.deepEqual(stops, [['/api/sessions/ses-m773p/stop', {project_id: t.data.projectId}]]); assert.equal(await t.page.evaluate(() => window.__sse.aborted), 0, 'the fetch was aborted');
+    assert.deepEqual(stops, [['/api/sessions/ses-m773p/inject', {kind: 'stop'}]]); assert.equal(await t.page.evaluate(() => window.__sse.aborted), 0, 'the fetch was aborted');
     assert.equal(await t.page.locator('[data-run-state=stopping]').count(), 1);
     await subEv(t, 'c-read', 'subagent_finished', {id: 'c-grep', status: 'stopped', result_excerpt: '', usage: {tokens: 10, cost: null, estimated: true}});
     for (const id of ['c-read', 'c-write']) await finished(t, id, 'stopped', '', {tokens: 10, cost: null, estimated: true});
@@ -120,13 +120,13 @@ module.exports = suite('m773', [
     assert.ok(await t.page.getByRole('button', {name: 'Send', exact: true}).isVisible()); await view(t); await t.shot('m773-stopped.png');
   }},
   {name: 'm773 sessionless: the parent session from subagent_started is adopted once, noted, and used by the next turn and by Stop', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const stops = []; await t.page.route(/\/api\/sessions\/[^/]+\/stop$/, r => { stops.push(new URL(r.request().url()).pathname); return json(r, {stopped: true}); });
+    const stops = []; await t.page.route(/\/api\/sessions\/[^/]+\/inject$/, r => { stops.push(new URL(r.request().url()).pathname); return json(r, {state: 'delivered'}, 201); });
     await open(t); await ask(t, 'split'); const a = asst(t); await a.waitFor();
     assert.equal((await t.page.evaluate(() => window.__sse.calls))[0].session_id, undefined);
     await task(t, 'c1', 'reader', 'Read'); await started(t, 'c1', 'reader', 'Read', 'ses-m773new'); await a.locator('[data-recording-started]').waitFor();
     assert.match(await a.locator('[data-recording-started]').innerText(), /Recording started with this message/); assert.equal(await t.page.locator('[data-session-label]').getAttribute('data-bound'), 'ses-m773new');
     await t.page.locator('[data-stop]').click(); await t.page.waitForFunction(() => document.querySelector('[data-stop]')?.textContent === 'Stopping...');
-    assert.deepEqual(stops, ['/api/sessions/ses-m773new/stop']); await finished(t, 'c1', 'stopped', ''); await close(t); await done(t);
+    assert.deepEqual(stops, ['/api/sessions/ses-m773new/inject']); await finished(t, 'c1', 'stopped', ''); await close(t); await done(t);
     await ask(t, 'again'); assert.equal((await t.page.evaluate(() => window.__sse.calls))[1].session_id, 'ses-m773new');
     await task(t, 'c2', 'reader', 'Read'); await started(t, 'c2', 'reader', 'Read', 'ses-m773new'); await finished(t, 'c2', 'done', 'ok'); await ev(t, 'done', DONE('ok')); await done(t);
     assert.equal(await conv(t).locator('[data-recording-started]').count(), 1, 'the note shows on more than the first recorded turn');
@@ -173,9 +173,9 @@ module.exports = suite('m773', [
     await s.locator('.sub-t').click(); await s.locator('[data-sub-transcript]').getByText('Running.').waitFor(); await tr.scrollIntoViewIfNeeded(); await noOverflow(t); await t.shot(`m773-card-${t.vpName}.png`);
     await tr.locator('[data-zen-toggle]').click(); const line = tr.locator('[data-zen-work]'); await line.waitFor(); assert.match((await line.locator('[data-zen-label]').innerText()).replace(/\s+/g, ' '), /^Worked · 1 subagent$/); await tr.locator('[data-zen-toggle]').click();
     await s.locator('.sub-t').click(); await s.locator('[data-sub-open]').waitFor();
-    // Open session leads to the Sessions view, where the child is read-only.
+    // Open session leads to the Sessions view. A stopped child has no guidance controls.
     await s.locator('[data-sub-open]').click(); const note = t.page.locator('[data-child-session]'); await note.waitFor();
-    assert.match(await note.innerText(), /Subagent session: read-only/); assert.ok(await t.page.getByRole('button', {name: 'Steer', exact: true}).isDisabled());
+    assert.match(await note.innerText(), /Subagent transcript: read-only/); assert.equal(await t.page.getByRole('button', {name: 'Steer', exact: true}).count(), 0);
     await note.locator('[data-open-parent]').click(); const list = t.page.locator('ol.transcript'); await sub(list, 'c9').waitFor();
     await noOverflow(t); await t.shot(`m773-sessions-${t.vpName}.png`);
   }},

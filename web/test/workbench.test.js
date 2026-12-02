@@ -46,11 +46,11 @@ test('session rows search, filter, pin first and hide archived by default', () =
   assert.deepEqual(toggleIn(['a'], 'b'), ['a', 'b']); assert.deepEqual(toggleIn(['a', 'b'], 'a'), ['b']);
 });
 
-test('injections split into a pending queue (oldest first) and settled history', () => {
+test('injections keep controller delivery order in the pending queue and sort settled history by time', () => {
   const r = splitInjections([
     {id: '3', state: 'delivered', created_at: '2026-01-01T00:00:01Z'}, {id: '2', state: 'pending', created_at: '2026-01-01T00:00:05Z'},
     {id: '1', state: 'pending', created_at: '2026-01-01T00:00:02Z'}, {id: '4', state: 'rejected', created_at: '2026-01-01T00:00:09Z'}]);
-  assert.deepEqual(r.pending.map(x => x.id), ['1', '2']); assert.deepEqual(r.settled.map(x => x.id), ['4', '3']);
+  assert.deepEqual(r.pending.map(x => x.id), ['2', '1']); assert.deepEqual(r.settled.map(x => x.id), ['4', '3']);
   assert.deepEqual(splitInjections(null), {pending: [], settled: []});
 });
 

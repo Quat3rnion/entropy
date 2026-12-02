@@ -207,8 +207,8 @@ impl<'a> RequestIo<'a> {
             let mut request = std::pin::pin!(request);
             let mut wake = tokio::time::interval(Duration::from_millis(50));
             poll_fn(|cx| {
-                if token.stopped() {
-                    return Poll::Ready(Err(ChatModelError::Http("session stopped".into())));
+                if let Some(reason) = token.reason() {
+                    return Poll::Ready(Err(ChatModelError::Http(reason.into())));
                 }
                 // Tick again even when the socket has no new data to wake us.
                 while wake.poll_tick(cx).is_ready() {}
@@ -260,7 +260,10 @@ impl<'a> RequestIo<'a> {
     }
 
     fn capture_partial(&self, sample: &UsageSample) {
-        if self.cancellation.is_some_and(|token| token.stopped()) {
+        if self
+            .cancellation
+            .is_some_and(|token| token.reason().is_some())
+        {
             self.partial_usage.replace(Some(sample.clone()));
         }
     }
@@ -991,9 +994,11 @@ pub struct ProviderAdapter {
     fallback: Option<Failover>,
     tools: Vec<Value>,
     events: Option<Mutex<mpsc::Sender<ChatEvent>>>,
+    observer: Option<Arc<dyn Fn(ChatEvent) + Send + Sync>>,
     record: Arc<Mutex<AdapterRecord>>,
     context_sink: Option<ContextSink>,
     cancellation: Option<crate::subagents::Cancellation>,
+    partial: Mutex<String>,
 }
 
 struct ActiveTarget {
@@ -1075,6 +1080,8 @@ impl ProviderAdapter {
             })),
             context_sink: None,
             cancellation: None,
+            partial: Mutex::new(String::new()),
+            observer: None,
         }
     }
 
@@ -1103,15 +1110,20 @@ impl ProviderAdapter {
         self
     }
 
+    pub(crate) fn with_observer(mut self, observer: Arc<dyn Fn(ChatEvent) + Send + Sync>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
     fn cancelled(&self) -> bool {
         self.cancellation
             .as_ref()
-            .is_some_and(|token| token.stopped())
+            .is_some_and(|token| token.reason().is_some())
     }
 
     fn check_cancelled(&self) -> Result<(), AgentError> {
-        if self.cancelled() {
-            return Err(AgentError::Tool("session stopped".into()));
+        if let Some(reason) = self.cancellation.as_ref().and_then(|token| token.reason()) {
+            return Err(AgentError::Tool(reason.into()));
         }
         Ok(())
     }
@@ -1147,6 +1159,13 @@ impl ModelAdapter for ProviderAdapter {
         self.initial_route
     }
 
+    fn take_partial(&self) -> String {
+        self.partial
+            .lock()
+            .map(|mut text| std::mem::take(&mut *text))
+            .unwrap_or_default()
+    }
+
     fn yield_provider(&self) {
         if let Ok(mut active) = self.active.lock() {
             drop(active.permit.take());
@@ -1173,6 +1192,7 @@ impl ModelAdapter for ProviderAdapter {
 
     fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
         self.check_cancelled()?;
+        self.take_partial();
         // The agent loop has no turn limit of its own; a model that keeps
         // calling tools is stopped here with an honest error.
         if self
@@ -1190,8 +1210,19 @@ impl ModelAdapter for ProviderAdapter {
             .as_ref()
             .and_then(|sender| sender.lock().ok().map(|sender| sender.clone()));
         let mut sink = |event: ChatEvent| {
-            if let Some(sender) = events.as_ref().filter(|_| !self.cancelled()) {
-                let _ = sender.send(event);
+            if self.cancelled() {
+                return;
+            }
+            if let ChatEvent::Delta(text) = &event {
+                if let Ok(mut partial) = self.partial.lock() {
+                    partial.push_str(text);
+                }
+            }
+            if let Some(sender) = &events {
+                let _ = sender.send(event.clone());
+            }
+            if let Some(observer) = &self.observer {
+                observer(event);
             }
         };
         let mut active = self
@@ -1252,7 +1283,13 @@ impl ModelAdapter for ProviderAdapter {
                     accumulate(&mut usage.sample, &partial, protocol, usage.turns == 0);
                     usage.turns += 1;
                     drop(active.permit.take());
-                    return Err(AgentError::Tool("session stopped".into()));
+                    return Err(AgentError::Tool(
+                        self.cancellation
+                            .as_ref()
+                            .and_then(|token| token.reason())
+                            .unwrap_or("interrupted by the operator")
+                            .into(),
+                    ));
                 }
                 Err(error) => {
                     let latency = (started.elapsed().as_millis() as u64).max(1);

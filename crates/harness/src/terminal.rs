@@ -394,6 +394,7 @@ impl Terminal {
         secrets: &[(&str, &str)],
         writable: Option<&[PathBuf]>,
         workstation: Option<&crate::workstation::Run>,
+        cancellation: Option<&crate::subagents::Cancellation>,
     ) -> Result<(WorkerOutput, String), String> {
         let root = root.canonicalize().map_err(error)?;
         let root = root.as_path();
@@ -419,6 +420,7 @@ impl Terminal {
                 &[],
                 writable,
                 workstation,
+                cancellation,
             ) {
                 Ok((worker, state, profile_notice))
                     if worker.unconfined.is_none()
@@ -447,7 +449,11 @@ impl Terminal {
             secrets,
             writable,
             workstation,
+            cancellation,
         )?;
+        if worker.interrupted.is_some() {
+            return Ok((worker, String::new()));
+        }
         notice.push_str(&step_notice);
         if let Some(ws) = workstation {
             notice.push_str(&ws.quota_notice());
@@ -747,6 +753,7 @@ fn invoke(
     secrets: &[(&str, &str)],
     writable: Option<&[PathBuf]>,
     workstation: Option<&crate::workstation::Run>,
+    cancellation: Option<&crate::subagents::Cancellation>,
 ) -> Result<(WorkerOutput, Option<State>, String), String> {
     let replay = launch_script(initial)?;
     let (read, write) = UnixStream::pair().map_err(error)?;
@@ -776,6 +783,7 @@ fn invoke(
         writable,
         &[&replay, &write],
         workstation,
+        cancellation,
     );
     drop(write);
     let mut worker = worker?;

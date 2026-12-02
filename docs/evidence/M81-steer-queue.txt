@@ -1,0 +1,70 @@
+M81: Guide live chat, card runs, and subagents
+Worktree: /arboretum/entropy-wt/steer (lane/steer, base 6f91aa8)
+Cards: t_efe65f15, t_2305faeb
+
+Behavior
+  Steer interrupts the provider request. The transcript keeps the answer text
+  already streamed and marks it interrupted. A partial tool call does not run.
+  Shell and test cancellation kills the process group. Browser cancellation
+  closes its Chromium process group. Fetch and web search cancel HTTP I/O.
+  Short edits in progress finish. Shell attribution still runs after a kill.
+  Queue starts a new turn after a completed turn, including all its tool calls.
+  The controller delivers queue entries in order, one turn per entry.
+
+Interfaces
+  POST /api/sessions/:id/inject {kind: steer|queue|stop, text}
+  GET /api/sessions/:id/injections
+  PATCH /api/sessions/:id/injections/:injection_id {text?, before_id?}
+    before_id=null moves the entry to the end of the pending queue.
+  DELETE /api/sessions/:id/injections/:injection_id
+    Cancels a pending queue entry. The delivery log shows rejected.
+  Mutations require operator access. The pending queue changes only before
+  delivery. Stop rejects pending messages and stops active descendants.
+  GET /api/cards/:id/run-stream follows a live controller run. It reads only.
+  It uses the chat event format and also carries session and turn boundaries.
+  It retains a bounded live event buffer. The recorded transcript is separate.
+  The inspector can guide the agent until its session ends. Card verification
+  after the session ends is not a live agent turn and does not accept guidance.
+
+Verification
+  Rust build environment: TMPDIR=/arboretum
+  CARGO_TARGET_DIR=/arboretum/entropy-wt-steer-target CARGO_BUILD_JOBS=2
+  Quiet gate: /home/quaternion/Projects/agent-resource-guarding/bin/build-gate.sh
+  RED: quiet cargo test -p harness --test m81_steer_queue
+    Baseline timed out waiting for the steer request and the queued turn.
+    Log: /arboretum/entropy-wt-steer-red.log
+  GREEN: quiet cargo test -p harness --test m81_steer_queue
+    Tests cover a hung provider, shell descendants, a full tool turn, queue
+    ordering and mutation, HTTP SSE and nested routing, and operator roles.
+    Result: 6 passed. Log: /arboretum/entropy-wt-steer-green-settled.log
+  Workspace: quiet cargo test --workspace --no-fail-fast
+    Result: 519 passed, 0 failed, 2 ignored (existing live forge tests).
+    Log: /arboretum/entropy-wt-steer-workspace-final.log
+  cargo fmt --all -- --check; git diff --check: passed.
+  From web/: npm test; npm run build
+    Result: 459 tests passed; build passed with existing warnings.
+    Logs: /arboretum/entropy-steer-npm-final.log, /arboretum/entropy-steer-npm-build-final.log
+  From web/: SUITES=m781 GREP='m781 ' bash test/browser/scratch.sh
+    Controller port 18981; Vite preview port 18982. Browser writes use mocks.
+    Result: 4 passed (desktop and mobile).
+    Log: /arboretum/entropy-steer-browser-final.log
+    Screenshots: /arboretum/entropy-steer-shots/m781-{chat,card}-{desktop,mobile}.png
+  Related browser coverage: SUITES=m722,m773 bash test/browser/scratch.sh
+    Result: 31 passed; 2 Sessions cases also passed after the last UI change.
+    Logs: /arboretum/entropy-steer-browser-regression-final.log
+          /arboretum/entropy-steer-browser-sessions-final.log
+
+Files
+  Rust: agent, sessions, controller and chat provider loop; server and card-run
+  SSE; terminal, sandbox and execution; browser, web fetch, plugin HTTP and
+  tool-call cancellation; subagent and interaction lifecycles.
+  Web: ChatComposer/ChatView, PendingQueue/RunGuidance, inspector and live
+  card transcript, SessionsView, subagent blocks, chat stream and transcript
+  reducers, shared styling and browser tests. Design notes: DESIGN.md.
+  Restored generated web/dist. Removed the temporary Cargo target directory.
+
+Coverage limits
+  The process-group test uses an explicitly unconfined Linux fixture and
+  observes that the shell descendant stops. The suite does not steer a live
+  Chromium, fetch, or web search request. Browser coverage mocks live events;
+  the Rust card test verifies the actual HTTP event stream.

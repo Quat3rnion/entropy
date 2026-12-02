@@ -2,11 +2,12 @@
 //! DNS-pinned client as other controller web requests.
 
 use crate::browser_proxy::{parse_web_url, Destinations};
+use crate::subagents::Cancellation;
 use crate::tools::ToolError;
 use reqwest::{header, StatusCode};
 use scraper::{ElementRef, Html, Node, Selector};
 use serde_json::{json, Value};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -29,6 +30,7 @@ pub(crate) fn fetch(
     args: &Value,
     destinations: Destinations,
     redirect_policy: Option<&RedirectPolicy<'_>>,
+    cancellation: Option<&Cancellation>,
 ) -> Result<String, ToolError> {
     let input = args["url"]
         .as_str()
@@ -53,7 +55,12 @@ pub(crate) fn fetch(
     let deadline = Instant::now() + TIMEOUT;
     let mut url = first.clone();
     for _ in 0..=MAX_REDIRECTS {
-        match bounded_hop(&url, destinations.clone(), deadline).map_err(ToolError::Workspace)? {
+        match bounded_hop(&url, destinations.clone(), deadline, cancellation).map_err(|error| {
+            match cancellation.and_then(Cancellation::reason) {
+                Some(reason) if reason == error => ToolError::Interrupted(reason),
+                _ => ToolError::Workspace(error),
+            }
+        })? {
             Hop::Page(page) => return Ok(page.render(offset, max)),
             Hop::Redirect(next) => {
                 if let Some(check) = redirect_policy {
@@ -92,7 +99,12 @@ fn time_left(deadline: Instant) -> Result<Duration, String> {
         .ok_or_else(|| TIMED_OUT.into())
 }
 
-fn bounded_hop(url: &Url, destinations: Destinations, deadline: Instant) -> Result<Hop, String> {
+fn bounded_hop(
+    url: &Url,
+    destinations: Destinations,
+    deadline: Instant,
+    cancellation: Option<&Cancellation>,
+) -> Result<Hop, String> {
     // OS DNS can outlast the HTTP timeout. Do not keep the caller waiting,
     // or allow an unlimited number of stuck resolver threads.
     time_left(deadline)?;
@@ -109,112 +121,121 @@ fn bounded_hop(url: &Url, destinations: Destinations, deadline: Instant) -> Resu
     let active = ActiveHop;
     let (send, recv) = mpsc::sync_channel(1);
     let url = url.clone();
+    let token = cancellation.map(Cancellation::for_operation);
     std::thread::Builder::new()
         .name("entropy-web-fetch".into())
         .spawn(move || {
-            let result = read_hop(url, destinations, deadline);
+            let result = read_hop(url, destinations, deadline, token.as_ref());
             drop(active);
             let _ = send.send(result);
         })
         .map_err(|_| "could not start web_fetch")?;
-    match recv.recv_timeout(time_left(deadline)?) {
-        Ok(result) => result,
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(TIMED_OUT.into()),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err("web_fetch request failed".into()),
+    loop {
+        if let Some(reason) = cancellation.and_then(Cancellation::reason) {
+            return Err(reason.into());
+        }
+        match recv.recv_timeout(time_left(deadline)?.min(Duration::from_millis(50))) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("web_fetch request failed".into())
+            }
+        }
     }
 }
 
-fn read_hop(url: Url, destinations: Destinations, deadline: Instant) -> Result<Hop, String> {
-    let client = destinations.client(url.as_str(), time_left(deadline)?)?;
-    let response = client
-        .get(url.clone())
-        .timeout(time_left(deadline)?)
-        .header(header::ACCEPT_ENCODING, "identity")
-        .send()
-        .map_err(|err| -> String {
+fn read_hop(
+    url: Url,
+    destinations: Destinations,
+    deadline: Instant,
+    cancellation: Option<&Cancellation>,
+) -> Result<Hop, String> {
+    let client = destinations.async_client(&url, time_left(deadline)?)?;
+    Cancellation::block_on(cancellation, async {
+        let mut response = client
+            .get(url.clone())
+            .timeout(time_left(deadline)?)
+            .header(header::ACCEPT_ENCODING, "identity")
+            .send()
+            .await
+            .map_err(|err| -> String {
+                if err.is_timeout() {
+                    TIMED_OUT.into()
+                } else {
+                    "web_fetch could not request the page".into()
+                }
+            })?;
+        let status = response.status();
+        if let Some(location) = response.headers().get(header::LOCATION).filter(|_| {
+            matches!(
+                status,
+                StatusCode::MOVED_PERMANENTLY
+                    | StatusCode::FOUND
+                    | StatusCode::SEE_OTHER
+                    | StatusCode::TEMPORARY_REDIRECT
+                    | StatusCode::PERMANENT_REDIRECT
+            )
+        }) {
+            let next = url
+                .join(location.to_str().map_err(|_| "invalid redirect location")?)
+                .map_err(|_| "invalid redirect location")?;
+            return checked_url(next.as_str()).map(Hop::Redirect);
+        }
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| v.len() <= 256)
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_BYTES as u64)
+        {
+            return Err("web_fetch response exceeds 5 MB".into());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|err| -> String {
             if err.is_timeout() {
                 TIMED_OUT.into()
             } else {
-                "web_fetch could not request the page".into()
+                "web_fetch could not read the response".into()
             }
-        })?;
-    let status = response.status();
-    if let Some(location) = response.headers().get(header::LOCATION).filter(|_| {
-        matches!(
+        })? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_BYTES {
+                return Err("web_fetch response exceeds 5 MB".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let mime = content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let (title, body) = match mime.as_str() {
+            "text/html" | "application/xhtml+xml" => {
+                html_to_markdown(&String::from_utf8_lossy(&bytes), &url)?
+            }
+            "text/plain" => (String::new(), String::from_utf8_lossy(&bytes).into_owned()),
+            mime if mime == "application/json" || mime.ends_with("+json") => {
+                let value: Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| "web_fetch received invalid JSON")?;
+                (String::new(), pretty_json(&value)?)
+            }
+            _ => (
+                String::new(),
+                format!("binary {mime}, {} bytes", bytes.len()),
+            ),
+        };
+        Ok(Hop::Page(Page {
+            url,
             status,
-            StatusCode::MOVED_PERMANENTLY
-                | StatusCode::FOUND
-                | StatusCode::SEE_OTHER
-                | StatusCode::TEMPORARY_REDIRECT
-                | StatusCode::PERMANENT_REDIRECT
-        )
-    }) {
-        let next = url
-            .join(location.to_str().map_err(|_| "invalid redirect location")?)
-            .map_err(|_| "invalid redirect location")?;
-        return checked_url(next.as_str()).map(Hop::Redirect);
-    }
-    let content_type = response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| v.len() <= 256)
-        .unwrap_or("application/octet-stream")
-        .to_owned();
-    if response
-        .content_length()
-        .is_some_and(|n| n > MAX_BYTES as u64)
-    {
-        return Err("web_fetch response exceeds 5 MB".into());
-    }
-    let mut bytes = Vec::new();
-    let mut reader = response.take((MAX_BYTES + 1) as u64);
-    let mut chunk = [0; 8192];
-    loop {
-        time_left(deadline)?;
-        let n = reader.read(&mut chunk).map_err(|err| {
-            if time_left(deadline).is_err() || err.kind() == std::io::ErrorKind::TimedOut {
-                TIMED_OUT
-            } else {
-                "web_fetch could not read the response"
-            }
-        })?;
-        if n == 0 {
-            break;
-        }
-        bytes.extend_from_slice(&chunk[..n]);
-        if bytes.len() > MAX_BYTES {
-            return Err("web_fetch response exceeds 5 MB".into());
-        }
-    }
-    let mime = content_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let (title, body) = match mime.as_str() {
-        "text/html" | "application/xhtml+xml" => {
-            html_to_markdown(&String::from_utf8_lossy(&bytes), &url)?
-        }
-        "text/plain" => (String::new(), String::from_utf8_lossy(&bytes).into_owned()),
-        mime if mime == "application/json" || mime.ends_with("+json") => {
-            let value: Value =
-                serde_json::from_slice(&bytes).map_err(|_| "web_fetch received invalid JSON")?;
-            (String::new(), pretty_json(&value)?)
-        }
-        _ => (
-            String::new(),
-            format!("binary {mime}, {} bytes", bytes.len()),
-        ),
-    };
-    Ok(Hop::Page(Page {
-        url,
-        status,
-        content_type,
-        title,
-        body,
-    }))
+            content_type,
+            title,
+            body,
+        }))
+    })
 }
 
 fn pretty_json(value: &Value) -> Result<String, String> {

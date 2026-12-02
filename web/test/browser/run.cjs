@@ -5,6 +5,7 @@ const names = ['stacking', 'picker', 'ids', 'evidence', 'views', 'a11y', 'enroll
 names.push('m779');
 names.push('m778');
 names.push('m780');
+names.push('m781');
 const requested = process.env.SUITES?.split(',').map(n => n.trim()) ?? names;
 const unknown = requested.filter(n => !names.includes(n));
 if (unknown.length) { console.error(`unknown browser suites: ${unknown.join(', ')}`); process.exit(2); }

@@ -4,6 +4,7 @@
 import {makeTurn} from './orchestrator.js';
 import {usageOf} from './subagents.js';
 import {messageOf, liveCallFor, resultIds} from './messages.js';
+import {deliveredRole} from './steering.js';
 
 const allMessages = parts => (parts ?? []).flatMap(p => (p.kind === 'message' ? [p] : p.kind === 'tool' && p.messages ? p.messages : []));
 
@@ -52,7 +53,13 @@ export const isErrorOutput = s => /^\s*error:/i.test(String(s ?? ''));
 export function applyEvent(turn, name, data, now = 0) {
   const parts = turn.parts, last = parts.at(-1);
   if (name.startsWith('subagent_') || ((name === 'tool_call' || name === 'tool_result') && isTaskEvent(turn, data))) return applySubagent(turn, name, data, now);
-  if (name === 'thinking') {
+  if (name === 'injection_delivered') {
+    const injection = data?.injection;
+    if (injection?.id && !parts.some(p => p.kind === 'guidance' && p.id === injection.id)) {
+      closeThinking(turn, now);
+      parts.push({kind: 'guidance', id: injection.id, role: deliveredRole(injection), text: str(injection.text), interrupted: data.interrupted === true});
+    }
+  } else if (name === 'thinking') {
     if (last?.kind === 'thinking' && last.endedAt === null) last.text += str(data);
     else parts.push({kind: 'thinking', text: str(data), startedAt: now, endedAt: null});
   } else if (name === 'delta') {
@@ -66,6 +73,8 @@ export function applyEvent(turn, name, data, now = 0) {
     if (call) call.progress = data;
   } else if (name === 'tool_result') {
     const d = data ?? {};
+    if (d.output === 'error: interrupted by the operator')
+      for (const part of parts) if (part.kind === 'approval' && part.id === d.id) part.orphan = true;
     const p = parts.find(x => x.kind === 'tool' && x.state === 'pending' && d.id && x.id === d.id) ?? parts.find(x => x.kind === 'tool' && x.state === 'pending' && x.name === d.name);
     if (p) { p.output = str(d.output); p.truncated = d.truncated === true; p.state = isErrorOutput(p.output) ? 'error' : 'done'; if (p.name === 'agent_message') confirmMessages(parts, p); }
     else parts.push({kind: 'tool', id: str(d.id), name: str(d.name) || 'tool', args: null, state: isErrorOutput(d.output) ? 'error' : 'done', output: str(d.output), truncated: d.truncated === true});
@@ -235,6 +244,14 @@ export function finishTurn(turn, response, now = 0) {
 /** The operator stopped the stream. What arrived stays. */
 export function stopTurn(turn, now = 0) {
   closeThinking(turn, now); turn.stopped = true; endStream(turn); return turn;
+}
+
+export function splitTurn(turn, interrupted, now = 0) {
+  closeThinking(turn, now);
+  turn.interrupted = interrupted === true;
+  turn.text = answerText(turn);
+  endStream(turn);
+  return turn;
 }
 
 /** "Thinking", "Thought for 4s" or "Thought" when the time is not known (a fallback answer). */

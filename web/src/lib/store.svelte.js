@@ -293,9 +293,10 @@ export function closeProject() {
   ui.project = ''; ui.board = null; ui.settings = null; ui.meta = {}; ui.cardList = null; ui.cardsError = ''; selectCard(''); rememberUrl();
 }
 
-export async function submit(fn, okMessage = '', target = '') {
-  if (ui.busy) return false;
-  ui.busy = true; ui.failure = ''; ui.notice = '';
+export async function submit(fn, okMessage = '', target = '', {concurrent = false} = {}) {
+  if (ui.busy && !concurrent) return false;
+  if (!concurrent) ui.busy = true;
+  ui.failure = ''; ui.notice = '';
   try {
     const r = await fn();
     ui.notice = typeof okMessage === 'function' ? okMessage(r) : okMessage;
@@ -305,7 +306,7 @@ export async function submit(fn, okMessage = '', target = '') {
     ui.failure = e.message;
     ui.receipts = pushReceipt(ui.receipts, makeReceipt(false, e.message, target));
     return false;
-  } finally { ui.busy = false; }
+  } finally { if (!concurrent) ui.busy = false; }
 }
 
 export const createProject = name => submit(async () => {

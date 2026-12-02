@@ -3,7 +3,7 @@
   import {onMount} from 'svelte';
   import Tabs from './Tabs.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
-  import {ui, submit, togglePin, toggleArchive, refreshAgents, cards, projectLabel} from '../lib/store.svelte.js';
+  import {ui, need, submit, togglePin, toggleArchive, refreshAgents, cards, projectLabel} from '../lib/store.svelte.js';
   import UsageRing from './UsageRing.svelte';
   import ContextMeter from './ContextMeter.svelte';
   import UsageTiles from './UsageTiles.svelte';
@@ -25,6 +25,9 @@
   import MessageCall from './MessageCall.svelte';
   import ChildCardBlock from './ChildCardBlock.svelte';
   import ConversationsView from './ConversationsView.svelte';
+  import RunGuidance from './RunGuidance.svelte';
+  import PendingQueue from './PendingQueue.svelte';
+  import RoleNeed from './RoleNeed.svelte';
   import {parseMessageEntry, parseChildCard, pairMessages, messagesPath, readsById, isMessagingLine} from '../lib/messages.js';
   import {callImages, foldAttachments} from '../lib/images.js';
   import {runs as zenRuns, callStats} from '../lib/zen.js';
@@ -36,7 +39,7 @@
   let list = $state(null), listErr = $state('');
   let transcript = $state(null), trErr = $state(''), usage = $state(null), usageErr = $state('');
   let trSource = $state(false), sctx = $state(undefined), sctxErr = $state('');
-  let text = $state(''), inj = $state(null), injErr = $state(''), traces = $state(null), traceErr = $state('');
+  let inj = $state(null), injErr = $state(''), traces = $state(null), traceErr = $state('');
   let goal = $state(''), agent = $state(''), showNew = $state(false);
   let found = $state(null), foundErr = $state(''), rcErr = $state({id: '', msg: ''});
   let runs = $state(null), runsErr = $state(''), runSel = $state(''), runScope = $state('project'), hbNote = $state('operator heartbeat'), reclaimSecs = $state(60), reclaimLimit = $state(2), reclaimed = $state(null);
@@ -114,15 +117,10 @@
   $effect(() => { if (top === 'traces' || (top === 'sessions' && ui.session)) loadTraces(); });
   onMount(() => {
     refreshAgents();
-    const t = setInterval(() => { if (document.hidden) return; loadList(); if (sel) { loadInj(); if (live(sel)) loadTranscript(); } if (top === 'runs') loadRuns(); }, 3000);
+    const t = setInterval(() => { if (document.hidden) return; loadList(); if (sel) { loadInj(); loadTranscript(); } if (top === 'runs') loadRuns(); }, 3000);
     return () => clearInterval(t);
   });
 
-  const inject = kind => submit(async () => {
-    await post(`/sessions/${enc(ui.session)}/inject`, {kind, text: text.trim()});
-    text = '';
-    await Promise.all([loadList(), loadTranscript(), loadInj()]);
-  }, kind === 'steer' ? 'Steer message sent.' : 'Message queued.');
   // Reconcile resolves an unknown session to an outcome the operator confirmed. The badge follows the controller's answer, not the button pressed.
   const reconcile = outcome => { const id = ui.session; rcErr = {id: '', msg: ''}; return submit(async () => {
     try {
@@ -131,7 +129,7 @@
       list = withStatus(list, id, st); found = withStatus(found, id, st);
     } catch (e) { rcErr = {id, msg: e.message}; throw e; }
   }, `Session reconciled as ${outcome}.`, id); };
-  const stop = () => submit(async () => { await post(`/sessions/${enc(ui.session)}/stop`, {project_id: sel?.project || ui.project}); await loadList(); }, 'Session stopped.');
+  const stop = () => submit(async () => { await post(`/sessions/${enc(ui.session)}/inject`, {kind: 'stop'}); await loadList(); }, 'Session stopped.', ui.session, {concurrent: true});
   const create = () => submit(async () => {
     const s = await post('/sessions', {agent, project: ui.project, goal: goal.trim()});
     goal = ''; agent = ''; showNew = false; ui.session = s.id; await loadList();
@@ -153,7 +151,7 @@
   const topTabs = [{id: 'sessions', label: 'Sessions'}, {id: 'traces', label: 'Traces'}, {id: 'runs', label: 'Runs'}, {id: 'broadcast', label: 'Broadcast'}];
   // M773: a subagent's session is read-only for messages; it links to its parent.
   const parentOf = $derived(sel?.parent_id || '');
-  const canSend = $derived(sel && live(sel) && !parentOf && text.trim() && !ui.busy);
+  const stopNeed = $derived(need('POST', '/sessions/id/inject'));
   const isSubEntry = t => t?.role === 'subagent' && !!parseSubagentEntry(t.text);
   // M775: a message entry next to the agent_message call that made it joins that call (t.messages); the rest stand alone.
   function shown(list) {
@@ -196,6 +194,8 @@
   {@const j = trSource ? null : entryJson(t.text)}{@const wide = !trSource && /^\s*[{[]/.test(t.text) && j === null && /(?<![\w.])-?\d{16,}(?![\w.])/.test(t.text)}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <li data-role={t.role}>{#if ui.chatDensity === 'compact'}<LineHead role={t.role} at={t.at} {zen} />{:else}<div class="between"><b title={zen ? clock(t.at) : undefined}>{t.role}</b>{#if zen}<time class="sr" datetime={t.at}>{clock(t.at)}</time>{:else}<time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time>{/if}</div>{/if}
+      {#if ['steer', 'queued'].includes(t.role)}<span class="badge plain" data-delivered>delivered</span>{/if}
+      {#if t.role === 'assistant_interrupted'}<span class="badge" data-tone="warn" data-interrupted>interrupted</span>{/if}
       {#if isSubEntry(t) && !trSource}<SubagentBlock part={parseSubagentEntry(t.text)} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />
       {:else if isMsgEntry(t) && !trSource}{@const m = parseMessageEntry(t.text)}<MessageRow msg={m} readBy={sReads?.get(m.id)} />
       {:else if t.role === 'tool' && isMessagingLine(entryCall(t)) && !trSource}<MessageCall call={entryCall(t)} reads={sReads} />
@@ -304,13 +304,14 @@
               <span class="badge" data-session={sel.status} data-detail-status title={canReconcile(sel) ? UNKNOWN_HINT : null}><span class="shape" aria-hidden="true"></span>{sel.status}</span>
             </header>
             <div class="body">
-              {#if parentOf}<div class="note info slim cluster" role="status" data-child-session>Subagent session: read-only. Continue in the parent chat.
+              {#if parentOf}<div class="note info slim cluster" role="status" data-child-session>Subagent transcript: read-only. Guide the subagent here while it runs.
                 <button type="button" class="btn small" data-open-parent onclick={() => (ui.session = parentOf)}>Open the parent session</button>
                 <button type="button" class="btn small" data-open-parent-chat onclick={() => { ui.chatOpenSession = parentOf; ui.view = 'chat'; }}>Open the parent chat</button></div>{/if}
               {#if canReconcile(sel)}<p class="note warn" role="status" data-unknown-note><b>Outcome unknown.</b> {UNKNOWN_HINT} Choose the outcome you confirmed from the logs, the worktree or the card; the controller does not guess it.</p>{/if}
               <p class="small muted">{#if usage && usage.records}Ring: cache read share {pct(stats.cacheShare)}. Input {num(usage.input_tokens)} | output {num(usage.output_tokens)} tokens. The API reports no context window size, so this is not a "context used" gauge.{:else if usage}No usage recorded for this session, so the ring shows n/a.{:else if usageErr}Usage unavailable: {usageErr}{:else}Loading usage...{/if}</p>
               <div class="cluster">
-                <ConfirmButton label="Stop session" confirmLabel="Confirm stop" disabled={ui.busy || !live(sel)} onconfirm={stop} />
+                <ConfirmButton label="Stop session" confirmLabel="Confirm stop" disabled={!live(sel) || !!stopNeed} onconfirm={stop} />
+                <RoleNeed need={stopNeed} what="Stop the session" />
                 {#if !live(sel)}<span class="faint small">This session is {sel.status}; it cannot take new messages.</span>{/if}
               </div>
               <div class="reconcile" data-reconcile>
@@ -372,12 +373,12 @@
               {:else if inj}
                 {#if !queued.pending.length}<p class="hint">Nothing is waiting. {inj.length ? `${inj.length} earlier ${inj.length === 1 ? 'message was' : 'messages were'} sent.` : 'Nothing has been sent to this session.'}</p>
                 {:else}
-                  <ol class="plain stack tight" aria-label="Pending injections, oldest first">
+                  <ol class="plain stack tight" aria-label="Pending injections">
                     {#each queued.pending as r, i (r.id)}
                       <li class="item-card"><div class="between"><span class="cluster"><span class="pos" aria-label="Position {i + 1}">{i + 1}</span><span class="badge" data-tone="warn"><span class="shape" aria-hidden="true"></span>pending</span><b>{r.kind}</b></span>
                         <span class="faint xs">sent {relTime(r.created_at, ui.now)}</span></div>
                         <div style="margin-top:var(--s-2)"><Markdown text={r.text} label="{r.kind} message" compact /></div>
-                        <p class="sub">{r.kind === 'steer' ? 'Delivered after the next tool call.' : 'Delivered as the next turn.'}</p></li>
+                        <p class="sub">{r.kind === 'steer' ? 'Interrupts the current turn.' : 'Delivered after the current turn ends.'}</p></li>
                     {/each}
                   </ol>
                 {/if}
@@ -392,22 +393,16 @@
                     </div></details>
                 {/if}
               {/if}
-              <p class="hint">Queued messages cannot be changed here.<InfoNote topic="queued messages">Queued messages cannot be edited, reordered or removed here: the controller has no endpoint for that, so no such control is shown.</InfoNote></p>
             </div>
           </section>
 
           <section class="panel" aria-labelledby="ct-h">
             <header><h2 id="ct-h">Steer or queue a message</h2></header>
-            <form class="body form" onsubmit={e => e.preventDefault()}>
-              <label class="field"><span>Message to the agent</span><textarea rows="3" bind:value={text} disabled={!live(sel) || !!parentOf}></textarea></label>
-              <div class="cluster">
-                <button class="btn primary" disabled={!canSend} onclick={() => inject('steer')} title="Deliver after the agent's next tool call">Steer</button>
-                <button class="btn" disabled={!canSend} onclick={() => inject('queue')} title="Deliver as the next turn">Queue</button>
-              </div>
-              {#if parentOf}<p class="hint" data-child-locked>Subagent session: read-only. Continue in the parent chat.</p>
-              {:else if !live(sel)}<p class="hint">This session is {sel.status}; it cannot take new messages.</p>{/if}
-              <p class="hint"><InfoNote topic="steer, queue and stop">Steer injects after the next tool call. Queue waits for the next turn. Stop ends the session and is separate from both. Delivery is not guaranteed if the turn has already finished.</InfoNote></p>
-            </form>
+            <div class="body">
+              {#if live(sel)}{#key sel.id}<RunGuidance session={sel.id} showStop={false} />{/key}
+              {:else}<PendingQueue session={sel.id} /><p class="hint">This session is {sel.status}; it cannot take new messages.</p>{/if}
+              <InfoNote topic="steer, queue and stop">Steer interrupts the current turn. Queue starts a new turn after the current turn ends. Stop ends the session.</InfoNote>
+            </div>
           </section>
 
           <section class="panel" aria-labelledby="us-h">

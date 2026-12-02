@@ -8,14 +8,14 @@
   import {post, enc} from '../lib/api.js';
   import {DEFAULT_ATTEMPTS, MAX_ATTEMPTS, attemptsProblem, attemptsPayload, autoRunView} from '../lib/autorun.js';
   import {shortId} from '../lib/format.js';
-  let {card} = $props();
+  let {card, onrunning = undefined} = $props();
   const uid = Math.random().toString(36).slice(2, 7);
   let attempts = $state(String(DEFAULT_ATTEMPTS)), running = $state(false), view = $state(null), err = $state(''), forCard = '';
   $effect(() => { if (card.id !== forCard) { forCard = card.id; view = null; err = ''; attempts = String(DEFAULT_ATTEMPTS); } });
   const problem = $derived(attemptsProblem(attempts));
 
   async function run() {
-    if (problem || running) return; const id = card.id; running = true; err = ''; view = null;
+    if (problem || running) return; const id = card.id; running = true; onrunning?.(id, true); err = ''; view = null;
     const ok = await submit(async () => {
       const r = await post(`/cards/${enc(id)}/auto-run`, attemptsPayload(attempts), 600000);
       if (id !== card.id) return r;
@@ -25,7 +25,7 @@
       return r;
     }, r => `Automatic run of ${card.title}: ${r?.status ?? 'no status'}.`, card.title);
     if (!ok && id === card.id) err = ui.failure;
-    running = false;
+    running = false; onrunning?.(id, false);
   }
   // M7.28: steps_summary names only the tools; the transcript in the Overview tab has each call with its arguments and output.
   async function showTranscript() {

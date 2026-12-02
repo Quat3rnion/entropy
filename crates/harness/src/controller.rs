@@ -82,6 +82,7 @@ pub struct Controller {
     pub budgets: BudgetLedger,
     pub agents: Arc<AgentRegistry>,
     pub sessions: Arc<SessionRegistry>,
+    pub(crate) card_streams: crate::card_run::CardStreams,
     pub traces: Arc<TraceStore>,
     pub usage: Arc<UsageLedger>,
     pub pricing: Arc<crate::pricing::Pricing>,
@@ -134,6 +135,7 @@ impl Controller {
         let _ = crate::web_search::bundled::ensure_registered(&plugin_store);
         let controller = Self {
             dispatcher: Dispatcher::new(board.clone(), capacity),
+            card_streams: Default::default(),
             journal: Journal::open(&dir.join("journal.db")).map_err(|e| e.to_string())?,
             budgets: BudgetLedger::open(&dir.join("budget.db")).map_err(|e| e.to_string())?,
             agents: Arc::new(
@@ -560,11 +562,11 @@ impl Controller {
         }
         for (index, entry) in transcript.iter().enumerate() {
             match entry.role.as_str() {
-                "assistant" => earlier.push(ModelMessage::Assistant {
+                "assistant" | "assistant_interrupted" => earlier.push(ModelMessage::Assistant {
                     text: entry.text.clone(),
                     tool_calls: Vec::new(),
                 }),
-                "user" => {
+                "user" | "steer" | "queued" => {
                     let records = transcript
                         .get(index + 1)
                         .filter(|next| next.role == "attachments")
@@ -685,6 +687,9 @@ impl Controller {
                     audit_goal: Some(input),
                     system_extra: Some(system),
                     observer: Some(&observer),
+                    sessions: session_id.map(|_| self.sessions.as_ref()),
+                    session_id,
+                    initial_user_recorded: true,
                     tool_errors_to_model: true,
                     checkpoint,
                     interactions: Some(crate::tools::InteractionContext {
@@ -710,52 +715,7 @@ impl Controller {
             });
             // Forward events on this thread while the loop runs; the channel
             // closes when the loop's adapter and observer are dropped.
-            // Recorded sessions keep each tool call with its result, so a
-            // reloaded transcript shows the same rows as the live stream.
-            let mut calls: std::collections::HashMap<String, (String, serde_json::Value)> =
-                std::collections::HashMap::new();
             for event in receiver.iter() {
-                if let Some(id) = session_id {
-                    match &event {
-                        chat_model::ChatEvent::ToolCall {
-                            id: call,
-                            name,
-                            arguments,
-                        } => {
-                            calls.insert(call.clone(), (name.clone(), arguments.clone()));
-                        }
-                        chat_model::ChatEvent::ToolResult {
-                            id: call,
-                            name,
-                            output,
-                        } => {
-                            let arguments = calls
-                                .remove(call)
-                                .map(|(_, arguments)| arguments)
-                                .unwrap_or(serde_json::Value::Null);
-                            if name == "task"
-                                && output.contains("\n\nfull transcript: session ses-")
-                            {
-                                if let Some(sink) = sink.as_mut() {
-                                    sink(event);
-                                }
-                                continue;
-                            }
-                            let entry = serde_json::json!({
-                                "name": name, "arguments": arguments, "output": output
-                            });
-                            let _ = self.sessions.append(id, "tool", &entry.to_string());
-                        }
-                        chat_model::ChatEvent::ModelSwitched { from, to, reason } => {
-                            let _ = self.sessions.append(
-                                id,
-                                "system",
-                                &format!("model switched from {from} to {to}: {reason}"),
-                            );
-                        }
-                        _ => {}
-                    }
-                }
                 if let Some(sink) = sink.as_mut() {
                     sink(event);
                 }
@@ -781,7 +741,8 @@ impl Controller {
         if stopped {
             return Err("Session stopped.".into());
         }
-        let text = if direct {
+        let direct_only = direct && record.turns == 0;
+        let text = if direct_only {
             let output = steps
                 .last()
                 .ok_or("Subagent did not start.")?
@@ -800,7 +761,7 @@ impl Controller {
             text,
             thinking: Some(record.thinking).filter(|text| !text.is_empty()),
             tools_used: steps.into_iter().filter_map(|step| step.tool).collect(),
-            model: (!direct).then_some(record.model),
+            model: (!direct_only).then_some(record.model),
         })
     }
 
@@ -962,7 +923,13 @@ impl Controller {
             .enumerate()
             .rev()
             .find_map(|(i, entry)| {
-                if entry.reverted || entry.role != "user" {
+                if entry.reverted {
+                    return None;
+                }
+                if matches!(entry.role.as_str(), "steer" | "queued") {
+                    return Some(entry.index);
+                }
+                if entry.role != "user" {
                     return None;
                 }
                 let command = entries[i + 1..]
@@ -2428,6 +2395,9 @@ impl Controller {
             if session.parent_id.is_some() {
                 return Err("Child sessions are read-only in chat.".into());
             }
+            if session.card_id.is_some() {
+                return Err("Guide card runs from the card inspector.".into());
+            }
             Some(session)
         } else {
             None
@@ -2505,6 +2475,9 @@ impl Controller {
             self.sessions
                 .resume_stopped(id)
                 .map_err(|err| err.to_string())?;
+            self.sessions
+                .set_status(id, crate::sessions::SessionStatus::Running)
+                .map_err(|err| err.to_string())?;
         }
         if let Some((file, _)) = command {
             response.commands.push(file.name.clone());
@@ -2572,6 +2545,12 @@ impl Controller {
         }
 
         if !is_command {
+            if let (Some(id), Some(emit)) = (session_id, sink.as_deref_mut()) {
+                emit(chat_model::ChatEvent::SessionStarted {
+                    session_id: id.into(),
+                    message_index: response.message_index,
+                });
+            }
             let request_event = crate::plugin_api::envelope(
                 "model_request",
                 serde_json::json!({
@@ -2583,6 +2562,9 @@ impl Controller {
                 .emit("model_request", &request_event, true)
                 .blocked
             {
+                if let Some(id) = session_id {
+                    let _ = self.sessions.fail_running(id);
+                }
                 response.error = Some(reason.clone());
                 response.text = format!("Model request blocked by plugin: {reason}");
                 return Ok(response);
@@ -2647,6 +2629,9 @@ impl Controller {
                             let permit = match permit {
                                 Ok(permit) => permit,
                                 Err(err) => {
+                                    if let Some(id) = session_id {
+                                        let _ = self.sessions.fail_running(id);
+                                    }
                                     let message = if let Ok(name) = self.providers.get(&provider.id)
                                     {
                                         let found = name.and_then(|provider| {
@@ -2735,7 +2720,16 @@ impl Controller {
 
         let parent = task_parent.into_inner().map_err(|err| err.to_string())?;
         if let Some(id) = session_id.or_else(|| parent.as_ref().map(|s| s.id.as_str())) {
-            let _ = self.sessions.append(id, "assistant", &response.text);
+            if session_id.is_none()
+                || is_command
+                || response.model.is_none()
+                || response.error.is_some()
+            {
+                let _ = self.sessions.append(id, "assistant", &response.text);
+            }
+            if !is_command && response.error.is_some() {
+                let _ = self.sessions.fail_running(id);
+            }
             if session_id.is_none() {
                 if !self.sessions.is_stopped(id) {
                     let _ = self.sessions.set_status(

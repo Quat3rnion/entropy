@@ -31,6 +31,7 @@ struct Request {
     destinations: Destinations,
     deadline: Instant,
     reply: mpsc::Sender<Result<String, String>>,
+    cancellation: Option<crate::subagents::Cancellation>,
 }
 
 struct Worker {
@@ -132,6 +133,28 @@ impl Browser {
         args: &Value,
         allowlist: &[String],
     ) -> Result<String, String> {
+        self.call_in_run(
+            project,
+            card,
+            session,
+            attachment_scope,
+            args,
+            allowlist,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn call_in_run(
+        &self,
+        project: &str,
+        card: Option<&str>,
+        session: Option<&str>,
+        attachment_scope: Option<(Arc<AttachmentStore>, String)>,
+        args: &Value,
+        allowlist: &[String],
+        cancellation: Option<&crate::subagents::Cancellation>,
+    ) -> Result<String, String> {
         let destinations = self.destinations(allowlist)?;
         let action = args["action"]
             .as_str()
@@ -193,6 +216,7 @@ impl Browser {
             destinations,
             reply,
             deadline,
+            cancellation: cancellation.map(|token| token.for_operation()),
         })
         .map_err(|_| "browser is busy")?;
         receive
@@ -234,6 +258,14 @@ fn serve(recv: mpsc::Receiver<Request>, root: PathBuf, executable: PathBuf) {
                 Err(_) => break,
             }
         };
+        if let Some(reason) = request
+            .cancellation
+            .as_ref()
+            .and_then(|token| token.reason())
+        {
+            let _ = request.reply.send(Err(reason.into()));
+            continue;
+        }
         if request.deadline <= Instant::now() {
             let _ = request.reply.send(Err("browser action timed out".into()));
             continue;
@@ -258,8 +290,13 @@ fn serve(recv: mpsc::Receiver<Request>, root: PathBuf, executable: PathBuf) {
                 active = None;
             }
             let open = if active.is_none() && action == "open" {
-                Page::launch(&executable, request.destinations.clone(), request.deadline)
-                    .map(|page| active = Some((request.scope, request.destinations, page)))
+                Page::launch(
+                    &executable,
+                    request.destinations.clone(),
+                    request.deadline,
+                    request.cancellation.clone(),
+                )
+                .map(|page| active = Some((request.scope, request.destinations, page)))
             } else {
                 Ok(())
             };
@@ -268,14 +305,19 @@ fn serve(recv: mpsc::Receiver<Request>, root: PathBuf, executable: PathBuf) {
                 let (_, _, page) = active
                     .as_mut()
                     .ok_or("no browser session; use browser open first")?;
+                page.cancellation.clone_from(&request.cancellation);
                 let result = page.action(
                     &root,
                     &request.args,
                     request.deadline,
                     request.attachment_scope.as_ref(),
                 );
-                if result.is_err() && (action == "open" || page.failed) {
+                let interrupted = page.cancellation.take().and_then(|token| token.reason());
+                if interrupted.is_some() || (result.is_err() && (action == "open" || page.failed)) {
                     active = None;
+                }
+                if let Some(reason) = interrupted {
+                    return Err(reason.into());
                 }
                 result
             })
@@ -296,6 +338,7 @@ struct Page {
     loaded: Option<String>,
     failed: bool,
     proxy: Proxy,
+    cancellation: Option<crate::subagents::Cancellation>,
 }
 
 impl Drop for Page {
@@ -326,6 +369,7 @@ impl Page {
         binary: &Path,
         destinations: Destinations,
         deadline: Instant,
+        cancellation: Option<crate::subagents::Cancellation>,
     ) -> Result<Self, String> {
         let binary = binary.canonicalize().map_err(|_| MISSING)?;
         let proxy = Proxy::start(destinations).map_err(|err| format!("browser proxy: {err}"))?;
@@ -404,6 +448,7 @@ impl Page {
             loaded: None,
             failed: false,
             proxy,
+            cancellation,
         };
         page.writer = Some(
             thread::Builder::new()
@@ -479,19 +524,28 @@ impl Page {
     }
 
     fn next(&mut self, deadline: Instant) -> Result<Value, String> {
-        if Instant::now() >= deadline {
-            self.failed = true;
-            return Err("Chromium CDP timed out".into());
-        }
-        self.receive
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|err| {
+        loop {
+            if let Some(reason) = self.cancellation.as_ref().and_then(|token| token.reason()) {
                 self.failed = true;
-                match err {
-                    mpsc::RecvTimeoutError::Timeout => "Chromium CDP timed out".into(),
-                    mpsc::RecvTimeoutError::Disconnected => "Chromium closed its CDP pipe".into(),
+                return Err(reason.into());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                self.failed = true;
+                return Err("Chromium CDP timed out".into());
+            }
+            match self
+                .receive
+                .recv_timeout(left.min(Duration::from_millis(50)))
+            {
+                Ok(frame) => return Ok(frame),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.failed = true;
+                    return Err("Chromium closed its CDP pipe".into());
                 }
-            })
+            }
+        }
     }
 
     fn remember_load(&mut self, frame: &Value) {

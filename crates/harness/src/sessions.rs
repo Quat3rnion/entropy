@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex, Weak,
 };
 use uuid::Uuid;
@@ -53,6 +53,8 @@ pub struct Injection {
     pub state: InjectionState,
     pub created_at: DateTime<Utc>,
     pub delivered_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_index: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,8 +102,15 @@ impl std::error::Error for SessionError {}
 #[derive(Debug)]
 pub struct SessionRegistry {
     conn: Mutex<Connection>,
-    cancels: Mutex<HashMap<String, Weak<AtomicBool>>>,
+    cancels: Mutex<HashMap<String, Weak<SessionSignals>>>,
     child_cards: std::sync::OnceLock<Mutex<crate::delegation::ChildTranscripts>>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SessionSignals {
+    pub stopped: AtomicBool,
+    pub steering: AtomicBool,
+    pub generation: AtomicU64,
 }
 
 impl SessionRegistry {
@@ -144,6 +153,18 @@ impl SessionRegistry {
              );",
         )
         .map_err(|e| SessionError::Io(e.to_string()))?;
+        if conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('injections') WHERE name='position'",
+                [],
+                |row| row.get::<_, u32>(0),
+            )
+            .map_err(|e| SessionError::Io(e.to_string()))?
+            == 0
+        {
+            conn.execute("ALTER TABLE injections ADD COLUMN position INTEGER", [])
+                .map_err(|e| SessionError::Io(e.to_string()))?;
+        }
         let has_rewind = conn
             .query_row(
                 "SELECT count(*) FROM pragma_table_info('transcript') WHERE name='rewind_id'",
@@ -421,9 +442,19 @@ impl SessionRegistry {
 
     /// Stop this session and its active descendants in one transaction.
     pub(crate) fn stop(&self, id: &str, project: Option<&str>) -> Result<(), SessionError> {
+        self.stop_with_injection(id, project, None)
+    }
+
+    pub(crate) fn stop_with_injection(
+        &self,
+        id: &str,
+        project: Option<&str>,
+        injection: Option<&Injection>,
+    ) -> Result<(), SessionError> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.lock()?;
-        let changed = conn
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(Self::injection_error)?;
+        let changed = tx
             .prepare(
                 "WITH RECURSIVE family(id) AS (
                  SELECT id FROM sessions WHERE id = ?1 AND (?2 IS NULL OR project = ?2)
@@ -443,17 +474,32 @@ impl SessionRegistry {
         if changed.is_empty() {
             return Err(SessionError::NotFound(id.to_string()));
         }
+        if let Some(injection) = injection {
+            tx.execute(
+                "UPDATE injections SET state='delivered', delivered_at=?2 WHERE id=?1",
+                params![injection.id, now],
+            )
+            .map_err(Self::injection_error)?;
+        }
+        for id in &changed {
+            tx.execute(
+                "UPDATE injections SET state='rejected' WHERE session_id=?1 AND state='pending'",
+                [id],
+            )
+            .map_err(Self::injection_error)?;
+        }
+        tx.commit().map_err(Self::injection_error)?;
         if let Ok(cancels) = self.cancels.lock() {
             for id in changed {
                 if let Some(token) = cancels.get(&id).and_then(Weak::upgrade) {
-                    token.store(true, Ordering::Release);
+                    token.stopped.store(true, Ordering::Release);
                 }
             }
         }
         Ok(())
     }
 
-    pub(crate) fn cancellation(&self, id: &str) -> Arc<AtomicBool> {
+    pub(crate) fn cancellation(&self, id: &str) -> Arc<SessionSignals> {
         // Match stop's lock order to avoid losing a Stop between the durable
         // state read and token registration.
         self.lock()
@@ -471,11 +517,20 @@ impl SessionRegistry {
                         |row| row.get(0),
                     )
                     .unwrap_or(true);
-                let token = Arc::new(AtomicBool::new(stopped));
+                let token = Arc::new(SessionSignals {
+                    stopped: AtomicBool::new(stopped),
+                    steering: AtomicBool::new(Self::has_steer(&conn, id)),
+                    generation: AtomicU64::new(0),
+                });
                 cancels.insert(id.to_string(), Arc::downgrade(&token));
                 Some(token)
             })
-            .unwrap_or_else(|| Arc::new(AtomicBool::new(true)))
+            .unwrap_or_else(|| {
+                Arc::new(SessionSignals {
+                    stopped: AtomicBool::new(true),
+                    ..SessionSignals::default()
+                })
+            })
     }
 
     pub fn append(&self, id: &str, role: &str, text: &str) -> Result<(), SessionError> {
@@ -871,17 +926,20 @@ impl SessionRegistry {
         kind: InjectionKind,
         text: &str,
     ) -> Result<Injection, SessionError> {
-        let conn = self.lock()?;
-        let session = conn
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(Self::injection_error)?;
+        let status: String = tx
             .query_row(
-                "SELECT id FROM sessions WHERE id = ?1",
+                "SELECT status FROM sessions WHERE id = ?1",
                 params![session_id],
                 |row| row.get::<_, String>(0),
             )
             .optional()
             .map_err(|e| SessionError::Io(e.to_string()))?
             .ok_or_else(|| SessionError::NotFound(session_id.to_string()))?;
-        let _ = session;
+        if kind != InjectionKind::Stop && !matches!(status.as_str(), "running" | "waiting") {
+            return Err(SessionError::Io("the session is not active".into()));
+        }
         let injection = Injection {
             id: format!("inj-{}", Uuid::new_v4()),
             session_id: session_id.to_string(),
@@ -890,10 +948,12 @@ impl SessionRegistry {
             state: InjectionState::Pending,
             created_at: Utc::now(),
             delivered_at: None,
+            message_index: None,
         };
-        conn.execute(
-            "INSERT INTO injections (id, session_id, kind, text, state, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        tx.execute(
+            "INSERT INTO injections (id, session_id, kind, text, state, created_at, position)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6,
+                (SELECT coalesce(max(coalesce(position, rowid)), 0) + 1 FROM injections WHERE session_id=?2))",
             params![
                 injection.id,
                 injection.session_id,
@@ -908,15 +968,31 @@ impl SessionRegistry {
             ],
         )
         .map_err(|e| SessionError::Io(format!("inject: {e}")))?;
+        tx.commit().map_err(Self::injection_error)?;
+        if kind == InjectionKind::Steer {
+            if let Ok(cancels) = self.cancels.lock() {
+                if let Some(token) = cancels.get(session_id).and_then(Weak::upgrade) {
+                    token.steering.store(true, Ordering::Release);
+                    token.generation.fetch_add(1, Ordering::Release);
+                }
+            }
+        }
         Ok(injection)
     }
 
     pub fn injections(&self, session_id: &str) -> Result<Vec<Injection>, SessionError> {
         let conn = self.lock()?;
+        Self::read_injections(&conn, session_id)
+    }
+
+    fn read_injections(
+        conn: &Connection,
+        session_id: &str,
+    ) -> Result<Vec<Injection>, SessionError> {
         let mut stmt = conn
             .prepare(
                 "SELECT id, session_id, kind, text, state, created_at, delivered_at
-                 FROM injections WHERE session_id = ?1 ORDER BY created_at",
+                 FROM injections WHERE session_id = ?1 ORDER BY coalesce(position, rowid), rowid",
             )
             .map_err(|e| SessionError::Io(e.to_string()))?;
         let rows = stmt
@@ -943,6 +1019,7 @@ impl SessionRegistry {
                     delivered_at: delivered
                         .map(|v| v.parse().map_err(|_| rusqlite::Error::InvalidQuery))
                         .transpose()?,
+                    message_index: None,
                 })
             })
             .map_err(|e| SessionError::Io(e.to_string()))?;
@@ -950,27 +1027,167 @@ impl SessionRegistry {
             .map_err(|e| SessionError::Io(e.to_string()))
     }
 
-    /// Take the oldest pending injection and mark it delivered. The worker
-    /// calls this between tool calls; stop must be handled before steer.
-    pub fn take_injection(&self, session_id: &str) -> Result<Option<Injection>, SessionError> {
-        let pending: Vec<Injection> = self
-            .injections(session_id)?
+    fn injection_error(error: rusqlite::Error) -> SessionError {
+        SessionError::Io(error.to_string())
+    }
+
+    fn has_steer(conn: &Connection, id: &str) -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM injections WHERE session_id=?1 AND kind='steer' AND state='pending')",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap_or(false)
+    }
+
+    fn signal_steer(&self, id: &str, value: bool) {
+        if let Ok(cancels) = self.cancels.lock() {
+            if let Some(token) = cancels.get(id).and_then(Weak::upgrade) {
+                token.steering.store(value, Ordering::Release);
+            }
+        }
+    }
+
+    /// Edit, move before another pending entry (or to the end), or cancel.
+    /// All changes are serialized with delivery.
+    pub(crate) fn update_queue(
+        &self,
+        session_id: &str,
+        id: &str,
+        text: Option<&str>,
+        before: Option<Option<&str>>,
+        cancel: bool,
+    ) -> Result<(), SessionError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(Self::injection_error)?;
+        let mut queue: Vec<_> = Self::read_injections(&tx, session_id)?
             .into_iter()
-            .filter(|i| i.state == InjectionState::Pending)
+            .filter(|i| i.kind == InjectionKind::Queue && i.state == InjectionState::Pending)
+            .map(|i| i.id)
             .collect();
-        let Some(injection) = pending.first() else {
+        let from = queue
+            .iter()
+            .position(|item| item == id)
+            .ok_or_else(|| SessionError::Io("the queued message is not pending".into()))?;
+        if cancel {
+            tx.execute("UPDATE injections SET state='rejected' WHERE id=?1", [id])
+                .map_err(Self::injection_error)?;
+        }
+        if let Some(text) = text {
+            tx.execute(
+                "UPDATE injections SET text=?2 WHERE id=?1",
+                params![id, text],
+            )
+            .map_err(Self::injection_error)?;
+        }
+        if let Some(before) = before {
+            if before != Some(id) {
+                let entry = queue.remove(from);
+                let to = before
+                    .map(|key| {
+                        queue.iter().position(|item| item == key).ok_or_else(|| {
+                            SessionError::Io("the destination is not pending".into())
+                        })
+                    })
+                    .transpose()?
+                    .unwrap_or(queue.len());
+                queue.insert(to, entry);
+                let base: i64 = tx.query_row(
+                    "SELECT coalesce(max(coalesce(position, rowid)), 0) FROM injections WHERE session_id=?1",
+                    [session_id],
+                    |row| row.get(0),
+                ).map_err(Self::injection_error)?;
+                for (index, id) in queue.iter().enumerate() {
+                    tx.execute(
+                        "UPDATE injections SET position=?2 WHERE id=?1",
+                        params![id, base + index as i64 + 1],
+                    )
+                    .map_err(Self::injection_error)?;
+                }
+            }
+        }
+        tx.commit().map_err(Self::injection_error)
+    }
+
+    pub fn take_injection(&self, session_id: &str) -> Result<Option<Injection>, SessionError> {
+        self.deliver_injection(session_id, None, false)
+    }
+
+    pub(crate) fn deliver_injection(
+        &self,
+        session_id: &str,
+        kind: Option<InjectionKind>,
+        transcript: bool,
+    ) -> Result<Option<Injection>, SessionError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(Self::injection_error)?;
+        let Some(injection) = Self::read_injections(&tx, session_id)?
+            .into_iter()
+            .filter(|i| {
+                i.state == InjectionState::Pending && kind.is_none_or(|kind| kind == i.kind)
+            })
+            .min_by_key(|i| {
+                if transcript {
+                    match i.kind {
+                        InjectionKind::Stop => 0,
+                        InjectionKind::Steer => 1,
+                        InjectionKind::Queue => 2,
+                    }
+                } else {
+                    0
+                }
+            })
+        else {
+            if kind.is_none() && transcript {
+                // Close the acceptance window atomically with finding the queue empty.
+                tx.execute(
+                    "UPDATE sessions SET status='completed', updated_at=?2 WHERE id=?1 AND status='running'",
+                    params![session_id, Utc::now().to_rfc3339()],
+                ).map_err(Self::injection_error)?;
+                tx.commit().map_err(Self::injection_error)?;
+            }
             return Ok(None);
         };
-        let conn = self.lock()?;
-        conn.execute(
+        let at = Utc::now();
+        tx.execute(
             "UPDATE injections SET state = 'delivered', delivered_at = ?1 WHERE id = ?2",
-            params![Utc::now().to_rfc3339(), injection.id],
+            params![at.to_rfc3339(), injection.id],
         )
-        .map_err(|e| SessionError::Io(e.to_string()))?;
+        .map_err(Self::injection_error)?;
+        let message_index = if transcript && injection.kind != InjectionKind::Stop {
+            tx.execute(
+                "INSERT INTO transcript (session_id, at, role, text) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    session_id,
+                    at.to_rfc3339(),
+                    if injection.kind == InjectionKind::Steer {
+                        "steer"
+                    } else {
+                        "queued"
+                    },
+                    injection.text
+                ],
+            )
+            .map_err(Self::injection_error)?;
+            let index = tx.last_insert_rowid();
+            tx.execute(
+                "DELETE FROM session_rewinds WHERE session_id=?1",
+                [session_id],
+            )
+            .map_err(Self::injection_error)?;
+            Some(index)
+        } else {
+            None
+        };
+        tx.commit().map_err(Self::injection_error)?;
+        if injection.kind == InjectionKind::Steer {
+            self.signal_steer(session_id, Self::has_steer(&conn, session_id));
+        }
         Ok(Some(Injection {
             state: InjectionState::Delivered,
-            delivered_at: Some(Utc::now()),
-            ..injection.clone()
+            delivered_at: Some(at),
+            message_index,
+            ..injection
         }))
     }
 
