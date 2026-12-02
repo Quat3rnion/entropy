@@ -84,6 +84,70 @@ impl Api {
                 }
             }
             ("GET", ["api", "sandbox"]) => ok(json!(crate::sandbox::runtime())),
+            #[cfg(target_os = "linux")]
+            ("GET", ["api", "workstations"]) => {
+                let Some(project) = query_param_text(path, "project") else {
+                    return bad("project is required");
+                };
+                match self.workstation_sandbox(&project).and_then(|sandbox| {
+                    crate::workstation::Workstation::list(
+                        &self.controller.dir,
+                        &project,
+                        &sandbox,
+                        &self.controller.sessions,
+                    )
+                }) {
+                    Ok(rows) => ok(json!({"workstations": rows})),
+                    Err(err) => bad(&err),
+                }
+            }
+            #[cfg(target_os = "linux")]
+            (
+                "POST",
+                ["api", "workstations", project, agent, action @ ("reset" | "snapshot" | "prune")],
+            ) => {
+                let project = percent_decode(project);
+                let agent = percent_decode(agent);
+                let (sandbox, workstation) =
+                    match self.workstation_sandbox(&project).and_then(|sandbox| {
+                        let workstation = crate::workstation::Workstation::open(
+                            &self.controller.dir,
+                            &project,
+                            &agent,
+                            &sandbox.settings.workstation,
+                            false,
+                        )?;
+                        Ok((sandbox, workstation))
+                    }) {
+                        Ok(value) => value,
+                        Err(err) => return bad(&err),
+                    };
+                let outcome = match *action {
+                    "reset" => {
+                        let payload = parse_json(body);
+                        let Some(part) = payload["part"].as_str() else {
+                            return bad("part is required");
+                        };
+                        workstation
+                            .reset(part)
+                            .and_then(|()| {
+                                workstation.summary(&self.controller.dir, &sandbox, None)
+                            })
+                            .map(|summary| json!(summary))
+                    }
+                    "prune" => workstation
+                        .prune()
+                        .and_then(|()| workstation.summary(&self.controller.dir, &sandbox, None))
+                        .map(|summary| json!(summary)),
+                    _ => workstation
+                        .snapshot(&self.controller.dir)
+                        .map(|id| json!({"id": id})),
+                };
+                match outcome {
+                    Ok(value) => ok(value),
+                    Err(err) => bad(&err),
+                }
+            }
             ("POST", ["api", "projects"]) => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(v) => v,
@@ -2860,6 +2924,19 @@ impl Api {
         self.handle_inner(method, path, body)
     }
 
+    #[cfg(target_os = "linux")]
+    fn workstation_sandbox(&self, project: &str) -> Result<crate::sandbox::Sandbox, String> {
+        let settings = self
+            .controller
+            .board
+            .project_settings(project)
+            .map_err(|err| err.to_string())?;
+        Ok(crate::sandbox::Sandbox {
+            settings,
+            state_dir: Some(self.controller.dir.clone()),
+        })
+    }
+
     /// PNG bytes of a browser screenshot. Only ids of the shape the browser
     /// writes (shot-<uuid>) are accepted, so no path can be named.
     pub fn screenshot(&self, id: &str) -> Option<Vec<u8>> {
@@ -3478,7 +3555,7 @@ fn minimum_role(method: &str, route: &str) -> crate::auth::Role {
     match area {
         "providers" | "permissions" | "plugins" | "mcp" | "extensions" | "registry" | "skills"
         | "schedules" | "model-routes" | "concurrency" | "lsp" | "agents" | "otlp"
-        | "maintenance" | "settings" | "sections" | "pricing" => Role::Admin,
+        | "maintenance" | "settings" | "sections" | "pricing" | "workstations" => Role::Admin,
         _ => Role::Operator,
     }
 }

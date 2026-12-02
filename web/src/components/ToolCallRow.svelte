@@ -7,6 +7,8 @@
   // M7.32: generated images and screenshots show as images (ChatImage: skeleton, unavailable state, lightbox).
   import ChatImage from './ChatImage.svelte';
   import {toolImage, IMAGE_TOOLS} from '../lib/images.js';
+  // M770: managed_shell output ends with a terminal footer; it shows as chips on the collapsed line and leaves the output body. Raw keeps it.
+  import {splitShellFooter, footerChips} from '../lib/workstations.js';
   /** call: {name, args, output, truncated?, legacy?, raw?}; phase: pending | done | error | stopped | no_result (stream), or empty for recorded rows. */
   let {call, phase = '', cardTitle = undefined, truncLimit = ''} = $props();
   const uid = Math.random().toString(36).slice(2, 7);
@@ -16,7 +18,10 @@
   const status = $derived(toolStatus(phase || 'done', call?.output));
   const sum = $derived(toolSummary(name, call?.args, {cardTitle}));
   const label = $derived(`${call?.legacy ? 'Tool call (name not recorded)' : `Tool ${name || 'call'}`}, ${STATUS_LABEL[status]}: ${summaryText(sum)}`);
-  const view = $derived(formatOutput(name, call?.args, call?.output, {status}));
+  const shellFoot = $derived(name === 'managed_shell' && status !== 'running' ? splitShellFooter(call?.output) : null);
+  const chips = $derived(footerChips(shellFoot?.footer));
+  const fullLabel = $derived(chips.length ? `${label}; ${chips.map(c => c.title).join(', ')}` : label);
+  const view = $derived(formatOutput(name, call?.args, shellFoot?.footer ? shellFoot.body : call?.output, {status}));
   const change = $derived(argsDiff(name, call?.args));
   const content = $derived(argsContent(name, call?.args));
   const command = $derived(['managed_shell', 'shell', 'bash', 'tests', 'run_tests'].includes(name) && typeof call?.args?.command === 'string' ? call.args.command : '');
@@ -61,9 +66,10 @@
 {/snippet}
 
 <details class="tcall" data-tool-call={name || 'unknown'} data-state={phase || status} data-status={status} data-legacy={call?.legacy ? 'true' : undefined}>
-  <summary aria-label={label}>
+  <summary aria-label={fullLabel}>
     {#if status === 'running'}<span class="spin" aria-hidden="true"></span>{:else}<span class="badge" data-tone={STATUS_TONE[status]}><span class="shape" aria-hidden="true"></span>{STATUS_LABEL[status]}</span>{/if}
     <span class="tc-s" data-tool-summary><span class="tc-v">{sum.verb}</span>{#if sum.target}{' '}{#if sum.mono}<code class="tc-t">{sum.quote ? `'${R(sum.target)}'` : R(sum.target)}</code>{:else}<span class="tc-t">{sum.quote ? `'${R(sum.target)}'` : R(sum.target)}</span>{/if}{/if}{#if sum.extra}{' '}<span class="faint tc-x">{R(sum.extra)}</span>{/if}</span>
+    {#if chips.length}<span class="tc-foot" data-shell-footer>{#each chips as c (c.key)}<span class="badge {c.tone ? '' : 'plain'}" data-tone={c.tone} data-foot={c.key} title={c.title}>{#if c.tone}<span class="shape" aria-hidden="true"></span>{/if}{#if c.key === 'cwd' || c.key === 'venv'}<code>{R(c.text)}</code>{:else}{R(c.text)}{/if}</span>{/each}</span>{/if}
     {#if gen && !prevErr}<img class="tc-prev" src={gen.src} alt="" aria-hidden="true" loading="lazy" decoding="async" data-tool-preview onerror={() => (prevErr = true)}>{/if}
     {#if call?.legacy}<span class="badge plain xs" title="An older controller stored only the output of this call, without the tool name or arguments">older entry</span>{/if}
   </summary>

@@ -65,7 +65,7 @@ Groups, and where a new view goes:
 | Work | Board, Chat, Queue, Activity | Cards and their flow: planning, dispatching, talking to the orchestrator, watching events |
 | Code | Files, Git, GitLab | The project's checkout, its history and its forge |
 | Intelligence | Knowledge, Memory, Skills, MCP servers, Plugins | What agents know and what they can use |
-| Ops | Sessions, Stats, Control Center | Running sessions, usage statistics and cost, and configuration of the controller and the browser |
+| Ops | Sessions, Workstations, Stats, Control Center | Running sessions, agent workstations, usage statistics and cost, and configuration of the controller and the browser |
 
 - Within a group, order views from the most used to the least used. Control
   Center stays last.
@@ -418,6 +418,12 @@ summary from the arguments (for example `Read src/lib.rs (lines 1–200)`, `Run 
 "Show all N lines". A recorded entry is JSON `{name, arguments, output}`; plain text from an older controller is the output of an unknown
 tool. Raw machine data (exact arguments, exact output, action JSON) is never visible by default: it shows only after the row's `Raw`
 button (`aria-pressed`), with Copy. Editors of configuration JSON are not raw data and stay as they are.
+
+**Workstations and terminal footers (M770).** `WorkstationsView.svelte` lists one `.item-card` per agent workstation (`lib/workstations.js` maps
+`GET /api/workstations`): a quota bar of home plus overlay against the quota (`ok`, `warn` at 80% or more, `bad` at 95% or more; a missing size
+is unknown, never 0), a warn badge when the overlay is unavailable, the terminals, and Reset (part select plus `ConfirmButton`) and Snapshot
+(admin). A `managed_shell` row parses the trailing `[terminal NAME · cwd … · env +N · venv … · exit N]` line (`splitShellFooter`) into chips on
+the collapsed line and removes it from the output body; a malformed footer stays in the output. Raw keeps the exact output.
 
 **Zen mode (M7.29).** One browser setting (`ui.zen`, stored with the other preferences) shown as a `ZenToggle` (`aria-pressed`, label
 "Zen") in the chat header, the card Transcript and the Sessions transcript header, and in the palette. With Zen on, a transcript shows the

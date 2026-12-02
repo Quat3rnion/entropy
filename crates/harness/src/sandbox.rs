@@ -37,6 +37,34 @@ pub struct ProjectSettings {
     pub offline: bool,
     pub local_only: bool,
     pub sandbox: Policy,
+    #[serde(skip_serializing_if = "WorkstationSettings::is_default")]
+    pub workstation: WorkstationSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkstationSettings {
+    pub quota_bytes: u64,
+    pub cache_only: bool,
+    pub cache_only_agents: Vec<String>,
+    pub reset_overlay_on_card_run: bool,
+}
+
+impl Default for WorkstationSettings {
+    fn default() -> Self {
+        Self {
+            quota_bytes: 5_000_000_000,
+            cache_only: false,
+            cache_only_agents: Vec::new(),
+            reset_overlay_on_card_run: false,
+        }
+    }
+}
+
+impl WorkstationSettings {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 impl ProjectSettings {
@@ -216,10 +244,14 @@ fn diagnostic(out: &Output) -> String {
 /// dynamic loader environment of the trusted Landlock launcher.
 pub(crate) fn reserved_env(name: &str) -> bool {
     name.starts_with("LD_")
+        || name.starts_with("DYLD_")
         || name.starts_with("ENTROPY_WORKER_VALUE_")
         || matches!(
             name,
             "GLIBC_TUNABLES"
+                | "GCONV_PATH"
+                | "LOCPATH"
+                | "HOSTALIASES"
                 | "PATH"
                 | "HOME"
                 | "TMPDIR"
@@ -227,6 +259,12 @@ pub(crate) fn reserved_env(name: &str) -> bool {
                 | "CARGO_TARGET_DIR"
                 | "RUSTUP_HOME"
                 | "RUSTUP_TOOLCHAIN"
+                | "BASH_ENV"
+                | "ENV"
+                | "BASHOPTS"
+                | "SHELLOPTS"
+                | "BASH_XTRACEFD"
+                | "PS4"
         )
 }
 
@@ -297,6 +335,8 @@ impl Sandbox {
                     secrets,
                     None,
                     "target",
+                    &[],
+                    None,
                     &|path| check_mount(&protected, path),
                 )?;
                 return invocation.spawn().map(|child| (child, None));
@@ -354,6 +394,8 @@ impl Sandbox {
                     secrets,
                     writable_files,
                     target,
+                    &[],
+                    None,
                     &check_mount,
                 )?;
                 match invocation.output() {
@@ -385,6 +427,102 @@ impl Sandbox {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn confined(&self) -> bool {
+        self.settings.sandbox.mode != Mode::Off && detect().1.available
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn overlay_available(&self, storage: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::{Mutex, OnceLock};
+
+        if !self.confined() || std::env::var_os("ENTROPY_DISABLE_WORKSTATION_OVERLAY").is_some() {
+            return false;
+        }
+        let (bwrap, _) = detect();
+        let Ok(metadata) = storage.metadata() else {
+            return false;
+        };
+        type ProbeCache = std::collections::HashMap<(PathBuf, u64), bool>;
+        static CACHE: OnceLock<Mutex<ProbeCache>> = OnceLock::new();
+        let mut cache = CACHE
+            .get_or_init(|| Mutex::new(ProbeCache::new()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *cache
+            .entry((bwrap.clone(), metadata.dev()))
+            .or_insert_with(|| {
+                let dir = storage.join(format!("probe-{}", uuid::Uuid::new_v4()));
+                let upper = dir.join("upper");
+                let work = dir.join("work");
+                let valid = crate::workstation::private_dir(&upper.join("bin")).is_ok()
+                    && crate::workstation::private_dir(&work).is_ok()
+                    && base_command(&bwrap, false)
+                        .args([
+                            "--ro-bind",
+                            "/usr",
+                            "/usr",
+                            "--ro-bind-try",
+                            "/lib64",
+                            "/lib64",
+                        ])
+                        .args(["--overlay-src", "/usr/local", "--overlay"])
+                        .arg(&upper)
+                        .arg(&work)
+                        .args([
+                            "/usr/local",
+                            "--",
+                            "/usr/bin/touch",
+                            "/usr/local/bin/.entropy-overlay-probe",
+                        ])
+                        .output()
+                        .is_ok_and(|output| output.status.success());
+                crate::workstation::remove_run_dir(&dir);
+                valid
+            })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_terminal(
+        &self,
+        root: &Path,
+        args: &[String],
+        secrets: &[(&str, &str)],
+        writable_files: Option<&[PathBuf]>,
+        files: &[&std::fs::File],
+        workstation: Option<&crate::workstation::Run>,
+    ) -> Result<WorkerOutput, String> {
+        use std::os::fd::AsRawFd;
+
+        let (root, protected) = self.mount_paths(root)?;
+        let (bwrap, status) = detect();
+        let fds: Vec<_> = files.iter().map(|file| file.as_raw_fd()).collect();
+        if self.settings.sandbox.mode == Mode::Off || !status.available {
+            return Err("terminal state requires a confined worker".into());
+        }
+        let output = self
+            .command(
+                &bwrap,
+                &status,
+                &root,
+                "/usr/bin/timeout",
+                args,
+                secrets,
+                writable_files,
+                "target",
+                &fds,
+                workstation,
+                &|path| check_mount(&protected, path),
+            )?
+            .output()?;
+        Ok(WorkerOutput {
+            output,
+            unconfined: None,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
     #[allow(clippy::too_many_arguments)]
     fn command<S: AsRef<OsStr>>(
         &self,
@@ -396,6 +534,8 @@ impl Sandbox {
         secrets: &[(&str, &str)],
         writable_files: Option<&[PathBuf]>,
         target: &str,
+        inherited_fds: &[std::os::fd::RawFd],
+        workstation: Option<&crate::workstation::Run>,
         check_mount: &impl Fn(&Path) -> Result<(), String>,
     ) -> Result<Invocation, String> {
         use std::io::{Seek, Write};
@@ -404,6 +544,11 @@ impl Sandbox {
         let network =
             !self.settings.network_forbidden() && self.settings.sandbox.network == Network::Host;
         let mut command = base_command(bwrap, network);
+        if workstation.is_some_and(crate::workstation::Run::overlay) {
+            // Wait on the namespace's init directly. Otherwise bwrap's reaper
+            // can outlive output() briefly and still hold the reusable upper.
+            command.arg("--as-pid-1");
+        }
         command.args([
             "--dev",
             "/dev",
@@ -490,6 +635,30 @@ impl Sandbox {
             }
         }
         path.extend([PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
+        if let Some(workstation) = workstation {
+            path.insert(0, workstation.home_mount().join(".local/bin"));
+            if workstation.overlay() {
+                path.insert(1, PathBuf::from("/usr/local/bin"));
+                let local = Path::new("/usr/local");
+                // Keep the original allowlist and read-only system binaries.
+                // Do not expose the host's /opt, home, or controller state.
+                check_mount(local)?;
+                command
+                    .arg("--overlay-src")
+                    .arg(local)
+                    .arg("--overlay")
+                    .arg(workstation.upper().join("local"))
+                    .arg(workstation.work())
+                    .arg(local)
+                    .arg("--bind")
+                    .arg(workstation.upper().join("opt"))
+                    .arg("/opt");
+            }
+            command
+                .arg("--bind")
+                .arg(workstation.home())
+                .arg(workstation.home_mount());
+        }
         let cargo_bin = cargo.as_ref().map(|cargo| cargo.join("bin"));
         let program_path = Path::new(program);
         let program = cargo_bin
@@ -530,7 +699,9 @@ impl Sandbox {
                 "/",
                 "--setenv",
                 "HOME",
-                "/tmp/home",
+                workstation
+                    .and_then(|ws| ws.home_mount().to_str())
+                    .unwrap_or("/tmp/home"),
                 "--setenv",
                 "TMPDIR",
                 "/tmp",
@@ -553,6 +724,12 @@ impl Sandbox {
             .arg("--setenv")
             .arg("CARGO_TARGET_DIR")
             .arg(root.join(target));
+        if let Some(workstation) = workstation {
+            command
+                .arg("--setenv")
+                .arg("CARGO_HOME")
+                .arg(workstation.home_mount().join(".cargo"));
+        }
         for name in ["LANG", "TERM"] {
             if let Some(value) = std::env::var_os(name) {
                 command.arg("--setenv").arg(name).arg(value);
@@ -589,7 +766,14 @@ impl Sandbox {
         if status.mechanism == "bwrap+landlock" {
             // For the legacy file-only layout, the read-only worktree mount
             // and writable file mounts enforce the narrower write boundary.
-            landlock(&mut command, &[root, Path::new("/tmp")]);
+            let mut writable = vec![root, Path::new("/tmp")];
+            if let Some(workstation) = workstation {
+                writable.push(workstation.home_mount());
+                if workstation.overlay() {
+                    writable.extend([Path::new("/usr/local"), Path::new("/opt")]);
+                }
+            }
+            landlock(&mut command, &writable);
         }
         if !secrets.is_empty() {
             // Export named secrets only after the trusted launcher has run;
@@ -613,6 +797,7 @@ impl Sandbox {
             status_read,
             status_write,
             secret_fd,
+            inherited_fds: inherited_fds.to_vec(),
         })
     }
 }
@@ -664,6 +849,17 @@ struct Invocation {
     status_read: std::os::unix::net::UnixStream,
     status_write: std::os::unix::net::UnixStream,
     secret_fd: Option<std::fs::File>,
+    inherited_fds: Vec<std::os::fd::RawFd>,
+}
+
+#[cfg(target_os = "linux")]
+fn inherit_fds(fds: &[std::os::fd::RawFd]) -> std::io::Result<()> {
+    for &fd in fds {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -671,19 +867,13 @@ impl Invocation {
     fn prepare(&mut self) {
         use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
-        let status_fd = self.status_write.as_raw_fd();
-        let secret_fd = self.secret_fd.as_ref().map(AsRawFd::as_raw_fd);
+        let mut fds = std::mem::take(&mut self.inherited_fds);
+        fds.push(self.status_write.as_raw_fd());
+        fds.extend(self.secret_fd.as_ref().map(AsRawFd::as_raw_fd));
         // Only bwrap inherits these process setup descriptors. It consumes
         // --args and closes its status descriptor before the command exec.
         unsafe {
-            self.command.pre_exec(move || {
-                for fd in [Some(status_fd), secret_fd].into_iter().flatten() {
-                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
+            self.command.pre_exec(move || inherit_fds(&fds));
         }
     }
 
@@ -726,7 +916,7 @@ impl Invocation {
         // Never retry user code based on its exit code or stderr. bwrap
         // reports a child PID on the private channel once setup succeeds.
         if self.status_read.read_to_string(&mut data).is_err()
-            || data.lines().any(|line| line.contains("\"child-pid\""))
+            || data.lines().any(|line| line.contains("\"exit-code\""))
             || out.status.success()
         {
             return Ok(out);

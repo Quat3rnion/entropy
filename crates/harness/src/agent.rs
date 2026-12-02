@@ -456,6 +456,27 @@ fn refresh_instructions(
 /// Persist one tool call with its result as a structured transcript entry:
 /// role "tool", text JSON {name, arguments, output}. Readers format it;
 /// the raw JSON stays available.
+fn display_tool_arguments(name: &str, arguments: &serde_json::Value) -> serde_json::Value {
+    let mut arguments = arguments.clone();
+    #[cfg(target_os = "linux")]
+    if name == "managed_shell" {
+        if let Some(object) = arguments.as_object_mut() {
+            if let Some(command) = object.get("command").and_then(serde_json::Value::as_str) {
+                let command = if object.contains_key("secret_env") {
+                    "[REDACTED command]".into()
+                } else {
+                    crate::terminal::redact(command, &[])
+                };
+                object.insert("command".into(), command.into());
+            }
+            if object.contains_key("secret_env") {
+                object.insert("secret_env".into(), "[REDACTED]".into());
+            }
+        }
+    }
+    arguments
+}
+
 fn record_tool(
     sessions: Option<&SessionRegistry>,
     session_id: Option<&str>,
@@ -464,6 +485,7 @@ fn record_tool(
     output: &str,
 ) {
     if let (Some(sessions), Some(id)) = (sessions, session_id) {
+        let arguments = display_tool_arguments(name, arguments);
         let entry = serde_json::json!({"name": name, "arguments": arguments, "output": output});
         let _ = sessions.append(id, "tool", &entry.to_string());
     }
@@ -572,7 +594,66 @@ impl AgentLoop {
         let agent_name = options
             .agent
             .map(|a| a.name.clone())
+            .or_else(|| ctx.services.agent.clone())
             .unwrap_or_else(|| "worker".to_string());
+        #[cfg(target_os = "linux")]
+        let mut terminal_brief = String::new();
+        #[cfg(target_os = "linux")]
+        let workstation = if let (Some(interactions), Some(project)) =
+            (options.interactions, ctx.services.project.as_deref())
+        {
+            let controller = interactions.controller;
+            let storage = (|| {
+                let settings = controller
+                    .board
+                    .project_settings(project)
+                    .map_err(|err| err.to_string())?;
+                let sandbox = crate::sandbox::Sandbox {
+                    settings,
+                    state_dir: Some(controller.dir.clone()),
+                };
+                let station = crate::workstation::Workstation::open(
+                    &controller.dir,
+                    project,
+                    &agent_name,
+                    &sandbox.settings.workstation,
+                    true,
+                )?;
+                let session = interactions
+                    .session_id
+                    .or(options.session_id)
+                    .or_else(|| {
+                        ctx.services
+                            .attachment_scope
+                            .as_ref()
+                            .map(|(_, session)| session.as_str())
+                    })
+                    .unwrap_or(&ctx.card_id);
+                let card_run = interactions.card_id.is_some() && options.run_id.is_some();
+                let overlay = sandbox
+                    .confined()
+                    .then(|| {
+                        station.begin(
+                            &sandbox,
+                            card_run && sandbox.settings.workstation.reset_overlay_on_card_run,
+                        )
+                    })
+                    .transpose();
+                terminal_brief = station.brief(&controller.dir, &sandbox, session)?;
+                overlay
+            })();
+            match storage {
+                Ok(value) => value,
+                Err(err) => {
+                    terminal_brief.push_str(&format!(
+                        "\n\nTerminal brief\nWorkstation unavailable: {err}\n"
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let tool_run = options
             .interactions
             .map(|interaction| crate::tools::ToolRun {
@@ -586,6 +667,8 @@ impl AgentLoop {
                     })
                 }),
                 observer: options.observer,
+                #[cfg(target_os = "linux")]
+                workstation: workstation.as_ref(),
             });
         let attempt_id = format!("attempt-{}", uuid::Uuid::new_v4());
         let session_id = options.session_id.map(str::to_string);
@@ -605,6 +688,8 @@ impl AgentLoop {
             Some(agent) => format!("{}\n\n{}", agent.soul_md, agent.system_prompt),
             None => "You are a harness worker. Use tools, then finish with text.".to_string(),
         };
+        #[cfg(target_os = "linux")]
+        system.push_str(&terminal_brief);
         if ctx.services.memory.is_some() {
             system.push_str(
                 "\n\nMemory: save durable user preferences, corrections, environment facts, conventions and non-trivial lessons with the `memory` tool (target `user` or `memory`, operations add/patch/remove). Do not save ephemeral or easily retrievable detail. Call `dream` to preview consolidation; it writes only with apply=true and an operator can restore preimages.",
@@ -951,7 +1036,10 @@ impl AgentLoop {
                                     crate::chat_model::ChatEvent::ToolCall {
                                         id: call.id.clone(),
                                         name: call.name.clone(),
-                                        arguments: call.arguments.clone(),
+                                        arguments: display_tool_arguments(
+                                            &call.name,
+                                            &call.arguments,
+                                        ),
                                     },
                                 );
                             }
@@ -1498,6 +1586,49 @@ impl AgentLoop {
                 None,
             );
         }
+        #[cfg(target_os = "linux")]
+        let result = if let Some(workstation) = workstation
+            .as_ref()
+            .filter(|_| !matches!(result, Err(AgentError::Panicked(_))))
+        {
+            let notice = match workstation.finish() {
+                Ok(conflicts) if conflicts.is_empty() => None,
+                Ok(conflicts) => Some(format!(
+                    "Workstation overlay conflicts: {}",
+                    conflicts.join(", ")
+                )),
+                Err(err) => Some(format!("Workstation overlay not merged: {err}")),
+            };
+            if let Some(notice) = notice {
+                emit_trace(
+                    options.traces,
+                    &trace_id,
+                    &attempt_id,
+                    &agent_name,
+                    "workstation.merge",
+                    &notice,
+                    None,
+                );
+                if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
+                    let _ = sessions.append(id, "system", &notice);
+                }
+                if let (Some(interactions), Some(card)) = (
+                    options.interactions,
+                    options.interactions.and_then(|scope| scope.card_id),
+                ) {
+                    let _ = interactions.controller.notifications.append(
+                        crate::notifications::NotificationKind::Dispatched,
+                        "Workstation overlay",
+                        &notice,
+                        Some(card),
+                        session_id.as_deref(),
+                    );
+                }
+            }
+            result
+        } else {
+            result
+        };
         let outcome = if result.is_ok() {
             TraceOutcome::Completed
         } else {

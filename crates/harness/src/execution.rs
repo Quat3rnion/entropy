@@ -203,6 +203,7 @@ pub struct ProcessOutcome {
     pub denied_paths: Vec<String>,
     pub revision: Revision,
     pub unconfined: Option<String>,
+    pub terminal_footer: String,
 }
 
 /// A child process whose writes are checked against the workspace claims.
@@ -216,6 +217,13 @@ pub struct ManagedProcess<'a> {
     pub worktree_base: Option<String>,
     secret_env: HashMap<String, String>,
     sandbox: Sandbox,
+    #[cfg(target_os = "linux")]
+    terminal: Option<(
+        &'a crate::terminal::Terminal,
+        &'a str,
+        u64,
+        Option<&'a crate::workstation::Run>,
+    )>,
 }
 
 impl<'a> ManagedProcess<'a> {
@@ -229,6 +237,8 @@ impl<'a> ManagedProcess<'a> {
             worktree_base: None,
             secret_env: HashMap::new(),
             sandbox: Sandbox::default(),
+            #[cfg(target_os = "linux")]
+            terminal: None,
         }
     }
 
@@ -244,6 +254,18 @@ impl<'a> ManagedProcess<'a> {
 
     pub(crate) fn with_sandbox(mut self, sandbox: Sandbox) -> Self {
         self.sandbox = sandbox;
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_terminal(
+        mut self,
+        terminal: Option<&'a crate::terminal::Terminal>,
+        command: &'a str,
+        timeout: u64,
+        workstation: Option<&'a crate::workstation::Run>,
+    ) -> Self {
+        self.terminal = terminal.map(|terminal| (terminal, command, timeout, workstation));
         self
     }
 
@@ -438,17 +460,36 @@ impl<'a> ManagedProcess<'a> {
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .collect::<Vec<_>>();
-        let child = self
-            .sandbox
-            .run(
-                actual_root,
-                program,
-                args,
-                &secrets,
-                writable_files.as_deref(),
-                "target",
-            )
+        let execute = || {
+            self.sandbox
+                .run(
+                    actual_root,
+                    program,
+                    args,
+                    &secrets,
+                    writable_files.as_deref(),
+                    "target",
+                )
+                .map(|output| (output, String::new()))
+        };
+        #[cfg(target_os = "linux")]
+        let (child, terminal_footer) =
+            if let Some((terminal, command, timeout, workstation)) = self.terminal {
+                terminal.run(
+                    &self.sandbox,
+                    actual_root,
+                    command,
+                    timeout,
+                    &secrets,
+                    writable_files.as_deref(),
+                    workstation,
+                )
+            } else {
+                execute()
+            }
             .map_err(ClaimError::Io)?;
+        #[cfg(not(target_os = "linux"))]
+        let (child, terminal_footer) = execute().map_err(ClaimError::Io)?;
         let exit_status = child.output.status.code().unwrap_or(-1);
         let stdout = String::from_utf8_lossy(&child.output.stdout);
         let stderr = String::from_utf8_lossy(&child.output.stderr);
@@ -520,6 +561,7 @@ impl<'a> ManagedProcess<'a> {
                 .collect(),
             revision,
             unconfined: child.unconfined,
+            terminal_footer,
         })
     }
 }
