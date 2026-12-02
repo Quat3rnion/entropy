@@ -2,7 +2,9 @@
   // Concurrency cap of one provider: GET /api/concurrency (read once by ProvidersView) and PUT /api/concurrency/:provider_id {max}.
   // The provider id comes from the loaded provider record; nothing here is typed by hand.
   import InfoNote from './InfoNote.svelte';
-  import {ui, submit} from '../lib/store.svelte.js';
+  import {ui, need, submit} from '../lib/store.svelte.js';
+  import RoleNeed from './RoleNeed.svelte';
+  const roleNeed = $derived(need('POST', '/concurrency'));
   import {put, enc} from '../lib/api.js';
   import {capOf, capProblem, capPayload, capText, capSummary, counterText} from '../lib/concurrency.js';
   let {provider, caps = null, capsErr = '', capsLoading = false, onreload} = $props();
@@ -33,8 +35,8 @@
       <label class="field conc-field" for="cc-{uid}"><span>Maximum concurrent requests</span>
         <input id="cc-{uid}" type="text" inputmode="numeric" autocomplete="off" placeholder="No limit" bind:value disabled={ui.busy}
           aria-invalid={problem ? 'true' : undefined} aria-describedby="cs-{uid}{problem ? ` ce-${uid}` : ''}" data-conc-input></label>
-      <button type="submit" class="btn small" disabled={ui.busy || !dirty || !!problem} data-conc-save>Save cap</button>
-      <button type="button" class="btn small" disabled={ui.busy || !row} onclick={clear} data-conc-clear>Clear cap</button>
+      <button type="submit" class="btn small" disabled={ui.busy || !dirty || !!problem || !!roleNeed} data-conc-save>Save cap</button>
+      <button type="button" class="btn small" disabled={ui.busy || !row || !!roleNeed} onclick={clear} data-conc-clear>Clear cap</button><RoleNeed need={roleNeed} what="the cap" />
     </form>
     {#if problem}<p class="hint err xs" id="ce-{uid}" data-conc-problem>{problem}</p>{:else if dirty}<p class="faint xs">Unsaved changes</p>{/if}
     <p class="xs" id="cs-{uid}" data-conc-summary>{capSummary(row)}</p>

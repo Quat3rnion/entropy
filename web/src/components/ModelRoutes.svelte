@@ -6,7 +6,9 @@
   import {onMount} from 'svelte';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
-  import {ui, submit, projectRows, projectLabel} from '../lib/store.svelte.js';
+  import {ui, submit, need, projectRows, projectLabel} from '../lib/store.svelte.js';
+  import RoleNeed from './RoleNeed.svelte';
+  const adminNeed = $derived(need('POST', '/model-routes'));
   import {api, post, del, enc} from '../lib/api.js';
   import {projectOptions, redactText} from '../lib/format.js';
   import {authInfo} from '../lib/management.js';
@@ -97,7 +99,7 @@
     {#if !r.fallbacks.length}<p class="hint xs">No fallback. If the primary target is not usable, the controller tries the next route.</p>{/if}
     <div class="cluster" style="margin-top:var(--s-2)">
       <button class="btn small" disabled={ui.busy} onclick={() => open(r)} aria-label="Edit the route for {r.key}">Edit</button>
-      <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy} onconfirm={() => remove(r)} />
+      <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(r)} />
     </div>
   </li>
 {/snippet}
@@ -105,7 +107,7 @@
 <section class="panel" aria-labelledby="mr-h">
   <header><span class="cluster"><h2 id="mr-h">Model routes {#if routes}<span class="count">{routes.length}</span>{/if}</h2><InfoNote topic="model routes" data-routes-note>A route names a <b>primary</b> target and ordered <b>fallbacks</b>. The controller uses the <b>first usable</b> target: its provider is enabled and has a credential, or needs none. Chat and card runs read the route <code>orchestrator</code> first, then the route keyed by the project id. Chat can also send another key, chosen in its Model list. When no route has a usable target, the controller uses the first enabled provider with a credential and a default model; with none, the call is an error. Card runs do not read routes keyed by an agent name. A project route applies in that project only.</InfoNote></span>
     <div class="cluster"><button class="btn small" onclick={() => { loadRoutes(); loadProviders(); }}>Refresh</button>
-      <button class="btn small primary" disabled={!providers?.length} onclick={() => open()} aria-label="Add model route">Add route</button></div></header>
+      <button class="btn small primary" disabled={!providers?.length || !!adminNeed} onclick={() => open()} aria-label="Add model route">Add route</button><RoleNeed need={adminNeed} what="Add route" /></div></header>
   <div class="body">
     {#if provErr}<p class="note bad" role="alert">Providers could not be read, so routes cannot be edited: {provErr}</p>
     {:else if providers && !providers.length}<p class="note warn" role="status">The controller lists no providers. Add one under Providers first; a route chooses among them.</p>{/if}
@@ -164,7 +166,7 @@
         <p class="hint xs">Recorded and discovered models.<InfoNote topic="model lists">Models are the one on the provider record plus the ones the controller discovered from its endpoint. Refresh asks the endpoint again.</InfoNote></p>
       </fieldset>
 
-      <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem}>{ed.key ? 'Save changes' : existing ? 'Replace route' : 'Save route'}</button><button type="button" class="btn" onclick={close}>Cancel</button></div>
+      <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem || !!adminNeed}>{ed.key ? 'Save changes' : existing ? 'Replace route' : 'Save route'}</button><button type="button" class="btn" onclick={close}>Cancel</button></div>
       {#if problem}<p class="hint" data-problem>Not ready: {problem}</p>{/if}
     </form>
   </section>

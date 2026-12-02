@@ -3,7 +3,9 @@
   // installs one: an install command is shown for the operator to run on the host. Languages come from the loaded list; the PUT path is the row's.
   import InfoNote from './InfoNote.svelte';
   import {onMount} from 'svelte';
-  import {ui, submit} from '../lib/store.svelte.js';
+  import {ui, submit, need} from '../lib/store.svelte.js';
+  import RoleNeed from './RoleNeed.svelte';
+  const adminNeed = $derived(need('POST', '/lsp'));
   import {api, put, enc} from '../lib/api.js';
   import {lspRows, lspCounts, lspPayload, lspCommandProblem, LSP_STATES} from '../lib/settings.js';
   let data = $state(null), err = $state(''), drafts = $state({}), rowErr = $state({}), saved = $state({});
@@ -29,7 +31,7 @@
 
   <section class="panel" aria-labelledby="lsp-h">
     <header><h2 id="lsp-h">Language servers {#if data}<span class="count" data-lsp-count>{rows.length}</span>{/if}</h2>
-      <span class="cluster">{#if data}<span class="faint xs" data-lsp-summary>{counts.installed} installed, {counts.missing} not installed, {counts.disabled} disabled</span>{/if}<button class="btn small" onclick={load}>Refresh</button></span></header>
+      <span class="cluster">{#if data}<span class="faint xs" data-lsp-summary>{counts.installed} installed, {counts.missing} not installed, {counts.disabled} disabled</span>{/if}<button class="btn small" onclick={load}>Refresh</button><RoleNeed need={adminNeed} what="the language server switches" /></span></header>
     <div class="body">
       <p class="hint xs">Install servers on the controller host yourself.<InfoNote topic="server lookup" data-lsp-host>The controller looks each server up on its own host (its PATH, or the path you set). It never runs an install command: install a server on the controller host yourself, then press Refresh.</InfoNote></p>
       {#if err}<p class="note {missing ? 'warn' : 'bad'}" role={missing ? 'status' : 'alert'} data-lsp-error>{missing ? 'This controller has no language server endpoint (HTTP 404). ' : 'The language servers could not be read. '}{err}</p>
@@ -54,7 +56,7 @@
                   </td>
                   <td data-label="Actions" class="wrap">
                     <div class="lsp-acts">
-                      <button class="btn small" class:primary={!r.enabled} disabled={ui.busy} onclick={() => toggle(r)} aria-pressed={r.enabled} aria-label="{r.enabled ? 'Disable' : 'Enable'} the {r.language} language server" data-lsp-toggle>{r.enabled ? 'Disable' : 'Enable'}</button>
+                      <button class="btn small" class:primary={!r.enabled} disabled={ui.busy || !!adminNeed} onclick={() => toggle(r)} aria-pressed={r.enabled} aria-label="{r.enabled ? 'Disable' : 'Enable'} the {r.language} language server" data-lsp-toggle>{r.enabled ? 'Disable' : 'Enable'}</button>
                       <form class="lsp-cmd" aria-label="Command for {r.language}" onsubmit={e => { e.preventDefault(); if (!problem && changed(r)) saveCommand(r); }}>
                         <label class="field"><span class="sr">Command for {r.language}</span><input bind:value={drafts[r.language]} placeholder={r.command} autocomplete="off" spellcheck="false" data-lsp-input></label>
                         <button class="btn small" disabled={ui.busy || !!problem || !changed(r)} data-lsp-save>{String(drafts[r.language] ?? '').trim() || !r.override ? 'Save' : 'Clear'}</button>

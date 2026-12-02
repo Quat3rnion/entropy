@@ -11,7 +11,9 @@
   import KanbanBoard from './KanbanBoard.svelte';
   import GraphView from './GraphView.svelte';
   import SectionManager from './SectionManager.svelte';
-  import {ui, cards, cardChoices, createCard, createTriage, selectCard, cardContextOf} from '../lib/store.svelte.js';
+  import {ui, need, cards, cardChoices, createCard, createTriage, selectCard, cardContextOf} from '../lib/store.svelte.js';
+  import RoleNeed from './RoleNeed.svelte';
+  const opNeed = $derived(need('POST', '/cards'));
   import {STATUSES, STATUS_HELP, filterCards, queueRows, relTime, cardOptions, closesDependency} from '../lib/format.js';
   let title = $state(''), body = $state(''), priority = $state(0), deps = $state([]), open = $state(false), jump = $state(''), start = $state('triage');
   const choices = $derived(cardOptions(cardChoices()));
@@ -58,7 +60,7 @@
           <label class="field"><span>Priority</span><input required type="number" step="1" min="-2147483648" max="2147483647" bind:value={priority}></label>
           {#if start === 'draft'}<Combo multiple label="Depends on (cards in this project)" bind:values={deps} options={choices} loading={ui.cardList === null && !ui.cardsError} error={ui.cardsError} empty="This project has no cards yet, so there is nothing to depend on." placeholder="Search cards by title or id" />{:else}<p class="hint">No parents in triage.<InfoNote topic="parents in triage">Parents are linked after the card is specified, from its Links tab. The triage endpoint takes no dependencies.</InfoNote></p>{/if}
         </div>
-        <div><button class="btn primary" disabled={ui.busy || !title.trim()}>Create card</button></div>
+        <div class="cluster"><button class="btn primary" disabled={ui.busy || !title.trim() || !!opNeed}>Create card</button><RoleNeed need={opNeed} what="Create card" /></div>
       </form>
     </div>
   </details>

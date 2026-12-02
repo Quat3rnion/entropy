@@ -10,7 +10,9 @@
   import ProviderConcurrency from './ProviderConcurrency.svelte';
   import QueuedWork from './QueuedWork.svelte';
   import {hasCapabilities, discoveredModels, markersLost, markedKeys, capabilityPayload} from '../lib/capabilities.js';
-  import {ui, submit} from '../lib/store.svelte.js';
+  import {ui, submit, need} from '../lib/store.svelte.js';
+  import RoleNeed from './RoleNeed.svelte';
+  const adminNeed = $derived(need('POST', '/providers'));
   import {api, post, put, del, enc} from '../lib/api.js';
   import {redactText, shortId} from '../lib/format.js';
   import {presetProtocol, protocolLabel, protocolOf, PROTOCOLS} from '../lib/routing.js';
@@ -119,7 +121,7 @@
   <section class="panel" aria-labelledby="pv-h">
     <header><h2 id="pv-h">Providers {#if list}<span class="count">{list.length}</span>{/if}</h2>
       <div class="cluster"><button class="btn small" onclick={load}>Refresh</button>
-        <button class="btn small primary" aria-expanded={shown} aria-controls="pv-form" onclick={() => { if (shown && !editing) reset(); else { editing = ''; f = blank(); presetId = ''; shown = true; } }}>{shown && !editing ? 'Close form' : 'Add provider'}</button></div></header>
+        <button class="btn small primary" disabled={!!adminNeed} aria-expanded={shown} aria-controls="pv-form" onclick={() => { if (shown && !editing) reset(); else { editing = ''; f = blank(); presetId = ''; shown = true; } }}>{shown && !editing ? 'Close form' : 'Add provider'}</button><RoleNeed need={adminNeed} what="Add provider" /></div></header>
     <div class="body">
       {#if err}<p class="note bad" role="alert">{missing ? 'This controller has no provider endpoint (HTTP 404). It may be older than the management endpoints. ' : 'Providers could not be read. '}{err}</p>
       {:else if !list}<p class="hint">Loading providers...</p>
@@ -149,7 +151,7 @@
                 <button class="btn small" disabled={ui.busy} onclick={() => toggle(p)} aria-label="{p.enabled ? 'Disable' : 'Enable'} provider {p.name}">{p.enabled ? 'Disable' : 'Enable'}</button>
                 <button class="btn small" disabled={t?.loading} onclick={() => test(p)} aria-label="Test provider {p.name}" title="Sends a real authenticated request to the endpoint">{t?.loading ? 'Testing...' : 'Test'}</button>
                 <button class="btn small" disabled={refreshes[p.id]?.loading} onclick={() => refreshModels(p)} aria-label="Refresh the models of {p.name}" title="Asks the endpoint which models it offers">{refreshes[p.id]?.loading ? 'Refreshing...' : 'Refresh models'}</button>
-                <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy} onconfirm={() => remove(p)} />
+                <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(p)} />
               </div>
               {#if t?.error}<p class="note bad" role="alert">Test failed: {t.error}</p>
               {:else if t?.result}{@const v = testOutcome(t.result, p.enabled)}
@@ -244,7 +246,7 @@
           <p class="hint" id="pr-{uid}" class:bad-t={f.filePath && problems.ref}>{(f.filePath && problems.ref) || 'Enter the path of a file that holds the key, not the key. The controller reports only whether it exists.'}</p>
         {/if}
 
-        <div class="cluster"><button class="btn primary" disabled={ui.busy || !!invalid}>{editing ? 'Save changes' : 'Create provider'}</button>
+        <div class="cluster"><button class="btn primary" disabled={ui.busy || !!invalid || !!adminNeed}>{editing ? 'Save changes' : 'Create provider'}</button>
           <button type="button" class="btn" onclick={reset}>Cancel</button></div>
         {#if invalid}<p class="hint">Not ready: {invalid}</p>{/if}
       </form>

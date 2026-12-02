@@ -115,7 +115,7 @@ export const RUNTIME = [
   {name: 'ENTROPY_LISTEN', what: 'Address and port the controller listens on.', secret: false},
   {name: 'ENTROPY_STATE_DIR', what: 'Directory that holds every controller database and uploaded file.', secret: false},
   {name: 'ENTROPY_CAPACITY', what: 'How many cards may run at once.', secret: false},
-  {name: 'ENTROPY_REQUIRE_AUTH', what: 'When on, every call except health and sign-in needs a session, and credential changes need an owner session.', secret: false},
+  {name: 'ENTROPY_REQUIRE_AUTH', what: 'Forces sign-in on. Without it, an owner can turn sign-in on or off in Control Center, Access. When sign-in is on, every call except health and sign-in needs a session, and each role is enforced.', secret: false},
   {name: 'ENTROPY_OTLP_ENDPOINT', what: 'Where the controller exports OpenTelemetry spans.', secret: false},
   {name: 'ENTROPY_OTLP_TOKEN_ENV', what: 'Name of the host variable that holds the OTLP bearer token.', secret: true},
   {name: 'ENTROPY_SECRET_KEY', what: 'Key that encrypts stored provider credentials.', secret: true},

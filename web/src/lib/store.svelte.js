@@ -1,4 +1,5 @@
-import {api, post, del, readAll, enc} from './api.js';
+import {api, post, put, del, readAll, enc, onUnauthorized} from './api.js';
+import {initialAuth, authReduce, roleOf, needOf, credentials} from './auth.js';
 import * as prefs from './prefs.js';
 import {shortId, makeReceipt, pushReceipt, toggleIn, applyCard} from './format.js';
 import {readinessTarget} from './catalog.js';
@@ -29,7 +30,8 @@ export const ui = $state({
   health: null, usage: null, usageError: '', runs: null, now: Date.now(),
   stalled: null, stalledError: '', stalledAbsent: false, cardCtx: null, cardCtxError: '', transcriptRev: 0,
   receipts: [], lastTick: null, readiness: null, readinessError: '', readyDismissed: readDismissed(), createOpen: false,
-  busy: false, notice: '', failure: ''
+  busy: false, notice: '', failure: '',
+  auth: initialAuth()
 });
 
 if (typeof document !== 'undefined') {
@@ -449,4 +451,33 @@ export function toggleArchive(id) {
   const on = !ui.archived.includes(id);
   ui.archived = toggleIn(ui.archived, id);
   if (on) ui.pinned = ui.pinned.filter(x => x !== id);
+}
+
+// ---- optional panel sign-in (M7.30) ----
+// The store keeps the last GET /api/auth/state. The controller decides every request; the page only gates its own display.
+const authEvent = ev => { ui.auth = authReduce(ui.auth, ev); };
+onUnauthorized(() => authEvent({type: 'unauthorized'}));
+export async function loadAuth() {
+  try { authEvent({type: 'state', data: await api('/auth/state')}); }
+  catch (e) { if (e.status !== 401) authEvent({type: 'error', message: e.message, absent: e.status === 404}); }
+}
+// The role the page enforces, or null when sign-in is off (then every action is enabled).
+export const myRole = () => roleOf(ui.auth);
+// The role an action needs that the signed-in user lacks, or ''.
+export const need = (method, path) => needOf(roleOf(ui.auth), method, path);
+// Sign-in and setup throw the controller's error; the form shows it inline. The session itself is the HttpOnly cookie the controller sets.
+export async function signIn(f) {
+  const r = await post('/auth/login', credentials(f));
+  authEvent({type: 'signed-in', principal: r?.principal}); await loadAuth(); return r?.principal ?? null;
+}
+export async function setupOwner(f) {
+  const r = await post('/auth/setup', credentials(f));
+  authEvent({type: 'signed-in', principal: r?.principal}); await loadAuth(); return r?.principal ?? null;
+}
+export async function signOut() {
+  try { await post('/auth/logout', {}); } finally { authEvent({type: 'signed-out'}); await loadAuth(); }
+}
+export async function setSignInRequired(required) {
+  const r = await put('/auth/settings', {required: !!required});
+  authEvent({type: 'required', required: r?.required ?? required}); await loadAuth(); return r;
 }

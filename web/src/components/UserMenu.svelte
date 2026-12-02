@@ -1,0 +1,43 @@
+<script>
+  // Signed-in user in the header (M7.30): name and role chip, and a small menu with Access and Sign out. Nothing shows when nobody is
+  // signed in. The menu is a native popover (top layer, so the header's backdrop filter does not clip it): Escape and a press outside
+  // close it, and focus returns to the button.
+  import {tick} from 'svelte';
+  import {ui, signOut} from '../lib/store.svelte.js';
+  let btn = $state(), pop = $state(), open = $state(false), pos = $state(''), err = $state('');
+  const p = $derived(ui.auth.principal);
+
+  function place() {
+    if (!btn) return;
+    const r = btn.getBoundingClientRect(), w = document.documentElement.clientWidth;
+    pos = `top:${Math.round(r.bottom + 4)}px;right:${Math.max(8, Math.round(w - r.right))}px`;
+  }
+  async function toggled(e) {
+    open = e.newState === 'open';
+    if (open) { place(); await tick(); pop?.querySelector('button')?.focus(); }
+  }
+  function access() { pop?.hidePopover(); ui.view = 'settings'; ui.cc = 'auth'; btn?.focus(); }
+  async function out() {
+    err = '';
+    try { await signOut(); pop?.hidePopover(); } catch (e) { err = e.message; }
+  }
+  function key(e) {
+    if (!['ArrowDown', 'ArrowUp'].includes(e.key)) return;
+    const items = [...pop.querySelectorAll('button')], i = items.indexOf(document.activeElement);
+    e.preventDefault(); items[(i + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length]?.focus();
+  }
+</script>
+
+{#if p}
+  <button bind:this={btn} class="user-btn" popovertarget="user-menu" aria-expanded={open} aria-controls="user-menu" aria-label="Signed in as {p.name}, {p.role}. Account menu" data-user-btn>
+    <span class="truncate un hide-s">{p.name}</span><span class="badge plain role-chip" data-role-chip={p.role}>{p.role}</span>
+  </button>
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div bind:this={pop} id="user-menu" class="user-pop" popover="auto" style={pos} ontoggle={toggled} onkeydown={key} data-user-menu>
+    <p class="up-who"><b class="wrap-any">{p.name}</b> <span class="badge plain">{p.role}</span></p>
+    {#if !ui.auth.required}<p class="hint xs">Sign-in is off: roles are not enforced.</p>{/if}
+    <button type="button" class="btn small ghost" onclick={access}>Access settings</button>
+    <button type="button" class="btn small" onclick={out} data-sign-out>Sign out</button>
+    {#if err}<p class="note bad slim" role="alert">{err}</p>{/if}
+  </div>
+{/if}

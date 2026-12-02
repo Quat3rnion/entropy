@@ -6,7 +6,9 @@
   import InfoNote from './InfoNote.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import {onMount} from 'svelte';
-  import {ui, submit, projectLabel} from '../lib/store.svelte.js';
+  import {ui, need, submit, projectLabel} from '../lib/store.svelte.js';
+  import RoleNeed from './RoleNeed.svelte';
+  const roleNeed = $derived(need('POST', '/queue'));
   import {api, post, del, enc} from '../lib/api.js';
   import {relTime, clock} from '../lib/format.js';
   import {queueRows, drainText, cardProjects, queueItem, cardTitles, cancelText} from '../lib/queue.js';
@@ -52,7 +54,7 @@
 <section class="panel" aria-labelledby="qw-h" data-queued-work>
   <header><span class="cluster"><h2 id="qw-h">Queued work {#if depths && !err}<span class="count" data-queue-total>{total}</span>{/if}</h2><InfoNote topic="queued work" data-queue-explain>A scheduled prompt waits here when its provider is at its concurrency cap. Chat does not queue: it answers "Model busy". Items are listed oldest first, which is the order Drain takes them. Drain takes items from each queue while the provider has a free slot; an item that fails goes back to the end of its queue. Cancel removes one item from its queue; the schedule itself stays.</InfoNote></span>
     <span class="cluster"><button class="btn small" disabled={loading} onclick={load} data-queue-refresh>{loading ? 'Refreshing...' : 'Refresh'}</button>
-      <button class="btn small primary" disabled={ui.busy || !rows.length || !!err} onclick={drain} data-queue-drain>Drain queues</button></span></header>
+      <button class="btn small primary" disabled={ui.busy || !rows.length || !!err || !!roleNeed} onclick={drain} data-queue-drain>Drain queues</button><RoleNeed need={roleNeed} what="Drain queues" /></span></header>
   <div class="body">
     {#if err && absent}<p class="note warn" role="status" data-queue-absent>This controller has no provider queue (GET /api/queue returned 404).</p>
     {:else if err}<div class="note bad" role="alert" data-queue-error><p>The queue could not be read: {err}</p><button type="button" class="btn small" disabled={loading} onclick={load}>Retry</button></div>
@@ -77,7 +79,7 @@
                       <div class="qw-name"><span class="badge plain" data-queue-kind>{it.kindLabel}</span> <span class="wrap-any" class:faint={it.missing} data-queue-name>{it.name}</span>{#if it.missing && it.ref}{' '}<code class="faint xs" title={it.refFull}>{it.ref}</code>{/if}</div>
                       <div class="faint xs qw-meta"><span data-queue-project>{it.project}</span>{#if it.at}{' · queued '}<time datetime={it.at} title={clock(it.at)} data-queue-at>{relTime(it.at, ui.now)}</time>{/if}</div>
                     </div>
-                    <span class="row-acts qw-acts"><ConfirmButton small label="Cancel" confirmLabel="Confirm cancel" disabled={ui.busy} onconfirm={() => cancel(it)} /></span>
+                    <span class="row-acts qw-acts"><ConfirmButton small label="Cancel" confirmLabel="Confirm cancel" disabled={ui.busy || !!roleNeed} onconfirm={() => cancel(it)} /></span>
                     {#if rowErr.msg && rowErr.id === it.id}<p class="note bad slim qw-err" role="alert" data-row-error>Cancel failed: {rowErr.msg}</p>{/if}
                   </li>
                 {/each}

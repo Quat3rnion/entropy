@@ -1,6 +1,14 @@
 const enc = encodeURIComponent;
 export {enc};
 
+// M7.30: a 401 from any route except sign-in itself means the session expired or was revoked. The store listens and shows the sign-in screen.
+// Requests are same-origin, so fetch sends the HttpOnly entropy_session cookie by default (credentials 'same-origin'); nothing here strips it.
+const unauthorized = new Set();
+export const onUnauthorized = fn => { unauthorized.add(fn); return () => unauthorized.delete(fn); };
+export function noteStatus(path, status) {
+  if (status === 401 && !/^\/auth\/(login|setup)(\?|$)/.test(path)) unauthorized.forEach(fn => { try { fn(path); } catch { /* a listener must not break the request */ } });
+}
+
 export async function api(path, options = {}) {
   const res = await fetch('/api' + path, {
     ...options,
@@ -9,7 +17,10 @@ export async function api(path, options = {}) {
   });
   if (!res.ok) {
     const detail = await res.json().catch(() => ({}));
-    throw new Error(`${path}: ${detail.error || res.statusText || 'request failed'} (${res.status})`);
+    noteStatus(path, res.status);
+    const err = new Error(`${path}: ${detail.error || res.statusText || 'request failed'} (${res.status})`);
+    err.status = res.status; err.detail = detail;
+    throw err;
   }
   return res.json();
 }
@@ -32,6 +43,7 @@ export async function readAll(paths) {
 export async function probe(path) {
   try {
     const res = await fetch('/api' + path, {signal: AbortSignal.timeout(8000)});
+    if (!res.ok) noteStatus(path, res.status);
     if (!res.ok) return {ok: false, status: res.status, data: null, error: `${path}: HTTP ${res.status}`};
     return {ok: true, status: res.status, data: await res.json().catch(() => null), error: ''};
   } catch (err) {

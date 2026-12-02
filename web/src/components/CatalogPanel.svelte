@@ -10,7 +10,8 @@
   import ConfirmButton from './ConfirmButton.svelte';
   import ConfigEditor from './ConfigEditor.svelte';
   import Markdown from './Markdown.svelte';
-  import {ui, submit, projectRows, projectLabel} from '../lib/store.svelte.js';
+  import {ui, submit, need, projectRows, projectLabel} from '../lib/store.svelte.js';
+  import RoleNeed from './RoleNeed.svelte';
   import {api, post, put, del, enc} from '../lib/api.js';
   import {projectOptions, redactText, relTime, clock, shortId} from '../lib/format.js';
   import {looksLikeSecret} from '../lib/management.js';
@@ -19,6 +20,7 @@
 
   let {kind = 'skill', reloadKey = 0, onchanged} = $props();
   const mcp = $derived(kind === 'mcp');
+  const adminNeed = $derived(need('POST', mcp ? '/mcp' : '/skills'));
   const noun = $derived(mcp ? 'MCP server' : 'skill'), nouns = $derived(mcp ? 'MCP servers' : 'skills');
   let list = $state(null), err = $state(''), scope = $state('all'), show = $state('all'), q = $state(''), trust = $state({}), conn = $state({}), rowErr = $state({}), showAdd = $state(false);
   let f = $state(mcp ? blankMcp() : blankSkill()), openId = $state('');
@@ -54,7 +56,7 @@
   <p class="hint">{mcp ? 'Tool servers: only read-only tools can be called.' : 'Instructions for a model, never run as code.'}<InfoNote topic="{mcp ? 'MCP servers' : 'skills'}" data-what>{mcp ? MCP_WHAT : SKILL_WHAT}</InfoNote></p>
   <section class="panel" aria-labelledby="cl-h-{uid}">
     <header><h2 id="cl-h-{uid}">Installed and proposed {nouns} {#if list}<span class="count" data-count>{list.length}</span>{/if}</h2>
-      <div class="cluster"><button class="btn small" onclick={load}>Refresh</button><button class="btn small primary" aria-expanded={showAdd} aria-controls="add-{uid}" onclick={() => { showAdd = !showAdd; if (showAdd) f = mcp ? blankMcp() : blankSkill(); }}>{showAdd ? 'Close form' : `Add a ${noun} by hand`}</button></div></header>
+      <div class="cluster"><button class="btn small" onclick={load}>Refresh</button><button class="btn small primary" disabled={!!adminNeed} aria-expanded={showAdd} aria-controls="add-{uid}" onclick={() => { showAdd = !showAdd; if (showAdd) f = mcp ? blankMcp() : blankSkill(); }}>{showAdd ? 'Close form' : `Add a ${noun} by hand`}</button><RoleNeed need={adminNeed} what="Add by hand" /></div></header>
     <div class="body">
       <div class="catalog-filters">
         <Combo label="Scope" bind:value={scope} options={scopeOpts} empty="No scope." placeholder="All scopes" />
@@ -80,7 +82,7 @@
             {/if}
             <p class="hint xs">Environment variable values are never entered here. A server that needs one reads it from the controller's own environment.</p>
           {/if}
-          <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem}>Add as a proposal</button><button type="button" class="btn" onclick={() => (showAdd = false)}>Cancel</button></div>
+          <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem || !!adminNeed}>Add as a proposal</button><button type="button" class="btn" onclick={() => (showAdd = false)}>Cancel</button></div>
           {#if problem}<p class="hint" data-problem>Not ready: {problem}</p>{/if}
         </form>
       {/if}
@@ -117,8 +119,8 @@
                   <p class="hint" data-consent-what>{mcp ? MCP_WHAT : SKILL_WHAT}</p>
                   <label class="check consent"><input type="checkbox" bind:checked={trust[r.id].ok}> <span data-consent-text>{mcp ? mcpConsent(mv.transport) : SKILL_CONSENT}</span></label>
                   <label class="field"><span>Note (why you trust this source)</span><input bind:value={trust[r.id].note} autocomplete="off"></label>
-                  <div class="cluster"><button class="btn primary small" disabled={ui.busy || !!why}>Approve {noun}</button>
-                    <ConfirmButton small label="Remove" confirmLabel="Confirm remove" disabled={ui.busy} onconfirm={() => remove(r)} /></div>
+                  <div class="cluster"><button class="btn primary small" disabled={ui.busy || !!why || !!adminNeed}>Approve {noun}</button><RoleNeed need={adminNeed} what="Approve" />
+                    <ConfirmButton small label="Remove" confirmLabel="Confirm remove" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(r)} /></div>
                   {#if why}<p class="hint xs">{why}</p>{/if}
                 </form>
               {:else}
@@ -126,7 +128,7 @@
                   <button class="btn small" disabled={ui.busy} onclick={() => enable(r, r.status !== 'enabled')} aria-label="{r.status === 'enabled' ? 'Disable' : 'Enable'} {r.name}">{r.status === 'enabled' ? 'Disable' : 'Enable'}</button>
                   {#if mcp}<button class="btn small" disabled={cn?.loading} onclick={() => connect(r)} aria-label="Connect and test {r.name}" data-connect>{cn?.loading ? 'Connecting...' : 'Connect and test'}</button>{/if}
                   <button class="btn small" aria-expanded={openId === r.id} onclick={() => (openId = openId === r.id ? '' : r.id)}>{openId === r.id ? 'Close configuration' : 'Edit configuration'}</button>
-                  <ConfirmButton small label="Remove" confirmLabel="Confirm remove" disabled={ui.busy} onconfirm={() => remove(r)} />
+                  <ConfirmButton small label="Remove" confirmLabel="Confirm remove" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(r)} />
                 </div>
                 {#if !mcp && r.status === 'enabled'}<p class="hint xs">Enabled: chat loads this skill's text when a message names <code>${r.name}</code>, and agents can read it with <code>skill_view</code>.</p>{/if}
                 {#if mcp && r.status === 'enabled'}<p class="hint xs">Enabled does not make a tool callable. Only tools you mark read-only below can be called by agents.</p>{/if}

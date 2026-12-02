@@ -8,9 +8,12 @@ UI; no manually typed ID is required.
 A path with braces, such as `/api/cards/:id/{triage,specify}`, is shorthand
 for several routes that share the pattern. `:id` marks a path parameter.
 
-Authentication is off by default. With `ENTROPY_REQUIRE_AUTH=1`, every route
-except `/api/health`, `/api/auth/login` and `/api/auth/session` needs a session
-token. `/api/auth/password` additionally needs an owner session.
+Sign-in is off by default. An owner turns it on from the panel
+(`PUT /api/auth/settings`), or the host forces it on with
+`ENTROPY_REQUIRE_AUTH=1`. When sign-in is on, every route except
+`/api/health`, `/api/auth/state`, `/api/auth/setup`, `/api/auth/login` and
+`/api/auth/session` needs a session, and the role of the session must be high
+enough. See [Authentication](#authentication) for the role table.
 
 ## Projects, cards and board
 
@@ -224,8 +227,40 @@ See `docs/schedules.md` for target and cadence shapes.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| POST | `/api/auth/password` | Set a principal's password and role. Owner only when auth is required. |
-| POST | `/api/auth/login` | Exchange credentials for a session token. |
+| GET | `/api/auth/state` | Public. Returns `{required, env_forced, has_users, principal}`. `principal` is `{id, name, role}` or `null`. |
+| POST | `/api/auth/setup` | Public, only while no user exists. Body `{name, password}`. Creates the first owner, signs it in and returns `{token, principal, created_at}`. A second call returns 409. |
+| POST | `/api/auth/login` | Body `{name, password}`. Returns `{token, principal, created_at}`. A wrong name or password returns 401 `{"error": "invalid credentials"}`. |
+| POST | `/api/auth/logout` | Revokes the session and clears the cookie. |
+| PUT | `/api/auth/settings` | Owner. Body `{required}`. Returns `{required}`. Returns 409 when you turn sign-in on and no owner exists, and when you turn it off while `ENTROPY_REQUIRE_AUTH` is set. |
+| GET | `/api/auth/users` | Owner. Returns `[{id, name, role}]`. It never returns password data. |
+| DELETE | `/api/auth/users/:name` | Owner. Removes one user. Removal of the last owner returns 409. |
+| POST | `/api/auth/password` | Owner. Body `{name, password, role}`. Creates a user or changes the password and role of a user. |
 | GET | `/api/auth/session?token=` | Resolve a token. |
 | POST | `/api/auth/revoke` | Revoke a token. |
 | GET | `/api/health` | Public health check. |
+
+### Sessions
+
+`POST /api/auth/login` and `POST /api/auth/setup` set the cookie
+`entropy_session` (`HttpOnly`, `SameSite=Strict`, `Path=/`). The web panel
+uses this cookie. Same-origin requests send it automatically, and scripts in the
+page cannot read it. Other clients, such as the CLI, send the `token` from the
+JSON body in the header `Authorization: Bearer <token>`.
+
+### Roles
+
+When sign-in is on, the controller compares the role of the session with the
+least role that the request needs. The roles are ordered:
+`viewer` < `operator` < `admin` < `owner`.
+
+| Request | Least role |
+| --- | --- |
+| `GET` and `HEAD` on any route | `viewer` |
+| Writes to cards, chat, runs, the queue, projects, and `/api/permissions/approvals/...` | `operator` |
+| Writes to `providers`, `permissions`, `plugins`, `mcp`, `extensions`, `registry`, `skills`, `schedules`, `model-routes`, `concurrency`, `lsp`, `agents`, `otlp`, `maintenance`, `settings` and `sections` | `admin` |
+| `/api/auth/password`, `/api/auth/settings` and `/api/auth/users` (all methods) | `owner` |
+
+A request without a session returns 401 `{"error": "sign in required"}`. A
+role that is too low returns 403, for example
+`{"error": "the admin role is required", "required": "admin", "role": "operator"}`.
+When sign-in is off, the controller does not check roles.

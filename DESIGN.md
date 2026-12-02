@@ -473,6 +473,12 @@ must read what will change first.
 - **Credential grants are warnings.** A setting that lets agents use a
   credential (a provider capability, a plugin capability, a trusted MCP
   server) carries a `.note.warn` that says so, near the control.
+- **Roles (M7.30).** When sign-in is on, an action the signed-in role cannot
+  use is disabled, with a `RoleNeed` note beside it ("Needs the admin role").
+  Use `need(method, path)` from the store; `lib/auth.js` mirrors the
+  controller's role table. With sign-in off every action stays enabled. A 403
+  that still arrives shows the controller text in the normal error note; a 401
+  returns to the sign-in screen (`api()` reports it) and keeps the view.
 - **Capacity is not failure.** A request the controller refused because a
   limit is reached (a provider at its concurrency cap: "Model busy") is
   warning-toned (`.note.warn`, `data-tone="warn"`), apart from real failures,

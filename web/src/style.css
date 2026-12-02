@@ -1203,3 +1203,27 @@ code.tc-t { white-space: normal; }
 .qw-name { min-width: 0; overflow-wrap: anywhere; }
 .qw-err { grid-column: 2 / -1; margin: 0; }
 @media (max-width: 640px) { .qw-item { grid-template-columns: 2.5ch minmax(0, 1fr); } .qw-acts { grid-column: 2 / -1; } }
+
+/* Panel sign-in (M7.30): the sign-in screen that replaces the app, the signed-in user in the header with its menu, and the Access
+   section. Tokens only; no shadows. The menu is a native popover in the top layer, so the header's backdrop filter does not clip it. */
+.signin { display: grid; place-items: start center; min-height: 100vh; min-height: 100dvh; padding: clamp(var(--s-4), 12vh, 120px) var(--s-3) var(--s-6); background: var(--bg); }
+.si-card { width: min(100%, 26rem); }
+.si-card > header .brand { font-size: var(--fs-title); }
+.si-title { gap: var(--s-1) var(--s-2); }
+.si-title h1 { margin: 0; font-size: var(--fs-lg); }
+.si-card .form .btn.primary { justify-self: start; }
+.boot-note { margin: 0; padding: var(--s-6) var(--s-4); text-align: center; }
+.user-btn { display: inline-flex; flex: none; align-items: center; gap: var(--s-2); min-width: 0; max-width: 220px; min-height: var(--ctl-bar); padding: 0 var(--s-2); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); color: var(--text); font: inherit; font-weight: 600; cursor: pointer; }
+.user-btn:hover { border-color: var(--accent); background: var(--surface-2); }
+.user-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.user-btn .un { min-width: 0; }
+.user-btn[aria-expanded='true'] { border-color: var(--accent); }
+.role-chip { flex: none; }
+.user-pop { position: fixed; inset: auto; margin: 0; z-index: var(--z-popover); width: max-content; max-width: min(20rem, calc(100vw - 16px)); padding: var(--s-3); border: 1px solid var(--line-strong); border-radius: var(--r-tile); background: var(--surface); color: var(--text); }
+.user-pop:popover-open { display: grid; gap: var(--gap-in); }
+.user-pop .btn { justify-content: flex-start; }
+.up-who { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1) var(--s-2); margin: 0; min-width: 0; }
+.ac-switch { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2) var(--s-3); padding: var(--pad-card); border: 1px solid var(--line-soft); border-radius: var(--r-tile); background: var(--surface-2); }
+.ac-switch > p { margin: 0; min-width: 0; flex: 1 1 24ch; }
+.ac-users { grid-template-columns: minmax(0, 1fr); }
+.role-need { display: inline-flex; align-items: center; }

@@ -166,3 +166,14 @@ session, the card transcript and the Sessions view following the same setting, Z
 is fed through `window.__sse` as in m726. It also covers the queued items on Providers (`GET /api/queue` with `items`, `GET /api/schedules`
 and card lists mocked; `DELETE /api/queue/:id` mocked, so writes stay blocked): drain order, names resolved from schedules and cards, a failed
 card read, the two-step Cancel by keyboard, a refused Cancel at the row, and the empty state.
+
+## Panel sign-in (M7.30)
+
+`suites/m730.cjs` covers optional sign-in. The read-only tests mock `GET /api/auth/state` (and the login, logout and refusals they need)
+with `page.route`: the sign-in screen in place of the app (360px, keyboard only, a wrong password inline), a 401 while the app runs (the
+screen comes back and keeps the view), a viewer (admin and operator actions disabled with an "About why ... is disabled" note, a 403 shown
+in the normal error note, the header menu by keyboard, Sign out), and Control Center, Access for no user, an owner, `env_forced` and a
+non-owner. The live test reads the real `GET /api/auth/state` and checks the gate against it. The `WRITE` test needs a scratch controller
+with **no user**: it creates the first owner, which closes `POST /api/auth/setup` for good, so never run it against a controller you keep.
+It turns sign-in on, adds a viewer, signs in as the viewer in a second context, gets a real 403, signs out, has the last-owner removal
+refused (409), removes the viewer and turns sign-in off again. Other suites assume sign-in is off.

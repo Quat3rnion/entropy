@@ -7,7 +7,9 @@
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import Dialog from './Dialog.svelte';
-  import {ui, submit, projectRows, projectLabel} from '../lib/store.svelte.js';
+  import {ui, submit, need, projectRows, projectLabel} from '../lib/store.svelte.js';
+  import RoleNeed from './RoleNeed.svelte';
+  const adminNeed = $derived(need('POST', '/plugins'));
   import {api, post, put, del, enc} from '../lib/api.js';
   import {projectOptions, redactText, relTime, clock, shortId} from '../lib/format.js';
   import {PLUGIN_WHAT, CAPABILITIES, capLabel, blankPlugin, pluginProblem, pluginPayload, slug, pluginScope, pluginStatus, grantedCaps, requestedCaps, grantProblem, receiptTone, receiptSummary, eventOptions, emitOutcome, configParse} from '../lib/catalog.js';
@@ -54,7 +56,7 @@
 
   <section class="panel" aria-labelledby="pl-h">
     <header><h2 id="pl-h">Plugins {#if list}<span class="count" data-count>{list.length}</span>{/if}</h2>
-      <div class="cluster"><button class="btn small" onclick={() => { load(); loadAll(); }}>Refresh</button><button class="btn small primary" aria-expanded={showForm} aria-controls="pf-{uid}" onclick={() => { showForm = !showForm; if (showForm) f = blankPlugin(); }}>{showForm ? 'Close form' : 'Install a plugin'}</button></div></header>
+      <div class="cluster"><button class="btn small" onclick={() => { load(); loadAll(); }}>Refresh</button><button class="btn small primary" disabled={!!adminNeed} aria-expanded={showForm} aria-controls="pf-{uid}" onclick={() => { showForm = !showForm; if (showForm) f = blankPlugin(); }}>{showForm ? 'Close form' : 'Install a plugin'}</button><RoleNeed need={adminNeed} what="Install a plugin" /></div></header>
     <div class="body">
       {#if err}<p class="note {missing ? 'warn' : 'bad'}" role={missing ? 'status' : 'alert'} data-list-error>{missing ? 'This controller has no plugin endpoint (HTTP 404). ' : 'Plugins could not be read. '}{err}</p>
       {:else if !list}<p class="hint">Loading plugins...</p>
@@ -77,9 +79,9 @@
               </dl>
               <div class="cluster row-acts">
                 {#if p.enabled && p.trusted}<button class="btn small" disabled={ui.busy} onclick={() => disable(p)} aria-label="Disable {p.manifest.name}">Disable</button>
-                {:else}<button class="btn small primary" disabled={ui.busy} onclick={() => openGrant(p)} aria-label="Review and enable {p.manifest.name}" data-enable>Review and enable</button>{/if}
+                {:else}<button class="btn small primary" disabled={ui.busy || !!adminNeed} onclick={() => openGrant(p)} aria-label="Review and enable {p.manifest.name}" data-enable>Review and enable</button>{/if}
                 <button class="btn small" aria-expanded={openRc === id} onclick={() => toggleRc(p)}>{openRc === id ? 'Hide receipts' : 'Receipts'}</button>
-                <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy} onconfirm={() => remove(p)} />
+                <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(p)} />
               </div>
               <details class="disclosure"><summary>Lua source</summary><div class="dbody"><pre aria-label="Source of {p.manifest.name}" data-source>{redactText(p.source)}</pre><p class="hint xs">Shown as text. This page never runs it.</p></div></details>
               <details class="disclosure"><summary>Configuration</summary><div class="dbody">
@@ -118,7 +120,7 @@
           <div class="stack tight">{#each CAPABILITIES as c (c.id)}<label class="check"><input type="checkbox" checked={f.caps.includes(c.id)} onchange={() => toggleReq(c.id)}> {c.label} <code class="faint xs">{c.id}</code></label>{/each}</div></fieldset>
         <label class="field"><span>Lua source (a global function setup(entropy))</span><textarea rows="10" bind:value={f.source} spellcheck="false" data-plugin-source></textarea></label>
         <label class="field"><span>Configuration (JSON object)</span><textarea rows="3" bind:value={f.config} spellcheck="false"></textarea></label>
-        <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem}>Install as a proposal</button><button type="button" class="btn" onclick={() => (showForm = false)}>Cancel</button></div>
+        <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem || !!adminNeed}>Install as a proposal</button><button type="button" class="btn" onclick={() => (showForm = false)}>Cancel</button></div>
         {#if problem}<p class="hint" data-problem>Not ready: {problem}</p>{/if}
       </form>
     </section>
@@ -131,7 +133,7 @@
       <Combo label="Event" bind:value={ev} options={eventOptions()} empty="No events." placeholder="Search events" />
       <label class="field"><span>Event data (JSON object, optional)</span><textarea rows="3" bind:value={evData} spellcheck="false" data-emit-data></textarea></label>
       {#if evParsed.error}<p class="hint bad-t">{evParsed.error}</p>{/if}
-      <div><button class="btn primary" disabled={ui.busy || !!evParsed.error || !ev} onclick={emit}>Emit event</button></div>
+      <div><button class="btn primary" disabled={ui.busy || !!evParsed.error || !ev || !!adminNeed} onclick={emit}>Emit event</button><RoleNeed need={adminNeed} what="Emit event" /></div>
       {#if evErr}<p class="note bad" role="alert" data-emit-error>{evErr}</p>{/if}
       {#if evRes?.known}
         <div class="note {evRes.blocked || evRes.errors.length ? 'warn' : 'ok'}" role="status" data-emit-result>

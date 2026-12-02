@@ -7,7 +7,9 @@
   import ConfirmButton from './ConfirmButton.svelte';
   import InfoNote from './InfoNote.svelte';
   import Dialog from './Dialog.svelte';
-  import {ui, cardChoices, projectRows} from '../lib/store.svelte.js';
+  import {ui, need, cardChoices, projectRows} from '../lib/store.svelte.js';
+  import RoleNeed from './RoleNeed.svelte';
+  const opNeed = $derived(need('POST', '/chat'));
   import {api, post, del, enc} from '../lib/api.js';
   import {humanSize, relTime, outputSpeed, cardOptions, filterOptions, redactText, shortId} from '../lib/format.js';
   import {tokenAt, suggest, applySuggestion} from '../lib/orchestrator.js';
@@ -65,7 +67,7 @@
   }
 
   async function send() {
-    if (sending || !text.trim() || !project) return;
+    if (sending || !text.trim() || !project || opNeed) return;
     const r = serializeInput(text, chips, records ?? []);
     if (r.missing.length) { uploadErr = `${r.missing.map(c => c.name).join(', ')} is not in the controller's attachment list any more, so it was not sent. Remove it from the message or attach it again.`; return; }
     uploadErr = '';
@@ -214,7 +216,7 @@
         <span class="c-keys"><InfoNote topic="the composer" data-limit>Enter sends. Shift+Enter adds a line. Up and Down recall earlier messages. Files up to {MAX_LABEL}. Attached file content may be sent to the providers you configured. Drop files here, paste an image, or use +.{#if catalogLine}{' '}<span data-catalog>{catalogLine}</span> Only a trusted, enabled skill that a message names with <code>$name</code> adds its instructions to the model request (up to 6000 characters).{/if}</InfoNote></span>
         <!-- While an answer streams, Stop replaces Send (M7.26). Focus stays in the text area, so the next message can be written meanwhile. -->
         {#if streaming}<button type="button" class="btn small danger" data-stop onclick={() => { onstop?.(); area?.focus(); }}>Stop</button>
-        {:else}<button class="btn primary small" disabled={sending || !text.trim()}>{sending ? 'Sending...' : 'Send'}</button>{/if}
+        {:else}<button class="btn primary small" disabled={sending || !text.trim() || !!opNeed}>{sending ? 'Sending...' : 'Send'}</button><RoleNeed need={opNeed} what="Send" />{/if}
       </div>
     </div>
   </div>

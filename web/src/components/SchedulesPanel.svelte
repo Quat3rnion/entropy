@@ -8,7 +8,9 @@
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import Markdown from './Markdown.svelte';
-  import {ui, submit, projectRows, projectLabel} from '../lib/store.svelte.js';
+  import {ui, submit, need, projectRows, projectLabel} from '../lib/store.svelte.js';
+  import RoleNeed from './RoleNeed.svelte';
+  const adminNeed = $derived(need('POST', '/schedules'));
   import {api, post, del, enc} from '../lib/api.js';
   import {projectOptions, cardOptions, relTime, clock, shortId, redactText} from '../lib/format.js';
   import {UNITS, blankSchedule, scheduleProblem, schedulePayload, frequentWarning, kindText, normaliseKind, sortSchedules, targetOf, runResult, runsSummary} from '../lib/settings.js';
@@ -52,11 +54,11 @@
 <div class="stack">
   <section class="panel" aria-labelledby="sc-h">
     <header><h2 id="sc-h">Schedules {#if list}<span class="count" data-count>{list.length}</span>{/if}</h2>
-      <div class="cluster"><button class="btn small" onclick={load}>Refresh</button><button class="btn small primary" aria-expanded={showForm} aria-controls="sc-form" disabled={!project} onclick={() => (showForm = !showForm)}>{showForm ? 'Close form' : 'Add schedule'}</button></div></header>
+      <div class="cluster"><button class="btn small" onclick={load}>Refresh</button><button class="btn small primary" aria-expanded={showForm} aria-controls="sc-form" disabled={!project || !!adminNeed} onclick={() => (showForm = !showForm)}>{showForm ? 'Close form' : 'Add schedule'}</button><RoleNeed need={adminNeed} what="Add schedule" /></div></header>
     <div class="body">
       <p class="hint">A schedule runs a <b>card</b> (the controller readies it and dispatches it) or sends a <b>prompt</b> to orchestrator chat, <b>daily</b> at a time of day in UTC or at a fixed <b>interval</b>. Times are UTC. <b>Run now</b> really runs it and shows what the controller answered; <b>Disable</b> keeps the schedule but stops it from coming due. Agents can create schedules with their <code>schedule</code> tool, and those are listed here too. The controller does not record who created one.</p>
       <Combo label="Project" bind:value={project} options={projectOptions(rows)} loading={ui.projects === null && !ui.projectsError} error={ui.projectsError && !rows.length ? ui.projectsError : ''} empty="The controller has no projects." placeholder="Search projects" />
-      <div class="cluster due-row"><ConfirmButton small danger={false} label="Run all due schedules" confirmLabel="Confirm: run every due schedule" disabled={ui.busy} onconfirm={runDue} />
+      <div class="cluster due-row"><ConfirmButton small danger={false} label="Run all due schedules" confirmLabel="Confirm: run every due schedule" disabled={ui.busy || !!adminNeed} onconfirm={runDue} />
         <span class="hint xs">Every project.<InfoNote topic="running due schedules" data-due-note>Runs every enabled schedule that is due now, in every project, not only the one chosen. The controller also sweeps due schedules about once a minute.</InfoNote></span></div>
       {#if dueRuns}
         <div class="note {dueRuns.runs.some(r => r.ok === false) ? 'warn' : 'ok'}" role="status" data-due-result>
@@ -90,9 +92,9 @@
                 </div>
               {/if}
               <div class="cluster row-acts">
-                <ConfirmButton small danger={false} label="Run now" confirmLabel="Confirm: run it now" disabled={ui.busy} onconfirm={() => runNow(s)} />
+                <ConfirmButton small danger={false} label="Run now" confirmLabel="Confirm: run it now" disabled={ui.busy || !!adminNeed} onconfirm={() => runNow(s)} />
                 <button class="btn small" disabled={ui.busy} onclick={() => enable(s, !s.enabled)} aria-label="{s.enabled ? 'Disable' : 'Enable'} the schedule for {short(s)}">{s.enabled ? 'Disable' : 'Enable'}</button>
-                <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy} onconfirm={() => remove(s)} />
+                <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(s)} />
               </div>
             </li>
           {/each}
@@ -127,7 +129,7 @@
           </div>
         {/if}
         {#if warn}<p class="hint warn-t" data-frequent>{warn}</p>{/if}
-        <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem}>Create schedule</button><button type="button" class="btn" onclick={() => (showForm = false)}>Cancel</button></div>
+        <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem || !!adminNeed}>Create schedule</button><button type="button" class="btn" onclick={() => (showForm = false)}>Cancel</button></div>
         {#if problem}<p class="hint" data-problem>Not ready: {problem}</p>{/if}
       </form>
     </section>

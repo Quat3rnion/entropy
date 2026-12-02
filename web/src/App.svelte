@@ -1,5 +1,5 @@
 <script>
-  import {onMount} from 'svelte';
+  import {onMount, untrack} from 'svelte';
   import Rail from './components/Rail.svelte';
   import Header from './components/Header.svelte';
   import JobStrip from './components/JobStrip.svelte';
@@ -20,11 +20,17 @@
   import SettingsView from './components/SettingsView.svelte';
   import Inspector from './components/Inspector.svelte';
   import Palette from './components/Palette.svelte';
-  import {ui, startPolling, selectCard, focusProjects, projectLabel} from './lib/store.svelte.js';
+  import SignIn from './components/SignIn.svelte';
+  import {ui, startPolling, selectCard, focusProjects, projectLabel, loadAuth} from './lib/store.svelte.js';
   import {viewLabel} from './lib/nav.js';
+  import {gateOf} from './lib/auth.js';
   const viewName = $derived(viewLabel(ui.view));
 
-  onMount(() => startPolling());
+  // M7.30: read the sign-in state first. While sign-in is on and nobody is signed in, the sign-in screen replaces the app and nothing
+  // polls. A 401 later (expired or revoked session) brings the screen back; the view and project stay, so sign-in returns there.
+  const gate = $derived(gateOf(ui.auth));
+  onMount(() => { loadAuth(); });
+  $effect(() => { if (gate === 'app') return untrack(() => startPolling()); });
   const drawerOpen = $derived(!!ui.selected && ['board', 'queue', 'activity'].includes(ui.view));
   $effect(() => { ui.view; ui.notice = ''; });
   // Header and footer heights feed sticky offsets. clientHeight rounds to whole pixels, which left the
@@ -39,6 +45,7 @@
 
   function typing(t) { return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable); }
   function keydown(e) {
+    if (gate !== 'app') return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); ui.palette = !ui.palette; return; }
     if (e.key === 'Escape' && !ui.palette) {
       if (document.querySelector('[role=dialog]')) return; // the open dialog owns Escape
@@ -53,6 +60,9 @@
 </script>
 
 <svelte:window onkeydown={keydown} />
+{#if gate === 'signin'}<SignIn />
+{:else if gate === 'loading'}<p class="boot-note muted" role="status" data-auth-loading>Connecting to the controller…</p>
+{:else}
 <a class="skip" href="#main">Skip to content</a>
 <a class="skip skip2" href="#workspace" onclick={e => { e.preventDefault(); focusProjects(); }}>Skip to projects</a>
 
@@ -95,3 +105,4 @@
 </div>
 <HealthFooter bind:el={footEl} />
 <Palette />
+{/if}

@@ -1,6 +1,6 @@
 const {suite, assert, VIEWS} = require('../lib.cjs');
 
-const SETTINGS = ['Health', 'Security', 'Project location', 'Publication policy', 'Agents', 'Tool permissions', 'Providers', 'Usage', 'Display', "This tab's action log", 'Authentication', 'Schedules', 'Notifications', 'Runtime'];
+const SETTINGS = ['Health', 'Security', 'Project location', 'Publication policy', 'Agents', 'Tool permissions', 'Providers', 'Usage', 'Display', "This tab's action log", 'Access', 'Schedules', 'Notifications', 'Runtime'];
 const heading = {board: 'Cards', chat: 'Chat', queue: 'Dispatch plan', activity: 'Event feed', git: 'Git', gitlab: 'GitLab', knowledge: 'Project knowledge', memory: 'Agent memory', skills: 'Skills', mcp: 'MCP servers', plugins: 'Plugins', sessions: 'Sessions', settings: 'Control Center'};
 
 module.exports = suite('views', [
@@ -21,7 +21,7 @@ module.exports = suite('views', [
   }},
   {name: 'Control Center security panel states trust, no login and redaction; redaction tester masks secrets', viewports: ['desktop'], fn: async t => {
     await t.open({view: 'settings'}); await t.page.locator('.cc-nav').getByRole('button', {name: 'Security'}).click();
-    const txt = await t.page.locator('#cc-panel').innerText(); assert.match(txt, /None in this page\. It holds no credential/); assert.match(txt, /Enforced by the controller/); assert.match(txt, /Log redaction policy/);
+    const txt = await t.page.locator('#cc-panel').innerText(); assert.match(txt, /Sign-in(On|Off)?[\s\S]*HttpOnly cookie that this page cannot read/); assert.match(txt, /Enforced by the controller/); assert.match(txt, /Log redaction policy/);
     assert.equal((await t.page.locator('pre[aria-label="Redacted result"]').innerText()).trim(), 'Authorization: [redacted] and token=[redacted] plus [redacted]');
   }},
   {name: 'board table: sticky header, local scroll wrapper, label-per-row reflow at 640px', needs: ['cards'], fn: async t => {

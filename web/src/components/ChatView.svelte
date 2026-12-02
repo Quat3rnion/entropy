@@ -19,7 +19,7 @@
   import {zenParts, workStats, callStats} from '../lib/zen.js';
   import {ui, projectLabel, goTo, submit, cards} from '../lib/store.svelte.js';
   import {readinessView, modelStep} from '../lib/catalog.js';
-  import {api, post, enc} from '../lib/api.js';
+  import {api, post, enc, noteStatus} from '../lib/api.js';
   import {relTime, clock, sessionOptions, redactText, shortId, liveSession} from '../lib/format.js';
   import {chatModelOptions, chatModelFields, modelInfo, chatRouteInEffect} from '../lib/routing.js';
   import {chatContextPath, fromEvent, normalize, pickerTarget, pickerText, windowText} from '../lib/context.js';
@@ -127,6 +127,7 @@
       finally { sending = false; await scroll(); loadUsage(); }
     }
     if (!res.ok) {
+      noteStatus('/chat/stream', res.status);
       const detail = await res.json().catch(() => ({})); refusal(k, at, input, `/chat/stream: ${detail.error || res.statusText || 'request failed'} (${res.status})`);
       sending = false; await scroll(); return false;
     }

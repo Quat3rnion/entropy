@@ -9,7 +9,7 @@ budgets stay with their views because they are not global settings.
 | --- | --- |
 | Health | Read-only controller status, latency, polling and thresholds. |
 | Security | Read-only connection and trust information, plus a local redaction preview. |
-| Authentication | Set a principal's password and role (`viewer`, `operator`, `admin`, `owner`). Passwords are write-only. When `ENTROPY_REQUIRE_AUTH` is on, credential changes require an owner session. The controller does not expose a principal list. |
+| Access | Panel sign-in. While no user exists: create the first owner. An owner: the sign-in switch, the user list with Remove, and the form to add a user or change a password and role. Other users: their name, role and Sign out. Passwords are write-only. See "Sign-in and roles" below. |
 | Project location | Enroll, replace, create or clone a project. |
 | Publication policy | Read-only; no mutation endpoint exists. |
 | Agents | Orchestrator singleton, global and project definitions, and model routes with ordered fallbacks. |
@@ -30,7 +30,9 @@ change them and never displays secret values:
 - `ENTROPY_STATE_DIR` - directory of SQLite state files.
 - `ENTROPY_LISTEN` - HTTP listen address.
 - `ENTROPY_CAPACITY` - worker slots.
-- `ENTROPY_REQUIRE_AUTH` - whether a session token is required.
+- `ENTROPY_REQUIRE_AUTH` - forces sign-in on. An owner can also turn sign-in
+  on from Control Center, Access. When this variable is set, the panel cannot
+  turn sign-in off.
 - `ENTROPY_SECRET_KEY` - key for inline credentials; otherwise a generated
   `secret.key` is used.
 - `ENTROPY_OTLP_ENDPOINT` - OTLP export destination.
@@ -38,6 +40,37 @@ change them and never displays secret values:
 
 Where no endpoint exposes a value, the Runtime panel says so instead of
 showing a guessed number.
+
+## Sign-in and roles
+
+Sign-in is off by default. Then anyone who can reach the controller can use the
+panel, and the panel enables every action.
+
+To turn sign-in on:
+
+1. Open Control Center, Access.
+2. While no user exists, create the first owner (name, password, repeat). The
+   panel signs you in as that owner.
+3. Add the other users with a role: `viewer`, `operator`, `admin` or `owner`.
+4. Push "Turn sign-in on", then push the confirm button.
+
+When sign-in is on:
+
+- The panel shows a sign-in screen until you sign in. The view and the project
+  stay in the address, so you go back to the same place after sign-in.
+- When a session ends (expired or revoked), the next request returns 401 and
+  the panel shows the sign-in screen again.
+- The header shows your name and role. Its menu has "Access settings" and
+  "Sign out".
+- The panel disables the actions that your role cannot use. A popup note
+  beside the action gives the role that it needs. The controller makes the
+  decision; when it refuses a request (403), the panel shows its message.
+- The CLI sends `Authorization: Bearer <token>`. The token comes from
+  `POST /api/auth/login`.
+
+The controller refuses to remove the last owner, and it refuses to turn
+sign-in off while `ENTROPY_REQUIRE_AUTH` is set. The panel shows these errors
+in the Access section. The role table is in `docs/api-reference.md`.
 
 ## Keyboard and layout
 

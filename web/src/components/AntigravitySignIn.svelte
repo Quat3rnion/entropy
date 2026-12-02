@@ -3,7 +3,9 @@
   // with the code and state from the address Google redirects to. The body always names the provider, so the controller creates it and keeps
   // the long-lived refresh pair encrypted on the host: nothing sensitive is shown here. A legacy answer that carries a refresh pair is discarded.
   import InfoNote from './InfoNote.svelte';
-  import {ui, submit} from '../lib/store.svelte.js';
+  import {ui, need, submit} from '../lib/store.svelte.js';
+  import RoleNeed from './RoleNeed.svelte';
+  const roleNeed = $derived(need('POST', '/providers'));
   import {api, post, enc} from '../lib/api.js';
   import {endpointProblem} from '../lib/management.js';
   import {blankSignIn, parseCallback, exchangePayload, exchangeView} from '../lib/capabilities.js';
@@ -38,7 +40,7 @@
       <li>Google then sends the browser to <code>{start?.redirect || 'http://localhost:51121/oauth-callback'}</code>. That page does not load; that is expected. Copy the whole address from the browser bar.</li>
       <li>Paste it below and press Create provider.</li>
     </ol>
-    <div class="cluster"><button type="button" class="btn primary" disabled={ui.busy} onclick={begin} data-ag-start>Open the Google sign-in page</button></div>
+    <div class="cluster"><button type="button" class="btn primary" disabled={ui.busy || !!roleNeed} onclick={begin} data-ag-start>Open the Google sign-in page</button><RoleNeed need={roleNeed} what="Google sign-in" /></div>
     {#if startErr}<p class="note bad" role="alert" data-ag-start-error>The sign-in could not start: {startErr}</p>{/if}
     {#if start}<p class="note info" role="status" data-ag-opened>The sign-in page {opened ? 'was asked to open in a new tab' : 'is ready'}. If no tab opened (a pop-up blocker can stop it), <a href={start.url} target="_blank" rel="noopener noreferrer" data-ag-link>open the Google sign-in page</a>.</p>{/if}
     <label class="field"><span>Provider name</span><input bind:value={f.name} autocomplete="off" data-ag-name></label>
@@ -47,7 +49,7 @@
     <label class="field"><span>Address after sign-in</span><input bind:value={f.pasted} autocomplete="off" spellcheck="false" placeholder="http://localhost:51121/oauth-callback?state=...&code=..." data-ag-paste></label>
     <p class="hint xs">One-time code.<InfoNote topic="the sign-in code">The code in this address is a one-time sign-in grant: it works once, for a few minutes. Only the code and state are sent, once, to the controller; the field is cleared after.</InfoNote></p>
     {#if parsed?.error}<p class="hint bad-t" data-problem>{parsed.error}</p>{:else if parsed}<p class="faint xs" data-ag-parsed>Code and state found.</p>{/if}
-    <div class="cluster"><button type="button" class="btn primary" disabled={ui.busy || !!problem} onclick={exchange} data-ag-exchange>Create provider</button>{#if problem && f.pasted.trim()}<span class="faint xs">Not ready: {problem}</span>{/if}</div>
+    <div class="cluster"><button type="button" class="btn primary" disabled={ui.busy || !!problem || !!roleNeed} onclick={exchange} data-ag-exchange>Create provider</button>{#if problem && f.pasted.trim()}<span class="faint xs">Not ready: {problem}</span>{/if}</div>
     {#if err}<p class="note bad" role="alert" data-ag-error><b>Sign-in failed.</b> {err}</p>{/if}
     {#if result?.created}
       <div class="note ok" role="status" data-ag-created><p><b>Signed in.</b> Provider <b>{result.provider.name}</b> ({result.provider.model}) was created. Set its capabilities in the list above.</p>

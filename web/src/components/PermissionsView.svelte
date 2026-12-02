@@ -5,7 +5,9 @@
   import {onMount} from 'svelte';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
-  import {ui, submit, refreshAgents} from '../lib/store.svelte.js';
+  import {ui, submit, need, refreshAgents} from '../lib/store.svelte.js';
+  import RoleNeed from './RoleNeed.svelte';
+  const adminNeed = $derived(need('POST', '/permissions'));
   import {api, put, post, enc} from '../lib/api.js';
   import {relTime, clock, shortId} from '../lib/format.js';
   import {savedState} from '../lib/catalog.js';
@@ -96,7 +98,7 @@
           </ol>
           <div class="cluster"><button type="button" class="btn small" onclick={addRule}>Add rule</button></div>
           {#if problem}<p class="hint bad-t" role="status">{problem}</p>{/if}
-          <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem || !(dirty || firstSave)} data-save>{firstSave ? 'Create policy' : 'Save policy'}</button>
+          <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem || !(dirty || firstSave) || !!adminNeed} data-save>{firstSave ? 'Create policy' : 'Save policy'}</button><RoleNeed need={adminNeed} what="Save policy" />
             <button type="button" class="btn" disabled={!dirty} onclick={loadSet}>Discard changes</button>
             {#if dirty}<span class="faint small">Unsaved changes</span>{/if}</div>
         </form>

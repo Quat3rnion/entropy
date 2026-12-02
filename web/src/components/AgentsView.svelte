@@ -7,7 +7,9 @@
   import ConfirmButton from './ConfirmButton.svelte';
   import ModelRoutes from './ModelRoutes.svelte';
   import AgentModelField from './AgentModelField.svelte';
-  import {ui, submit, refreshAgents, projectRows, projectLabel} from '../lib/store.svelte.js';
+  import {ui, submit, need, refreshAgents, projectRows, projectLabel} from '../lib/store.svelte.js';
+  import RoleNeed from './RoleNeed.svelte';
+  const adminNeed = $derived(need('POST', '/agents'));
   import {api, post, put, del, enc} from '../lib/api.js';
   import {projectOptions} from '../lib/format.js';
   import {agentGroups, agentPayload, agentToForm, agentProblem, promptProblem, toolsOf} from '../lib/orchestrator.js';
@@ -82,7 +84,7 @@
     {#if kind !== 'inherited'}
       <div class="cluster" style="margin-top:var(--s-2)">
         <button class="btn small" disabled={ui.busy} onclick={() => open(scope, d)} aria-label="Edit {scope} agent {d.name}">Edit</button>
-        <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy} onconfirm={() => remove(d, scope)} />
+        <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(d, scope)} />
       </div>
       {#if kind === 'override'}<p class="hint">Deleting this override makes the global agent apply again in this project.</p>{/if}
     {:else}<p class="hint">Defined globally. Edit it under Global agents, or add a project agent with the same name to override it here.</p>{/if}
@@ -104,7 +106,7 @@
           <label class="field"><span>SOUL.md</span><textarea rows="4" bind:value={o.soul_md}></textarea></label>
           <label class="field"><span>System prompt</span><textarea rows="4" bind:value={o.system_prompt}></textarea></label>
           <label class="field"><span>Tool allowlist (comma-separated)</span><input bind:value={o.tools}></label>
-          <div><button class="btn primary" disabled={ui.busy}>Save orchestrator</button></div>
+          <div><button class="btn primary" disabled={ui.busy || !!adminNeed}>Save orchestrator</button></div>
         </form>
       {/if}
     </div>
@@ -114,7 +116,7 @@
 
   <section class="panel" aria-labelledby="ag-h">
     <header><h2 id="ag-h">Global agents {#if globals}<span class="count">{globals.length}</span>{/if}</h2>
-      <button class="btn small primary" onclick={() => open('global')} aria-label="Add global agent">Add global agent</button></header>
+      <button class="btn small primary" disabled={!!adminNeed} onclick={() => open('global')} aria-label="Add global agent">Add global agent</button><RoleNeed need={adminNeed} what="Add global agent" /></header>
     <div class="body">
       <p class="hint">Global agents are inherited by every project.</p>
       {#if globalErr}<p class="note bad" role="alert">{globalErr.includes('(404)') ? 'This controller has no global agent endpoint (HTTP 404). ' : 'Global agents could not be read. '}{globalErr}</p>
@@ -126,7 +128,7 @@
 
   <section class="panel" aria-labelledby="ap-h">
     <header><h2 id="ap-h">Project agents</h2>
-      <button class="btn small primary" disabled={!pid} onclick={() => open('project')} aria-label="Add project agent">Add project agent</button></header>
+      <button class="btn small primary" disabled={!pid || !!adminNeed} onclick={() => open('project')} aria-label="Add project agent">Add project agent</button></header>
     <div class="body">
       <Combo label="Project" bind:value={pid} options={projectOptions(rows)} loading={ui.projects === null && !ui.projectsError} error={ui.projectsError && !rows.length ? ui.projectsError : ''}
         empty="The controller has no projects. Create one from the Projects panel in the sidebar." placeholder="Search projects" />
@@ -161,7 +163,7 @@
         <label class="field"><span>System prompt (required)</span><textarea rows="4" bind:value={a.system_prompt} required></textarea></label>
         <label class="field"><span>Tool allowlist (comma-separated)</span><input bind:value={a.tools}></label>
         {#if ed.scope === 'global' && ed.name}<p class="hint">The controller does not overwrite a registered global agent, so saving removes it and registers it again. The old definition is put back if that fails.</p>{/if}
-        <div class="cluster"><button class="btn primary" disabled={ui.busy || !!formProblem || nameClash || projClash}>{ed.name ? 'Save changes' : 'Create agent'}</button><button type="button" class="btn" onclick={close}>Cancel</button></div>
+        <div class="cluster"><button class="btn primary" disabled={ui.busy || !!formProblem || nameClash || projClash || !!adminNeed}>{ed.name ? 'Save changes' : 'Create agent'}</button><button type="button" class="btn" onclick={close}>Cancel</button></div>
         {#if formProblem && (a.name || ed.name)}<p class="hint" class:bad-t={a.name && !ed.name && /Use letters/.test(formProblem)}>Not ready: {formProblem}</p>{/if}
       </form>
     </section>

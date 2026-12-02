@@ -1,7 +1,8 @@
 <script>
   import InfoNote from './InfoNote.svelte';
   import {onMount} from 'svelte';
-  import AuthPanel from './AuthPanel.svelte';
+  import AccessPanel from './AccessPanel.svelte';
+  import RoleNeed from './RoleNeed.svelte';
   import SchedulesPanel from './SchedulesPanel.svelte';
   import NotificationsPanel from './NotificationsPanel.svelte';
   import RuntimePanel from './RuntimePanel.svelte';
@@ -16,18 +17,20 @@
   import ProjectLocation from './ProjectLocation.svelte';
   import PathField from './PathField.svelte';
   import SshNote from './SshNote.svelte';
-  import {ui, submit, refreshHealth, refreshUsage, refreshAgents, projectRows, projectLabel, locateProject, goTo} from '../lib/store.svelte.js';
+  import {ui, need, submit, refreshHealth, refreshUsage, refreshAgents, projectRows, projectLabel, locateProject, goTo} from '../lib/store.svelte.js';
   import {api, post, put, enc} from '../lib/api.js';
   import {sessionOptions, usageStats, pct, num, shortId, relTime, level, THRESHOLDS, REDACTION_RULES, redactText} from '../lib/format.js';
 
   const POLICY = {patch_only: 'Export a local patch.', draft_pr_mr: 'Open a draft pull or merge request.', human_approval: 'Require human approval before merge.', auto_merge: 'Allow merge after required checks pass.'};
   // Every group says whose setting it is. Skills, MCP servers and Plugins are pages of their own in the main navigation, not settings.
   const GROUPS = [
-    ['Controller', 'Global', 'These settings belong to the controller and apply to every project.', [['health', 'Health'], ['security', 'Security'], ['auth', 'Authentication'], ['notifications', 'Notifications'], ['usage', 'Usage'], ['runtime', 'Runtime'], ['lsp', 'Language servers']]],
+    ['Controller', 'Global', 'These settings belong to the controller and apply to every project.', [['health', 'Health'], ['security', 'Security'], ['auth', 'Access'], ['notifications', 'Notifications'], ['usage', 'Usage'], ['runtime', 'Runtime'], ['lsp', 'Language servers']]],
     ['Models and agents', 'Global and project', 'Providers and tool permissions are global. Agents are global, and a project can override one by name.', [['providers', 'Providers'], ['agents', 'Agents'], ['permissions', 'Tool permissions']]],
     ['Project', 'Project', 'These settings belong to the open project.', [['location', 'Project location'], ['project', 'Publication policy'], ['schedules', 'Schedules']]],
     ['This browser', 'Browser only', 'These live in this browser or this tab. The controller does not keep them.', [['display', 'Display'], ['receipts', "This tab's action log"]]]
   ];
+  // Sections whose changes need the admin role while sign-in is on (lib/auth.js mirrors the controller's table).
+  const ADMIN_CC = ['providers', 'agents', 'permissions', 'lsp', 'schedules'];
   let unread = $state(null);
   async function countUnread() { try { unread = (await api('/notifications?unread=1')).length; } catch { unread = null; } }
   let usageSession = $state(''), scoped = $state(null), scopedErr = $state(''), allSessions = $state(null), allSessionsErr = $state('');
@@ -61,6 +64,7 @@
     </nav>
 
     <div class="stack" id="cc-panel">
+    {#if ADMIN_CC.includes(ui.cc) && need('PUT', '/settings')}<p class="note info slim" role="status" data-role-banner>Signed in as <b>{ui.auth.principal?.name}</b> ({ui.auth.principal?.role}). You can read this section. Changes that need the admin role are disabled.<RoleNeed need={need('PUT', '/settings')} what="changes in this section" /></p>{/if}
     {#if ui.cc === 'health'}
       <section class="panel" aria-labelledby="h-h">
         <header><h2 id="h-h">Controller health</h2>
@@ -86,7 +90,7 @@
           {#if plain}<p class="note warn"><b>Plain HTTP.</b> This page is served over HTTP on a non-loopback address, so traffic on the network path is not encrypted. Reach it through a private network path such as Tailscale or SSH, not a public address.</p>{/if}
           <dl class="kv">
             <dt>Origin</dt><dd><code>{typeof location !== 'undefined' ? location.origin : 'unknown'}</code>, same-origin <code>/api</code> proxy</dd>
-            <dt>Login</dt><dd>None in this page. It holds no credential, token or session. Who may reach <code>/api</code> is decided by the network path and the controller.</dd>
+            <dt>Sign-in</dt><dd data-security-signin>{ui.auth.required ? 'On' : 'Off'}{ui.auth.env_forced ? ' (forced by ENTROPY_REQUIRE_AUTH)' : ''}. {ui.auth.required ? 'Every request needs a session, and roles are enforced.' : 'Who may reach /api is decided by the network path.'} The session is an HttpOnly cookie that this page cannot read. <button class="btn small ghost" onclick={() => (ui.cc = 'auth')}>Open Access</button></dd>
             <dt>Trust</dt><dd>Enforced by the controller. This page is a management surface and not a security boundary. Tool allowlists, claims, budgets and publication policy are never decided here.</dd>
             <dt>Publication policy</dt><dd>{#if !ui.project}Open a project to read it.{:else if ui.settings}<code>{ui.settings.policy ?? 'unavailable'}</code>, enforced by {ui.settings.enforced_by ?? 'unavailable'}{:else}Unavailable.{/if}</dd>
           </dl>
@@ -106,7 +110,7 @@
       </section>
 
     {:else if ui.cc === 'auth'}
-      <AuthPanel />
+      <AccessPanel />
 
     {:else if ui.cc === 'schedules'}
       <SchedulesPanel />
