@@ -364,11 +364,12 @@ fn a_card_run_enforces_the_worker_permission_set() {
         .set(
             "worker",
             &harness::tool_permissions::PermissionSet {
+                order: None,
                 default: harness::tool_permissions::ToolPermission::Allow,
-                rules: vec![harness::tool_permissions::ToolRule {
-                    pattern: "attributed_edit".to_string(),
-                    permission: harness::tool_permissions::ToolPermission::Deny,
-                }],
+                rules: vec![harness::tool_permissions::ToolRule::legacy(
+                    "attributed_edit",
+                    harness::tool_permissions::ToolPermission::Deny,
+                )],
             },
         )
         .unwrap();

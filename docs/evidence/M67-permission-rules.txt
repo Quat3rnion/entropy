@@ -1,0 +1,67 @@
+M67: Resource-aware permissions and caller-bound worker messaging
+
+Reference: https://opencode.ai/docs/permissions/
+
+RED, base 560a428:
+- cargo test -p harness --test m67_permission_rules: 1 passed, 4 failed.
+  The baseline accepted a model-supplied sender, rejected new resource rules
+  as missing `pattern`, and returned no resource in an approval request.
+- node --test --test-name-pattern='permission editor round'
+  test/orchestrator.test.js: failed. The editor lost resource fields.
+- After rebasing onto 59be24b, cargo test -p harness --test m65_commands
+  denied_command_pattern_blocks_shell_expansion_before_inference: failed.
+  The command's shell expansion did not enforce the command-pattern Deny.
+
+GREEN:
+- First focused run: 5 passed, 0 failed.
+- Final focused run on 59be24b:
+  cargo test -p harness --test m67_permission_rules --test m65_commands
+  --test integration_wiring: 17 passed, 0 failed.
+- Final workspace run: cargo test --workspace --no-fail-fast:
+  426 passed, 0 failed, 0 ignored. The m38 LSP and m61 Chromium tests passed
+  in that run. Cargo used the build gate, CARGO_BUILD_JOBS=2,
+  CARGO_TARGET_DIR=/arboretum/entropy-wt-perms-target and TMPDIR=/arboretum.
+- Web: TMPDIR=/arboretum npm ci; npm test (311 passed); npm run build
+  (passed with the existing Svelte and size warnings). Restored web/dist.
+- Focused Chromium scratch run with SUITES=orchestrator,m726 and
+  GREP='permissions:' or 'approval': 15 passed. One write case was skipped
+  in the read-only run. The browser tests exercised the resource editor,
+  rule order, the session choice on the chat approval card and the project
+  choice on a pending approval card.
+- cargo fmt --all -- --check and git diff --check: passed.
+
+API:
+- GET and PUT /api/permissions/:agent report `order`: `last_match` for new
+  policies, `legacy` for old policy sets. Existing policy JSON still loads.
+- POST /api/permissions/approvals/:id/approve accepts an empty body or
+  {"remember":"once"}, {"remember":"session"}, or {"remember":"project"}.
+  Pending requests and approval stream frames report `resources` and
+  `remember_options`. The resource list must be eligible for reuse to
+  offer more than `once`. A project grant adds an exact Allow rule to
+  the agent's policy for that project. The editor can remove it. The
+  current policy must still permit approval; a Deny is not overridden.
+- `agent_message` rejects model-supplied project or worker fields. It uses
+  the caller's project, owner, and feature channel. A question can name a
+  recipient in that project. Inbox operations use the caller's address.
+- The command expansion path uses the same checker and approval flow as
+  model tools. Ask waits; Deny stops expansion before inference.
+
+Limits:
+- Browser host rules apply to the URL passed to Open. They do not check
+  redirect targets or later navigation; those follow the project's browser
+  allowlist. Search host rules apply to the configured provider.
+- This version has no live `web_fetch` or subagent dispatcher. Use the
+  project's sandbox as the network and filesystem boundary. Shell rules
+  match command text and are not a sandbox.
+
+Changed files:
+- Harness: agent.rs, card_run.rs, chat_model.rs, controller.rs,
+  custom_commands.rs, server.rs, tool_permissions.rs, tools.rs.
+- Harness tests: integration_wiring.rs, m20_permission_loop.rs,
+  m20_permissions.rs, m43_approval_wait.rs, m44_parallel_tools.rs,
+  m45_card_run.rs, m52_chat_tools.rs, m65_commands.rs, m67_permission_rules.rs.
+- Web: ApprovalChoices.svelte, ChatView.svelte, PermissionsView.svelte,
+  chatstream.js, orchestrator.js, orchestrator.test.js, browser m726.cjs
+  and orchestrator.cjs.
+- Docs: agents-and-models.md, api-reference.md and this evidence. The
+  workspace check also refreshed the tracked M1.5, M2.5 and M7.4 evidence.

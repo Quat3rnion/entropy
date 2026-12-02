@@ -91,6 +91,26 @@ test('permission payload and change detection', () => {
   assert.deepEqual(permissionPayload('ask', [{pattern: ' a* ', permission: 'allow'}]), {default: 'ask', rules: [{pattern: 'a*', permission: 'allow'}]}); assert.equal(sameSet({default: 'ask', rules: []}, {default: 'ask', rules: []}), true); assert.equal(sameSet({default: 'ask', rules: []}, {default: 'deny', rules: []}), false); assert.equal(sameSet(null, {}), false);
   const o = permissionAgents({orchestrator: 'orchestrator', agents: [{name: 'worker'}, {name: 'worker'}, {name: 'a'}]}); assert.deepEqual(o.map(x => x.value), ['a', 'orchestrator', 'worker']);
 });
+test('permission editor round-trips resource fields and the last matching rule wins', () => {
+  const rules = [
+    {tool: 'mcp', server: 'docs-*', name: 'get_?', permission: 'ask'},
+    {tool: 'mcp', server: 'docs-prod', name: 'get_*', permission: 'deny'},
+    {tool: 'read', path: 'src/**', permission: 'allow'},
+    {tool: 'read', path: 'src/file*?.rs', permission: 'deny'},
+    {tool: 'read', path: 'src/dir/[x]?.rs', permission: 'allow', literal: true, project: 'p1'},
+  ];
+  const set = {default: 'deny', rules};
+  assert.deepEqual(permissionSet(set), set);
+  assert.deepEqual(permissionPayload('deny', rules), set);
+  assert.equal(rulesProblem(rules), '');
+  assert.equal(evaluatePermission(set, 'mcp', {server: 'docs-prod', name: 'get_a'}).permission, 'deny');
+  assert.equal(evaluatePermission({...set, rules: [rules[1], rules[0]]}, 'mcp', {server: 'docs-prod', name: 'get_a'}).permission, 'ask');
+  assert.equal(evaluatePermission(set, 'read', {path: 'src/file/sub.rs'}).permission, 'deny');
+  assert.equal(evaluatePermission(set, 'read', {path: 'src/dir/[x]?.rs', project: 'p1'}).rule, 4);
+  assert.equal(evaluatePermission(set, 'read', {path: 'src/dir/[x]1.rs', project: 'p1'}).rule, 2);
+  assert.equal(evaluatePermission(set, 'read', {path: 'src/dir/[x]?.rs', project: 'p2'}).rule, 2);
+  assert.equal(sameSet(set, {...set, rules: rules.toReversed()}), false);
+});
 test('agent groups: overrides, project-only and inherited are separate', () => {
   const globals = [{name: 'reviewer', scope: 'global'}, {name: 'writer', scope: 'global'}], P = {project: 'prj-1'};
   const list = [{name: 'reviewer', scope: P}, {name: 'writer', scope: 'global'}, {name: 'local-only', scope: P}];

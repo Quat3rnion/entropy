@@ -53,6 +53,7 @@ fn an_operator_approval_during_the_wait_executes_in_run() {
             "worker",
             &PermissionSet {
                 default: ToolPermission::Ask,
+                order: None,
                 rules: Vec::new(),
             },
         )
@@ -104,6 +105,7 @@ fn a_deny_during_the_wait_fails_the_tool() {
             "worker",
             &PermissionSet {
                 default: ToolPermission::Ask,
+                order: None,
                 rules: Vec::new(),
             },
         )
@@ -144,6 +146,7 @@ fn an_unanswered_request_defers_after_the_wait() {
             "worker",
             &PermissionSet {
                 default: ToolPermission::Ask,
+                order: None,
                 rules: Vec::new(),
             },
         )
@@ -177,6 +180,7 @@ fn zero_wait_defers_immediately_matching_the_old_behaviour() {
             "worker",
             &PermissionSet {
                 default: ToolPermission::Ask,
+                order: None,
                 rules: Vec::new(),
             },
         )

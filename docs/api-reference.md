@@ -64,10 +64,10 @@ enough. See [Authentication](#authentication) for the role table.
 | DELETE | `/api/agents/:name?scope=` | Delete a definition. |
 | GET, POST | `/api/model-routes` | List or save model routes with fallbacks. |
 | GET, DELETE | `/api/model-routes/:key` | Read or delete one route. |
-| GET, PUT | `/api/permissions/:agent` | Permission policy. |
+| GET, PUT | `/api/permissions/:agent` | Policy with `{default, order, rules}`. See [Tool permissions](agents-and-models.md#tool-permissions). |
 | POST | `/api/permissions/:agent/request` | Create an approval request. |
 | GET | `/api/permissions/pending?agent=` | Pending approvals. |
-| POST | `/api/permissions/approvals/:id/{approve,deny}` | Decide. |
+| POST | `/api/permissions/approvals/:id/{approve,deny}` | Decide. Approval accepts `{"remember":"once"}` (default), `session`, or `project`, as listed in `remember_options`. |
 | GET | `/api/tools` | Built-in tool names. |
 
 ## Providers
@@ -133,7 +133,7 @@ the project ID. See [Custom slash commands](chat.md#custom-slash-commands).
   input or failed authorization before it opens the stream.
 - `thinking` and `delta` carry JSON strings. `tool_call` carries `{id, name, arguments}`. `tool_result` carries
   `{id, name, output, truncated}`. The stream sends at most 4000 characters of each tool result.
-- `approval` carries `{id, name, request_id, arguments}`. The `request_id` identifies the approval request.
+- `approval` carries `{id, name, request_id, arguments, resources, remember_options}`. Use `request_id` to decide the request. `resources` contains the normalized match values, and `remember_options` lists the available scopes.
 - `context` carries `{tokens, window, estimated, compactions}`. See [Context occupancy](#context-occupancy).
 - `event: instructions` has the data `{"paths": [...]}`. It lists the guidance files loaded at the start of a turn or after a file tool result.
 - The `done` frame, `POST /api/chat` and the card auto-run response include `instructions`, an array of paths. The global file appears as `<state>/AGENTS.md`. All other paths are relative to the checkout.

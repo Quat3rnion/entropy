@@ -1,15 +1,17 @@
 //! Per-agent tool policy and durable approval requests.
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use rusqlite::{params, types::Type, Connection, OptionalExtension, Row};
+use rusqlite::{params, types::Type, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use serde_json::Value;
+use std::path::{Component, Path};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use std::time::Instant;
 use uuid::Uuid;
 
-const APPROVAL_COLUMNS: &str = "id, agent, tool, arguments_hash, state, created_at";
+const APPROVAL_COLUMNS: &str =
+    "id, agent, tool, arguments_hash, state, created_at, project, session, scope_key, resources";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -20,22 +22,254 @@ pub enum ToolPermission {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolRule {
+#[serde(untagged)]
+pub enum ToolRule {
+    Legacy(LegacyRule),
+    Ordered(OrderedRule),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyRule {
     pub pattern: String,
     pub permission: ToolPermission,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderedRule {
+    pub tool: String,
+    pub permission: ToolPermission,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub literal: bool,
+    #[serde(flatten)]
+    pub resource: PermissionResource,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionResource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(
+        flatten,
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    extra: std::collections::BTreeMap<String, Value>,
+}
+
+impl ToolRule {
+    pub fn legacy(pattern: impl Into<String>, permission: ToolPermission) -> Self {
+        Self::Legacy(LegacyRule {
+            pattern: pattern.into(),
+            permission,
+        })
+    }
+}
+
+impl PermissionResource {
+    fn fields(&self) -> [Option<&str>; 7] {
+        [
+            self.path.as_deref(),
+            self.command.as_deref(),
+            self.host.as_deref(),
+            self.server.as_deref(),
+            self.name.as_deref(),
+            self.skill.as_deref(),
+            self.agent.as_deref(),
+        ]
+    }
+
+    fn matches(&self, value: &Self, literal: bool, normalized_command: Option<&str>) -> bool {
+        self.fields()
+            .into_iter()
+            .zip(value.fields())
+            .enumerate()
+            .all(|(i, (pattern, value))| {
+                pattern.is_none_or(|pattern| {
+                    value.is_some_and(|value| {
+                        if literal {
+                            pattern == value
+                        } else if i == 2 {
+                            wildcard(&pattern.to_ascii_lowercase(), &value.to_ascii_lowercase())
+                        } else {
+                            let matches = |value| {
+                                wildcard(pattern, value)
+                                    || (i == 1
+                                        && pattern
+                                            .strip_suffix(" *")
+                                            .is_some_and(|p| wildcard(p, value)))
+                            };
+                            matches(value) || (i == 1 && normalized_command.is_some_and(matches))
+                        }
+                    })
+                })
+            })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.fields().iter().all(Option::is_none)
+    }
+}
+
+/// Whole-value wildcards: '*' crosses path separators; '?' is one character.
+fn wildcard(pattern: &str, value: &str) -> bool {
+    let p: Vec<_> = pattern.chars().collect();
+    let v: Vec<_> = value.chars().collect();
+    let (mut pi, mut vi, mut retry) = (0, 0, None);
+    while vi < v.len() {
+        match p.get(pi) {
+            Some('*') => {
+                pi += 1;
+                retry = Some((pi, vi));
+            }
+            Some(c) if *c == '?' || *c == v[vi] => {
+                pi += 1;
+                vi += 1;
+            }
+            _ => match retry {
+                Some((next, consumed)) => {
+                    pi = next;
+                    vi = consumed + 1;
+                    retry = Some((next, vi));
+                }
+                None => return false,
+            },
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
+}
+
+impl LegacyRule {
+    fn matches(&self, tool: &str) -> bool {
+        self.pattern
+            .strip_suffix('*')
+            .map_or(self.pattern == tool, |prefix| tool.starts_with(prefix))
+    }
+}
+
+impl OrderedRule {
+    fn matches_tool(&self, project: Option<&str>, tool: &str) -> bool {
+        (self.project.is_none() || self.project.as_deref() == project)
+            && if self.literal {
+                self.tool == tool
+            } else {
+                wildcard(&self.tool, tool)
+            }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionSet {
     pub default: ToolPermission,
     pub rules: Vec<ToolRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<RuleOrder>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleOrder {
+    Legacy,
+    LastMatch,
 }
 
 impl PermissionSet {
-    /// Exact names win over prefixes. The first rule wins ties.
+    pub fn new(default: ToolPermission) -> Self {
+        Self {
+            default,
+            rules: Vec::new(),
+            order: Some(RuleOrder::LastMatch),
+        }
+    }
+
+    pub fn order(&self) -> RuleOrder {
+        self.order.unwrap_or_else(|| {
+            if self
+                .rules
+                .iter()
+                .all(|rule| matches!(rule, ToolRule::Legacy(_)))
+                && !self.rules.is_empty()
+            {
+                RuleOrder::Legacy
+            } else {
+                RuleOrder::LastMatch
+            }
+        })
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        for (i, rule) in self.rules.iter().enumerate() {
+            if let ToolRule::Ordered(rule) = rule {
+                if self.order() == RuleOrder::Legacy
+                    || rule.tool.is_empty()
+                    || rule.tool.chars().any(char::is_whitespace)
+                    || !rule.resource.extra.is_empty()
+                    || rule.project.as_deref() == Some("")
+                    || rule
+                        .resource
+                        .fields()
+                        .into_iter()
+                        .flatten()
+                        .any(|value| value.trim().is_empty())
+                {
+                    return Err(format!(
+                        "invalid tool or resource matcher on rule {}",
+                        i + 1
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn evaluate(&self, tool: &str) -> ToolPermission {
+        self.evaluate_resource(None, tool, &PermissionResource::default(), None)
+    }
+
+    /// Old sets use exact/prefix priority. In ordered sets all matching rules
+    /// compete in their stored order, regardless of the spelling of the key.
+    fn evaluate_resource(
+        &self,
+        project: Option<&str>,
+        tool: &str,
+        resource: &PermissionResource,
+        normalized_command: Option<&str>,
+    ) -> ToolPermission {
+        let ordered = |rule: &ToolRule| {
+            matches!(rule, ToolRule::Ordered(r)
+            if r.matches_tool(project, tool) && r.resource.matches(resource, r.literal, normalized_command))
+        };
+        if self.order() == RuleOrder::LastMatch {
+            return self
+                .rules
+                .iter()
+                .rev()
+                .find_map(|rule| match rule {
+                    ToolRule::Legacy(r) if r.matches(tool) => Some(r.permission),
+                    ToolRule::Ordered(r) if ordered(rule) => Some(r.permission),
+                    _ => None,
+                })
+                .unwrap_or(self.default);
+        }
         let mut best_prefix = None;
         for rule in &self.rules {
+            let ToolRule::Legacy(rule) = rule else {
+                continue;
+            };
             if let Some(prefix) = rule.pattern.strip_suffix('*') {
                 if tool.starts_with(prefix) && best_prefix.is_none_or(|(len, _)| prefix.len() > len)
                 {
@@ -47,6 +281,287 @@ impl PermissionSet {
         }
         best_prefix.map_or(self.default, |(_, permission)| permission)
     }
+
+    /// A resource exception can make a tool usable despite an otherwise
+    /// denied default. The advertised schema is not an authorization check.
+    pub(crate) fn advertises(&self, project: &str, tool: &str) -> bool {
+        self.evaluate_resource(Some(project), tool, &PermissionResource::default(), None)
+            != ToolPermission::Deny
+            || self.rules.iter().any(|rule| {
+                matches!(rule, ToolRule::Ordered(r)
+                if r.permission != ToolPermission::Deny && r.matches_tool(Some(project), tool))
+            })
+    }
+
+    pub(crate) fn has_command_matcher(&self, project: Option<&str>, tool: &str) -> bool {
+        self.rules.iter().any(|rule| {
+            matches!(rule, ToolRule::Ordered(r)
+            if r.resource.command.is_some() && r.matches_tool(project, tool))
+        })
+    }
+
+    /// Preserve effective priority before adding the first ordered rule to a
+    /// legacy set. We reverse first, then stable-sort from weakest to strongest.
+    fn use_ordered_rules(&mut self) {
+        if self.order() == RuleOrder::Legacy {
+            self.rules.reverse();
+            self.rules.sort_by_key(|rule| match rule {
+                ToolRule::Legacy(rule) => {
+                    rule.pattern.strip_suffix('*').map_or(usize::MAX, str::len)
+                }
+                ToolRule::Ordered(_) => usize::MAX,
+            });
+        }
+        self.order = Some(RuleOrder::LastMatch);
+    }
+}
+
+/// Resource check for one invocation. Multiple shell parts are independent:
+/// any Deny blocks the call; every Ask must have an operator grant.
+pub(crate) struct ToolCheck {
+    pub resources: Vec<PermissionResource>,
+    pub denied: bool,
+    pub(crate) ask: Vec<PermissionResource>,
+}
+
+impl ToolCheck {
+    pub(crate) fn evaluate(
+        set: &PermissionSet,
+        name: &str,
+        args: &Value,
+        ctx: &crate::tools::ToolContext<'_>,
+    ) -> Result<Self, String> {
+        let project = ctx.services.project.as_deref();
+        let arg = |key: &str| {
+            args[key]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let mut resource = PermissionResource::default();
+        let diagnostics_path = args["path"].as_str().filter(|s| !s.trim().is_empty());
+        let commands = match name {
+            "managed_shell" => arg("command"),
+            "tests" => arg("command").or_else(|| Some("cargo test --quiet".into())),
+            "diagnostics" if diagnostics_path.is_none() => Some("cargo check --quiet".into()),
+            _ => None,
+        };
+        let mut normalized = Vec::new();
+        let resources = if let Some(command) = commands {
+            match split_commands(&command) {
+                Ok(parts) => parts
+                    .into_iter()
+                    .map(|(command, canonical)| {
+                        normalized.push(canonical);
+                        PermissionResource {
+                            command: Some(command),
+                            ..Default::default()
+                        }
+                    })
+                    .collect(),
+                Err(err) if set.has_command_matcher(project, name) => return Err(err),
+                // Keep complex commands under legacy policy, but do not
+                // let them produce reusable grants for unanalyzed actions.
+                Err(_) => vec![resource],
+            }
+        } else {
+            match name {
+                "read" | "attributed_edit" | "diagnostics" | "provider_image_edit" => {
+                    let field = if name == "provider_image_edit" {
+                        "image_path"
+                    } else {
+                        "path"
+                    };
+                    if let Some(path) = arg(field) {
+                        resource.path = Some(normalized_path(&ctx.root, &path)?);
+                    }
+                }
+                "browser" if args["action"] == "open" => {
+                    resource.host = arg("url").as_deref().and_then(host)
+                }
+                "web_fetch" => resource.host = arg("url").as_deref().and_then(host),
+                "web_search" => {
+                    if let Some(record) = ctx
+                        .services
+                        .plugins
+                        .as_ref()
+                        .map(|store| store.get(crate::web_search::bundled::ID))
+                        .transpose()
+                        .map_err(|err| err.to_string())?
+                        .flatten()
+                    {
+                        resource.host =
+                            match record.config["provider"].as_str().unwrap_or("searxng") {
+                                "searxng" => record.config["base_url"].as_str().and_then(host),
+                                "brave" => Some("api.search.brave.com".into()),
+                                "tavily" => Some("api.tavily.com".into()),
+                                _ => None,
+                            };
+                    }
+                }
+                "mcp" if args["action"] == "call" => {
+                    resource.server = arg("server");
+                    resource.name = arg("tool");
+                }
+                "skill_view" => resource.skill = arg("name"),
+                _ => {}
+            }
+            vec![resource]
+        };
+        let mut check = Self {
+            resources,
+            denied: false,
+            ask: Vec::new(),
+        };
+        for (i, resource) in check.resources.iter().enumerate() {
+            match set.evaluate_resource(
+                project,
+                name,
+                resource,
+                normalized.get(i).map(String::as_str),
+            ) {
+                ToolPermission::Deny => check.denied = true,
+                ToolPermission::Ask => check.ask.push(resource.clone()),
+                ToolPermission::Allow => {}
+            }
+        }
+        Ok(check)
+    }
+}
+
+fn host(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    match url.scheme() {
+        "http" | "https" => Some(url.host_str()?.trim_end_matches('.').to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+fn normalized_path(root: &Path, original: &str) -> Result<String, String> {
+    let path = Path::new(original);
+    if path.is_absolute()
+        || original.contains(['\\', '\0'])
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir | Component::Prefix(_)))
+    {
+        return Err("expected a project-relative path without parent components".into());
+    }
+    let root = root.canonicalize().map_err(|err| err.to_string())?;
+    let mut resolved = root.clone();
+    for part in path.components() {
+        if let Component::Normal(part) = part {
+            resolved.push(part);
+            match std::fs::symlink_metadata(&resolved) {
+                Ok(_) => resolved = resolved.canonicalize().map_err(|err| err.to_string())?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.to_string()),
+            }
+            if !resolved.starts_with(&root) {
+                return Err("path resolves outside the project".into());
+            }
+        }
+    }
+    resolved
+        .strip_prefix(&root)
+        .ok()
+        .and_then(Path::to_str)
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "invalid project-relative path".into())
+}
+
+fn split_commands(input: &str) -> Result<Vec<(String, String)>, String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut gap = false;
+    let mut chars = input.char_indices().peekable();
+    let mut start = 0;
+    let unsupported = || "command syntax is not supported by resource rules".to_string();
+    while let Some((i, c)) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if q == '\"' && matches!(c, '$' | '`' | '\\') {
+                return Err(unsupported());
+            } else {
+                current.push(c);
+            }
+        } else {
+            match c {
+                ';' | '|' | '&' | '\n' => {
+                    let mut end = i;
+                    if matches!(c, '|' | '&') && chars.peek().is_some_and(|(_, next)| *next == c) {
+                        end = chars.next().expect("matched separator").0;
+                    } else if c == '&' {
+                        return Err(unsupported());
+                    }
+                    if !current.is_empty() {
+                        parts.push((
+                            input[start..i].trim().to_string(),
+                            std::mem::take(&mut current),
+                        ));
+                    } else if c != '\n' {
+                        return Err(unsupported());
+                    }
+                    gap = false;
+                    start = end + 1;
+                }
+                ' ' | '\t' => gap = !current.is_empty(),
+                '$' | '`' | '\\' | '(' | ')' | '<' | '>' | '#' => return Err(unsupported()),
+                c => {
+                    if gap {
+                        current.push(' ');
+                        gap = false;
+                    }
+                    if matches!(c, '\'' | '"') {
+                        quote = Some(c);
+                    } else {
+                        current.push(c);
+                    }
+                }
+            }
+        }
+    }
+    if quote.is_some() || (parts.is_empty() && current.is_empty()) {
+        return Err(unsupported());
+    }
+    if !current.is_empty() {
+        parts.push((input[start..].trim().to_string(), current));
+    }
+    // A segment starting with shell control syntax is not a simple command.
+    // It could otherwise hide a command behind a token such as `then` or `!`.
+    if parts.iter().any(|(_, canonical)| {
+        let first = canonical.split(' ').next().unwrap_or_default();
+        first.contains(['=', '*', '?', '['])
+            || matches!(
+                first,
+                "!" | "{"
+                    | "}"
+                    | "if"
+                    | "then"
+                    | "elif"
+                    | "else"
+                    | "fi"
+                    | "case"
+                    | "esac"
+                    | "for"
+                    | "while"
+                    | "until"
+                    | "do"
+                    | "done"
+                    | "eval"
+                    | "."
+                    | "source"
+                    | "exec"
+                    | "command"
+                    | "builtin"
+            )
+    }) {
+        return Err(unsupported());
+    }
+    Ok(parts)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +572,27 @@ pub enum ApprovalState {
     Denied,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Remember {
+    #[default]
+    Once,
+    Session,
+    Project,
+}
+
+enum ApprovalDecision {
+    Once,
+    Recheck,
+    Denied,
+}
+
+pub(crate) enum CallAuthorization {
+    Allowed,
+    Approved,
+    Pending(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalRequest {
     pub id: String,
@@ -65,6 +601,101 @@ pub struct ApprovalRequest {
     pub arguments_hash: String,
     pub state: ApprovalState,
     pub created_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<PermissionResource>,
+    pub remember_options: Vec<Remember>,
+}
+
+pub(crate) struct ApprovalScope<'a> {
+    pub project: Option<&'a str>,
+    pub session: Option<&'a str>,
+    pub caller: &'a str,
+}
+
+impl ApprovalScope<'_> {
+    fn key(&self, resources: &[PermissionResource]) -> String {
+        let scope = serde_json::json!([self.project, self.session, self.caller, resources]);
+        crate::types::revision_of(scope.to_string().as_bytes())
+    }
+}
+
+pub(crate) struct CallPolicy<'a> {
+    pub store: &'a PermissionStore,
+    pub scope: ApprovalScope<'a>,
+    pub agent: &'a str,
+    pub ctx: &'a crate::tools::ToolContext<'a>,
+}
+
+impl CallPolicy<'_> {
+    pub(crate) fn check(&self, tool: &str, args: &Value) -> Result<ToolCheck, String> {
+        let set = self.store.get(self.agent)?;
+        ToolCheck::evaluate(&set, tool, args, self.ctx)
+            .map_err(|err| format!("invalid permission resource for {tool}: {err}"))
+    }
+
+    /// The dispatchers share the same resource, approval and recheck rules.
+    pub(crate) fn authorize(
+        &self,
+        tool: &str,
+        args: &Value,
+        wait: Duration,
+        on_pending: impl FnOnce(&ApprovalRequest),
+    ) -> Result<CallAuthorization, String> {
+        let check = self.check(tool, args)?;
+        let denied = || format!("tool {tool} is denied for agent {}", self.agent);
+        if check.denied {
+            return Err(denied());
+        }
+        let remembered = |check: &ToolCheck| {
+            if check.ask.is_empty() {
+                Ok(true)
+            } else {
+                self.store
+                    .session_allows(&self.scope, self.agent, tool, &check.ask)
+            }
+        };
+        if remembered(&check)? {
+            return Ok(CallAuthorization::Allowed);
+        }
+        let hash = crate::types::revision_of(args.to_string().as_bytes());
+        let request = self
+            .store
+            .request_call(self.agent, tool, &hash, &self.scope, &check.ask)?;
+        if request.state == ApprovalState::Pending {
+            on_pending(&request);
+        }
+        let decision = self
+            .store
+            .take_decision(&request.id, Instant::now() + wait)?;
+        let Some(decision) = decision else {
+            return Ok(CallAuthorization::Pending(request.id));
+        };
+        if matches!(decision, ApprovalDecision::Denied) {
+            return Err(format!("tool {tool} was denied by the operator"));
+        }
+        let fresh = self.check(tool, args)?;
+        let approved = match decision {
+            ApprovalDecision::Once => fresh
+                .ask
+                .iter()
+                .all(|resource| check.ask.contains(resource)),
+            ApprovalDecision::Recheck => remembered(&fresh)?,
+            ApprovalDecision::Denied => unreachable!(),
+        };
+        if fresh.denied {
+            return Err(denied());
+        }
+        if fresh.resources != check.resources || !approved {
+            return Err(format!(
+                "tool {tool} permission changed while awaiting approval"
+            ));
+        }
+        Ok(CallAuthorization::Approved)
+    }
 }
 
 #[derive(Debug)]
@@ -74,27 +705,57 @@ pub struct PermissionStore {
 
 impl PermissionStore {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let conn = Connection::open(path).map_err(db_error)?;
+        let mut conn = Connection::open(path).map_err(db_error)?;
         conn.busy_timeout(Duration::from_secs(5))
             .map_err(db_error)?;
-        conn.execute_batch(
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS tool_permission_sets (
                 agent TEXT PRIMARY KEY NOT NULL,
                 policy_json TEXT NOT NULL
             );
-            CREATE TABLE IF NOT EXISTS tool_approval_requests (
+            CREATE TABLE IF NOT EXISTS tool_approval_requests_v2 (
                 id TEXT PRIMARY KEY NOT NULL,
                 agent TEXT NOT NULL,
                 tool TEXT NOT NULL,
                 arguments_hash TEXT NOT NULL,
                 state TEXT NOT NULL CHECK (state IN ('pending', 'approved', 'denied')),
                 created_at TEXT NOT NULL,
-                UNIQUE (agent, tool, arguments_hash)
+                project TEXT,
+                session TEXT,
+                scope_key TEXT NOT NULL DEFAULT '',
+                resources TEXT NOT NULL DEFAULT '[]',
+                remembered INTEGER NOT NULL DEFAULT 0,
+                consumed INTEGER NOT NULL DEFAULT 0
             );
-            CREATE INDEX IF NOT EXISTS tool_approvals_pending
-            ON tool_approval_requests (created_at, id) WHERE state = 'pending';",
+            CREATE UNIQUE INDEX IF NOT EXISTS tool_approvals_unconsumed
+            ON tool_approval_requests_v2 (agent, tool, arguments_hash, scope_key) WHERE consumed = 0;
+            CREATE INDEX IF NOT EXISTS tool_approvals_v2_pending
+            ON tool_approval_requests_v2 (created_at, id) WHERE state = 'pending';
+            CREATE TABLE IF NOT EXISTS tool_session_grants (
+                project TEXT NOT NULL,
+                session TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                tool TEXT NOT NULL,
+                resource TEXT NOT NULL,
+                PRIMARY KEY (project, session, agent, tool, resource)
+            );",
         )
         .map_err(db_error)?;
+        let legacy: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'tool_approval_requests')",
+            [], |row| row.get(0),
+        ).map_err(db_error)?;
+        if legacy {
+            tx.execute_batch(
+                "INSERT INTO tool_approval_requests_v2 (id, agent, tool, arguments_hash, state, created_at)
+                 SELECT id, agent, tool, arguments_hash, state, created_at FROM tool_approval_requests;
+                 DROP TABLE tool_approval_requests;",
+            ).map_err(db_error)?;
+        }
+        tx.commit().map_err(db_error)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -105,15 +766,9 @@ impl PermissionStore {
     }
 
     pub fn set(&self, agent: &str, set: &PermissionSet) -> Result<(), String> {
-        let policy_json = serde_json::to_string(set).map_err(|error| error.to_string())?;
-        self.lock()?
-            .execute(
-                "INSERT INTO tool_permission_sets (agent, policy_json) VALUES (?1, ?2)
-                 ON CONFLICT(agent) DO UPDATE SET policy_json = excluded.policy_json",
-                params![agent, policy_json],
-            )
-            .map_err(db_error)?;
-        Ok(())
+        set.validate()?;
+        let conn = self.lock()?;
+        write_set(&conn, agent, set)
     }
 
     /// True when an operator saved a policy. Without one, `get` reports the
@@ -132,87 +787,233 @@ impl PermissionStore {
     }
 
     pub fn get(&self, agent: &str) -> Result<PermissionSet, String> {
-        let policy_json: Option<String> = self
-            .lock()?
-            .query_row(
-                "SELECT policy_json FROM tool_permission_sets WHERE agent = ?1",
-                [agent],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_error)?;
-        match policy_json {
-            Some(json) => serde_json::from_str(&json).map_err(|error| error.to_string()),
-            None => Ok(PermissionSet {
-                default: ToolPermission::Deny,
-                rules: Vec::new(),
-            }),
-        }
+        let conn = self.lock()?;
+        read_set(&conn, agent)
     }
 
-    /// Record a request once, even if another connection requests the same call.
-    /// The caller must check the current policy before requesting approval.
+    /// Legacy exact-call workflow for API clients (not a model grant).
     pub fn request(
         &self,
         agent: &str,
         tool: &str,
         arguments_hash: &str,
     ) -> Result<ApprovalRequest, String> {
-        let conn = self.lock()?;
-        conn.execute(
-            "INSERT INTO tool_approval_requests
-             (id, agent, tool, arguments_hash, state, created_at)
-             VALUES (?1, ?2, ?3, ?4, 'pending', ?5)
-             ON CONFLICT(agent, tool, arguments_hash) DO NOTHING",
+        self.request_inner(agent, tool, arguments_hash, None, &[])
+    }
+
+    fn request_call(
+        &self,
+        agent: &str,
+        tool: &str,
+        hash: &str,
+        scope: &ApprovalScope<'_>,
+        resources: &[PermissionResource],
+    ) -> Result<ApprovalRequest, String> {
+        self.request_inner(agent, tool, hash, Some(scope), resources)
+    }
+
+    fn request_inner(
+        &self,
+        agent: &str,
+        tool: &str,
+        arguments_hash: &str,
+        scope: Option<&ApprovalScope<'_>>,
+        resources: &[PermissionResource],
+    ) -> Result<ApprovalRequest, String> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let key = scope.map(|scope| scope.key(resources)).unwrap_or_default();
+        let resource_json = serde_json::to_string(resources).map_err(|err| err.to_string())?;
+        tx.execute(
+            "INSERT OR IGNORE INTO tool_approval_requests_v2
+             (id, agent, tool, arguments_hash, state, created_at, project, session, scope_key, resources)
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?9)",
             params![
-                Uuid::new_v4().to_string(),
-                agent,
-                tool,
-                arguments_hash,
-                Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true)
+                Uuid::new_v4().to_string(), agent, tool, arguments_hash,
+                Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
+                scope.and_then(|s| s.project), scope.and_then(|s| s.session), key, resource_json
             ],
-        )
-        .map_err(db_error)?;
-        conn.query_row(
+        ).map_err(db_error)?;
+        let request = tx.query_row(
             &format!(
-                "SELECT {APPROVAL_COLUMNS} FROM tool_approval_requests
-                 WHERE agent = ?1 AND tool = ?2 AND arguments_hash = ?3"
+                "SELECT {APPROVAL_COLUMNS} FROM tool_approval_requests_v2
+                 WHERE agent = ?1 AND tool = ?2 AND arguments_hash = ?3 AND scope_key = ?4 AND consumed = 0"
             ),
-            params![agent, tool, arguments_hash],
+            params![agent, tool, arguments_hash, key],
             read_approval,
-        )
-        .map_err(db_error)
+        ).map_err(db_error)?;
+        tx.commit().map_err(db_error)?;
+        Ok(request)
     }
 
     pub fn approve(&self, id: &str) -> Result<ApprovalRequest, String> {
-        self.resolve(id, "approved")
+        self.approve_with(id, Remember::Once)
+    }
+
+    pub fn approve_with(&self, id: &str, remember: Remember) -> Result<ApprovalRequest, String> {
+        self.resolve(id, "approved", remember)
     }
 
     pub fn deny(&self, id: &str) -> Result<ApprovalRequest, String> {
-        self.resolve(id, "denied")
+        self.resolve(id, "denied", Remember::Once)
     }
 
-    fn resolve(&self, id: &str, state: &str) -> Result<ApprovalRequest, String> {
-        // Complete the write before returning the updated row.
-        self.lock()?
+    fn resolve(
+        &self,
+        id: &str,
+        state: &str,
+        remember: Remember,
+    ) -> Result<ApprovalRequest, String> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let request = tx
             .query_one(
                 &format!(
-                    "UPDATE tool_approval_requests SET state = ?2
-                     WHERE id = ?1 AND state = 'pending' RETURNING {APPROVAL_COLUMNS}"
+                    "UPDATE tool_approval_requests_v2 SET state = ?2
+                 WHERE id = ?1 AND state = 'pending' RETURNING {APPROVAL_COLUMNS}"
                 ),
                 params![id, state],
                 read_approval,
             )
             .optional()
             .map_err(db_error)?
-            .ok_or_else(|| format!("approval request {id} does not exist or is already final"))
+            .ok_or_else(|| format!("approval request {id} does not exist or is already final"))?;
+        if !request.remember_options.contains(&remember) {
+            return Err("this request cannot be remembered at that scope".into());
+        }
+        if remember != Remember::Once {
+            let mut set = read_set(&tx, &request.agent)?;
+            for resource in &request.resources {
+                let normalized = resource.command.as_deref().and_then(|command| {
+                    split_commands(command).ok().and_then(|parts| {
+                        parts.into_iter().next().map(|(_, normalized)| normalized)
+                    })
+                });
+                match set.evaluate_resource(
+                    request.project.as_deref(),
+                    &request.tool,
+                    resource,
+                    normalized.as_deref(),
+                ) {
+                    ToolPermission::Deny => {
+                        return Err("the current policy denies this resource".into())
+                    }
+                    ToolPermission::Allow => continue,
+                    ToolPermission::Ask => {}
+                }
+                match remember {
+                    Remember::Session => {
+                        let resource =
+                            serde_json::to_string(resource).map_err(|err| err.to_string())?;
+                        tx.execute(
+                            "INSERT OR IGNORE INTO tool_session_grants (project, session, agent, tool, resource)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![request.project, request.session, request.agent, request.tool, resource],
+                        ).map_err(db_error)?;
+                    }
+                    Remember::Project => {
+                        set.use_ordered_rules();
+                        set.rules.push(ToolRule::Ordered(OrderedRule {
+                            tool: request.tool.clone(),
+                            permission: ToolPermission::Allow,
+                            project: request.project.clone(),
+                            literal: true,
+                            resource: resource.clone(),
+                        }));
+                    }
+                    Remember::Once => unreachable!(),
+                }
+            }
+            if remember == Remember::Project {
+                write_set(&tx, &request.agent, &set)?;
+            }
+            tx.execute(
+                "UPDATE tool_approval_requests_v2 SET remembered = 1, consumed = 1 WHERE id = ?1",
+                [id],
+            )
+            .map_err(db_error)?;
+        }
+        tx.commit().map_err(db_error)?;
+        Ok(request)
+    }
+
+    fn session_allows(
+        &self,
+        scope: &ApprovalScope<'_>,
+        agent: &str,
+        tool: &str,
+        resources: &[PermissionResource],
+    ) -> Result<bool, String> {
+        let (Some(project), Some(session)) = (scope.project, scope.session) else {
+            return Ok(false);
+        };
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT EXISTS(SELECT 1 FROM tool_session_grants
+             WHERE project = ?1 AND session = ?2 AND agent = ?3 AND tool = ?4 AND resource = ?5)",
+            )
+            .map_err(db_error)?;
+        for resource in resources {
+            let resource = serde_json::to_string(resource).map_err(|err| err.to_string())?;
+            if !stmt
+                .query_row(params![project, session, agent, tool, resource], |row| {
+                    row.get::<_, bool>(0)
+                })
+                .map_err(db_error)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Claim a once grant atomically so concurrent calls cannot both run.
+    fn take_decision(
+        &self,
+        id: &str,
+        deadline: Instant,
+    ) -> Result<Option<ApprovalDecision>, String> {
+        loop {
+            {
+                let conn = self.lock()?;
+                let approved = conn
+                    .execute(
+                        "UPDATE tool_approval_requests_v2 SET consumed = 1
+                     WHERE id = ?1 AND state = 'approved' AND consumed = 0 AND scope_key != ''",
+                        [id],
+                    )
+                    .map_err(db_error)?;
+                if approved != 0 {
+                    return Ok(Some(ApprovalDecision::Once));
+                }
+                let (remembered, denied): (bool, bool) = conn.query_row(
+                    "SELECT remembered, state = 'denied' OR consumed != 0 FROM tool_approval_requests_v2 WHERE id = ?1",
+                    [id], |row| Ok((row.get(0)?, row.get(1)?)),
+                ).map_err(db_error)?;
+                if remembered {
+                    return Ok(Some(ApprovalDecision::Recheck));
+                }
+                if denied {
+                    return Ok(Some(ApprovalDecision::Denied));
+                }
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
     }
 
     pub fn pending(&self, agent: Option<&str>) -> Result<Vec<ApprovalRequest>, String> {
         let conn = self.lock()?;
         let mut statement = conn
             .prepare(&format!(
-                "SELECT {APPROVAL_COLUMNS} FROM tool_approval_requests
+                "SELECT {APPROVAL_COLUMNS} FROM tool_approval_requests_v2
                  WHERE state = 'pending' AND (?1 IS NULL OR agent = ?1)
                  ORDER BY created_at, id"
             ))
@@ -223,10 +1024,6 @@ impl PermissionStore {
         rows.collect::<rusqlite::Result<_>>().map_err(db_error)
     }
 
-    /// Block until a matching pending request reaches a final state or the
-    /// deadline passes. Returns Some(true)/Some(false) for approved/denied,
-    /// None if it is still pending at the deadline. Polls the SQLite store on
-    /// a 250ms cadence; request volumes are tiny, so this is cheap.
     pub fn wait_for_decision(
         &self,
         agent: &str,
@@ -239,11 +1036,11 @@ impl PermissionStore {
             if decision.is_some() || Instant::now() >= deadline {
                 return Ok(decision);
             }
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(250));
         }
     }
 
-    /// Return a cached decision for an exact call after the current policy returns `Ask`.
+    /// Return a legacy exact-call decision, never a grant from another scope.
     pub fn decision(
         &self,
         agent: &str,
@@ -252,9 +1049,9 @@ impl PermissionStore {
     ) -> Result<Option<bool>, String> {
         self.lock()?
             .query_row(
-                "SELECT state = 'approved' FROM tool_approval_requests
+                "SELECT state = 'approved' FROM tool_approval_requests_v2
                  WHERE agent = ?1 AND tool = ?2 AND arguments_hash = ?3
-                   AND state != 'pending'",
+                   AND scope_key = '' AND state != 'pending'",
                 params![agent, tool, arguments_hash],
                 |row| row.get(0),
             )
@@ -266,6 +1063,37 @@ impl PermissionStore {
         self.conn
             .lock()
             .map_err(|_| "permission store lock poisoned".into())
+    }
+}
+
+fn write_set(conn: &Connection, agent: &str, set: &PermissionSet) -> Result<(), String> {
+    let policy_json = serde_json::to_string(set).map_err(|error| error.to_string())?;
+    conn.execute(
+        "INSERT INTO tool_permission_sets (agent, policy_json) VALUES (?1, ?2)
+                 ON CONFLICT(agent) DO UPDATE SET policy_json = excluded.policy_json",
+        params![agent, policy_json],
+    )
+    .map_err(db_error)?;
+    Ok(())
+}
+
+fn read_set(conn: &Connection, agent: &str) -> Result<PermissionSet, String> {
+    let policy_json: Option<String> = conn
+        .query_row(
+            "SELECT policy_json FROM tool_permission_sets WHERE agent = ?1",
+            [agent],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    match policy_json {
+        Some(json) => {
+            let set: PermissionSet =
+                serde_json::from_str(&json).map_err(|error| error.to_string())?;
+            set.validate()?;
+            Ok(set)
+        }
+        None => Ok(PermissionSet::new(ToolPermission::Deny)),
     }
 }
 
@@ -285,6 +1113,20 @@ fn read_approval(row: &Row<'_>) -> rusqlite::Result<ApprovalRequest> {
     let created_at = row.get_ref(5)?.as_str()?.parse().map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(5, Type::Text, Box::new(error))
     })?;
+    let project: Option<String> = row.get(6)?;
+    let session: Option<String> = row.get(7)?;
+    let resources: Vec<PermissionResource> = serde_json::from_str(row.get_ref(9)?.as_str()?)
+        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(9, Type::Text, Box::new(err)))?;
+    let mut remember_options = vec![Remember::Once];
+    if !resources.is_empty()
+        && resources.iter().all(|resource| !resource.is_empty())
+        && project.is_some()
+    {
+        if session.is_some() {
+            remember_options.push(Remember::Session);
+        }
+        remember_options.push(Remember::Project);
+    }
     Ok(ApprovalRequest {
         id: row.get(0)?,
         agent: row.get(1)?,
@@ -292,6 +1134,10 @@ fn read_approval(row: &Row<'_>) -> rusqlite::Result<ApprovalRequest> {
         arguments_hash: row.get(3)?,
         state,
         created_at,
+        project,
+        session,
+        resources,
+        remember_options,
     })
 }
 

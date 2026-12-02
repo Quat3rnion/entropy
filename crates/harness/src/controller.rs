@@ -491,10 +491,9 @@ impl Controller {
         if selected_agent.is_none() && !self.permissions.saved(&agent.name).unwrap_or(true) {
             let _ = self.permissions.set(
                 &agent.name,
-                &crate::tool_permissions::PermissionSet {
-                    default: crate::tool_permissions::ToolPermission::Allow,
-                    rules: Vec::new(),
-                },
+                &crate::tool_permissions::PermissionSet::new(
+                    crate::tool_permissions::ToolPermission::Allow,
+                ),
             );
         }
         let permitted = self
@@ -506,7 +505,7 @@ impl Controller {
             .names()
             .into_iter()
             .filter(|name| {
-                permitted.evaluate(name) != crate::tool_permissions::ToolPermission::Deny
+                permitted.advertises(project_id, name)
                     && (agent.tool_allow.is_empty()
                         || agent.tool_allow.iter().any(|allowed| allowed == name))
             })
@@ -630,7 +629,9 @@ impl Controller {
         let expanded = command
             .map(|(command, args)| {
                 command.expand(args, project_root, |shell| {
-                    custom_commands::run_shell(self, agent, &registry, &ctx, shell, &mut sink)
+                    custom_commands::run_shell(
+                        self, agent, &registry, &ctx, session_id, shell, &mut sink,
+                    )
                 })
             })
             .transpose()?;

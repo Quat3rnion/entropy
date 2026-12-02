@@ -61,6 +61,7 @@ fn deny_blocks_and_ask_defers_a_tool() {
             "worker",
             &PermissionSet {
                 default: ToolPermission::Ask,
+                order: None,
                 rules: Vec::new(),
             },
         )
@@ -84,6 +85,7 @@ fn deny_blocks_and_ask_defers_a_tool() {
             "worker",
             &PermissionSet {
                 default: ToolPermission::Allow,
+                order: None,
                 rules: Vec::new(),
             },
         )

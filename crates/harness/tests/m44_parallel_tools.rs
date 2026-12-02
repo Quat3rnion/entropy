@@ -90,6 +90,7 @@ fn ask_gated_calls_stay_serial() {
         .set(
             "worker",
             &PermissionSet {
+                order: None,
                 default: ToolPermission::Ask,
                 rules: Vec::new(),
             },

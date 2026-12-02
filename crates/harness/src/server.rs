@@ -1472,16 +1472,21 @@ impl Api {
             }
             ("GET", ["api", "permissions", agent]) => {
                 match self.controller.permissions.get(agent) {
-                    Ok(set) => ok(json!(set)),
+                    Ok(mut set) => {
+                        set.order = Some(set.order());
+                        ok(json!(set))
+                    }
                     Err(err) => bad(&err),
                 }
             }
             ("GET", ["api", "tools"]) => ok(json!(crate::tools::schemas())),
             ("PUT", ["api", "permissions", agent]) => {
-                let set: crate::tool_permissions::PermissionSet = match serde_json::from_str(body) {
-                    Ok(set) => set,
-                    Err(err) => return bad(&err.to_string()),
-                };
+                let mut set: crate::tool_permissions::PermissionSet =
+                    match serde_json::from_str(body) {
+                        Ok(set) => set,
+                        Err(err) => return bad(&err.to_string()),
+                    };
+                set.order = Some(set.order());
                 match self.controller.permissions.set(agent, &set) {
                     Ok(()) => ok(json!(set)),
                     Err(err) => bad(&err),
@@ -1499,7 +1504,20 @@ impl Api {
                 }
             }
             ("POST", ["api", "permissions", "approvals", id, "approve"]) => {
-                match self.controller.permissions.approve(id) {
+                #[derive(serde::Deserialize, Default)]
+                struct ApprovalInput {
+                    #[serde(default)]
+                    remember: crate::tool_permissions::Remember,
+                }
+                let input: ApprovalInput = if body.trim().is_empty() {
+                    ApprovalInput::default()
+                } else {
+                    match serde_json::from_str(body) {
+                        Ok(input) => input,
+                        Err(err) => return bad(&err.to_string()),
+                    }
+                };
+                match self.controller.permissions.approve_with(id, input.remember) {
                     Ok(request) => ok(json!(request)),
                     Err(err) => bad(&err),
                 }
@@ -3007,11 +3025,14 @@ impl Api {
                     name,
                     request_id,
                     arguments,
+                    resources,
+                    remember_options,
                 } => frame(
                     "approval",
                     &json!({
                         "id": id, "name": name, "request_id": request_id,
-                        "arguments": arguments
+                        "arguments": arguments, "resources": resources,
+                        "remember_options": remember_options
                     }),
                 ),
                 ChatEvent::Interaction { id, kind, payload } => frame(

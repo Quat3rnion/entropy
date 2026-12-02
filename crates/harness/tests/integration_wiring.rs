@@ -1,12 +1,10 @@
 //! Integration of the milestone seams: M4 messaging is callable as a built-in
 //! tool, and M4 target authority gates the M5 publisher.
 
-use harness::board::Board;
 use harness::budget::BudgetLedger;
 use harness::delegation::Delegation;
 use harness::fixture::DisposableRepo;
 use harness::forge::Target;
-use harness::journal::Journal;
 use harness::messaging::Messaging;
 use harness::policy::{Policy, ProjectPolicy};
 use harness::publish::{PublishError, Publisher};
@@ -32,10 +30,11 @@ fn messaging_is_exposed_through_the_tool_registry() {
         owner: "A".to_string(),
         services: harness::tools::ToolServices {
             messaging: Some(messaging.clone()),
+            project: Some("demo".into()),
             ..Default::default()
         },
-        board: Some(Arc::new(Board::open_in_memory().unwrap())),
-        journal: Some(Arc::new(Journal::open_in_memory().unwrap())),
+        board: None,
+        journal: None,
     };
     let worker_b = messaging.worker("demo", "B").unwrap();
     worker_b
@@ -54,8 +53,6 @@ fn messaging_is_exposed_through_the_tool_registry() {
             "agent_message",
             &args(&[
                 ("store", arg_str(traversal.to_str().unwrap())),
-                ("project", arg_str("demo")),
-                ("worker", arg_str("A")),
                 ("tool", json!({"tool": "join", "channel": "project"})),
             ]),
             &ctx,
@@ -72,14 +69,10 @@ fn messaging_is_exposed_through_the_tool_registry() {
     let post = registry
         .call(
             "agent_message",
-            &args(&[
-                ("project", arg_str("demo")),
-                ("worker", arg_str("A")),
-                (
-                    "tool",
-                    json!({"tool": "post", "channel": "project", "body": "api contract v2"}),
-                ),
-            ]),
+            &args(&[(
+                "tool",
+                json!({"tool": "post", "channel": "project", "body": "api contract v2"}),
+            )]),
             &ctx,
             &online,
         )
@@ -99,7 +92,7 @@ fn publisher_rejects_actors_without_delegation_authority() {
     let root = scratch_root();
     std::fs::create_dir_all(&root).unwrap();
     let tag = Uuid::new_v4();
-    let board = Board::open_in_memory().unwrap();
+    let board = harness::board::Board::open_in_memory().unwrap();
     let budgets = BudgetLedger::open_in_memory().unwrap();
     let repo = DisposableRepo::new("wiring-publish");
     let ws = Arc::new(repo.workspace());

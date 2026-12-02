@@ -121,12 +121,28 @@ export function makeTurn(input, response, at = new Date().toISOString()) {
 
 // ================= Tool permissions =================
 export const PERMISSIONS = ['allow', 'ask', 'deny'];
+export const PERMISSION_FIELDS = ['path', 'command', 'host', 'server', 'name', 'skill', 'agent'];
+
+function permissionRule(rule) {
+  const permission = PERMISSIONS.includes(rule.permission) ? rule.permission : 'deny';
+  if (typeof rule.tool !== 'string') return {pattern: String(rule.pattern ?? '').trim(), permission};
+  const result = {tool: rule.tool.trim(), permission};
+  for (const field of PERMISSION_FIELDS) {
+    const value = rule[field];
+    if (typeof value === 'string' && value.trim()) result[field] = rule.literal ? value : value.trim();
+  }
+  if (rule.literal === true) result.literal = true;
+  if (typeof rule.project === 'string' && rule.project) result.project = rule.project;
+  return result;
+}
 
 // GET /api/permissions/:agent answers the policy directly: {default, rules}. A different shape is an error, not a guess.
 export function permissionSet(set) {
   if (!set || typeof set !== 'object' || !PERMISSIONS.includes(set.default) || !Array.isArray(set.rules)) throw new Error('The controller answered with an unexpected permission shape.');
-  return {default: set.default, rules: set.rules.map(x => ({pattern: String(x.pattern), permission: PERMISSIONS.includes(x.permission) ? x.permission : 'deny'}))};
+  return permissionPayload(set.default, set.rules, set.order);
 }
+
+export const permissionOrder = (rules, order) => rules.some(r => typeof r.tool === 'string') ? 'last_match' : order ?? (rules.length ? 'legacy' : 'last_match');
 
 // Only a trailing * is a wildcard. Anything else is an exact tool name.
 export function patternProblem(p) {
@@ -138,20 +154,48 @@ export function patternProblem(p) {
   return '';
 }
 
-export function rulesProblem(rules) {
+export function rulesProblem(rules, order) {
+  const legacy = permissionOrder(rules, order) === 'legacy';
   const seen = new Map();
   for (const [i, r] of rules.entries()) {
+    if (typeof r.tool === 'string') {
+      if (!r.tool || /\s/.test(r.tool)) return `Rule ${i + 1}: Enter a tool name or glob without spaces.`;
+      continue;
+    }
     const p = patternProblem(r.pattern); if (p) return `Rule ${i + 1}: ${p}`;
-    if (seen.has(r.pattern)) return `Rule ${i + 1} repeats the pattern of rule ${seen.get(r.pattern) + 1}. The first one wins, so the second does nothing.`;
+    if (legacy && seen.has(r.pattern)) return `Rule ${i + 1} repeats the pattern of rule ${seen.get(r.pattern) + 1}. The first one wins, so the second does nothing.`;
     seen.set(r.pattern, i);
   }
   return '';
 }
 
-// Mirror of the controller's rule: an exact name wins; otherwise the longest matching prefix; among equal prefixes the first rule; otherwise the default.
-export function evaluatePermission(set, tool) {
+function permissionGlob(pattern, value) {
+  const parts = Array.from(pattern, c => c === '*' ? '[\\s\\S]*' : c === '?' ? '[\\s\\S]' : c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  return new RegExp(`^(?:${parts.join('')})(?![\\s\\S])`, 'u').test(value);
+}
+
+// The preview accepts one already normalized resource.
+export function evaluatePermission(set, tool, resource = {}) {
+  const orderedMatch = r => {
+    if (typeof r.tool !== 'string' || (r.project && r.project !== resource.project)) return false;
+    const match = (pattern, value) => r.literal ? pattern === value : permissionGlob(pattern, value);
+    return match(r.tool, tool) && PERMISSION_FIELDS.every(field => {
+      if (!r[field]) return true;
+      if (typeof resource[field] !== 'string' || !resource[field]) return false;
+      let pattern = r[field], value = resource[field];
+      if (field === 'host' && !r.literal) { pattern = pattern.toLowerCase(); value = value.toLowerCase(); }
+      return match(pattern, value) || (!r.literal && field === 'command' && pattern.endsWith(' *') && match(pattern.slice(0, -2), value));
+    });
+  };
+  if (permissionOrder(set.rules, set.order) === 'last_match') {
+    const i = set.rules.findLastIndex(r => orderedMatch(r) || (typeof r.pattern === 'string' && (r.pattern.endsWith('*') ? tool.startsWith(r.pattern.slice(0, -1)) : r.pattern === tool)));
+    if (i === -1) return {permission: set.default, rule: i, why: 'no rule matches, so the default applies'};
+    const r = set.rules[i];
+    return {permission: r.permission, rule: i, why: `last matching rule ${i + 1} (${r.tool ?? r.pattern})`};
+  }
   let best = null;
   for (const [i, r] of set.rules.entries()) {
+    if (typeof r.pattern !== 'string') continue;
     if (r.pattern.endsWith('*')) {
       const prefix = r.pattern.slice(0, -1);
       if (tool.startsWith(prefix) && (!best || prefix.length > best.len)) best = {len: prefix.length, i, permission: r.permission};
@@ -160,8 +204,8 @@ export function evaluatePermission(set, tool) {
   return best ? {permission: best.permission, rule: best.i, why: `longest matching prefix, rule ${best.i + 1} (${set.rules[best.i].pattern})`} : {permission: set.default, rule: -1, why: 'no rule matches, so the default applies'};
 }
 
-export const permissionPayload = (def, rules) => ({default: def, rules: rules.map(r => ({pattern: r.pattern.trim(), permission: r.permission}))});
-export const sameSet = (a, b) => !!a && !!b && a.default === b.default && JSON.stringify(a.rules) === JSON.stringify(b.rules);
+export const permissionPayload = (def, rules, order) => ({default: def, rules: rules.map(permissionRule), ...(order ? {order: permissionOrder(rules, order)} : {})});
+export const sameSet = (a, b) => !!a && !!b && a.default === b.default && permissionOrder(a.rules, a.order) === permissionOrder(b.rules, b.order) && JSON.stringify(a.rules.map(permissionRule)) === JSON.stringify(b.rules.map(permissionRule));
 
 // Agent names for the permission select: every defined agent plus the orchestrator. Permissions are keyed by agent name.
 export function permissionAgents({orchestrator = 'orchestrator', agents = [], globals = [], project = []} = {}) {

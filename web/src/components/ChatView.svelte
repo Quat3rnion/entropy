@@ -28,6 +28,7 @@
   import {isBusy} from '../lib/concurrency.js';
   import {chatSkillRecords, skillCatalog, actionInfo, actionStatus, visibleActions, toolNames} from '../lib/orchestrator.js';
   import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, thinkLabel, argsJson, atBottom, approvalPath} from '../lib/chatstream.js';
+  import ApprovalChoices from './ApprovalChoices.svelte';
   import {chatHistory, toolSummary, summaryText} from '../lib/toolfmt.js';
   import AttachmentList from './AttachmentList.svelte';
   import {rememberRecords} from '../lib/attachrecords.js';
@@ -187,10 +188,10 @@
     return true;
   }
   // Approve or deny an Ask-gated tool call from its card. The outcome stays on the card; the controller's error text is shown there unchanged.
-  async function decide(p, verb) {
+  async function decide(p, verb, remember = 'once') {
     const rid = p.requestId; if (!rid || decisions[rid]?.state === 'sending' || decisions[rid]?.state === 'approved' || decisions[rid]?.state === 'denied') return;
     decisions[rid] = {state: 'sending', verb, error: ''};
-    const ok = await submit(() => post(approvalPath(rid, verb), {}), `${verb === 'approve' ? 'Approved' : 'Denied'} ${p.name} in chat.`, p.name);
+    const ok = await submit(() => post(approvalPath(rid, verb), verb === 'approve' && p.options?.length ? {remember} : {}), `${verb === 'approve' ? 'Approved' : 'Denied'} ${p.name} in chat.`, p.name);
     decisions[rid] = ok ? {state: verb === 'approve' ? 'approved' : 'denied', verb, error: ''} : {state: 'failed', verb, error: ui.failure || 'Another action is still running. Try again when it finishes.'};
   }
   const thinkShown = (t, i, p) => thinkOpen[t.id + ':' + i] ?? (p.endedAt === null && p.startedAt !== null);
@@ -245,7 +246,7 @@
       <div class="tc-raw-bar"><button type="button" class="btn small ghost" aria-pressed={!!rawOn[rk]} data-raw-toggle onclick={() => (rawOn[rk] = !rawOn[rk])}>Raw</button></div>
       {#if rawOn[rk]}<pre aria-label="Arguments of {p.name}, exact" data-raw-args>{redactText(argsJson(p.args))}</pre>{/if}
       <div class="cluster">
-        <button type="button" class="btn small primary" data-approve disabled={!p.requestId || ['sending', 'approved', 'denied'].includes(d?.state)} onclick={() => decide(p, 'approve')}>Approve</button>
+        <ApprovalChoices resources={p.resources} options={p.options} disabled={!p.requestId || ['sending', 'approved', 'denied'].includes(d?.state)} onapprove={remember => decide(p, 'approve', remember)} />
         <button type="button" class="btn small danger" data-deny disabled={!p.requestId || ['sending', 'approved', 'denied'].includes(d?.state)} onclick={() => decide(p, 'deny')}>Deny</button>
         {#if d?.state === 'sending'}<span class="hint xs" role="status">Sending...</span>{/if}
       </div>

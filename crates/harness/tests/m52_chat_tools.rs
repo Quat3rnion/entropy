@@ -128,11 +128,9 @@ fn a_denied_tool_is_not_offered_to_the_model() {
         .set(
             "orchestrator",
             &PermissionSet {
+                order: None,
                 default: ToolPermission::Allow,
-                rules: vec![ToolRule {
-                    pattern: "managed_shell".to_string(),
-                    permission: ToolPermission::Deny,
-                }],
+                rules: vec![ToolRule::legacy("managed_shell", ToolPermission::Deny)],
             },
         )
         .unwrap();
@@ -218,11 +216,9 @@ fn an_ask_gated_tool_waits_for_approval_in_chat() {
         .set(
             "orchestrator",
             &PermissionSet {
+                order: None,
                 default: ToolPermission::Allow,
-                rules: vec![ToolRule {
-                    pattern: "read".to_string(),
-                    permission: ToolPermission::Ask,
-                }],
+                rules: vec![ToolRule::legacy("read", ToolPermission::Ask)],
             },
         )
         .unwrap();

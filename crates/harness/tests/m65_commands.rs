@@ -302,10 +302,8 @@ fn shell_policy(f: &Fixture, permission: ToolPermission) {
             "orchestrator",
             &PermissionSet {
                 default: ToolPermission::Allow,
-                rules: vec![ToolRule {
-                    pattern: "managed_shell".into(),
-                    permission,
-                }],
+                order: None,
+                rules: vec![ToolRule::legacy("managed_shell", permission)],
             },
         )
         .unwrap();
@@ -326,10 +324,20 @@ fn managed_shell_output_is_inlined_and_bounded_after_approval() {
     let turn = std::thread::spawn(move || {
         controller.chat_streaming(&project, None, "/shell", None, None, &mut |event| {
             if let ChatEvent::AwaitingApproval {
-                request_id, name, ..
+                request_id,
+                name,
+                resources,
+                remember_options,
+                ..
             } = event
             {
                 assert_eq!(name, "managed_shell");
+                assert_eq!(resources.len(), 2);
+                assert_eq!(
+                    resources[0].command.as_deref(),
+                    Some("printf 'SHELL-MARKER:'")
+                );
+                assert!(remember_options.contains(&harness::tool_permissions::Remember::Project));
                 approved.send(request_id).unwrap();
             } else if let ChatEvent::ToolResult { output, .. } = event {
                 assert!(
@@ -371,5 +379,27 @@ fn denied_managed_shell_does_not_run_and_reports_an_error() {
         .unwrap();
     assert!(result.error.unwrap().contains("managed_shell is denied"));
     assert!(f.controller.permissions.pending(None).unwrap().is_empty());
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn denied_command_pattern_blocks_shell_expansion_before_inference() {
+    let f = Fixture::new("m67-command-expansion");
+    let (_, seen) = provider(&f, 1);
+    let set = serde_json::from_value(
+        serde_json::json!({"default":"allow","order":"last_match","rules":[
+            {"tool":"managed_shell","command":"git push*","permission":"deny"}
+        ]}),
+    )
+    .unwrap();
+    f.controller.permissions.set("orchestrator", &set).unwrap();
+    f.command("shell.md", "!`git push`");
+    let result = f
+        .controller
+        .chat(&f.project, None, "/shell", None, None)
+        .unwrap();
+    assert!(result
+        .error
+        .is_some_and(|err| err.contains("managed_shell is denied")));
     assert!(seen.lock().unwrap().is_empty());
 }
