@@ -1200,6 +1200,18 @@ impl ModelAdapter for ProviderAdapter {
     }
 
     fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+        self.infer_with_spending(messages, None)
+    }
+
+    fn records_requests(&self) -> bool {
+        true
+    }
+
+    fn infer_with_spending(
+        &self,
+        messages: &[ModelMessage],
+        spending: Option<&crate::spending::RunSpend<'_>>,
+    ) -> Result<ModelResponse, AgentError> {
         self.check_cancelled()?;
         self.take_partial();
         // The agent loop has no turn limit of its own; a model that keeps
@@ -1261,6 +1273,15 @@ impl ModelAdapter for ProviderAdapter {
             .map_err(|err| AgentError::Tool(err.to_string()))?;
         let turn = loop {
             self.check_cancelled()?;
+            let request_id = spending.map(|s| s.begin(&active.provider)).transpose()?;
+            let record = |sample: &UsageSample, metrics: crate::agent::InferenceMeasurements| {
+                if let Some((spending, id)) = spending.zip(request_id.as_deref()) {
+                    let mut normalized = UsageSample::default();
+                    accumulate(&mut normalized, sample, active.provider.protocol, true);
+                    spending.finish(id, &normalized, metrics)?;
+                }
+                Ok::<_, AgentError>(())
+            };
             let started = Instant::now();
             match converse_with(
                 &io,
@@ -1270,7 +1291,18 @@ impl ModelAdapter for ProviderAdapter {
                 &self.tools,
                 &mut sink,
             ) {
-                Ok(turn) => break turn,
+                Ok(turn) => {
+                    record(
+                        &turn.sample,
+                        crate::agent::InferenceMeasurements {
+                            requests: 1,
+                            reasoning_tokens: turn.reasoning_tokens,
+                            ttft_ms: turn.ttft_ms,
+                            ..Default::default()
+                        },
+                    )?;
+                    break turn;
+                }
                 Err(_) if self.cancelled() => {
                     let latency = (started.elapsed().as_millis() as u64).max(1);
                     let mut partial = io.partial_usage.take().unwrap_or_default();
@@ -1285,6 +1317,15 @@ impl ModelAdapter for ProviderAdapter {
                         partial.input_tokens = prompt as u64;
                     }
                     partial.latency_ms = latency;
+                    record(
+                        &partial,
+                        crate::agent::InferenceMeasurements {
+                            requests: 1,
+                            errors: 1,
+                            estimated,
+                            ..Default::default()
+                        },
+                    )?;
                     let protocol = active.provider.protocol;
                     let usage = active.usage.last_mut().expect("active model usage");
                     usage.metrics.requests += 1;
@@ -1302,6 +1343,17 @@ impl ModelAdapter for ProviderAdapter {
                 }
                 Err(error) => {
                     let latency = (started.elapsed().as_millis() as u64).max(1);
+                    record(
+                        &UsageSample {
+                            latency_ms: latency,
+                            ..Default::default()
+                        },
+                        crate::agent::InferenceMeasurements {
+                            requests: 1,
+                            errors: 1,
+                            ..Default::default()
+                        },
+                    )?;
                     let usage = active.usage.last_mut().expect("active model usage");
                     usage.metrics.requests += 1;
                     usage.metrics.errors += 1;

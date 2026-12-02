@@ -507,6 +507,21 @@ fn run_card_inner(
         .transpose()?;
     let agent = assigned_agent.as_ref().or(run.agent.as_ref());
     if card.status == CardStatus::Blocked {
+        if controller
+            .board
+            .spending_block(card_id)
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            crate::spending::refresh_pauses(controller, &card.project_id)?;
+            if let Some(reason) = controller
+                .board
+                .spending_block(card_id)
+                .map_err(|e| e.to_string())?
+            {
+                return Ok(spending_paused(card_id, reason, Vec::new()));
+            }
+        }
         if let Some((kind, reason)) = controller
             .board
             .active_forge_block(card_id)
@@ -1036,6 +1051,31 @@ fn run_card_inner(
             .map_err(crate::agent::AgentError::Tool)?;
         Ok(steps)
     });
+    if let Err(crate::agent::AgentError::SpendingPaused(reason)) = steps {
+        let unsaved_child_edits = child_tree.is_some() && !deltas.is_empty();
+        controller
+            .board
+            .release_for_spending(&worker.attempt_id, &reason, unsaved_child_edits)
+            .map_err(|e| e.to_string())?;
+        controller
+            .lifecycle
+            .terminal(&worker.id, crate::lifecycle::TerminalKind::Blocked)
+            .map_err(|e| e.to_string())?;
+        controller.interactions.mark_delivered(&answers)?;
+        let notice = if unsaved_child_edits {
+            format!("{reason} This child's unsaved edits will be discarded.")
+        } else {
+            reason.clone()
+        };
+        let _ = controller.notifications.append(
+            crate::notifications::NotificationKind::Blocked,
+            "Spending limit paused this card",
+            &notice,
+            Some(card_id),
+            Some(&session.id),
+        );
+        return Ok(spending_paused(card_id, reason, instructions));
+    }
     if let Some(steps) = steps.as_ref().ok().filter(|_| planning) {
         let entries = controller
             .sessions
@@ -1222,6 +1262,19 @@ fn run_card_inner(
         true,
     );
     verified_outcome(controller, &card, evidence, &steps, &sandbox, verification)
+}
+
+fn spending_paused(card_id: &str, reason: String, instructions: Vec<String>) -> CardRunOutcome {
+    CardRunOutcome {
+        card_id: card_id.into(),
+        status: "spending_paused".into(),
+        card_state: CardStatus::Blocked,
+        steps: 0,
+        checks: json!({}),
+        error: Some(reason),
+        steps_summary: Vec::new(),
+        instructions,
+    }
 }
 
 fn verified_outcome(

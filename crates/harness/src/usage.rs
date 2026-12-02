@@ -233,6 +233,7 @@ impl UsageLedger {
              );
              CREATE INDEX IF NOT EXISTS usage_records_session ON usage_records (session_id);
              CREATE INDEX IF NOT EXISTS usage_records_agent ON usage_records (agent);
+             CREATE INDEX IF NOT EXISTS usage_records_attempt ON usage_records (attempt_id);
              CREATE TABLE IF NOT EXISTS context_snapshots (
                  scope TEXT NOT NULL,
                  scope_id TEXT NOT NULL,
@@ -371,6 +372,91 @@ impl UsageLedger {
         tx.commit().map_err(ledger_error)
     }
 
+    pub(crate) fn finish_request(
+        &self,
+        id: &str,
+        sample: &UsageSample,
+        metrics: crate::agent::InferenceMeasurements,
+    ) -> Result<(), String> {
+        let counter = |v| i64::try_from(v).map_err(ledger_error);
+        if sample.cost.is_some_and(|v| !v.is_finite() || v < 0.0) {
+            return Err("usage ledger: invalid reported cost".into());
+        }
+        let n = self
+            .lock()?
+            .execute(
+                "UPDATE usage_records SET input_tokens=?2, output_tokens=?3, cache_read_tokens=?4,
+             cache_write_tokens=?5, cost=?6, latency_ms=?7, reasoning_tokens=?8,
+             errors=?9, ttft_ms=?10, estimated=?11 WHERE id=?1",
+                params![
+                    id,
+                    counter(sample.input_tokens)?,
+                    counter(sample.output_tokens)?,
+                    counter(sample.cache_read_tokens)?,
+                    counter(sample.cache_write_tokens)?,
+                    sample.cost,
+                    counter(sample.latency_ms)?,
+                    counter(metrics.reasoning_tokens)?,
+                    counter(metrics.errors)?,
+                    metrics.ttft_ms.map(counter).transpose()?,
+                    metrics.estimated
+                ],
+            )
+            .map_err(ledger_error)?;
+        if n != 1 {
+            return Err("usage ledger: request intent not found".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_request_tools(
+        &self,
+        attempt: &str,
+        session: &str,
+        rows: impl Iterator<Item = (String, String, BTreeMap<String, ToolCount>)>,
+    ) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(ledger_error)?;
+        tx.execute(
+            "UPDATE usage_records SET session_id=?2 WHERE attempt_id=?1 AND session_id<>?2",
+            params![attempt, session],
+        )
+        .map_err(ledger_error)?;
+        for (provider, model, tools) in rows {
+            if tools.is_empty() {
+                continue;
+            }
+            let id = tx.query_row(
+                "SELECT id FROM usage_records WHERE attempt_id=?1 AND provider_id=?2 AND model_id=?3
+                 ORDER BY rowid DESC LIMIT 1",
+                params![attempt, provider, model], |r| r.get::<_, String>(0),
+            );
+            let id = match id {
+                Ok(id) => id,
+                // Direct task dispatch can run no model on its parent.
+                Err(rusqlite::Error::QueryReturnedNoRows) => continue,
+                Err(err) => return Err(ledger_error(err)),
+            };
+            tx.execute(
+                "UPDATE usage_records SET tool_calls=?2, tool_errors=?3 WHERE id=?1",
+                params![
+                    id,
+                    tools.values().map(|c| c.calls as i64).sum::<i64>(),
+                    tools.values().map(|c| c.errors as i64).sum::<i64>()
+                ],
+            )
+            .map_err(ledger_error)?;
+            for (tool, count) in tools {
+                tx.execute(
+                    "INSERT INTO usage_tool_counts VALUES (?1, ?2, ?3, ?4)",
+                    params![id, tool, count.calls as i64, count.errors as i64],
+                )
+                .map_err(ledger_error)?;
+            }
+        }
+        tx.commit().map_err(ledger_error)
+    }
+
     pub(crate) fn backfill(
         &self,
         sessions_db: &Path,
@@ -426,6 +512,7 @@ impl UsageLedger {
         kind: Option<&str>,
         from: Option<DateTime<Utc>>,
         to: DateTime<Utc>,
+        with_tools: bool,
     ) -> Result<Vec<StatsRecord>, String> {
         let conn = self.lock()?;
         let mut stmt = conn
@@ -494,7 +581,7 @@ impl UsageLedger {
             if from.is_some_and(|from| row.usage.recorded_at < from) || row.usage.recorded_at > to {
                 continue;
             }
-            if row.details.tool_calls > 0 {
+            if with_tools && row.details.tool_calls > 0 {
                 row.details.tools = tools_stmt
                     .query_map([&row.usage.id], |r| {
                         Ok((

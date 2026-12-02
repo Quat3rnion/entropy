@@ -14,6 +14,7 @@ mod delegation;
 pub mod plan;
 mod publication;
 pub(crate) mod review;
+mod spending;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -123,6 +124,8 @@ pub enum BlockKind {
     WaitingOnForge,
     ForgeNeedsInput,
     WaitingOnChildren,
+    SpendingLimit,
+    SpendingLimitWithEdits,
 }
 
 impl BlockKind {
@@ -135,6 +138,8 @@ impl BlockKind {
             Self::WaitingOnForge => "waiting_on_forge",
             Self::ForgeNeedsInput => "forge_needs_input",
             Self::WaitingOnChildren => "waiting_on_children",
+            Self::SpendingLimit => "spending_limit",
+            Self::SpendingLimitWithEdits => "spending_limit_with_edits",
         }
     }
 }
@@ -271,6 +276,7 @@ impl Board {
         review::initialize(&conn)?;
         publication::initialize(&conn)?;
         delegation::initialize(&conn)?;
+        spending::initialize(&conn)?;
         crate::publish::initialize_policy(&conn).map_err(board_io)?;
         for column in [
             "directory",
@@ -925,6 +931,7 @@ impl Board {
             });
         }
         let source = if card.status == CardStatus::Blocked && to == CardStatus::Ready {
+            Self::reject_spending_unblock(&tx, id)?;
             Self::active_block_source(&tx, id)?
         } else {
             None
@@ -1099,6 +1106,7 @@ impl Board {
             .map_err(board_io)?;
         let mut card = Self::card_in(&tx, id)?;
         publication::require_idle(&tx, id)?;
+        Self::reject_spending_unblock(&tx, id)?;
         let source = Self::active_block_source(&tx, id)?;
         if !(card.status == CardStatus::Blocked
             || (card.status == CardStatus::Todo && source.is_some()))
@@ -1619,6 +1627,8 @@ impl Board {
                         "waiting_on_forge" => Ok(BlockKind::WaitingOnForge),
                         "forge_needs_input" => Ok(BlockKind::ForgeNeedsInput),
                         "waiting_on_children" => Ok(BlockKind::WaitingOnChildren),
+                        "spending_limit" => Ok(BlockKind::SpendingLimit),
+                        "spending_limit_with_edits" => Ok(BlockKind::SpendingLimitWithEdits),
                         _ => Err(rusqlite::Error::InvalidColumnType(
                             0,
                             "kind".into(),

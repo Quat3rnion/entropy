@@ -5,10 +5,11 @@
   import {zenParts} from '../lib/zen.js';
   import {callImages} from '../lib/images.js';
   import {redactText} from '../lib/format.js';
-  import {cards, need, refreshDetail, submit, ui} from '../lib/store.svelte.js';
+  import {cards, need, refreshDetail, submit, ui, cardSpendingOf} from '../lib/store.svelte.js';
   import AnswerText from './AnswerText.svelte';
   import ApprovalChoices from './ApprovalChoices.svelte';
   import ContextMeter from './ContextMeter.svelte';
+  import SpendMark from './SpendMark.svelte';
   import GuidanceLine from './GuidanceLine.svelte';
   import InteractionCard from './InteractionCard.svelte';
   import MessageCall from './MessageCall.svelte';
@@ -134,7 +135,7 @@
 {/snippet}
 
 <section class="stack tight card-live-run" data-card-live aria-label="Live card run">
-  <div class="between"><h3>Live run</h3><span class="cluster"><ContextMeter snap={live?.context} name="Live card context" /><ZenToggle note={false} /></span></div>
+  <div class="between"><h3>Live run</h3><span class="cluster"><ContextMeter snap={live?.context} name="Live card context" /><SpendMark row={cardSpendingOf(card.id)} /><ZenToggle note={false} /></span></div>
   {#if status === 'connecting'}<p class="hint" role="status">Connecting to the card run...</p>{/if}
   {#if status === 'absent'}<div class="note warn slim" role="status">There is no live stream for this run. <button type="button" class="btn small" onclick={connect}>Retry</button></div>{/if}
   {#if status === 'checking'}<p class="hint" role="status">The agent finished. The controller is recording the outcome.</p>{/if}

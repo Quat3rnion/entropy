@@ -8,12 +8,13 @@
   import ForgeWaitBadge from './ForgeWaitBadge.svelte';
   import PublishBadge from './PublishBadge.svelte';
   import ContextMeter from './ContextMeter.svelte';
+  import SpendMark from './SpendMark.svelte';
   import FilterBar from './FilterBar.svelte';
   import Combo from './Combo.svelte';
   import KanbanBoard from './KanbanBoard.svelte';
   import GraphView from './GraphView.svelte';
   import SectionManager from './SectionManager.svelte';
-  import {ui, need, cards, cardChoices, createCard, createTriage, selectCard, cardContextOf} from '../lib/store.svelte.js';
+  import {ui, need, cards, cardChoices, createCard, createTriage, selectCard, cardContextOf, cardSpendingOf} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
   const opNeed = $derived(need('POST', '/cards'));
   import {STATUSES, STATUS_HELP, filterCards, queueRows, relTime, cardOptions, closesDependency} from '../lib/format.js';
@@ -94,7 +95,7 @@
                 {#each g.rows as c (c.id)}
                   <tr aria-selected={ui.selected === c.id} class:secondary={c.status === 'archived'} onclick={() => selectCard(c.id)}>
                     <td data-label="Priority"><span class="prio" title="Priority {c.priority}" class:hi={c.priority > 0} class:lo={c.priority < 0}>P{c.priority > 0 ? '+' : ''}{c.priority}</span></td>
-                    <td data-label="Card" class="wrap"><button class="cell-title" data-row aria-pressed={ui.selected === c.id} onclick={e => { e.stopPropagation(); selectCard(c.id); }}>{c.title}</button><span class="cell-sub mono">{c.id.replace(/^card-/, '').slice(0, 8)}</span>{#if cardContextOf(c.id)}<span class="row-ctx"><ContextMeter compact snap={cardContextOf(c.id)} name="Card context" /></span>{/if}{#if (ui.forgeLinks ?? []).some(l => l.card_id === c.id)}<span class="badges forge-cell"><ForgeBadges id={c.id} /></span>{/if}</td>
+                    <td data-label="Card" class="wrap"><button class="cell-title" data-row aria-pressed={ui.selected === c.id} onclick={e => { e.stopPropagation(); selectCard(c.id); }}>{c.title}</button><span class="cell-sub mono">{c.id.replace(/^card-/, '').slice(0, 8)}</span>{#if cardContextOf(c.id) || cardSpendingOf(c.id)}<span class="row-ctx"><ContextMeter compact snap={cardContextOf(c.id)} name="Card context" /><SpendMark row={cardSpendingOf(c.id)} badge /></span>{/if}{#if (ui.forgeLinks ?? []).some(l => l.card_id === c.id)}<span class="badges forge-cell"><ForgeBadges id={c.id} /></span>{/if}</td>
                     <td data-label="Status"><StatusMark status={c.status} /><StalledMark id={c.id} /><PublishBadge publication={c.publish} />{#if c.waiting_on_forge && !c.publish}<ForgeWaitBadge wait={c.waiting_on_forge} />{/if}</td>
                     <td data-label="Owner">{owner(c)}</td>
                     <td data-label="Attempts" class="num">{attempts(c)}</td>

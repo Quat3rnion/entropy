@@ -1151,6 +1151,10 @@ dialog.dialog::backdrop { background: var(--scrim); }
 .k-meta .cm, .cell-sub + .cm, .row-ctx { vertical-align: middle; }
 .row-ctx { display: inline-flex; margin-left: var(--s-2); }
 
+/* M84: spend labels can wrap beside the context meter on narrow screens. */
+.row-ctx:has([data-spend], [data-spend-badge]) { flex-wrap: wrap; gap: var(--s-1); max-width: 100%; }
+.c-bar-r:has([data-spend]) { max-width: 100%; }
+
 @media (max-width: 760px) {
   .console { height: max(420px, calc(100dvh - var(--chrome-h) - var(--foot-h) - 2 * var(--s-3))); }
   .console .c-head { flex-wrap: wrap; gap: var(--s-1) var(--s-2); }

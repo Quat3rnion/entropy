@@ -1,0 +1,59 @@
+M84 — Spending limits
+
+Implementation
+- Operators can set lifetime and daily UTC project limits in Control Center,
+  and a lifetime limit per card in the inspector. Blank means no limit.
+- A model request is recorded as unpriced before it goes to the provider.
+  The controller updates that same row when usage arrives, before it uses the
+  reply for tools. Stats and limits use the same usage rows and price catalog.
+  A missing or lost usage measurement is not counted as free.
+- Project totals include chat and scheduled model calls. Card totals include
+  nested subagents and delegated children. A delegated card cannot set a limit
+  above its parent's remaining budget, and the parent's limits still apply.
+- At 80%, the controller records a card event and an operator notification.
+  The board shows a warning badge. Unknown prices trigger a warning by
+  default. The project can require a pause instead when a limit applies.
+- The controller completes the existing tools, then checks spending before
+  the next model request. It closes the attempt and persists the spending
+  block in the same board transaction. Raise the limit or select Resume once
+  to make the card eligible. Resume once permits one model request.
+- Chat refuses an already over-limit turn before the first request or user
+  transcript entry. The error gives the limit, the recorded spend, and the
+  operator action.
+- Cost appears beside the board, card, Chat and Sessions context meters.
+  When some calls are unpriced, the display gives a known lower bound and
+  the number of unpriced calls.
+
+Verification (lane/limits)
+- RED: cargo test -p harness --test m84_spend_limits -- --nocapture.
+  Failed on PUT /api/cards/:id/spending: HTTP 404 (expected 200).
+  The later delegated-edit test also went RED (missing
+  unsaved_child_edits after reopening the controller).
+- Focused Cargo tests, through build-gate.sh quiet:
+  cargo test -p harness --test m84_spend_limits --test m2_4_budget \
+    --test m82_delegate --test m60_stats --test m73_subagents \
+    --test m69_failover --no-fail-fast
+  Passed: M2.4 2, M60 6, M69 8, M73 8, M82 6, M84 9.
+- cargo fmt --all -- --check and git diff --check: passed.
+- cargo test --workspace --no-fail-fast, through build-gate.sh quiet:
+  540 passed, 0 failed, 2 ignored (live forge tests); no SIGABRT.
+  The earlier run before the child edit-loss check passed 539 tests.
+- npm test: 471 passed. npm run build: passed (chunk-size warning).
+- TMPDIR=/arboretum ENTROPY_BIN=/arboretum/entropy-wt-limits-target/debug/entropy-server \
+    SKIP_BUILD=1 GREP='m784 ' SUITES=m784 CONTROLLER_PORT=18184 WEB_PORT=18185 \
+    SCRATCH_DIR=/arboretum/entropy-m84-browser SHOT_DIR=/arboretum/entropy-m84-shots \
+    REPORT=/arboretum/entropy-m84-browser.json bash test/browser/scratch.sh
+  Passed: 8, failed: 0, skipped: 0. Desktop and mobile checks used mocked
+  spending and Chat writes, including the child edit-loss confirmation.
+  No write reached the scratch controller.
+  Screenshots: /arboretum/entropy-m84-shots/m784-{card,project,chat}-{desktop,mobile}.png.
+  Restored generated web/dist files after the checks.
+
+Boundary
+- This limit checks recorded model usage. A request already in flight can
+  exceed the threshold. Provider image and search tools are not metered by
+  this change (t_c8281999).
+- Resume starts a new attempt. M82's detached checkout lasts only for a
+  single attempt, so a paused delegated child cannot carry unpublished
+  edits into the next attempt yet (t_72c9ce6c). The interface confirms the
+  edit loss before it accepts a resume or limit change that can release it.

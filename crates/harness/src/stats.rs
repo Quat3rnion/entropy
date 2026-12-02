@@ -123,6 +123,29 @@ fn price_record<'a>(
             .saturating_add(s.cache_read_tokens)
             .saturating_add(s.cache_write_tokens),
     );
+    // A provider can fail, or omit usage on a successful response. A known
+    // tariff does not make an unmeasured request free.
+    if s.cost.is_none() && row.usage.id.starts_with("request-") {
+        let no_tokens = s.input_tokens == 0
+            && s.output_tokens == 0
+            && s.cache_read_tokens == 0
+            && s.cache_write_tokens == 0;
+        if row.details.errors > 0
+            || (no_tokens
+                && [
+                    Some(rates.input),
+                    Some(rates.output),
+                    rates.cache_read,
+                    rates.cache_write,
+                    rates.reasoning,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|r| r != 0.0))
+        {
+            return (Cost::default(), "unknown", None);
+        }
+    }
     let charge = |tokens: u64, price: f64| (tokens as f64 / 1_000_000.0) * price;
     let read_rate = rates.cache_read.unwrap_or(rates.input);
     let write_rate = rates.cache_write.unwrap_or(rates.input);
@@ -161,6 +184,60 @@ fn price_record<'a>(
         &price.source,
         savings,
     )
+}
+
+fn priced_input(
+    row: &StatsRecord,
+    provider: Option<&crate::provider_config::ProviderConfig>,
+) -> u64 {
+    let u = &row.usage;
+    // Before M60 chat-* attempts stored OpenAI's gross prompt count.
+    if u.attempt_id.starts_with("chat-")
+        && provider.is_some_and(|p| p.protocol == crate::provider_config::ProviderProtocol::OpenAI)
+    {
+        u.sample
+            .input_tokens
+            .saturating_sub(u.sample.cache_read_tokens)
+    } else {
+        u.sample.input_tokens
+    }
+}
+
+pub(crate) fn spending_cost(
+    row: &StatsRecord,
+    price: &pricing::Match,
+    provider: Option<&crate::provider_config::ProviderConfig>,
+) -> Option<f64> {
+    let s = &row.usage.sample;
+    if !row.usage.id.starts_with("request-")
+        && s.cost.is_none()
+        && s.input_tokens == 0
+        && s.output_tokens == 0
+        && s.cache_read_tokens == 0
+        && s.cache_write_tokens == 0
+    {
+        let rates = price.price.as_ref()?.rates(0);
+        if [
+            Some(rates.input),
+            Some(rates.output),
+            rates.cache_read,
+            rates.cache_write,
+            rates.reasoning,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|r| r != 0.0)
+        {
+            return None;
+        }
+        // A failed or unfinished request has no measured cost even if the
+        // normal token tariff is zero.
+        return (row.details.errors == 0).then_some(0.0);
+    }
+    price_record(row, priced_input(row, provider), price)
+        .0
+        .total
+        .filter(|cost| cost.is_finite() && *cost >= 0.0)
 }
 
 #[derive(Default)]
@@ -329,6 +406,7 @@ pub(crate) fn report(
         kind.as_deref(),
         from,
         to,
+        true,
     )?;
     let from = from.unwrap_or_else(|| rows.iter().map(|r| r.usage.recorded_at).min().unwrap_or(to));
     let bucket = requested_bucket.unwrap_or_else(|| {
@@ -395,20 +473,10 @@ fn aggregate(
                 model_id,
             )
         });
-        // Before M60 the direct chat writer used chat-* attempt IDs and
-        // stored OpenAI's gross prompt count. Preserve that legacy export
-        // while separating its cache reads for pricing and token totals.
-        let input_tokens = if u.attempt_id.starts_with("chat-")
-            && provider_id
-                .and_then(|id| provider_names.get(id))
-                .is_some_and(|p| p.protocol == crate::provider_config::ProviderProtocol::OpenAI)
-        {
-            u.sample
-                .input_tokens
-                .saturating_sub(u.sample.cache_read_tokens)
-        } else {
-            u.sample.input_tokens
-        };
+        let input_tokens = priced_input(
+            row,
+            provider_id.and_then(|id| provider_names.get(id).copied()),
+        );
         let (cost, source, savings) = price_record(row, input_tokens, matched);
         let t = range.bucket.floor(u.recorded_at);
         priced_rows.push((model, t, row, input_tokens, cost));

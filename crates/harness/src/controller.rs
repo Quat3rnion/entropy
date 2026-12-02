@@ -86,6 +86,7 @@ pub struct Controller {
     pub traces: Arc<TraceStore>,
     pub usage: Arc<UsageLedger>,
     pub pricing: Arc<crate::pricing::Pricing>,
+    pub(crate) spend_gate: std::sync::Mutex<()>,
     pub messaging: Arc<Messaging>,
     pub effects: Arc<EffectLedger>,
     pub lifecycle: Arc<Lifecycle>,
@@ -147,6 +148,7 @@ impl Controller {
             traces: Arc::new(TraceStore::open(&dir.join("traces.db")).map_err(|e| e.to_string())?),
             usage: Arc::new(UsageLedger::open(&dir.join("usage.db")).map_err(|e| e.to_string())?),
             pricing: crate::pricing::Pricing::open(dir)?,
+            spend_gate: Default::default(),
             messaging: Arc::new(Messaging::open_with_transfers(dir)?),
             effects: Arc::new(
                 EffectLedger::open(&dir.join("effects.db")).map_err(|e| e.to_string())?,
@@ -1292,6 +1294,7 @@ impl Controller {
     /// Dispatch eligible cards and record one intent per new attempt.
     pub fn tick(&self, project_id: &str) -> Result<TickReport, String> {
         let reconciled = self.reconcile_before_dispatch(|_| ("unchanged".to_string(), false))?;
+        crate::spending::refresh_pauses(self, project_id)?;
         let decisions = self
             .dispatcher
             .plan(project_id)
@@ -2506,6 +2509,12 @@ impl Controller {
                 }
             }
             return Ok(response);
+        }
+        if !is_command {
+            // Refuse before writing a user turn or emitting session_started.
+            // Admission is checked again at each actual provider request.
+            crate::spending::permit(self, project_id, None, session_id, chrono::Utc::now())
+                .map_err(|err| err.to_string())?;
         }
         let _session_lease = session_id
             .map(|id| self.checkpoints.session_lease(id))

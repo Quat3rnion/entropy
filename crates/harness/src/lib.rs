@@ -80,6 +80,8 @@ pub mod server;
 pub mod sessions;
 pub mod skills;
 pub mod slash_commands;
+#[doc(hidden)]
+pub mod spending;
 mod stats;
 pub mod store;
 #[doc(hidden)]

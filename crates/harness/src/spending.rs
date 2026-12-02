@@ -1,0 +1,565 @@
+//! Spending control over the same recorded usage and tariffs as Stats.
+
+use crate::agent::{AgentError, InferenceMeasurements};
+use crate::controller::Controller;
+use crate::notifications::NotificationKind;
+use crate::provider_config::ProviderConfig;
+use crate::usage::{ToolCount, UsageDetails, UsageRecord, UsageSample};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProjectLimit {
+    pub limit_usd: Option<f64>,
+    pub daily_limit_usd: Option<f64>,
+    #[serde(default)]
+    pub block_unpriced: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CardLimit {
+    pub limit_usd: Option<f64>,
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+struct Spend {
+    known_usd: f64,
+    priced_calls: u64,
+    unpriced_calls: u64,
+}
+
+impl Spend {
+    fn add(&mut self, cost: Option<f64>, requests: u64) {
+        if let Some(cost) = cost {
+            self.known_usd = (self.known_usd + cost).min(f64::MAX);
+            self.priced_calls += requests;
+        } else {
+            self.unpriced_calls += requests;
+        }
+    }
+}
+
+struct Snapshot {
+    limits: ProjectLimit,
+    total: Spend,
+    daily: Spend,
+    cards: BTreeMap<String, Spend>,
+    parents: BTreeMap<String, String>,
+    now: DateTime<Utc>,
+}
+
+pub(crate) struct SpendingBlock {
+    pub reason: String,
+    pub unsaved_child_edits: bool,
+}
+
+fn chain<'a>(
+    parents: &'a BTreeMap<String, String>,
+    start: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    let mut seen = BTreeSet::new();
+    std::iter::successors(Some(start), |id| parents.get(*id).map(String::as_str))
+        .take_while(move |id| seen.insert(*id))
+}
+
+impl Snapshot {
+    fn read(c: &Controller, project: &str, now: DateTime<Utc>) -> Result<Self, String> {
+        let limits = c.board.project_spending(project).map_err(error)?;
+        let parents = c.board.spending_parents(project).map_err(error)?;
+        let mut snapshot = Self {
+            limits,
+            total: Spend::default(),
+            daily: Spend::default(),
+            cards: BTreeMap::new(),
+            parents,
+            now,
+        };
+        for (row, cost) in priced_rows(c, project, now)? {
+            let requests = row.details.requests;
+            snapshot.total.add(cost, requests);
+            if row.usage.recorded_at.date_naive() == now.date_naive() {
+                snapshot.daily.add(cost, requests);
+            }
+            if let Some(id) = &row.details.card_id {
+                for id in chain(&snapshot.parents, id) {
+                    snapshot
+                        .cards
+                        .entry(id.to_string())
+                        .or_default()
+                        .add(cost, requests);
+                }
+            }
+        }
+        Ok(snapshot)
+    }
+
+    fn card(&self, id: &str) -> Spend {
+        self.cards.get(id).copied().unwrap_or_default()
+    }
+
+    fn checks(
+        &self,
+        c: &Controller,
+        card: Option<&str>,
+        include_card: bool,
+    ) -> Result<Vec<Check>, String> {
+        let mut checks = Vec::new();
+        if let Some(card) = card {
+            for id in chain(&self.parents, card).skip(usize::from(!include_card)) {
+                if let Some(limit) = c.board.card_spending(id).map_err(error)?.limit_usd {
+                    checks.push(Check {
+                        key: format!("card:{id}:{limit}"),
+                        label: if id == card {
+                            "Card limit"
+                        } else {
+                            "Parent card limit"
+                        },
+                        limit,
+                        spend: self.card(id),
+                    });
+                }
+            }
+        }
+        if let Some(limit) = self.limits.limit_usd {
+            checks.push(Check {
+                key: format!("project:{limit}"),
+                label: "Project limit",
+                limit,
+                spend: self.total,
+            });
+        }
+        if let Some(limit) = self.limits.daily_limit_usd {
+            checks.push(Check {
+                key: format!("daily:{}:{limit}", self.now.date_naive()),
+                label: "Daily project limit",
+                limit,
+                spend: self.daily,
+            });
+        }
+        Ok(checks)
+    }
+
+    fn reason(&self, checks: &[Check]) -> Option<String> {
+        checks.iter().find_map(|check| {
+            let spend = check.spend;
+            let recorded = if spend.unpriced_calls == 0 { format!("${:.8}", spend.known_usd) }
+                else { format!("at least ${:.8}, {} unpriced calls", spend.known_usd, spend.unpriced_calls) };
+            if check.reached(1.0) || (self.limits.block_unpriced && spend.unpriced_calls > 0) {
+                Some(format!("{} (${:.8} USD): recorded spend is {}. An operator can raise the limit or change the unpriced usage policy.",
+                    check.label, check.limit, recorded))
+            } else {
+                None
+            }
+        })
+    }
+}
+
+fn priced_rows(
+    c: &Controller,
+    project: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<(crate::usage::StatsRecord, Option<f64>)>, String> {
+    let overrides = c.pricing.overrides()?;
+    let providers: BTreeMap<_, _> = c
+        .providers
+        .list()
+        .map_err(error)?
+        .into_iter()
+        .map(|p| (p.id.clone(), p))
+        .collect();
+    let rows = c
+        .usage
+        .stats_records(Some(project), None, None, None, None, now, false)?;
+    let mut prices = BTreeMap::new();
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let provider_id = row.details.provider_id.clone().unwrap_or_default();
+        let model_id = row
+            .details
+            .model_id
+            .clone()
+            .unwrap_or_else(|| row.usage.model.clone());
+        let provider = providers.get(&provider_id);
+        let price = prices
+            .entry((provider_id.clone(), model_id.clone()))
+            .or_insert_with(|| {
+                c.pricing
+                    .lookup(&overrides, &provider_id, provider, &model_id)
+            });
+        let cost = crate::stats::spending_cost(&row, price, provider);
+        out.push((row, cost));
+    }
+    Ok(out)
+}
+
+pub(crate) fn session_view(c: &Controller, project: &str, session: &str) -> Result<Value, String> {
+    let rows = priced_rows(c, project, Utc::now())?;
+    let parents = rows
+        .iter()
+        .filter_map(|(r, _)| {
+            r.details
+                .parent_session_id
+                .as_ref()
+                .map(|p| (r.usage.session_id.clone(), p.clone()))
+        })
+        .collect();
+    let mut spend = Spend::default();
+    for (row, cost) in rows {
+        if chain(&parents, &row.usage.session_id).any(|id| id == session) {
+            spend.add(cost, row.details.requests);
+        }
+    }
+    Ok(json!({"spend":spend}))
+}
+
+struct Check {
+    key: String,
+    label: &'static str,
+    limit: f64,
+    spend: Spend,
+}
+
+impl Check {
+    fn reached(&self, fraction: f64) -> bool {
+        let threshold = self.limit * fraction;
+        // The pricing catalog uses f64 rates. Allow for round-off at the
+        // exact boundary (e.g. three $0.01 requests against a $0.03 limit).
+        self.spend.known_usd >= threshold
+            || (self.spend.known_usd > 0.0
+                && threshold - self.spend.known_usd <= threshold * 8.0 * f64::EPSILON)
+    }
+}
+
+fn error(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+fn valid(amount: Option<f64>) -> Result<(), String> {
+    if amount.is_some_and(|v| !v.is_finite() || v < 0.0) {
+        Err("Enter a finite, nonnegative USD amount or leave the limit unset.".into())
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn project_view(c: &Controller, id: &str) -> Result<Value, String> {
+    let s = Snapshot::read(c, id, Utc::now())?;
+    let paused_children_with_edits = c
+        .board
+        .project_spending_blocks(id)
+        .map_err(error)?
+        .values()
+        .filter(|block| block.unsaved_child_edits)
+        .count();
+    Ok(
+        json!({"limits":s.limits, "spend":s.total, "daily_spend":s.daily,
+        "day_utc":s.now.date_naive(), "paused_children_with_edits":paused_children_with_edits}),
+    )
+}
+
+pub(crate) fn save_project(
+    c: &Controller,
+    id: &str,
+    limits: &ProjectLimit,
+) -> Result<Value, String> {
+    valid(limits.limit_usd)?;
+    valid(limits.daily_limit_usd)?;
+    let _guard = c.spend_gate.lock().map_err(error)?;
+    c.board.save_project_spending(id, limits).map_err(error)?;
+    refresh_pauses(c, id)?;
+    project_view(c, id)
+}
+
+fn card_summary(
+    c: &Controller,
+    s: &Snapshot,
+    id: &str,
+    paused: Option<&SpendingBlock>,
+) -> Result<Value, String> {
+    let checks = s.checks(c, Some(id), true)?;
+    let warning = checks
+        .iter()
+        .any(|check| check.reached(0.8) || check.spend.unpriced_calls > 0);
+    Ok(
+        json!({"spend":s.card(id), "warning":warning, "paused":paused.map(|b| &b.reason),
+        "unsaved_child_edits":paused.is_some_and(|b| b.unsaved_child_edits)}),
+    )
+}
+
+pub(crate) fn board_view(c: &Controller, project: &str) -> Result<Value, String> {
+    let s = Snapshot::read(c, project, Utc::now())?;
+    let blocks = c.board.project_spending_blocks(project).map_err(error)?;
+    let mut out = BTreeMap::new();
+    for card in c.board.cards(project).map_err(error)? {
+        let item = card_summary(c, &s, &card.id, blocks.get(&card.id))?;
+        out.insert(card.id, item);
+    }
+    Ok(json!(out))
+}
+
+fn remaining(c: &Controller, s: &Snapshot, id: &str) -> Result<Option<f64>, String> {
+    if !s.parents.contains_key(id) {
+        return Ok(None);
+    }
+    Ok(s.checks(c, Some(id), false)?
+        .iter()
+        .map(|check| (check.limit - check.spend.known_usd).max(0.0))
+        .reduce(f64::min))
+}
+
+pub(crate) fn card_view(c: &Controller, card: &crate::board::Card) -> Result<Value, String> {
+    let s = Snapshot::read(c, &card.project_id, Utc::now())?;
+    let blocks = c
+        .board
+        .project_spending_blocks(&card.project_id)
+        .map_err(error)?;
+    let mut row = card_summary(c, &s, &card.id, blocks.get(&card.id))?;
+    row["limits"] = json!(c.board.card_spending(&card.id).map_err(error)?);
+    row["parent_remaining_usd"] = json!(remaining(c, &s, &card.id)?);
+    row["paused_children_with_edits"] = json!(blocks
+        .iter()
+        .filter(|(id, block)| block.unsaved_child_edits
+            && chain(&s.parents, id)
+                .skip(1)
+                .any(|parent| parent == card.id))
+        .count());
+    Ok(row)
+}
+
+pub(crate) fn save_card(
+    c: &Controller,
+    card: &crate::board::Card,
+    limits: &CardLimit,
+) -> Result<Value, String> {
+    valid(limits.limit_usd)?;
+    let _guard = c.spend_gate.lock().map_err(error)?;
+    let s = Snapshot::read(c, &card.project_id, Utc::now())?;
+    if limits
+        .limit_usd
+        .zip(remaining(c, &s, &card.id)?)
+        .is_some_and(|(limit, cap)| limit > cap)
+    {
+        return Err(
+            "A delegated card's limit cannot exceed its parent's remaining spending budget.".into(),
+        );
+    }
+    c.board
+        .save_card_spending(&card.id, limits)
+        .map_err(error)?;
+    refresh_pauses(c, &card.project_id)?;
+    card_view(c, card)
+}
+
+pub(crate) fn refresh_pauses(c: &Controller, project: &str) -> Result<(), String> {
+    let blocks = c.board.project_spending_blocks(project).map_err(error)?;
+    if !blocks.is_empty() {
+        let s = Snapshot::read(c, project, Utc::now())?;
+        for card in blocks.keys() {
+            if s.reason(&s.checks(c, Some(card), true)?).is_none() {
+                c.board.resume_spending(card, false).map_err(error)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn configured(c: &Controller, project: &str, card: Option<&str>) -> Result<bool, String> {
+    let limits = c.board.project_spending(project).map_err(error)?;
+    if limits.limit_usd.is_some() || limits.daily_limit_usd.is_some() {
+        return Ok(true);
+    }
+    if let Some(card) = card {
+        let parents = c.board.spending_parents(project).map_err(error)?;
+        for id in chain(&parents, card) {
+            if c.board
+                .card_spending(id)
+                .map_err(error)?
+                .limit_usd
+                .is_some()
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn assess(
+    c: &Controller,
+    project: &str,
+    card: Option<&str>,
+    session: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Option<String>, String> {
+    if !configured(c, project, card)? {
+        return Ok(None);
+    }
+    let s = Snapshot::read(c, project, now)?;
+    let checks = s.checks(c, card, true)?;
+    for check in &checks {
+        let details = [
+            (
+                check.reached(0.8),
+                "80",
+                format!(
+                    "{}: recorded spend reached 80% (${:.2} USD limit).",
+                    check.label, check.limit
+                ),
+            ),
+            (
+                check.spend.unpriced_calls > 0,
+                "unpriced",
+                format!("{}: recorded spend includes unpriced calls.", check.label),
+            ),
+        ];
+        for (warn, suffix, detail) in details {
+            if warn
+                && c.board
+                    .spending_warning(project, card, &format!("{}:{suffix}", check.key), &detail)
+                    .map_err(error)?
+            {
+                c.notifications.append(
+                    NotificationKind::Warning,
+                    "Spending limit warning",
+                    &detail,
+                    card,
+                    session,
+                )?;
+            }
+        }
+    }
+    Ok(s.reason(&checks))
+}
+
+pub(crate) fn permit(
+    c: &Controller,
+    project: &str,
+    card: Option<&str>,
+    session: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<(), AgentError> {
+    if let Some(reason) = assess(c, project, card, session, now).map_err(AgentError::Tool)? {
+        if let Some(card) = card {
+            if c.board
+                .take_spending_grant(card)
+                .map_err(error)
+                .map_err(AgentError::Tool)?
+            {
+                return Ok(());
+            }
+        }
+        return Err(AgentError::SpendingPaused(reason));
+    }
+    // A grant applies to the next request only, even if a reset or price
+    // change made that request eligible in the meantime.
+    if let Some(card) = card {
+        c.board
+            .take_spending_grant(card)
+            .map_err(error)
+            .map_err(AgentError::Tool)?;
+    }
+    Ok(())
+}
+
+/// Per-run usage identity. Its request rows exist before the HTTP effect,
+/// are completed before its reply is used, and are not written again at end.
+#[doc(hidden)]
+pub struct RunSpend<'a> {
+    pub(crate) controller: &'a Controller,
+    pub(crate) project: &'a str,
+    pub(crate) card: Option<&'a str>,
+    pub(crate) session: &'a str,
+    pub(crate) attempt: &'a str,
+    pub(crate) agent: &'a str,
+    pub(crate) call_budget: Option<(&'a crate::budget::BudgetLedger, &'a str)>,
+    pub(crate) details: UsageDetails,
+}
+
+impl RunSpend<'_> {
+    pub(crate) fn admit(&self) -> Result<(), AgentError> {
+        if let Some((ledger, card)) = self.call_budget {
+            ledger.allow_model_call(card).map_err(AgentError::Tool)?;
+        }
+        permit(
+            self.controller,
+            self.project,
+            self.card,
+            Some(self.session),
+            Utc::now(),
+        )?;
+        if let Some((ledger, card)) = self.call_budget {
+            ledger.charge_model_call(card).map_err(AgentError::Tool)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn begin(&self, provider: &ProviderConfig) -> Result<String, AgentError> {
+        let c = self.controller;
+        let _guard = c
+            .spend_gate
+            .lock()
+            .map_err(error)
+            .map_err(AgentError::Tool)?;
+        self.admit()?;
+        let now = Utc::now();
+        let id = format!("request-{}", uuid::Uuid::new_v4());
+        c.usage
+            .record_with_details(
+                &UsageRecord {
+                    id: id.clone(),
+                    session_id: self.session.into(),
+                    attempt_id: self.attempt.into(),
+                    agent: self.agent.into(),
+                    model: format!("{}:{}", provider.name, provider.model),
+                    sample: UsageSample::default(),
+                    recorded_at: now,
+                },
+                &UsageDetails {
+                    provider_id: Some(provider.id.clone()),
+                    model_id: Some(provider.model.clone()),
+                    requests: 1,
+                    errors: 1,
+                    ..self.details.clone()
+                },
+            )
+            .map_err(AgentError::Tool)?;
+        Ok(id)
+    }
+
+    pub(crate) fn finish(
+        &self,
+        id: &str,
+        sample: &UsageSample,
+        metrics: InferenceMeasurements,
+    ) -> Result<(), AgentError> {
+        self.controller
+            .usage
+            .finish_request(id, sample, metrics)
+            .map_err(AgentError::Tool)?;
+        // Warn even if this was the run's last response. Pausing is a
+        // separate decision made only when the next request is due.
+        assess(
+            self.controller,
+            self.project,
+            self.card,
+            Some(self.session),
+            Utc::now(),
+        )
+        .map_err(AgentError::Tool)?;
+        Ok(())
+    }
+
+    pub(crate) fn finish_tools(
+        &self,
+        session: &str,
+        rows: impl Iterator<Item = (String, String, BTreeMap<String, ToolCount>)>,
+    ) -> Result<(), String> {
+        self.controller
+            .usage
+            .finish_request_tools(self.attempt, session, rows)
+    }
+}

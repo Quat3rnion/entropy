@@ -6,6 +6,7 @@
   import {ui, need, submit, togglePin, toggleArchive, refreshAgents, cards, projectLabel} from '../lib/store.svelte.js';
   import UsageRing from './UsageRing.svelte';
   import ContextMeter from './ContextMeter.svelte';
+  import {meterSpendingPath} from '../lib/spending.js';
   import UsageTiles from './UsageTiles.svelte';
   import Combo from './Combo.svelte';
   import Markdown from './Markdown.svelte';
@@ -412,7 +413,7 @@
               {#if usage}
                 <UsageTiles summary={usage} label="Usage of this session" />
                 <dl class="kv">
-                  <dt>Context</dt><dd data-session-context>{#if sctxErr}<span class="bad-t" role="alert">Could not be read: {sctxErr}</span>{:else if sctx === undefined}<span class="faint">loading...</span>{:else}<ContextMeter snap={sctx} empty="text" name="Session context" />{/if}</dd>
+                  <dt>Context</dt><dd data-session-context>{#if sctxErr}<span class="bad-t" role="alert">Could not be read: {sctxErr}</span>{:else if sctx === undefined}<span class="faint">loading...</span>{:else}<span class="cluster"><ContextMeter snap={sctx} empty="text" name="Session context" spendingPath={meterSpendingPath(sel?.project, sel?.id)} /></span>{/if}</dd>
                   <dt>Records</dt><dd>{num(usage.records)}</dd>
                   <dt>Cache read share</dt><dd>{pct(stats.cacheShare)} <span class="faint">cache read / (input + cache read + cache write)</span></dd>
                 </dl>

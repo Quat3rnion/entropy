@@ -12,6 +12,7 @@
   import ChatRouteSwitch from './ChatRouteSwitch.svelte';
   import ChatPop from './ChatPop.svelte';
   import ContextMeter from './ContextMeter.svelte';
+  import {meterSpendingPath} from '../lib/spending.js';
   import InfoNote from './InfoNote.svelte';
   import ToolCallRow from './ToolCallRow.svelte';
   import AnswerText from './AnswerText.svelte';
@@ -393,7 +394,7 @@
 {/snippet}
 {#snippet meter()}
   {#if ctxErr}<span class="cm cm-err xs" data-context-error title={ctxErr}><span class="truncate">Context: {ctxErr}</span></span>
-  {:else}<ContextMeter snap={ctx} name="Chat context" />{/if}
+  {:else}<ContextMeter snap={ctx} name="Chat context" spendingPath={meterSpendingPath(ui.project, eff)} />{/if}
 {/snippet}
 
 {#if !ui.project}
