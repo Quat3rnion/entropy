@@ -26,6 +26,9 @@ tiny_http.workspace = true
 shlex = "2.0.1"
 toml = "1.2.3"
 httpdate = "1.0.3"
+multer = "4.0.0-rc.1"
+futures-executor = "0.3.34"
+futures-util = { version = "0.3.34", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2.191"

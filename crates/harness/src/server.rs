@@ -11,6 +11,8 @@ use std::path::Path;
 use std::sync::Arc;
 use tiny_http::{Header, Method, Response, StatusCode};
 
+mod transfers;
+
 pub struct Api {
     pub controller: Arc<Controller>,
     require_auth: bool,
@@ -2148,6 +2150,7 @@ impl Api {
                     "offline": settings.offline,
                     "local_only": settings.local_only,
                     "sandbox": settings.sandbox,
+                    "transfers": settings.transfers,
                     "formatters": formatters,
                 }))
             }
@@ -2177,9 +2180,15 @@ impl Api {
                 }
             }
             ("GET", ["api", "agents"]) => {
-                let agents = self.controller.agents.list().unwrap_or_default();
-                let global = self.controller.agents.global().ok();
-                ok(json!({"agents": agents, "global": global}))
+                let catalog = &self.controller.agents;
+                let agents = match query_param_text(path, "project") {
+                    Some(project) => catalog.list_for_project(&project),
+                    None => catalog.list(),
+                };
+                match agents {
+                    Ok(agents) => ok(json!({"agents": agents, "global": catalog.global().ok()})),
+                    Err(err) => bad(&err),
+                }
             }
             ("POST", ["api", "agents"]) => {
                 let definition: crate::agents::AgentDefinition = match serde_json::from_str(body) {
@@ -2398,6 +2407,13 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            ("GET", ["api", "transfers", "stats"]) => {
+                match self.controller.messaging.transfer_stats() {
+                    Ok(stats) => ok(json!(stats)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "messages"]) => self.list_messages(path),
             ("GET", ["api", "runs"]) => match self.controller.lifecycle.list() {
                 Ok(runs) => ok(json!(runs)),
                 Err(err) => bad(&err.to_string()),
@@ -2921,6 +2937,9 @@ impl Api {
         if let Some(answer) = self.handle_auth(method, route, body, token) {
             return answer;
         }
+        if method == "POST" && route == "/api/messages" {
+            return self.send_json_message(body, token);
+        }
         self.handle_inner(method, path, body)
     }
 
@@ -3253,6 +3272,9 @@ impl Api {
             if let Err(err) = controller.checkpoints.prune(chrono::Utc::now()) {
                 eprintln!("checkpoint sweep failed: {err}");
             }
+            if let Err(err) = controller.messaging.prune_transfers(chrono::Utc::now()) {
+                eprintln!("transfer sweep failed: {err}");
+            }
             std::thread::sleep(std::time::Duration::from_secs(60));
         });
         for request in server.incoming_requests() {
@@ -3265,8 +3287,6 @@ impl Api {
     fn respond(&self, mut request: tiny_http::Request) {
         let method = format!("{:?}", request.method()).to_uppercase();
         let path = request.url().to_string();
-        let mut body = String::new();
-        let _ = request.as_reader().read_to_string(&mut body);
         let token = request
             .headers()
             .iter()
@@ -3307,6 +3327,22 @@ impl Api {
                 })
             });
         let route = path.split('?').next().unwrap_or(&path).to_string();
+        if method == "POST" && route == "/api/messages" {
+            self.respond_to_message(request, token.as_deref());
+            return;
+        }
+        if method == "GET" {
+            if let Some(id) = route
+                .strip_prefix("/api/transfers/")
+                .and_then(|suffix| suffix.strip_suffix("/content"))
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+            {
+                self.respond_with_transfer(request, &route, id, token.as_deref());
+                return;
+            }
+        }
+        let mut body = String::new();
+        let _ = request.as_reader().read_to_string(&mut body);
         if method == "POST" && route == "/api/chat/stream" {
             // Authorize exactly like any other route before streaming.
             if let Err((status, text)) = self.authorize("POST", &route, token.as_deref()) {
@@ -3509,7 +3545,7 @@ fn apply_project_settings(
         let Value::Object(mut current) = json!(settings) else {
             unreachable!("project settings serialize to an object");
         };
-        for key in ["sandbox", "workstation"] {
+        for key in ["sandbox", "workstation", "transfers"] {
             if let (Some(Value::Object(fields)), Some(Value::Object(existing))) =
                 (payload.get_mut(key), current.get_mut(key))
             {

@@ -1295,10 +1295,115 @@ impl Builtin {
                         }
                     }
                 }
+                let card = run
+                    .and_then(|run| run.interaction.card_id)
+                    .or_else(|| run.is_none().then_some(ctx.card_id.as_str()));
+                let session = run.and_then(|run| run.interaction.session_id).or_else(|| {
+                    ctx.services
+                        .attachment_scope
+                        .as_ref()
+                        .map(|(_, id)| id.as_str())
+                        .filter(|id| !id.starts_with("chat:"))
+                });
                 let identity = messaging
                     .worker(project, &ctx.owner)
-                    .map_err(ToolError::Workspace)?;
-                let result = identity.call(tool).map_err(ToolError::Workspace)?;
+                    .map_err(ToolError::Workspace)?
+                    .scoped(card, session);
+                let result = match tool {
+                    MessagingTool::Send {
+                        recipient,
+                        mut recipients,
+                        body,
+                        files,
+                    } => {
+                        recipients.extend(recipient);
+                        let controller = run.map(|run| run.interaction.controller);
+                        for recipient in &recipients {
+                            let registered = identity
+                                .registered(recipient)
+                                .map_err(ToolError::Workspace)?;
+                            let known = registered
+                                || recipient == "operator"
+                                || if let Some(controller) = controller {
+                                    let registry = &controller.agents;
+                                    registry
+                                        .resolve(recipient, project)
+                                        .map_err(ToolError::Workspace)?
+                                        .is_some()
+                                        || registry.global().map_err(ToolError::Workspace)?.name
+                                            == *recipient
+                                } else {
+                                    false
+                                };
+                            if !known || *recipient == ctx.owner {
+                                return Err(ToolError::BadArguments(
+                                    "send requires another agent in the caller's project or the operator".into(),
+                                ));
+                            }
+                        }
+                        let mut upload = messaging
+                            .upload(&sandbox.settings.transfers)
+                            .map_err(ToolError::Workspace)?;
+                        if !files.is_empty() {
+                            #[cfg(target_os = "linux")]
+                            {
+                                // Ad hoc chats without a checkout share a scratch
+                                // directory. Do not treat it as a transfer source.
+                                let is_chat =
+                                    card.is_none() || ctx.services.attachment_scope.is_some();
+                                let has_checkout = !is_chat
+                                    || ctx
+                                        .board
+                                        .as_ref()
+                                        .map(|board| board.project(project))
+                                        .transpose()
+                                        .map_err(|err| ToolError::Workspace(err.to_string()))?
+                                        .is_some_and(|project| project.directory.is_some());
+                                let worktree = has_checkout.then_some(ctx.root.as_path());
+                                if let Some(worktree) = worktree {
+                                    sandbox
+                                        .assert_root(worktree)
+                                        .map_err(ToolError::Workspace)?;
+                                }
+                                let station = messaging_workstation(sandbox, project, &ctx.owner)
+                                    .map_err(ToolError::Workspace)?;
+                                for path in files {
+                                    let (name, file) = station
+                                        .open_transfer_source(worktree, &path)
+                                        .map_err(ToolError::Workspace)?;
+                                    upload.add(&name, file).map_err(ToolError::Workspace)?;
+                                }
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            return Err(ToolError::Workspace(
+                                "transfer workstations require Linux".into(),
+                            ));
+                        }
+                        json!(messaging
+                            .send(
+                                crate::messaging::Address {
+                                    project,
+                                    card,
+                                    session,
+                                    channel: card
+                                },
+                                &ctx.owner,
+                                &recipients.iter().map(String::as_str).collect::<Vec<_>>(),
+                                &body,
+                                &upload,
+                            )
+                            .map_err(ToolError::Workspace)?)
+                    }
+                    MessagingTool::Read { id, limit } => {
+                        read_agent_messages(&identity, sandbox, project, &ctx.owner, id, limit)
+                            .map_err(ToolError::Workspace)?
+                    }
+                    MessagingTool::Unread { limit } => {
+                        read_agent_messages(&identity, sandbox, project, &ctx.owner, None, limit)
+                            .map_err(ToolError::Workspace)?
+                    }
+                    other => identity.call(other).map_err(ToolError::Workspace)?,
+                };
                 Ok(ToolResult {
                     output: result.to_string(),
                     log_handle: None,
@@ -1345,6 +1450,48 @@ impl Builtin {
             ),
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn messaging_workstation(
+    sandbox: &Sandbox,
+    project: &str,
+    agent: &str,
+) -> Result<crate::workstation::Workstation, String> {
+    crate::workstation::Workstation::open(
+        sandbox.state_dir.as_deref().ok_or("no workstation state")?,
+        project,
+        agent,
+        &sandbox.settings.workstation,
+        true,
+    )
+}
+
+fn read_agent_messages(
+    worker: &crate::messaging::Worker<'_>,
+    _sandbox: &Sandbox,
+    _project: &str,
+    _agent: &str,
+    id: Option<i64>,
+    limit: u32,
+) -> Result<Value, String> {
+    let mut out = Vec::new();
+    for item in worker.read_messages(id, limit)? {
+        let mut value = json!(item);
+        if !item.message.files.is_empty() {
+            #[cfg(target_os = "linux")]
+            {
+                let station = messaging_workstation(_sandbox, _project, _agent)?;
+                let paths = worker.deliver(item.message.id, &item.message.files, &station)?;
+                value["delivered_paths"] = json!(paths);
+            }
+            #[cfg(not(target_os = "linux"))]
+            return Err("transfer workstations require Linux".into());
+        }
+        worker.mark_read(item.message.id)?;
+        out.push(value);
+    }
+    Ok(json!(out))
 }
 
 #[cfg(target_os = "linux")]
@@ -2793,8 +2940,8 @@ pub fn schema(name: &str) -> Option<Value> {
         ),
         "session_recover" => ("Report the next recovery action for this card's journal.", json!({}), json!([])),
         "agent_message" => (
-            "Send or read messages in this project as the current worker. Use the project channel or the current card's feature channel. A question can name another worker in this project.",
-            json!({"tool": {"type": "object", "description": "Object with a tool discriminator: join, post, ask, unread, take_wake, or process. An ask uses recipient and body."}}),
+            "Send or read messages in this project as the current worker. Use send to send files to another agent; read delivers files to ~/inbox.",
+            json!({"tool": {"type": "object", "description": "Object with a tool discriminator: send (recipient or recipients, body, files: array of worktree paths or paths starting with ~/), read (optional message id or limit), join, post, ask, unread, take_wake, or process."}}),
             json!(["tool"]),
         ),
         "memory" => (
