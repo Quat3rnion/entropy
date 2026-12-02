@@ -210,9 +210,13 @@ fn pricing_mutations_require_admin_and_failed_refresh_preserves_cache() {
     use harness::auth::Role;
     let state = State::new();
     let mut controller = Controller::open(&state.0, 2).unwrap();
-    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = dead.local_addr().unwrap();
-    drop(dead);
+    let endpoint = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let address = endpoint.server_addr();
+    let unavailable = std::thread::spawn(move || {
+        if let Ok(Some(request)) = endpoint.recv_timeout(std::time::Duration::from_secs(10)) {
+            let _ = request.respond(tiny_http::Response::empty(503));
+        }
+    });
     controller.pricing =
         harness::pricing::Pricing::open_with_url(&state.0, format!("http://{address}")).unwrap();
     let api = Api::new(Arc::new(controller));
@@ -254,6 +258,7 @@ fn pricing_mutations_require_admin_and_failed_refresh_preserves_cache() {
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    unavailable.join().unwrap();
     let status = api.controller.pricing.status();
     assert_eq!(status.models_known, 2);
     assert!(status.fetched_at.is_some());
@@ -272,14 +277,14 @@ fn chat_counts_streamed_reasoning_requests_errors_and_tools() {
     let server = Server::http("127.0.0.1:0").unwrap();
     let base = format!("http://{}", server.server_addr());
     let responder = std::thread::spawn(move || {
-        for n in 0..3 {
+        for n in 0..5 {
             let mut req = server
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap()
                 .unwrap();
             std::io::copy(req.as_reader(), &mut std::io::sink()).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(25));
-            if n == 2 {
+            if n >= 2 {
                 req.respond(
                     Response::from_string("temporary error").with_status_code(StatusCode(503)),
                 )
@@ -344,8 +349,9 @@ fn chat_counts_streamed_reasoning_requests_errors_and_tools() {
     );
     let totals = &stats["totals"];
     assert_eq!(totals["sessions"], 1);
-    assert_eq!(totals["requests"], 3);
-    assert_eq!(totals["errors"], 1);
+    // The unsuccessful turn sends an initial request followed by two retries.
+    assert_eq!(totals["requests"], 5);
+    assert_eq!(totals["errors"], 3);
     assert_eq!(totals["reasoning"], 4);
     assert_eq!(totals["input"], 18);
     assert_eq!(totals["cache_read"], 6);

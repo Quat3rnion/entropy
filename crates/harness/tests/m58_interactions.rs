@@ -331,24 +331,14 @@ fn streaming_http_does_not_block_the_answer_request() {
     let (controller, project, session) = setup_with(&base, |ctl| {
         ctl.with_interaction_wait(Duration::from_secs(10))
     });
-    let server = Arc::new(Api::new(controller));
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let listen = probe.local_addr().unwrap().to_string();
-    drop(probe);
-    let address = format!("http://{listen}");
-    std::thread::spawn(move || server.serve(&listen));
+    let api = Arc::new(Api::new(controller));
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", server.server_addr());
+    std::thread::spawn(move || api.serve_bound(server).unwrap());
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(12))
         .build()
         .unwrap();
-    let start = std::time::Instant::now();
-    while client.get(format!("{address}/api/health")).send().is_err() {
-        assert!(
-            start.elapsed() < Duration::from_secs(3),
-            "server did not start"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
     let response = client
         .post(format!("{address}/api/chat/stream"))
         .body(

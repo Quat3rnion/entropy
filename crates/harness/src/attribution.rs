@@ -72,6 +72,19 @@ impl AttributionLog {
         owner: &str,
         after: &str,
     ) -> Result<Delta, AttributionError> {
+        self.record_from(ws, card_id, path, owner, after, None, None)
+    }
+
+    pub(crate) fn record_from(
+        &mut self,
+        ws: &Workspace,
+        card_id: &str,
+        path: &str,
+        owner: &str,
+        after: &str,
+        expected: Option<&Revision>,
+        worker_base: Option<&Revision>,
+    ) -> Result<Delta, AttributionError> {
         let claim = ws
             .claim_state(path)?
             .ok_or_else(|| ClaimError::NotFound(path.to_string()))?;
@@ -100,7 +113,15 @@ impl AttributionLog {
             }
         }
         let actual = file_revision(&ws.root, path)?;
-        if actual != claim.base_revision {
+        if let Some(expected) = expected.filter(|expected| **expected != actual) {
+            return Err(ClaimError::StaleBase {
+                path: path.to_string(),
+                expected: expected.clone(),
+                actual,
+            }
+            .into());
+        }
+        if actual != claim.base_revision && worker_base != Some(&claim.base_revision) {
             return Err(ClaimError::StaleBase {
                 path: path.to_string(),
                 expected: claim.base_revision,
@@ -117,13 +138,48 @@ impl AttributionLog {
             path: path.to_string(),
             owner: owner.to_string(),
             claim_generation: claim.generation,
-            base_revision: claim.base_revision,
+            base_revision: worker_base.cloned().unwrap_or(claim.base_revision),
             result_revision: crate::types::revision_of(after.as_bytes()),
             after: after.to_string(),
             recorded_at: Utc::now(),
         };
         self.deltas.push(delta.clone());
         Ok(delta)
+    }
+
+    /// Fold the formatter into the delta for the command that produced the
+    /// input. Never amend a different owner, generation, or intervening edit.
+    pub(crate) fn amend(
+        &mut self,
+        ws: &Workspace,
+        expected: &Delta,
+        formatted: &str,
+    ) -> Result<Revision, AttributionError> {
+        let path = &expected.path;
+        let claim = ws
+            .claim_state(path)?
+            .ok_or_else(|| ClaimError::NotFound(path.to_string()))?;
+        let latest = self
+            .deltas
+            .iter_mut()
+            .rev()
+            .find(|delta| &delta.path == path);
+        let actual = file_revision(&ws.root, path)?;
+        let delta = latest.filter(|delta| {
+            **delta == *expected
+                && claim.owner == expected.owner
+                && claim.generation == expected.claim_generation
+                && actual == expected.result_revision
+        });
+        let delta = delta.ok_or_else(|| AttributionError::Ambiguous {
+            path: path.clone(),
+            reason: "file or claim changed while formatting".into(),
+        })?;
+        std::fs::write(ws.root.join(path), formatted)
+            .map_err(|err| ClaimError::Io(format!("write {path}: {err}")))?;
+        delta.after = formatted.into();
+        delta.result_revision = crate::types::revision_of(formatted.as_bytes());
+        Ok(delta.result_revision.clone())
     }
 
     /// All deltas belonging to one card, in observation order.

@@ -55,6 +55,43 @@ impl Workspace {
         owner: &str,
         after: &str,
     ) -> Result<Delta, AttributionError> {
+        self.edit_from(card_id, path, owner, after, None)
+    }
+
+    pub(crate) fn edit_from(
+        &self,
+        card_id: &str,
+        path: &str,
+        owner: &str,
+        after: &str,
+        expected: Option<&Revision>,
+    ) -> Result<Delta, AttributionError> {
+        self.record_edit(card_id, path, owner, after, expected, None)
+    }
+
+    /// Include formatting in the delta for a workspace command that has
+    /// already written its output. Check both snapshots before replacing it.
+    pub(crate) fn record_worker_edit(
+        &self,
+        card_id: &str,
+        path: &str,
+        owner: &str,
+        after: &str,
+        expected: &Revision,
+        worker_base: Option<&Revision>,
+    ) -> Result<Delta, AttributionError> {
+        self.record_edit(card_id, path, owner, after, Some(expected), worker_base)
+    }
+
+    fn record_edit(
+        &self,
+        card_id: &str,
+        path: &str,
+        owner: &str,
+        after: &str,
+        expected: Option<&Revision>,
+        worker_base: Option<&Revision>,
+    ) -> Result<Delta, AttributionError> {
         // First touch wins: an unclaimed path is claimed by the editor, so a
         // controller-run card (or any agent) can edit a file it has never
         // touched without a separate claim step.
@@ -65,11 +102,22 @@ impl Workspace {
             .log
             .lock()
             .map_err(|e| AttributionError::Claim(ClaimError::Io(format!("log lock: {e}"))))?;
-        log.record(self, card_id, path, owner, after)
+        log.record_from(self, card_id, path, owner, after, expected, worker_base)
     }
 
     pub fn deltas_for(&self, card_id: &str) -> Vec<Delta> {
         self.log.lock().expect("log lock").for_card(card_id)
+    }
+
+    pub(crate) fn amend_format(
+        &self,
+        expected: &Delta,
+        formatted: &str,
+    ) -> Result<Revision, AttributionError> {
+        self.log
+            .lock()
+            .map_err(|err| ClaimError::Io(format!("log lock: {err}")))?
+            .amend(self, expected, formatted)
     }
 
     /// Claim an unclaimed whole file. The base revision is read from the file

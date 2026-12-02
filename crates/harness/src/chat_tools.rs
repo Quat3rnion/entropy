@@ -12,17 +12,19 @@
 //! model exactly as it runs on the scripted one.
 
 use crate::agent::{
-    AgentError, InferenceRoute, ModelAdapter, ModelMessage, ModelResponse, ToolCall,
+    AgentError, InferenceRoute, ModelAdapter, ModelMessage, ModelResponse, ModelUsage, ToolCall,
 };
 use crate::chat_model::{
     join_url, read_sse, status_error, streaming_client, Accumulator, ChatEvent, ChatModelError,
 };
-use crate::provider_config::{ProviderConfig, ProviderKind, ProviderProtocol};
+use crate::concurrency::{ConcurrencyGate, OwnedPermit};
+use crate::model_routing::ModelTarget;
+use crate::provider_config::{ProviderConfig, ProviderKind, ProviderProtocol, ProviderStore};
 use crate::usage::UsageSample;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 /// One model turn: answer text, reasoning, and the tools it asked to call.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -112,12 +114,27 @@ fn is_event_stream(response: &reqwest::blocking::Response) -> bool {
 /// Providers can echo rejected request bodies. Do not return an upstream
 /// error body when the request included image bytes.
 fn request_status_error(
-    status: u16,
-    body: &str,
+    response: reqwest::blocking::Response,
     secret: Option<&str>,
     messages: &[ModelMessage],
 ) -> ChatModelError {
-    if messages
+    let status = response.status().as_u16();
+    let retry_after = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value
+                .parse::<u64>()
+                .ok()
+                .map(Duration::from_secs)
+                .or_else(|| {
+                    httpdate::parse_http_date(value)
+                        .ok()
+                        .map(|date| date.duration_since(SystemTime::now()).unwrap_or_default())
+                })
+        });
+    let error = if messages
         .iter()
         .any(|message| matches!(message, ModelMessage::UserImages { .. }))
     {
@@ -125,7 +142,53 @@ fn request_status_error(
             "HTTP {status}: provider rejected a request containing images"
         ))
     } else {
-        status_error(status, body, secret)
+        status_error(status, &response.text().unwrap_or_default(), secret)
+    };
+    match error {
+        ChatModelError::Http(message)
+            if matches!(status, 408 | 409 | 425 | 429 | 500 | 502 | 503 | 504) =>
+        {
+            ChatModelError::Transient {
+                message,
+                retry_after,
+            }
+        }
+        other => other,
+    }
+}
+
+fn transport_error(err: reqwest::Error) -> ChatModelError {
+    let retry = err.is_connect() || err.is_timeout();
+    let message = err.without_url().to_string();
+    if retry {
+        ChatModelError::Transient {
+            message,
+            retry_after: None,
+        }
+    } else {
+        ChatModelError::Http(message)
+    }
+}
+
+fn check_stream(
+    end: Result<bool, ChatModelError>,
+    protocol_end: bool,
+    has_content: bool,
+) -> Result<(), ChatModelError> {
+    if matches!(end, Ok(true)) || (protocol_end && matches!(end, Ok(false))) {
+        return Ok(());
+    }
+    let mut message = "provider stream ended before a completion marker".to_string();
+    if let Err(error) = end {
+        message.push_str(&format!(" ({error})"));
+    }
+    if has_content {
+        Err(ChatModelError::Decode(message))
+    } else {
+        Err(ChatModelError::Transient {
+            message,
+            retry_after: None,
+        })
     }
 }
 
@@ -227,14 +290,9 @@ fn openai(
     if let Some(secret) = secret {
         request = request.bearer_auth(secret);
     }
-    let response = request
-        .json(&body)
-        .send()
-        .map_err(|err| ChatModelError::Http(err.to_string()))?;
-    let status = response.status().as_u16();
-    if !(200..300).contains(&status) {
-        let raw = response.text().unwrap_or_default();
-        return Err(request_status_error(status, &raw, secret, messages));
+    let response = request.json(&body).send().map_err(transport_error)?;
+    if !response.status().is_success() {
+        return Err(request_status_error(response, secret, messages));
     }
     let first = FirstToken::new(started, &response);
     let mut observe = |event| {
@@ -264,7 +322,8 @@ fn openai(
     };
     if first.streaming {
         let mut stream_error = false;
-        read_sse(response, |event, data| {
+        let mut complete = false;
+        let end = read_sse(response, |event, data| {
             let Ok(chunk) = serde_json::from_str::<Value>(data) else {
                 return;
             };
@@ -272,13 +331,20 @@ fn openai(
                 stream_error = true;
                 return;
             }
-            let delta = &chunk["choices"][0]["delta"];
+            let choice = &chunk["choices"][0];
+            complete |= choice["finish_reason"]
+                .as_str()
+                .is_some_and(|reason| !reason.is_empty());
+            let delta = &choice["delta"];
             for key in ["reasoning_content", "reasoning"] {
                 if let Some(text) = delta[key].as_str() {
                     acc.reasoning(text);
                 }
             }
             if let Some(text) = delta["content"].as_str() {
+                if !text.is_empty() {
+                    first.mark();
+                }
                 acc.content(text);
             }
             for (position, call) in delta["tool_calls"]
@@ -301,16 +367,15 @@ fn openai(
                 }
             }
             usage(&chunk["usage"], &mut sample);
-        })?;
+        });
         if stream_error {
             return Err(ChatModelError::Http(
                 "provider returned an error in the stream".into(),
             ));
         }
+        check_stream(end, complete, first.elapsed.get().is_some())?;
     } else {
-        let raw = response
-            .text()
-            .map_err(|err| ChatModelError::Decode(err.to_string()))?;
+        let raw = response.text().map_err(transport_error)?;
         let parsed: Value =
             serde_json::from_str(&raw).map_err(|err| ChatModelError::Decode(err.to_string()))?;
         let message = &parsed["choices"][0]["message"];
@@ -445,14 +510,9 @@ fn anthropic(
     if let Some(secret) = secret {
         request = request.header("x-api-key", secret);
     }
-    let response = request
-        .json(&body)
-        .send()
-        .map_err(|err| ChatModelError::Http(err.to_string()))?;
-    let status = response.status().as_u16();
-    if !(200..300).contains(&status) {
-        let raw = response.text().unwrap_or_default();
-        return Err(request_status_error(status, &raw, secret, messages));
+    let response = request.json(&body).send().map_err(transport_error)?;
+    if !response.status().is_success() {
+        return Err(request_status_error(response, secret, messages));
     }
     let first = FirstToken::new(started, &response);
     let mut observe = |event| {
@@ -465,7 +525,8 @@ fn anthropic(
     let mut calls: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
     if first.streaming {
         let mut stream_error = false;
-        read_sse(response, |name, data| {
+        let mut complete = false;
+        let end = read_sse(response, |name, data| {
             let Ok(event) = serde_json::from_str::<Value>(data) else {
                 return;
             };
@@ -475,6 +536,7 @@ fn anthropic(
                 return;
             }
             match event["type"].as_str() {
+                Some("message_stop") => complete = true,
                 Some("message_start") => {
                     let usage = &event["message"]["usage"];
                     sample.input_tokens = usage["input_tokens"].as_u64().unwrap_or(0);
@@ -498,8 +560,11 @@ fn anthropic(
                         );
                     } else if block["type"] == "thinking" {
                         acc.reasoning(block["thinking"].as_str().unwrap_or(""));
-                    } else if block["type"] == "text" {
-                        acc.content(block["text"].as_str().unwrap_or(""));
+                    } else if let Some(text) =
+                        block["text"].as_str().filter(|text| !text.is_empty())
+                    {
+                        first.mark();
+                        acc.content(text);
                     }
                 }
                 Some("content_block_delta") => {
@@ -508,7 +573,14 @@ fn anthropic(
                         Some("thinking_delta") => {
                             acc.reasoning(delta["thinking"].as_str().unwrap_or(""))
                         }
-                        Some("text_delta") => acc.content(delta["text"].as_str().unwrap_or("")),
+                        Some("text_delta") => {
+                            if let Some(text) =
+                                delta["text"].as_str().filter(|text| !text.is_empty())
+                            {
+                                first.mark();
+                                acc.content(text);
+                            }
+                        }
                         Some("input_json_delta") => {
                             if let Some(entry) = calls.get_mut(&index) {
                                 entry
@@ -529,16 +601,15 @@ fn anthropic(
                 }
                 _ => {}
             }
-        })?;
+        });
         if stream_error {
             return Err(ChatModelError::Http(
                 "provider returned an error in the stream".into(),
             ));
         }
+        check_stream(end, complete, first.elapsed.get().is_some())?;
     } else {
-        let raw = response
-            .text()
-            .map_err(|err| ChatModelError::Decode(err.to_string()))?;
+        let raw = response.text().map_err(transport_error)?;
         let parsed: Value =
             serde_json::from_str(&raw).map_err(|err| ChatModelError::Decode(err.to_string()))?;
         for (index, block) in parsed["content"]
@@ -671,14 +742,11 @@ fn gemini(
         .header("x-goog-api-key", secret.unwrap_or(""))
         .json(&body)
         .send()
-        .map_err(|err| ChatModelError::Http(err.to_string()))?;
-    let status = response.status().as_u16();
-    let raw = response
-        .text()
-        .map_err(|err| ChatModelError::Decode(err.to_string()))?;
-    if !(200..300).contains(&status) {
-        return Err(request_status_error(status, &raw, secret, messages));
+        .map_err(transport_error)?;
+    if !response.status().is_success() {
+        return Err(request_status_error(response, secret, messages));
     }
+    let raw = response.text().map_err(transport_error)?;
     let parsed: Value =
         serde_json::from_str(&raw).map_err(|err| ChatModelError::Decode(err.to_string()))?;
     let mut acc = Accumulator::new(sink);
@@ -764,6 +832,7 @@ pub struct AdapterRecord {
     pub errors: u64,
     pub reasoning_tokens: u64,
     pub ttft_ms: Option<u64>,
+    pub model: String,
     /// Context occupancy at the latest request (not a sum across turns).
     pub context_tokens: u64,
     pub context_estimated: bool,
@@ -783,12 +852,64 @@ pub struct ContextSink {
 
 /// A real provider behind the agent loop's `ModelAdapter` trait.
 pub struct ProviderAdapter {
-    provider: ProviderConfig,
-    secret: Option<String>,
+    initial_route: InferenceRoute,
+    active: Mutex<ActiveTarget>,
+    fallback: Option<Failover>,
     tools: Vec<Value>,
     events: Option<Mutex<mpsc::Sender<ChatEvent>>>,
     record: Arc<Mutex<AdapterRecord>>,
     context_sink: Option<ContextSink>,
+}
+
+struct ActiveTarget {
+    provider: ProviderConfig,
+    secret: Option<String>,
+    permit: Option<OwnedPermit>,
+    remaining: VecDeque<ModelTarget>,
+    usage: Vec<ModelUsage>,
+}
+
+pub(crate) struct Failover {
+    pub providers: Arc<ProviderStore>,
+    pub gate: Arc<ConcurrencyGate>,
+    pub local_only: bool,
+}
+
+fn label(provider: &ProviderConfig) -> String {
+    format!("{}:{}", provider.name, provider.model)
+}
+
+fn accumulate(
+    sample: &mut UsageSample,
+    turn: &UsageSample,
+    protocol: ProviderProtocol,
+    first: bool,
+) {
+    sample.cost = if first {
+        turn.cost
+    } else {
+        sample.cost.zip(turn.cost).map(|(a, b)| a + b)
+    };
+    sample.input_tokens += if protocol == ProviderProtocol::Anthropic {
+        turn.input_tokens
+    } else {
+        turn.input_tokens
+            .saturating_sub(turn.cache_read_tokens)
+            .saturating_sub(turn.cache_write_tokens)
+    };
+    sample.output_tokens += turn.output_tokens;
+    sample.cache_read_tokens += turn.cache_read_tokens;
+    sample.cache_write_tokens += turn.cache_write_tokens;
+    sample.latency_ms += turn.latency_ms;
+}
+
+fn empty_usage(provider: &ProviderConfig) -> ModelUsage {
+    ModelUsage {
+        provider: provider.clone(),
+        sample: UsageSample::default(),
+        metrics: Default::default(),
+        turns: 0,
+    }
 }
 
 impl ProviderAdapter {
@@ -798,14 +919,44 @@ impl ProviderAdapter {
         tools: Vec<Value>,
         events: Option<mpsc::Sender<ChatEvent>>,
     ) -> Self {
+        let initial_route = Self::route_for(&provider);
+        let usage = vec![empty_usage(&provider)];
+        let model = label(&provider);
         Self {
-            provider,
-            secret,
+            initial_route,
+            active: Mutex::new(ActiveTarget {
+                provider,
+                secret,
+                permit: None,
+                remaining: VecDeque::new(),
+                usage,
+            }),
+            fallback: None,
             tools,
             events: events.map(Mutex::new),
-            record: Arc::new(Mutex::new(AdapterRecord::default())),
+            record: Arc::new(Mutex::new(AdapterRecord {
+                model,
+                ..Default::default()
+            })),
             context_sink: None,
         }
+    }
+
+    pub(crate) fn with_failover(
+        mut self,
+        permit: OwnedPermit,
+        failover: Failover,
+        remaining: Vec<ModelTarget>,
+    ) -> Self {
+        let active = self.active.get_mut().expect("new adapter");
+        let mut seen = HashSet::from([(active.provider.id.clone(), active.provider.model.clone())]);
+        active.remaining = remaining
+            .into_iter()
+            .filter(|target| seen.insert((target.provider_id.clone(), target.model.clone())))
+            .collect();
+        active.permit = Some(permit);
+        self.fallback = Some(failover);
+        self
     }
 
     /// Persist each context measurement as the latest snapshot of a scope.
@@ -816,7 +967,8 @@ impl ProviderAdapter {
 
     /// Context window of the configured model, when known.
     pub fn window(&self) -> Option<u64> {
-        self.provider.context_window(&self.provider.model)
+        let active = self.active.lock().ok()?;
+        active.provider.context_window(&active.provider.model)
     }
 
     /// Shared view of the run; read it after the loop returns.
@@ -835,25 +987,25 @@ impl ProviderAdapter {
 
 impl ModelAdapter for ProviderAdapter {
     fn route(&self) -> InferenceRoute {
-        Self::route_for(&self.provider)
+        self.initial_route
     }
 
     fn accepts_images(&self) -> bool {
-        self.provider.accepts_images(&self.provider.model)
+        self.active
+            .lock()
+            .is_ok_and(|active| active.provider.accepts_images(&active.provider.model))
     }
 
-    fn usage_provider(&self) -> Option<&ProviderConfig> {
-        Some(&self.provider)
+    fn model_usage(&self) -> Option<Vec<ModelUsage>> {
+        self.active.lock().ok().map(|active| active.usage.clone())
     }
 
-    fn usage_measurements(&self) -> Option<crate::agent::InferenceMeasurements> {
-        let record = self.record.lock().ok()?;
-        Some(crate::agent::InferenceMeasurements {
-            requests: record.requests,
-            errors: record.errors,
-            reasoning_tokens: record.reasoning_tokens,
-            ttft_ms: record.ttft_ms,
-        })
+    fn context_budget(&self) -> Option<usize> {
+        Some(
+            self.window()
+                .map(|window| (window as usize).saturating_mul(3) / 4)
+                .unwrap_or(96_000),
+        )
     }
 
     fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
@@ -878,24 +1030,112 @@ impl ModelAdapter for ProviderAdapter {
                 let _ = sender.send(event);
             }
         };
-        let started = Instant::now();
-        let turn = match converse(
-            &self.provider,
-            self.secret.as_deref(),
-            messages,
-            &self.tools,
-            &mut sink,
-        ) {
-            Ok(turn) => turn,
-            Err(err) => {
-                if let Ok(mut record) = self.record.lock() {
-                    record.requests += 1;
-                    record.errors += 1;
-                    record.sample.latency_ms += (started.elapsed().as_millis() as u64).max(1);
+        let mut active = self
+            .active
+            .lock()
+            .map_err(|err| AgentError::Tool(err.to_string()))?;
+        let mut retries = 0;
+        let turn = loop {
+            let started = Instant::now();
+            match converse(
+                &active.provider,
+                active.secret.as_deref(),
+                messages,
+                &self.tools,
+                &mut sink,
+            ) {
+                Ok(turn) => break turn,
+                Err(error) => {
+                    let latency = (started.elapsed().as_millis() as u64).max(1);
+                    let usage = active.usage.last_mut().expect("active model usage");
+                    usage.metrics.requests += 1;
+                    usage.metrics.errors += 1;
+                    usage.sample.latency_ms += latency;
+                    if let Ok(mut record) = self.record.lock() {
+                        record.requests += 1;
+                        record.errors += 1;
+                        record.sample.latency_ms += latency;
+                    }
+                    if let ChatModelError::Transient { retry_after, .. } = &error {
+                        let requested = retry_after.unwrap_or_default();
+                        if retries < 2 && requested <= Duration::from_secs(30) {
+                            let backoff = Duration::from_millis(100 * (1 << retries));
+                            std::thread::sleep(requested.max(backoff));
+                            retries += 1;
+                            continue;
+                        }
+                        if let Some(failover) = &self.fallback {
+                            // Release A before acquiring B, including when the
+                            // next model uses the same provider's only slot.
+                            drop(active.permit.take());
+                            let images = messages
+                                .iter()
+                                .any(|message| matches!(message, ModelMessage::UserImages { .. }));
+                            while let Some(target) = active.remaining.pop_front() {
+                                let Ok(Some(mut provider)) =
+                                    failover.providers.get(&target.provider_id)
+                                else {
+                                    continue;
+                                };
+                                provider.model = target.model;
+                                if !provider.enabled
+                                    || !provider
+                                        .endpoint
+                                        .as_deref()
+                                        .is_some_and(|url| !url.trim().is_empty())
+                                    || (failover.local_only && provider.kind != ProviderKind::Local)
+                                    || (images && !provider.accepts_images(&provider.model))
+                                {
+                                    continue;
+                                }
+                                let Ok(secret) = failover.providers.resolve_secret(&provider.id)
+                                else {
+                                    continue;
+                                };
+                                if provider.auth != crate::provider_config::AuthSource::None
+                                    && !secret
+                                        .as_deref()
+                                        .is_some_and(|secret| !secret.trim().is_empty())
+                                {
+                                    continue;
+                                }
+                                let Ok(permit) = failover.gate.try_acquire_owned(&provider.id)
+                                else {
+                                    continue;
+                                };
+                                let from = label(&active.provider);
+                                let to = label(&provider);
+                                // Only bounded, redacted provider errors enter
+                                // the transcript, trace and SSE.
+                                let reason = crate::traces::TraceStore::redact(&error.to_string())
+                                    .chars()
+                                    .take(400)
+                                    .collect();
+                                active.usage.push(empty_usage(&provider));
+                                active.provider = provider;
+                                active.secret = secret;
+                                active.permit = Some(permit);
+                                if let Ok(mut record) = self.record.lock() {
+                                    record.model = to.clone();
+                                }
+                                return Ok(ModelResponse::ModelSwitched { from, to, reason });
+                            }
+                        }
+                    }
+                    return Err(AgentError::Tool(error.to_string()));
                 }
-                return Err(AgentError::Tool(err.to_string()));
             }
         };
+        let protocol = active.provider.protocol;
+        let window = active.provider.context_window(&active.provider.model);
+        let usage = active.usage.last_mut().expect("active model usage");
+        if usage.turns == 0 {
+            usage.metrics.ttft_ms = turn.ttft_ms;
+        }
+        usage.metrics.requests += 1;
+        usage.metrics.reasoning_tokens += turn.reasoning_tokens;
+        accumulate(&mut usage.sample, &turn.sample, protocol, usage.turns == 0);
+        usage.turns += 1;
         // Context occupancy of this request. Providers that report usage give
         // the real prompt size; otherwise count locally and say so.
         let (context_tokens, estimated) = if turn.sample.input_tokens > 0
@@ -907,7 +1147,7 @@ impl ModelAdapter for ProviderAdapter {
                 // OpenAI's prompt_tokens already include cached tokens;
                 // Anthropic reports cache reads apart from input_tokens.
                 turn.sample.input_tokens
-                    + if self.provider.protocol == ProviderProtocol::Anthropic {
+                    + if protocol == ProviderProtocol::Anthropic {
                         turn.sample.cache_read_tokens + turn.sample.cache_write_tokens
                     } else {
                         0
@@ -942,7 +1182,7 @@ impl ModelAdapter for ProviderAdapter {
         }
         sink(ChatEvent::Context {
             tokens: context_tokens,
-            window: self.window(),
+            window,
             estimated,
             compactions,
         });
@@ -952,9 +1192,9 @@ impl ModelAdapter for ProviderAdapter {
                 .record_context(&crate::usage::ContextSnapshot {
                     scope: target.scope.clone(),
                     scope_id: target.scope_id.clone(),
-                    model: self.provider.model.clone(),
+                    model: active.provider.model.clone(),
                     tokens: context_tokens,
-                    window: self.window(),
+                    window,
                     estimated,
                     compactions,
                     recorded_at: chrono::Utc::now(),
@@ -972,29 +1212,13 @@ impl ModelAdapter for ProviderAdapter {
                 }
                 record.thinking.push_str(&turn.thinking);
             }
-            let first_request = record.requests == 0;
+            let first_request = record.turns == 0;
             if first_request {
                 record.ttft_ms = turn.ttft_ms;
             }
             record.requests += 1;
             record.reasoning_tokens += turn.reasoning_tokens;
-            record.sample.cost = if record.turns == 0 {
-                turn.sample.cost
-            } else {
-                record.sample.cost.zip(turn.sample.cost).map(|(a, b)| a + b)
-            };
-            record.sample.input_tokens += if self.provider.protocol == ProviderProtocol::Anthropic {
-                turn.sample.input_tokens
-            } else {
-                turn.sample
-                    .input_tokens
-                    .saturating_sub(turn.sample.cache_read_tokens)
-                    .saturating_sub(turn.sample.cache_write_tokens)
-            };
-            record.sample.output_tokens += turn.sample.output_tokens;
-            record.sample.cache_read_tokens += turn.sample.cache_read_tokens;
-            record.sample.cache_write_tokens += turn.sample.cache_write_tokens;
-            record.sample.latency_ms += turn.sample.latency_ms;
+            accumulate(&mut record.sample, &turn.sample, protocol, first_request);
             record.turns += 1;
         }
         Ok(if turn.tool_calls.is_empty() {

@@ -1,0 +1,46 @@
+M68: Format workspace files after agent edits
+
+Reference: https://opencode.ai/docs/config/#formatter
+
+RED, base 4613fff:
+- cargo test -p harness --test m68_formatters --test m69_failover
+  --no-fail-fast: M68 0 passed, 5 failed. Rust bytes stayed unformatted,
+  invalid Rust gave no formatter diagnostic, and project settings did not
+  return or accept `formatters`.
+
+GREEN:
+- cargo test -p harness --test m68_formatters: 5 passed, 0 failed. Includes
+  the Cargo edition, formatted attribution, failed formatter diagnostic,
+  omitted PUT values, one missing-program notice and sandbox isolation.
+- Follow-up covered shell attribution for accepted paths only, structural
+  rewrites, restoring formatted bytes with checkpoint redo, and preserving
+  the other sandbox fields when PATCH changes only `sandbox.network`.
+- Final cargo test --workspace --no-fail-fast: 451 passed, 0 failed,
+  including M68 9/9, M38 5/5, and the M61 Chromium redirect check.
+  The build gate ran Cargo with TMPDIR=/arboretum, CARGO_BUILD_JOBS=2,
+  and CARGO_TARGET_DIR=/arboretum/entropy-wt-fmtfail-target.
+- cargo fmt --all, cargo fmt --all -- --check, and git diff --check passed.
+  The workspace run regenerated the tracked M1.5, M2.5 and M7.4 evidence.
+
+API and behavior:
+- GET, PUT and PATCH /api/projects/:id/settings expose
+  `formatters: {enabled, overrides, disabled}`. Default: enabled with no
+  overrides or disabled names. An omitted PUT formatters object keeps the
+  saved configuration. PATCH preserves omitted formatter fields.
+- The sandbox gets a read-only project mount, no network, and only a
+  private writable copy for an override. The override receives that path
+  as its final argument and edits it in place. It cannot replace the copy
+  with a new inode. Built-ins use standard input and output.
+- Rust, Go and shell formatters are detected by extension. Prettier needs
+  a local install or configuration. Python, C/C++ and Lua formatters need
+  their project configuration. A missing program is reported once per
+  session for the lifetime of the controller. A failed formatter leaves the
+  tool's edit in place and reports the cause.
+- Only supported text paths are formatted. Deleted files, symlinks, cache
+  directories and tools that write only controller state are not formatted.
+
+Files:
+- crates/harness/src: attribution.rs, board.rs, formatters.rs, lib.rs,
+  server.rs, tools.rs, workspace.rs.
+- crates/harness/tests/m68_formatters.rs, Cargo.lock,
+  crates/harness/Cargo.toml, docs/api-reference.md and this evidence.

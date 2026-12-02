@@ -177,7 +177,14 @@ impl std::error::Error for BoardError {}
 #[derive(Debug)]
 pub struct Board {
     conn: Mutex<Connection>,
+    pub(crate) formatter_notices: crate::formatters::MissingNotices,
 }
+
+type ProjectConfiguration = (
+    Vec<String>,
+    crate::sandbox::ProjectSettings,
+    crate::formatters::Settings,
+);
 
 impl Board {
     pub fn open_in_memory() -> Result<Self, BoardError> {
@@ -239,6 +246,7 @@ impl Board {
             "default_branch",
             "instructions",
             "worker_settings",
+            "formatter_settings",
         ] {
             let exists = conn
                 .prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name = ?1")
@@ -254,6 +262,7 @@ impl Board {
         }
         Ok(Self {
             conn: Mutex::new(conn),
+            formatter_notices: Default::default(),
         })
     }
 
@@ -369,7 +378,7 @@ impl Board {
         id: &str,
         instructions: &[String],
     ) -> Result<(), BoardError> {
-        self.update_project_configuration(id, |paths, _| {
+        self.update_project_configuration(id, |paths, _, _| {
             *paths = instructions.to_vec();
             Ok(())
         })
@@ -402,7 +411,7 @@ impl Board {
         id: &str,
         settings: &crate::sandbox::ProjectSettings,
     ) -> Result<(), BoardError> {
-        self.update_project_configuration(id, |_, current| {
+        self.update_project_configuration(id, |_, current, _| {
             *current = settings.clone();
             Ok(())
         })
@@ -412,12 +421,12 @@ impl Board {
     fn read_project_configuration(
         conn: &Connection,
         id: &str,
-    ) -> Result<(Vec<String>, crate::sandbox::ProjectSettings), BoardError> {
-        let (paths, settings): (Option<String>, Option<String>) = conn
+    ) -> Result<ProjectConfiguration, BoardError> {
+        let (paths, settings, formatters): (Option<String>, Option<String>, Option<String>) = conn
             .query_row(
-                "SELECT instructions, worker_settings FROM projects WHERE id = ?1",
+                "SELECT instructions, worker_settings, formatter_settings FROM projects WHERE id = ?1",
                 [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(board_io)?
@@ -426,13 +435,15 @@ impl Board {
             .map_err(|err| BoardError::Corrupt(err.to_string()))?;
         let settings = serde_json::from_str(settings.as_deref().unwrap_or("{}"))
             .map_err(|err| BoardError::Corrupt(err.to_string()))?;
-        Ok((paths, settings))
+        let formatters = serde_json::from_str(formatters.as_deref().unwrap_or("{}"))
+            .map_err(|err| BoardError::Corrupt(err.to_string()))?;
+        Ok((paths, settings, formatters))
     }
 
     pub(crate) fn project_configuration(
         &self,
         id: &str,
-    ) -> Result<(Vec<String>, crate::sandbox::ProjectSettings), BoardError> {
+    ) -> Result<ProjectConfiguration, BoardError> {
         Self::read_project_configuration(&*self.lock()?, id)
     }
 
@@ -444,14 +455,15 @@ impl Board {
         update: impl FnOnce(
             &mut Vec<String>,
             &mut crate::sandbox::ProjectSettings,
+            &mut crate::formatters::Settings,
         ) -> Result<(), BoardError>,
-    ) -> Result<(Vec<String>, crate::sandbox::ProjectSettings), BoardError> {
+    ) -> Result<ProjectConfiguration, BoardError> {
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
-        let (mut paths, mut settings) = Self::read_project_configuration(&tx, id)?;
-        update(&mut paths, &mut settings)?;
+        let (mut paths, mut settings, mut formatters) = Self::read_project_configuration(&tx, id)?;
+        update(&mut paths, &mut settings, &mut formatters)?;
         if paths
             .iter()
             .any(|path| !crate::instructions::valid_pattern(path))
@@ -466,13 +478,15 @@ impl Board {
             serde_json::to_string(&paths).map_err(|err| BoardError::Io(err.to_string()))?;
         let settings_json =
             serde_json::to_string(&settings).map_err(|err| BoardError::Io(err.to_string()))?;
+        let formatter_json =
+            serde_json::to_string(&formatters).map_err(|err| BoardError::Io(err.to_string()))?;
         tx.execute(
-            "UPDATE projects SET instructions = ?1, worker_settings = ?2 WHERE id = ?3",
-            params![paths_json, settings_json, id],
+            "UPDATE projects SET instructions = ?1, worker_settings = ?2, formatter_settings = ?3 WHERE id = ?4",
+            params![paths_json, settings_json, formatter_json, id],
         )
         .map_err(board_io)?;
         tx.commit().map_err(board_io)?;
-        Ok((paths, settings))
+        Ok((paths, settings, formatters))
     }
 
     pub(crate) fn record_sandbox_event(

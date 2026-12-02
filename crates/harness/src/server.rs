@@ -2062,11 +2062,17 @@ impl Api {
                         Ok(payload) => payload,
                         Err(err) => return bad(&err.to_string()),
                     };
-                    board.update_project_configuration(project_id, |instructions, settings| {
-                        apply_project_settings(instructions, settings, payload, method == "PATCH")
+                    board.update_project_configuration(project_id, |instructions, settings, fmt| {
+                        apply_project_settings(
+                            instructions,
+                            settings,
+                            fmt,
+                            payload,
+                            method == "PATCH",
+                        )
                     })
                 };
-                let (instructions, settings) = match configuration {
+                let (instructions, settings, formatters) = match configuration {
                     Ok(configuration) => configuration,
                     Err(error) => return bad(&error.to_string()),
                 };
@@ -2078,6 +2084,7 @@ impl Api {
                     "offline": settings.offline,
                     "local_only": settings.local_only,
                     "sandbox": settings.sandbox,
+                    "formatters": formatters,
                 }))
             }
             ("GET", ["api", "cards", card_id, "workspace"]) => ok(json!({
@@ -3036,6 +3043,10 @@ impl Api {
             let text = match event {
                 ChatEvent::Thinking(text) => frame("thinking", &json!(text)),
                 ChatEvent::Delta(text) => frame("delta", &json!(text)),
+                ChatEvent::ModelSwitched { from, to, reason } => frame(
+                    "model_switched",
+                    &json!({"from":from,"to":to,"reason":reason}),
+                ),
                 ChatEvent::Instructions { paths } => {
                     frame("instructions", &json!({"paths": paths}))
                 }
@@ -3132,12 +3143,19 @@ impl Api {
         }
     }
 
-    /// Serve HTTP until the process is stopped. Used by the single-host
-    /// deployment in M8.
     /// Serve HTTP until the process is stopped. Each request runs on its own
     /// thread, so a streamed chat answer never blocks other requests. The
     /// maintenance sweep runs on its own thread once a minute.
     pub fn serve(self: &Arc<Self>, addr: &str) -> Result<(), String> {
+        let server = tiny_http::Server::http(addr).map_err(|e| e.to_string())?;
+        self.serve_bound(server)
+    }
+
+    /// Serve on a socket that has already been bound, including an OS-assigned port.
+    pub fn serve_bound(self: &Arc<Self>, server: tiny_http::Server) -> Result<(), String> {
+        if let Some(address) = server.server_addr().to_ip() {
+            self.controller.browser.set_controller_address(address);
+        }
         let sweeper = Arc::clone(self);
         std::thread::spawn(move || loop {
             let controller = &sweeper.controller;
@@ -3160,10 +3178,6 @@ impl Api {
             }
             std::thread::sleep(std::time::Duration::from_secs(60));
         });
-        let server = tiny_http::Server::http(addr).map_err(|e| e.to_string())?;
-        if let Some(address) = server.server_addr().to_ip() {
-            self.controller.browser.set_controller_address(address);
-        }
         for request in server.incoming_requests() {
             let api = Arc::clone(self);
             std::thread::spawn(move || api.respond(request));
@@ -3402,6 +3416,7 @@ fn parse_json(text: &str) -> Value {
 fn apply_project_settings(
     instructions: &mut Vec<String>,
     settings: &mut crate::sandbox::ProjectSettings,
+    formatters: &mut crate::formatters::Settings,
     mut payload: serde_json::Map<String, Value>,
     partial: bool,
 ) -> Result<(), crate::board::BoardError> {
@@ -3410,17 +3425,20 @@ fn apply_project_settings(
         *instructions = serde_json::from_value(value)
             .map_err(|_| BoardError::Io("instructions must be an array of strings".into()))?;
     }
+    if let Some(value) = payload.remove("formatters") {
+        *formatters = formatters.updated(value, partial).map_err(BoardError::Io)?;
+    }
     let worker = if partial {
         let Value::Object(mut current) = json!(settings) else {
             unreachable!("project settings serialize to an object");
         };
-        if let Some(Value::Object(fields)) = payload.get_mut("sandbox") {
-            let mut sandbox = current.remove("sandbox").expect("sandbox settings");
-            sandbox
-                .as_object_mut()
-                .expect("sandbox settings object")
-                .append(fields);
-            payload.insert("sandbox".into(), sandbox);
+        for key in ["sandbox", "workstation"] {
+            if let (Some(Value::Object(fields)), Some(Value::Object(existing))) =
+                (payload.get_mut(key), current.get_mut(key))
+            {
+                existing.append(fields);
+                *fields = std::mem::take(existing);
+            }
         }
         current.extend(payload);
         Value::Object(current)

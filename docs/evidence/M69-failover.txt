@@ -1,0 +1,67 @@
+M69: Change to the next model during a run
+
+RED, base 4613fff:
+- cargo test -p harness --test m68_formatters --test m69_failover
+  --no-fail-fast: M69 1 passed, 4 failed. A permanent HTTP 400 already
+  failed fast. A 503 and a 429 stopped a healthy route, and both cut
+  streams looked like successful responses.
+
+GREEN:
+- cargo test -p harness --test m69_failover --test m68_formatters
+  --no-fail-fast: M69 5 passed, 0 failed. The mock saw the initial 503 and
+  two retries, the next model completed, and its first request could
+  acquire A's released slot but not a second slot on B. Both models made
+  it to the usage ledger. The 429 waited for Retry-After, the 400 still
+  failed immediately, and only the stream with no content was replayed.
+- Focused follow-up: M69 8/8 and M60 6/6. A successful response after two
+  503s registers 3 requests and 2 errors on the same model. The Stats
+  Requests row shows a 2/3 error rate: failed model requests divided by
+  all model requests, not failed answers divided by chat turns. The M60
+  fixture sends three deliberate 503 responses and expects 5 requests
+  and 3 errors across all three model turns.
+- Final cargo test --workspace --no-fail-fast: 451 passed, 0 failed.
+  M69 8/8, M38 5/5, M59 10/10, and M61 9/9 including the Chromium
+  redirect check. The build gate ran Cargo with TMPDIR=/arboretum,
+  CARGO_BUILD_JOBS=2 and CARGO_TARGET_DIR=/arboretum/entropy-wt-fmtfail-target.
+- cargo fmt --all, cargo fmt --all -- --check, and git diff --check passed.
+
+Related test fixture:
+- The first workspace run hit m59_images' ephemeral-port race: a test
+  dropped its probe listener, another process acquired the assigned port,
+  and its HTTP server could not bind that address. M51, M58 and M59 now
+  bind once and pass the bound server to Api::serve_bound. M60's pricing
+  fixture also stays bound and returns 503 instead of releasing its port
+  and assuming no competing listener. Focused reruns: M51 6/6, M58 14/14,
+  M59 10/10 and M60 6/6.
+- After the green workspace run, an extra parallel M59-only run had 2
+  passes and 8 failures. Unlike the original race, the listeners bound
+  successfully but never got requests before their deadlines. `ss -s`
+  showed 28,028 sockets in TIME_WAIT. This was consistent with local
+  source-port pressure; the syscall error was not captured in that run.
+  An isolated serial rerun passed 10/10:
+  cargo test --workspace -p harness --test m59_images -- --test-threads=1.
+
+API and behavior:
+- Chat sends a `model_switched` SSE frame with `{from, to, reason}` and
+  records the new `provider:model` label in the response. The change also
+  appears in the trace and as a system entry in the available transcript.
+  Usage rows give each model its own requests, errors and token totals;
+  later context samples use the new model's window.
+- An explicit provider is not a route and has no fallback. The scheduled
+  prompt runner is not an agent loop. Initial concurrency behavior stays
+  unchanged. During a switch, a busy, disabled, uncredentialed or
+  policy-ineligible candidate is skipped; there is no wait for its slot.
+- A model gets the initial attempt and at most two retries. Retry-After
+  accepts seconds and HTTP dates. For a delay over 30 seconds, the
+  controller does not retry that target early; it tries a fallback or
+  returns the error. No stream with answer, reasoning or tool-call bytes
+  is replayed.
+
+Files:
+- crates/harness/src: agent.rs, card_run.rs, chat_model.rs, chat_tools.rs,
+  concurrency.rs, controller.rs, server.rs.
+- crates/harness/tests: m51_chat_stream.rs, m58_interactions.rs,
+  m59_images.rs, m60_stats.rs and m69_failover.rs.
+- Cargo.lock,
+  crates/harness/Cargo.toml, docs/agents-and-models.md, docs/api-reference.md
+  and this evidence.

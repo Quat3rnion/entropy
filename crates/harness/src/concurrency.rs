@@ -166,6 +166,14 @@ impl ConcurrencyGate {
     /// caller MUST call `release` when the request finishes (including on
     /// error paths) — normally via the returned `Permit` guard.
     pub fn acquire(&self, provider_id: &str, timeout: Duration) -> Result<Permit<'_>, GateError> {
+        self.admit(provider_id, timeout)?;
+        Ok(Permit {
+            gate: self,
+            provider_id: provider_id.to_string(),
+        })
+    }
+
+    fn admit(&self, provider_id: &str, timeout: Duration) -> Result<(), GateError> {
         let deadline = Instant::now() + timeout;
         let mut state = self
             .state
@@ -181,10 +189,7 @@ impl ConcurrencyGate {
             if admitted {
                 slot.in_flight += 1;
                 slot.waiting = slot.waiting.saturating_sub(1);
-                return Ok(Permit {
-                    gate: self,
-                    provider_id: provider_id.to_string(),
-                });
+                return Ok(());
             }
             slot.waiting += 1;
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -213,6 +218,17 @@ impl ConcurrencyGate {
     /// should answer immediately.
     pub fn try_acquire(&self, provider_id: &str) -> Result<Permit<'_>, GateError> {
         self.acquire(provider_id, Duration::ZERO)
+    }
+
+    pub(crate) fn try_acquire_owned(
+        self: &Arc<Self>,
+        provider_id: &str,
+    ) -> Result<OwnedPermit, GateError> {
+        self.admit(provider_id, Duration::ZERO)?;
+        Ok(OwnedPermit {
+            gate: self.clone(),
+            provider_id: provider_id.to_string(),
+        })
     }
 
     fn release(&self, provider_id: &str) {
@@ -264,6 +280,18 @@ impl Permit<'_> {
 }
 
 impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.gate.release(&self.provider_id);
+    }
+}
+
+/// Permit owned by an adapter that can change providers within a run.
+pub(crate) struct OwnedPermit {
+    gate: Arc<ConcurrencyGate>,
+    provider_id: String,
+}
+
+impl Drop for OwnedPermit {
     fn drop(&mut self) {
         self.gate.release(&self.provider_id);
     }

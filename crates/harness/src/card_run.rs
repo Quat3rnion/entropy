@@ -378,18 +378,16 @@ pub fn run_card(
     settings.local_only |= policy.local_only;
     // Without an injected router the run uses the configured provider, the
     // same model chat uses, and holds a concurrency permit for its duration.
-    let mut _permit = None;
-    let mut context_budget = None;
     let loop_ = match &run.router_builder {
         Some(builder) => AgentLoop::new(builder(), ToolRegistry::builtins()),
         None => match controller.agent_provider(&card.project_id, &card.id, &agent_name) {
-            Some(provider) if !policy.offline => {
-                match controller.gate.try_acquire(&provider.id) {
-                    Ok(permit) => _permit = Some(permit),
+            Some((provider, remaining)) if !policy.offline => {
+                let permit = match controller.gate.try_acquire_owned(&provider.id) {
+                    Ok(permit) => permit,
                     Err(busy) => {
                         return before_model_failure(controller, &card, &worker, &busy.to_string());
                     }
-                }
+                };
                 let secret = match controller.providers.resolve_secret(&provider.id) {
                     Ok(secret) => secret,
                     Err(error) => {
@@ -404,15 +402,20 @@ pub fn run_card(
                 policy.inference = crate::chat_tools::ProviderAdapter::route_for(&provider);
                 let adapter =
                     crate::chat_tools::ProviderAdapter::new(provider, secret, schemas, None)
+                        .with_failover(
+                            permit,
+                            crate::chat_tools::Failover {
+                                providers: controller.providers.clone(),
+                                gate: controller.gate.clone(),
+                                local_only: policy.local_only,
+                            },
+                            remaining,
+                        )
                         .with_context_sink(crate::chat_tools::ContextSink {
                             ledger: controller.usage.clone(),
                             scope: "card".to_string(),
                             scope_id: card.id.clone(),
                         });
-                // Compact before the model's own limit when it is known.
-                context_budget = adapter
-                    .window()
-                    .map(|window| (window as usize).saturating_mul(3) / 4);
                 AgentLoop::new(
                     crate::agent::InferenceRouter::new(vec![Box::new(adapter)]),
                     ToolRegistry::builtins(),
@@ -483,7 +486,6 @@ pub fn run_card(
         lifecycle: Some(&controller.lifecycle),
         run_id: Some(&worker.id),
         route_key: Some(&card.id),
-        context_budget,
         checkpoint: Some(crate::checkpoints::RunScope {
             store: &controller.checkpoints,
             session: session.as_ref().map(|session| session.id.as_str()),

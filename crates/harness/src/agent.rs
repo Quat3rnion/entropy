@@ -153,14 +153,28 @@ pub struct ToolCall {
 pub enum ModelResponse {
     Text(String),
     ToolCalls(Vec<ToolCall>),
+    /// The current turn can be sent again on a different route target.
+    ModelSwitched {
+        from: String,
+        to: String,
+        reason: String,
+    },
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct InferenceMeasurements {
     pub requests: u64,
     pub errors: u64,
     pub reasoning_tokens: u64,
     pub ttft_ms: Option<u64>,
+}
+
+#[derive(Clone)]
+pub struct ModelUsage {
+    pub provider: crate::provider_config::ProviderConfig,
+    pub sample: UsageSample,
+    pub metrics: InferenceMeasurements,
+    pub turns: usize,
 }
 
 pub trait ModelAdapter: Send {
@@ -177,6 +191,12 @@ pub trait ModelAdapter: Send {
         None
     }
     fn usage_provider(&self) -> Option<&crate::provider_config::ProviderConfig> {
+        None
+    }
+    fn model_usage(&self) -> Option<Vec<ModelUsage>> {
+        None
+    }
+    fn context_budget(&self) -> Option<usize> {
         None
     }
 }
@@ -668,6 +688,7 @@ impl AgentLoop {
         let mut requests = 0;
         let mut inference_errors = 0;
         let mut usage_tools = BTreeMap::<String, ToolCount>::new();
+        let mut previous_model_tools = Vec::new();
         let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let result: Result<Vec<Step>, AgentError> = (|| {
                 if let Some(extra) = options.system_extra {
@@ -739,7 +760,7 @@ impl AgentLoop {
                     // the budget, compact mechanically before the next inference.
                     // The system prompt and the recent window survive; the elided
                     // middle is summarized so constraints and open work survive.
-                    if let Some(budget) = options.context_budget {
+                    if let Some(budget) = adapter.context_budget().or(options.context_budget) {
                         let tokens: usize =
                             messages.iter().map(crate::chat_tools::message_tokens).sum();
                         if tokens > budget {
@@ -857,6 +878,27 @@ impl AgentLoop {
                         inference_errors += 1;
                     })?;
                     match response {
+                        ModelResponse::ModelSwitched { from, to, reason } => {
+                            let detail = format!("model switched from {from} to {to}: {reason}");
+                            emit_trace(
+                                options.traces,
+                                &trace_id,
+                                &attempt_id,
+                                &agent_name,
+                                "model.switched",
+                                &detail,
+                                None,
+                            );
+                            if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
+                                let _ = sessions.append(id, "system", &detail);
+                            }
+                            notify(
+                                options.observer,
+                                crate::chat_model::ChatEvent::ModelSwitched { from, to, reason },
+                            );
+                            previous_model_tools.push(std::mem::take(&mut usage_tools));
+                            continue;
+                        }
                         ModelResponse::Text(text) => {
                             plugin_event(
                                 options.plugins,
@@ -1520,19 +1562,27 @@ impl AgentLoop {
                     errors: inference_errors,
                     ..Default::default()
                 });
-            if metrics.requests > 0 {
+            let write_usage = |provider: Option<&crate::provider_config::ProviderConfig>,
+                               model_id: Option<&String>,
+                               model: String,
+                               sample: UsageSample,
+                               metrics: InferenceMeasurements,
+                               tools: BTreeMap<String, ToolCount>| {
+                if metrics.requests == 0 {
+                    return;
+                }
                 let _ = ledger.record_with_details(
                     &UsageRecord {
                         id: format!("usage-{}", uuid::Uuid::new_v4()),
                         session_id: options
                             .usage_session_id
                             .map(str::to_string)
-                            .or(session_id)
+                            .or_else(|| session_id.clone())
                             .unwrap_or_default(),
-                        attempt_id,
-                        agent: agent_name,
+                        attempt_id: attempt_id.clone(),
+                        agent: agent_name.clone(),
                         model,
-                        sample: adapter.sample(),
+                        sample,
                         recorded_at: Utc::now(),
                     },
                     &UsageDetails {
@@ -1551,10 +1601,37 @@ impl AgentLoop {
                         requests: metrics.requests,
                         errors: metrics.errors,
                         ttft_ms: metrics.ttft_ms,
-                        tool_calls: usage_tools.values().map(|c| c.calls).sum(),
-                        tool_errors: usage_tools.values().map(|c| c.errors).sum(),
-                        tools: usage_tools,
+                        tool_calls: tools.values().map(|c| c.calls).sum(),
+                        tool_errors: tools.values().map(|c| c.errors).sum(),
+                        tools,
                     },
+                );
+            };
+            if let Some(rows) = adapter.model_usage() {
+                previous_model_tools.push(usage_tools);
+                for (index, row) in rows.into_iter().enumerate() {
+                    let p = &row.provider;
+                    let tools = previous_model_tools
+                        .get_mut(index)
+                        .map(std::mem::take)
+                        .unwrap_or_default();
+                    write_usage(
+                        Some(p),
+                        Some(&p.model),
+                        format!("{}:{}", p.name, p.model),
+                        row.sample,
+                        row.metrics,
+                        tools,
+                    );
+                }
+            } else {
+                write_usage(
+                    provider,
+                    model_id,
+                    model,
+                    adapter.sample(),
+                    metrics,
+                    usage_tools,
                 );
             }
         }

@@ -18,6 +18,10 @@ pub enum ChatModelError {
     NoCredential(String),
     Http(String),
     Decode(String),
+    Transient {
+        message: String,
+        retry_after: Option<std::time::Duration>,
+    },
 }
 
 impl std::fmt::Display for ChatModelError {
@@ -27,6 +31,7 @@ impl std::fmt::Display for ChatModelError {
             Self::NoCredential(source) => write!(f, "no credential available from {source}"),
             Self::Http(msg) => write!(f, "model request failed: {msg}"),
             Self::Decode(msg) => write!(f, "model response could not be read: {msg}"),
+            Self::Transient { message, .. } => write!(f, "model request failed: {message}"),
         }
     }
 }
@@ -69,6 +74,11 @@ pub enum ChatEvent {
     Thinking(String),
     /// Answer text.
     Delta(String),
+    ModelSwitched {
+        from: String,
+        to: String,
+        reason: String,
+    },
     /// Newly loaded repository guidance. Only paths are streamed.
     Instructions { paths: Vec<String> },
     /// The model called a tool.
@@ -226,7 +236,7 @@ impl<'a> Accumulator<'a> {
 pub(crate) fn read_sse(
     response: reqwest::blocking::Response,
     mut on_data: impl FnMut(Option<&str>, &str),
-) -> Result<(), ChatModelError> {
+) -> Result<bool, ChatModelError> {
     use std::io::BufRead;
     let reader = std::io::BufReader::new(response);
     let mut event: Option<String> = None;
@@ -242,12 +252,12 @@ pub(crate) fn read_sse(
         } else if let Some(data) = line.strip_prefix("data:") {
             let data = data.trim();
             if data == "[DONE]" {
-                break;
+                return Ok(true);
             }
             on_data(event.as_deref(), data);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Stream one completion. Each answer or reasoning increment goes to `sink`

@@ -37,6 +37,15 @@ A route can be global or scoped to a project. For orchestrator chat the keys
 `orchestrator` and the project id are tried in order, after any explicit
 `route_key` or `provider_id` in the request.
 
+During chat and card runs, the current target can retry a transient error
+twice. It waits for `Retry-After` when the delay is at most 30 seconds.
+After the retries, or if the delay is longer, the run tries the next usable
+target in the same route. It skips targets without a free provider slot and
+keeps the new target for the rest of the run. A permanent error or a stream
+that stops after content is received ends the run without replaying the turn.
+Recorded sessions show the switch, and the usage report counts requests
+under the model that received them.
+
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/model-routes?project=` | List routes. |
