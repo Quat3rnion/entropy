@@ -1,0 +1,12 @@
+{
+  "file": "terminal-list",
+  "name": "terminal",
+  "arguments": {
+    "action": "list"
+  },
+  "output": "[{\"cwd\":\".\",\"env_count\":0,\"exit_code\":3,\"last_command\":\"echo to-out; echo to-err >&2; exit 3\",\"name\":\"default\",\"recent_commands\":[\"ls src && echo done\",\"echo to-out; echo to-err >&2; exit 3\"],\"session\":\"chat:prj-968661fb-ed9f-4c8a-aad4-3911bea26dc2\",\"venv\":null}]",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls terminal; web/test/fixtures/tool-outputs/capture/capture.cjs terminal-list",
+  "note": ""
+}

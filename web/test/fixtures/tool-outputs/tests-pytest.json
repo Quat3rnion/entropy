@@ -1,0 +1,12 @@
+{
+  "file": "tests-pytest",
+  "name": "tests",
+  "arguments": {
+    "command": "PYTHONPATH=.pylib python3 -m pytest -q -p no:cacheprovider py"
+  },
+  "output": "exit 1\n.Fs                                                                      [100%]\n=================================== FAILURES ===================================\n__________________________________ test_fails __________________________________\n\n    def test_fails():\n>       assert 1 + 1 == 3\nE       assert (1 + 1) == 3\n\npy/test_math.py:7: AssertionError\n=========================== short test summary info ============================\nFAILED py/test_math.py::test_fails - assert (1 + 1) == 3\n1 failed, 1 passed, 1 skipped in 0.01s\n\n",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls tests; web/test/fixtures/tool-outputs/capture/capture.cjs tests-pytest",
+  "note": ""
+}

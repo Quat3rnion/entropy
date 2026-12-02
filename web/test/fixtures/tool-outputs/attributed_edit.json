@@ -1,0 +1,14 @@
+{
+  "file": "attributed_edit",
+  "name": "attributed_edit",
+  "arguments": {
+    "new_string": "export function shout(s) {\n  return s.toUpperCase() + \"!\";\n}",
+    "old_string": "export function shout(s) { return s.toUpperCase(); }",
+    "path": "src/greet.js"
+  },
+  "output": "recorded src/greet.js at revision 5a786cb689df0cb8f04e8bae28850bbef3fbb6b472412692164a86dd703f63b4\n- export function shout(s) { return s.toUpperCase(); }\n+ export function shout(s) {\n+   return s.toUpperCase() + \"!\";\n+ }\n",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls attributed_edit; web/test/fixtures/tool-outputs/capture/capture.cjs attributed_edit",
+  "note": ""
+}

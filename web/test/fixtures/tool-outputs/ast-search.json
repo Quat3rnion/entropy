@@ -1,0 +1,14 @@
+{
+  "file": "ast-search",
+  "name": "ast",
+  "arguments": {
+    "action": "search",
+    "lang": "rs",
+    "pattern": "add($A, $B)"
+  },
+  "output": "/arboretum/entropy-m734/cap/fs/demo/src/lib.rs:12:        self.value = add(self.value, 1);\n",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls ast; web/test/fixtures/tool-outputs/capture/capture.cjs ast-search",
+  "note": ""
+}

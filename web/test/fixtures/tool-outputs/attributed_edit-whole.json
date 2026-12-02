@@ -1,0 +1,13 @@
+{
+  "file": "attributed_edit-whole",
+  "name": "attributed_edit",
+  "arguments": {
+    "after": "scratch\nmore notes\n",
+    "path": "notes.txt"
+  },
+  "output": "recorded notes.txt at revision 00244c54a1055a4466140e92ecf97d2b06f8e2890ef7c5013ce5c7e165c3a0ed\n+ more notes\n",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls attributed_edit; web/test/fixtures/tool-outputs/capture/capture.cjs attributed_edit-whole",
+  "note": ""
+}

@@ -1,0 +1,16 @@
+{
+  "file": "agent_message-send",
+  "name": "agent_message",
+  "arguments": {
+    "tool": {
+      "body": "Please run the tests.",
+      "recipient": "builder",
+      "tool": "send"
+    }
+  },
+  "output": "error: bad arguments: send requires another agent in the caller's project or the operator",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls agent_message; web/test/fixtures/tool-outputs/capture/capture.cjs agent_message-send",
+  "note": ""
+}

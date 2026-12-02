@@ -1,0 +1,10 @@
+{
+  "file": "git_diff",
+  "name": "git_diff",
+  "arguments": {},
+  "output": "diff --git a/src/greet.js b/src/greet.js\nindex 7c72a7e..c4b0824 100644\n--- a/src/greet.js\n+++ b/src/greet.js\n@@ -1,2 +1,4 @@\n-export const greet = (name) => `hello ${name}`;\n-export function shout(s) { return s.toUpperCase(); }\n+export const greet = (name) => `hi ${name}`;\n+export function shout(s) {\n+  return s.toUpperCase() + \"!\";\n+}\n",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls git_diff; web/test/fixtures/tool-outputs/capture/capture.cjs git_diff",
+  "note": ""
+}

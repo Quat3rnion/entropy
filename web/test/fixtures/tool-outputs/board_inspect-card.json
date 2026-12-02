@@ -1,0 +1,12 @@
+{
+  "file": "board_inspect-card",
+  "name": "board_inspect",
+  "arguments": {
+    "card_id": "card-5969a31c-03fa-4a68-a70a-908f50751fdb"
+  },
+  "output": "card-5969a31c-03fa-4a68-a70a-908f50751fdb Draft priority 2",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls board_inspect; web/test/fixtures/tool-outputs/capture/capture.cjs board_inspect-card",
+  "note": ""
+}

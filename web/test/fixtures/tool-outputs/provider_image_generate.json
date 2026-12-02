@@ -1,0 +1,12 @@
+{
+  "file": "provider_image_generate",
+  "name": "provider_image_generate",
+  "arguments": {
+    "prompt": "a small red square"
+  },
+  "output": "error: workspace error: no enabled provider is configured for image_generate (mark one capable in its settings)",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls provider_image_generate; web/test/fixtures/tool-outputs/capture/capture.cjs provider_image_generate",
+  "note": ""
+}

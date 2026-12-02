@@ -1,0 +1,12 @@
+{
+  "file": "provider_web_search",
+  "name": "provider_web_search",
+  "arguments": {
+    "query": "svelte 5 runes"
+  },
+  "output": "error: workspace error: no enabled provider is configured for web_search (mark one capable in its settings)",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls provider_web_search; web/test/fixtures/tool-outputs/capture/capture.cjs provider_web_search",
+  "note": ""
+}

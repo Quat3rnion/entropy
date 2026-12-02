@@ -1,0 +1,26 @@
+{
+  "file": "memory-add",
+  "name": "memory",
+  "arguments": {
+    "operations": [
+      {
+        "action": "add",
+        "content": "The demo crate uses edition 2021.",
+        "tags": [
+          "demo"
+        ],
+        "title": "Demo edition"
+      },
+      {
+        "action": "add",
+        "content": "Tests run with cargo test --quiet."
+      }
+    ],
+    "target": "memory"
+  },
+  "output": "{\"added\":[\"mem-5af6c1b8-26ad-4995-a627-013e4b33dc67\",\"mem-b914b5cf-1d64-43e1-bbb0-1e5ceb4bd32d\"],\"patched\":[],\"removed\":[],\"scope\":{\"id\":\"prj-968661fb-ed9f-4c8a-aad4-3911bea26dc2\",\"type\":\"project\"},\"target\":\"memory\"}",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls memory; web/test/fixtures/tool-outputs/capture/capture.cjs memory-add",
+  "note": ""
+}

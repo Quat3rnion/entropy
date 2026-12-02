@@ -1,0 +1,13 @@
+{
+  "file": "diagnostics-lsp-empty",
+  "name": "diagnostics",
+  "arguments": {
+    "path": "src/lib.rs",
+    "text": "pub fn add(a: u32, b: u32) -> u32 {\n    a + \"b\"\n}\n\npub fn unused() {\n    let x = 5;\n}\n"
+  },
+  "output": "diagnostics for src/lib.rs via rust-analyzer: status: ok\nno diagnostics reported",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls diagnostics; web/test/fixtures/tool-outputs/capture/capture.cjs diagnostics-lsp-empty",
+  "note": ""
+}

@@ -1,0 +1,13 @@
+{
+  "file": "browser-click",
+  "name": "browser",
+  "arguments": {
+    "action": "click",
+    "selector": "#go"
+  },
+  "output": "clicked",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls browser; web/test/fixtures/tool-outputs/capture/capture.cjs browser-click",
+  "note": ""
+}

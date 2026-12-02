@@ -1,0 +1,12 @@
+{
+  "file": "symbol_navigation",
+  "name": "symbol_navigation",
+  "arguments": {
+    "pattern": "add"
+  },
+  "output": "src/lib.rs:2:pub fn add(a: u32, b: u32) -> u32 {\nsrc/lib.rs:26:fn adds() {\npy/test_math.py:3:def test_adds():\n",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls symbol_navigation; web/test/fixtures/tool-outputs/capture/capture.cjs symbol_navigation",
+  "note": ""
+}

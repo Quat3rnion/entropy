@@ -1,0 +1,12 @@
+{
+  "file": "managed_shell-fail",
+  "name": "managed_shell",
+  "arguments": {
+    "command": "echo to-out; echo to-err >&2; exit 3"
+  },
+  "output": "exit 3 applied [] denied []\nto-out\n\nstderr:\nto-err\n\n[non-zero exit; inspect stderr and fix before retrying]\n[terminal default · cwd . · env +0 · exit 3]",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls managed_shell; web/test/fixtures/tool-outputs/capture/capture.cjs managed_shell-fail",
+  "note": ""
+}

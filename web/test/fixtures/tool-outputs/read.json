@@ -1,0 +1,14 @@
+{
+  "file": "read",
+  "name": "read",
+  "arguments": {
+    "limit": 12,
+    "offset": 0,
+    "path": "src/lib.rs"
+  },
+  "output": "     1\t/// Adds two numbers.\n     2\tpub fn add(a: u32, b: u32) -> u32 {\n     3\t    a + b\n     4\t}\n     5\t\n     6\tpub struct Counter {\n     7\t    pub value: u32,\n     8\t}\n     9\t\n    10\timpl Counter {\n    11\t    pub fn bump(&mut self) -> u32 {\n    12\t        self.value = add(self.value, 1);\n[0-12 of 44 lines] continue with offset 12\n",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls read; web/test/fixtures/tool-outputs/capture/capture.cjs read",
+  "note": ""
+}

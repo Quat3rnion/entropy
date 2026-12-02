@@ -1,0 +1,12 @@
+{
+  "file": "diagnostics-lsp-error",
+  "name": "diagnostics",
+  "arguments": {
+    "path": "src/broken.rs"
+  },
+  "output": "diagnostics for src/broken.rs via rust-analyzer: status: ok\n1:4:error [rustc] mismatched types\nexpected `u32`, found `&str`\n0:19:hint [rustc] expected `u32` because of return type",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls diagnostics; web/test/fixtures/tool-outputs/capture/capture.cjs diagnostics-lsp-error",
+  "note": ""
+}

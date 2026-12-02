@@ -1,0 +1,12 @@
+{
+  "file": "schedule-list",
+  "name": "schedule",
+  "arguments": {
+    "action": "list"
+  },
+  "output": "[{\"id\":\"sch-eea83958-f0ed-4545-add9-e4b57dab21d9\",\"card_id\":\"\",\"project_id\":\"prj-968661fb-ed9f-4c8a-aad4-3911bea26dc2\",\"target\":{\"type\":\"prompt\",\"text\":\"Check the nightly build\"},\"kind\":{\"type\":\"interval\",\"seconds\":86400},\"enabled\":true,\"next_at\":\"2026-12-03T16:32:45.952348782Z\",\"last_at\":null}]",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls schedule; web/test/fixtures/tool-outputs/capture/capture.cjs schedule-list",
+  "note": ""
+}

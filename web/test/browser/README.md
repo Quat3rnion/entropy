@@ -228,3 +228,13 @@ sent and received tint, Markdown, the six-line clamp with "more", files with the
 lists only readers; `✓ delivered`, `✓✓ 1/3 read`, `✓✓ read`, "time unknown"), Zen folding (`· 2 messages`), the card transcript with a
 child-card block (`~` usage, result, Open card), the inspector and session Conversations tabs, the Ops view with filters, a nested thread,
 the operator reply, a refused send, the thread-endpoint 404 fallback, a read error, a viewer, and 360px by keyboard.
+
+## Tool call families (M7.34)
+
+`suites/m734.cjs` renders every tool family from real outputs captured on a scratch controller (`test/fixtures/tool-outputs/*.json`;
+`capture/README.md` there says how to capture them again). Each fixture goes through `window.__sse` as a `tool_call` and a
+`tool_result` (as in m726); attachment and screenshot images are served by `page.route`, so the pass writes nothing. It checks the row
+anatomy (family icon and accent, status, summary, chips), keyboard expand, Raw exactness against the captured output, the per-family
+bodies (failing tests first, diagnostics by severity, grep highlights, git groups, web cards, memory changes, MCP content types), side by
+side diffs at desktop and unified only at 360px, honest empty and error states, Zen folding, and no sideways overflow at 360px. A row
+holds one `summary`; tests use `row.locator(':scope > summary')`.

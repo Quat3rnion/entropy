@@ -1,0 +1,13 @@
+{
+  "file": "grep",
+  "name": "grep",
+  "arguments": {
+    "glob": "*.rs",
+    "pattern": "add"
+  },
+  "output": "src/lib.rs:2:pub fn add(a: u32, b: u32) -> u32 {\nsrc/lib.rs:12:self.value = add(self.value, 1);\nsrc/lib.rs:26:fn adds() {\nsrc/lib.rs:27:assert_eq!(add(2, 2), 4);\nsrc/lib.rs:38:assert_eq!(add(2, 2), 5, \"two and two\");\n",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls grep; web/test/fixtures/tool-outputs/capture/capture.cjs grep",
+  "note": ""
+}

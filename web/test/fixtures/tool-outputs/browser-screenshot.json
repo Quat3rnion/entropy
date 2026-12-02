@@ -1,0 +1,12 @@
+{
+  "file": "browser-screenshot",
+  "name": "browser",
+  "arguments": {
+    "action": "screenshot"
+  },
+  "output": "{\"attachment_id\":\"att-cee287b1-a326-438d-bc52-4b53dc46dac2\",\"id\":\"shot-9db50db5-ea82-4535-ac55-378efddd3285\",\"path\":\"/arboretum/entropy-m734/cap/state/screenshots/shot-9db50db5-ea82-4535-ac55-378efddd3285.png\",\"title\":\"Capture fixture page\"}",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls browser; web/test/fixtures/tool-outputs/capture/capture.cjs browser-screenshot",
+  "note": ""
+}

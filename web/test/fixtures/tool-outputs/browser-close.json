@@ -1,0 +1,12 @@
+{
+  "file": "browser-close",
+  "name": "browser",
+  "arguments": {
+    "action": "close"
+  },
+  "output": "browser closed",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls browser; web/test/fixtures/tool-outputs/capture/capture.cjs browser-close",
+  "note": ""
+}

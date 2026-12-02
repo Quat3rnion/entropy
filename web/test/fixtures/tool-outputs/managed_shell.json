@@ -1,0 +1,12 @@
+{
+  "file": "managed_shell",
+  "name": "managed_shell",
+  "arguments": {
+    "command": "ls src && echo done"
+  },
+  "output": "exit 0 applied [] denied []\ngreet.js\nlib.rs\ndone\n\n[terminal default · cwd . · env +0 · exit 0]",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls managed_shell; web/test/fixtures/tool-outputs/capture/capture.cjs managed_shell",
+  "note": ""
+}
