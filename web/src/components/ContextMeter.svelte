@@ -8,7 +8,22 @@
   import {ui} from '../lib/store.svelte.js';
   import {relTime, clock} from '../lib/format.js';
   import {contextView, contextFacts, COMPACT_AT} from '../lib/context.js';
-  let {snap = null, compact = false, empty = 'hide', name = 'Context'} = $props();
+  import {api} from '../lib/api.js';
+  import SpendMark from './SpendMark.svelte';
+  let {snap = null, compact = false, empty = 'hide', name = 'Context', spendingPath = ''} = $props();
+  let spend = $state(null);
+  $effect(() => {
+    const path = spendingPath;
+    snap; // Reload recorded spend when the meter receives another measurement.
+    if (!path) { spend = null; return; }
+    const ctl = new AbortController();
+    api(path, {signal: ctl.signal}).then(data => {
+      if (!ctl.signal.aborted) spend = {path, data};
+    }).catch(() => {
+      if (!ctl.signal.aborted) spend = null;
+    });
+    return () => ctl.abort();
+  });
   const v = $derived(contextView(snap));
   const facts = $derived(contextFacts(snap, t => `${relTime(t, ui.now)} (${clock(t)})`));
   // The ring: the arc is the share of the window, capped at a full circle. pathLength 100 makes the dash a percent.
@@ -40,3 +55,4 @@
     </InfoNote>
   </span>
 {/if}
+<SpendMark row={spend?.path === spendingPath ? spend.data : null} />

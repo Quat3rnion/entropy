@@ -86,6 +86,7 @@ pub enum AgentError {
     ScriptExhausted,
     Tool(String),
     InteractionPending(String),
+    SpendingPaused(String),
     ForgePending(Box<crate::forge_wait::Parked>),
     NoAdapter(InferenceRoute),
     /// The run panicked mid-flight: the session is marked unknown and waits
@@ -101,6 +102,7 @@ impl fmt::Display for AgentError {
             Self::ScriptExhausted => write!(f, "scripted model has no more responses"),
             Self::Tool(msg) => write!(f, "tool error: {msg}"),
             Self::InteractionPending(id) => write!(f, "waiting for interaction {id}"),
+            Self::SpendingPaused(reason) => f.write_str(reason),
             Self::ForgePending(wait) => f.write_str(&wait.label()),
             Self::NoAdapter(route) => write!(f, "no adapter for {route:?}"),
             Self::Panicked(what) => {
@@ -184,6 +186,21 @@ pub struct ModelUsage {
 pub trait ModelAdapter: Send {
     fn route(&self) -> InferenceRoute;
     fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError>;
+    #[doc(hidden)]
+    fn infer_with_spending(
+        &self,
+        messages: &[ModelMessage],
+        spend: Option<&crate::spending::RunSpend<'_>>,
+    ) -> Result<ModelResponse, AgentError> {
+        if let Some(spend) = spend {
+            spend.admit()?;
+        }
+        self.infer(messages)
+    }
+    #[doc(hidden)]
+    fn records_requests(&self) -> bool {
+        false
+    }
     /// Text already sent to observers when an inference was interrupted.
     fn take_partial(&self) -> String {
         String::new()
@@ -969,6 +986,31 @@ impl AgentLoop {
         let mut inference_errors = 0;
         let mut usage_tools = BTreeMap::<String, ToolCount>::new();
         let mut previous_model_tools = Vec::new();
+        let spending = options
+            .interactions
+            .zip(ctx.services.project.as_deref())
+            .map(|(scope, project)| crate::spending::RunSpend {
+                controller: scope.controller,
+                project,
+                card: scope.card_id,
+                session: options
+                    .usage_session_id
+                    .or(session_id.as_deref())
+                    .unwrap_or_default(),
+                attempt: &attempt_id,
+                agent: &agent_name,
+                call_budget: options.card_budget,
+                details: UsageDetails {
+                    project_id: Some(project.into()),
+                    kind: options.usage_kind,
+                    card_id: scope.card_id.map(str::to_string),
+                    parent_session_id: options
+                        .subagent
+                        .as_ref()
+                        .map(|child| child.parent_session_id.to_string()),
+                    ..UsageDetails::default()
+                },
+            });
         let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let result: Result<Vec<Step>, AgentError> = (|| {
                 if let Some(extra) = options.system_extra {
@@ -1299,13 +1341,17 @@ impl AgentLoop {
                     let response = if let Some(call) = first_task.take() {
                         ModelResponse::ToolCalls(vec![call])
                     } else {
-                        if let Some((ledger, card)) = options.card_budget {
+                        if let Some((ledger, card)) =
+                            options.card_budget.filter(|_| spending.is_none())
+                        {
                             ledger.charge_model_call(card).map_err(AgentError::Tool)?;
                         }
                         requests += 1;
-                        let result = adapter.infer(&messages).inspect_err(|_| {
-                            inference_errors += 1;
-                        });
+                        let result = adapter
+                            .infer_with_spending(&messages, spending.as_ref())
+                            .inspect_err(|_| {
+                                inference_errors += 1;
+                            });
                         if cancelled() {
                             return Ok(steps);
                         }
@@ -1509,8 +1555,7 @@ impl AgentLoop {
                                                         track_paths.then_some(&mut paths),
                                                         None,
                                                         &call.id,
-                                                    ) }
-                                                    .map_err(|e| e.to_string());
+                                                    ) };
                                                 (result, paths)
                                             })
                                         })
@@ -1520,7 +1565,9 @@ impl AgentLoop {
                                         .map(|handle| {
                                             handle.join().unwrap_or_else(|_| {
                                                 (
-                                                    Err("tool thread panicked".to_string()),
+                                                    Err(crate::tools::ToolError::Workspace(
+                                                        "tool thread panicked".into(),
+                                                    )),
                                                     Default::default(),
                                                 )
                                             })
@@ -1539,10 +1586,20 @@ impl AgentLoop {
                                             1;
                                     }
                                 }
+                                let mut spending_pause = None;
                                 for (call, (outcome, paths)) in calls.iter().zip(outcomes) {
                                     let result = match outcome {
                                         Ok(result) => result,
-                                        Err(error) if error == "interrupted by the operator" => {
+                                        Err(crate::tools::ToolError::SpendingPaused(reason)) => {
+                                            let output = format!("error: {reason}");
+                                            spending_pause.get_or_insert(reason);
+                                            ToolResult {
+                                                output,
+                                                log_handle: None,
+                                                revision: None,
+                                            }
+                                        }
+                                        Err(crate::tools::ToolError::Interrupted(error)) => {
                                             ToolResult {
                                                 output: format!("error: {error}"),
                                                 log_handle: None,
@@ -1554,7 +1611,9 @@ impl AgentLoop {
                                             log_handle: None,
                                             revision: None,
                                         },
-                                        Err(error) => return Err(AgentError::Tool(error)),
+                                        Err(error) => {
+                                            return Err(AgentError::Tool(error.to_string()))
+                                        }
                                     };
                                     let step = Step {
                                         tool: Some(call.name.clone()),
@@ -1613,6 +1672,9 @@ impl AgentLoop {
                                         None,
                                     );
                                     steps.push(step);
+                                }
+                                if let Some(reason) = spending_pause {
+                                    return Err(AgentError::SpendingPaused(reason));
                                 }
                                 append_tool_images(
                                     &mut messages,
@@ -1947,6 +2009,12 @@ impl AgentLoop {
                                             }
                                             return Err(AgentError::InteractionPending(id));
                                         }
+                                        Err(crate::tools::ToolError::SpendingPaused(reason)) => {
+                                            if let Some(ledger) = options.effects {
+                                                let _ = ledger.complete(&key, &reason);
+                                            }
+                                            return Err(AgentError::SpendingPaused(reason));
+                                        }
                                         Err(crate::tools::ToolError::ForgePending(wait)) => {
                                             let output = wait.label();
                                             if let Some(ledger) = options.effects {
@@ -2169,7 +2237,11 @@ impl AgentLoop {
         } else {
             TraceOutcome::Failed
         };
-        if let (Some(lifecycle), Some(run_id)) = (options.lifecycle, options.run_id) {
+        if let Some((lifecycle, run_id)) = options
+            .lifecycle
+            .zip(options.run_id)
+            .filter(|_| !matches!(result, Err(AgentError::SpendingPaused(_))))
+        {
             let kind = if result.is_err() {
                 TerminalKind::Blocked
             } else if options.interactions.is_none()
@@ -2194,7 +2266,10 @@ impl AgentLoop {
                 // A panicking run is reconciled by an operator, not replayed:
                 // unknown beats the generic failed marking.
                 SessionStatus::Unknown
-            } else if matches!(result, Err(AgentError::InteractionPending(_))) {
+            } else if matches!(
+                result,
+                Err(AgentError::InteractionPending(_) | AgentError::SpendingPaused(_))
+            ) {
                 SessionStatus::Waiting
             } else if result.is_ok() {
                 SessionStatus::Completed
@@ -2212,6 +2287,21 @@ impl AgentLoop {
                     .ok()
                     .and_then(|session| session.as_ref().map(|s| s.id.clone()))
             });
+            if let Some(spending) = spending.filter(|_| adapter.records_requests()) {
+                previous_model_tools.push(usage_tools);
+                let rows = adapter.model_usage().unwrap_or_default();
+                let tools = rows
+                    .into_iter()
+                    .zip(previous_model_tools)
+                    .map(|(row, tools)| (row.provider.id, row.provider.model, tools));
+                spending
+                    .finish_tools(
+                        recorded_parent.as_deref().unwrap_or(spending.session),
+                        tools,
+                    )
+                    .map_err(AgentError::Tool)?;
+                return result;
+            }
             let fallback_model = options
                 .agent
                 .map(|a| a.model.clone())

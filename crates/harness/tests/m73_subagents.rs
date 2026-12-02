@@ -272,7 +272,7 @@ fn task_runs_fresh_child_and_returns_a_linked_result() {
     let summary: Value = serde_json::from_str(&summary).unwrap();
     assert_eq!(summary["input_tokens"], 19);
     assert_eq!(summary["output_tokens"], 6);
-    assert_eq!(summary["records"], 2);
+    assert_eq!(summary["records"], 3); // Two parent requests and one child request.
 }
 
 #[test]

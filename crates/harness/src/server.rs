@@ -2280,6 +2280,66 @@ impl Api {
                     Err(_) => ok(json!({"card_id": card_id, "status": "unavailable"})),
                 }
             }
+            (method @ ("GET" | "PUT"), ["api", "projects", id, "spending"]) => {
+                if let Err(err) = self.controller.board.project(id) {
+                    return not_found(&err.to_string());
+                }
+                let result = if method == "PUT" {
+                    serde_json::from_str(body)
+                        .map_err(|e| e.to_string())
+                        .and_then(|limits| {
+                            crate::spending::save_project(&self.controller, id, &limits)
+                        })
+                } else {
+                    crate::spending::project_view(&self.controller, id)
+                };
+                result.map_or_else(|err| bad(&err), ok)
+            }
+            ("GET", ["api", "projects", id, "spending", "cards"]) => {
+                if let Err(err) = self.controller.board.project(id) {
+                    return not_found(&err.to_string());
+                }
+                crate::spending::board_view(&self.controller, id).map_or_else(|err| bad(&err), ok)
+            }
+            ("GET", ["api", "projects", id, "spending", "chat"]) => {
+                if let Err(err) = self.controller.board.project(id) {
+                    return not_found(&err.to_string());
+                }
+                crate::spending::session_view(&self.controller, id, &format!("chat:{id}"))
+                    .map_or_else(|err| bad(&err), ok)
+            }
+            ("GET", ["api", "sessions", id, "spending"]) => {
+                let project = match self.controller.sessions.get(id) {
+                    Ok(Some(session)) => session.project,
+                    Ok(None) => return not_found("session not found"),
+                    Err(err) => return bad(&err.to_string()),
+                };
+                crate::spending::session_view(&self.controller, &project, id)
+                    .map_or_else(|err| bad(&err), ok)
+            }
+            (method @ ("GET" | "PUT"), ["api", "cards", id, "spending"]) => {
+                let card = match self.controller.board.card(id) {
+                    Ok(card) => card,
+                    Err(err) => return not_found(&err.to_string()),
+                };
+                let result = if method == "PUT" {
+                    serde_json::from_str(body)
+                        .map_err(|e| e.to_string())
+                        .and_then(|limits| {
+                            crate::spending::save_card(&self.controller, &card, &limits)
+                        })
+                } else {
+                    crate::spending::card_view(&self.controller, &card)
+                };
+                result.map_or_else(|err| bad(&err), ok)
+            }
+            ("POST", ["api", "cards", id, "spending", "resume"]) => {
+                match self.controller.board.resume_spending(id, true) {
+                    Ok(true) => ok(json!({"resumed":true})),
+                    Ok(false) => bad("This card is not paused by a spending limit."),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
             ("GET", ["api", "cards", card_id, "patch"]) => {
                 match self.controller.journal.recover(card_id) {
                     Ok(state) => ok(json!(state.patch)),

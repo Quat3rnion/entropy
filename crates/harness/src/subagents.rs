@@ -1,5 +1,5 @@
 //! Child runs start with a new prompt, but keep the parent's project and policy.
-use crate::agent::{AgentLoop, InferenceRouter, ProjectPolicy, RunOptions, ToolCall};
+use crate::agent::{AgentError, AgentLoop, InferenceRouter, ProjectPolicy, RunOptions, ToolCall};
 use crate::agents::AgentDefinition;
 use crate::chat_model::ChatEvent;
 use crate::chat_tools::{ContextSink, Failover, ProviderAdapter};
@@ -269,10 +269,11 @@ impl Tasks<'_> {
                 .sessions
                 .append(&child.id, "thinking", &thinking);
         }
+        let error_message = result.as_ref().err().map(ToString::to_string);
         let message = match &result {
             Ok(text) if status == "done" => text,
             _ if status == "stopped" => "Subagent stopped.",
-            Err(error) => error,
+            Err(_) => error_message.as_deref().unwrap_or_default(),
             Ok(_) => unreachable!(),
         };
         let excerpt = bounded(message, 2048);
@@ -311,6 +312,8 @@ impl Tasks<'_> {
                 log_handle: None,
                 revision: None,
             })
+        } else if let Err(AgentError::SpendingPaused(reason)) = result {
+            Err(ToolError::SpendingPaused(reason))
         } else {
             Err(err(output))
         }
@@ -324,7 +327,7 @@ impl Tasks<'_> {
         card: Option<&str>,
         call_id: &str,
         prompt: &str,
-    ) -> (Result<String, String>, String) {
+    ) -> (Result<String, AgentError>, String) {
         let run = || -> Result<_, String> {
             let (provider, remaining) = self
                 .controller
@@ -461,8 +464,7 @@ impl Tasks<'_> {
                 );
                 run.join()
                     .map_err(|_| "subagent thread panicked".to_string())
-            })?
-            .map_err(|err| err.to_string());
+            })?;
             #[cfg(target_os = "linux")]
             let _ = crate::terminal::end_run(&self.controller.dir, &child.id);
             let _ = self
@@ -475,7 +477,7 @@ impl Tasks<'_> {
                 record.thinking.clone(),
             ))
         };
-        run().unwrap_or_else(|err| (Err(err), String::new()))
+        run().unwrap_or_else(|err| (Err(AgentError::Tool(err)), String::new()))
     }
 }
 

@@ -34,6 +34,7 @@ export const ui = $state({
   cardList: null, cardsError: '', forgeLinks: null, forgeLinksError: '', agents: null, agentsGlobal: null, agentsError: '',
   health: null, usage: null, usageError: '', runs: null, now: Date.now(),
   stalled: null, stalledError: '', stalledAbsent: false, cardCtx: null, cardCtxError: '', transcriptRev: 0, convoFocus: null,
+  cardSpending: null,
   interactions: null, interactionsError: '', interactionsAbsent: false, interactionsRev: 0, chatOpenSession: '', chatBound: {},
   receipts: [], lastTick: null, readiness: null, readinessError: '', readyDismissed: readDismissed(), createOpen: false,
   busy: false, notice: '', failure: '', celebration: null,
@@ -115,7 +116,7 @@ export async function refreshBoard() {
   if (token !== boardToken || project !== ui.project) return;
   ui.board = next.board; ui.settings = next.settings; ui.boardErrors = next.errors; ui.loadedAt = Date.now();
   noteDone(project, next.board?.cards);
-  refreshMeta(project); refreshCardList(); refreshSections(); refreshForgeLinks(); refreshStalled(); refreshCardContext(); refreshInteractions();
+  refreshMeta(project); refreshCardList(); refreshSections(); refreshForgeLinks(); refreshStalled(); refreshCardContext(); refreshInteractions(); refreshCardSpending(project, token);
 }
 
 // M7.38: cards this browser sees move to done. Only a confirmed controller read counts (an optimistic local move can still be refused), and
@@ -179,6 +180,16 @@ export async function refreshCardContext() {
   } catch (e) { if (project === ui.project) ui.cardCtxError = e.message; }
 }
 export const cardContextOf = id => ui.cardCtx?.[id] ?? null;
+export const cardSpendingOf = id => ui.cardSpending?.[id] ?? null;
+
+async function refreshCardSpending(project, token) {
+  try {
+    const rows = await api(`/projects/${enc(project)}/spending/cards`);
+    if (project === ui.project && token === boardToken) ui.cardSpending = rows;
+  } catch (e) {
+    if (project === ui.project && token === boardToken) ui.cardSpending = null;
+  }
+}
 
 export async function refreshCardList() {
   const project = ui.project;
@@ -271,6 +282,7 @@ export function openProject(id, name = '') {
     doneWatch.reset(); ui.celebration = null;
     boardToken++; ui.board = null; ui.settings = null; ui.meta = {}; ui.boardErrors = []; ui.cardList = null; ui.cardsError = ''; ui.forgeLinks = null; ui.forgeLinksError = ''; ui.sections = null; ui.sectionsError = ''; ui.stalled = null; ui.stalledError = ''; ui.stalledAbsent = false; ui.cardCtx = null; ui.cardCtxError = ''; ui.interactions = null; ui.interactionsError = ''; ui.interactionsAbsent = false;
     selectCard(''); ui.sessions = null; ui.session = '';
+    ui.cardSpending = null;
     refreshSessions();
     ui.notice = ui.failure = '';
   }

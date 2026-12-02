@@ -29,6 +29,7 @@ pub enum ToolError {
     Workspace(String),
     Io(String),
     InteractionPending(String),
+    SpendingPaused(String),
     ForgePending(Box<crate::forge_wait::Parked>),
 }
 
@@ -42,6 +43,7 @@ impl fmt::Display for ToolError {
             Self::Workspace(msg) => write!(f, "workspace error: {msg}"),
             Self::Io(msg) => write!(f, "tool error: {msg}"),
             Self::InteractionPending(id) => write!(f, "waiting for interaction {id}"),
+            Self::SpendingPaused(reason) => f.write_str(reason),
             Self::ForgePending(wait) => f.write_str(&wait.label()),
         }
     }

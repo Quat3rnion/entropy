@@ -295,17 +295,21 @@ impl BudgetLedger {
     }
 
     pub(crate) fn charge_model_call(&self, card_id: &str) -> Result<(), String> {
+        self.allow_model_call(card_id)?;
+        self.add_usage(
+            card_id,
+            &Usage {
+                calls: 1,
+                cost: Some(0.0),
+                ..Usage::default()
+            },
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn allow_model_call(&self, card_id: &str) -> Result<(), String> {
         match self.status_for(card_id, false).map_err(|e| e.to_string())? {
-            RunStatus::Active => self
-                .add_usage(
-                    card_id,
-                    &Usage {
-                        calls: 1,
-                        cost: Some(0.0),
-                        ..Usage::default()
-                    },
-                )
-                .map_err(|e| e.to_string()),
+            RunStatus::Active => Ok(()),
             RunStatus::Paused(reason) | RunStatus::Blocked(reason) => {
                 Err(format!("Card budget: {reason}"))
             }
