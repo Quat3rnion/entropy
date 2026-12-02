@@ -446,6 +446,7 @@ impl Controller {
                 checks: outcome.checks,
                 error: Some(reason),
                 steps_summary: outcome.steps_summary,
+                instructions: outcome.instructions,
             });
         }
         Ok(outcome)
@@ -470,6 +471,7 @@ impl Controller {
         answers: &[crate::interactions::Interaction],
         sink: Option<&mut dyn FnMut(chat_model::ChatEvent)>,
         kind: UsageKind,
+        instruction_paths: &mut Vec<String>,
     ) -> Result<ChatTurn, String> {
         let agent = self.agents.global().map_err(|e| e.to_string())?;
         // The operator chose "allow everything" for the orchestrator; seed
@@ -566,11 +568,20 @@ impl Controller {
             }
         }
         let (goal, images) = chat_user_parts(input, attachments, vision);
-        let root = self
-            .board
-            .project(project_id)
-            .ok()
-            .and_then(|project| project.directory)
+        let project = self.board.project(project_id).ok();
+        let project_root = project
+            .as_ref()
+            .and_then(|project| project.directory.as_deref())
+            .map(std::path::Path::new);
+        let saved = session_id
+            .map(|id| self.sessions.instructions(id))
+            .transpose()?
+            .flatten();
+        let mut instructions = crate::instructions::Instructions::new(project_root, saved);
+        if let Some(project) = project.as_ref() {
+            instructions.load_initial(&self.dir, &project.instructions);
+        }
+        let root = project_root
             .map(PathBuf::from)
             .unwrap_or_else(|| scratch_root().join("chat"));
         let _ = std::fs::create_dir_all(&root);
@@ -635,7 +646,13 @@ impl Controller {
                     interaction_wait: self.interaction_wait,
                     ..crate::agent::RunOptions::default()
                 };
-                let outcome = loop_.run_with(&goal, policy, &ctx, options);
+                let outcome = loop_.run_with_instructions(
+                    &goal,
+                    policy,
+                    &ctx,
+                    options,
+                    Some(&mut instructions),
+                );
                 drop(observer);
                 outcome
             });
@@ -683,6 +700,10 @@ impl Controller {
                 Err(_) => (Err("the chat run panicked".to_string()), Vec::new()),
             }
         });
+        *instruction_paths = instructions.paths();
+        if let Some(id) = session_id {
+            self.sessions.save_instructions(id, &instructions)?;
+        }
         result?;
         let record = record.lock().map_err(|e| e.to_string())?.clone();
         let context = self.usage.context(scope, &scope_id).ok().flatten();
@@ -2106,6 +2127,7 @@ impl Controller {
                                 &answers,
                                 sink,
                                 kind,
+                                &mut response.instructions,
                             );
                             match outcome {
                                 Ok(turn) => {

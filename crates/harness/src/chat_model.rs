@@ -69,6 +69,8 @@ pub enum ChatEvent {
     Thinking(String),
     /// Answer text.
     Delta(String),
+    /// Newly loaded repository guidance. Only paths are streamed.
+    Instructions { paths: Vec<String> },
     /// The model called a tool.
     ToolCall {
         id: String,

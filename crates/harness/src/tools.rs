@@ -517,12 +517,16 @@ impl Builtin {
         args: &Value,
         ctx: &ToolContext,
         run: Option<&ToolRun<'_>>,
+        mut touched: Option<&mut std::collections::BTreeSet<PathBuf>>,
     ) -> Result<ToolResult, ToolError> {
         match self {
             Self::Read => {
                 let path = Self::arg_str(args, "path")?;
                 let full = std::fs::read_to_string(ctx.root.join(path))
                     .map_err(|e| ToolError::Io(format!("read {path}: {e}")))?;
+                if let Some(paths) = touched {
+                    paths.insert(ctx.root.join(path));
+                }
                 let revision = Some(crate::types::revision_of(full.as_bytes()));
                 // [CC]-style bounded reads: numbered lines, a window, and an
                 // explicit continuation notice instead of an unbounded dump.
@@ -639,6 +643,11 @@ impl Builtin {
                                 }
                             }
                         }
+                        if mode != "count" {
+                            if let Some(paths) = touched.as_deref_mut() {
+                                paths.insert(entry.clone());
+                            }
+                        }
                     }
                     if mode == "count" && printed.is_empty() {
                         // fall through: count handled below
@@ -662,6 +671,9 @@ impl Builtin {
                         let count = regex.find_iter(&lower).count();
                         if count > 0 {
                             counts.insert(relative, count);
+                            if let Some(paths) = touched.as_deref_mut() {
+                                paths.insert(entry);
+                            }
                         }
                     }
                     output = counts
@@ -832,6 +844,9 @@ impl Builtin {
                     .workspace
                     .edit(&ctx.card_id, path, &ctx.owner, &edited)
                     .map_err(|e: AttributionError| ToolError::Workspace(e.to_string()))?;
+                if let Some(paths) = touched {
+                    paths.insert(ctx.root.join(path));
+                }
                 // Sequential edits by the same owner stay valid: move the
                 // claim's base to the content this card just recorded.
                 let _ = ctx.workspace.rebase(path, &ctx.owner);
@@ -2208,7 +2223,7 @@ impl ToolRegistry {
         ctx: &ToolContext,
         egress: &ToolEgress,
     ) -> Result<ToolResult, ToolError> {
-        self.call_in_run(name, args, ctx, egress, None)
+        self.call_in_run(name, args, ctx, egress, None, None)
     }
 
     pub(crate) fn call_in_run(
@@ -2218,6 +2233,7 @@ impl ToolRegistry {
         ctx: &ToolContext,
         egress: &ToolEgress,
         run: Option<&ToolRun<'_>>,
+        touched: Option<&mut std::collections::BTreeSet<PathBuf>>,
     ) -> Result<ToolResult, ToolError> {
         let builtin = self.known.get(name).copied().ok_or_else(|| {
             ToolError::Missing(format!("{name} (available: {})", self.names().join(", ")))
@@ -2225,7 +2241,7 @@ impl ToolRegistry {
         if !egress.allows(builtin.needs_network()) {
             return Err(ToolError::EgressDenied(name.to_string()));
         }
-        builtin.call(args, ctx, run)
+        builtin.call(args, ctx, run, touched)
     }
 }
 
