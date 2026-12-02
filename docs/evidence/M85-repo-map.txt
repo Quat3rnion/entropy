@@ -1,0 +1,69 @@
+M85: Repository map for agent context
+====================================
+
+Worktree: /arboretum/entropy-wt/repomap, lane/repomap, base e5a61cd.
+
+The controller indexes the enrolled Git checkout or the card's worktree.
+It uses Git's tracked and non-ignored untracked file list. It skips binary
+and oversized files, unsafe paths, and symbolic links. Linux opens each
+path component without following links. No project code runs.
+
+Tree-sitter tags provide definitions and references for Rust, JavaScript,
+TypeScript and TSX, Python, and Go. Other eligible text files can appear
+as paths. The map shows definition headers without their bodies. A
+weighted PageRank over cross-file references ranks paths. References
+and explicit symbol focus also rank definitions inside each path.
+
+One versioned cache under <state>/repo-maps stores the last index for
+each checkout. It records the Git revision and a content revision for
+tracked and untracked working files. Unchanged files keep their tags.
+Changed files are checked by content hash before the parser runs again.
+The cache contains tags, hashes and file metadata, not whole files.
+
+Card runs use the model context window to size the map. Card text, planned
+and assigned paths, and files edited in recent attempts can change its
+ranking. The map is marked as data in the goal. It counts against the
+context meter and is removed before history compaction. A card waits
+at most 250 ms for the index. It can start without a map and records why.
+The tool and read-only Projects view wait at most two seconds and can
+report that the map is not ready. A partial index is identified as such.
+
+The repo_map tool accepts focus_paths, focus_symbols, and budget. The
+tool goes through CallPolicy, including plan mode. It does not read a
+whole checkout when the agent has path-scoped read rules. Control Center
+sets repo_map_budget for the current project. A null setting uses
+automatic sizing; zero omits the automatic map. The Projects page and
+tool renderer show revision, estimated tokens, shown files, and age.
+
+Tree-sitter 0.27.2 requires Rust 1.90. The workspace now declares that
+minimum. Verification used rustc 1.99.1.
+
+Checks
+------
+Rust build and test commands used TMPDIR=/arboretum,
+CARGO_TARGET_DIR=/arboretum/entropy-wt-repomap-target, CARGO_BUILD_JOBS=2,
+and /home/quaternion/Projects/agent-resource-guarding/bin/build-gate.sh quiet.
+
+- RED: cargo test -p harness --test m85_repo_map -- --nocapture:
+  the Projects read fixture failed because the endpoint returned 404.
+- RED: node --test test/repo-map.test.js: the tool output rendered as
+  generic JSON instead of a map.
+- GREEN: cargo test -p harness --test m85_repo_map --test m83_plan_mode
+  -- --nocapture: m85 7 passed, m83 6 passed. Fixtures cover definition
+  headers by language, ranked references and focus, size, cache reuse
+  and refresh, ignored and unsafe files, chat authorization, plan-mode
+  access, context measurement, and map removal under pressure.
+- cargo test --workspace --no-fail-fast: 538 passed, 0 failed, 2 ignored
+  (the opt-in live forge tests). No load-related reruns were needed.
+- cargo build -p entropy-server: passed.
+- cargo fmt --all -- --check: passed.
+- npm test: 467 passed.
+- npm run build: passed, with existing Svelte and large-chunk warnings.
+- Mocked browser suite: SUITES=m785 GREP='m785 ' ./test/browser/scratch.sh:
+  4 passed, 0 failed, 0 skipped. The freshly built scratch controller used
+  port 18787. The preview used port 18788. Requests to the new endpoints
+  were mocked; real write requests were blocked.
+  Screenshots: /arboretum/entropy-repomap-shots-final/m785-map-{desktop,mobile}.png.
+
+Restored web/dist and the three regenerated gate evidence files. Removed
+the scratch Cargo target. Changes are unstaged.

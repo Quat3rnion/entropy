@@ -17,6 +17,7 @@
   import Receipts from './Receipts.svelte';
   import ProjectLocation from './ProjectLocation.svelte';
   import ProjectPlanMode from './ProjectPlanMode.svelte';
+  import RepoMapSettings from './RepoMapSettings.svelte';
   import PathField from './PathField.svelte';
   import SshNote from './SshNote.svelte';
   import {ui, need, submit, refreshBoard, refreshHealth, refreshUsage, refreshAgents, projectRows, projectLabel, locateProject, goTo} from '../lib/store.svelte.js';
@@ -196,6 +197,7 @@
       </section>
 
       <ProjectPlanMode />
+      <RepoMapSettings />
 
     {:else if ui.cc === 'agents'}
       <AgentsView />

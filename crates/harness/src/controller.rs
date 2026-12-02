@@ -2955,6 +2955,7 @@ impl Controller {
                         chat_session: None,
                         chat_input: input,
                         chat_attachments: &[],
+                        context_budget: None,
                         #[cfg(target_os = "linux")]
                         workstation: None,
                     };
@@ -2975,6 +2976,7 @@ impl Controller {
                                     | "forge_status"
                                     | "forge_wait"
                                     | "delegate"
+                                    | "repo_map"
                             )
                             .then_some(run),
                             None,

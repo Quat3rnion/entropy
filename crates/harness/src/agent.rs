@@ -372,6 +372,8 @@ pub struct RunOptions<'a> {
     /// Extra system text appended after the agent's own prompt (memory and
     /// approved-skill context for chat).
     pub system_extra: Option<&'a str>,
+    /// Checkout context for a card run, separate from its durable instructions.
+    pub repo_map: Option<crate::repo_map::Focus>,
     /// Receives each tool call, tool result and approval wait as it happens,
     /// on the loop's own thread.
     pub observer: Option<&'a (dyn Fn(crate::chat_model::ChatEvent) + Sync)>,
@@ -429,6 +431,7 @@ impl Default for RunOptions<'_> {
             user_images: &[],
             audit_goal: None,
             system_extra: None,
+            repo_map: None,
             observer: None,
             tool_errors_to_model: false,
             plan_read_only: false,
@@ -784,6 +787,7 @@ impl AgentLoop {
                 chat_session: options.task_parent,
                 chat_input: options.audit_goal.unwrap_or(goal),
                 chat_attachments: options.task_attachments,
+                context_budget: adapter.context_budget().or(options.context_budget),
                 #[cfg(target_os = "linux")]
                 workstation: work,
             });
@@ -971,6 +975,61 @@ impl AgentLoop {
                     system.push_str("\n\n");
                     system.push_str(extra);
                 }
+                let mut repo_map = None;
+                if let Some(focus) = options.repo_map.as_ref() {
+                    let permitted = allows(&"repo_map".into())
+                        && call_policy.as_ref().is_some_and(|policy| {
+                            ["repo_map", "read"].into_iter().all(|tool| {
+                                policy
+                                    .check_inherited(tool, &serde_json::json!({}), ancestors)
+                                    .is_ok_and(|check| !check.denied && check.ask.is_empty())
+                            })
+                        });
+                    if permitted {
+                        let settings = ctx
+                            .board
+                            .as_ref()
+                            .zip(ctx.services.project.as_deref())
+                            .and_then(|(board, id)| board.project_settings(id).ok());
+                        if let Some(settings) = settings {
+                            let budget = crate::repo_map::budget(
+                                settings.repo_map_budget,
+                                adapter.context_budget().or(options.context_budget),
+                            );
+                            if budget != 0 {
+                                let wait = options.deadline.map_or(
+                                    crate::repo_map::RUN_WAIT,
+                                    |deadline| {
+                                        deadline
+                                            .saturating_duration_since(std::time::Instant::now())
+                                            .min(crate::repo_map::RUN_WAIT)
+                                    },
+                                );
+                                let (map, notice) = crate::repo_map::get(
+                                    &ctx.root,
+                                    crate::sandbox::Sandbox {
+                                        settings,
+                                        read_only: true,
+                                        state_dir: ctx.services.state_dir.clone(),
+                                    },
+                                    focus.clone(),
+                                    budget,
+                                    wait,
+                                )
+                                .context();
+                                repo_map = map;
+                                if let Some(notice) = notice {
+                                    let text =
+                                        format!("Run started without a repository map: {notice}");
+                                    if let Some((sessions, id)) = session_scope {
+                                        let _ = sessions.append(id, "system", &text);
+                                    }
+                                    system.push_str(&format!("\n\n{text}"));
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut messages = vec![ModelMessage::System(system.clone())];
                 if let Some(instructions) = instructions.as_deref_mut() {
                     refresh_instructions(&mut messages[0], &system, instructions, options.observer);
@@ -978,11 +1037,17 @@ impl AgentLoop {
                 if let Some(history) = options.history {
                     messages.extend(history.iter().cloned());
                 }
+                // Repo text is context data, not part of the system prompt.
+                let mut goal_text = goal.to_owned();
+                let mut mapped_goal = repo_map.map(|map| {
+                    goal_text.push_str(&map);
+                    messages.len()
+                });
                 messages.push(if options.user_images.is_empty() {
-                    ModelMessage::User(goal.to_string())
+                    ModelMessage::User(goal_text)
                 } else {
                     ModelMessage::UserImages {
-                        text: goal.to_string(),
+                        text: goal_text,
                         images: options.user_images.to_vec(),
                     }
                 });
@@ -1096,8 +1161,29 @@ impl AgentLoop {
                     // The system prompt and the recent window survive; the elided
                     // middle is summarized so constraints and open work survive.
                     if let Some(budget) = adapter.context_budget().or(options.context_budget) {
-                        let tokens: usize =
+                        let mut tokens: usize =
                             messages.iter().map(crate::chat_tools::message_tokens).sum();
+                        if tokens > budget {
+                            if let Some(index) = mapped_goal.take() {
+                                let message = &mut messages[index];
+                                tokens -= crate::chat_tools::message_tokens(message);
+                                match message {
+                                    ModelMessage::User(text)
+                                    | ModelMessage::UserImages { text, .. } => {
+                                        text.truncate(goal.len())
+                                    }
+                                    _ => unreachable!("mapped card goal is a user message"),
+                                }
+                                tokens += crate::chat_tools::message_tokens(message);
+                                if let Some((sessions, id)) = session_scope {
+                                    let _ = sessions.append(
+                                        id,
+                                        "system",
+                                        "Repository map removed to free context space.",
+                                    );
+                                }
+                            }
+                        }
                         if tokens > budget {
                             let compact_messages: Vec<crate::compaction::CompactMessage> = messages
                                 .iter()

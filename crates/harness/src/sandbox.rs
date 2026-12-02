@@ -37,6 +37,9 @@ pub struct ProjectSettings {
     pub offline: bool,
     pub local_only: bool,
     pub plan_mode: bool,
+    /// Token budget for repository map context. None uses the model window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_map_budget: Option<usize>,
     pub sandbox: Policy,
     /// Operator-defined local regression command. It runs in the verifier sandbox.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -285,6 +288,10 @@ pub(crate) fn reserved_env(name: &str) -> bool {
 impl Sandbox {
     pub fn assert_root(&self, root: &Path) -> Result<(), String> {
         self.mount_paths(root).map(|_| ())
+    }
+
+    pub(crate) fn checked_root(&self, root: &Path) -> Result<PathBuf, String> {
+        self.mount_paths(root).map(|(root, _)| root)
     }
 
     fn mount_paths(&self, root: &Path) -> Result<(PathBuf, Vec<PathBuf>), String> {

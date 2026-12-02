@@ -168,6 +168,39 @@ impl Api {
                 Ok(rows) => ok(json!(rows)),
                 Err(err) => bad(&err),
             },
+            ("GET", ["api", "projects", project_id, "repo-map"]) => {
+                let board = &self.controller.board;
+                let project = match board.project(project_id) {
+                    Ok(project) => project,
+                    Err(crate::board::BoardError::NotFound(_)) => {
+                        return not_found("project not found")
+                    }
+                    Err(error) => return bad(&error.to_string()),
+                };
+                let Some(directory) = project.directory else {
+                    return ok(
+                        json!({"status":"unavailable", "reason":"This project has no enrolled checkout."}),
+                    );
+                };
+                let settings = match board.project_settings(project_id) {
+                    Ok(settings) => settings,
+                    Err(error) => return bad(&error.to_string()),
+                };
+                let budget = crate::repo_map::budget(settings.repo_map_budget, None);
+                let sandbox = crate::sandbox::Sandbox {
+                    settings,
+                    state_dir: Some(self.controller.dir.clone()),
+                    read_only: true,
+                };
+                let view = crate::repo_map::get(
+                    std::path::Path::new(&directory),
+                    sandbox,
+                    crate::repo_map::Focus::default(),
+                    budget,
+                    crate::repo_map::QUERY_WAIT,
+                );
+                ok(json!(view))
+            }
             ("GET", ["api", "projects"]) => match self.controller.board.projects() {
                 Ok(projects) => ok(json!(projects)),
                 Err(err) => bad(&err.to_string()),
@@ -2211,6 +2244,7 @@ impl Api {
                     "offline": settings.offline,
                     "local_only": settings.local_only,
                     "plan_mode": settings.plan_mode,
+                    "repo_map_budget": settings.repo_map_budget,
                     "verification_command": settings.verification_command,
                     "sandbox": settings.sandbox,
                     "transfers": settings.transfers,
@@ -3893,7 +3927,17 @@ fn apply_project_settings(
     } else {
         Value::Object(payload)
     };
-    *settings = serde_json::from_value(worker).map_err(|err| BoardError::Io(err.to_string()))?;
+    let updated: crate::sandbox::ProjectSettings =
+        serde_json::from_value(worker).map_err(|err| BoardError::Io(err.to_string()))?;
+    if updated
+        .repo_map_budget
+        .is_some_and(|budget| budget > crate::repo_map::MAX_BUDGET)
+    {
+        return Err(BoardError::Io(
+            "repo_map_budget must be null or between 0 and 8000 tokens".into(),
+        ));
+    }
+    *settings = updated;
     Ok(())
 }
 
