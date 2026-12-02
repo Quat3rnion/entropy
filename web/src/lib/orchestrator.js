@@ -6,16 +6,6 @@ import {toolSummary, summaryText, parseArgs} from './toolfmt.js';
 export const MAX_TOOL_LINE = 1200;
 export const bound = (text, max = MAX_TOOL_LINE) => { const s = String(text ?? ''); return s.length > max ? {text: s.slice(0, max), cut: s.length - max} : {text: s, cut: 0}; };
 
-// POST /api/chat with input "/help" and no session answers one "/name: description" line per command. That is the only command catalog the controller offers.
-export function parseHelp(text) {
-  const out = [];
-  for (const line of String(text ?? '').split('\n')) {
-    const m = /^(\/[a-z][a-z0-9-]*):\s*(.*)$/.exec(line.trim());
-    if (m && !out.some(x => x.name === m[1])) out.push({name: m[1], description: m[2]});
-  }
-  return out;
-}
-
 // The chat endpoint recognises a skill when its name is in the project scope of the extension catalog, plus the built-in "orchestrator".
 // The skills chat recognises (controller chat(): every project-scope skill, plus user-scope skills that are trusted and enabled).
 export function chatSkillRecords(project, user) {
@@ -33,7 +23,7 @@ export function skillCatalog(records) {
 // The completion token at the caret. A command only counts at the very start of the message (the controller parses it there).
 export function tokenAt(text, caret = String(text ?? '').length) {
   const s = String(text ?? ''), before = s.slice(0, caret);
-  const cmd = /^(\s*)(\/[A-Za-z0-9-]*)$/.exec(before);
+  const cmd = /^(\s*)(\/[A-Za-z0-9_.:-]*)$/.exec(before);
   if (cmd) return {kind: 'command', start: cmd[1].length, end: caret, query: cmd[2].slice(1)};
   const sk = /(^|[^A-Za-z0-9_-])\$([A-Za-z0-9_-]*)$/.exec(before);
   if (sk) return {kind: 'skill', start: caret - sk[2].length - 1, end: caret, query: sk[2]};
@@ -44,12 +34,18 @@ export function tokenAt(text, caret = String(text ?? '').length) {
 
 // GET /api/tools answers names (older controllers) or {name, description, input_schema} records (e9503d7 and later). Only the names are used here.
 export const toolNames = r => (Array.isArray(r) ? [...new Set(r.map(x => (typeof x === 'string' ? x : x && typeof x.name === 'string' ? x.name : '')).filter(Boolean))].sort() : []);
+export function commandWithArguments(text, commands) {
+  const name = /^\s*(\/\S+)\s/.exec(text)?.[1];
+  return commands?.find(x => x.name === name);
+}
+export const commandHint = (text, commands) => commandWithArguments(text, commands)?.argument_hint ?? '';
 export function suggest(token, commands, skills, limit = 8, tools = []) {
   if (!token) return [];
   const q = token.query.toLowerCase(), list = token.kind === 'command' ? commands : token.kind === 'tool' ? (tools ?? []).map(n => ({name: n, description: 'built-in tool'})) : skills;
   const name = x => (token.kind === 'command' ? x.name.slice(1) : x.name).toLowerCase();
   const starts = list.filter(x => name(x).startsWith(q)), has = list.filter(x => !name(x).startsWith(q) && name(x).includes(q));
-  return [...starts, ...has].slice(0, limit).map(x => ({kind: token.kind, name: x.name, insert: token.kind === 'command' ? x.name : token.kind === 'tool' ? '@' + x.name : '$' + x.name, description: x.description}));
+  return [...starts, ...has].slice(0, limit).map(x => ({kind: token.kind, name: x.name, insert: token.kind === 'command' ? x.name : token.kind === 'tool' ? '@' + x.name : '$' + x.name, description: x.description,
+    ...(token.kind === 'command' ? {source: x.source, argument_hint: x.argument_hint, ...(x.conflict ? {conflict: x.conflict} : {})} : {})}));
 }
 
 export function applySuggestion(text, token, item) {

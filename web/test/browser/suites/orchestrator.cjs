@@ -156,6 +156,14 @@ function fakeChat(t, {sessions = [], transcript = {}, skills = [], respond = {},
   t.page.route(/\/api\/sessions(\?.*)?$/, r => r.request().method() === 'GET' ? json(r, sessions.map(s => ({...s, project: P}))) : r.continue());
   t.page.route(/\/api\/sessions\/[^/]+\/transcript$/, r => { const id = r.request().url().split('/').slice(-2)[0]; st.gets.push('transcript ' + id); return json(r, transcript[id] ?? []); });
   t.page.route(/\/api\/extensions\?/, r => { st.gets.push(new URL(r.request().url()).search); return skillsStatus !== 200 ? json(r, {error: 'not found'}, skillsStatus) : json(r, skills); });
+  t.page.route(/\/api\/commands\?/, r => {
+    st.gets.push('commands ' + new URL(r.request().url()).searchParams.get('project'));
+    const list = HELP.split('\n').map(line => {
+      const i = line.indexOf(': ');
+      return {name: line.slice(0, i), description: line.slice(i + 2), source: 'builtin'};
+    });
+    return json(r, list);
+  });
   t.page.route(/\/api\/tools$/, r => { st.gets.push('tools'); return toolsStatus !== 200 ? json(r, {error: 'not found'}, toolsStatus) : json(r, tools); });
   if (usage) t.page.route(/\/api\/usage(\?.*)?$/, r => { const q = new URL(r.request().url()).searchParams.get('session'); st.gets.push('usage' + (q ? ' ' + q : '')); const u = typeof usage === 'function' ? usage(q) : usage; return u.__status ? json(r, {error: u.error}, u.__status) : json(r, u); });
   return st;
@@ -349,11 +357,11 @@ const SUITE = suite('orchestrator', [
     fakeChat(t, {chatError: 'project prj-x does not exist'}); await chatOpen(t); await composer(t).fill('anything'); await t.page.keyboard.press('Enter'); const e = conv(t).locator('[data-chat-error]'); await e.waitFor(); assert.match(await e.innerText(), /refused this message: .*project prj-x does not exist \(400\)/); assert.equal(await conv(t).locator('.msg[data-role=assistant]').count(), 0); assert.equal(await conv(t).locator('.msg[data-role=user]').count(), 1); assert.equal(await composer(t).inputValue(), 'anything', 'a refused message was dropped from the composer');
   }},
   {name: 'chat: slash commands are loaded from the controller the first time "/" is typed, listed with their descriptions, and accepted with the keyboard', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
-    const st = fakeChat(t, {skills: [SK('review')]}); await chatOpen(t); assert.equal(st.calls.length, 0); const box = composer(t); await box.click(); await box.fill('/'); const list = sugg(t, 'Slash commands'); await list.waitFor(); assert.deepEqual(st.calls, [{project_id: t.data.projectId, input: '/help'}], 'the catalog request must have no session and nothing to record');
+    const st = fakeChat(t, {skills: [SK('review')]}); await chatOpen(t); assert.ok(!st.gets.some(x => x.startsWith('commands '))); const box = composer(t); await box.click(); await box.fill('/'); const list = sugg(t, 'Slash commands'); await list.waitFor(); assert.ok(st.gets.includes('commands ' + t.data.projectId)); assert.deepEqual(st.calls, [], 'the catalog must not send a chat message');
     assert.deepEqual(await list.getByRole('option').evaluateAll(es => es.map(e => e.querySelector('b').textContent)), ['/goal', '/plan', '/stop', '/status', '/skills', '/help']); assert.match(await list.getByRole('option').first().innerText(), /Set a persistent goal/); assert.equal(await box.getAttribute('aria-expanded'), 'true'); await t.shot(`ch-suggest-${t.vpName}.png`);
     const cov = await t.page.evaluate(coveredShare, '.suggest'); assert.equal(cov.ok, cov.total, 'the list is covered by ' + cov.bad.join(', ')); await box.fill('/s'); assert.deepEqual(await list.getByRole('option').evaluateAll(es => es.map(e => e.querySelector('b').textContent)), ['/stop', '/status', '/skills']);
     await t.page.keyboard.press('ArrowDown'); assert.equal(await list.getByRole('option').nth(1).getAttribute('aria-selected'), 'true'); assert.equal(await box.getAttribute('aria-activedescendant'), await list.getByRole('option').nth(1).getAttribute('id')); await t.page.keyboard.press('Enter');
-    assert.equal(await box.inputValue(), '/status '); assert.equal(await sugg(t, 'Slash commands').count(), 0); assert.equal(st.calls.length, 1, 'Enter accepted the suggestion and also sent the message'); await box.fill('/go'); await t.page.keyboard.press('Tab'); assert.equal(await box.inputValue(), '/goal ');
+    assert.equal(await box.inputValue(), '/status '); assert.equal(await sugg(t, 'Slash commands').count(), 0); assert.equal(st.calls.length, 0, 'Enter accepted the suggestion and also sent the message'); await box.fill('/go'); await t.page.keyboard.press('Tab'); assert.equal(await box.inputValue(), '/goal ');
     assert.equal(await sugg(t, 'Slash commands').count(), 0, 'a suggestion list opened for the argument'); await box.fill('say /go'); assert.equal(await sugg(t, 'Slash commands').count(), 0, 'commands are only suggested at the start');
   }},
   {name: 'chat: Escape closes the suggestion list and keeps the text; Enter sends; Shift+Enter adds a line; a click chooses a suggestion', needs: ['project'], allowResourceErrors: true, fn: async t => {
@@ -368,7 +376,7 @@ const SUITE = suite('orchestrator', [
   }},
   {name: 'chat: a failed skill or command catalog is said so and chat still works (404 and 500, mocked)', needs: ['project'], allowResourceErrors: true, fn: async t => {
     fakeChat(t, {skillsStatus: 404}); await chatOpen(t); assert.match(await t.page.locator('main').innerText(), /Skills could not be loaded, so only the built-in skill is suggested/); await composer(t).fill('$'); assert.deepEqual(await sugg(t, 'Skills').getByRole('option').evaluateAll(es => es.map(e => e.querySelector('b').textContent)), ['$orchestrator']);
-    await t.page.unroute(/\/api\/chat$/); await t.page.route(/\/api\/chat$/, r => json(r, {error: 'chat is unavailable'}, 500)); await composer(t).fill('/'); await t.page.waitForTimeout(300); assert.match(await t.page.locator('main').innerText(), /Slash commands could not be loaded, so they are not suggested: .*chat is unavailable/); assert.equal(await sugg(t, 'Slash commands').count(), 0);
+    await t.page.unroute(/\/api\/commands\?/); await t.page.route(/\/api\/commands\?/, r => json(r, {error: 'catalog is unavailable'}, 500)); await composer(t).fill('/'); await t.page.getByText(/Slash commands could not be loaded.*catalog is unavailable/).waitFor(); assert.equal(await sugg(t, 'Slash commands').count(), 0);
     await composer(t).fill('plain text'); assert.ok(!(await t.page.getByRole('button', {name: 'Send', exact: true}).isDisabled()));
   }},
   {name: 'chat: a recorded session is chosen from the loaded sessions; its transcript is read from the controller with user, assistant and system roles; the request carries session_id', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {

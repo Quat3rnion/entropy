@@ -26,7 +26,7 @@
   import {chatModelOptions, chatModelFields, modelInfo, chatRouteInEffect} from '../lib/routing.js';
   import {chatContextPath, fromEvent, normalize, pickerTarget, pickerText, windowText} from '../lib/context.js';
   import {isBusy} from '../lib/concurrency.js';
-  import {chatSkillRecords, parseHelp, skillCatalog, actionInfo, actionStatus, visibleActions, toolNames} from '../lib/orchestrator.js';
+  import {chatSkillRecords, skillCatalog, actionInfo, actionStatus, visibleActions, toolNames} from '../lib/orchestrator.js';
   import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, thinkLabel, argsJson, atBottom, approvalPath} from '../lib/chatstream.js';
   import {chatHistory, toolSummary, summaryText} from '../lib/toolfmt.js';
   import AttachmentList from './AttachmentList.svelte';
@@ -42,7 +42,7 @@
   let abortCtl = null;
   const key = $derived(`${ui.project}|${sid}`);
   const turns = $derived(ui.chat[key] ?? []);
-  const catalogLine = $derived(skills ? `${commands ? `${commands.length} commands` : 'Commands load the first time you type /'}, ${skills.length} skills${tools && !toolErr ? ` and ${tools.length} tools` : ''} from the controller.` : '');
+  const catalogLine = $derived(skills ? `${commands ? `${commands.length} commands` : 'Type / to load commands'}, ${skills.length} skills${tools && !toolErr ? ` and ${tools.length} tools` : ''} from the controller.` : '');
   const modelOpts = $derived(chatModelOptions((routes ?? []).filter(r => !r.project_id || r.project_id === ui.project), providers));
   const modelSel = $derived(ui.chatModel[ui.project] ?? '');
   const disabledCount = $derived((providers ?? []).filter(p => !p.enabled).length);
@@ -83,11 +83,19 @@
     try { const [r, u] = await Promise.all([api(`/extensions?kind=skill&scope=project:${p}`), api('/extensions?kind=skill&scope=user')]); if (p === ui.project) skills = skillCatalog(chatSkillRecords(r, u)); } catch (e) { skillErr = e.message; skills = skillCatalog([]); }
     try { const r = await api('/tools'); if (p === ui.project) tools = toolNames(r); } catch (e) { toolErr = e.message; tools = []; }
   }
-  // The command catalog is the controller's own /help answer. It is asked for the first time a "/" is typed, so opening this view only reads. With no
-  // session id the controller records nothing for it.
+  // Reload the read-only catalog each time a slash draft begins.
+  let commandRequest = 0;
   async function loadCommands() {
-    if (cmdLoading || commands || !ui.project) return; cmdLoading = true; const p = ui.project;
-    try { const r = await post('/chat', {project_id: p, input: '/help'}); if (p === ui.project) { commands = parseHelp(r.text); cmdErr = ''; } } catch (e) { cmdErr = e.message; } finally { cmdLoading = false; }
+    const p = ui.project, id = ++commandRequest;
+    if (!p) return;
+    cmdLoading = true; cmdErr = '';
+    const current = () => p === ui.project && id === commandRequest;
+    try {
+      const r = await api(`/commands?project=${enc(p)}`);
+      if (!Array.isArray(r)) throw new Error('Unexpected command catalog.');
+      if (current()) commands = r;
+    } catch (e) { if (current()) { commands = null; cmdErr = e.message; } }
+    finally { if (current()) cmdLoading = false; }
   }
   async function loadUsage() {
     const s = sid;
@@ -102,7 +110,7 @@
   }
   async function reloadRoutes() { try { routes = await api('/model-routes'); routesErr = ''; } catch (e) { routesErr = e.message; } }
   onMount(loadSessions);
-  $effect(() => { ui.project; sid = ''; commands = null; cmdErr = ''; loadSessions(); loadCatalogs(); loadModels(); });
+  $effect(() => { ui.project; sid = ''; commands = null; cmdErr = ''; cmdLoading = false; loadSessions(); loadCatalogs(); loadModels(); });
   // M7.31: the inbox opens a chat session here.
   $effect(() => { const s = ui.chatOpenSession; if (s) untrack(() => { sid = s; ui.chatOpenSession = ''; }); });
   $effect(() => { sid; loadHistory(); });

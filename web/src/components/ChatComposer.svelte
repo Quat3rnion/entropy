@@ -2,18 +2,19 @@
   // The chat composer: a text area with inline attachment chips, a + menu, file upload (picker, drag and drop, pasted images) through
   // POST /api/chat/attachments, /command, $skill and @tool completion, send and history keys, and a small floating decode-speed indicator above it.
   // Uploads need a recorded session (the endpoint stores files per session id; an id is never typed or invented). The controller never returns stored bytes,
-  // so a preview shows the bytes this page still holds from the upload and otherwise only the record. Nothing here reads a file's content on the controller.
+  // so an attachment preview uses the bytes this page still holds. Command previews show unexpanded templates from the controller.
   // M7.32: chips are sent as attachment_ids (serializeInput removes them from the text); the controller tells the model about the files itself.
   import {tick} from 'svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import InfoNote from './InfoNote.svelte';
   import Dialog from './Dialog.svelte';
+  import ChatPop from './ChatPop.svelte';
   import {ui, need, cardChoices, projectRows} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
   const opNeed = $derived(need('POST', '/chat'));
   import {api, post, del, enc} from '../lib/api.js';
   import {humanSize, relTime, outputSpeed, cardOptions, filterOptions, redactText, shortId} from '../lib/format.js';
-  import {tokenAt, suggest, applySuggestion} from '../lib/orchestrator.js';
+  import {tokenAt, suggest, applySuggestion, commandWithArguments, commandHint} from '../lib/orchestrator.js';
   import {activeSkills, dropSkill} from '../lib/context.js';
   import {MAX_LABEL, fileProblem, officeKind, imageFileName, isImage, tokenFor, chipsInText, removeToken, insertToken, serializeInput, isSendKey, pickerStep, pickerAccept, pushHistory, historyKey, recall, joinAbs, isAbs, cardRef} from '../lib/attachments.js';
 
@@ -27,9 +28,30 @@
   const local = new Map();
   const uid = Math.random().toString(36).slice(2, 7);
 
-  const token = $derived(dismissed ? null : tokenAt(text, caret));
-  const items = $derived(suggest(token, commands ?? [], skills ?? [], 8, tools ?? []));
+  const invokedCommand = $derived(commandWithArguments(text, commands));
+  const token = $derived(dismissed || ['project', 'global'].includes(invokedCommand?.source) ? null : tokenAt(text, caret));
+  const items = $derived(suggest(token, commands ?? [], skills ?? [], token?.kind === 'command' && !token.query ? Infinity : 8, tools ?? []));
   const open = $derived(items.length > 0);
+  const slashDraft = $derived(text.trimStart().startsWith('/'));
+  const hint = $derived(commandHint(text, commands));
+  const previewItem = $derived(items[active] ?? invokedCommand);
+  const previewCommand = $derived(
+    ['project', 'global'].includes(previewItem?.source) && !previewItem.conflict ? previewItem.name : ''
+  );
+  let previewOpen = $state(false), template = $state(null), templateError = $state('');
+  $effect(() => { if (!previewCommand) previewOpen = false; });
+  $effect(() => {
+    if (!previewOpen || !previewCommand) return;
+    const name = previewCommand, p = project;
+    let current = true;
+    template = null; templateError = '';
+    api(`/commands/${enc(name.slice(1))}?project=${enc(p)}`).then(r => {
+      if (!current) return;
+      if (typeof r?.body !== 'string') throw new Error('Unexpected command template.');
+      template = r.body;
+    }).catch(e => { if (current) templateError = e.message; });
+    return () => { current = false; };
+  });
   const live = $derived(chipsInText(text, chips));
   // M7.27: only the skills this message names ($name) show as chips; removing one removes its tokens from the text.
   const usedSkills = $derived(activeSkills(text, skills ?? []));
@@ -52,13 +74,17 @@
     const item = items[i]; if (!item || !token) return;
     const r = applySuggestion(text, token, item); dismissed = false; active = 0; put(r.text, r.caret);
   }
-  $effect(() => { if (token?.kind === 'command' && !commands && !cmdErr) onslash?.(); });
+  $effect(() => { if (project && slashDraft) onslash?.(); });
 
   // ---- keys ----
   function keydown(e) {
     if (open) {
       const step = pickerStep(e);
-      if (step) { e.preventDefault(); active = (active + step + items.length) % items.length; return; }
+      if (step) {
+        e.preventDefault(); active = (active + step + items.length) % items.length;
+        document.getElementById(`sug-${uid}-${active}`)?.scrollIntoView({block: 'nearest'});
+        return;
+      }
       if (pickerAccept(e)) { e.preventDefault(); accept(); return; }
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); dismissed = true; return; }
     }
@@ -181,19 +207,37 @@
         {#each items as it, i (it.name)}
           <!-- svelte-ignore a11y_click_events_have_key_events -->
           <li id="sug-{uid}-{i}" role="option" aria-selected={i === active} class:on={i === active} onmousedown={e => { e.preventDefault(); accept(i); }}>
-            <b>{it.insert}</b>{#if it.description}<span class="faint xs">{it.description}</span>{/if}</li>
+            <b>{it.insert}</b>
+            {#if it.source === 'project' || it.source === 'global'}<span class="badge plain">{it.source}</span>{/if}
+            {#if it.description}<span class="faint xs">{it.description}</span>{/if}
+            {#if it.argument_hint}<code class="faint xs">{it.argument_hint}</code>{/if}
+            {#if it.conflict}<span class="faint xs">{it.conflict}</span>{/if}
+          </li>
         {/each}
       </ul>
     {/if}
     <label class="field"><span class="sr">Message to the orchestrator</span>
       <textarea bind:this={area} bind:value={text} rows="2" role="combobox" aria-label="Message to the orchestrator" aria-autocomplete="list" aria-expanded={open} aria-controls={open ? `sug-${uid}` : undefined}
+        aria-describedby={hint ? `command-hint-${uid}` : undefined}
         aria-activedescendant={open ? `sug-${uid}-${active}` : undefined} aria-haspopup="listbox" spellcheck="false"
         placeholder="Message the orchestrator. / commands, $ skills, @ tools, + attach" oninput={oninput} onkeydown={keydown} onkeyup={sync} onclick={sync} onselect={sync} onpaste={paste}></textarea></label>
     {#if dragOver}<div class="drop-hint" aria-hidden="true">Drop files to attach</div>{/if}
+    {#if hint}<p id="command-hint-{uid}" class="command-hint hint xs wrap-any" data-command-hint>{hint}</p>{/if}
 
     <div class="c-bar" data-composer-toolbar>
       <div class="c-bar-l">
         {@render picker?.()}
+        {#if previewCommand}
+          {#key `${project}/${previewCommand}`}
+            <ChatPop bind:open={previewOpen} label="Template for {previewCommand}" btnLabel="Preview {previewCommand}">
+              {#snippet button()}Preview template{/snippet}
+              <button class="btn small ghost" type="button" aria-label="Close template preview" onclick={() => (previewOpen = false)}>Close</button>
+              {#if templateError}<p class="note bad" role="alert">{templateError}</p>
+              {:else if template === null}<p class="hint xs" role="status">Loading template...</p>
+              {:else}<pre class="md-plain command-template">{template}</pre>{/if}
+            </ChatPop>
+          {/key}
+        {/if}
         <div class="plus-wrap">
           <button type="button" class="btn small" bind:this={plus} aria-haspopup="menu" aria-expanded={menu} aria-label="Attach or reference" onclick={() => (menu ? closeMenu() : openMenu())}>+</button>
           {#if menu}
@@ -260,6 +304,11 @@
     {:else}<p class="hint" data-no-preview>{preview.local ? 'No preview is shown for this type of file.' : 'The controller does not return stored bytes, so there is no content preview after the page was reloaded.'}</p>{/if}
   </Dialog>
 {/if}
+
+<style>
+  .command-hint { margin: 0 var(--s-3); }
+  .command-template { max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
 
 {#if office}
   <Dialog title="Attach {office.file.name}" onclose={() => (office = null)} label="Cancel attaching this document">

@@ -13,6 +13,7 @@ use crate::boards::BoardRegistry;
 use crate::budget::{Budget, BudgetLedger};
 use crate::chat_attachments::{is_inline_image, AttachmentStore, ChatAttachment, MAX_BYTES};
 use crate::chat_model;
+use crate::custom_commands::{self, Command};
 use crate::dispatch::{Decision, Dispatcher, WaitReason};
 use crate::effect::EffectLedger;
 use crate::extension_catalog::ExtensionManager;
@@ -472,12 +473,22 @@ impl Controller {
         sink: Option<&mut dyn FnMut(chat_model::ChatEvent)>,
         kind: UsageKind,
         instruction_paths: &mut Vec<String>,
+        command: Option<(&Command, &str)>,
     ) -> Result<ChatTurn, String> {
-        let agent = self.agents.global().map_err(|e| e.to_string())?;
+        let default_agent = self.agents.global()?;
+        let selected_agent = match command.and_then(|(command, _)| command.agent.as_deref()) {
+            Some(name) if name != default_agent.name => Some(
+                self.agents
+                    .resolve(name, project_id)?
+                    .ok_or_else(|| format!("Unknown command agent: {name}"))?,
+            ),
+            _ => None,
+        };
+        let agent = selected_agent.as_ref().unwrap_or(&default_agent);
         // The operator chose "allow everything" for the orchestrator; seed
         // that once so a fresh controller is not silently tool-less. A saved
         // set (edited in Agents) is never overwritten.
-        if !self.permissions.saved(&agent.name).unwrap_or(true) {
+        if selected_agent.is_none() && !self.permissions.saved(&agent.name).unwrap_or(true) {
             let _ = self.permissions.set(
                 &agent.name,
                 &crate::tool_permissions::PermissionSet {
@@ -571,7 +582,6 @@ impl Controller {
                 _ => {}
             }
         }
-        let (goal, images) = chat_user_parts(input, attachments, vision);
         let project = self.board.project(project_id).ok();
         let project_root = project
             .as_ref()
@@ -616,6 +626,16 @@ impl Controller {
                 .ok()
                 .map(Arc::new),
         };
+        let mut sink = sink;
+        let expanded = command
+            .map(|(command, args)| {
+                command.expand(args, project_root, |shell| {
+                    custom_commands::run_shell(self, agent, &registry, &ctx, shell, &mut sink)
+                })
+            })
+            .transpose()?;
+        let (goal, images) =
+            chat_user_parts(expanded.as_deref().unwrap_or(input), attachments, vision);
         let observer_sender = std::sync::Mutex::new(sender);
         let observer = move |event: chat_model::ChatEvent| {
             if let Ok(sender) = observer_sender.lock() {
@@ -631,7 +651,7 @@ impl Controller {
                     registry,
                 );
                 let options = crate::agent::RunOptions {
-                    agent: Some(&agent),
+                    agent: Some(agent),
                     traces: Some(self.traces.as_ref()),
                     usage: Some(self.usage.as_ref()),
                     usage_kind: kind,
@@ -640,6 +660,7 @@ impl Controller {
                     plugins: Some(self.plugins.as_ref()),
                     history: Some(&earlier),
                     user_images: &images,
+                    audit_goal: command.map(|_| input),
                     system_extra: Some(system),
                     observer: Some(&observer),
                     context_budget: Some(budget),
@@ -668,7 +689,6 @@ impl Controller {
             // reloaded transcript shows the same rows as the live stream.
             let mut calls: std::collections::HashMap<String, (String, serde_json::Value)> =
                 std::collections::HashMap::new();
-            let mut sink = sink;
             for event in receiver.iter() {
                 if let Some(id) = session_id {
                     match &event {
@@ -1807,6 +1827,29 @@ impl Controller {
         self.routed_provider(&keys)
     }
 
+    fn command_provider(&self, project_id: &str, binding: &str) -> Option<ProviderConfig> {
+        let Some(key) = binding.strip_prefix("route:") else {
+            return self.chat_provider(project_id, Some(binding), None);
+        };
+        let route = self.routes.get(key).ok().flatten()?;
+        if route
+            .project_id
+            .as_deref()
+            .is_some_and(|id| id != project_id)
+        {
+            return None;
+        }
+        std::iter::once(route.primary)
+            .chain(route.fallbacks)
+            .find_map(|target| {
+                self.chat_provider(project_id, Some(&target.provider_id), None)
+                    .map(|mut provider| {
+                        provider.model = target.model;
+                        provider
+                    })
+            })
+    }
+
     /// Provider for an agent's card run: routes keyed by the card, then the
     /// agent's name, then the project, then the first usable provider.
     pub(crate) fn agent_provider(
@@ -1992,9 +2035,14 @@ impl Controller {
             .into_iter()
             .map(str::to_string)
             .collect::<Vec<_>>();
-        let mut response = orchestrator::prepare(input, &skills, &tools);
-        let is_command = input.trim_start().starts_with('/');
-        if let Some(command) = response.commands.first().cloned() {
+        let custom = custom_commands::invocation(self, project_id, input)?;
+        let command = custom.as_ref().map(|(file, args)| (file, *args));
+        let mut response =
+            orchestrator::prepare(if command.is_some() { "" } else { input }, &skills, &tools);
+        let is_command = command.is_none() && input.trim_start().starts_with('/');
+        if let Some((file, _)) = command {
+            response.commands.push(file.name.clone());
+        } else if let Some(command) = response.commands.first().cloned() {
             if let Some(report) = self.command_report(project_id, &command) {
                 response.text = report;
             }
@@ -2047,6 +2095,11 @@ impl Controller {
                         .collect::<Vec<_>>(),
                 )
                 .map_err(|err| err.to_string())?;
+            if let Some((file, _)) = command {
+                self.sessions
+                    .append(id, "system", &format!("custom command: {}", file.name))
+                    .map_err(|err| err.to_string())?;
+            }
         }
 
         if !is_command {
@@ -2065,7 +2118,12 @@ impl Controller {
                 response.text = format!("Model request blocked by plugin: {reason}");
                 return Ok(response);
             }
-            match self.chat_provider(project_id, provider_id, route_key) {
+            let binding = command.and_then(|(file, _)| file.model.as_deref());
+            let provider = match binding {
+                Some(binding) => self.command_provider(project_id, binding),
+                None => self.chat_provider(project_id, provider_id, route_key),
+            };
+            match provider {
                 Some(provider) => {
                     // Only operator-approved skills the message names with $skill
                     // are loaded, bounded, and framed as guidance data.
@@ -2134,6 +2192,7 @@ impl Controller {
                                 sink,
                                 kind,
                                 &mut response.instructions,
+                                command,
                             );
                             match outcome {
                                 Ok(turn) => {
@@ -2158,7 +2217,11 @@ impl Controller {
                                 }
                                 Err(err) => {
                                     response.error = Some(err.clone());
-                                    response.text = format!("Model call failed: {err}");
+                                    response.text = if let Some((file, _)) = command {
+                                        format!("Command {} failed: {err}", file.name)
+                                    } else {
+                                        format!("Model call failed: {err}")
+                                    };
                                 }
                             }
                         }
@@ -2169,7 +2232,11 @@ impl Controller {
                     }
                 }
                 None => {
-                    let message = "No usable model is configured for chat. Add a provider and a model route with key \"orchestrator\" in Control Center.".to_string();
+                    let message = if let Some(binding) = binding {
+                        format!("No usable model for command binding: {binding}")
+                    } else {
+                        "No usable model is configured for chat. Add a provider and a model route with key \"orchestrator\" in Control Center.".to_string()
+                    };
                     response.error = Some(message.clone());
                     response.text = message;
                 }

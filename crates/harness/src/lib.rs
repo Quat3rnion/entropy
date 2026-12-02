@@ -23,6 +23,7 @@ pub mod command;
 pub mod compaction;
 pub mod concurrency;
 pub mod controller;
+mod custom_commands;
 pub mod delegation;
 pub mod discord;
 pub mod dispatch;

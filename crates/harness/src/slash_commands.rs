@@ -15,6 +15,7 @@ pub enum SlashCommand {
     },
     Clear,
     Stop,
+    Dispatch,
     Status,
     Usage,
     Skills,
@@ -32,6 +33,7 @@ pub enum CommandAction {
     None,
     SetGoal(String),
     Stop,
+    Dispatch,
     /// Compaction method and optional focus.
     Compact(String, Option<String>),
     Shake(String),
@@ -54,6 +56,7 @@ const CATALOG: &[(&str, &str)] = &[
     ),
     ("/clear", "Request a context reset"),
     ("/stop", "Request a stop"),
+    ("/dispatch", "Request a dispatch tick"),
     ("/status", "Show session status"),
     ("/usage", "Show usage"),
     ("/skills", "List available skills"),
@@ -98,6 +101,7 @@ pub fn parse(input: &str) -> Result<SlashCommand, String> {
         }
         "/clear" => Clear,
         "/stop" => Stop,
+        "/dispatch" => Dispatch,
         "/status" => Status,
         "/usage" => Usage,
         "/skills" => Skills,
@@ -150,6 +154,7 @@ pub fn evaluate(command: SlashCommand, current_goal: Option<&str>) -> CommandOut
             CommandAction::Shake(target),
         ),
         Stop => ("Stop requested.".into(), CommandAction::Stop),
+        Dispatch => ("Dispatch tick requested.".into(), CommandAction::Dispatch),
         Clear => (
             "The controller must reset the session context.".into(),
             CommandAction::None,

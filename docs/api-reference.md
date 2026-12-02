@@ -90,14 +90,22 @@ enough. See [Authentication](#authentication) for the role table.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | POST | `/api/chat` | Chat; optional `provider_id`, `route_key`, `session_id`, `attachment_ids`. See "Attachments" below. |
-| GET | `/api/commands/catalog` | Slash command catalog. |
-| POST | `/api/commands/parse` | Parse a command without applying it. |
+| GET | `/api/commands?project=ID` | List built-in, project and global slash commands. Omit `project` to list built-in and global commands. |
+| GET | `/api/commands/:name?project=ID` | Return `{name, body}` for a custom command. `body` is the template without frontmatter or expansion. |
+| GET | `/api/commands/catalog` | Legacy built-in slash command catalog. |
+| POST | `/api/commands/parse` | Parse a built-in command without applying it. |
 | POST | `/api/compaction`, `/api/compaction/shake` | Context compaction. |
 | GET, POST | `/api/chat/attachments` | List upload records (optional `?session=`), or upload with `{session_id, name, mime, data}`. `data` is base64. |
 | DELETE | `/api/chat/attachments/:id` | Delete one attachment. |
 | GET | `/api/attachments/:id` | One attachment record, or 404. |
 | GET | `/api/attachments/:id/content` | The bytes of an attachment. See "Attachments" below. |
 | POST | `/api/chat/stream` | Chat as `text/event-stream`. Same body as `/api/chat`. See "Stream frames" below. |
+
+Each command has `name` (with `/`), `description`, `argument_hint`, `source`
+(`builtin`, `project` or `global`), `path`, `agent` and `model`. The entry
+includes `conflict` if the controller finds a naming or template error. For
+preview, use the name without `/`, for example `review%3Asecurity`, and send
+the project ID. See [Custom slash commands](chat.md#custom-slash-commands).
 
 ### Attachments
 

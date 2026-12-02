@@ -1,0 +1,58 @@
+M65: Custom slash commands from Markdown files
+2026-12-02 | lane/commands | t_a29e3b83
+
+RED
+- cargo test -p harness --test m65_commands: catalog test expected 200,
+  got 404 before the API was added.
+- cargo test -p harness --test m65_commands: catalog passed; four chat
+  tests failed before expansion and agent/model selection were added.
+- node --test test/orchestrator.test.js: nested slash completion was missing.
+- GREP=m765 npm run test:browser: desktop and mobile could not find the
+  project command on the original web build.
+
+GREEN
+- cargo test -p harness --test m65_commands: 5 passed. Verified precedence,
+  built-in conflict, frontmatter, hot reload, raw and positional arguments,
+  in-root file inclusion, blocked traversal and symlink escape, the 32 KiB
+  file limit, managed_shell with Ask/approve and Deny, the 8 KiB output
+  limit, provider/route selection, agent instructions, and original chat
+  text in the transcript and trace.
+- npm test: 310 passed. npm run build: passed; refreshed tracked web/dist.
+- GREP=m765 npm run test:browser: 2 passed, desktop and mobile, with
+  mocked /api/commands on a local scratch instance.
+- cargo fmt --all and cargo fmt --all -- --check: passed.
+
+WORKSPACE
+- The first cargo test --workspace --no-fail-fast run found an exhaustive
+  parser fixture that still listed 15 commands. The fixture now covers
+  the required /dispatch built-in and its action.
+- The first workspace run passed m38_lsp (5/5), m44_parallel_tools (3/3),
+  and m65_commands (5/5).
+- The second workspace run passed 396 tests and failed 2, both in m38_lsp:
+  rust-analyzer reported no diagnostics for fixtures with type errors.
+  m19_commands (6/6), m44_parallel_tools (3/3), and m65_commands (5/5)
+  passed. No m44_parallel_tools retry was needed.
+- Isolated rerun with a quiet build lock:
+  cargo test -p harness --test m38_lsp -- --test-threads=1 passed 5/5.
+  The workspace command itself still exited 101 on the two LSP failures.
+
+API
+- GET /api/commands?project=ID: effective catalog. A project file replaces
+  a same-name global file, but a built-in entry reports a conflict and wins.
+- GET /api/commands/:name?project=ID: {name, body} for an unexpanded custom
+  template. The name may omit the leading slash.
+- POST /api/chat and POST /api/chat/stream: existing request shape. The
+  controller expands the prompt after it selects a usable model, sends the
+  prompt to the model, and records the original user text and command name.
+
+Limits
+- Frontmatter is a strict, single-line key/value subset, not general YAML.
+  subtask is parsed but does not change execution.
+- Secure file access uses Linux openat2 (kernel 5.6 or later); unsupported
+  hosts fail closed. Definitions cannot be symlinks; file includes can use
+  symlinks that resolve beneath the root.
+- An Ask policy uses the existing approval flow with a 45 second wait.
+  The shell path receives the literal directive, not arguments or file data.
+- /dispatch was named as built-in in the specification but had no catalog
+  entry or parser case. It now maps to the controller's existing dispatch
+  action.

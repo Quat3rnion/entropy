@@ -26,6 +26,7 @@ fn all_catalog_commands_parse() {
         ),
         ("/clear", SlashCommand::Clear),
         ("/stop", SlashCommand::Stop),
+        ("/dispatch", SlashCommand::Dispatch),
         ("/status", SlashCommand::Status),
         ("/usage", SlashCommand::Usage),
         ("/skills", SlashCommand::Skills),
@@ -110,6 +111,11 @@ fn evaluate_returns_actions_and_describes_requests_not_completion() {
         ),
         ("/plan verify checks", CommandAction::None, "verify checks"),
         ("/stop", CommandAction::Stop, "Stop requested"),
+        (
+            "/dispatch",
+            CommandAction::Dispatch,
+            "Dispatch tick requested",
+        ),
         (
             "/compact",
             CommandAction::Compact("soft".into(), None),
