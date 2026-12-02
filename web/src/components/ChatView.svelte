@@ -29,6 +29,9 @@
   import {chatSkillRecords, parseHelp, skillCatalog, actionInfo, actionStatus, visibleActions, toolNames} from '../lib/orchestrator.js';
   import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, thinkLabel, argsJson, atBottom, approvalPath} from '../lib/chatstream.js';
   import {chatHistory, toolSummary, summaryText} from '../lib/toolfmt.js';
+  import AttachmentList from './AttachmentList.svelte';
+  import {rememberRecords} from '../lib/attachrecords.js';
+  import {callImages} from '../lib/images.js';
 
   let sessions = $state(null), sessErr = $state(''), sid = $state(''), history = $state(null), histErr = $state('');
   let commands = $state(null), cmdErr = $state(''), cmdLoading = $state(false), skills = $state(null), skillErr = $state(''), tools = $state(null), toolErr = $state('');
@@ -112,30 +115,36 @@
   $effect(() => { rev; turns.length; if (follow) scroll(); });
 
   const store = (k, turn) => { const list = ui.chat[k] ?? []; ui.chat[k] = list.some(x => x.id === turn.id) ? list.map(x => (x.id === turn.id ? structuredClone(turn) : x)) : [...list, structuredClone(turn)]; rev++; };
-  const refusal = (k, at, input, message) => { ui.chat[k] = [...(ui.chat[k] ?? []), {id: at + 'e', at, input, error: message, actions: [], tools: [], text: '', parts: []}]; };
+  const refusal = (k, at, input, message, attachments = []) => { ui.chat[k] = [...(ui.chat[k] ?? []), {id: at + 'e', at, input, error: message, actions: [], tools: [], text: '', parts: [], attachments}]; };
   const now = () => performance.now();
 
   // A message goes to POST /api/chat/stream. Events are folded into a plain turn object and copied to the page once per animation frame, so a fast
   // stream re-renders the Markdown at most once per frame. The promise resolves when the controller accepted the message (the stream opened), so the
   // composer clears then; the rest arrives in the background. POST /api/chat is used only when the stream endpoint is absent (404/405) or cannot be opened.
-  async function send(input) {
-    if (!input || sending || streaming || !ui.project) return false;
+  // M7.32: att = {ids, records} of the files sent with the message (from the composer chips). Their IDs go out as attachment_ids, and the turn
+  // keeps the records for the thumbnails under the message.
+  async function send(input, att = null) {
+    // The records come from the composer's state; a plain copy, because the turn is stored with structuredClone.
+    const ids = Array.isArray(att?.ids) ? [...att.ids] : [], recs = ids.length ? $state.snapshot(att.records ?? []) : [];
+    if ((!input && !ids.length) || sending || streaming || !ui.project) return false;
     sending = true; follow = true; const k = key, at = new Date().toISOString(), id = at + (ui.chat[k]?.length ?? 0);
-    const body = {project_id: ui.project, ...(sid ? {session_id: sid} : {}), ...chatModelFields(modelSel, modelOpts), input};
+    const body = {project_id: ui.project, ...(sid ? {session_id: sid} : {}), ...chatModelFields(modelSel, modelOpts), input, ...(ids.length ? {attachment_ids: ids} : {})};
+    if (ids.length) rememberRecords(recs);
+    const withAtt = turn => (ids.length ? Object.assign(turn, {attachments: recs}) : turn);
     const ctl = new AbortController(); let res = null;
     try { res = await fetch('/api/chat/stream', {method: 'POST', headers: {'Content-Type': 'application/json', Accept: 'text/event-stream'}, body: JSON.stringify(body), signal: ctl.signal}); }
     catch { res = null; }
     if (!res || res.status === 404 || res.status === 405 || !res.body) {
-      try { const r = await post('/chat', body, 120000); store(k, finishTurn(streamTurn(input, at, id), r, now())); if (r?.context && k === key) ctx = r.context; if (sid) loadSessions(); return true; }
-      catch (e) { refusal(k, at, input, e.message); return false; }
+      try { const r = await post('/chat', body, 120000); store(k, finishTurn(withAtt(streamTurn(input, at, id)), r, now())); if (r?.context && k === key) ctx = r.context; if (sid) loadSessions(); return true; }
+      catch (e) { refusal(k, at, input, e.message, recs); return false; }
       finally { sending = false; await scroll(); loadUsage(); }
     }
     if (!res.ok) {
       noteStatus('/chat/stream', res.status);
-      const detail = await res.json().catch(() => ({})); refusal(k, at, input, `/chat/stream: ${detail.error || res.statusText || 'request failed'} (${res.status})`);
+      const detail = await res.json().catch(() => ({})); refusal(k, at, input, `/chat/stream: ${detail.error || res.statusText || 'request failed'} (${res.status})`, recs);
       sending = false; await scroll(); return false;
     }
-    const turn = streamTurn(input, at, id); store(k, turn); abortCtl = ctl; streaming = true; sending = false;
+    const turn = withAtt(streamTurn(input, at, id)); store(k, turn); abortCtl = ctl; streaming = true; sending = false;
     read(res, turn, k, ctl);
     return true;
   }
@@ -276,7 +285,7 @@
         <li class="turn hist">
           <div class="msg" data-role={m.role} data-source="transcript">
             <div class="m-head"><span class="m-role" title={ui.zen && m.at ? clock(m.at) : undefined}>{m.role}</span>{#if m.at}{#if ui.zen}<time class="sr" datetime={m.at}>{clock(m.at)}</time>{:else}<time class="faint xs" datetime={m.at} title={clock(m.at)}>{relTime(m.at, ui.now)}</time>{/if}{/if}{#if m.echo}<span class="badge plain" data-echo title="The controller repeated the message: no model reply was generated">echo</span>{/if}</div>
-            <div class="m-body">{#if ui.zen && m.tools.length}<ZenWork stats={callStats(m.tools)}>{#each m.tools as c, k (k)}<ToolCallRow call={c} {cardTitle} />{/each}</ZenWork>{:else}{#each m.tools as c, k (k)}<ToolCallRow call={c} {cardTitle} />{/each}{/if}{#if m.role === 'user'}<p class="pre-wrap">{redactText(m.text)}</p>{:else if m.ref}<InteractionCard id={m.ref.id} />{:else if m.role === 'assistant'}<AnswerText text={m.text} label="assistant message" onaction={blockAction} />{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>
+            <div class="m-body">{#if ui.zen && m.tools.length}<ZenWork stats={callStats(m.tools)} images={callImages(m.tools)}>{#each m.tools as c, k (k)}<ToolCallRow call={c} {cardTitle} />{/each}</ZenWork>{:else}{#each m.tools as c, k (k)}<ToolCallRow call={c} {cardTitle} />{/each}{/if}{#if m.role === 'user'}{#if m.text}<p class="pre-wrap">{redactText(m.text)}</p>{/if}{#if m.attachments?.length}<AttachmentList ids={m.attachments} />{/if}{:else if m.ref}<InteractionCard id={m.ref.id} />{:else if m.role === 'assistant'}<AnswerText text={m.text} label="assistant message" onaction={blockAction} />{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>
           </div>
         </li>
       {/each}
@@ -284,7 +293,7 @@
         <li class="turn" id="turn-{uid}-{t.id}" tabindex="-1" aria-label="Turn {ti + 1}">
           <div class="msg" data-role="user" data-source="turn">
             <div class="m-head"><span class="m-role" title={ui.zen ? `${clock(t.at)} · turn ${ti + 1}` : undefined}>user</span>{#if ui.zen}<time class="sr" datetime={t.at}>{clock(t.at)}</time>{:else}<time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time><span class="faint xs mono">#{ti + 1}</span>{/if}</div>
-            <div class="m-body"><p class="pre-wrap">{redactText(t.input)}</p></div>
+            <div class="m-body">{#if t.input}<p class="pre-wrap">{redactText(t.input)}</p>{/if}{#if t.attachments?.length}<AttachmentList records={t.attachments} />{/if}</div>
           </div>
           {#if t.error}
             <div class="msg" data-role="system" data-source="turn">
@@ -322,7 +331,7 @@
                 <div class="m-body">
                   {#if ui.zen}
                     {#each zenParts(t.parts, t.streaming) as g (g.key)}
-                      {#if g.work}<ZenWork stats={g.stats}>{#each g.items as x (x.index)}{@render part(t, x.item, x.index)}{/each}</ZenWork>
+                      {#if g.work}<ZenWork stats={g.stats} images={callImages(g.items.map(x => x.item).filter(p => p.kind === 'tool' && p.state !== 'pending'))}>{#each g.items as x (x.index)}{@render part(t, x.item, x.index)}{/each}</ZenWork>
                       {:else}{@render part(t, g.item, g.index)}{/if}
                     {/each}
                   {:else}
@@ -354,7 +363,7 @@
               </div>
             {/each}
             {/snippet}
-            {#if ui.zen && t.tools.length}<div class="msg" data-role="tool" data-source="turn" data-zen-tools><div class="m-body"><ZenWork stats={workStats(t.tools.map(x => ({kind: 'tool', state: x.ok === false ? 'error' : 'done', output: x.output})))}>{@render turnTools()}</ZenWork></div></div>
+            {#if ui.zen && t.tools.length}<div class="msg" data-role="tool" data-source="turn" data-zen-tools><div class="m-body"><ZenWork stats={workStats(t.tools.map(x => ({kind: 'tool', state: x.ok === false ? 'error' : 'done', output: x.output})))} images={callImages(t.tools)}>{@render turnTools()}</ZenWork></div></div>
             {:else}{@render turnTools()}{/if}
             {#if visibleActions(t.actions).length}
               <div class="msg actions" data-role="system" data-source="turn">

@@ -3,6 +3,10 @@
   // the original text is shown as plain text, so nothing is lost.
   // copy (M7.26): each code block gets a header with its language and a Copy button. The button is made with DOM calls after the
   // sanitised HTML is in place, so the sanitiser never has to allow buttons; it copies the text of that block's <code>.
+  // M7.32: each controller image the sanitiser kept (<img class="md-img">) is replaced by a ChatImage (skeleton, unavailable state, lightbox).
+  import {mount, unmount} from 'svelte';
+  import ChatImage from './ChatImage.svelte';
+  import {imageTarget} from '../lib/images.js';
   import {renderMarkdown} from '../lib/markdown.js';
   import {redactText} from '../lib/format.js';
   let {text = '', redact = true, toggle = false, source = undefined, compact = false, label = 'Text', start = 'rendered', copy = false} = $props();
@@ -21,6 +25,17 @@
       btn.type = 'button'; btn.className = 'md-copy'; btn.textContent = 'Copy'; btn.setAttribute('aria-label', `Copy ${name.textContent} code`);
       bar.append(name, btn); cap?.remove(); fig.prepend(bar);
     }
+  });
+  $effect(() => {
+    if (!mdEl || !r?.ok) return; r.html;
+    const mounted = [];
+    for (const img of mdEl.querySelectorAll('img.md-img')) {
+      const src = img.getAttribute('src') ?? '', t = imageTarget(src), alt = img.getAttribute('alt') ?? '';
+      if (t.kind === 'external' || t.src !== src) { img.remove(); continue; }
+      const host = document.createElement('span'); host.className = 'md-img-host'; img.replaceWith(host);
+      mounted.push(mount(ChatImage, {target: host, props: {src, alt, id: t.kind === 'attachment' ? t.id : '', kind: t.kind === 'screenshot' ? 'screenshot' : '', size: 'inline', lookup: t.kind === 'attachment'}}));
+    }
+    return () => mounted.forEach(c => unmount(c));
   });
   async function onclick(e) {
     const btn = e.target.closest?.('button.md-copy'); if (!btn || !mdEl?.contains(btn)) return;

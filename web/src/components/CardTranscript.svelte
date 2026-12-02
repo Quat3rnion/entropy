@@ -8,6 +8,8 @@
   import InfoNote from './InfoNote.svelte';
   import ZenToggle from './ZenToggle.svelte';
   import ZenWork from './ZenWork.svelte';
+  import AttachmentList from './AttachmentList.svelte';
+  import {callImages} from '../lib/images.js';
   import {runs as zenRuns, callStats} from '../lib/zen.js';
   import {ui, cards} from '../lib/store.svelte.js';
   import {api, enc} from '../lib/api.js';
@@ -55,7 +57,7 @@
 {#snippet msg(it, zen)}
   <div class="ctr-msg" data-role={it.role}>
     <div class="between"><b class="xs" title={zen && it.at ? clock(it.at) : undefined}>{it.role}</b>{#if it.at}{#if zen}<time class="sr" datetime={it.at}>{clock(it.at)}</time>{:else}<time class="faint xs" datetime={it.at} title={clock(it.at)}>{relTime(it.at, ui.now)}</time>{/if}{/if}</div>
-    {#if it.role === 'user' || it.role === 'system'}<p class="pre-wrap small">{redactText(it.text)}</p>{:else if it.ref}<InteractionCard id={it.ref.id} where="card" />{:else}<AnswerText text={it.text} label="{it.role} message" compact />{/if}
+    {#if it.role === 'user' || it.role === 'system'}{#if it.text}<p class="pre-wrap small">{redactText(it.text)}</p>{/if}{#if it.attachments?.length}<AttachmentList ids={it.attachments} />{/if}{:else if it.ref}<InteractionCard id={it.ref.id} where="card" />{:else}<AnswerText text={it.text} label="{it.role} message" compact />{/if}
   </div>
 {/snippet}
 
@@ -80,7 +82,7 @@
         <ol class="ctr-list" aria-label="Run transcript">
           {#if ui.zen}
             {#each zenItems as g (g.key)}
-              {#if g.work}<li data-role="tool" data-zen-group><ZenWork stats={callStats(g.items.map(x => x.item.call))}>{#each g.items as x (x.item.i)}<ToolCallRow call={x.item.call} {cardTitle} />{/each}</ZenWork></li>
+              {#if g.work}<li data-role="tool" data-zen-group><ZenWork stats={callStats(g.items.map(x => x.item.call))} images={callImages(g.items.map(x => x.item.call))}>{#each g.items as x (x.item.i)}<ToolCallRow call={x.item.call} {cardTitle} />{/each}</ZenWork></li>
               {:else}<li data-role={g.item.role}>{@render msg(g.item, true)}</li>{/if}
             {/each}
           {:else}

@@ -1298,3 +1298,47 @@ code.tc-t { white-space: normal; }
 .tc-shot { margin: 0; display: grid; gap: var(--s-1); min-width: 0; }
 .tc-shot img { display: block; max-width: 100%; height: auto; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-2); }
 .tc-shot a:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; display: inline-block; border-radius: var(--r-md); }
+
+/* Chat images (M7.32): ChatImage (.cimg) for uploads, answer images, screenshots and generated images; AttachmentList; the Zen strip; the lightbox.
+   The box comes from the natural size once known (--iw, --ar), so a loaded image never moves the text. Tokens only; no shadows; the skeleton
+   pulse stops under prefers-reduced-motion (global rule). */
+.cimg { position: relative; display: inline-block; vertical-align: top; width: var(--iw); aspect-ratio: var(--ar); max-width: 100%; min-width: 0; border-radius: var(--r-md); }
+.cimg[data-state='loading'] { background: var(--surface-2); border: 1px solid var(--line-soft); animation: cimg-pulse 1.4s ease-in-out infinite; }
+.cimg[data-state='loading'] img { opacity: 0; }
+@keyframes cimg-pulse { 50% { background: var(--line-soft); } }
+.cimg-btn { display: block; width: 100%; height: 100%; padding: 0; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-2); overflow: hidden; cursor: zoom-in; color: inherit; font: inherit; }
+.cimg[data-state='loading'] .cimg-btn { border-color: transparent; background: none; }
+.cimg-btn:hover { border-color: var(--line-strong); }
+.cimg-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.cimg img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.cimg[data-state='error'] { aspect-ratio: auto; width: max(var(--iw), 220px); }
+.cimg-bad { display: grid; gap: var(--s-1); align-content: center; min-height: 64px; padding: var(--s-2) var(--s-3); border: 1px solid var(--warn-line); border-radius: var(--r-md); background: var(--warn-bg); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.cimg-bad-h { font-weight: 600; color: var(--text); }
+.cimg-bad-r { color: var(--text-2); }
+.cimg-bad .link { justify-self: start; }
+.cimg[data-size='mini'] { width: auto; height: 40px; aspect-ratio: var(--ar); }
+.cimg[data-size='mini'][data-state='error'] { width: 40px; }
+.cimg[data-size='mini'] .cimg-bad { min-height: 0; height: 40px; padding: 0; place-items: center; }
+.cimg[data-size='mini'] .cimg-bad-h { font-size: 0; }
+.cimg[data-size='mini'] .cimg-bad-h::before { content: '!'; font-size: var(--fs-sm); color: var(--warn); }
+.cimg[data-size='full'] { width: auto; aspect-ratio: auto; min-width: min(240px, 100%); min-height: 160px; display: grid; place-items: center; }
+.cimg[data-size='full'] .cimg-btn { border: 0; background: none; cursor: default; }
+.cimg[data-size='full'] img { width: auto; height: auto; max-width: 100%; max-height: 70vh; margin: 0 auto; }
+.md-img-host { display: block; margin: var(--s-1) 0; min-width: 0; }
+.md-img-ext { display: block; color: var(--muted); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.md-img-ext a { color: var(--text-2); }
+.att-sent { display: grid; gap: var(--gap-in); min-width: 0; }
+.att-thumbs { display: flex; flex-wrap: wrap; gap: var(--s-2); margin: 0; padding: 0; list-style: none; min-width: 0; }
+.att-thumbs > li { min-width: 0; max-width: 100%; }
+.att-files { display: flex; flex-wrap: wrap; gap: var(--s-1) var(--s-2); margin: 0; padding: 0; list-style: none; min-width: 0; }
+.att-file { display: inline-flex; align-items: center; gap: var(--s-2); max-width: 100%; min-width: 0; min-height: var(--ctl-sm); padding: 0 var(--s-2); border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); font-size: var(--fs-sm); }
+.att-file .att-name { min-width: 0; }
+.att-gone { color: var(--muted); border-style: dashed; }
+.tc-prev { flex: none; width: 28px; height: 28px; object-fit: cover; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); }
+.zen-imgs { display: flex; flex-wrap: wrap; gap: var(--s-1); margin: var(--s-1) 0 0; padding: 0; list-style: none; min-width: 0; }
+.dialog[data-variant='lightbox'] { top: 4vh; width: min(1100px, calc(100vw - 24px)); max-height: 92vh; }
+.dialog[data-variant='lightbox'] .dialog-body { min-height: 0; justify-items: center; }
+.dialog[data-variant='lightbox'] .dialog-head h2 { min-width: 0; overflow-wrap: anywhere; }
+.dialog[data-variant='lightbox'] .dialog-foot { flex-wrap: wrap; }
+.lb-fig { margin: 0; display: grid; gap: var(--s-2); justify-items: center; min-width: 0; width: 100%; }
+.lb-cap { display: flex; flex-wrap: wrap; gap: var(--s-1) var(--s-2); align-items: center; justify-content: center; min-width: 0; }

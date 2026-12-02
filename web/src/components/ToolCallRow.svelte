@@ -4,11 +4,14 @@
   // after the operator presses Raw. All text is agent or tool output: it is shown as text, with secrets masked.
   import {toolSummary, summaryText, toolStatus, STATUS_LABEL, STATUS_TONE, formatOutput, argsDiff, argsContent, collapse, rawOf, rawCopyText} from '../lib/toolfmt.js';
   import {redactText, shortId} from '../lib/format.js';
+  // M7.32: generated images and screenshots show as images (ChatImage: skeleton, unavailable state, lightbox).
+  import ChatImage from './ChatImage.svelte';
+  import {toolImage, IMAGE_TOOLS} from '../lib/images.js';
   /** call: {name, args, output, truncated?, legacy?, raw?}; phase: pending | done | error | stopped | no_result (stream), or empty for recorded rows. */
   let {call, phase = '', cardTitle = undefined, truncLimit = ''} = $props();
   const uid = Math.random().toString(36).slice(2, 7);
   const LIMIT = 20;
-  let raw = $state(false), all = $state({}), copyState = $state(''), shotErr = $state(false);
+  let raw = $state(false), all = $state({}), copyState = $state(''), prevErr = $state(false);
   const name = $derived(call?.name ?? '');
   const status = $derived(toolStatus(phase || 'done', call?.output));
   const sum = $derived(toolSummary(name, call?.args, {cardTitle}));
@@ -18,6 +21,7 @@
   const content = $derived(argsContent(name, call?.args));
   const command = $derived(['managed_shell', 'shell', 'bash', 'tests', 'run_tests'].includes(name) && typeof call?.args?.command === 'string' ? call.args.command : '');
   const r = $derived(rawOf(call));
+  const gen = $derived(IMAGE_TOOLS.includes(name) && status !== 'running' ? toolImage(name, call?.output, call?.args) : null);
   const R = s => redactText(s);
   const cut = (key, lines) => (all[key] ? {shown: lines, total: lines.length, cut: 0} : collapse(lines, LIMIT));
   async function copy() {
@@ -60,6 +64,7 @@
   <summary aria-label={label}>
     {#if status === 'running'}<span class="spin" aria-hidden="true"></span>{:else}<span class="badge" data-tone={STATUS_TONE[status]}><span class="shape" aria-hidden="true"></span>{STATUS_LABEL[status]}</span>{/if}
     <span class="tc-s" data-tool-summary><span class="tc-v">{sum.verb}</span>{#if sum.target}{' '}{#if sum.mono}<code class="tc-t">{sum.quote ? `'${R(sum.target)}'` : R(sum.target)}</code>{:else}<span class="tc-t">{sum.quote ? `'${R(sum.target)}'` : R(sum.target)}</span>{/if}{/if}{#if sum.extra}{' '}<span class="faint tc-x">{R(sum.extra)}</span>{/if}</span>
+    {#if gen && !prevErr}<img class="tc-prev" src={gen.src} alt="" aria-hidden="true" loading="lazy" decoding="async" data-tool-preview onerror={() => (prevErr = true)}>{/if}
     {#if call?.legacy}<span class="badge plain xs" title="An older controller stored only the output of this call, without the tool name or arguments">older entry</span>{/if}
   </summary>
   <div class="tc-b" id="tc-{uid}">
@@ -69,6 +74,8 @@
     {#if status === 'stopped'}<p class="hint xs">Stopped before the result arrived.</p>
     {:else if status === 'no_result'}<p class="hint xs">The stream ended without a result for this call.</p>
     {:else}
+      {#if gen}<figure class="tc-shot" data-img-group data-generated-image={gen.id}><ChatImage src={gen.src} alt={gen.alt} id={gen.id} kind="generated" lookup />
+        <figcaption class="hint xs">Generated image; press it to see it full size.</figcaption></figure>{/if}
       <div class="tc-out" data-tool-result data-kind={view.kind}>
         {#if view.kind === 'empty'}<p class="hint xs" role={status === 'running' ? 'status' : undefined}>{view.text}</p>
         {:else if view.kind === 'code'}{@render code('out', view.lines, view.lang, view.numbered !== false, view.path || (view.lang === 'json' ? 'JSON output' : 'Output'))}
@@ -84,9 +91,8 @@
         {:else if view.kind === 'browser'}
           {#if view.title}<p class="tc-page" data-browser-title><span class="eyebrow">Page</span> <span class="wrap-any">{R(view.title)}</span></p>{/if}
           {#if view.shot}
-            {#if shotErr}<p class="note warn slim" role="status" data-screenshot-error>The screenshot could not be loaded from the controller ({view.shot.src}).</p>
-            {:else}<figure class="tc-shot"><a href={view.shot.src} target="_blank" rel="noopener noreferrer"><img src={view.shot.src} alt={view.title || 'Screenshot of the page'} loading="lazy" decoding="async" data-screenshot={view.shot.id} onerror={() => (shotErr = true)}></a>
-              <figcaption class="hint xs">Screenshot <code>{view.shot.id.slice(5, 13)}</code>; open it full size in a new tab.</figcaption></figure>{/if}
+            <figure class="tc-shot" data-img-group><ChatImage src={view.shot.src} alt={view.title || 'Screenshot of the page'} id={view.shot.att} kind="screenshot" shot={view.shot.id || undefined} />
+              <figcaption class="hint xs">Screenshot{#if view.shot.id} <code>{view.shot.id.slice(5, 13)}</code>{/if}; press it to see it full size.</figcaption></figure>
           {/if}
           {#if view.text !== null}{#if view.text}{@render text('out', view.text)}{:else}<p class="hint xs">The page has no visible text.</p>{/if}
             {#if view.next !== null}<p class="hint xs" data-browser-more>More text follows; the next read starts at character {view.next}.</p>{/if}{/if}

@@ -1,10 +1,11 @@
 // Safe Markdown for agent output. Two layers:
 //   1. marked parses with a custom renderer that never passes raw HTML through (it is escaped and shown as text),
-//      never loads images, writes only the tags listed here and allows only http(s), same-origin paths and #anchors.
+//      loads only controller images (M7.32: attachment:<id>, /api/attachments/<id>/content, /api/screenshots/shot-<uuid>), writes only the tags listed here and allows only http(s), same-origin paths and #anchors.
 //   2. DOMPurify cleans the result again with a tag, attribute and URL allow-list (defence in depth).
 // A failure at any step returns ok:false. The caller then shows the original text as plain text, so the text is never lost.
 import {Marked} from 'marked';
 import DOMPurify from 'dompurify';
+import {imageTarget, loadableSrc} from './images.js';
 
 export const MAX_RENDER_CHARS = 200_000;
 
@@ -51,7 +52,14 @@ marked.use({
       if (!href) return `<span class="md-badlink" title="Link blocked: only http, https and same-origin addresses are linked">${inner}</span>`;
       return `<a href="${esc(href)}"${token.title ? ` title="${esc(token.title)}"` : ''}>${inner}</a>`;
     },
-    image: ({text, href}) => `<span class="md-image" title="${esc(href)}">[image: ${esc(text || 'no description')}]</span>`,
+    // M7.32: a controller image becomes <img> (Markdown.svelte turns it into a ChatImage with loading, error and lightbox). Any other address is
+    // never loaded (no tracking, no remote content): a muted line names it, with the address as a link when it is http or https.
+    image: ({text, href}) => {
+      const t = imageTarget(decodeEntities(href)), alt = String(text ?? '').trim();
+      if (t.kind !== 'external') return `<img class="md-img" src="${esc(t.src)}" alt="${esc(alt)}" loading="lazy" decoding="async">`;
+      const link = cleanHref(t.url), shown = t.url.length > 80 ? t.url.slice(0, 77) + '...' : t.url;
+      return `<span class="md-img-ext">External image not loaded${alt ? `: ${esc(alt)}` : ''}${t.url ? ` ${link && linkKind(link) === 'external' ? `<a href="${esc(link)}">${esc(shown)}</a>` : `<code>${esc(shown)}</code>`}` : ''}</span>`;
+    },
     checkbox: ({checked}) => `<span class="md-box" aria-hidden="true">${checked ? 'x' : ' '}</span><span class="sr">${checked ? 'done' : 'open'}: </span>`
   }
 });
@@ -64,9 +72,9 @@ export function markdownToHtml(text) {
 }
 
 export const PURIFY = {
-  ALLOWED_TAGS: ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'br', 'hr', 'ul', 'ol', 'li', 'blockquote', 'pre', 'code', 'figure', 'figcaption', 'em', 'strong', 'del', 'a', 'span',
+  ALLOWED_TAGS: ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'br', 'hr', 'ul', 'ol', 'li', 'blockquote', 'pre', 'code', 'figure', 'figcaption', 'em', 'strong', 'del', 'a', 'span', 'img',
     'table', 'thead', 'tbody', 'tr', 'th', 'td'],
-  ALLOWED_ATTR: ['href', 'title', 'class', 'align', 'start', 'tabindex', 'aria-hidden'],
+  ALLOWED_ATTR: ['href', 'title', 'class', 'align', 'start', 'tabindex', 'aria-hidden', 'src', 'alt', 'loading', 'decoding'],
   ALLOW_DATA_ATTR: false, ALLOW_ARIA_ATTR: false, ALLOW_UNKNOWN_PROTOCOLS: false,
   ALLOWED_URI_REGEXP: /^(?:https?:|\/(?![/\\])|#)/i,
   RETURN_DOM: false, RETURN_DOM_FRAGMENT: false, RETURN_TRUSTED_TYPE: false
@@ -83,6 +91,11 @@ function purifier() {
         if (/^https?:/i.test(href)) { node.setAttribute('target', '_blank'); node.setAttribute('rel', 'noopener noreferrer'); node.setAttribute('class', 'md-ext'); }
         else { node.removeAttribute('target'); node.removeAttribute('rel'); }
       }
+      // M7.32: an image keeps its address only when it is a controller image; anything else loses src, so it never loads.
+      if (node.tagName === 'IMG') {
+        if (!loadableSrc(node.getAttribute('src') ?? '')) node.removeAttribute('src');
+        node.setAttribute('loading', 'lazy'); node.setAttribute('decoding', 'async'); node.setAttribute('class', 'md-img');
+      } else { node.removeAttribute('src'); node.removeAttribute('alt'); node.removeAttribute('loading'); node.removeAttribute('decoding'); }
       if (node.hasAttribute?.('tabindex') && node.tagName !== 'PRE') node.removeAttribute('tabindex');
       if (node.hasAttribute?.('aria-hidden') && !(node.tagName === 'SPAN' && node.classList.contains('md-box'))) node.removeAttribute('aria-hidden');
     });

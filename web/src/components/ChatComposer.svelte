@@ -3,6 +3,7 @@
   // POST /api/chat/attachments, /command, $skill and @tool completion, send and history keys, and a small floating decode-speed indicator above it.
   // Uploads need a recorded session (the endpoint stores files per session id; an id is never typed or invented). The controller never returns stored bytes,
   // so a preview shows the bytes this page still holds from the upload and otherwise only the record. Nothing here reads a file's content on the controller.
+  // M7.32: chips are sent as attachment_ids (serializeInput removes them from the text); the controller tells the model about the files itself.
   import {tick} from 'svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import InfoNote from './InfoNote.svelte';
@@ -71,7 +72,8 @@
     const r = serializeInput(text, chips, records ?? []);
     if (r.missing.length) { uploadErr = `${r.missing.map(c => c.name).join(', ')} is not in the controller's attachment list any more, so it was not sent. Remove it from the message or attach it again.`; return; }
     uploadErr = '';
-    const ok = await onsend(r.input);
+    // M7.32: the files go as attachment_ids; the text carries no path. The records travel with the turn, so its thumbnails show at once.
+    const ok = await onsend(r.input, {ids: r.ids, records: r.sent});
     if (ok) { ui.chatHistory = pushHistory(ui.chatHistory, text); hist = {index: null, draft: ''}; text = ''; caret = 0; chips = chips.filter(c => !r.sent.some(x => x.id === c.id)); undo = null; }
     await tick(); area?.focus();
   }

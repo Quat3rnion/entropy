@@ -430,6 +430,15 @@ inspector and the Inbox dialog. Like approvals, it stays visible in Zen. A ```` 
 `HtmlFrame.svelte`: `sandbox="allow-scripts"` and nothing else, a CSP meta first in `srcdoc`, the theme tokens as CSS variables, and a
 `postMessage` bridge checked against the frame's window and a per-frame channel. A secret value lives only in its password field until Save.
 
+**Chat images (M7.32).** Every image in a chat, transcript or tool row is a `ChatImage.svelte` (`.cimg`, `data-chat-img`): a skeleton of
+the expected box while it loads, the natural size kept once known (no layout shift), and a bordered "Image unavailable" box with the reason
+(404, 401, 403, 5xx) and Retry. It loads only controller addresses (`lib/images.js`: `attachment:ID`, `/api/attachments/ID/content`,
+`/api/screenshots/shot-<uuid>`; the ID is checked strictly). `Markdown` turns any other image (http, https, data) into a muted line
+"External image not loaded" with the address, and never requests it. User files are an `AttachmentList`: image thumbnails 160px high,
+other files as chips with size and Download. Pressing an image opens the one `Lightbox` (a `Dialog`, `variant="lightbox"`) with the
+other images of the same message (Left, Right, Home, End), Open original and Download. In Zen, a work line shows a strip of 40px
+thumbnails of the images its steps made; images in the answer text stay in place.
+
 **Form rows.**
 - A field: `<label class="field"><span>Name</span><input ...></label>`. A
   group: `<fieldset class="field"><legend>`. A checkbox: `.check`.

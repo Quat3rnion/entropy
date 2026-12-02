@@ -1,4 +1,5 @@
 // Pure helpers for chat attachments and composer keys (M7.11). No network, no DOM.
+import {attachmentId} from './images.js';
 // Rules taken from OpenChamber's chat input documentation (https://docs.openchamber.dev/chat-input/): attachments are inline chips at the cursor, only chips
 // still in the text are sent, a removed chip can be put back, Enter sends, Shift+Enter adds a line, Ctrl or Cmd+Enter sends, Up and Down recall earlier
 // messages, pickers use Ctrl+N and Ctrl+P, Enter or Tab select and Esc closes, and Office documents get an explicit choice between the original and text.
@@ -65,17 +66,29 @@ export function insertToken(text, token, at) {
   return {text: head + after, caret: head.length};
 }
 
-// The text that is sent. Each chip that is still in the text becomes `attachment "name": <absolute path>` from the loaded record. A slash command must
-// start the message, so a path is never the first character. A chip whose record is not in the loaded list is reported, not guessed.
+// The text that is sent (M7.32). Chips that are still in the text are removed from it and their attachment IDs are sent as attachment_ids; the
+// controller adds the references for the model itself, so no file path goes into the message. A chip whose record is not in the loaded list is
+// reported in missing, not guessed. Returns {input, ids, missing, sent} (sent: the records, in the order of their chips).
 export function serializeInput(text, chips, records) {
   let out = String(text ?? ''); const missing = [], sent = [];
   for (const c of chips ?? []) {
     if (!out.includes(c.token)) continue;
     const rec = (records ?? []).find(r => r.id === c.id);
-    if (!rec || typeof rec.path !== 'string' || !rec.path.startsWith('/')) { missing.push(c); continue; }
-    out = out.split(c.token).join(`attachment "${rec.name}": ${rec.path}`); sent.push(rec);
+    if (!rec || !attachmentId(rec.id)) { missing.push(c); continue; }
+    out = dropToken(out, c.token); if (!sent.some(r => r.id === rec.id)) sent.push(rec);
   }
-  return {input: out.trim(), missing, sent};
+  return {input: out.trim(), ids: sent.map(r => r.id), missing, sent};
+}
+// Remove every copy of a token with one space next to it, so "a [file: x] b" reads "a b"; other spacing (indented code) stays as typed.
+function dropToken(s, token) {
+  let at;
+  while ((at = s.indexOf(token)) >= 0) {
+    let a = at, b = at + token.length;
+    if (s[b] === ' ' && (a === 0 || s[a - 1] === ' ' || s[a - 1] === '\n')) b++;
+    else if (s[a - 1] === ' ' && (b === s.length || s[b] === '\n')) a--;
+    s = s.slice(0, a) + s.slice(b);
+  }
+  return s;
 }
 
 // ---- keys ----

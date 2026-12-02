@@ -15,6 +15,8 @@
   import {parseEntry as parseInteraction} from '../lib/interactions.js';
   import ZenToggle from './ZenToggle.svelte';
   import ZenWork from './ZenWork.svelte';
+  import AttachmentList from './AttachmentList.svelte';
+  import {callImages, foldAttachments} from '../lib/images.js';
   import {runs as zenRuns, callStats} from '../lib/zen.js';
   import {api, post, enc} from '../lib/api.js';
   import {relTime, clock, shortId, usageStats, pct, num, sessionRows, splitInjections, redactText, liveSession, sessionOptions, runOptions, recipientOptions, agentOptions} from '../lib/format.js';
@@ -137,7 +139,7 @@
   <li data-role={t.role}><div class="between"><b title={zen ? clock(t.at) : undefined}>{t.role}</b>{#if zen}<time class="sr" datetime={t.at}>{clock(t.at)}</time>{:else}<time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time>{/if}</div>
       {#if t.role === 'tool' && !trSource}<ToolCallRow call={parseToolEntry(t.text)} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />
       {:else if t.role === 'interaction' && !trSource && parseInteraction(t.text)}<InteractionCard id={parseInteraction(t.text).id} />
-      {:else if j}<details class="disclosure"><summary>Structured payload ({t.text.length} chars)</summary><div class="dbody"><pre>{redactText(j)}</pre></div></details>{:else if wide}<p class="hint xs">Shown exactly as sent: this JSON holds integers too large to be reformatted without changing them.</p><pre class="md-plain" tabindex="0" aria-label="{t.role} message, original text">{redactText(t.text)}</pre>{:else}<Markdown text={t.text} source={trSource} label="{t.role} message" />{/if}</li>
+      {:else if j}<details class="disclosure"><summary>Structured payload ({t.text.length} chars)</summary><div class="dbody"><pre>{redactText(j)}</pre></div></details>{:else if wide}<p class="hint xs">Shown exactly as sent: this JSON holds integers too large to be reformatted without changing them.</p><pre class="md-plain" tabindex="0" aria-label="{t.role} message, original text">{redactText(t.text)}</pre>{:else if t.text || !t.attachments?.length}<Markdown text={t.text} source={trSource} label="{t.role} message" />{/if}{#if t.attachments?.length && !trSource}<AttachmentList ids={t.attachments} />{/if}</li>
 {/snippet}
 
 
@@ -259,12 +261,12 @@
                 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                 <ol class="transcript" aria-label="Transcript" tabindex="0">
                   {#if ui.zen && !trSource}
-                    {#each zenRuns(transcript, x => x.role === 'tool') as g (g.key)}
-                      {#if g.work}{@const calls = g.items.map(x => parseToolEntry(x.item.text))}<li data-role="tool" data-zen-group><ZenWork stats={callStats(calls)}>{#each calls as c, k (k)}<ToolCallRow call={c} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />{/each}</ZenWork></li>
+                    {#each zenRuns(foldAttachments(transcript), x => x.role === 'tool') as g (g.key)}
+                      {#if g.work}{@const calls = g.items.map(x => parseToolEntry(x.item.text))}<li data-role="tool" data-zen-group><ZenWork stats={callStats(calls)} images={callImages(calls)}>{#each calls as c, k (k)}<ToolCallRow call={c} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />{/each}</ZenWork></li>
                       {:else}{@render entry(g.item, true)}{/if}
                     {/each}
                   {:else}
-                  {#each transcript as t, i (i)}{@render entry(t, false)}{/each}
+                  {#each trSource ? transcript : foldAttachments(transcript) as t, i (i)}{@render entry(t, false)}{/each}
                   {/if}
                 </ol>
               {/if}

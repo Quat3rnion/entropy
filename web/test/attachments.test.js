@@ -26,12 +26,18 @@ test('removing a chip is reversible: the token goes back to where it was', () =>
   const m = 'look at [file: a.txt] please'; const r2 = removeToken(m, '[file: a.txt]'); assert.equal(r2.text, 'look at please'); assert.equal(insertToken(r2.text, '[file: a.txt]', r2.at).text, m);
   assert.deepEqual(removeToken('none', '[file: x]'), {text: 'none', at: -1}); assert.equal(insertToken('abc', '[file: x]', 99).text, 'abc [file: x] ');
 });
-test('send replaces chips with absolute paths from loaded records; unknown or relative records are reported; chips not in the text are not sent', () => {
-  const recs = [{id: '1', name: 'a.txt', path: '/state/attachments/ses/att-1'}, {id: '2', name: 'b.txt', path: '/state/attachments/ses/att-2'}, {id: '3', name: 'c.txt', path: 'relative/att-3'}];
-  const chips = [{id: '1', token: '[file: a.txt]'}, {id: '2', token: '[file: b.txt]'}, {id: '3', token: '[file: c.txt]'}, {id: '9', token: '[file: gone.txt]'}];
-  const r = serializeInput('[file: a.txt] summarise [file: b.txt]', chips, recs); assert.equal(r.input, 'attachment "a.txt": /state/attachments/ses/att-1 summarise attachment "b.txt": /state/attachments/ses/att-2'); assert.deepEqual(r.sent.map(x => x.id), ['1', '2']); assert.deepEqual(r.missing, []);
-  assert.ok(!r.input.startsWith('/'), 'a path must not start the message, or it would parse as a slash command');
-  const m = serializeInput('x [file: c.txt] [file: gone.txt]', chips, recs); assert.deepEqual(m.missing.map(c => c.id), ['3', '9']); assert.equal(serializeInput('only text', chips, recs).input, 'only text');
+test('send (M7.32) removes chips from the text and returns the attachment IDs; no path goes into the message; unknown records are reported', () => {
+  const recs = [{id: 'att-1', name: 'a.txt', path: '/state/attachments/ses/att-1'}, {id: 'att-2', name: 'b.png', path: '/state/attachments/ses/att-2'}, {id: '../x', name: 'c.txt', path: '/x'}];
+  const chips = [{id: 'att-1', token: '[file: a.txt]'}, {id: 'att-2', token: '[file: b.png]'}, {id: '../x', token: '[file: c.txt]'}, {id: 'att-9', token: '[file: gone.txt]'}];
+  const r = serializeInput('[file: a.txt] summarise [file: b.png] please', chips, recs);
+  assert.equal(r.input, 'summarise please'); assert.deepEqual(r.ids, ['att-1', 'att-2']); assert.deepEqual(r.sent.map(x => x.id), ['att-1', 'att-2']); assert.deepEqual(r.missing, []);
+  assert.ok(!/attachment "|\/state\//.test(r.input), 'no attachment line and no path in the text');
+  assert.equal(serializeInput('line one [file: a.txt]\n    indented code', chips, recs).input, 'line one\n    indented code', 'lines and indentation are kept');
+  assert.deepEqual(serializeInput('[file: a.txt]', chips, recs), {input: '', ids: ['att-1'], missing: [], sent: [recs[0]]}, 'a message of only a chip sends the ID with empty text');
+  assert.deepEqual(serializeInput('[file: a.txt] and [file: a.txt]', chips, recs).ids, ['att-1'], 'an ID is sent once');
+  const m = serializeInput('x [file: c.txt] [file: gone.txt]', chips, recs); assert.deepEqual(m.missing.map(c => c.id), ['../x', 'att-9'], 'an unsafe ID and an unknown record are reported'); assert.deepEqual(m.ids, []);
+  const plain = serializeInput('only text', chips, recs); assert.equal(plain.input, 'only text'); assert.deepEqual(plain.ids, []);
+  assert.equal(serializeInput('keep  [b] spacing', [], recs).input, 'keep  [b] spacing', 'text without chips is sent as typed');
 });
 test('send keys: Enter, Ctrl+Enter and Cmd+Enter send; Shift+Enter does not; composing does not', () => {
   const k = o => ({key: 'Enter', shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, ...o});

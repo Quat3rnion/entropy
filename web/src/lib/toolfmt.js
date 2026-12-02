@@ -3,6 +3,7 @@
 // the arguments, a formatted view of the output when expanded, and the exact data only when the operator asks for it (Raw). Pure: no DOM.
 import {splitPatch, diffKind} from './git.js';
 import {parseEntry as parseInteraction} from './interactions.js';
+import {shotId, attachmentId, attachmentSrc, foldAttachments} from './images.js';
 
 const str = v => (typeof v === 'string' ? v : v === null || v === undefined ? '' : JSON.stringify(v));
 const oneLine = (s, max = 120) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > max ? t.slice(0, max - 1) + '\u2026' : t; };
@@ -214,8 +215,8 @@ export function formatOutput(name, args, output, {status = ''} = {}) {
   return textView(out);
 }
 
-/** A browser screenshot ID the controller makes: shot-<uuid>. Only such an ID goes into the image address. */
-export const shotId = v => (typeof v === 'string' && /^shot-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v) ? v : '');
+/** A browser screenshot ID the controller makes: shot-<uuid>. Only such an ID goes into the image address. (Defined in images.js.) */
+export {shotId};
 /**
  * The browser tool's JSON output (M58): open {title}; read {title, text, offset, next_offset}; screenshot {id, path, title}. Returns
  * {kind: 'browser', title, text, offset, next, shot} or null when the output is not that JSON (an error stays text).
@@ -224,9 +225,11 @@ export function browserView(output) {
   let j; try { j = JSON.parse(String(output ?? '').trim()); } catch { return null; }
   if (!j || typeof j !== 'object' || Array.isArray(j)) return null;
   const title = typeof j.title === 'string' ? j.title : '';
-  const shot = shotId(j.id);
+  // M7.32: a screenshot stored as an attachment carries attachment_id; that address is preferred, the screenshot ID is the fallback.
+  const shot = shotId(j.id), att = attachmentId(j.attachment_id);
   return {kind: 'browser', title, text: typeof j.text === 'string' ? j.text : null, offset: Number.isFinite(j.offset) ? j.offset : null,
-    next: Number.isFinite(j.next_offset) ? j.next_offset : null, shot: shot ? {id: shot, src: `/api/screenshots/${encodeURIComponent(shot)}`} : null, notes: []};
+    next: Number.isFinite(j.next_offset) ? j.next_offset : null,
+    shot: att ? {id: shot, att, src: attachmentSrc(att)} : shot ? {id: shot, att: '', src: `/api/screenshots/${encodeURIComponent(shot)}`} : null, notes: []};
 }
 
 // "[0-3 of 120 lines] continue with offset 3" -> "Lines 1-3 of 120; the file continues (offset 3)."
@@ -315,7 +318,8 @@ export function runChoices(runs, sessions, current) {
  */
 export function chatHistory(entries) {
   const out = []; let pending = [], pendingAt = null, lastUser = null;
-  for (const e of Array.isArray(entries) ? entries : []) {
+  // M7.32: an "attachments" entry ({"ids": [...]}) right after a user entry becomes that message's attachments.
+  for (const e of foldAttachments(entries)) {
     const role = String(e?.role ?? ''), text = String(e?.text ?? '');
     if (role === 'tool') { if (!pending.length) pendingAt = e?.at ?? null; pending.push(parseToolEntry(text)); continue; }
     if (role === 'assistant') {
@@ -325,7 +329,7 @@ export function chatHistory(entries) {
     if (pending.length) { out.push({role: 'tool', at: pendingAt, text: '', tools: pending, echo: false}); pending = []; }
     // M7.31: an interaction entry is JSON {id, kind, title}; the page reads the row by id for its payload and outcome.
     const ref = role === 'interaction' ? parseInteraction(text) : null;
-    out.push({role, at: e?.at, text, tools: [], echo: false, ...(ref ? {ref} : {})}); lastUser = role === 'user' ? text : null;
+    out.push({role, at: e?.at, text, tools: [], echo: false, ...(ref ? {ref} : {}), ...(role === 'user' && e?.attachments?.length ? {attachments: e.attachments} : {})}); lastUser = role === 'user' ? text : null;
   }
   if (pending.length) out.push({role: 'tool', at: pendingAt, text: '', tools: pending, echo: false});
   return out;
@@ -333,7 +337,8 @@ export function chatHistory(entries) {
 
 /** Group transcript entries into rendered items: messages, and tool calls parsed with parseToolEntry. */
 export function transcriptItems(entries) {
-  return (Array.isArray(entries) ? entries : []).map((e, i) => (e?.role === 'tool' ? {i, at: e.at, role: 'tool', call: parseToolEntry(e.text)}
+  // M7.32: "attachments" entries fold into the user entry before them (attachments: [ids]); i is the index in the folded list.
+  return foldAttachments(entries).map((e, i) => (e?.role === 'tool' ? {i, at: e.at, role: 'tool', call: parseToolEntry(e.text)}
     : e?.role === 'interaction' && parseInteraction(e.text) ? {i, at: e.at, role: 'interaction', text: String(e.text ?? ''), ref: parseInteraction(e.text)}
-    : {i, at: e?.at, role: String(e?.role ?? ''), text: String(e?.text ?? '')}));
+    : {i, at: e?.at, role: String(e?.role ?? ''), text: String(e?.text ?? ''), ...(e?.role === 'user' && e?.attachments?.length ? {attachments: e.attachments} : {})}));
 }

@@ -26,8 +26,17 @@ test('blocked links keep their text but have no href; allowed links carry the ad
   assert.match(markdownToHtml('[a](/board)'), /<a href="\/board">/);
 });
 
-test('images are never loaded: they become a text placeholder', () => {
-  const h = markdownToHtml('![logo](https://tracker.example/p.png)'); assert.doesNotMatch(h, /<img/); assert.match(h, /\[image: logo\]/);
+test('external images are never loaded: a muted line names them (M7.32)', () => {
+  const h = markdownToHtml('![logo](https://tracker.example/p.png)'); assert.doesNotMatch(h, /<img/); assert.match(h, /External image not loaded: logo <a href="https:\/\/tracker\.example\/p\.png">/);
+  const d = markdownToHtml('![x](data:image/png;base64,AAAA)'); assert.doesNotMatch(d, /<img|<a /); assert.match(d, /External image not loaded: x <code>data:image\/png;base64,AAAA<\/code>/);
+  const j = markdownToHtml('![x](javascript:alert(1))'); assert.doesNotMatch(j, /<img|<a /);
+});
+test('controller images become <img>: attachment:ID, /api/attachments/ID/content and /api/screenshots/shot-uuid (M7.32)', () => {
+  assert.match(markdownToHtml('![a chart](attachment:att-1f2e)'), /<img class="md-img" src="\/api\/attachments\/att-1f2e\/content" alt="a chart" loading="lazy" decoding="async">/);
+  assert.match(markdownToHtml('![b](/api/attachments/att_2/content)'), /<img class="md-img" src="\/api\/attachments\/att_2\/content"/);
+  assert.match(markdownToHtml('![s](/api/screenshots/shot-12345678-1234-1234-1234-123456789abc)'), /src="\/api\/screenshots\/shot-12345678-1234-1234-1234-123456789abc"/);
+  for (const bad of ['attachment:../etc/passwd', 'attachment:a%2F..', 'attachment:a.b', '/api/attachments/../x/content', '/api/attachments/a/content?x=1', '/api/screenshots/shot-x', '/api/chat/attachments'])
+    assert.doesNotMatch(markdownToHtml(`![x](${bad})`), /<img/, bad);
 });
 
 test('code blocks carry a language label and escaped content; a hostile language name is dropped', () => {

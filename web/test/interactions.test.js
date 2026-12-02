@@ -127,7 +127,7 @@ test('roles: answering an interaction needs the operator role', () => {
 test('browser tool: screenshot, read and open outputs; summaries for the interaction tools', () => {
   const id = 'shot-0f0e0d0c-1111-4222-8333-444455556666';
   const s = browserView(JSON.stringify({id, path: '/var/lib/x.png', title: 'Example'}));
-  assert.deepEqual(s.shot, {id, src: `/api/screenshots/${id}`}); assert.equal(s.title, 'Example'); assert.equal(s.text, null);
+  assert.deepEqual(s.shot, {id, att: "", src: `/api/screenshots/${id}`}, "no attachment_id: the screenshot address (M7.32)"); assert.equal(s.title, 'Example'); assert.equal(s.text, null);
   assert.equal(browserView(JSON.stringify({id: '../../etc/passwd', title: 'x'})).shot, null, 'only a shot-<uuid> id reaches the address');
   const r = formatOutput('browser', {action: 'read'}, JSON.stringify({title: 'Docs', text: 'Hello', offset: 0, next_offset: 6000}));
   assert.equal(r.kind, 'browser'); assert.equal(r.text, 'Hello'); assert.equal(r.next, 6000);

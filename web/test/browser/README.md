@@ -191,3 +191,14 @@ the inspector shows its pending question and "eligible again" after the answer, 
 and the card transcript shows the entry. The browser tool row shows a mocked `/api/screenshots/:id` image. The live test only reads
 `GET /api/interactions` and compares the Inbox count (the empty state when nothing waits). `GET /api/interactions` answers 404 on older
 controllers; the harness ignores that console line.
+
+## Chat images (M7.32)
+
+`suites/m732.cjs` covers images in the chat. A real PNG is made in the test and served through `page.route` for
+`/api/attachments/:id/content`; `/api/chat/attachments` and `/api/attachments/:id` are a stateful mock, so nothing reaches the
+controller. It checks that an upload is sent as `attachment_ids` with no path text (the intercepted body), the 160px thumbnail under the
+user message, a reloaded session that rebuilds thumbnails from its `attachments` entry (a text file as a chip, a removed file), the
+lightbox (arrows within one message, Tab trapped, Escape and a press outside, focus return), `attachment:` images in an answer and no
+request to an external image host, generated and screenshot tool rows (the screenshot uses `attachment_id`), the Zen thumbnail strip,
+the loading skeleton with the final natural size, "Image unavailable" for 404 and 500, and 360px. The stream is fed through
+`window.__sse` as in m726. `suites/uploads.cjs` now expects `attachment_ids` instead of `attachment "name": /path` text.

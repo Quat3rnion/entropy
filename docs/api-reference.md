@@ -80,12 +80,31 @@ enough. See [Authentication](#authentication) for the role table.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| POST | `/api/chat` | Chat; optional `provider_id`, `route_key`, `session_id`. |
+| POST | `/api/chat` | Chat; optional `provider_id`, `route_key`, `session_id`, `attachment_ids`. See "Attachments" below. |
 | GET | `/api/commands/catalog` | Slash command catalog. |
 | POST | `/api/commands/parse` | Parse a command without applying it. |
 | POST | `/api/compaction`, `/api/compaction/shake` | Context compaction. |
-| GET, POST, DELETE | `/api/chat/attachments`, `/api/chat/attachments/:id` | Chat file uploads. |
-| POST | `/api/chat/stream` | Chat as `text/event-stream`. See "Stream frames" below. |
+| GET, POST, DELETE | `/api/chat/attachments`, `/api/chat/attachments/:id` | Chat file uploads. `GET ?session=` lists the records of a session. |
+| GET | `/api/attachments/:id` | One attachment record, or 404. |
+| GET | `/api/attachments/:id/content` | The bytes of an attachment. See "Attachments" below. |
+| POST | `/api/chat/stream` | Chat as `text/event-stream`. Same body as `/api/chat`. See "Stream frames" below. |
+
+### Attachments
+
+- A record is `{id, session_id, name, mime, size, sha256, path, created_at, kind}`. The kind is `upload` (sent by the operator),
+  `generated` (made by `provider_image_generate` or `provider_image_edit`) or `screenshot` (made by the `browser` tool). The path is
+  local to the controller host.
+- `GET /api/attachments/:id/content` sends PNG, JPEG, WebP and GIF images inline. It sends other files as a download
+  (`Content-Disposition: attachment`). Reads need the viewer role, as other reads.
+- Send files with a message as `attachment_ids: [id, ...]` on `POST /api/chat` and `POST /api/chat/stream`. Do not put file paths in
+  `input`: the controller tells the model about the files. `input` can be empty when `attachment_ids` is not empty. An unknown ID gives
+  400 with a message that names it.
+- A recorded session writes an entry with the role `attachments` and the text JSON `{"ids": [...]}` immediately after the user entry.
+- An answer embeds an image as Markdown `![alt](attachment:ID)`. The web UI loads only `attachment:ID`,
+  `/api/attachments/ID/content` and `/api/screenshots/shot-<uuid>` images. It does not load other image addresses (http, https,
+  data); it shows them as a line with the address.
+- Tool output: the `browser` screenshot JSON has `attachment_id`. The text output of `provider_image_generate` and
+  `provider_image_edit` has the lines `attachment_id: <id>` and `embed: ![...](attachment:<id>)`.
 
 ### Stream frames
 
@@ -134,7 +153,8 @@ be null. Reads need the viewer role. Answers need the operator role.
 | GET | `/api/screenshots/:id` | The PNG of a `browser` tool screenshot. The ID has the form `shot-<uuid>`. Same sign-in and role check as other reads (viewer). |
 
 The `browser` tool output is JSON text. `open` gives `{title}`, `read` gives `{title, text, offset, next_offset}` and `screenshot`
-gives `{id, path, title}`. The path is local to the controller host; use the ID with this route.
+gives `{id, path, title, attachment_id}`. The path is local to the controller host; use the ID with this route, or
+`attachment_id` with `/api/attachments/:id/content`.
 
 ## Memory and dreaming
 

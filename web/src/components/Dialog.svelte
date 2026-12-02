@@ -1,7 +1,7 @@
 <script>
   // A modal dialog (native <dialog>, in the browser top layer). It traps Tab, closes on Escape and on the backdrop, and gives focus back to what opened it.
   import {tick} from 'svelte';
-  let {title, onclose, children, foot, label = 'Close'} = $props();
+  let {title, onclose, children, foot, label = 'Close', variant = ''} = $props();
   let el = $state();
   const opener = typeof document !== 'undefined' ? document.activeElement : null;
   const uid = Math.random().toString(36).slice(2, 7);
@@ -16,7 +16,7 @@
 </script>
 
 <!-- A native modal <dialog>: it is shown in the browser top layer, so no parent stacking context (.main isolates) can put it under the header, and no node is moved. -->
-<dialog class="dialog" aria-labelledby="dlg-{uid}" bind:this={el} onkeydown={key} oncancel={e => { e.preventDefault(); onclose(); }} onclick={e => { if (e.target === el) onclose(); }}>
+<dialog class="dialog" data-variant={variant || undefined} aria-labelledby="dlg-{uid}" bind:this={el} onkeydown={key} oncancel={e => { e.preventDefault(); onclose(); }} onclick={e => { if (e.target === el) onclose(); }}>
   <header class="dialog-head"><h2 id="dlg-{uid}">{title}</h2><button class="btn small ghost" onclick={onclose} aria-label="{label}">Close</button></header>
   <div class="dialog-body">{@render children?.()}</div>
   {#if foot}<footer class="dialog-foot">{@render foot()}</footer>{/if}
