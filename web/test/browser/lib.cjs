@@ -82,8 +82,8 @@ async function runTest(browser, data, def, vpName) {
   const ctx = await browser.newContext({viewport: vp, reducedMotion: def.reducedMotion ? 'reduce' : 'no-preference'});
   // The board opens in List mode by default in the battery (older tests read the table). Tests that need the kanban or graph set def.boardMode.
   // M7.38: the completed-card fireworks are off in the battery, so a mocked or real board change never animates in another suite. A test
-  // that checks them sets def.celebrate.
-  await ctx.addInitScript(([mode, celebrate]) => { try { const k = 'entropy.operator.v2'; if (!localStorage.getItem(k)) localStorage.setItem(k, JSON.stringify({boardMode: mode, celebrate})); } catch {} }, [def.boardMode ?? 'list', def.celebrate === true]);
+  // that checks them sets def.celebrate. M7.39: firework sounds are off too; def.fireworkSounds turns them on.
+  await ctx.addInitScript(([mode, celebrate, fireworkSounds]) => { try { const k = 'entropy.operator.v2'; if (!localStorage.getItem(k)) localStorage.setItem(k, JSON.stringify({boardMode: mode, celebrate, fireworkSounds})); } catch {} }, [def.boardMode ?? 'list', def.celebrate === true, def.fireworkSounds === true]);
   const page = await ctx.newPage();
   const errors = [], writes = [];
   page.on('pageerror', e => errors.push('pageerror: ' + e.message));

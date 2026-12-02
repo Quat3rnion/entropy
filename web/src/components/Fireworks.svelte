@@ -4,6 +4,7 @@
   import {untrack, tick} from 'svelte';
   import {ui, activeTheme, selectCard} from '../lib/store.svelte.js';
   import {burstsFor, toastText, toastLinks, celebrationMode} from '../lib/celebrate.js';
+  import {soundAllowed, fireworkAudio} from '../lib/fireworkAudio.js';
 
   const SHOW_MS = 2600, MAX_PARTICLES = 300, PER_BURST = 64, GRAVITY = 260, DRAG = 0.985, TOAST_MS = 8000;
   let canvas = $state(), running = $state(false), bursts = $state(0);
@@ -21,6 +22,14 @@
     showToast(c);
     if (mode === 'full') start(burstsFor(c.cards.length));
   }
+
+  // M7.39: sounds. The volume follows the setting; turning sounds or celebrate off ends any voice that is still playing.
+  const reduced = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const soundsOn = () => soundAllowed({sounds: ui.fireworkSounds, celebrate: ui.celebrate, reducedMotion: reduced(), hidden: document.hidden});
+  $effect(() => { fireworkAudio().setVolume(ui.fireworkVolume); });
+  $effect(() => { if (!ui.fireworkSounds || !ui.celebrate) untrack(() => fireworkAudio().stopAll()); });
+  // Browsers allow audio only after a gesture: make or resume the context on the first pointer or key press once sounds are on.
+  function gesture() { if (soundsOn()) fireworkAudio().unlock(); }
 
   // ---------- toast ----------
   function showToast(c) {
@@ -50,8 +59,12 @@
     const now = performance.now();
     // Several cards done at once give one show: an extra card adds bursts to the running one instead of starting another.
     const begin = running ? now - t0 : 0;
-    for (let i = 0; i < n; i++) queue.push({at: begin + 120 + i * Math.min(260, 1500 / n), helmet: fire && i === 1});
+    const added = [];
+    for (let i = 0; i < n; i++) added.push({at: begin + 120 + i * Math.min(260, 1500 / n), helmet: fire && i === 1, x: 0.18 + Math.random() * 0.64});
+    queue.push(...added);
     queue.sort((a, b) => a.at - b.at);
+    // Each sound is timed to its burst and panned by its x; the siren chirp only opens a new show.
+    fireworkAudio().play(added.map(b => ({delay: (b.at - begin) / 1000, x: b.x})), {fire: fire && !running, allowed: soundsOn()});
     bursts += n;
     if (running) return;
     running = true; t0 = now; last = now; parts = [];
@@ -85,7 +98,7 @@
   function burst(b) {
     const w = innerWidth, h = innerHeight, room = MAX_PARTICLES - parts.length;
     if (room <= 0) return;
-    const x = w * (0.18 + Math.random() * 0.64), y = h * (0.16 + Math.random() * 0.3), speed = Math.min(w, h) * (0.32 + Math.random() * 0.12);
+    const x = w * (b.x ?? 0.18 + Math.random() * 0.64), y = h * (0.16 + Math.random() * 0.3), speed = Math.min(w, h) * (0.32 + Math.random() * 0.12);
     if (b.helmet) {
       const pts = helmetPoints().slice(0, room);
       for (const [ux, uy] of pts) parts.push({x, y, vx: ux * speed * 0.9, vy: uy * speed * 0.9, life: 0, max: 1.5, c: palette[0], r: 2});
@@ -134,11 +147,11 @@
     raf = requestAnimationFrame(frame);
   }
 
-  function visibility() { if (document.hidden && running) stop(); }
+  function visibility() { if (document.hidden) { fireworkAudio().stopAll(); if (running) stop(); } }
   $effect(() => () => { stop(); clearTimeout(toastTimer); });
 </script>
 
-<svelte:window onresize={() => running && resize()} />
+<svelte:window onresize={() => running && resize()} onpointerdowncapture={gesture} onkeydowncapture={gesture} />
 <svelte:document onvisibilitychange={visibility} />
 
 {#if running}<canvas class="fireworks" bind:this={canvas} aria-hidden="true" data-fireworks data-bursts={bursts}></canvas>{/if}

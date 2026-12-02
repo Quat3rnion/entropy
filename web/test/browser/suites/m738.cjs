@@ -137,3 +137,4 @@ module.exports = suite('m738', [
     await canvas(t).waitFor({state: 'detached', timeout: 6000});
   }}
 ]);
+module.exports.helpers = {board, canvas, PREFS};
