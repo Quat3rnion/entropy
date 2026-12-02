@@ -218,6 +218,7 @@ Inside `.row-acts`, buttons are `--ctl-sm`.
 | `--z-scrim` | 44 | Rail scrim |
 | `--z-rail` | 45 | Rail slide-over |
 | `--z-popover` | 60 | Combo lists, portaled to `<body>`; `InfoNote` popups (top layer, this value is the fallback) |
+| `--z-celebrate` | 65 | Completed-card fireworks canvas (pointer-events none) and its toast |
 | `--z-modal-scrim` | 70 | Palette scrim |
 | `--z-modal` | 71 | Palette and `.dialog` |
 | `--z-skip` | 100 | Skip link |
@@ -560,6 +561,19 @@ the expected box while it loads, the natural size kept once known (no layout shi
 other files as chips with size and Download. Pressing an image opens the one `Lightbox` (a `Dialog`, `variant="lightbox"`) with the
 other images of the same message (Left, Right, Home, End), Open original and Download. In Zen, a work line shows a strip of 40px
 thumbnails of the images its steps made; images in the answer text stay in place.
+
+**Celebrate completed cards (M7.38).** `Fireworks.svelte`, mounted once in `App.svelte`. The store passes every board read to
+`doneWatcher()` in `lib/celebrate.js`; a card counts only when the previous read of the same project, at most 30 s earlier, had it in a
+status other than done. The first read, a project switch, a failed read and a longer gap only set the baseline, and an optimistic local
+move does not count until the controller's read confirms it. One read with several cards gives one show (`burstsFor`: 2 + cards
+bursts, at most 8) and one toast ("N cards done", links to the first three). The show is a `canvas` at `--z-celebrate` with
+`pointer-events: none` and `aria-hidden`, drawn with `requestAnimationFrame` in the computed `--chart-1`..`--chart-6` colours, soft trails
+and gravity, at most 300 particles, the device pixel ratio capped at 2; it lasts about 2.6 s and is removed after. A hidden tab skips or
+stops it. The toast is a `.note.ok` in a polite live region above the footer, with links that open the card, and closes after 8 s
+(held while hovered or focused). Control Center → Display "Celebrate completed cards" (`celebrate` in `entropy.operator.v2`, on by
+default) turns it off; under `prefers-reduced-motion` only the toast shows. With a Firehouse theme the first 0.9 s has a faint
+`--info`/`--accent` siren wash at the top (two slow alternations, no flashing) and one burst in the outline of a fireman's helmet. The
+browser battery turns it off (`lib.cjs`); a test sets `celebrate: true` to turn it on.
 
 **Form rows.**
 - A field: `<label class="field"><span>Name</span><input ...></label>`. A

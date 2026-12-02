@@ -5,6 +5,7 @@ import {shortId, makeReceipt, pushReceipt, toggleIn, applyCard} from './format.j
 import {readinessTarget} from './catalog.js';
 import {cardContexts} from './context.js';
 import * as themes from './themes.js';
+import {doneWatcher} from './celebrate.js';
 
 const storage = typeof localStorage !== 'undefined' ? localStorage : null;
 const initial = prefs.load(storage);
@@ -34,7 +35,7 @@ export const ui = $state({
   stalled: null, stalledError: '', stalledAbsent: false, cardCtx: null, cardCtxError: '', transcriptRev: 0, convoFocus: null,
   interactions: null, interactionsError: '', interactionsAbsent: false, interactionsRev: 0, chatOpenSession: '', chatBound: {},
   receipts: [], lastTick: null, readiness: null, readinessError: '', readyDismissed: readDismissed(), createOpen: false,
-  busy: false, notice: '', failure: '',
+  busy: false, notice: '', failure: '', celebration: null,
   auth: initialAuth()
 });
 
@@ -67,7 +68,7 @@ if (typeof document !== 'undefined') {
       try { if (storage && storage.getItem(REVIEWER_KEY) !== ui.reviewer.trim()) storage.setItem(REVIEWER_KEY, ui.reviewer.trim()); } catch { /* storage may be unavailable */ }
       prefs.save(storage, $state.snapshot({
         project: ui.project, view: ui.view, boardMode: ui.boardMode, theme: ui.theme, themeFollow: ui.themeFollow, themeDark: ui.themeDark, themeLight: ui.themeLight, density: ui.density,
-        grouped: ui.grouped, zen: ui.zen, chatDensity: ui.chatDensity, sessionsGrouped: ui.sessionsGrouped, recents: ui.recents, pinned: ui.pinned, archived: ui.archived, archivedProjects: ui.archivedProjects, filters: ui.filters
+        grouped: ui.grouped, zen: ui.zen, chatDensity: ui.chatDensity, sessionsGrouped: ui.sessionsGrouped, celebrate: ui.celebrate, recents: ui.recents, pinned: ui.pinned, archived: ui.archived, archivedProjects: ui.archivedProjects, filters: ui.filters
       }));
     });
   });
@@ -112,7 +113,17 @@ export async function refreshBoard() {
   const next = await readAll({board: `/board?project=${enc(project)}`, settings: `/projects/${enc(project)}/settings`});
   if (token !== boardToken || project !== ui.project) return;
   ui.board = next.board; ui.settings = next.settings; ui.boardErrors = next.errors; ui.loadedAt = Date.now();
+  noteDone(project, next.board?.cards);
   refreshMeta(project); refreshCardList(); refreshSections(); refreshForgeLinks(); refreshStalled(); refreshCardContext(); refreshInteractions();
+}
+
+// M7.38: cards this browser sees move to done. Only a confirmed controller read counts (an optimistic local move can still be refused), and
+// local writes (move, complete, release) all read the board again, so they arrive here too. Components watch ui.celebration.seq.
+const doneWatch = doneWatcher();
+let celebrationSeq = 0;
+function noteDone(project, cards) {
+  const done = doneWatch.observe(project, cards, Date.now());
+  if (done.length) ui.celebration = {seq: ++celebrationSeq, project, cards: done};
 }
 
 // Pending operator interactions of the project (M7.31): the inbox. Read with every board load (the 5s cadence), and after an answer. An older
@@ -249,6 +260,7 @@ export function openProject(id, name = '') {
   const changed = id !== ui.project;
   ui.project = id; ui.recents = prefs.remember(ui.recents, id, name);
   if (changed) {
+    doneWatch.reset(); ui.celebration = null;
     boardToken++; ui.board = null; ui.settings = null; ui.meta = {}; ui.boardErrors = []; ui.cardList = null; ui.cardsError = ''; ui.forgeLinks = null; ui.forgeLinksError = ''; ui.sections = null; ui.sectionsError = ''; ui.stalled = null; ui.stalledError = ''; ui.stalledAbsent = false; ui.cardCtx = null; ui.cardCtxError = ''; ui.interactions = null; ui.interactionsError = ''; ui.interactionsAbsent = false;
     selectCard(''); ui.sessions = null; ui.session = '';
     refreshSessions();
@@ -271,6 +283,7 @@ export function focusProjects() {
 }
 
 export function closeProject() {
+  doneWatch.reset(); ui.celebration = null;
   ui.project = ''; ui.board = null; ui.settings = null; ui.meta = {}; ui.cardList = null; ui.cardsError = ''; selectCard(''); rememberUrl();
 }
 

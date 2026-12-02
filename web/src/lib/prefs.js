@@ -4,7 +4,7 @@ export const VIEWS = ['board', 'chat', 'queue', 'activity', 'projects', 'files',
 export const BOARD_MODES = ['kanban', 'list', 'graph'];
 
 export const DEFAULTS = {
-  project: '', view: 'board', boardMode: 'kanban', theme: 'dark', themeFollow: false, themeDark: 'entropy-night', themeLight: 'entropy-day', density: 'compact', grouped: true, zen: false, chatDensity: 'comfy', sessionsGrouped: true,
+  project: '', view: 'board', boardMode: 'kanban', theme: 'dark', themeFollow: false, themeDark: 'entropy-night', themeLight: 'entropy-day', density: 'compact', grouped: true, zen: false, chatDensity: 'comfy', sessionsGrouped: true, celebrate: true,
   recents: [], pinned: [], archived: [], archivedProjects: [], filters: {status: [], owner: 'all', priority: 'all', search: '', showArchived: false}
 };
 
@@ -31,6 +31,8 @@ export function sanitize(raw) {
     chatDensity: r.chatDensity === 'compact' ? 'compact' : 'comfy',
     // M7.36: Sessions grouped by project (default) or one flat list; projects archived in this browser (the controller has no project archive).
     sessionsGrouped: r.sessionsGrouped !== false,
+    // M7.38: fireworks when this browser sees a card move to done (on by default; reduced motion shows only the toast).
+    celebrate: r.celebrate !== false,
     pinned: idList(r.pinned), archived: idList(r.archived), archivedProjects: idList(r.archivedProjects),
     recents: Array.isArray(r.recents)
       ? r.recents.filter(x => x && typeof x.id === 'string' && x.id).slice(0, 12).map(x => ({id: x.id, name: str(x.name, '')}))

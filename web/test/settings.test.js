@@ -54,7 +54,7 @@ test('the Control Center nav keeps its groups on a narrow screen (no horizontal 
   const i = css.indexOf('@media (max-width: 900px) {\n  .cc {'); const block = css.slice(i, css.indexOf('\n}\n', i)); assert.doesNotMatch(block, /overflow-x: auto/); assert.doesNotMatch(block, /\.eyebrow \{ display: none/); assert.match(block, /flex-wrap: wrap/);
 });
 test('the z-index scale is unchanged and no shadow was added', () => {
-  assert.match(css, /--z-sticky: 2; --z-side: 10; --z-foot: 20; --z-chrome: 30; --z-drawer: 35; --z-drawer-sheet: 42; --z-scrim: 44; --z-rail: 45;/); assert.match(css, /--z-popover: 60; --z-modal-scrim: 70; --z-modal: 71; --z-skip: 100;/);
+  assert.match(css, /--z-sticky: 2; --z-side: 10; --z-foot: 20; --z-chrome: 30; --z-drawer: 35; --z-drawer-sheet: 42; --z-scrim: 44; --z-rail: 45;/); assert.match(css, /--z-popover: 60; --z-celebrate: 65; --z-modal-scrim: 70; --z-modal: 71; --z-skip: 100;/);
   const after = css.slice(css.indexOf('/* Companion controls (M7.14)')); assert.doesNotMatch(after, /box-shadow|drop-shadow/);
 });
 
