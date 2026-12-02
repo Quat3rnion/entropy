@@ -142,9 +142,7 @@ impl Controller {
             traces: Arc::new(TraceStore::open(&dir.join("traces.db")).map_err(|e| e.to_string())?),
             usage: Arc::new(UsageLedger::open(&dir.join("usage.db")).map_err(|e| e.to_string())?),
             pricing: crate::pricing::Pricing::open(dir)?,
-            messaging: Arc::new(
-                Messaging::open(&dir.join("messaging.db")).map_err(|e| e.to_string())?,
-            ),
+            messaging: Arc::new(Messaging::open_with_transfers(dir)?),
             effects: Arc::new(
                 EffectLedger::open(&dir.join("effects.db")).map_err(|e| e.to_string())?,
             ),

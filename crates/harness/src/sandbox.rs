@@ -39,6 +39,8 @@ pub struct ProjectSettings {
     pub sandbox: Policy,
     #[serde(skip_serializing_if = "WorkstationSettings::is_default")]
     pub workstation: WorkstationSettings,
+    #[serde(skip_serializing_if = "crate::messaging::TransferSettings::is_default")]
+    pub transfers: crate::messaging::TransferSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -658,6 +660,12 @@ impl Sandbox {
                 .arg("--bind")
                 .arg(workstation.home())
                 .arg(workstation.home_mount());
+            // The inbox may contain hard links to the controller's store.
+            // Mode bits alone do not stop the mapped owner from using chmod.
+            command
+                .arg("--ro-bind")
+                .arg(workstation.home().join("inbox"))
+                .arg(workstation.home_mount().join("inbox"));
         }
         let cargo_bin = cargo.as_ref().map(|cargo| cargo.join("bin"));
         let program_path = Path::new(program);

@@ -112,6 +112,17 @@ the agent's `tool_allow` list or the project's sandbox rules.
 advance a different worker's inbox. A question can name another worker in the
 same project. A feature channel must belong to the caller's card.
 
+To send a file, call `agent_message` with
+`{"tool":{"tool":"send","recipient":"reviewer","body":"Build log","files":["results.log"]}}`.
+Use `recipients` for more than one agent. Use `operator` to address the
+operator. The message API lists these files. The Files panel shows the
+files for its card or session.
+The paths must resolve within your worktree or home. Use `~/` for a path in
+your home. Call `read` or `unread` to receive files. The tool lists the paths
+under `~/inbox/<message-id>/`. The inbox is read-only in a confined
+workstation. To edit a file, copy it out of the inbox first. A read does not
+advance the inbox cursor. Use `process` with `delivery: "ack"` to advance it.
+
 ## Language servers
 
 Agents get real compiler and language-server diagnostics through the

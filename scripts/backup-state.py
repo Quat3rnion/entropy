@@ -52,7 +52,8 @@ def sqlite_quote(path):
     return f'"{escaped}"'
 
 
-def snapshot(source, dest, links=None, skip=(), worker_data=False, overlay=False):
+def snapshot(source, dest, links=None, skip=(), worker_data=False, overlay=False,
+             state_root=False):
     if links is None:
         links = {}
     dest.mkdir()
@@ -64,7 +65,12 @@ def snapshot(source, dest, links=None, skip=(), worker_data=False, overlay=False
         status = path.lstat()
         mode = status.st_mode
         if stat.S_ISDIR(mode):
-            snapshot(path, target, links, worker_data=worker_data, overlay=overlay)
+            if state_root and path.name == "transfers":
+                # Transferred files are opaque, including SQLite contents.
+                # Staging files are not yet associated with durable messages.
+                snapshot(path, target, links, skip={"staging"}, worker_data=True)
+            else:
+                snapshot(path, target, links, worker_data=worker_data, overlay=overlay)
         elif stat.S_ISREG(mode) and not worker_data and is_database(path):
             sqlite(path, f".backup {sqlite_quote(target)}")
             # .backup can copy a WAL-mode header. Make this copy independent
@@ -187,7 +193,8 @@ def is_worker_data(path):
 
 def check_databases(root, files):
     for entry in files:
-        if entry["type"] == "file" and not is_worker_data(entry["path"]):
+        if (entry["type"] == "file" and not is_worker_data(entry["path"])
+                and Path(entry["path"]).parts[:2] != ("state", "transfers")):
             path = root / entry["path"]
             if is_database(path):
                 entry["sqlite_integrity_check"] = check_database(path)
@@ -206,7 +213,7 @@ def create(state, logs, dest, version):
     dest.mkdir(parents=True, exist_ok=True)
     target = Path(tempfile.mkdtemp(prefix=started.strftime("%Y%m%dT%H%M%S-"), dir=dest))
     print(f"Backing up {state} to {target}", flush=True)
-    snapshot(state, target / "state", skip={"workstations"})
+    snapshot(state, target / "state", skip={"workstations"}, state_root=True)
     snapshot_workstations(state, target / "state" / "workstations")
     if logs.is_dir():
         snapshot(logs, target / "logs")

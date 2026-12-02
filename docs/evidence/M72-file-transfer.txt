@@ -1,0 +1,75 @@
+M72 - File transfer over agent messages
+Worktree: /arboretum/entropy-wt/transfer (lane/transfer)
+
+Surface
+- agent_message: send accepts recipient or recipients, body and files.
+  read or unread gives the delivered paths under ~/inbox/<message-id>/.
+  A read by ID works after the recipient acknowledges the message.
+- POST /api/messages (operator): multipart with metadata first, or JSON
+  with base64 files for requests up to 16 MiB. Returns 201 with the message ID.
+- GET /api/messages?project=&card=&session=&channel= (viewer): read-only
+  listing. Project is required. The other filters are optional.
+- GET /api/transfers/:id/content (viewer): streamed attachment, nosniff.
+- GET /api/transfers/stats (viewer): blob count, bytes and reference count.
+- Project transfers settings use nested PATCH. Defaults: 2 GB per file,
+  10 GB per message, 30 days after the last message reference is gone.
+- Sessions and the card inspector have scope-specific Files lists and
+  an operator send form. The browser does not take manually typed IDs.
+
+Changed files
+- Rust: Cargo.lock; crates/harness/Cargo.toml; src/{controller,messaging,
+  sandbox,server,tools,workstation}.rs; src/messaging/transfer.rs;
+  src/server/transfers.rs; tests/m72_file_transfer.rs.
+- Panel: web/src/components/{Inspector,SessionsView,TransferredFiles}.svelte;
+  web/src/lib/api.js; web/test/browser/run.cjs and suites/m772.cjs.
+- Backup and reference: scripts/backup-state.py, docs/agents-and-models.md,
+  docs/api-reference.md and this evidence file.
+- Workspace tests refresh the IDs in the existing M1.5, M2.5 and M7.4
+  evidence files. Generated web/dist output is restored after verification.
+
+Test environment: TMPDIR=/arboretum, CARGO_BUILD_JOBS=2 and
+CARGO_TARGET_DIR=/arboretum/entropy-wt-transfer-target.
+Rust builds used the shared build gate.
+
+Red checks
+- cargo test -p harness --test m72_file_transfer -- --nocapture:
+  direct send failed because "send" was not a recognized variant.
+- Repeated after the direct send slice: the new operator test failed with
+  HTTP 404 on POST /api/messages.
+- Repeated after the operator slice: the new backup test failed when
+  backup-state.py treated transferred bytes as a SQLite database.
+
+Verification
+- Initial cargo test --workspace --no-fail-fast: 471 passed, 0 failed.
+- Final cargo test --workspace --no-fail-fast: 472 passed, 0 failed
+  across 114 reported suites.
+  m38_lsp, m58_interactions, m59_images and the m61 browser redirect
+  test passed in the workspace run. No isolated reruns were necessary.
+- cargo test -p harness --test m72_file_transfer -- --nocapture:
+  7 passed, including a real confined terminal that reads the delivered
+  file and cannot change its permissions or remove it.
+- cargo fmt --all and cargo fmt --all -- --check: passed.
+- npm test: 329 passed.
+- npm run build: passed, with existing Svelte and bundle-size warnings.
+- SUITES=m772 GREP=m772 SKIP_BUILD=1 ./web/test/browser/scratch.sh:
+  3 passed (Sessions desktop and mobile; card inspector as a viewer).
+  The browser suite checks the UI and request shape with intercepted
+  message routes. Rust integration tests exercise the real HTTP routes.
+- scripts/test-backup.sh: passed. Restore returned saved data and all
+  33 restored SQLite databases passed integrity_check.
+
+Limits of verification
+- Tested same-filesystem hard links. No separate filesystem was mounted
+  to exercise the copy fallback.
+- Agent file paths use Linux openat2 confinement. A kernel that does not
+  support openat2 refuses the transfer instead of falling back to a less
+  restrictive path check.
+- A read in the panel does not mark a message as read. Older messages
+  can lack a timestamp or session scope; the API does not invent them.
+- No message deletion route is introduced. Retention testing uses an
+  expired reference created by removing its parent message in the fixture.
+- The sweep removes expired stored blobs, not temporary staging files
+  left by an abrupt controller exit. Backups exclude staging files.
+- The backup smoke test and browser suite initially timed out during
+  concurrent compilation. Both passed when rerun with the build gate
+  in quiet mode.

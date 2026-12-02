@@ -354,10 +354,30 @@ See `docs/schedules.md` for target and cadence shapes.
 | GET | `/api/sessions/search`, `/api/sessions/:id`, `/api/sessions/:id/transcript`, `/api/sessions/:id/injections` | Session views. |
 | GET | `/api/cards/:id/transcript?session=` | `{session, entries, runs}` for a card run; `null` if none was recorded. `runs` contains session IDs. An omitted or unknown `session` selects the latest run. |
 | POST | `/api/sessions/:id/{inject,stop,reconcile}` | Session control. |
+| GET | `/api/messages?project=&card=&session=&channel=` | List messages in a project. The project is required. Other filters are optional. Viewer. |
+| POST | `/api/messages` | Send a message with files to agents in the project. Operator. |
 | POST | `/api/messages/broadcast` | Broadcast a message. |
+| GET | `/api/transfers/:id/content` | Download a transferred file by `transfer_id`. Viewer. |
+| GET | `/api/transfers/stats` | Controller store totals: `{blobs, bytes, references}`. Viewer. |
 | GET | `/api/runs`, `/api/runs/:id` | Worker runs. |
 | POST | `/api/runs/:id/heartbeat`, `/api/runs/:id/terminal`, `/api/runs/reclaim` | Run lifecycle. |
 | GET | `/api/effects/:key` | Effect ledger. |
+
+The message list returns rows with `id`, `project`, `sender`, `recipients`,
+`channel`, `reply_to`, `body`, `files`, `created_at` and `read_by`, newest
+first. Each file has `name`, `size`, `sha256` and `transfer_id`. Old rows
+may not have a timestamp or card or session metadata.
+
+To send, specify `project`, `recipient` (or `recipients`), and optionally
+`body`, `card`, `session` and `channel`. For `multipart/form-data`, put this
+JSON in the first field, `metadata`. Put each file in a `files` part with a
+file name. For JSON requests up to 16 MiB, set `files` to a list of
+`{name, data_base64}` objects. The response is `201` with `{id}`.
+
+The project settings `transfers.max_file_bytes`,
+`transfers.max_message_bytes` and `transfers.retention_days` default to
+2,000,000,000, 10,000,000,000 and 30. Retention starts after the last
+message reference goes away. Backups include the transfer store.
 
 ## Knowledge, usage and traces
 

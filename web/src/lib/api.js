@@ -12,7 +12,7 @@ export function noteStatus(path, status) {
 export async function api(path, options = {}) {
   const res = await fetch('/api' + path, {
     ...options,
-    headers: options.body ? {'Content-Type': 'application/json'} : {},
+    headers: typeof options.body === 'string' ? {'Content-Type': 'application/json'} : {},
     signal: options.signal ?? AbortSignal.timeout(options.timeout ?? 12000)
   });
   if (!res.ok) {

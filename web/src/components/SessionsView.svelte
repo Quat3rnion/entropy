@@ -16,6 +16,7 @@
   import ZenToggle from './ZenToggle.svelte';
   import ZenWork from './ZenWork.svelte';
   import AttachmentList from './AttachmentList.svelte';
+  import TransferredFiles from './TransferredFiles.svelte';
   import {callImages, foldAttachments} from '../lib/images.js';
   import {runs as zenRuns, callStats} from '../lib/zen.js';
   import {api, post, enc} from '../lib/api.js';
@@ -272,6 +273,12 @@
               {/if}
             </div>
           </section>
+
+          {#if sel.project}
+            <div class="panel"><div class="body">
+              {#key sel.id}<TransferredFiles project={sel.project} session={sel.id} />{/key}
+            </div></div>
+          {/if}
 
           <section class="panel" aria-labelledby="qi-h">
             <header><h2 id="qi-h">Queued injections {#if inj}<span class="count">{queued.pending.length} pending</span>{/if}</h2>

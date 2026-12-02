@@ -4,8 +4,12 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+mod transfer;
+pub use transfer::{TransferSettings, TransferStats, TransferredFile};
+pub(crate) use transfer::{Upload, MAX_FILES};
 
 /// A channel within the worker's project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +35,7 @@ pub enum MessageKind {
     Post { channel: Channel },
     Question { recipient: String },
     Reply { question: i64 },
+    Direct,
 }
 
 /// A message with an ID that stays the same across recipient restarts.
@@ -41,6 +46,8 @@ pub struct Message {
     pub kind: MessageKind,
     pub body: String,
     pub mentions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<TransferredFile>,
 }
 
 /// An unread message and its best-effort wake hint.
@@ -78,6 +85,21 @@ pub enum MessagingTool {
     Unread {
         limit: u32,
     },
+    Send {
+        recipient: Option<String>,
+        #[serde(default)]
+        recipients: Vec<String>,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        files: Vec<String>,
+    },
+    Read {
+        #[serde(default)]
+        id: Option<i64>,
+        #[serde(default = "default_limit")]
+        limit: u32,
+    },
     TakeWake,
     Process {
         id: i64,
@@ -85,27 +107,68 @@ pub enum MessagingTool {
     },
 }
 
+fn default_limit() -> u32 {
+    30
+}
+
 /// SQLite store shared by worker sessions.
-pub struct Messaging(std::sync::Mutex<Connection>);
+pub struct Messaging {
+    db: std::sync::Mutex<Connection>,
+    transfers: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Address<'a> {
+    pub project: &'a str,
+    pub card: Option<&'a str>,
+    pub session: Option<&'a str>,
+    pub channel: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ListedMessage {
+    id: i64,
+    project: String,
+    sender: String,
+    recipients: Vec<String>,
+    channel: Option<String>,
+    reply_to: Option<i64>,
+    body: String,
+    files: Vec<TransferredFile>,
+    created_at: Option<String>,
+    read_by: Vec<String>,
+}
 
 impl Messaging {
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.0
+        self.db
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Open or restore a messaging store.
     pub fn open(path: &Path) -> Result<Self, String> {
-        Self::init(Connection::open(path).map_err(db)?)
+        Self::init(Connection::open(path).map_err(db)?, None)
+    }
+
+    pub(crate) fn open_with_transfers(state: &Path) -> Result<Self, String> {
+        let root = state.join("transfers");
+        #[cfg(target_os = "linux")]
+        crate::workstation::private_dir(&root.join("staging")).map_err(|err| err.to_string())?;
+        #[cfg(not(target_os = "linux"))]
+        std::fs::create_dir_all(root.join("staging")).map_err(|err| err.to_string())?;
+        Self::init(
+            Connection::open(state.join("messaging.db")).map_err(db)?,
+            Some(root),
+        )
     }
 
     /// Open an isolated store for an ephemeral run.
     pub fn open_in_memory() -> Result<Self, String> {
-        Self::init(Connection::open_in_memory().map_err(db)?)
+        Self::init(Connection::open_in_memory().map_err(db)?, None)
     }
 
-    fn init(conn: Connection) -> Result<Self, String> {
+    fn init(conn: Connection, transfers: Option<PathBuf>) -> Result<Self, String> {
         conn.busy_timeout(Duration::from_secs(5)).map_err(db)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS m4_workers (
@@ -125,6 +188,7 @@ impl Messaging {
                 PRIMARY KEY (project, worker, id)
              );
              CREATE INDEX IF NOT EXISTS m4_wakes ON m4_inbox(project, worker, wake_at);
+             CREATE INDEX IF NOT EXISTS m4_inbox_by_message ON m4_inbox(id, project);
              CREATE TABLE IF NOT EXISTS m4_broadcasts (
                  dedupe_key TEXT PRIMARY KEY, message_id INTEGER NOT NULL,
                  sender TEXT NOT NULL, project TEXT NOT NULL,
@@ -133,10 +197,142 @@ impl Messaging {
              CREATE TABLE IF NOT EXISTS m4_broadcast_receipts (
                  dedupe_key TEXT NOT NULL, recipient TEXT NOT NULL,
                  state TEXT NOT NULL, PRIMARY KEY (dedupe_key, recipient)
+             );
+             CREATE INDEX IF NOT EXISTS m4_broadcasts_by_message ON m4_broadcasts(message_id);
+             CREATE TABLE IF NOT EXISTS message_scope (
+                 id INTEGER PRIMARY KEY, project TEXT NOT NULL, card TEXT, session TEXT,
+                 channel TEXT, created_at TEXT
+             );
+             CREATE INDEX IF NOT EXISTS message_scope_project ON message_scope(project, id);
+             CREATE TABLE IF NOT EXISTS message_reads (
+                 id INTEGER NOT NULL, worker TEXT NOT NULL, PRIMARY KEY (id, worker)
              );",
         )
         .map_err(db)?;
-        Ok(Self(std::sync::Mutex::new(conn)))
+        conn.execute_batch(transfer::SCHEMA).map_err(db)?;
+        Ok(Self {
+            db: std::sync::Mutex::new(conn),
+            transfers,
+        })
+    }
+
+    pub(crate) fn send(
+        &self,
+        address: Address<'_>,
+        sender: &str,
+        recipients: &[&str],
+        body: &str,
+        upload: &Upload<'_>,
+    ) -> Result<i64, String> {
+        if recipients.is_empty()
+            || recipients.len() > 256
+            || recipients
+                .iter()
+                .any(|name| name.trim().is_empty() || name.len() > 96)
+            || (body.trim().is_empty() && upload.files.is_empty())
+        {
+            return Err("a recipient and a message or file are required".into());
+        }
+        let worker = self.worker(address.project, sender)?;
+        let conn = self.conn();
+        let tx = Worker::transaction(&conn)?;
+        let id = worker.insert_scoped(
+            &tx,
+            MessageKind::Direct,
+            body,
+            vec![],
+            transfer::file_refs(&upload.files),
+            address,
+        )?;
+        self.persist_files(&tx, id, &upload.files, upload.limits)?;
+        let recipients: std::collections::BTreeSet<_> = recipients.iter().copied().collect();
+        for name in recipients {
+            worker.enqueue(&tx, name, id, true)?;
+        }
+        tx.commit().map_err(db)?;
+        Ok(id)
+    }
+
+    pub(crate) fn list(&self, address: Address<'_>) -> Result<Vec<ListedMessage>, String> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.payload, coalesce(s.channel, b.channel), coalesce(s.created_at, b.created_at)
+             FROM m4_messages m
+             LEFT JOIN message_scope s ON s.id = m.id
+             LEFT JOIN m4_broadcasts b ON b.message_id = m.id
+             WHERE (s.project = ?1 OR (s.id IS NULL AND (b.project = ?1 OR EXISTS
+                 (SELECT 1 FROM m4_inbox i WHERE i.id = m.id AND i.project = ?1))))
+               AND (?2 IS NULL OR s.card = ?2
+                    OR (s.id IS NULL AND json_extract(m.payload, '$.kind.Post.channel.feature') = ?2))
+               AND (?3 IS NULL OR s.session = ?3)
+             ORDER BY m.id DESC",
+        ).map_err(db)?;
+        let rows = stmt
+            .query_map(
+                params![address.project, address.card, address.session],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get(3)?,
+                    ))
+                },
+            )
+            .map_err(db)?;
+        let mut audience = conn
+            .prepare(
+                "SELECT i.worker, (r.worker IS NOT NULL OR w.cursor >= i.id)
+             FROM m4_inbox i LEFT JOIN m4_workers w ON w.project = i.project AND w.name = i.worker
+             LEFT JOIN message_reads r ON r.id = i.id AND r.worker = i.worker
+             WHERE i.project = ?1 AND i.id = ?2 ORDER BY i.worker",
+            )
+            .map_err(db)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, payload, channel, created_at) = row.map_err(db)?;
+            let msg = decode(id, &payload)?;
+            let channel = channel.or_else(|| match &msg.kind {
+                MessageKind::Post { channel } => Some(channel_name(channel).into()),
+                _ => None,
+            });
+            if address
+                .channel
+                .is_some_and(|filter| channel.as_deref() != Some(filter))
+            {
+                continue;
+            }
+            let mut recipients = Vec::new();
+            let mut read_by = Vec::new();
+            let readers = audience
+                .query_map(params![address.project, id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<bool>>(1)?))
+                })
+                .map_err(db)?;
+            for reader in readers {
+                let (name, read) = reader.map_err(db)?;
+                if read == Some(true) {
+                    read_by.push(name.clone());
+                }
+                recipients.push(name);
+            }
+            out.push(ListedMessage {
+                id,
+                project: address.project.into(),
+                sender: msg.sender,
+                recipients,
+                channel,
+                reply_to: match msg.kind {
+                    MessageKind::Reply { question } => Some(question),
+                    _ => None,
+                },
+                body: msg.body,
+                files: msg.files,
+                created_at,
+                read_by,
+            });
+        }
+        Ok(out)
     }
 
     /// Bind a session to a controller-assigned address; keep its prior cursor.
@@ -154,6 +350,8 @@ impl Messaging {
             mail: self,
             project: project.into(),
             name: name.into(),
+            card: None,
+            session: None,
         })
     }
 
@@ -272,9 +470,41 @@ pub struct Worker<'a> {
     mail: &'a Messaging,
     project: String,
     name: String,
+    card: Option<String>,
+    session: Option<String>,
 }
 
 impl Worker<'_> {
+    pub(crate) fn scoped(mut self, card: Option<&str>, session: Option<&str>) -> Self {
+        self.card = card.map(str::to_owned);
+        self.session = session.map(str::to_owned);
+        self
+    }
+
+    pub(crate) fn registered(&self, name: &str) -> Result<bool, String> {
+        self.mail
+            .conn()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM m4_workers WHERE project = ?1 AND name = ?2)",
+                params![self.project, name],
+                |row| row.get(0),
+            )
+            .map_err(db)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn deliver(
+        &self,
+        id: i64,
+        files: &[TransferredFile],
+        workstation: &crate::workstation::Workstation,
+    ) -> Result<Vec<String>, String> {
+        files
+            .iter()
+            .map(|file| workstation.deliver_file(id, file, &self.mail.blob_path(&file.sha256)?))
+            .collect()
+    }
+
     /// Dispatch a built-in mail tool without allowing its arguments to set the sender.
     pub fn call(&self, tool: MessagingTool) -> Result<serde_json::Value, String> {
         use serde_json::json;
@@ -290,6 +520,9 @@ impl Worker<'_> {
             }
             MessagingTool::Ask { recipient, body } => json!(self.ask(&recipient, &body)?),
             MessagingTool::Unread { limit } => json!(self.unread(limit)?),
+            MessagingTool::Send { .. } | MessagingTool::Read { .. } => {
+                return Err("send and read require a tool context".into());
+            }
             MessagingTool::TakeWake => json!(self.take_wake()?),
             MessagingTool::Process { id, delivery } => json!(self.process(id, delivery)?),
         })
@@ -416,20 +649,26 @@ impl Worker<'_> {
 
     /// Peek at up to 100 unread messages in delivery order without consuming them.
     pub fn unread(&self, limit: u32) -> Result<Vec<Unread>, String> {
+        self.read_messages(None, limit)
+    }
+
+    pub(crate) fn read_messages(&self, id: Option<i64>, limit: u32) -> Result<Vec<Unread>, String> {
         let conn = self.mail.conn();
         let mut stmt = conn
             .prepare(
                 "SELECT i.id, m.payload, i.wake_at IS NOT NULL
              FROM m4_inbox i JOIN m4_workers w ON w.project = i.project AND w.name = i.worker
              JOIN m4_messages m ON m.id = i.id
-             WHERE i.project = ?1 AND i.worker = ?2 AND i.id > w.cursor
+             WHERE i.project = ?1 AND i.worker = ?2
+               AND ((?4 IS NULL AND i.id > w.cursor) OR i.id = ?4)
              ORDER BY i.id LIMIT ?3",
             )
             .map_err(db)?;
         let rows = stmt
-            .query_map(params![self.project, self.name, limit.min(100)], |row| {
-                Ok((row.get(0)?, row.get::<_, String>(1)?, row.get(2)?))
-            })
+            .query_map(
+                params![self.project, self.name, limit.min(100), id],
+                |row| Ok((row.get(0)?, row.get::<_, String>(1)?, row.get(2)?)),
+            )
             .map_err(db)?;
         rows.map(|row| {
             let (id, payload, wake) = row.map_err(db)?;
@@ -439,6 +678,18 @@ impl Worker<'_> {
             })
         })
         .collect()
+    }
+
+    pub(crate) fn mark_read(&self, id: i64) -> Result<(), String> {
+        self.mail
+            .conn()
+            .execute(
+                "INSERT OR IGNORE INTO message_reads
+             SELECT id, worker FROM m4_inbox WHERE id = ?1 AND project = ?2 AND worker = ?3",
+                params![id, self.project, self.name],
+            )
+            .map_err(db)?;
+        Ok(())
     }
 
     /// Commit the next unread delivery once. A reply and cursor advance are
@@ -494,17 +745,74 @@ impl Worker<'_> {
         body: &str,
         mentions: Vec<String>,
     ) -> Result<i64, String> {
+        let channel = match &kind {
+            MessageKind::Post { channel } => Some(channel_name(channel)),
+            _ => None,
+        };
+        let card = match &kind {
+            MessageKind::Post {
+                channel: Channel::Feature(card),
+            } => Some(card.as_str()),
+            _ => self.card.as_deref(),
+        };
+        let channel = channel.map(str::to_owned);
+        let card = card.map(str::to_owned);
+        self.insert_scoped(
+            tx,
+            kind,
+            body,
+            mentions,
+            vec![],
+            Address {
+                project: &self.project,
+                card: card.as_deref(),
+                session: self.session.as_deref(),
+                channel: channel.as_deref(),
+            },
+        )
+    }
+
+    fn insert_scoped(
+        &self,
+        tx: &Transaction<'_>,
+        kind: MessageKind,
+        body: &str,
+        mentions: Vec<String>,
+        files: Vec<TransferredFile>,
+        address: Address<'_>,
+    ) -> Result<i64, String> {
         let msg = Message {
             id: 0,
             sender: self.name.clone(),
             kind,
             body: body.into(),
             mentions,
+            files,
         };
         let payload = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
-        tx.execute("INSERT INTO m4_messages(payload) VALUES (?1)", [payload])
-            .map_err(db)?;
-        Ok(tx.last_insert_rowid())
+        // Scope rows preserve the high-water mark even when maintenance
+        // retires the latest message. Never reuse an inbox directory ID.
+        tx.execute(
+            "INSERT INTO m4_messages(id, payload)
+             VALUES (max(coalesce((SELECT max(id) FROM m4_messages), 0),
+                         coalesce((SELECT max(id) FROM message_scope), 0)) + 1, ?1)",
+            [payload],
+        )
+        .map_err(db)?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO message_scope VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                id,
+                self.project,
+                address.card,
+                address.session,
+                address.channel,
+                Utc::now().to_rfc3339()
+            ],
+        )
+        .map_err(db)?;
+        Ok(id)
     }
 
     fn enqueue(
@@ -534,6 +842,13 @@ impl Worker<'_> {
         )
         .map_err(db)?;
         Ok(())
+    }
+}
+
+fn channel_name(channel: &Channel) -> &str {
+    match channel {
+        Channel::Project => "project",
+        Channel::Feature(card) => card,
     }
 }
 

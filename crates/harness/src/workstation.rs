@@ -315,6 +315,127 @@ impl Workstation {
         lock(&self.dir.join("home.lock"))
     }
 
+    fn inbox(&self) -> Result<PathBuf, String> {
+        let path = self.dir.join("home/inbox");
+        ensure_dir(&path)?;
+        Ok(path)
+    }
+
+    pub(crate) fn open_transfer_source(
+        &self,
+        worktree: Option<&Path>,
+        input: &str,
+    ) -> Result<(String, File), String> {
+        use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
+
+        let _guard = self.home_lock()?;
+        let worktree = worktree
+            .map(Path::canonicalize)
+            .transpose()
+            .map_err(error)?;
+        let home = self.dir.join("home");
+        let path = Path::new(input);
+        let outside = "transfer path must stay in the caller's worktree or home";
+        let named = if worktree.as_ref().is_some_and(|root| path.starts_with(root))
+            || path.starts_with(&home)
+        {
+            path.into()
+        } else if let Ok(suffix) = path.strip_prefix("~/") {
+            home.join(suffix)
+        } else if let Ok(suffix) = path.strip_prefix(&self.home_mount) {
+            home.join(suffix)
+        } else if path.is_absolute() {
+            return Err(outside.into());
+        } else {
+            worktree.as_deref().ok_or(outside)?.join(path)
+        };
+        let name = named
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("transfer path must name a file")?
+            .to_string();
+        let resolved = named.canonicalize().map_err(error)?;
+        let (root, relative) = std::iter::once(home.as_path())
+            .chain(worktree.as_deref())
+            .find_map(|root| {
+                resolved
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|relative| (root, relative))
+            })
+            .ok_or(outside)?;
+        // Resolve the final path again relative to an open root. A symlink
+        // replacement between canonicalize and open must not escape the root.
+        let root = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(root)
+            .map_err(error)?;
+        let file = File::from(
+            openat2(
+                root,
+                relative,
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+            )
+            .map_err(error)?,
+        );
+        if !file.metadata().map_err(error)?.is_file() {
+            return Err("transfer path must name a regular file".into());
+        }
+        Ok((name, file))
+    }
+
+    pub(crate) fn deliver_file(
+        &self,
+        id: i64,
+        file: &crate::messaging::TransferredFile,
+        blob: &Path,
+    ) -> Result<String, String> {
+        let _guard = self.home_lock()?;
+        let inbox = self.inbox()?.join(id.to_string());
+        ensure_dir(&inbox)?;
+        let dest = inbox.join(&file.name);
+        let result = format!("~/inbox/{id}/{}", file.name);
+        match fs::symlink_metadata(&dest) {
+            Ok(found) if found.is_file() && found.permissions().readonly() => {
+                let source = fs::metadata(blob).map_err(error)?;
+                if (found.dev(), found.ino()) == (source.dev(), source.ino())
+                    || (found.len() == file.size && digest(&dest)? == file.sha256)
+                {
+                    return Ok(result);
+                }
+                return Err("inbox path already contains a different file".into());
+            }
+            Ok(_) => return Err("inbox path already exists".into()),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(error(err)),
+        }
+        match fs::hard_link(blob, &dest) {
+            Ok(()) => {}
+            Err(err) if err.raw_os_error() == Some(libc::EXDEV) => {
+                let tmp = inbox.join(format!(".copy-{}", uuid::Uuid::new_v4()));
+                let result = (|| {
+                    let mut output = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o400)
+                        .open(&tmp)?;
+                    io::copy(&mut File::open(blob)?, &mut output)?;
+                    output.sync_all()?;
+                    use rustix::fs::{renameat_with, RenameFlags, CWD};
+                    renameat_with(CWD, &tmp, CWD, &dest, RenameFlags::NOREPLACE)?;
+                    Ok::<_, io::Error>(())
+                })();
+                let _ = fs::remove_file(tmp);
+                result.map_err(error)?;
+            }
+            Err(err) => return Err(error(err)),
+        }
+        Ok(result)
+    }
+
     fn sizes(&self, upper: &Path) -> Result<(u64, u64), String> {
         Ok((du(&self.dir.join("home"))?, du(upper)?))
     }
@@ -446,6 +567,42 @@ impl Workstation {
     }
 }
 
+fn ensure_dir(path: &Path) -> Result<(), String> {
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            if path.symlink_metadata().map_err(error)?.is_dir() {
+                Ok(())
+            } else {
+                Err("inbox path is not a directory".into())
+            }
+        }
+        Err(err) => Err(error(err)),
+    }
+}
+
+fn digest(path: &Path) -> Result<String, String> {
+    let mut hash = Sha256::new();
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(error)?;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let len = file.read(&mut buffer).map_err(error)?;
+        if len == 0 {
+            break;
+        }
+        hash.update(&buffer[..len]);
+    }
+    Ok(hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
 fn seed(upper: &Path) -> Result<(), String> {
     private_dir(&upper.join("local/bin")).map_err(error)?;
     // These install prefixes are root-owned in the lower layer. Seed owned
@@ -499,13 +656,7 @@ impl Run {
 
     pub(crate) fn before_command(&self) -> Result<File, String> {
         let guard = self.workstation.home_lock()?;
-        match self.home().join("inbox").symlink_metadata() {
-            Ok(_) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                private_dir(&self.home().join("inbox")).map_err(error)?
-            }
-            Err(err) => return Err(error(err)),
-        }
+        self.workstation.inbox()?;
         self.workstation.ensure_quota(&self.upper())?;
         if self.overlay() {
             self.workstation
