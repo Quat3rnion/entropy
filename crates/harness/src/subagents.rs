@@ -22,11 +22,20 @@ const MAX_RESULT_BYTES: usize = 8192;
 type Observer<'a> = &'a (dyn Fn(ChatEvent) + Sync);
 
 #[derive(Clone)]
-pub struct Cancellation(Arc<crate::sessions::SessionSignals>, Option<u64>);
+pub struct Cancellation(
+    Arc<crate::sessions::SessionSignals>,
+    Option<u64>,
+    Option<Instant>,
+);
 
 impl Cancellation {
     pub(crate) fn new(registry: &SessionRegistry, id: &str) -> Self {
-        Self(registry.cancellation(id), None)
+        Self(registry.cancellation(id), None, None)
+    }
+
+    pub(crate) fn with_deadline(mut self, deadline: Option<Instant>) -> Self {
+        self.2 = deadline;
+        self
     }
 
     pub(crate) fn stopped(&self) -> bool {
@@ -44,12 +53,15 @@ impl Cancellation {
         Self(
             self.0.clone(),
             Some(self.0.generation.load(Ordering::Acquire)),
+            self.2,
         )
     }
 
     pub(crate) fn reason(&self) -> Option<&'static str> {
         if self.stopped() {
             Some("session stopped")
+        } else if self.2.is_some_and(|deadline| Instant::now() >= deadline) {
+            Some("Card budget: duration limit reached")
         } else if self.steering() {
             Some("interrupted by the operator")
         } else {
@@ -127,6 +139,9 @@ pub(crate) fn schemas(
         })
         .filter_map(|name| {
             let mut schema = crate::tools::schema(name)?;
+            if name == "delegate" && !ancestors.is_empty() {
+                return None;
+            }
             if name == "task" {
                 if agents.is_empty() || ancestors.len() >= MAX_DEPTH {
                     return None;

@@ -40,6 +40,28 @@ pub struct WorktreeGuard {
 }
 
 impl WorktreeGuard {
+    pub(crate) fn detached(main_repo: &Path) -> Result<Self, String> {
+        let root = scratch_root().join(format!("delegated-{}", Uuid::new_v4()));
+        let out = checkout_git(main_repo)
+            .map_err(|e| e.to_string())?
+            .args(["worktree", "add", "--detach", "--"])
+            .arg(&root)
+            .arg("HEAD")
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!(
+                "Could not open a child worktree: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(Self {
+            root,
+            main_repo: main_repo.into(),
+            registered: true,
+        })
+    }
+
     /// Create a worktree at `base_branch` (default HEAD). The worktree gets
     /// its own branch `entropy/<card>` so commits there never move the base.
     pub fn create(

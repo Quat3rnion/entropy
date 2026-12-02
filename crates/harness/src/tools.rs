@@ -153,6 +153,8 @@ pub(crate) struct ToolRun<'a> {
     pub interaction: InteractionContext<'a>,
     pub plan_read_only: bool,
     pub agent: &'a str,
+    pub tool_allow: &'a [String],
+    pub subagent: bool,
     pub wait: std::time::Duration,
     pub forge_window: std::time::Duration,
     pub park_forge: bool,
@@ -208,6 +210,7 @@ pub enum Builtin {
     Notify,
     Browser,
     BoardInspect,
+    Delegate,
     SessionRecover,
     AgentMessage,
     Memory,
@@ -250,6 +253,7 @@ impl Builtin {
             Self::Notify => "notify",
             Self::Browser => "browser",
             Self::BoardInspect => "board_inspect",
+            Self::Delegate => "delegate",
             Self::SessionRecover => "session_recover",
             Self::AgentMessage => "agent_message",
             Self::Memory => "memory",
@@ -292,6 +296,7 @@ impl Builtin {
             Self::Notify,
             Self::Browser,
             Self::BoardInspect,
+            Self::Delegate,
             Self::SessionRecover,
             Self::AgentMessage,
             Self::Memory,
@@ -653,7 +658,9 @@ impl Builtin {
                 .map_err(ToolError::Workspace)?;
         }
         match self {
-            Self::ForgeStatus | Self::ForgeWait => unreachable!("called through registry"),
+            Self::ForgeStatus | Self::ForgeWait | Self::Delegate => {
+                unreachable!("called through registry")
+            }
             Self::Task => Err(ToolError::Workspace(
                 "task requires an active agent loop".into(),
             )),
@@ -2993,6 +3000,48 @@ impl ToolRegistry {
         {
             return Err(ToolError::EgressDenied(name.to_string()));
         }
+        if builtin == Builtin::Delegate {
+            let run = run.ok_or_else(|| {
+                ToolError::EgressDenied("delegate requires the permission-checked tool loop".into())
+            })?;
+            return crate::delegation::call(ctx, run, args);
+        }
+        if let Some((controller, id)) = run.and_then(|run| {
+            run.interaction
+                .card_id
+                .map(|id| (run.interaction.controller, id))
+        }) {
+            if builtin.may_write_workspace(args)
+                && controller
+                    .board
+                    .has_assignments(id)
+                    .map_err(|err| ToolError::Workspace(err.to_string()))?
+            {
+                return Err(ToolError::EgressDenied(
+                    "The parent cannot edit the workspace after splitting its card.".into(),
+                ));
+            }
+            if let Some(assignment) = controller
+                .board
+                .child_assignment(id)
+                .map_err(|err| ToolError::Workspace(err.to_string()))?
+            {
+                if !assignment.tools.iter().any(|tool| tool == name) {
+                    return Err(ToolError::EgressDenied(format!(
+                        "{name} exceeds the child card's authority"
+                    )));
+                }
+                if builtin == Builtin::Edit
+                    && !args["path"]
+                        .as_str()
+                        .is_some_and(|path| assignment.spec.files.iter().any(|claim| claim == path))
+                {
+                    return Err(ToolError::EgressDenied(
+                        "Edit exceeds the child card's file claims".into(),
+                    ));
+                }
+            }
+        }
         if matches!(builtin, Builtin::ForgeStatus | Builtin::ForgeWait) {
             let run = run.ok_or_else(|| {
                 ToolError::EgressDenied(format!("{name} requires the permission-checked tool loop"))
@@ -3293,6 +3342,26 @@ pub fn schema(name: &str) -> Option<Value> {
             "List the current project's cards (id, status, priority, title), or read one card's status and priority when card_id is given.",
             json!({"card_id": {"type": "string", "description": "Card id; omit to list every card in the project"}}),
             json!([]),
+        ),
+        "delegate" => (
+            "Split this card into durable child cards. In chat give a parent_id from board_inspect; in a card run omit it. Owners must be agent profiles. Only claim existing files the parent can edit. The controller waits for the children and assembles their deliverables.",
+            json!({
+                "parent_id": {"type":"string"},
+                "children": {"type":"array", "minItems":1, "maxItems":12, "items":{
+                    "type":"object", "required":["title","goal","deliverable","owner"], "additionalProperties":false,
+                    "properties":{
+                        "title":{"type":"string"}, "goal":{"type":"string"}, "deliverable":{"type":"string"},
+                        "owner":{"type":"string","description":"Name of a project agent profile"},
+                        "files":{"type":"array","items":{"type":"string"}},
+                        "tool_allow":{"type":"array","items":{"type":"string"},"description":"Optional narrower list of permitted tools"},
+                        "budget":{"type":"object","required":["bounded"],"properties":{
+                            "bounded":{"type":"boolean"}, "max_duration_secs":{"type":"integer","minimum":0},
+                            "max_calls":{"type":"integer","minimum":0}, "max_retries":{"type":"integer","minimum":0}
+                        }}
+                    }
+                }}
+            }),
+            json!(["children"]),
         ),
         "session_recover" => ("Report the next recovery action for this card's journal.", json!({}), json!([])),
         "agent_message" => (

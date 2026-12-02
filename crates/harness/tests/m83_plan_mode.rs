@@ -164,6 +164,53 @@ fn edit() -> Value {
 }
 
 #[test]
+fn planning_refuses_a_forged_delegate_call_without_creating_children() {
+    use harness::agents::{AgentDefinition, AgentScope};
+    use harness::tool_permissions::{PermissionSet, ToolPermission};
+
+    let f = Fixture::new(true);
+    f.controller
+        .agents
+        .upsert(&AgentDefinition {
+            name: "builder".into(),
+            soul_md: String::new(),
+            system_prompt: "Work on the assigned card.".into(),
+            model: String::new(),
+            tool_allow: vec!["attributed_edit".into()],
+            scope: AgentScope::Project(f.project.clone()),
+        })
+        .unwrap();
+    f.controller
+        .permissions
+        .set("builder", &PermissionSet::new(ToolPermission::Allow))
+        .unwrap();
+    let job = f.start("/auto-run", json!({}), None);
+    let (body, request) = f.next();
+    assert!(body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|tool| tool["function"]["name"] != "delegate"));
+    tool(
+        request,
+        "delegate",
+        json!({"children":[{
+            "title":"Change the sum", "goal":"Edit app.rs", "deliverable":"An attributed edit",
+            "owner":"builder", "files":["app.rs"]
+        }]}),
+    );
+    let (body, request) = f.next();
+    assert_eq!(last(&body), "error: plan mode: read only (delegate)");
+    answer(request, &plan("Change the arithmetic").to_string());
+    let (status, outcome) = job.join().unwrap();
+    assert_eq!(status, 200, "{outcome}");
+    assert_eq!(outcome["card_state"], "plan_ready");
+    let (status, children) = f.request("GET", "/children", Value::Null, None);
+    assert_eq!(status, 200, "{children}");
+    assert_eq!(children, json!([]));
+}
+
+#[test]
 fn a_plan_blocks_effects_until_the_operator_approves_the_exact_revision() {
     let f = Fixture::new(true);
     let job = f.start("/auto-run", json!({}), None);

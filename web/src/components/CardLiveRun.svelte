@@ -13,6 +13,7 @@
   import InteractionCard from './InteractionCard.svelte';
   import MessageCall from './MessageCall.svelte';
   import MessageRow from './MessageRow.svelte';
+  import ChildCardBlock from './ChildCardBlock.svelte';
   import RunGuidance from './RunGuidance.svelte';
   import SubagentBlock from './SubagentBlock.svelte';
   import ToolCallRow from './ToolCallRow.svelte';
@@ -111,6 +112,8 @@
     <ToolCallRow call={{name: p.name, args: p.args, output: p.output, truncated: p.truncated, progress: p.progress}} phase={p.state} {cardTitle} />
   {:else if p.kind === 'message'}
     <MessageRow msg={p} />
+  {:else if p.kind === 'child_card'}
+    <ChildCardBlock child={p} />
   {:else if p.kind === 'interaction'}
     <InteractionCard id={p.id} where="card" seed={{kind: p.ikind, payload: p.payload, state: p.state, rev: p.rev}} />
   {:else if p.kind === 'approval'}

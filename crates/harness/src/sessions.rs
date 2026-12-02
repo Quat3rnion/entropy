@@ -146,6 +146,10 @@ impl SessionRegistry {
              CREATE TABLE IF NOT EXISTS child_card_entries (
                  card_id TEXT PRIMARY KEY, transcript_id INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS delegation_chat_entries (
+                 parent_id TEXT NOT NULL, session_id TEXT NOT NULL, card_id TEXT NOT NULL,
+                 transcript_id INTEGER NOT NULL, PRIMARY KEY(session_id, card_id)
+             );
              CREATE TABLE IF NOT EXISTS injections (
                  id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT NOT NULL,
                  text TEXT NOT NULL, state TEXT NOT NULL,
@@ -834,6 +838,46 @@ impl SessionRegistry {
                 .map_err(err)?;
             }
         }
+        tx.execute(
+            "UPDATE transcript SET text=?2 WHERE id IN
+                (SELECT transcript_id FROM delegation_chat_entries WHERE card_id=?1)
+             AND text != ?2",
+            params![child.id, text],
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)
+    }
+
+    pub(crate) fn link_delegation_chat(
+        &self,
+        parent: &str,
+        session: &str,
+        children: &[serde_json::Value],
+    ) -> Result<(), SessionError> {
+        let err = |e: rusqlite::Error| SessionError::Io(e.to_string());
+        let conn = self.lock()?;
+        let tx = conn.unchecked_transaction().map_err(err)?;
+        for child in children {
+            let id = child["card_id"]
+                .as_str()
+                .ok_or_else(|| SessionError::Io("missing child card id".into()))?;
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM delegation_chat_entries WHERE session_id=?1 AND card_id=?2)",
+                params![session, id], |row| row.get(0),
+            ).map_err(err)?;
+            if !exists {
+                let value = crate::delegation::transcript_entry(child);
+                tx.execute(
+                    "INSERT INTO transcript (session_id, at, role, text) VALUES (?1, ?2, 'child_card', ?3)",
+                    params![session, chrono::Utc::now().to_rfc3339(), value.to_string()],
+                ).map_err(err)?;
+                tx.execute(
+                    "INSERT INTO delegation_chat_entries VALUES (?1,?2,?3,?4)",
+                    params![parent, session, id, tx.last_insert_rowid()],
+                )
+                .map_err(err)?;
+            }
+        }
         tx.commit().map_err(err)
     }
 
@@ -853,6 +897,18 @@ impl SessionRegistry {
         if self.child_cards.get().is_some() {
             if let Some(card) = self.card_for_session(id)? {
                 self.sync_child_cards(&card)?;
+            }
+            let parents = {
+                let conn = self.lock()?;
+                let err = |e: rusqlite::Error| SessionError::Io(e.to_string());
+                let mut stmt = conn.prepare("SELECT DISTINCT parent_id FROM delegation_chat_entries WHERE session_id=?1").map_err(err)?;
+                let rows = stmt
+                    .query_map([id], |row| row.get::<_, String>(0))
+                    .map_err(err)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(err)?
+            };
+            for parent in parents {
+                self.sync_child_cards(&parent)?;
             }
         }
         let conn = self.lock()?;

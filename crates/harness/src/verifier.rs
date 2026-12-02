@@ -154,6 +154,27 @@ pub(crate) fn verify_with_evidence(
         ));
     }
     let base_revision = String::from_utf8_lossy(&head.stdout).trim().to_owned();
+    verify_at_revision(
+        repo,
+        card_id,
+        deltas,
+        regression_command,
+        sandbox,
+        capture_patch,
+        &base_revision,
+    )
+}
+
+pub(crate) fn verify_at_revision(
+    repo: &DisposableRepo,
+    card_id: &str,
+    deltas: &[Delta],
+    regression_command: &str,
+    sandbox: &Sandbox,
+    capture_patch: bool,
+    base_revision: &str,
+) -> Result<(Verification, FailedExcerpts, Option<CandidatePatch>), String> {
+    let base_revision = base_revision.to_string();
     let base_dir = checkout(repo, "verify-base", &base_revision)?;
     let mut sandbox_notices = Vec::new();
     let (base, base_output) = run(&base_dir, regression_command, sandbox, &mut sandbox_notices);

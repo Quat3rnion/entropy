@@ -6,6 +6,7 @@ names.push('m779');
 names.push('m778');
 names.push('m780');
 names.push('m781');
+names.push('m782');
 names.push('m783');
 const requested = process.env.SUITES?.split(',').map(n => n.trim()) ?? names;
 const unknown = requested.filter(n => !names.includes(n));

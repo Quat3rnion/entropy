@@ -139,6 +139,23 @@ impl BudgetLedger {
     }
 
     pub fn set_budget(&self, card_id: &str, budget: &Budget) -> Result<(), BudgetError> {
+        self.write_budget(card_id, budget, true)
+    }
+
+    pub(crate) fn initialize_budget(
+        &self,
+        card_id: &str,
+        budget: &Budget,
+    ) -> Result<(), BudgetError> {
+        self.write_budget(card_id, budget, false)
+    }
+
+    fn write_budget(
+        &self,
+        card_id: &str,
+        budget: &Budget,
+        replace: bool,
+    ) -> Result<(), BudgetError> {
         let conn = self.lock()?;
         let payload =
             serde_json::to_string(budget).map_err(|e| BudgetError::Corrupt(e.to_string()))?;
@@ -149,8 +166,8 @@ impl BudgetLedger {
         .map_err(|e| BudgetError::Corrupt(e.to_string()))?;
         conn.execute(
             "INSERT INTO runs (card_id, budget, usage, canceled) VALUES (?1, ?2, ?3, 0)
-             ON CONFLICT(card_id) DO UPDATE SET budget = excluded.budget",
-            params![card_id, payload, initial],
+             ON CONFLICT(card_id) DO UPDATE SET budget = excluded.budget WHERE ?4",
+            params![card_id, payload, initial, replace],
         )
         .map_err(|e| BudgetError::Io(format!("set budget: {e}")))?;
         Ok(())
@@ -235,6 +252,10 @@ impl BudgetLedger {
 
     /// Evaluate limits and operator actions. A boundless run has no cap.
     pub fn status(&self, card_id: &str) -> Result<RunStatus, BudgetError> {
+        self.status_for(card_id, true)
+    }
+
+    fn status_for(&self, card_id: &str, check_retries: bool) -> Result<RunStatus, BudgetError> {
         let conn = self.lock()?;
         let (budget_json, usage_json, blocker, canceled): (String, String, Option<String>, i64) =
             conn.query_row(
@@ -259,7 +280,7 @@ impl BudgetLedger {
                     return Ok(RunStatus::Paused(format!("max_calls {max} reached")));
                 }
             }
-            if let Some(max) = budget.max_retries {
+            if let Some(max) = budget.max_retries.filter(|_| check_retries) {
                 if usage.retries >= max {
                     return Ok(RunStatus::Paused(format!("max_retries {max} reached")));
                 }
@@ -271,5 +292,24 @@ impl BudgetLedger {
             }
         }
         Ok(RunStatus::Active)
+    }
+
+    pub(crate) fn charge_model_call(&self, card_id: &str) -> Result<(), String> {
+        match self.status_for(card_id, false).map_err(|e| e.to_string())? {
+            RunStatus::Active => self
+                .add_usage(
+                    card_id,
+                    &Usage {
+                        calls: 1,
+                        cost: Some(0.0),
+                        ..Usage::default()
+                    },
+                )
+                .map_err(|e| e.to_string()),
+            RunStatus::Paused(reason) | RunStatus::Blocked(reason) => {
+                Err(format!("Card budget: {reason}"))
+            }
+            RunStatus::Canceled => Err("Card budget has been canceled.".into()),
+        }
     }
 }

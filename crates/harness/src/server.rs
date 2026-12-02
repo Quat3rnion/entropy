@@ -2222,6 +2222,24 @@ impl Api {
                 "file_owner": Value::Null,
                 "mode": "shared_tree"
             })),
+            ("GET", ["api", "cards", card_id, "children"]) => {
+                match self.controller.board.assigned_children(card_id) {
+                    Ok(rows) => ok(json!(rows.iter().map(|row| row.view()).collect::<Vec<_>>())),
+                    Err(crate::board::BoardError::NotFound(_)) => not_found("card not found"),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "cards", card_id, "children"]) => {
+                let request = match serde_json::from_str(body) {
+                    Ok(request) => request,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match crate::delegation::split(&self.controller, card_id, None, None, None, request)
+                {
+                    Ok(rows) => (201, json!(rows).to_string()),
+                    Err(err) => bad(&err),
+                }
+            }
             ("GET", ["api", "cards", card_id, "budget"]) => {
                 match self.controller.budgets.status(card_id) {
                     Ok(status) => ok(json!({"card_id": card_id, "status": format!("{status:?}")})),
@@ -3532,6 +3550,11 @@ impl Api {
 
     fn card_with_forge_wait(&self, card: &crate::board::Card) -> Value {
         let mut view = json!(card);
+        if let Ok(Some(assignment)) = self.controller.board.child_assignment(&card.id) {
+            view["parent_id"] = json!(assignment.parent_id);
+            view["owner"] = json!(assignment.spec.owner);
+            view["body"] = json!(crate::delegation::card_description(card));
+        }
         if let Ok(Some(row)) = self.controller.board.publication(&card.id) {
             view["publish"] = row.summary();
         }

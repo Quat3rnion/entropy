@@ -364,6 +364,37 @@ impl ToolCheck {
                 // let them produce reusable grants for unanalyzed actions.
                 Err(_) => vec![resource],
             }
+        } else if name == "delegate" {
+            let children = args["children"]
+                .as_array()
+                .ok_or("expected child card assignments")?;
+            if !(1..=12).contains(&children.len()) {
+                return Err("expected 1 to 12 child card assignments".into());
+            }
+            let mut resources = Vec::new();
+            for child in children {
+                let resource = PermissionResource {
+                    agent: Some(child["owner"].as_str().ok_or("missing child owner")?.into()),
+                    ..Default::default()
+                };
+                match child["files"].as_array().filter(|files| !files.is_empty()) {
+                    Some(files) if files.len() <= 128 => {
+                        for file in files {
+                            let path = normalized_path(
+                                &ctx.root,
+                                file.as_str().ok_or("invalid file claim")?,
+                            )?;
+                            resources.push(PermissionResource {
+                                path: Some(path),
+                                ..resource.clone()
+                            });
+                        }
+                    }
+                    Some(_) => return Err("too many file claims".into()),
+                    None => resources.push(resource),
+                }
+            }
+            resources
         } else {
             match name {
                 "read" | "attributed_edit" | "diagnostics" | "provider_image_edit" => {
@@ -643,6 +674,7 @@ pub(crate) struct CallPolicy<'a> {
     pub agent: &'a str,
     pub ctx: &'a crate::tools::ToolContext<'a>,
     pub plan_read_only: bool,
+    pub ceilings: &'a [PermissionSet],
 }
 
 impl CallPolicy<'_> {
@@ -721,8 +753,17 @@ impl CallPolicy<'_> {
                 .map_err(|err| format!("invalid permission resource for {tool}: {err}"))
         };
         let mut effective = evaluate(&set)?;
-        for ancestor in ancestors {
-            let parent = evaluate(&self.store.get(ancestor)?)?;
+        let inherited = self
+            .ceilings
+            .iter()
+            .map(|set| Ok(std::borrow::Cow::Borrowed(set)))
+            .chain(
+                ancestors
+                    .iter()
+                    .map(|ancestor| self.store.get(ancestor).map(std::borrow::Cow::Owned)),
+            );
+        for parent in inherited {
+            let parent = evaluate(parent?.as_ref())?;
             effective.denied |= parent.denied;
             for resource in parent.ask {
                 if !effective.ask.contains(&resource) {
@@ -761,7 +802,7 @@ impl CallPolicy<'_> {
         let remembered = |check: &ToolCheck| {
             if check.ask.is_empty() {
                 Ok(true)
-            } else if ancestors.is_empty() {
+            } else if ancestors.is_empty() && self.ceilings.is_empty() {
                 self.store
                     .session_allows(&self.scope, self.agent, tool, &check.ask)
             } else {
@@ -780,7 +821,7 @@ impl CallPolicy<'_> {
             &hash,
             Some(&self.scope),
             &check.ask,
-            !ancestors.is_empty(),
+            !ancestors.is_empty() || !self.ceilings.is_empty(),
         )?;
         if request.state == ApprovalState::Pending {
             on_pending(&request);

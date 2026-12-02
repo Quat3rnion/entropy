@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, Weak};
 use uuid::Uuid;
 
+mod delegation;
 pub mod plan;
 mod publication;
 pub(crate) mod review;
@@ -121,6 +122,7 @@ pub enum BlockKind {
     Transient,
     WaitingOnForge,
     ForgeNeedsInput,
+    WaitingOnChildren,
 }
 
 impl BlockKind {
@@ -132,6 +134,7 @@ impl BlockKind {
             Self::Transient => "transient",
             Self::WaitingOnForge => "waiting_on_forge",
             Self::ForgeNeedsInput => "forge_needs_input",
+            Self::WaitingOnChildren => "waiting_on_children",
         }
     }
 }
@@ -267,6 +270,7 @@ impl Board {
         .map_err(|e| BoardError::Io(e.to_string()))?;
         review::initialize(&conn)?;
         publication::initialize(&conn)?;
+        delegation::initialize(&conn)?;
         crate::publish::initialize_policy(&conn).map_err(board_io)?;
         for column in [
             "directory",
@@ -329,10 +333,11 @@ impl Board {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT c.payload, l.assignee, h.summary
+                "SELECT c.payload, l.assignee, COALESCE(NULLIF(h.summary,''), json_extract(a.result,'$.summary'))
              FROM delegated_card_links l JOIN cards c ON c.id = l.card_id
              JOIN cards p ON p.id = l.parent_id AND p.project_id = c.project_id
              LEFT JOIN card_handoffs h ON h.card_id = c.id
+             LEFT JOIN delegated_assignments a ON a.card_id = c.id
              WHERE l.parent_id = ?1 ORDER BY c.created_at, c.rowid",
             )
             .map_err(board_io)?;
@@ -1613,6 +1618,7 @@ impl Board {
                         "transient" => Ok(BlockKind::Transient),
                         "waiting_on_forge" => Ok(BlockKind::WaitingOnForge),
                         "forge_needs_input" => Ok(BlockKind::ForgeNeedsInput),
+                        "waiting_on_children" => Ok(BlockKind::WaitingOnChildren),
                         _ => Err(rusqlite::Error::InvalidColumnType(
                             0,
                             "kind".into(),
@@ -1683,6 +1689,17 @@ impl Board {
         failure: Option<&str>,
         candidate: Option<review::Candidate<'_>>,
     ) -> Result<CardStatus, BoardError> {
+        self.finish_delegated_run(attempt_id, detail, failure, candidate, None)
+    }
+
+    pub(crate) fn finish_delegated_run(
+        &self,
+        attempt_id: &str,
+        detail: &str,
+        failure: Option<&str>,
+        candidate: Option<review::Candidate<'_>>,
+        result: Option<&crate::delegation::Deliverable>,
+    ) -> Result<CardStatus, BoardError> {
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1723,6 +1740,9 @@ impl Board {
             Self::event(&tx, &card.id, "attempt.released", attempt_id)?;
             card = Self::block_in(&tx, &card.id, BlockKind::Transient, reason)?;
         } else {
+            if let Some(result) = result {
+                delegation::record_deliverable(&tx, &card.id, result)?;
+            }
             if let Some(candidate) = candidate {
                 review::record_candidate(&tx, &card.id, attempt_id, candidate)?;
             }

@@ -236,10 +236,12 @@ export async function refreshDetail() {
   const id = ui.selected;
   if (!id) return;
   const token = ++detailToken, path = `/cards/${enc(id)}`;
+  const childRead = api(path + '/children').then(children => ({children}), childrenError => ({childrenError}));
   const next = await readAll({
     card: path, checks: `/checks/${enc(id)}`, attempts: path + '/attempts', events: path + '/events',
     workspace: path + '/workspace', budget: path + '/budget', patch: path + '/patch'
   });
+  Object.assign(next, await childRead);
   if (token === detailToken && id === ui.selected) ui.detail = next;
 }
 

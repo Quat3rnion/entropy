@@ -1,0 +1,57 @@
+M82 - Durable child-card delegation
+
+The delegate tool works in a top-level chat or card run. Chat selects a parent
+in the current project. A card run uses its own card. The board commits a
+batch of child cards, ownership links, and file claims in one transaction.
+The controller records an effect intent before that transaction. An exact
+replay returns the original child IDs.
+
+The execution owner comes from the project's agent profiles. The child tool
+allowlist has a fixed ceiling: tools that can bypass file claims or run a
+second agent are not available to child cards. Calls still go through the
+current owner's tool policy and the parent's captured resource policy. An
+explicit tool or budget request above the ceiling is refused. The child
+inherits a per-card budget and can request smaller limits.
+
+The inspector takes child title, goal, deliverable, owner, and optional file
+claims. The owner is a searchable select fed by GET /api/agents?project=ID.
+GET /api/cards/ID/children shows child states. POST to the same route requires
+the operator role when sign-in is on. Children also appear in the M75
+child_card transcript blocks.
+
+New children start as Draft cards. Run them from their inspectors. Each runs
+in a detached worktree and hands off its attributed edits and answer. The
+parent releases its worker slot while it waits. The assembler checks scope
+and revision chains, combines the handoffs, and verifies a combined file
+candidate in a clean checkout. A text-only handoff does not report a
+verification pass. A failed or missing child handoff keeps the parent waiting.
+
+Verification
+
+- RED: cargo test -p harness --test m82_delegate only_operators_can_split_a_card -- --exact
+  The baseline returned HTTP 400 when an operator split a card; expected 201.
+- RED: node --test test/delegation.test.js (web/)
+  The baseline could not import the delegation form helper.
+- npm test (web/): 462 passed, 0 failed.
+- npm run build (web/): passed; pre-existing accessibility and size warnings.
+- TMPDIR=/arboretum SKIP_BUILD=1 SUITES=m782 GREP='m782 ' SHOT_DIR=/arboretum/m782-shots CONTROLLER_PORT=18182 WEB_PORT=18183 SCRATCH_DIR=/arboretum/m782-browser ENTROPY_BIN=/home/quaternion/Projects/Entropy/target/release/entropy-server web/test/browser/scratch.sh
+  Mocked browser suite: 3 passed, 0 failed. The selected project and board
+  came from a scratch controller. The tests intercepted the profiles and
+  child-card endpoints; no browser writes went to the controller.
+  Screenshots: /arboretum/m782-shots/m782-split-desktop.png and m782-split-mobile.png.
+- cargo fmt --all -- --check and git diff --check: passed.
+
+Rust commands use TMPDIR=/arboretum,
+CARGO_TARGET_DIR=/arboretum/entropy-wt-delegate-target, CARGO_BUILD_JOBS=2,
+and /home/quaternion/Projects/agent-resource-guarding/bin/build-gate.sh quiet.
+
+- cargo test -p harness --test m82_delegate -- --nocapture: 6 passed,
+  0 failed. Covers the provider tool, replay, permission denial, inherited
+  path rules, file-claim isolation, atomic claim conflicts, inherited
+  budget limits, assembly, and the server role check.
+- cargo test --workspace --no-fail-fast: exit 0. The m38, m58, and m59
+  suites and the m61 redirect test passed in this run; no isolated reruns
+  were necessary. The live forge test remained ignored as configured.
+
+Restored the generated web dist and unrelated gate evidence. Removed the
+delegation build target. No files were staged, committed, or pushed.
