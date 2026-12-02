@@ -1,32 +1,56 @@
 <script>
-  // Queued work per provider (M7.22). GET /api/queue gives depths only ({provider_id, depth}); POST /api/queue/drain runs queued items while a provider
-  // has a free slot and answers {ran, failed}. The controller also has DELETE /api/queue/:id, but no endpoint lists the queued items, so this page has no
-  // item id to offer and does not remove single items. Names come from the provider list; an id the list does not have is shown as the id.
+  // Queued work per provider (M7.22, items M7.29). GET /api/queue gives each provider's depth and, from controller 82cfdfa, its items oldest
+  // first (the drain order). POST /api/queue/drain runs queued items while a provider has a free slot and answers {ran, failed}.
+  // DELETE /api/queue/:id cancels one item. Items are named from GET /api/schedules (prompt text or card) and the card lists of their projects,
+  // never by a raw id. An older controller sends depths only: then the page says so and offers no per-item Cancel.
   import InfoNote from './InfoNote.svelte';
+  import ConfirmButton from './ConfirmButton.svelte';
   import {onMount} from 'svelte';
-  import {ui, submit} from '../lib/store.svelte.js';
-  import {api, post} from '../lib/api.js';
-  import {queueRows, drainText} from '../lib/queue.js';
+  import {ui, submit, projectLabel} from '../lib/store.svelte.js';
+  import {api, post, del, enc} from '../lib/api.js';
+  import {relTime, clock} from '../lib/format.js';
+  import {queueRows, drainText, cardProjects, queueItem, cardTitles, cancelText} from '../lib/queue.js';
   let {providers = null} = $props();
   let depths = $state(null), err = $state(''), loading = $state(false), result = $state(null), drainErr = $state('');
+  let schedules = $state(null), schedErr = $state(''), cardLists = $state({}), cardErr = $state(''), rowErr = $state({id: '', msg: ''}), cancelNote = $state('');
   const rows = $derived(queueRows(depths, providers));
-  const total = $derived(rows.reduce((n, r) => n + r.depth, 0));
+  const total = $derived(rows.reduce((n, r) => n + (r.items ? r.items.length : r.depth), 0));
   const absent = $derived(/\(404\)/.test(err));
+  const hasItems = $derived(rows.some(r => r.items?.length));
+  const legacy = $derived(rows.some(r => r.items === null));
+  const ctx = $derived({schedules, cards: cardTitles(Object.values(cardLists)), projectName: id => projectLabel(id)});
 
+  // Names for the items: every schedule (one read, all projects), then the cards of each project whose card names an item.
+  async function loadNames() {
+    if (!hasItems) return;
+    const needSched = rows.some(r => r.items?.some(i => i.kind === 'schedule'));
+    if (needSched) { try { schedules = await api('/schedules'); schedErr = ''; } catch (e) { schedErr = e.message; } }
+    const errs = [];
+    await Promise.all(cardProjects(rows, schedules).filter(p => !(p in cardLists)).map(async p => {
+      try { const l = await api(`/projects/${enc(p)}/cards`); cardLists = {...cardLists, [p]: l}; } catch (e) { errs.push(`${projectLabel(p)}: ${e.message}`); }
+    }));
+    cardErr = errs.join(' ');
+  }
   async function load() {
     loading = true;
     try { depths = await api('/queue'); err = ''; } catch (e) { err = e.message; } finally { loading = false; }
+    if (!err) await loadNames();
   }
   onMount(load);
   async function drain() {
-    drainErr = ''; result = null;
+    drainErr = ''; result = null; cancelNote = '';
     const ok = await submit(async () => { const r = await post('/queue/drain', {}, 120000); result = r; await load(); return r; }, r => `Queue drained: ${drainText(r)}`, 'provider queues');
     if (!ok) drainErr = ui.failure;
+  }
+  async function cancel(it) {
+    rowErr = {id: '', msg: ''}; cancelNote = '';
+    const ok = await submit(async () => { const r = await del(`/queue/${enc(it.id)}`); cancelNote = cancelText(r, it.name); await load(); return r; }, r => cancelText(r, it.name), it.name);
+    if (!ok) rowErr = {id: it.id, msg: ui.failure || 'Another action is still running. Try again when it finishes.'};
   }
 </script>
 
 <section class="panel" aria-labelledby="qw-h" data-queued-work>
-  <header><span class="cluster"><h2 id="qw-h">Queued work {#if depths && !err}<span class="count" data-queue-total>{total}</span>{/if}</h2><InfoNote topic="queued work" data-queue-explain>A scheduled prompt waits here when its provider is at its concurrency cap. Chat does not queue: it answers "Model busy". Drain takes items from each queue while the provider has a free slot. An item that fails goes back to the end of its queue. The controller reports only how many items wait, not which ones, so single items cannot be removed here.</InfoNote></span>
+  <header><span class="cluster"><h2 id="qw-h">Queued work {#if depths && !err}<span class="count" data-queue-total>{total}</span>{/if}</h2><InfoNote topic="queued work" data-queue-explain>A scheduled prompt waits here when its provider is at its concurrency cap. Chat does not queue: it answers "Model busy". Items are listed oldest first, which is the order Drain takes them. Drain takes items from each queue while the provider has a free slot; an item that fails goes back to the end of its queue. Cancel removes one item from its queue; the schedule itself stays.</InfoNote></span>
     <span class="cluster"><button class="btn small" disabled={loading} onclick={load} data-queue-refresh>{loading ? 'Refreshing...' : 'Refresh'}</button>
       <button class="btn small primary" disabled={ui.busy || !rows.length || !!err} onclick={drain} data-queue-drain>Drain queues</button></span></header>
   <div class="body">
@@ -35,10 +59,35 @@
     {:else if depths === null}<p class="hint" aria-live="polite">Reading the queue...</p>
     {:else if !rows.length}<div class="empty left" data-queue-empty><h3>No queued work</h3><p>No scheduled prompt is waiting for a provider slot.</p></div>
     {:else}
-      <div class="table-wrap free"><table class="data" aria-label="Queued work per provider"><thead><tr><th>Provider</th><th class="num">Queued items</th></tr></thead>
-        <tbody>{#each rows as r (r.provider_id)}<tr data-queue-row={r.provider_id}><td data-label="Provider" class="wrap"><b class="wrap-any">{r.name}</b>{#if !r.known}<span class="cell-sub">not in the provider list</span>{/if}</td>
-          <td data-label="Queued items" class="num" data-queue-depth>{r.depth}</td></tr>{/each}</tbody></table></div>
+      {#if legacy}<p class="note warn slim" role="status" data-queue-legacy>This controller reports only how many items wait, not which ones, so single items cannot be cancelled here. Update the controller to list and cancel them.</p>{/if}
+      {#if schedErr}<p class="note bad slim" role="alert" data-queue-names-error>The schedules could not be read, so scheduled items are not named: {schedErr}</p>{/if}
+      {#if cardErr}<p class="note bad slim" role="alert" data-queue-cards-error>Some card titles could not be read: {cardErr}</p>{/if}
+      <ul class="plain stack tight qw-list" aria-label="Queued work per provider">
+        {#each rows as r (r.provider_id)}
+          <li class="item-card" data-queue-row={r.provider_id}>
+            <div class="between"><span class="qw-prov"><b class="wrap-any">{r.name}</b>{#if !r.known}<span class="cell-sub">not in the provider list</span>{/if}</span>
+              <span class="badge plain"><span data-queue-depth>{r.items ? r.items.length : r.depth}</span>&nbsp;queued</span></div>
+            {#if r.items?.length}
+              <ol class="plain qw-items" aria-label="Queued items for {r.name}, oldest first">
+                {#each r.items as raw, k (raw.id)}
+                  {@const it = queueItem(raw, ctx)}
+                  <li class="qw-item" data-queue-item={it.id} data-kind={it.kind}>
+                    <span class="qw-pos num faint" aria-label="Position {k + 1}">{k + 1}</span>
+                    <div class="qw-main">
+                      <div class="qw-name"><span class="badge plain" data-queue-kind>{it.kindLabel}</span> <span class="wrap-any" class:faint={it.missing} data-queue-name>{it.name}</span>{#if it.missing && it.ref}{' '}<code class="faint xs" title={it.refFull}>{it.ref}</code>{/if}</div>
+                      <div class="faint xs qw-meta"><span data-queue-project>{it.project}</span>{#if it.at}{' · queued '}<time datetime={it.at} title={clock(it.at)} data-queue-at>{relTime(it.at, ui.now)}</time>{/if}</div>
+                    </div>
+                    <span class="row-acts qw-acts"><ConfirmButton small label="Cancel" confirmLabel="Confirm cancel" disabled={ui.busy} onconfirm={() => cancel(it)} /></span>
+                    {#if rowErr.msg && rowErr.id === it.id}<p class="note bad slim qw-err" role="alert" data-row-error>Cancel failed: {rowErr.msg}</p>{/if}
+                  </li>
+                {/each}
+              </ol>
+            {/if}
+          </li>
+        {/each}
+      </ul>
     {/if}
+    {#if cancelNote}<p class="note ok slim" role="status" data-queue-cancel-result>{cancelNote}</p>{/if}
     {#if drainErr}<p class="note bad" role="alert" data-queue-drain-error>{drainErr}</p>
     {:else if result}<p class="note {result.failed ? 'warn' : 'ok'}" role="status" data-queue-drain-result><b>Drain:</b> {drainText(result)}</p>{/if}
   </div>

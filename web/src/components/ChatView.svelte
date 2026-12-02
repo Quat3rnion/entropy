@@ -14,6 +14,9 @@
   import ContextMeter from './ContextMeter.svelte';
   import InfoNote from './InfoNote.svelte';
   import ToolCallRow from './ToolCallRow.svelte';
+  import ZenToggle from './ZenToggle.svelte';
+  import ZenWork from './ZenWork.svelte';
+  import {zenParts, workStats, callStats} from '../lib/zen.js';
   import {ui, projectLabel, goTo, submit, cards} from '../lib/store.svelte.js';
   import {readinessView, modelStep} from '../lib/catalog.js';
   import {api, post, enc} from '../lib/api.js';
@@ -189,6 +192,39 @@
     <ChatRouteSwitch {routes} {providers} error={routesErr} absent={noRoutes} onsaved={reloadRoutes} />
   </ChatPop>
 {/snippet}
+{#snippet part(t, p, i)}
+  {#if p.kind === 'thinking'}
+    {@const open = thinkShown(t, i, p)}{@const live = p.endedAt === null && p.startedAt !== null}
+    <div class="think" data-thinking data-live={live ? 'true' : 'false'}>
+      <button type="button" class="think-t" aria-expanded={open} aria-controls="think-{uid}-{t.id}-{i}" onclick={() => (thinkOpen[t.id + ':' + i] = !open)}>
+        <span class="think-chev" aria-hidden="true"></span><span data-think-label>{thinkLabel(p)}</span>{#if live}<span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>{/if}</button>
+      <div class="think-b" id="think-{uid}-{t.id}-{i}" hidden={!open}><p class="pre-wrap">{redactText(p.text)}</p></div>
+    </div>
+  {:else if p.kind === 'text'}
+    <div class="m-text" data-answer><Markdown text={p.text} label="assistant message" copy /></div>
+  {:else if p.kind === 'tool'}
+    <ToolCallRow call={{name: p.name, args: p.args, output: p.output, truncated: p.truncated}} phase={p.state} truncLimit="4000" {cardTitle} />
+  {:else if p.kind === 'approval'}
+    {@const d = decisions[p.requestId]}{@const rk = 'appr:' + t.id + ':' + i}{@const cmd = typeof p.args?.command === 'string' ? p.args.command : ''}
+    <div class="appr" data-chat-approval={p.requestId} data-state={d?.state ?? (p.orphan ? 'orphan' : 'pending')}>
+      <div class="between"><span class="cluster"><span class="badge" data-tone="warn"><span class="shape" aria-hidden="true"></span>approval</span><b>Allow <code>{p.name}</code>?</b></span>
+        <InfoNote topic="tool approvals">The tool policy says Ask for this tool, so the controller waits for your decision before it runs the call. The run waits about 45 seconds, then reports that the tool awaits approval.</InfoNote></div>
+      <p class="tc-s" data-approval-summary>{summaryText(toolSummary(p.name, p.args, {cardTitle}))}</p>
+      {#if cmd}<pre class="tc-cmd" aria-label="Command">{redactText(cmd)}</pre>{/if}
+      <div class="tc-raw-bar"><button type="button" class="btn small ghost" aria-pressed={!!rawOn[rk]} data-raw-toggle onclick={() => (rawOn[rk] = !rawOn[rk])}>Raw</button></div>
+      {#if rawOn[rk]}<pre aria-label="Arguments of {p.name}, exact" data-raw-args>{redactText(argsJson(p.args))}</pre>{/if}
+      <div class="cluster">
+        <button type="button" class="btn small primary" data-approve disabled={!p.requestId || ['sending', 'approved', 'denied'].includes(d?.state)} onclick={() => decide(p, 'approve')}>Approve</button>
+        <button type="button" class="btn small danger" data-deny disabled={!p.requestId || ['sending', 'approved', 'denied'].includes(d?.state)} onclick={() => decide(p, 'deny')}>Deny</button>
+        {#if d?.state === 'sending'}<span class="hint xs" role="status">Sending...</span>{/if}
+      </div>
+      {#if d?.state === 'approved' || d?.state === 'denied'}<p class="note slim {d.state === 'approved' ? 'ok' : 'warn'}" role="status" data-decision>{d.state === 'approved' ? 'Approved.' : 'Denied.'} The controller accepted the decision.</p>
+      {:else if d?.state === 'failed'}<p class="note bad slim" role="alert" data-decision-error>The decision was not recorded: {d.error}</p>{/if}
+      {#if p.orphan && d?.state !== 'approved' && d?.state !== 'denied'}<p class="note warn slim" role="status" data-orphan>The answer finished while this call waited, so the run continued without it. A decision now updates the approval request only.</p>{/if}
+      {#if !p.requestId}<p class="hint xs">The controller sent no request id, so this call cannot be decided here. Use Control Center, Tool permissions.</p>{/if}
+    </div>
+  {/if}
+{/snippet}
 {#snippet meter()}
   {#if ctxErr}<span class="cm cm-err xs" data-context-error title={ctxErr}><span class="truncate">Context: {ctxErr}</span></span>
   {:else}<ContextMeter snap={ctx} name="Chat context" />{/if}
@@ -211,6 +247,7 @@
           <InfoNote topic="recorded sessions">A recorded session keeps the transcript on the controller and allows file uploads. Without one, messages are kept only in this browser tab.</InfoNote></div>
       </ChatPop>
       {#if runState || sid}<span class="badge" data-tone={runState ? runState.tone : sel && liveSession(sel) ? 'ok' : 'info'} data-context="session" data-run-state={runState?.k}><span class="shape" aria-hidden="true"></span>{runState ? runState.label : `session ${sel?.status ?? 'selected'}`}</span>{/if}
+      <ZenToggle />
     </header>
 
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -224,15 +261,15 @@
       {#each histRows as m, i (i)}
         <li class="turn hist">
           <div class="msg" data-role={m.role} data-source="transcript">
-            <div class="m-head"><span class="m-role">{m.role}</span>{#if m.at}<time class="faint xs" datetime={m.at} title={clock(m.at)}>{relTime(m.at, ui.now)}</time>{/if}{#if m.echo}<span class="badge plain" data-echo title="The controller repeated the message: no model reply was generated">echo</span>{/if}</div>
-            <div class="m-body">{#each m.tools as c, k (k)}<ToolCallRow call={c} {cardTitle} />{/each}{#if m.role === 'user'}<p class="pre-wrap">{redactText(m.text)}</p>{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>
+            <div class="m-head"><span class="m-role" title={ui.zen && m.at ? clock(m.at) : undefined}>{m.role}</span>{#if m.at}{#if ui.zen}<time class="sr" datetime={m.at}>{clock(m.at)}</time>{:else}<time class="faint xs" datetime={m.at} title={clock(m.at)}>{relTime(m.at, ui.now)}</time>{/if}{/if}{#if m.echo}<span class="badge plain" data-echo title="The controller repeated the message: no model reply was generated">echo</span>{/if}</div>
+            <div class="m-body">{#if ui.zen && m.tools.length}<ZenWork stats={callStats(m.tools)}>{#each m.tools as c, k (k)}<ToolCallRow call={c} {cardTitle} />{/each}</ZenWork>{:else}{#each m.tools as c, k (k)}<ToolCallRow call={c} {cardTitle} />{/each}{/if}{#if m.role === 'user'}<p class="pre-wrap">{redactText(m.text)}</p>{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>
           </div>
         </li>
       {/each}
       {#each turns as t, ti (t.id)}
         <li class="turn" id="turn-{uid}-{t.id}" tabindex="-1" aria-label="Turn {ti + 1}">
           <div class="msg" data-role="user" data-source="turn">
-            <div class="m-head"><span class="m-role">user</span><time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time><span class="faint xs mono">#{ti + 1}</span></div>
+            <div class="m-head"><span class="m-role" title={ui.zen ? `${clock(t.at)} · turn ${ti + 1}` : undefined}>user</span>{#if ui.zen}<time class="sr" datetime={t.at}>{clock(t.at)}</time>{:else}<time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time><span class="faint xs mono">#{ti + 1}</span>{/if}</div>
             <div class="m-body"><p class="pre-wrap">{redactText(t.input)}</p></div>
           </div>
           {#if t.error}
@@ -262,47 +299,22 @@
             {:else if t.parts?.length || t.streaming || t.stopped || t.streamError || t.text.trim()}
               {@const mi = modelInfo(t)}
               <div class="msg" data-role="assistant" data-source="turn" data-streaming={t.streaming ? 'true' : undefined} data-stopped={t.stopped ? 'true' : undefined} aria-busy={t.streaming}>
-                <div class="m-head"><span class="m-role">assistant</span><time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time>
+                <div class="m-head"><span class="m-role" title={ui.zen ? [clock(t.at), mi.state === 'echo' ? '' : mi.text].filter(Boolean).join(' · ') : undefined}>assistant</span>{#if ui.zen}<time class="sr" datetime={t.at}>{clock(t.at)}</time>{:else}<time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time>{/if}
                   {#if t.streaming}<span class="badge" data-tone="info" data-stream-state="streaming"><span class="shape" aria-hidden="true"></span>streaming</span>
                   {:else if t.stopped && !t.done}<span class="badge" data-tone="warn" data-stream-state="stopped"><span class="shape" aria-hidden="true"></span>stopped</span>
                   {:else if mi.state === 'echo'}<span class="badge plain" data-echo data-model-state="echo" title={mi.text}>echo</span>
-                  {:else if !t.streamError || t.done}<span class="badge wrap m-model" data-tone={mi.state === 'model' ? 'ok' : 'unknown'} data-model-state={mi.state} data-model title={mi.text}><span class="shape" aria-hidden="true"></span>{mi.state === 'model' ? 'model ' : mi.state === 'unknown' ? 'model ' : ''}{mi.label}</span>{/if}
+                  {:else if (!t.streamError || t.done) && !ui.zen}<span class="badge wrap m-model" data-tone={mi.state === 'model' ? 'ok' : 'unknown'} data-model-state={mi.state} data-model title={mi.text}><span class="shape" aria-hidden="true"></span>{mi.state === 'model' ? 'model ' : mi.state === 'unknown' ? 'model ' : ''}{mi.label}</span>{/if}
                   {#each t.commands as c (c)}<span class="badge plain" data-command>{c}</span>{/each}{#each t.skills as s (s)}<span class="badge plain" data-skill>${s}</span>{/each}</div>
                 <div class="m-body">
-                  {#each t.parts ?? [] as p, i (i)}
-                    {#if p.kind === 'thinking'}
-                      {@const open = thinkShown(t, i, p)}{@const live = p.endedAt === null && p.startedAt !== null}
-                      <div class="think" data-thinking data-live={live ? 'true' : 'false'}>
-                        <button type="button" class="think-t" aria-expanded={open} aria-controls="think-{uid}-{t.id}-{i}" onclick={() => (thinkOpen[t.id + ':' + i] = !open)}>
-                          <span class="think-chev" aria-hidden="true"></span><span data-think-label>{thinkLabel(p)}</span>{#if live}<span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>{/if}</button>
-                        <div class="think-b" id="think-{uid}-{t.id}-{i}" hidden={!open}><p class="pre-wrap">{redactText(p.text)}</p></div>
-                      </div>
-                    {:else if p.kind === 'text'}
-                      <div class="m-text" data-answer><Markdown text={p.text} label="assistant message" copy /></div>
-                    {:else if p.kind === 'tool'}
-                      <ToolCallRow call={{name: p.name, args: p.args, output: p.output, truncated: p.truncated}} phase={p.state} truncLimit="4000" {cardTitle} />
-                    {:else if p.kind === 'approval'}
-                      {@const d = decisions[p.requestId]}{@const rk = 'appr:' + t.id + ':' + i}{@const cmd = typeof p.args?.command === 'string' ? p.args.command : ''}
-                      <div class="appr" data-chat-approval={p.requestId} data-state={d?.state ?? (p.orphan ? 'orphan' : 'pending')}>
-                        <div class="between"><span class="cluster"><span class="badge" data-tone="warn"><span class="shape" aria-hidden="true"></span>approval</span><b>Allow <code>{p.name}</code>?</b></span>
-                          <InfoNote topic="tool approvals">The tool policy says Ask for this tool, so the controller waits for your decision before it runs the call. The run waits about 45 seconds, then reports that the tool awaits approval.</InfoNote></div>
-                        <p class="tc-s" data-approval-summary>{summaryText(toolSummary(p.name, p.args, {cardTitle}))}</p>
-                        {#if cmd}<pre class="tc-cmd" aria-label="Command">{redactText(cmd)}</pre>{/if}
-                        <div class="tc-raw-bar"><button type="button" class="btn small ghost" aria-pressed={!!rawOn[rk]} data-raw-toggle onclick={() => (rawOn[rk] = !rawOn[rk])}>Raw</button></div>
-                        {#if rawOn[rk]}<pre aria-label="Arguments of {p.name}, exact" data-raw-args>{redactText(argsJson(p.args))}</pre>{/if}
-                        <div class="cluster">
-                          <button type="button" class="btn small primary" data-approve disabled={!p.requestId || ['sending', 'approved', 'denied'].includes(d?.state)} onclick={() => decide(p, 'approve')}>Approve</button>
-                          <button type="button" class="btn small danger" data-deny disabled={!p.requestId || ['sending', 'approved', 'denied'].includes(d?.state)} onclick={() => decide(p, 'deny')}>Deny</button>
-                          {#if d?.state === 'sending'}<span class="hint xs" role="status">Sending...</span>{/if}
-                        </div>
-                        {#if d?.state === 'approved' || d?.state === 'denied'}<p class="note slim {d.state === 'approved' ? 'ok' : 'warn'}" role="status" data-decision>{d.state === 'approved' ? 'Approved.' : 'Denied.'} The controller accepted the decision.</p>
-                        {:else if d?.state === 'failed'}<p class="note bad slim" role="alert" data-decision-error>The decision was not recorded: {d.error}</p>{/if}
-                        {#if p.orphan && d?.state !== 'approved' && d?.state !== 'denied'}<p class="note warn slim" role="status" data-orphan>The answer finished while this call waited, so the run continued without it. A decision now updates the approval request only.</p>{/if}
-                        {#if !p.requestId}<p class="hint xs">The controller sent no request id, so this call cannot be decided here. Use Control Center, Tool permissions.</p>{/if}
-                      </div>
-                    {/if}
-                  {/each}
-                  {#if t.streaming && !lastIsText(t) && !t.parts?.some(p => (p.kind === 'thinking' && p.endedAt === null) || (p.kind === 'tool' && p.state === 'pending'))}<p class="hint xs wait" role="status" data-waiting><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span> Waiting for the model...</p>{/if}
+                  {#if ui.zen}
+                    {#each zenParts(t.parts, t.streaming) as g (g.key)}
+                      {#if g.work}<ZenWork stats={g.stats}>{#each g.items as x (x.index)}{@render part(t, x.item, x.index)}{/each}</ZenWork>
+                      {:else}{@render part(t, g.item, g.index)}{/if}
+                    {/each}
+                  {:else}
+                    {#each t.parts ?? [] as p, i (i)}{@render part(t, p, i)}{/each}
+                  {/if}
+                  {#if t.streaming && !lastIsText(t) && !(ui.zen && t.parts?.length) && !t.parts?.some(p => (p.kind === 'thinking' && p.endedAt === null) || (p.kind === 'tool' && p.state === 'pending'))}<p class="hint xs wait" role="status" data-waiting><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span> Waiting for the model...</p>{/if}
                   {#if t.streaming && lastIsText(t)}<span class="caret" aria-hidden="true" data-caret></span>{/if}
                   {#if t.modelError}
                     {#if isBusy(t.text) || isBusy(t.modelError)}<p class="note warn" role="alert" data-chat-model-error data-chat-busy><b>Model busy.</b> {redactText(t.modelError)}</p>
@@ -313,6 +325,7 @@
                 </div>
               </div>
             {/if}
+            {#snippet turnTools()}
             {#each t.tools as tool, k (k)}
               {@const legacy = tool.ok === null && /bytes of output$/.test(tool.output)}
               <div class="msg" data-role="tool" data-source="turn" data-tool={tool.name} data-ok={String(tool.ok)}>
@@ -326,6 +339,9 @@
                 </div>
               </div>
             {/each}
+            {/snippet}
+            {#if ui.zen && t.tools.length}<div class="msg" data-role="tool" data-source="turn" data-zen-tools><div class="m-body"><ZenWork stats={workStats(t.tools.map(x => ({kind: 'tool', state: x.ok === false ? 'error' : 'done', output: x.output})))}>{@render turnTools()}</ZenWork></div></div>
+            {:else}{@render turnTools()}{/if}
             {#if visibleActions(t.actions).length}
               <div class="msg actions" data-role="system" data-source="turn">
                 <div class="m-head"><span class="m-role">actions</span><span class="faint xs">applied by the controller</span></div>

@@ -1171,3 +1171,35 @@ code.tc-t { white-space: normal; }
 .ctr-msg > .between { margin-bottom: var(--s-1); }
 .ctr-pick { max-width: 100%; }
 .tc-raw-bar .btn[aria-pressed='true'] { background: var(--accent-soft); border-color: var(--accent); color: var(--text); }
+
+/* Zen mode (M7.29): answers only. One muted line per run of thinking and tool calls; it expands to the usual rows. A tool error tints the
+   line. The toggle is one setting (ui.zen) shown in the chat header, the card Transcript and the Sessions transcript header. */
+.zen-ctl { display: inline-flex; align-items: center; gap: var(--s-1); flex: none; }
+.console .c-head > .zen-ctl { margin-left: auto; }
+.console .c-head > .badge + .zen-ctl { margin-left: 0; }
+.zen-btn[aria-pressed='true'] { background: var(--accent-soft); border-color: var(--accent); color: var(--text); }
+.zen-work { min-width: 0; }
+.zen-t { display: inline-flex; align-items: center; gap: var(--s-2); max-width: 100%; min-height: var(--ctl-sm); padding: 0 var(--s-2) 0 0; border: 0; background: none; color: var(--muted); font: inherit; font-size: var(--fs-sm); text-align: left; cursor: pointer; }
+.zen-t:hover { color: var(--text-2); }
+.zen-t:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: var(--r-sm); }
+.zen-t[aria-expanded='true'] .think-chev { transform: rotate(90deg); }
+.zen-t [data-zen-label] { min-width: 0; overflow-wrap: anywhere; }
+.zen-spin { width: 12px; height: 12px; border-width: 2px; }
+.zen-work[data-tone='bad'] .zen-t { color: var(--bad); }
+.zen-e { font-weight: 600; }
+.zen-b { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap-in); min-width: 0; margin-top: var(--s-1); padding-left: var(--s-3); border-left: 2px solid var(--line-soft); }
+.zen-b[hidden] { display: none; }
+.zen-work[data-tone='bad'] > .zen-b { border-left-color: var(--crit-line); }
+.ctr-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s-1) var(--s-2); min-width: 0; }
+.ctr-head > p { margin: 0; min-width: 0; flex: 1 1 20ch; }
+
+/* Queued items (M7.29): each provider's items in drain order, with a two-step Cancel per item. */
+.qw-prov { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: var(--s-1) var(--s-2); min-width: 0; }
+.qw-items { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--line-soft); }
+.qw-item { display: grid; grid-template-columns: 2.5ch minmax(0, 1fr) auto; align-items: center; gap: var(--s-1) var(--s-2); padding: var(--s-2) 0; border-bottom: 1px solid var(--line-soft); min-width: 0; }
+.qw-item:last-child { border-bottom: 0; }
+.qw-pos { text-align: right; align-self: start; padding-top: 2px; }
+.qw-main { display: grid; gap: 2px; min-width: 0; }
+.qw-name { min-width: 0; overflow-wrap: anywhere; }
+.qw-err { grid-column: 2 / -1; margin: 0; }
+@media (max-width: 640px) { .qw-item { grid-template-columns: 2.5ch minmax(0, 1fr); } .qw-acts { grid-column: 2 / -1; } }

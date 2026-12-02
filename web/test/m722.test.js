@@ -57,7 +57,8 @@ test('the switcher payload keeps the key, project_id and fallbacks of the route 
 // ---- queue ----
 test('queue rows resolve provider names from the provider list and keep unknown ids as ids; zero-depth rows are dropped', () => {
   const r = queueRows([{provider_id: 'prv-1', depth: 3}, {provider_id: 'prv-x', depth: 1}, {provider_id: 'prv-2', depth: 0}], P);
-  assert.deepEqual(r, [{provider_id: 'prv-1', name: 'Main', known: true, depth: 3}, {provider_id: 'prv-x', name: 'prv-x', known: false, depth: 1}]);
+  // M7.29: items is null when the controller sends depths only (older than 82cfdfa).
+  assert.deepEqual(r, [{provider_id: 'prv-1', name: 'Main', known: true, depth: 3, items: null}, {provider_id: 'prv-x', name: 'prv-x', known: false, depth: 1, items: null}]);
   assert.deepEqual(queueRows(null, P), []); assert.deepEqual(queueRows([{provider_id: 'prv-1', depth: 2}], null)[0].known, false);
 });
 test('the drain result says what ran and failed, with no invented numbers', () => {

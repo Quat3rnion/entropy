@@ -95,11 +95,11 @@ module.exports = suite('m722', [
     await H.chatOpen(t); await H.pick(t, 'Model of the chat route orchestrator', /Main \/ small-2/); await box.locator('[data-chat-route-save]').click(); await e.waitFor(); assert.match(await e.innerText(), /reading it back shows Main \/ big-1/);
   }},
   // ---------- 3. queued work ----------
-  {name: 'm722 providers: Queued work lists depths with provider names (an unknown id stays an id), says items cannot be removed one by one, and Drain shows ran/failed', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+  {name: 'm722 providers: Queued work lists depths with provider names (an unknown id stays an id), says an older controller cannot cancel single items, and Drain shows ran/failed', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     provs(t, [P1, P2]); const st = fakeQueue(t, [{provider_id: P1.id, depth: 3}, {provider_id: 'prv-gone', depth: 1}]); await H.cc(t, 'Providers');
     const q = t.page.locator('[data-queued-work]'); await q.locator('[data-queue-row]').first().waitFor();
     assert.equal(await q.locator('[data-queue-total]').innerText(), '4'); assert.equal(await q.locator(`[data-queue-row="${P1.id}"] b`).innerText(), 'Main'); assert.equal(await q.locator(`[data-queue-row="${P1.id}"] [data-queue-depth]`).innerText(), '3');
-    assert.match(await q.locator('[data-queue-row="prv-gone"]').innerText(), /prv-gone[\s\S]*not in the provider list/); assert.match(await q.locator('[data-queue-explain]').textContent(), /cannot be removed here/);
+    assert.match(await q.locator('[data-queue-row="prv-gone"]').innerText(), /prv-gone[\s\S]*not in the provider list/); assert.match(await q.locator('[data-queue-legacy]').innerText(), /single items cannot be cancelled here/); // M7.29: depths only means an older controller
     assert.equal(await q.getByRole('button', {name: /Remove/}).count(), 0, 'a per-item Remove was shown without an item list');
     await noOverflow(t); await q.scrollIntoViewIfNeeded(); await t.shot(`m722-queue-${t.vpName}.png`);
     await q.locator('[data-queue-drain]').click(); const res = q.locator('[data-queue-drain-result]'); await res.waitFor(); assert.equal(st.drains, 1);

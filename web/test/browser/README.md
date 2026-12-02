@@ -156,3 +156,13 @@ malformed entries), the card transcript in the inspector (`GET /api/cards/:id/tr
 ran, an inline error), the Sessions view, keyboard (Enter opens a row, Tab reaches Raw and Copy) and 360px. The stream is fed through
 `window.__sse` as in m726. The live test opens a recorded chat session when the project has one, and compares one card's transcript state
 with the controller. Tool rows now hide their output until expanded, so older suites click `.tcall summary` before they read the output.
+
+## Zen mode and queued items (M7.29)
+
+`suites/m729.cjs` covers Zen mode: the header toggle (`aria-pressed`, stored in `entropy.operator.v2`, kept across a reload, keyboard and
+palette), one collapsed line per run of thinking and tool calls (`[data-zen-work]`, `Working…` with a spinner while the turn streams, error
+tone and "1 error"), expanding a line to the usual rows with Raw, approvals, Model busy, stream errors and Stop staying visible, a recorded chat
+session, the card transcript and the Sessions view following the same setting, Zen off rendering the same DOM as before, and 360px. The stream
+is fed through `window.__sse` as in m726. It also covers the queued items on Providers (`GET /api/queue` with `items`, `GET /api/schedules`
+and card lists mocked; `DELETE /api/queue/:id` mocked, so writes stay blocked): drain order, names resolved from schedules and cards, a failed
+card read, the two-step Cancel by keyboard, a refused Cancel at the row, and the empty state.

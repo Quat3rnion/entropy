@@ -413,6 +413,12 @@ summary from the arguments (for example `Read src/lib.rs (lines 1–200)`, `Run 
 tool. Raw machine data (exact arguments, exact output, action JSON) is never visible by default: it shows only after the row's `Raw`
 button (`aria-pressed`), with Copy. Editors of configuration JSON are not raw data and stay as they are.
 
+**Zen mode (M7.29).** One browser setting (`ui.zen`, stored with the other preferences) shown as a `ZenToggle` (`aria-pressed`, label
+"Zen") in the chat header, the card Transcript and the Sessions transcript header, and in the palette. With Zen on, a transcript shows the
+answers only: each run of consecutive thinking blocks and tool calls is one `ZenWork` line (`lib/zen.js` groups and counts them), collapsed by
+default, that expands to the same rows. Approvals, errors, Model busy and Stop stay visible; a tool error tints the line. Message headers drop
+the time and model chip (they move to the role's `title` and a screen-reader `time`). Zen off renders exactly as without it.
+
 **Form rows.**
 - A field: `<label class="field"><span>Name</span><input ...></label>`. A
   group: `<fieldset class="field"><legend>`. A checkbox: `.check`.

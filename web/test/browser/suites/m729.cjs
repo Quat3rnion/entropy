@@ -1,0 +1,216 @@
+// M7.29: Zen mode. One stored browser setting (ui.zen) shows only the answers; each run of thinking and tool calls becomes one collapsed line
+// ("Worked · 2 tools · thought <1s") that expands to the usual rows. Approvals, errors, Model busy and Stop stay visible. Card and session
+// transcripts follow the same setting. The stream is fed one event at a time through window.__sse (as in m726/m728); transcripts are mocked
+// with page.route. Writes stay blocked.
+const {suite, assert} = require('../lib.cjs');
+const {json} = require('./_shared.cjs');
+const H = require('./orchestrator.cjs').helpers;
+const {conv, composer, chatOpen, noOverflow} = H;
+
+const STREAM = () => {
+  const real = window.fetch.bind(window);
+  window.__sse = {calls: [], ctl: null, enc: new TextEncoder()};
+  window.__sse.send = (name, data) => window.__sse.ctl.enqueue(window.__sse.enc.encode(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`));
+  window.fetch = (url, opts = {}) => {
+    if (!String(url).endsWith('/api/chat/stream')) return real(url, opts);
+    window.__sse.calls.push(JSON.parse(opts.body));
+    const body = new ReadableStream({start(c) { window.__sse.ctl = c; opts.signal?.addEventListener('abort', () => { try { c.error(new DOMException('aborted', 'AbortError')); } catch { /* closed */ } }); }});
+    return Promise.resolve(new Response(body, {status: 200, headers: {'Content-Type': 'text/event-stream'}}));
+  };
+};
+// Zen on before the app reads its preferences (the harness seeds the same key with the board mode).
+const ZEN_ON = () => { try { const k = 'entropy.operator.v2'; const v = JSON.parse(localStorage.getItem(k) || '{}'); if (!('zen' in v)) localStorage.setItem(k, JSON.stringify({...v, zen: true})); } catch {} };
+const ev = (t, name, data) => t.page.evaluate(([n, d]) => window.__sse.send(n, d), [name, data]);
+async function open(t, {zen = false, chat = {}} = {}) { await t.page.addInitScript(STREAM); if (zen) await t.page.addInitScript(ZEN_ON); H.fakeChat(t, chat); await chatOpen(t); }
+async function ask(t, text) {
+  await t.page.evaluate(() => { if (window.__sse) window.__sse.ctl = null; }); // a later turn must wait for its own stream
+  await composer(t).fill(text); await t.page.keyboard.press('Enter');
+  await t.page.waitForFunction(() => window.__sse.ctl && document.querySelector('textarea[role=combobox]')?.value === '', null, {timeout: 8000});
+}
+const asst = t => conv(t).locator('.msg[data-role=assistant]').last();
+const DONE = (text, extra = {}) => ({text, model: 'Halogen:halogen-v2-abliterated', thinking: null, tool_calls: [], actions: [], commands: [], skills: [], ...extra});
+const view = t => t.page.evaluate(() => document.querySelector('.chat')?.scrollIntoView({block: 'start'}));
+const toggle = t => t.page.locator('.c-head [data-zen-toggle]');
+const label = g => g.locator('[data-zen-label]').innerText().then(s => s.replace(/\s+/g, ' ').trim());
+const stored = t => t.page.evaluate(() => JSON.parse(localStorage.getItem('entropy.operator.v2') || '{}').zen);
+const done = t => t.page.waitForFunction(() => !document.querySelector('[data-streaming]'));
+
+// One turn: thinking, two tools (the second fails), an answer, another tool, the final answer.
+async function feed(t) {
+  await ev(t, 'thinking', 'Plan the read.');
+  await ev(t, 'tool_call', {id: 'r', name: 'read', arguments: {path: 'src/lib.rs'}}); await ev(t, 'tool_result', {id: 'r', name: 'read', output: '     1\tfn main() {}\n', truncated: false});
+  await ev(t, 'tool_call', {id: 'g', name: 'grep', arguments: {pattern: 'todo'}}); await ev(t, 'tool_result', {id: 'g', name: 'grep', output: 'error: bad pattern', truncated: false});
+  await ev(t, 'delta', 'First I looked at **lib.rs**.');
+  await ev(t, 'tool_call', {id: 's', name: 'managed_shell', arguments: {command: 'cargo test -q'}}); await ev(t, 'tool_result', {id: 's', name: 'managed_shell', output: 'exit 0 applied [] denied []\nok\n', truncated: false});
+  await ev(t, 'delta', 'All tests pass.');
+  await ev(t, 'done', DONE('All tests pass.')); await done(t);
+}
+
+module.exports = suite('m729', [
+  {name: 'm729 toggle: Zen is off by default, persists across a reload, works by keyboard and from the palette', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    await open(t); const z = toggle(t);
+    assert.equal(await z.getAttribute('aria-pressed'), 'false'); assert.equal(await z.innerText(), 'Zen');
+    await z.focus(); await t.page.keyboard.press('Space'); assert.equal(await z.getAttribute('aria-pressed'), 'true'); assert.equal(await stored(t), true);
+    await t.page.reload(); await composer(t).waitFor(); assert.equal(await toggle(t).getAttribute('aria-pressed'), 'true', 'Zen did not survive a reload');
+    await noOverflow(t); await t.shot(`m729-header-${t.vpName}.png`);
+    const head = await t.page.locator('.c-head').boundingBox(), zb = await toggle(t).boundingBox(); assert.ok(zb.x + zb.width <= t.vp.width, 'the toggle leaves the viewport'); assert.ok(zb.y >= head.y && zb.y + zb.height <= head.y + head.height + 1, 'the toggle is not in the header row');
+    await toggle(t).focus(); await t.page.keyboard.press('Enter'); assert.equal(await toggle(t).getAttribute('aria-pressed'), 'false'); assert.equal(await stored(t), false);
+    if (t.vpName === 'desktop') {
+      await t.page.keyboard.press('Control+k'); await t.page.getByRole('combobox', {name: 'Command'}).fill('zen');
+      assert.match(await t.page.locator('#pal-list').innerText(), /Turn Zen mode on/); await t.page.keyboard.press('Enter');
+      assert.equal(await toggle(t).getAttribute('aria-pressed'), 'true'); assert.equal(await stored(t), true);
+    }
+  }},
+  {name: 'm729 zen chat: only the answers and one line per run of work; Working… while streaming; an error tints the line; expanding shows the rows in order with Raw', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    await open(t, {zen: true}); await ask(t, 'check'); const a = asst(t); await a.waitFor();
+    await ev(t, 'thinking', 'Plan the read.'); await ev(t, 'tool_call', {id: 'r', name: 'read', arguments: {path: 'src/lib.rs'}});
+    const g1 = a.locator('[data-zen-work]').first(); await g1.waitFor();
+    assert.equal(await g1.getAttribute('data-live'), 'true'); assert.match(await label(g1), /^Working… · 1 tool · thought/); assert.equal(await g1.locator('.spin').count(), 1, 'no spinner while working');
+    assert.equal(await a.locator('[data-waiting]').count(), 0, 'Waiting for the model shows beside Working…'); assert.equal(await a.locator('[data-tool-call], [data-thinking]').count(), 0, 'rows are visible in Zen');
+    await view(t); await t.shot(`m729-working-${t.vpName}.png`);
+    await ev(t, 'tool_result', {id: 'r', name: 'read', output: '     1\tfn main() {}\n', truncated: false});
+    assert.equal(await g1.getAttribute('data-live'), 'true', 'between two steps the line stays live while the turn streams');
+    await ev(t, 'tool_call', {id: 'g', name: 'grep', arguments: {pattern: 'todo'}}); await ev(t, 'tool_result', {id: 'g', name: 'grep', output: 'error: bad pattern', truncated: false});
+    await ev(t, 'delta', 'First I looked at **lib.rs**.'); await t.page.waitForFunction(() => document.querySelector('[data-zen-work]')?.dataset.live === 'false');
+    await ev(t, 'tool_call', {id: 's', name: 'managed_shell', arguments: {command: 'cargo test -q'}}); await ev(t, 'tool_result', {id: 's', name: 'managed_shell', output: 'exit 0 applied [] denied []\nok\n', truncated: false});
+    await ev(t, 'delta', 'All tests pass.'); await ev(t, 'done', DONE('All tests pass.')); await done(t);
+    const groups = a.locator('[data-zen-work]'); assert.equal(await groups.count(), 2);
+    assert.match(await label(groups.nth(0)), /^Worked · 2 tools · thought (<1s|\d+s) · 1 error$/); assert.equal(await label(groups.nth(1)), 'Worked · 1 tool');
+    assert.equal(await groups.nth(0).getAttribute('data-tone'), 'bad'); assert.equal(await groups.nth(1).getAttribute('data-tone'), null);
+    const red = await groups.nth(0).locator('.zen-t').evaluate(e => getComputedStyle(e).color), bad = await t.page.evaluate(() => { const s = document.createElement('span'); s.style.color = 'var(--bad)'; document.body.append(s); const c = getComputedStyle(s).color; s.remove(); return c; });
+    assert.equal(red, bad, 'the error line is not in the error tone');
+    // Only the answer text, as Markdown, and the two lines. No model chip and no visible time; the role keeps them in its title.
+    const order = await a.locator('.m-body > *').evaluateAll(es => es.map(e => ('zenWork' in e.dataset ? 'work' : 'answer' in e.dataset ? 'text' : e.tagName.toLowerCase())));
+    assert.deepEqual(order, ['work', 'text', 'work', 'text']); assert.equal(await a.locator('strong').innerText(), 'lib.rs');
+    assert.equal(await a.locator('[data-model]').count(), 0, 'the model chip shows in Zen'); assert.equal(await a.locator('.m-head time.faint').count(), 0, 'the time shows in Zen'); assert.equal(await a.locator('.m-head time.sr').count(), 1, 'screen readers lost the time');
+    assert.match(await a.locator('.m-role').getAttribute('title'), /Halogen:halogen-v2-abliterated/);
+    assert.equal(await conv(t).locator('.msg[data-role=user] .m-body').innerText(), 'check', 'the user message changed');
+    await noOverflow(t); await view(t); await t.shot(`m729-zen-on-${t.vpName}.png`);
+    // Expand by keyboard: the thinking block and both rows, in order; Raw is still opt-in.
+    const btn = groups.nth(0).locator('.zen-t'); await btn.focus(); await t.page.keyboard.press('Enter'); assert.equal(await btn.getAttribute('aria-expanded'), 'true');
+    const body = groups.nth(0).locator('.zen-b'); assert.deepEqual(await body.locator(':scope > *').evaluateAll(es => es.map(e => e.dataset.toolCall ?? ('thinking' in e.dataset ? 'thinking' : e.className))), ['thinking', 'read', 'grep']);
+    const g = body.locator('[data-tool-call=grep]'); assert.equal(await g.getAttribute('data-status'), 'error'); await g.locator('summary').click();
+    assert.ok(await g.locator('[data-raw]').isHidden(), 'Raw data is visible before Raw'); await g.locator('[data-raw-toggle]').click(); assert.match(await g.locator('[data-raw-args]').innerText(), /"pattern": "todo"/);
+    await noOverflow(t); const w = await t.page.evaluate(() => { const c = document.querySelector('.chat'); return c.scrollWidth - c.clientWidth; }); assert.ok(w <= 1, 'the conversation scrolls sideways: ' + w);
+    await groups.nth(0).scrollIntoViewIfNeeded(); await t.shot(`m729-zen-expanded-${t.vpName}.png`);
+    await t.page.keyboard.press('Shift+Tab'); for (let i = 0; i < 12 && !(await btn.evaluate(e => e === document.activeElement)); i++) await t.page.keyboard.press('Shift+Tab');
+    await t.page.keyboard.press('Space'); assert.equal(await btn.getAttribute('aria-expanded'), 'false'); assert.equal(await body.locator('[data-tool-call]').count(), 0);
+  }},
+  {name: 'm729 zen off: the turn renders exactly as before; turning Zen on and off again restores the same DOM', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    await open(t); await ask(t, 'check'); const a = asst(t); await a.waitFor(); await feed(t);
+    assert.equal(await a.locator('[data-zen-work]').count(), 0); assert.deepEqual(await a.locator('[data-tool-call]').evaluateAll(es => es.map(e => e.dataset.toolCall)), ['read', 'grep', 'managed_shell']);
+    assert.equal(await a.locator('[data-thinking]').count(), 1); assert.equal(await a.locator('[data-model]').innerText(), 'model Halogen:halogen-v2-abliterated'); assert.ok(await a.locator('.m-head time').isVisible());
+    assert.ok(await conv(t).locator('.msg[data-role=user] .m-head .mono').isVisible(), 'the turn number is gone with Zen off');
+    await noOverflow(t); await view(t); await t.shot(`m729-zen-off-${t.vpName}.png`);
+    const html = () => conv(t).evaluate(e => e.innerHTML.replace(/ (id|aria-controls)="[^"]*"/g, ''));
+    const before = await html(); await toggle(t).click(); assert.equal(await a.locator('[data-zen-work]').count(), 2); await toggle(t).click();
+    assert.equal(await html(), before, 'Zen off does not restore the earlier rendering');
+  }},
+  {name: 'm729 zen keeps blocking and failure states visible: approval cards, Model busy, stream errors and Stop', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    await open(t, {zen: true}); await ask(t, 'run'); let a = asst(t); await a.waitFor();
+    await ev(t, 'tool_call', {id: 'c0', name: 'read', arguments: {path: 'a.rs'}}); await ev(t, 'tool_result', {id: 'c0', name: 'read', output: 'x', truncated: false});
+    await ev(t, 'approval', {id: 'c1', name: 'managed_shell', request_id: 'apr-m729', arguments: {command: 'rm -rf build'}});
+    const c = a.locator('[data-chat-approval=apr-m729]'); await c.waitFor(); assert.ok(await c.isVisible(), 'the approval is hidden in Zen');
+    assert.ok(await c.locator('[data-approve]').isVisible() && await c.locator('[data-deny]').isVisible()); assert.equal(await a.locator('[data-zen-work]').count(), 1);
+    assert.deepEqual(await a.locator('.m-body > *').evaluateAll(es => es.slice(0, 2).map(e => ('zenWork' in e.dataset ? 'work' : 'chatApproval' in e.dataset ? 'approval' : e.tagName))), ['work', 'approval']);
+    await view(t); await t.shot('m729-approval.png');
+    await ev(t, 'error', 'provider stream reset'); await a.locator('[data-stream-error]').waitFor(); assert.ok(await a.locator('[data-stream-error]').isVisible());
+    // Model busy
+    await ask(t, 'busy'); a = asst(t); const msg = 'provider Local (prv-1) is at its concurrency limit (2); the request was not started';
+    await ev(t, 'done', {text: 'Model busy: ' + msg, error: msg, actions: [], commands: [], skills: [], tool_calls: []}); await t.page.locator('[data-model-busy]').last().waitFor();
+    assert.ok(await t.page.locator('[data-model-busy] [data-chat-busy]').last().isVisible());
+    // Stop: the pending call folds into the line; the stopped badge and note stay.
+    await ask(t, 'stop me'); a = asst(t); await a.waitFor(); await ev(t, 'tool_call', {id: 'p', name: 'read', arguments: {path: 'b.rs'}}); await a.locator('[data-zen-work][data-live=true]').waitFor();
+    await t.page.locator('[data-stop]').click(); await a.locator('[data-stopped-note]').waitFor(); assert.ok(await a.locator('[data-stream-state=stopped]').isVisible());
+    assert.equal(await a.locator('[data-zen-work]').getAttribute('data-live'), 'false'); await view(t); await t.shot('m729-states.png');
+  }},
+  {name: 'm729 recorded chat in zen: tool rows before an answer fold into one line', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const at = new Date(Date.now() - 60000).toISOString();
+    const entries = [{at, role: 'user', text: 'board?'}, {at, role: 'tool', text: JSON.stringify({name: 'board_inspect', arguments: {}, output: '0 cards'})},
+      {at, role: 'tool', text: JSON.stringify({name: 'read', arguments: {path: 'x'}, output: 'error: no such file'})}, {at, role: 'assistant', text: 'The board is **empty**.'}];
+    await open(t, {zen: true, chat: {sessions: [H.SESS('ses-m729', 'Recorded zen')], transcript: {'ses-m729': entries}}}); await H.pick(t, 'Record in session', /Recorded zen/);
+    const m = conv(t).locator('.msg[data-source=transcript][data-role=assistant]'); await m.waitFor();
+    assert.equal(await m.locator('[data-tool-call]').count(), 0); assert.equal(await label(m.locator('[data-zen-work]')), 'Worked · 2 tools · 1 error'); assert.equal(await m.locator('strong').innerText(), 'empty');
+    await m.locator('.zen-t').click(); assert.deepEqual(await m.locator('[data-tool-call]').evaluateAll(es => es.map(e => e.dataset.toolCall)), ['board_inspect', 'read']);
+  }},
+  {name: 'm729 card transcript and Sessions follow the same setting; each place can change it', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
+    await t.page.addInitScript(ZEN_ON);
+    const p = t.data.projectId, at = '2026-12-01T10:00:00Z';
+    const cards = [{id: 'card-m729-ran', project_id: p, title: 'Card in zen', body: '', status: 'review', priority: 1, dependencies: [], created_at: at}];
+    const S = {id: 'ses-m729-run', agent: 'coder', project: p, goal: 'card run', status: 'completed', created_at: at, updated_at: at};
+    const entries = [{at, role: 'user', text: 'Fix the login form.'}, {at, role: 'assistant', text: 'I will read the **form** first.'},
+      {at, role: 'tool', text: JSON.stringify({name: 'read', arguments: {path: 'web/login.svelte'}, output: '     1\t<form>\n'})},
+      {at, role: 'tool', text: JSON.stringify({name: 'managed_shell', arguments: {command: 'npm test'}, output: 'error: exit 1'})},
+      {at, role: 'tool', text: 'legacy plain output'}, {at, role: 'assistant', text: 'Done.'}];
+    t.page.route(/\/api\/board\?/, r => json(r, {cards, decisions: []}));
+    t.page.route(new RegExp(`/api/projects/${p}/cards(\\?.*)?$`), r => json(r, cards));
+    t.page.route(/\/api\/cards\/card-m729-ran(\/[a-z-]+)?$/, r => { const u = r.request().url(); return json(r, /\/(events|patch|attempts)$/.test(u) ? [] : u.endsWith('card-m729-ran') ? cards[0] : {}); });
+    t.page.route(/\/api\/checks\/card-m729-ran$/, r => json(r, []));
+    t.page.route(/\/api\/cards\/card-m729-ran\/transcript(\?.*)?$/, r => json(r, {session: S, runs: [S.id], entries}));
+    await t.open({view: 'board'}); await t.openDrawer('Card in zen');
+    const tr = t.page.locator('[data-card-transcript]'); await tr.locator('[data-transcript-count]').waitFor();
+    if ((await tr.getAttribute('open')) === null) await tr.locator('summary').click();
+    const zt = tr.locator('[data-zen-toggle]'); assert.equal(await zt.getAttribute('aria-pressed'), 'true');
+    assert.equal(await tr.locator('[data-tool-call]').count(), 0); assert.equal(await tr.locator('[data-zen-work]').count(), 1); assert.equal(await label(tr.locator('[data-zen-work]')), 'Worked · 3 tools · 1 error');
+    assert.equal(await tr.locator('[data-zen-work]').getAttribute('data-tone'), 'bad'); assert.equal(await tr.locator('.ctr-msg strong').innerText(), 'form'); assert.equal(await tr.locator('.ctr-msg').count(), 3);
+    await tr.scrollIntoViewIfNeeded(); await noOverflow(t); await t.shot(`m729-card-on-${t.vpName}.png`);
+    await tr.locator('.zen-t').click(); assert.deepEqual(await tr.locator('[data-tool-call]').evaluateAll(es => es.map(e => e.dataset.toolCall)), ['read', 'managed_shell', 'unknown']);
+    await zt.focus(); await t.page.keyboard.press('Enter'); assert.equal(await zt.getAttribute('aria-pressed'), 'false'); assert.equal(await stored(t), false);
+    assert.equal(await tr.locator('[data-zen-work]').count(), 0); assert.equal(await tr.locator('[data-tool-call]').count(), 3); await tr.scrollIntoViewIfNeeded(); await t.shot(`m729-card-off-${t.vpName}.png`);
+    await zt.click(); assert.equal(await stored(t), true);
+    // Sessions view, same setting.
+    H.fakeChat(t, {sessions: [H.SESS('ses-m729s', 'Session in zen', 'completed')], transcript: {'ses-m729s': [{at, role: 'user', text: 'status?'},
+      {at, role: 'tool', text: JSON.stringify({name: 'git_status', arguments: {}, output: ' M src/lib.rs\n'})}, {at, role: 'tool', text: 'old plain output'}, {at, role: 'assistant', text: 'One file changed.'}]}});
+    t.page.route(/\/api\/sessions\/ses-m729s\/injections$/, r => json(r, []));
+    if (t.vp.width <= 760) await t.page.getByRole('button', {name: 'Close inspector'}).click().catch(() => {});
+    await t.go('sessions'); await t.page.getByRole('button', {name: /Session in zen/}).first().click();
+    const list = t.page.locator('ol.transcript'); await list.locator('[data-zen-work]').waitFor();
+    const st = t.page.locator('section[aria-labelledby=tr-h] [data-zen-toggle]'); assert.equal(await st.getAttribute('aria-pressed'), 'true');
+    assert.equal(await label(list.locator('[data-zen-work]')), 'Worked · 2 tools'); assert.equal(await list.locator('[data-tool-call]').count(), 0); assert.match(await list.innerText(), /One file changed\./);
+    await list.scrollIntoViewIfNeeded(); await noOverflow(t); await t.shot(`m729-sessions-on-${t.vpName}.png`);
+    await st.click(); assert.equal(await list.locator('[data-tool-call]').count(), 2); assert.equal(await stored(t), false); await t.shot(`m729-sessions-off-${t.vpName}.png`);
+  }},
+
+  // ---------- queued items (backend 82cfdfa): each provider's items in drain order, named, with a two-step Cancel ----------
+  {name: 'm729 queue: items are listed oldest first with kind, a resolved name, the project and a relative time; Cancel is two-step, calls DELETE /api/queue/:id and reloads', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const p = t.data.projectId, old = new Date(Date.now() - 3 * 3600e3).toISOString(), mid = new Date(Date.now() - 20 * 60e3).toISOString(), now = new Date(Date.now() - 30e3).toISOString();
+    const P1 = {id: 'prv-q1', name: 'Main', kind: 'hosted', model: 'm', models: ['m'], endpoint: 'https://m.example/v1', protocol: 'openai', auth: {type: 'none'}, enabled: true};
+    t.page.route(/\/api\/providers(\/[^/]+\/auth)?$/, r => (r.request().url().endsWith('/auth') ? json(r, {status: 'present'}) : json(r, [P1, P2])));
+    const st = {deletes: [], gets: 0, items: [
+      {id: 'q-1', provider_id: P1.id, kind: 'schedule', target_id: 'sch-prompt', project_id: p, enqueued_at: old},
+      {id: 'q-2', provider_id: P1.id, kind: 'schedule', target_id: 'sch-card', project_id: p, enqueued_at: mid},
+      {id: 'q-3', provider_id: P1.id, kind: 'schedule', target_id: 'sch-gone', project_id: 'prj-elsewhere99', enqueued_at: now}]};
+    const P2 = {...P1, id: 'prv-q2', name: 'Spare'}, other = [{id: 'q-9', provider_id: P2.id, kind: 'card', target_id: 'card-far', project_id: 'prj-broken0001', enqueued_at: now}];
+    t.page.route(/\/api\/queue(\/[^/]+)?$/, r => {
+      const m = r.request().method(), u = new URL(r.request().url());
+      if (m === 'DELETE') { const id = decodeURIComponent(u.pathname.split('/').pop()); st.deletes.push(id); if (id === 'q-3') return json(r, {error: 'queue store is locked'}, 500); st.items = st.items.filter(i => i.id !== id); return json(r, {id, removed: true}); }
+      if (u.pathname.endsWith('/queue')) { st.gets++; return json(r, [{provider_id: P1.id, depth: st.items.length, items: st.items}, {provider_id: P2.id, depth: other.length, items: other}]); }
+      return r.fallback();
+    });
+    t.page.route(/\/api\/schedules(\?.*)?$/, r => json(r, [{id: 'sch-prompt', project_id: p, target: {type: 'prompt', text: 'Summarise the review lane for the standup'}, kind: {type: 'daily', time: '09:00'}, enabled: true},
+      {id: 'sch-card', project_id: p, card_id: 'card-m729q', target: {type: 'card', id: 'card-m729q'}, kind: {type: 'daily', time: '10:00'}, enabled: true}]));
+    t.page.route(new RegExp(`/api/projects/${p}/cards$`), r => json(r, [{id: 'card-m729q', project_id: p, title: 'Nightly dependency audit', status: 'ready', priority: 1}]));
+    t.page.route(/\/api\/projects\/prj-broken0001\/cards$/, r => json(r, {error: 'card store is locked'}, 500));
+    await H.cc(t, 'Providers'); const q = t.page.locator('[data-queued-work]'); await q.locator('[data-queue-item]').first().waitFor(); await q.locator('[data-queue-item="q-1"] [data-queue-name]:text("Summarise")').waitFor();
+    assert.deepEqual(await q.locator('[data-queue-row="prv-q1"] [data-queue-item]').evaluateAll(es => es.map(e => e.dataset.queueItem)), ['q-1', 'q-2', 'q-3'], 'not in drain order');
+    const it = id => q.locator(`[data-queue-item="${id}"]`), txt = (id, sel) => it(id).locator(sel).innerText().then(s => s.trim());
+    assert.equal(await txt('q-1', '[data-queue-kind]'), 'scheduled prompt'); assert.equal(await txt('q-1', '[data-queue-name]'), '\u201cSummarise the review lane for the standup\u201d');
+    assert.equal(await txt('q-2', '[data-queue-kind]'), 'scheduled card'); assert.equal(await txt('q-2', '[data-queue-name]'), 'Nightly dependency audit');
+    assert.equal(await txt('q-3', '[data-queue-name]'), 'A schedule that no longer exists'); assert.ok(!/sch-gone/.test(await txt('q-3', '[data-queue-name]')), 'a raw id is the main label');
+    assert.notEqual(await txt('q-1', '[data-queue-project]'), p, 'the project shows as a raw id'); assert.match(await txt('q-1', '[data-queue-at]'), /^3h ago$/);
+    assert.equal(await q.locator('[data-queue-total]').innerText(), '4'); assert.equal(await q.locator('[data-queue-legacy]').count(), 0);
+    const ce = q.locator('[data-queue-cards-error]'); await ce.waitFor(); assert.match(await ce.innerText(), /card store is locked \(500\)/); assert.equal(await ce.getAttribute('role'), 'alert'); assert.ok(!/elsewhere/.test(await ce.innerText()), 'cards were read for a project no card item needs');
+    assert.equal(await txt('q-9', '[data-queue-name]'), 'A card whose title is not loaded'); assert.equal(await txt('q-9', 'code'), 'far'); assert.match(await txt('q-1', '.qw-meta'), / · queued 3h ago$/);
+    await noOverflow(t); await q.scrollIntoViewIfNeeded(); await t.shot(`m729-queue-${t.vpName}.png`);
+    // Two steps, by keyboard: the first press arms, the second sends DELETE; the list reloads.
+    const b = it('q-2').getByRole('button', {name: 'Cancel'}); await b.focus(); await t.page.keyboard.press('Enter'); assert.equal(await it('q-2').locator('.btn').innerText(), 'Confirm cancel'); assert.deepEqual(st.deletes, [], 'one press deleted');
+    const gets = st.gets; await t.page.keyboard.press('Enter'); await it('q-2').waitFor({state: 'detached'});
+    assert.deepEqual(st.deletes, ['q-2']); assert.ok(st.gets > gets, 'the queue was not read again'); assert.match(await q.locator('[data-queue-cancel-result]').innerText(), /Cancelled Nightly dependency audit\./);
+    // A refused cancel shows the controller's error at the row.
+    await it('q-3').getByRole('button', {name: 'Cancel'}).click(); await it('q-3').getByRole('button', {name: 'Confirm cancel'}).click();
+    const e = it('q-3').locator('[data-row-error]'); await e.waitFor(); assert.match(await e.innerText(), /queue store is locked \(500\)/); assert.equal(await it('q-3').count(), 1);
+    // Last item gone: the empty state.
+    await it('q-1').getByRole('button', {name: 'Cancel'}).click(); await it('q-1').getByRole('button', {name: 'Confirm cancel'}).click(); await it('q-1').waitFor({state: 'detached'});
+    st.items = []; other.length = 0; await q.locator('[data-queue-refresh]').click(); await q.locator('[data-queue-empty]').waitFor(); await noOverflow(t); await t.shot(`m729-queue-empty-${t.vpName}.png`);
+  }}
+]);

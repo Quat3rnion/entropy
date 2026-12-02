@@ -11,6 +11,9 @@
   import Markdown from './Markdown.svelte';
   import ToolCallRow from './ToolCallRow.svelte';
   import {parseToolEntry} from '../lib/toolfmt.js';
+  import ZenToggle from './ZenToggle.svelte';
+  import ZenWork from './ZenWork.svelte';
+  import {runs as zenRuns, callStats} from '../lib/zen.js';
   import {api, post, enc} from '../lib/api.js';
   import {relTime, clock, shortId, usageStats, pct, num, sessionRows, splitInjections, redactText, liveSession, sessionOptions, runOptions, recipientOptions, agentOptions} from '../lib/format.js';
   import {sessionSearchPath, searchProblem, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, UNKNOWN_HINT} from '../lib/sessions.js';
@@ -126,6 +129,15 @@
   const canSend = $derived(sel && live(sel) && text.trim() && !ui.busy);
 </script>
 
+{#snippet entry(t, zen)}
+  {@const j = trSource ? null : entryJson(t.text)}{@const wide = !trSource && /^\s*[{[]/.test(t.text) && j === null && /(?<![\w.])-?\d{16,}(?![\w.])/.test(t.text)}
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+  <li data-role={t.role}><div class="between"><b title={zen ? clock(t.at) : undefined}>{t.role}</b>{#if zen}<time class="sr" datetime={t.at}>{clock(t.at)}</time>{:else}<time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time>{/if}</div>
+      {#if t.role === 'tool' && !trSource}<ToolCallRow call={parseToolEntry(t.text)} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />
+      {:else if j}<details class="disclosure"><summary>Structured payload ({t.text.length} chars)</summary><div class="dbody"><pre>{redactText(j)}</pre></div></details>{:else if wide}<p class="hint xs">Shown exactly as sent: this JSON holds integers too large to be reformatted without changing them.</p><pre class="md-plain" tabindex="0" aria-label="{t.role} message, original text">{redactText(t.text)}</pre>{:else}<Markdown text={t.text} source={trSource} label="{t.role} message" />{/if}</li>
+{/snippet}
+
+
 <div class="stack">
   <Tabs tabs={topTabs} bind:value={top} label="Session tools" idPrefix="st" />
   <div id="st-panel" role="tabpanel" aria-labelledby="st-{top}" tabindex="-1" class="stack">
@@ -234,6 +246,7 @@
           <section class="panel" aria-labelledby="tr-h">
             <header><h2 id="tr-h">Transcript</h2>
               <div class="seg small" role="group" aria-label="Transcript view"><button aria-pressed={!trSource} onclick={() => (trSource = false)}>Rendered</button><button aria-pressed={trSource} onclick={() => (trSource = true)}>Source</button></div>
+              <ZenToggle note={false} />
               {#if live(sel)}<span class="faint small">Live: refreshes every 3 seconds. Markdown is rendered safely; secrets are redacted.</span>{:else}<span class="faint small">Markdown is rendered safely; secrets are redacted.</span>{/if}</header>
             <div class="body flush">
               {#if trErr}<p class="note bad" role="alert" style="margin:var(--s-3)">{trErr}</p>{/if}
@@ -242,12 +255,14 @@
               {:else}
                 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                 <ol class="transcript" aria-label="Transcript" tabindex="0">
-                  {#each transcript as t, i (i)}
-                    {@const j = trSource ? null : entryJson(t.text)}{@const wide = !trSource && /^\s*[{[]/.test(t.text) && j === null && /(?<![\w.])-?\d{16,}(?![\w.])/.test(t.text)}
-                    <li data-role={t.role}><div class="between"><b>{t.role}</b><time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time></div>
-                      {#if t.role === 'tool' && !trSource}<ToolCallRow call={parseToolEntry(t.text)} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />
-                      {:else if j}<details class="disclosure"><summary>Structured payload ({t.text.length} chars)</summary><div class="dbody"><pre>{redactText(j)}</pre></div></details>{:else if wide}<p class="hint xs">Shown exactly as sent: this JSON holds integers too large to be reformatted without changing them.</p><pre class="md-plain" tabindex="0" aria-label="{t.role} message, original text">{redactText(t.text)}</pre>{:else}<Markdown text={t.text} source={trSource} label="{t.role} message" />{/if}</li>
-                  {/each}
+                  {#if ui.zen && !trSource}
+                    {#each zenRuns(transcript, x => x.role === 'tool') as g (g.key)}
+                      {#if g.work}{@const calls = g.items.map(x => parseToolEntry(x.item.text))}<li data-role="tool" data-zen-group><ZenWork stats={callStats(calls)}>{#each calls as c, k (k)}<ToolCallRow call={c} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />{/each}</ZenWork></li>
+                      {:else}{@render entry(g.item, true)}{/if}
+                    {/each}
+                  {:else}
+                  {#each transcript as t, i (i)}{@render entry(t, false)}{/each}
+                  {/if}
                 </ol>
               {/if}
             </div>

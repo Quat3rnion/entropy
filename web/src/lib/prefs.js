@@ -4,7 +4,7 @@ export const VIEWS = ['board', 'chat', 'queue', 'activity', 'files', 'git', 'git
 export const BOARD_MODES = ['kanban', 'list', 'graph'];
 
 export const DEFAULTS = {
-  project: '', view: 'board', boardMode: 'kanban', theme: 'dark', density: 'compact', grouped: true,
+  project: '', view: 'board', boardMode: 'kanban', theme: 'dark', density: 'compact', grouped: true, zen: false,
   recents: [], pinned: [], archived: [], filters: {status: [], owner: 'all', priority: 'all', search: '', showArchived: false}
 };
 
@@ -21,6 +21,7 @@ export function sanitize(raw) {
     density: r.density === 'comfortable' ? 'comfortable' : 'compact',
     boardMode: BOARD_MODES.includes(r.boardMode) ? r.boardMode : DEFAULTS.boardMode,
     grouped: r.grouped !== false,
+    zen: r.zen === true,
     pinned: idList(r.pinned), archived: idList(r.archived),
     recents: Array.isArray(r.recents)
       ? r.recents.filter(x => x && typeof x.id === 'string' && x.id).slice(0, 12).map(x => ({id: x.id, name: str(x.name, '')}))

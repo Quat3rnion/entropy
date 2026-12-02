@@ -5,6 +5,9 @@
   import Markdown from './Markdown.svelte';
   import ToolCallRow from './ToolCallRow.svelte';
   import InfoNote from './InfoNote.svelte';
+  import ZenToggle from './ZenToggle.svelte';
+  import ZenWork from './ZenWork.svelte';
+  import {runs as zenRuns, callStats} from '../lib/zen.js';
   import {ui, cards} from '../lib/store.svelte.js';
   import {api, enc} from '../lib/api.js';
   import {relTime, clock, redactText, shortId} from '../lib/format.js';
@@ -14,6 +17,8 @@
   const LONG = 8;
   let data = $state(undefined), err = $state(''), absent = $state(false), run = $state(''), sessions = $state(null), open = $state(false), forKey = '';
   const items = $derived(transcriptItems(data?.entries));
+  // Zen (M7.29): consecutive tool entries fold into one line; messages stay.
+  const zenItems = $derived(zenRuns(items, x => x.role === 'tool'));
   const runs = $derived(Array.isArray(data?.runs) ? data.runs : []);
   const choices = $derived(runChoices(runs, sessions, data?.session));
   const toolCount = $derived(items.filter(x => x.role === 'tool').length);
@@ -46,6 +51,13 @@
   function pick(v) { if (v && v !== data?.session?.id) load(v); }
 </script>
 
+{#snippet msg(it, zen)}
+  <div class="ctr-msg" data-role={it.role}>
+    <div class="between"><b class="xs" title={zen && it.at ? clock(it.at) : undefined}>{it.role}</b>{#if it.at}{#if zen}<time class="sr" datetime={it.at}>{clock(it.at)}</time>{:else}<time class="faint xs" datetime={it.at} title={clock(it.at)}>{relTime(it.at, ui.now)}</time>{/if}{/if}</div>
+    {#if it.role === 'user' || it.role === 'system'}<p class="pre-wrap small">{redactText(it.text)}</p>{:else}<Markdown text={it.text} label="{it.role} message" compact />{/if}
+  </div>
+{/snippet}
+
 <details class="disclosure ctr" id="card-transcript" data-card-transcript bind:open>
   <summary><span>Transcript</span>
     {#if data}<span class="faint xs" data-transcript-count>{items.length} {items.length === 1 ? 'entry' : 'entries'}, {toolCount} tool {toolCount === 1 ? 'call' : 'calls'}{runs.length > 1 ? `, ${runs.length} runs` : ''}</span>
@@ -59,22 +71,25 @@
       {#if runs.length > 1}
         <div class="ctr-pick" data-run-picker><Combo label="Run" bind:value={() => run, v => pick(v)} options={choices} loading={false} empty="No runs." placeholder="Search runs" /></div>
       {/if}
-      <p class="hint xs" data-transcript-session>Session <code title={data.session?.id}>{shortId(data.session?.id)}</code>{#if data.session?.status}, {data.session.status}{/if}{#if data.session?.created_at}, started <time datetime={data.session.created_at} title={clock(data.session.created_at)}>{relTime(data.session.created_at, ui.now)}</time>{/if}.
+      <div class="ctr-head"><p class="hint xs" data-transcript-session>Session <code title={data.session?.id}>{shortId(data.session?.id)}</code>{#if data.session?.status}, {data.session.status}{/if}{#if data.session?.created_at}, started <time datetime={data.session.created_at} title={clock(data.session.created_at)}>{relTime(data.session.created_at, ui.now)}</time>{/if}.
         <InfoNote topic="card transcripts">Each run of this card records a session. Tool calls show a summary; expand one for its formatted output, and press Raw for the exact arguments and output.</InfoNote></p>
+        <ZenToggle note={false} /></div>
       {#if !items.length}<p class="hint">This run recorded no entries.</p>
       {:else}
         <ol class="ctr-list" aria-label="Run transcript">
+          {#if ui.zen}
+            {#each zenItems as g (g.key)}
+              {#if g.work}<li data-role="tool" data-zen-group><ZenWork stats={callStats(g.items.map(x => x.item.call))}>{#each g.items as x (x.item.i)}<ToolCallRow call={x.item.call} {cardTitle} />{/each}</ZenWork></li>
+              {:else}<li data-role={g.item.role}>{@render msg(g.item, true)}</li>{/if}
+            {/each}
+          {:else}
           {#each items as it (it.i)}
             <li data-role={it.role}>
               {#if it.role === 'tool'}<ToolCallRow call={it.call} {cardTitle} />
-              {:else}
-                <div class="ctr-msg" data-role={it.role}>
-                  <div class="between"><b class="xs">{it.role}</b>{#if it.at}<time class="faint xs" datetime={it.at} title={clock(it.at)}>{relTime(it.at, ui.now)}</time>{/if}</div>
-                  {#if it.role === 'user' || it.role === 'system'}<p class="pre-wrap small">{redactText(it.text)}</p>{:else}<Markdown text={it.text} label="{it.role} message" compact />{/if}
-                </div>
-              {/if}
+              {:else}{@render msg(it, false)}{/if}
             </li>
           {/each}
+          {/if}
         </ol>
       {/if}
     {/if}
