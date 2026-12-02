@@ -4,6 +4,15 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+/// Limit a text excerpt by UTF-8 bytes without splitting a character.
+pub(crate) fn excerpt(text: &str, bytes: usize) -> &str {
+    let mut end = text.len().min(bytes);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// Content-addressed revision of a whole file.
 pub type Revision = String;
 

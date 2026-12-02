@@ -2427,7 +2427,8 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "messages"]) => self.list_messages(path),
+            ("GET", ["api", "messages"]) => self.list_messages(path, false),
+            ("GET", ["api", "messages", "threads"]) => self.list_messages(path, true),
             ("GET", ["api", "runs"]) => match self.controller.lifecycle.list() {
                 Ok(runs) => ok(json!(runs)),
                 Err(err) => bad(&err.to_string()),

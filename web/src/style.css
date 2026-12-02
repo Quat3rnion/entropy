@@ -1469,3 +1469,51 @@ th[aria-sort] .th-dir { color: var(--accent-text); }
 .sub-res { display: grid; gap: var(--s-1); min-width: 0; padding-top: var(--gap-in); border-top: 1px solid var(--line-soft); }
 .sub-f { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); }
 .c-child { margin: 0 var(--pad-panel) var(--s-2); }
+/* Agent messages and conversations (M775). A message line is a slim strip: sent lines carry the accent bar on the accent tint, received lines
+   the info bar on --surface-2; a "sent"/"received" label says the same in text. The body is clamped to six lines. Child-card blocks reuse .sub.
+   The Conversations view is a thread list beside the thread; it is one column below 900px of its own width (drawer and session tab included). */
+.msgl { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-1); min-width: 0; padding: var(--s-2) var(--s-3); border: 1px solid var(--line-soft); border-left: 3px solid var(--info); border-radius: var(--r-sm); background: var(--surface-2); }
+.msgl[data-direction='sent'] { border-left-color: var(--accent); background: var(--accent-soft); }
+.msgl[data-selected='true'] { border-color: var(--accent); }
+.msgl:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.msgl-h { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1) var(--s-2); min-width: 0; font-size: var(--fs-sm); }
+.msgl-dir { color: var(--muted); font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; }
+.msgl-route { min-width: 0; overflow-wrap: anywhere; }
+.msgl-to, .msgl-ch { overflow-wrap: anywhere; }
+.msgl-read { font-size: var(--fs-xs); color: var(--text-2); white-space: nowrap; }
+.msgl-read[data-read='read'], .msgl-read[data-read='partial'] { color: var(--ok); }
+.msgl-read-btn { display: inline-flex; align-items: center; min-height: var(--chip-h); padding: 0 var(--s-1); border: 1px solid var(--line-soft); border-radius: var(--r-pill); background: none; cursor: pointer; font: inherit; }
+.msgl-read-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.msgl-reply, .msgl-more { justify-self: start; }
+.msgl-body { min-width: 0; line-height: 1.5; overflow-wrap: anywhere; }
+.msgl-body.clamp { max-height: 9em; overflow: hidden; }
+.msgl-files { display: flex; flex-wrap: wrap; gap: var(--s-1) var(--s-2); min-width: 0; margin: 0; }
+.msgl-file { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--s-1) var(--s-2); min-width: 0; max-width: 100%; padding: 2px var(--s-2); border: 1px solid var(--line-soft); border-radius: var(--r-sm); background: var(--bg); font-size: var(--fs-sm); }
+.msgl-file > a, .msgl-file > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.msgl-path { overflow-wrap: anywhere; color: var(--text-2); }
+.msgl-acts { display: flex; justify-content: flex-end; }
+.msgc { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-1); min-width: 0; }
+.msgc-raw { justify-content: flex-end; }
+.ccard[data-status='review'] { border-left-color: var(--review); } .ccard[data-status='blocked'] { border-left-color: var(--warn); }
+.ccard[data-status='failed'] { border-left-color: var(--bad); } .ccard[data-status='canceled'] { border-left-color: var(--line-strong); }
+.ccard-f { padding: 0 var(--s-2) var(--s-2) var(--s-3); }
+.cv { container-type: inline-size; container-name: convo; }
+.cv-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: var(--gap-section); align-items: start; }
+@container convo (max-width: 900px) { .cv-grid { grid-template-columns: minmax(0, 1fr); } }
+.cv-filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; align-items: end; gap: var(--gap-in); }
+@container convo (max-width: 560px) { .cv-filters { grid-template-columns: minmax(0, 1fr); } }
+.cv-unread { white-space: nowrap; }
+.cv-threads { max-height: 32rem; overflow-y: auto; }
+.cv-thread { align-items: flex-start; }
+.cv-t-main { display: grid; gap: var(--s-1); min-width: 0; }
+.cv-subj { overflow-wrap: anywhere; }
+.cv-parts { display: flex; flex-wrap: wrap; gap: var(--s-1); min-width: 0; }
+.cv-dh { min-width: 0; overflow-wrap: anywhere; }
+.cv-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap-block); }
+.cv-msgs { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap-in); margin: 0; }
+.cv-msgs > li { min-width: 0; margin-left: calc(var(--depth, 0) * var(--s-4)); }
+@container convo (max-width: 560px) { .cv-msgs > li { margin-left: calc(var(--depth, 0) * var(--s-2)); } }
+.cv-compose { padding-top: var(--gap-block); border-top: 1px solid var(--line-soft); }
+.sd-tabs { padding: 0; }
+.msgc-sys .msgc-raw { justify-content: space-between; }
+.msgc-line { display: inline-flex; align-items: center; gap: var(--s-1); min-width: 0; margin: 0; overflow-wrap: anywhere; }

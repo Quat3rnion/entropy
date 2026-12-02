@@ -19,6 +19,11 @@
   import ZenWork from './ZenWork.svelte';
   import AttachmentList from './AttachmentList.svelte';
   import TransferredFiles from './TransferredFiles.svelte';
+  import MessageRow from './MessageRow.svelte';
+  import MessageCall from './MessageCall.svelte';
+  import ChildCardBlock from './ChildCardBlock.svelte';
+  import ConversationsView from './ConversationsView.svelte';
+  import {parseMessageEntry, parseChildCard, pairMessages, messagesPath, readsById, isMessagingLine} from '../lib/messages.js';
   import {callImages, foldAttachments} from '../lib/images.js';
   import {runs as zenRuns, callStats} from '../lib/zen.js';
   import {api, post, enc} from '../lib/api.js';
@@ -137,8 +142,26 @@
   const parentOf = $derived(sel?.parent_id || '');
   const canSend = $derived(sel && live(sel) && !parentOf && text.trim() && !ui.busy);
   const isSubEntry = t => t?.role === 'subagent' && !!parseSubagentEntry(t.text);
-  const shown = list => foldAttachments(list);
-  const entryCall = t => (isSubEntry(t) ? parseSubagentEntry(t.text) : parseToolEntry(t.text));
+  // M775: a message entry next to the agent_message call that made it joins that call (t.messages); the rest stand alone.
+  function shown(list) {
+    const l = foldAttachments(list);
+    const {byCall, paired} = pairMessages(l, e => (e?.role === 'tool' ? parseToolEntry(e.text) : null), e => (e?.role === 'message' ? parseMessageEntry(e.text) : null));
+    return l.flatMap((e, k) => (paired.has(k) ? [] : byCall.has(k) ? [{...e, messages: byCall.get(k)}] : [e]));
+  }
+  const isMsgEntry = t => t?.role === 'message' && !!parseMessageEntry(t.text);
+  const entryCall = t => (isSubEntry(t) ? parseSubagentEntry(t.text) : isMsgEntry(t) ? parseMessageEntry(t.text) : t.messages ? {...parseToolEntry(t.text), messages: t.messages} : parseToolEntry(t.text));
+  // M775: the detail shows the transcript or the session's conversations.
+  let sTab = $state('transcript');
+  const sTabs = [{id: 'transcript', label: 'Transcript'}, {id: 'conversations', label: 'Conversations'}];
+  let sReads = $state(null);
+  const sMsgCount = $derived((transcript ?? []).filter(e => e?.role === 'message').length);
+  $effect(() => {
+    const id = ui.session, p = sel?.project || ui.project, n = sMsgCount;
+    if (!id || !p || !n) { sReads = null; return; }
+    let active = true;
+    api(messagesPath({project: p, session: id})).then(r => { if (active) sReads = readsById(r); }).catch(() => { if (active) sReads = null; });
+    return () => { active = false; };
+  });
 </script>
 
 {#snippet entry(t, zen)}
@@ -146,6 +169,9 @@
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <li data-role={t.role}><div class="between"><b title={zen ? clock(t.at) : undefined}>{t.role}</b>{#if zen}<time class="sr" datetime={t.at}>{clock(t.at)}</time>{:else}<time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time>{/if}</div>
       {#if isSubEntry(t) && !trSource}<SubagentBlock part={parseSubagentEntry(t.text)} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />
+      {:else if isMsgEntry(t) && !trSource}{@const m = parseMessageEntry(t.text)}<MessageRow msg={m} readBy={sReads?.get(m.id)} />
+      {:else if t.role === 'tool' && isMessagingLine(entryCall(t)) && !trSource}<MessageCall call={entryCall(t)} reads={sReads} />
+      {:else if t.role === 'child_card' && !trSource && parseChildCard(t.text)}<ChildCardBlock child={parseChildCard(t.text)} />
       {:else if t.role === 'tool' && !trSource}<ToolCallRow call={parseToolEntry(t.text)} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />
       {:else if t.role === 'interaction' && !trSource && parseInteraction(t.text)}<InteractionCard id={parseInteraction(t.text).id} />
       {:else if j}<details class="disclosure"><summary>Structured payload ({t.text.length} chars)</summary><div class="dbody"><pre>{redactText(j)}</pre></div></details>{:else if wide}<p class="hint xs">Shown exactly as sent: this JSON holds integers too large to be reformatted without changing them.</p><pre class="md-plain" tabindex="0" aria-label="{t.role} message, original text">{redactText(t.text)}</pre>{:else if t.text || !t.attachments?.length}<Markdown text={t.text} source={trSource} label="{t.role} message" />{/if}{#if t.attachments?.length && !trSource}<AttachmentList ids={t.attachments} />{/if}</li>
@@ -260,6 +286,11 @@
             </div>
           </section>
 
+          <div class="toolbar sd-tabs"><Tabs tabs={sTabs} bind:value={sTab} label="Session detail" idPrefix="sdt" /></div>
+          <div id="sdt-panel" role="tabpanel" aria-labelledby="sdt-{sTab}" tabindex="-1" class="stack">
+          {#if sTab === 'conversations'}
+            {#key sel.id}<ConversationsView project={sel.project || ui.project} session={sel.id} />{/key}
+          {:else}
           <section class="panel" aria-labelledby="tr-h">
             <header><h2 id="tr-h">Transcript</h2>
               <div class="seg small" role="group" aria-label="Transcript view"><button aria-pressed={!trSource} onclick={() => (trSource = false)}>Rendered</button><button aria-pressed={trSource} onclick={() => (trSource = true)}>Source</button></div>
@@ -273,8 +304,8 @@
                 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                 <ol class="transcript" aria-label="Transcript" tabindex="0">
                   {#if ui.zen && !trSource}
-                    {#each zenRuns(shown(transcript), x => x.role === 'tool' || isSubEntry(x)) as g (g.key)}
-                      {#if g.work}{@const calls = g.items.map(x => entryCall(x.item))}<li data-role="tool" data-zen-group><ZenWork stats={callStats(calls)} images={callImages(calls.filter(c => c.kind !== 'subagent'))}>{#each calls as c, k (k)}{#if c.kind === 'subagent'}<SubagentBlock part={c} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />{:else}<ToolCallRow call={c} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />{/if}{/each}</ZenWork></li>
+                    {#each zenRuns(shown(transcript), x => x.role === 'tool' || isSubEntry(x) || isMsgEntry(x)) as g (g.key)}
+                      {#if g.work}{@const calls = g.items.map(x => entryCall(x.item))}<li data-role="tool" data-zen-group><ZenWork stats={callStats(calls)} images={callImages(calls.filter(c => c.kind !== 'subagent' && c.kind !== 'message'))}>{#each calls as c, k (k)}{#if c.kind === 'subagent'}<SubagentBlock part={c} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />{:else if c.kind === 'message'}<MessageRow msg={c} readBy={sReads?.get(c.id)} />{:else if isMessagingLine(c)}<MessageCall call={c} reads={sReads} />{:else}<ToolCallRow call={c} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />{/if}{/each}</ZenWork></li>
                       {:else}{@render entry(g.item, true)}{/if}
                     {/each}
                   {:else}
@@ -284,6 +315,8 @@
               {/if}
             </div>
           </section>
+          {/if}
+          </div>
 
           {#if sel.project}
             <div class="panel"><div class="body">

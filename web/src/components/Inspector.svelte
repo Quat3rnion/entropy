@@ -19,6 +19,7 @@
   import CardTranscript from './CardTranscript.svelte';
   import CardInteractions from './CardInteractions.svelte';
   import TransferredFiles from './TransferredFiles.svelte';
+  import ConversationsView from './ConversationsView.svelte';
   import InfoNote from './InfoNote.svelte';
   import ContextMeter from './ContextMeter.svelte';
   import {shortId, relTime, clock, redactText, runPresence, stallOf} from '../lib/format.js';
@@ -45,7 +46,7 @@
     {id: 'overview', label: 'Overview'}, {id: 'workflow', label: 'Workflow'}, {id: 'links', label: 'Links', count: card ? (card.dependencies.length + all.filter(c => c.dependencies.includes(card.id)).length + (ui.forgeLinks ?? []).filter(l => l.card_id === card.id).length) : undefined}, {id: 'workspace', label: 'Workspace'},
     {id: 'patch', label: 'Patch', count: d?.patch?.length}, {id: 'checks', label: 'Checks', count: checks ? checks.length : undefined},
     {id: 'activity', label: 'Activity', count: d?.events?.length},
-    {id: 'publish', label: 'Publish'}, {id: 'knowledge', label: 'Knowledge'}, {id: 'files', label: 'Files'}
+    {id: 'publish', label: 'Publish'}, {id: 'knowledge', label: 'Knowledge'}, {id: 'files', label: 'Files'}, {id: 'conversations', label: 'Conversations'}
   ]);
 
   // Lazy data for the Knowledge and Overview tabs.
@@ -182,6 +183,8 @@
           </dl>
           <ContractPanel events={d.events} checks={d.checks} compact />
           <p class="hint">Read-only. This tab cannot say that a card is ready to publish.<InfoNote topic="publishing" data-publish-note>The controller enforces the policy; it is read-only here. The API does not expose the publication target, the candidate revision or the required-check list, so this tab cannot say that a card is ready to publish. Effect records (idempotency keys) cannot be looked up here: the controller has no endpoint that lists them, and the keys are opaque hashes. They are not typed in by hand.</InfoNote></p>
+        {:else if ui.tab === 'conversations'}
+          {#key card.id}<ConversationsView project={card.project_id} card={card.id} />{/key}
         {:else if ui.tab === 'files'}
           {#key card.id}<TransferredFiles project={card.project_id} card={card.id} />{/key}
         {:else if ui.tab === 'knowledge'}

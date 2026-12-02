@@ -1,7 +1,7 @@
 //! Operator messages and streamed transferred-file content.
 
 use super::{bad, http_header, json_response, query_param_text, Api};
-use crate::messaging::{Address, TransferSettings};
+use crate::messaging::{Address, MessageFilter, TransferSettings};
 use base64::{engine::general_purpose::STANDARD, read::DecoderReader};
 use futures_executor::block_on;
 use futures_util::stream;
@@ -20,6 +20,7 @@ struct Draft {
     card: Option<String>,
     session: Option<String>,
     channel: Option<String>,
+    reply_to: Option<i64>,
     recipient: Option<String>,
     #[serde(default)]
     recipients: Vec<String>,
@@ -80,7 +81,7 @@ impl Api {
         Ok(settings.transfers)
     }
 
-    pub(super) fn list_messages(&self, path: &str) -> (u16, String) {
+    pub(super) fn list_messages(&self, path: &str, threads: bool) -> (u16, String) {
         let Some(project) = query_param_text(path, "project").filter(|s| !s.is_empty()) else {
             return bad("project is required");
         };
@@ -96,14 +97,34 @@ impl Api {
         };
         // A missing or out-of-project card or session cannot match the
         // project-scoped query. Keep those reads empty, not lookup errors.
-        match self
-            .controller
-            .board
-            .project(scope.project)
-            .map_err(|err| err.to_string())
-            .and_then(|_| self.controller.messaging.list(scope))
-        {
-            Ok(list) => (200, json!(list).to_string()),
+        let result = (|| {
+            self.controller
+                .board
+                .project(scope.project)
+                .map_err(|err| err.to_string())?;
+            let messages = &self.controller.messaging;
+            if threads {
+                return Ok(json!(messages.threads(scope)?));
+            }
+            let thread = filter("thread")
+                .map(|id| {
+                    id.parse::<i64>()
+                        .ok()
+                        .filter(|id| *id > 0)
+                        .ok_or("thread must be a positive message ID")
+                })
+                .transpose()?;
+            Ok::<_, String>(json!(messages.list(
+                scope,
+                MessageFilter {
+                    thread,
+                    participant: filter("participant").as_deref(),
+                    unread_for: filter("unread_for").as_deref(),
+                }
+            )?))
+        })();
+        match result {
+            Ok(list) => (200, list.to_string()),
             Err(err) => bad(&err),
         }
     }
@@ -170,9 +191,14 @@ impl Api {
             .as_ref()
             .map_or("operator", |session| session.name.as_str());
         let names: Vec<_> = names.iter().map(String::as_str).collect();
-        self.controller
-            .messaging
-            .send(draft.address(), sender, &names, &draft.body, upload)
+        self.controller.messaging.send(
+            draft.address(),
+            sender,
+            &names,
+            &draft.body,
+            upload,
+            draft.reply_to,
+        )
     }
 
     pub(super) fn respond_to_message(&self, mut request: tiny_http::Request, token: Option<&str>) {

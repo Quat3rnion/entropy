@@ -9,6 +9,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Component, Path};
+use std::sync::Arc;
 use std::time::Duration;
 
 const CHILD_MARKER: &str = "entropy:delegated-child:v1\n";
@@ -17,6 +18,69 @@ const CHILD_MARKER: &str = "entropy:delegated-child:v1\n";
 /// The caller must supply a card loaded from the trusted board.
 pub fn is_delegated(card: &Card) -> bool {
     card.body.starts_with(CHILD_MARKER)
+}
+
+#[derive(Debug)]
+pub(crate) struct ChildTranscripts {
+    pub board: Arc<Board>,
+    pub usage: Arc<crate::usage::UsageLedger>,
+}
+
+impl ChildTranscripts {
+    pub fn sync(
+        &self,
+        sessions: &crate::sessions::SessionRegistry,
+        parent: &str,
+    ) -> Result<(), String> {
+        use serde_json::json;
+        for (child, assignee, summary) in self.board.delegated_cards(parent).map_err(error)? {
+            let run = sessions
+                .card_sessions(&child.id)
+                .map_err(error)?
+                .into_iter()
+                .next();
+            let usage = if let Some(id) = &run {
+                let usage = self.usage.summary_for_session(id)?;
+                if usage.records == 0 {
+                    None
+                } else {
+                    let mut data = json!({
+                        "tokens": usage.input_tokens + usage.output_tokens + usage.cache_read_tokens + usage.cache_write_tokens,
+                        "cost": usage.cost,
+                    });
+                    if usage.estimated {
+                        data["estimated"] = json!(true);
+                    }
+                    Some(data)
+                }
+            } else {
+                None
+            };
+            let result = match (&run, summary, child.status) {
+                (_, Some(text), _) if !text.is_empty() => Some(text),
+                (
+                    Some(id),
+                    _,
+                    CardStatus::Review
+                    | CardStatus::Done
+                    | CardStatus::Canceled
+                    | CardStatus::Blocked
+                    | CardStatus::Archived,
+                ) => sessions.last_assistant(id).map_err(error)?,
+                _ => None,
+            };
+            let redacted = result.as_deref().map(crate::traces::TraceStore::redact);
+            let entry = json!({
+                "card_id": child.id, "title": child.title, "status": child.status, "assignee": assignee,
+                "result_excerpt": redacted.as_deref().map(|text| crate::types::excerpt(text, 2048)),
+                "usage": usage,
+            });
+            sessions
+                .put_child_card(parent, &child, &entry.to_string())
+                .map_err(error)?;
+        }
+        Ok(())
+    }
 }
 
 /// A parent-owned, immutable contract revision. Chat does not change it.
@@ -219,7 +283,7 @@ impl<'a> Delegation<'a> {
             serde_json::to_string(&assignment).map_err(error)?
         );
         let mut claims: Vec<FileClaim> = Vec::new();
-        let result = (|| {
+        let result: Result<Child, String> = (|| {
             for path in spec.files {
                 claims.push(self.ws.claim(path, spec.worker).map_err(error)?);
             }
@@ -246,7 +310,11 @@ impl<'a> Delegation<'a> {
                     .map_err(error)?;
             }
         }
-        result
+        let child = result?;
+        self.board
+            .register_delegated_child(parent, &child.card_id, spec.worker)
+            .map_err(error)?;
+        Ok(child)
     }
 
     /// List linked children. A partially provisioned child blocks integration

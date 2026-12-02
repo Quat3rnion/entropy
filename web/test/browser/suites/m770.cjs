@@ -180,7 +180,7 @@ module.exports = suite('m770', [
     await t.page.getByRole('heading', {name: 'Agent workstations'}).waitFor();
     // Rail: from Sessions, one Down arrow reaches Workstations (Ops order: Sessions, Workstations, Stats, Control Center).
     await t.go('sessions'); await t.openRail();
-    await t.page.locator('#view-sessions').focus(); await t.page.keyboard.press('ArrowDown');
+    await t.page.locator('#view-sessions').focus(); await t.page.keyboard.press('ArrowDown'); await t.page.keyboard.press('ArrowDown');
     assert.equal(await t.page.evaluate(() => document.activeElement.id), 'view-workstations');
     await t.page.keyboard.press('Enter'); await t.page.getByRole('heading', {name: 'Agent workstations'}).waitFor();
     assert.equal(new URL(t.page.url()).searchParams.get('view'), 'workstations');

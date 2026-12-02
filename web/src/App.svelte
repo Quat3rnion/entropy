@@ -20,6 +20,7 @@
   import SettingsView from './components/SettingsView.svelte';
   import StatsView from './components/StatsView.svelte';
   import WorkstationsView from './components/WorkstationsView.svelte';
+  import ConversationsView from './components/ConversationsView.svelte';
   import Inspector from './components/Inspector.svelte';
   import Palette from './components/Palette.svelte';
   import Lightbox from './components/Lightbox.svelte';
@@ -101,6 +102,7 @@
       {:else if ui.view === 'mcp'}<McpView />
       {:else if ui.view === 'plugins'}<PluginsView />
       {:else if ui.view === 'sessions'}<SessionsView />
+      {:else if ui.view === 'conversations'}<ConversationsView page />
       {:else if ui.view === 'workstations'}<WorkstationsView />
       {:else if ui.view === 'stats'}<StatsView />
       {:else}<SettingsView />{/if}

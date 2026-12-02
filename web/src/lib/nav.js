@@ -5,7 +5,7 @@ export const NAV_GROUPS = [
   {id: 'work', label: 'Work', views: [['board', 'Board'], ['chat', 'Chat'], ['queue', 'Queue'], ['activity', 'Activity']]},
   {id: 'code', label: 'Code', views: [['files', 'Files'], ['git', 'Git'], ['gitlab', 'GitLab']]},
   {id: 'intel', label: 'Intelligence', views: [['knowledge', 'Knowledge'], ['memory', 'Memory'], ['skills', 'Skills'], ['mcp', 'MCP servers'], ['plugins', 'Plugins']]},
-  {id: 'ops', label: 'Ops', views: [['sessions', 'Sessions'], ['workstations', 'Workstations'], ['stats', 'Stats'], ['settings', 'Control Center']]}
+  {id: 'ops', label: 'Ops', views: [['sessions', 'Sessions'], ['conversations', 'Conversations'], ['workstations', 'Workstations'], ['stats', 'Stats'], ['settings', 'Control Center']]}
 ];
 // Flat list in rail order: the palette's "Go to" commands, the page title and the view lists of the tests read it.
 export const NAV = NAV_GROUPS.flatMap(g => g.views);

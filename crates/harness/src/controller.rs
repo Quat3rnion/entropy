@@ -226,6 +226,10 @@ impl Controller {
             &dir.join("sessions.db"),
             &controller.providers.list().map_err(|e| e.to_string())?,
         )?;
+        controller
+            .sessions
+            .bind_child_cards(controller.board.clone(), controller.usage.clone());
+        controller.board.bind_child_sessions(&controller.sessions);
         controller.reconcile_orphan_sessions();
         controller.pricing.refresh_if_stale();
         Ok(controller)

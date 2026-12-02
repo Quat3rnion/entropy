@@ -359,7 +359,8 @@ See `docs/schedules.md` for target and cadence shapes.
 | GET | `/api/sessions/search`, `/api/sessions/:id`, `/api/sessions/:id/transcript`, `/api/sessions/:id/injections` | Session views. |
 | GET | `/api/cards/:id/transcript?session=` | `{session, entries, runs}` for a card run; `null` if none was recorded. `runs` contains session IDs. An omitted or unknown `session` selects the latest run. |
 | POST | `/api/sessions/:id/{inject,stop,reconcile}` | Session control. |
-| GET | `/api/messages?project=&card=&session=&channel=` | List messages in a project. The project is required. Other filters are optional. Viewer. |
+| GET | `/api/messages?project=&card=&session=&channel=&thread=&participant=&unread_for=` | List messages in a project. The project is required. Other filters are optional. Viewer. |
+| GET | `/api/messages/threads?project=&card=&session=` | List thread summaries in a project. The project is required. Card and session are optional. Viewer. |
 | POST | `/api/messages` | Send a message with files to agents in the project. Operator. |
 | POST | `/api/messages/broadcast` | Broadcast a message. |
 | GET | `/api/transfers/:id/content` | Download a transferred file by `transfer_id`. Viewer. |
@@ -370,11 +371,38 @@ See `docs/schedules.md` for target and cadence shapes.
 
 The message list returns rows with `id`, `project`, `sender`, `recipients`,
 `channel`, `reply_to`, `body`, `files`, `created_at` and `read_by`, newest
-first. Each file has `name`, `size`, `sha256` and `transfer_id`. Old rows
-may not have a timestamp or card or session metadata.
+first. Each transferred file has `name`, `size`, `sha256` and `transfer_id`.
+`read_by` contains `{address, read_at}` for each recipient who read or
+acknowledged the message. An absent address has not read it. A `null`
+`read_at` is a legacy read with no known time. The HTTP list does not mark
+messages as read. Old rows can lack a timestamp or card or session scope.
+
+The card and session filters match the send scope or a session that read the
+message through `agent_message`. The `thread` filter takes the root message
+ID, not the ID of a reply. `participant` matches the sender or any recipient.
+`unread_for` matches messages delivered to the specified address but not yet
+read by that address. The filters apply together. Viewers and operators can
+read project conversations. The agent tool only reads the caller's own Inbox
+in its project.
+
+The threads endpoint returns `{root_id, channel, participants, last_at,
+count, unread_count, subject}`, newest first. The subject is the root's first
+line, limited to 2 KiB. The counts and participants describe the messages in
+the requested scope. `unread_count` counts messages with at least one unread
+recipient, not the number of unread recipients.
+
+A successful `agent_message` send or read adds a `message` transcript
+entry. Its `text` is JSON with `id`, `direction` (`sent` or `received`),
+`sender`, `recipients`, `channel`, `reply_to`, `body_excerpt`, and `files`.
+A received message with transferred files also has `delivered_paths`.
+The UTF-8 excerpt is at most 2 KiB. Chat streams the same JSON as `event:
+message`, nested in `subagent_event` when a subagent makes the call. The
+model's tool result is unchanged.
 
 To send, specify `project`, `recipient` (or `recipients`), and optionally
-`body`, `card`, `session` and `channel`. For `multipart/form-data`, put this
+`body`, `card`, `session`, `channel` and `reply_to`. A `reply_to` is the
+numeric ID of a message in the same project. A missing or out-of-project
+target returns 400. For `multipart/form-data`, put this
 JSON in the first field, `metadata`. Put each file in a `files` part with a
 file name. For JSON requests up to 16 MiB, set `files` to a list of
 `{name, data_base64}` objects. The response is `201` with `{id}`.
@@ -385,7 +413,13 @@ The project settings `transfers.max_file_bytes`,
 message reference goes away. Backups include the transfer store.
 
 Child sessions expose `parent_id` and, for card runs, `card_id`. They do not appear as separate card runs in `runs`. The parent
-transcript has a `subagent` entry for each child. An operator can send `{"project_id":"..."}` to `POST /api/sessions/:id/stop`
+transcript has a `subagent` entry for each child. A child card created by the
+delegation service has a `child_card` entry in its parent's run transcript.
+Its JSON text has `card_id`, `title`, `status`, `assignee`, `result_excerpt`
+and `usage`. The last two can be `null`. When present, usage has `tokens`,
+`cost` (`null` if unknown), and optional `estimated: true`. The entry keeps
+its index when a transcript read refreshes it. This is a card transcript
+snapshot, not a chat SSE event. An operator can send `{"project_id":"..."}` to `POST /api/sessions/:id/stop`
 to require that project; the request returns 404 if the session belongs to another project. Stop also stops active descendants.
 
 ## Knowledge, usage and traces

@@ -122,6 +122,9 @@ pub(crate) struct ToolRun<'a> {
     pub wait: std::time::Duration,
     pub observer: Option<&'a (dyn Fn(crate::chat_model::ChatEvent) + Sync)>,
     pub cancellation: Option<&'a crate::subagents::Cancellation>,
+    pub chat_session: Option<&'a std::sync::Mutex<Option<crate::sessions::Session>>>,
+    pub chat_input: &'a str,
+    pub chat_attachments: &'a [&'a str],
     #[cfg(target_os = "linux")]
     pub workstation: Option<&'a crate::workstation::Run>,
 }
@@ -1316,6 +1319,39 @@ impl Builtin {
                     .worker(project, &ctx.owner)
                     .map_err(ToolError::Workspace)?
                     .scoped(card, session);
+                let event = |id, direction, paths: Option<&Value>| {
+                    let Some(run) = run else { return };
+                    let sessions = &run.interaction.controller.sessions;
+                    let session = session.map(str::to_owned).or_else(|| {
+                        let parent = run.chat_session?;
+                        sessions
+                            .ensure_chat(
+                                parent,
+                                &ctx.owner,
+                                project,
+                                run.chat_input,
+                                run.chat_attachments,
+                            )
+                            .ok()
+                            .map(|session| session.id)
+                    });
+                    let scope = crate::messaging::Address {
+                        project,
+                        card,
+                        session: session.as_deref(),
+                        channel: None,
+                    };
+                    let Ok(message) = messaging.observe(scope, id) else {
+                        return;
+                    };
+                    let data = message.transcript_event(direction, paths);
+                    if let Some(id) = session.as_deref() {
+                        let _ = sessions.append(id, "message", &data.to_string());
+                    }
+                    if let Some(observer) = run.observer {
+                        observer(crate::chat_model::ChatEvent::Message(data));
+                    }
+                };
                 let result = match tool {
                     MessagingTool::Send {
                         recipient,
@@ -1386,28 +1422,52 @@ impl Builtin {
                                 "transfer workstations require Linux".into(),
                             ));
                         }
-                        json!(messaging
+                        let id = messaging
                             .send(
                                 crate::messaging::Address {
                                     project,
                                     card,
                                     session,
-                                    channel: card
+                                    channel: card,
                                 },
                                 &ctx.owner,
                                 &recipients.iter().map(String::as_str).collect::<Vec<_>>(),
                                 &body,
                                 &upload,
+                                None,
                             )
-                            .map_err(ToolError::Workspace)?)
+                            .map_err(ToolError::Workspace)?;
+                        event(id, "sent", None);
+                        json!(id)
                     }
-                    MessagingTool::Read { id, limit } => {
-                        read_agent_messages(&identity, sandbox, project, &ctx.owner, id, limit)
-                            .map_err(ToolError::Workspace)?
-                    }
-                    MessagingTool::Unread { limit } => {
-                        read_agent_messages(&identity, sandbox, project, &ctx.owner, None, limit)
-                            .map_err(ToolError::Workspace)?
+                    MessagingTool::Read { id, limit } => read_agent_messages(
+                        &identity,
+                        sandbox,
+                        project,
+                        &ctx.owner,
+                        id,
+                        limit,
+                        |id, paths| event(id, "received", paths),
+                    )
+                    .map_err(ToolError::Workspace)?,
+                    MessagingTool::Unread { limit } => read_agent_messages(
+                        &identity,
+                        sandbox,
+                        project,
+                        &ctx.owner,
+                        None,
+                        limit,
+                        |id, paths| event(id, "received", paths),
+                    )
+                    .map_err(ToolError::Workspace)?,
+                    send @ (MessagingTool::Ask { .. }
+                    | MessagingTool::Post { .. }
+                    | MessagingTool::Process { .. }) => {
+                        let result = identity.call(send).map_err(ToolError::Workspace)?;
+                        if let Some(id) = result.as_i64() {
+                            event(id, "sent", None);
+                        }
+                        result
                     }
                     other => identity.call(other).map_err(ToolError::Workspace)?,
                 };
@@ -1481,6 +1541,7 @@ fn read_agent_messages(
     _agent: &str,
     id: Option<i64>,
     limit: u32,
+    mut record: impl FnMut(i64, Option<&Value>),
 ) -> Result<Value, String> {
     let mut out = Vec::new();
     for item in worker.read_messages(id, limit)? {
@@ -1496,6 +1557,7 @@ fn read_agent_messages(
             return Err("transfer workstations require Linux".into());
         }
         worker.mark_read(item.message.id)?;
+        record(item.message.id, value.get("delivered_paths"));
         out.push(value);
     }
     Ok(json!(out))
