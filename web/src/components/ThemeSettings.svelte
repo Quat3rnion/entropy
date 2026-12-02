@@ -123,7 +123,7 @@
       <details class="disclosure" data-theme-import>
         <summary>Import a theme</summary>
         <div class="dbody stack tight">
-          <div class="cluster"><input type="file" accept="application/json,.json" class="sr" bind:this={fileInput} onchange={pickFile} tabindex="-1" aria-hidden="true">
+          <div class="cluster"><input type="file" accept="application/json,.json" class="sr" bind:this={fileInput} onchange={pickFile} tabindex="-1" aria-hidden="true" aria-label="Theme JSON file">
             <button class="btn small" onclick={() => fileInput?.click()}>Choose a JSON file</button><span class="hint">or paste the JSON below.</span></div>
           <label class="field"><span>Theme JSON</span><textarea bind:value={importText} rows="5" spellcheck="false" class="mono" data-theme-import-text placeholder={'{"format": "entropy-theme", "name": "...", "mode": "dark", "tokens": {...}}'}></textarea></label>
           <div class="cluster"><button class="btn" onclick={() => runImport(importText)} disabled={!importText.trim()} data-theme-import-go>Import</button></div>
