@@ -7,6 +7,8 @@
   import StatusMark from './StatusMark.svelte';
   import ForgeBadges from './ForgeBadges.svelte';
   import ForgeWaitBadge from './ForgeWaitBadge.svelte';
+  import PublishBadge from './PublishBadge.svelte';
+  import {mergingPublication} from '../lib/publication.js';
   import ContextMeter from './ContextMeter.svelte';
   import {ui, selectCard, moveCard, cardContextOf} from '../lib/store.svelte.js';
   import {buildColumns, likelyMove, shortId, closesDependency} from '../lib/format.js';
@@ -65,7 +67,7 @@
                 {#if openDeps(card)}<span class="badge warn xs">{openDeps(card)} open dep{openDeps(card) === 1 ? '' : 's'}</span>{/if}
                 {#if owner(card) && owner(card) !== 'unclaimed'}<span class="faint xs">{owner(card)}</span>{/if}
                 {#if ui.moving[card.id]}<span class="faint xs">moving...</span>{/if}</span>
-            </button>{#if card.waiting_on_forge}<div class="forge-wait-link"><ForgeWaitBadge wait={card.waiting_on_forge} /></div>{/if}</li>
+            </button>{#if mergingPublication(card.publish) || card.waiting_on_forge}<div class="forge-wait-link">{#if mergingPublication(card.publish)}<PublishBadge publication={card.publish} />{:else}<ForgeWaitBadge wait={card.waiting_on_forge} />{/if}</div>{/if}</li>
           {:else}<li class="k-empty faint small">No cards</li>{/each}
         </ul>
       </section>
@@ -76,7 +78,7 @@
         <p class="k-map xs faint">no section maps to these statuses; not a drop target</p>
         <ul class="k-cards plain">
           {#each built.unmapped as card (card.id)}
-            <li><button class="k-card" data-card={card.id} data-status={card.status} onclick={() => selectCard(card.id)} aria-label="{card.title}, status {card.status}, unmapped"><span class="k-title">{card.title}</span><span class="k-meta"><StatusMark status={card.status} /></span></button>{#if card.waiting_on_forge}<div class="forge-wait-link"><ForgeWaitBadge wait={card.waiting_on_forge} /></div>{/if}</li>
+            <li><button class="k-card" data-card={card.id} data-status={card.status} onclick={() => selectCard(card.id)} aria-label="{card.title}, status {card.status}, unmapped"><span class="k-title">{card.title}</span><span class="k-meta"><StatusMark status={card.status} /></span></button>{#if mergingPublication(card.publish) || card.waiting_on_forge}<div class="forge-wait-link">{#if mergingPublication(card.publish)}<PublishBadge publication={card.publish} />{:else}<ForgeWaitBadge wait={card.waiting_on_forge} />{/if}</div>{/if}</li>
           {/each}
         </ul>
       </section>

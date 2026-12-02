@@ -724,7 +724,7 @@ pub fn run_card(
         &repo,
         &card.id,
         &deltas,
-        crate::policy::ProjectPolicy::DEFAULT_REVIEW_CHECK,
+        sandbox.settings.verification_command(),
         &sandbox,
         true,
     );
@@ -746,6 +746,8 @@ pub fn run_card(
         "regression": outcome_name(verification.as_ref().ok().map(|(v, _, _)| &v.candidate)),
         "base": outcome_name(verification.as_ref().ok().map(|(v, _, _)| &v.base)),
         "candidate_revision": verification.as_ref().ok().map(|(v, _, _)| v.candidate_revision.clone()).unwrap_or_default(),
+        "base_revision": verification.as_ref().ok().map(|(v, _, _)| &v.base_revision),
+        "command": sandbox.settings.verification_command(),
         "sandbox_notices": verification.as_ref().ok().map(|(v, _, _)| &v.sandbox_notices),
     });
 

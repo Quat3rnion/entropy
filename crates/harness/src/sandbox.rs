@@ -37,6 +37,9 @@ pub struct ProjectSettings {
     pub offline: bool,
     pub local_only: bool,
     pub sandbox: Policy,
+    /// Operator-defined local regression command. It runs in the verifier sandbox.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_command: Option<String>,
     #[serde(skip_serializing_if = "WorkstationSettings::is_default")]
     pub workstation: WorkstationSettings,
     #[serde(skip_serializing_if = "crate::messaging::TransferSettings::is_default")]
@@ -70,6 +73,12 @@ impl WorkstationSettings {
 }
 
 impl ProjectSettings {
+    pub(crate) fn verification_command(&self) -> &str {
+        self.verification_command
+            .as_deref()
+            .unwrap_or(crate::policy::ProjectPolicy::DEFAULT_REVIEW_CHECK)
+    }
+
     pub fn network_forbidden(&self) -> bool {
         self.offline || self.local_only
     }

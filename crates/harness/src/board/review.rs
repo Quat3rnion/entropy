@@ -1,6 +1,6 @@
 //! Attempt-scoped review snapshots, comments and decisions.
 
-use super::{board_io, Board, BoardError, Card, CardStatus};
+use super::{board_io, publication, Board, BoardError, Card, CardStatus};
 use crate::policy::Policy;
 use crate::verifier::CandidatePatch;
 use chrono::{DateTime, Utc};
@@ -76,7 +76,7 @@ fn encode(value: &impl Serialize) -> Result<String, BoardError> {
     serde_json::to_string(value).map_err(|err| BoardError::Corrupt(err.to_string()))
 }
 
-fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, BoardError> {
+pub(super) fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, BoardError> {
     serde_json::from_str(value).map_err(|err| BoardError::Corrupt(err.to_string()))
 }
 
@@ -239,18 +239,7 @@ fn require_review(
 }
 
 fn pending_publish(db: &Connection, card: &str) -> Result<Option<Value>, BoardError> {
-    let row: Option<String> = db
-        .query_row(
-            "SELECT detail FROM events WHERE card_id = ?1 AND kind = 'review.publish_requested'
-             AND json_extract(detail, '$.attempt_id') =
-                 (SELECT id FROM attempts WHERE card_id = ?1 ORDER BY rowid DESC LIMIT 1)
-             ORDER BY seq DESC LIMIT 1",
-            [card],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(board_io)?;
-    row.as_deref().map(decode).transpose()
+    publication::current_request(db, card)
 }
 
 pub(super) fn require_not_pending(db: &Connection, card: &str) -> Result<(), BoardError> {
@@ -517,6 +506,8 @@ impl Board {
         actor: Reviewer<'_>,
     ) -> Result<Card, BoardError> {
         let note = check_text(note, false)?;
+        let project = self.project(&self.card(id)?.project_id)?;
+        let destination = crate::publish_worker::Destination::from_project(&project);
         let mut db = self.lock()?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -542,7 +533,15 @@ impl Board {
             }
         }
         Self::event(&tx, id, "review.approved", &detail.to_string())?;
-        route_approved(&tx, &mut card, policy, &detail, note, &snapshot.checks)?;
+        route_approved(
+            &tx,
+            &mut card,
+            policy,
+            &detail,
+            note,
+            &snapshot,
+            destination,
+        )?;
         tx.commit().map_err(board_io)?;
         Ok(card)
     }
@@ -556,16 +555,26 @@ fn route_approved(
     policy: Policy,
     detail: &Value,
     note: &str,
-    checks: &Value,
+    snapshot: &Snapshot,
+    destination: Option<crate::publish_worker::Destination>,
 ) -> Result<(), BoardError> {
     if policy == Policy::PatchOnly {
         let passed: Vec<_> = ["regression", "base"]
             .into_iter()
-            .filter(|name| checks[*name] == "passed")
+            .filter(|name| snapshot.checks[*name] == "passed")
             .collect();
         let metadata = json!({"checks_passed": passed, "review": detail});
         Board::complete_in(db, card, note, &metadata.to_string())
     } else {
+        let mut pending = crate::publish_worker::Publication::requested(
+            card,
+            &snapshot.attempt,
+            &snapshot.revision,
+            &snapshot.checks,
+            policy,
+            destination,
+        );
+        publication::enqueue(db, card, &mut pending)?;
         Board::event(
             db,
             &card.id,

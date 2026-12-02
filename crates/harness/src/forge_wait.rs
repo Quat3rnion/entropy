@@ -19,13 +19,13 @@ pub const STREAM_CHARS: usize = 64_000;
 const MAX_TAIL: usize = 4096;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct Pull {
-    pr: u64,
-    url: String,
-    host: String,
-    path: String,
-    branch: String,
-    kind: ForgeKind,
+pub(crate) struct Pull {
+    pub pr: u64,
+    pub url: String,
+    pub host: String,
+    pub path: String,
+    pub branch: String,
+    pub kind: ForgeKind,
 }
 
 fn safe_part(part: &str) -> bool {
@@ -37,8 +37,7 @@ fn safe_part(part: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-fn pull(board: &Board, project: &str, input: &Value) -> Result<Pull, String> {
-    let project = board.project(project).map_err(|error| error.to_string())?;
+pub(crate) fn project_remote(project: &crate::board::Project) -> Result<(String, String), String> {
     let origin = if let Some(url) = &project.git_url {
         crate::gitlab::parse_gitlab_url(url)
             .ok()
@@ -54,6 +53,12 @@ fn pull(board: &Board, project: &str, input: &Value) -> Result<Pull, String> {
     if !host.split('.').all(safe_part) || !path.split('/').all(safe_part) {
         return Err("invalid forge remote".into());
     }
+    Ok((host, path))
+}
+
+fn pull(board: &Board, project: &str, input: &Value) -> Result<Pull, String> {
+    let project = board.project(project).map_err(|error| error.to_string())?;
+    let (host, path) = project_remote(&project)?;
     let (kind, marker) = if host == "github.com" {
         (ForgeKind::GitHub, "pull")
     } else {
@@ -217,9 +222,30 @@ pub struct Parked {
     #[serde(default)]
     needed_approval: bool,
     latest: Option<ChangeStatus>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    publication: bool,
 }
 
 impl Parked {
+    pub(crate) fn publication(
+        pull: Pull,
+        deadline: DateTime<Utc>,
+        latest: Option<ChangeStatus>,
+    ) -> Self {
+        Self {
+            pull,
+            condition: Condition::Checks,
+            fail_fast: true,
+            deadline,
+            next_poll: Utc::now(),
+            interval_seconds: 5,
+            agent: String::new(),
+            needed_approval: false,
+            latest,
+            publication: true,
+        }
+    }
+
     pub fn summary(&self) -> Value {
         json!({
             "pr": self.pull.pr, "url": self.pull.url, "for": self.condition,
@@ -297,7 +323,7 @@ fn progress(pull: &Pull, status: &ChangeStatus) -> Value {
     })
 }
 
-fn log_tail(log: &str) -> String {
+pub(crate) fn log_tail(log: &str) -> String {
     let log = crate::traces::TraceStore::redact(log);
     let mut start = log.len().saturating_sub(MAX_TAIL);
     while !log.is_char_boundary(start) {
@@ -437,6 +463,7 @@ pub(crate) fn call(
                     agent: run.agent.to_owned(),
                     needed_approval: !initial.ask.is_empty(),
                     latest,
+                    publication: false,
                 };
                 return Err(ToolError::ForgePending(Box::new(parked)));
             }
@@ -502,7 +529,7 @@ impl Controller {
         {
             let mut parked: Parked =
                 serde_json::from_str(&raw).map_err(|error| error.to_string())?;
-            if now < parked.next_poll && now < parked.deadline {
+            if parked.publication || (now < parked.next_poll && now < parked.deadline) {
                 continue;
             }
             let card = self

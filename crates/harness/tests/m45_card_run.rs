@@ -85,13 +85,12 @@ fn run_card_reserves_runs_verifies_and_lands_on_review() {
     assert_eq!(outcome.status, "review", "{outcome:?}");
     assert_eq!(outcome.card_state, harness::board::CardStatus::Review);
     assert!(outcome.steps >= 1);
-    assert!(
-        outcome.checks["candidate_revision"]
-            .as_str()
-            .unwrap_or("")
-            .starts_with("patch-"),
-        "verification recorded a candidate revision: {outcome:?}"
-    );
+    let candidate = outcome.checks["candidate_revision"].as_str().unwrap();
+    let verified = repo.git(&["show", &format!("{candidate}:src/lib.rs")]);
+    assert!(verified.status.success(), "{outcome:?}");
+    let source = String::from_utf8_lossy(&verified.stdout);
+    let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(compact.contains("fncalc()->i32{70}"), "{source}");
     assert_eq!(outcome.checks["regression"], "passed", "{outcome:?}");
 
     // The card landed on Review with the deltas recorded; the operator

@@ -115,6 +115,8 @@ pub struct Controller {
     pub registry: Arc<RegistryIndex>,
     pub forge: Arc<ForgeStore>,
     pub(crate) forge_reader: Option<Arc<dyn crate::forge::Forge>>,
+    pub(crate) publish_forge: Option<Arc<dyn crate::publish_worker::PublishForge>>,
+    pub(crate) publish_gate: std::sync::Mutex<()>,
     pub otlp: Option<OtlpExporter>,
     pub dir: PathBuf,
 }
@@ -211,6 +213,8 @@ impl Controller {
             )?),
             forge: Arc::new(ForgeStore::open(&dir.join("forge.db")).map_err(|e| e.to_string())?),
             forge_reader: None,
+            publish_forge: None,
+            publish_gate: std::sync::Mutex::new(()),
             otlp: std::env::var("ENTROPY_OTLP_ENDPOINT")
                 .ok()
                 .map(|endpoint| {
@@ -278,6 +282,10 @@ impl Controller {
     {
         let mut actions = Vec::new();
         for intent in self.journal.unresolved().map_err(|e| e.to_string())? {
+            if intent.tool.starts_with("publish.") {
+                // Only the publisher can observe its downstream effects.
+                continue;
+            }
             let (revision, log_exists) = observer(&intent);
             actions.push(
                 self.journal

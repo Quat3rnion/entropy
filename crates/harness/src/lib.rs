@@ -68,6 +68,7 @@ pub mod provider_config;
 pub mod provider_presets;
 pub mod provider_queue;
 pub mod publish;
+pub mod publish_worker;
 pub mod registry_index;
 pub mod sandbox;
 pub mod scheduler;

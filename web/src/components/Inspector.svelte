@@ -12,6 +12,8 @@
   import LinksTab from './LinksTab.svelte';
   import ForgeCardLinks from './ForgeCardLinks.svelte';
   import ForgeWaitBadge from './ForgeWaitBadge.svelte';
+  import CardPublication from './CardPublication.svelte';
+  import {publicationLabel} from '../lib/publication.js';
   import CardWorktree from './CardWorktree.svelte';
   import Markdown from './Markdown.svelte';
   import ContractPanel from './ContractPanel.svelte';
@@ -89,6 +91,7 @@
         {:else if ui.stalled === null && presence.state === 'orphan'}<p class="note warn" role="status" data-orphan-card><b>No worker reports on this card.</b> The controller reserved {#if presence.attempt}attempt <code>{shortId(presence.attempt.id)}</code> {relTime(presence.attempt.reserved_at, ui.now)}{:else}an attempt{/if}, but no open run exists, so nothing works on it. It still takes a capacity slot. {ui.stalledAbsent ? 'This controller has no stalled-card endpoint, so it cannot release the card; pause or cancel it to free the slot.' : 'The stalled-card list could not be read.'}</p>
         {:else if presence.state === 'unknown'}<p class="hint xs" data-orphan-card="unknown">The run list is not loaded, so it is unknown whether a worker reports on this card.</p>{/if}
         <ForgeWaitBadge wait={card.waiting_on_forge} reason={card.forge_block_reason} explain />
+        {#if card.publish && ui.tab !== 'publish'}<button class="btn small" onclick={() => (ui.tab = 'publish')}>{publicationLabel(card.publish)}</button>{/if}
         <CardInteractions {card} />
         {#if !NO_AUTORUN.has(card.status)}<CardAutoRun {card} />{/if}
       {:else}<h2 id="insp-title">{d ? 'Card unavailable' : 'Loading card...'}</h2>{/if}
@@ -177,6 +180,7 @@
           <LinksTab {card} />
           <ForgeCardLinks {card} />
         {:else if ui.tab === 'publish'}
+          {#key card.id}<CardPublication {card} />{/key}
           <dl class="kv">
             <dt>Policy</dt><dd><code>{ui.settings?.policy ?? 'Unavailable'}</code></dd>
             <dt>Enforced by</dt><dd>{ui.settings?.enforced_by ?? 'Unavailable'}</dd>
@@ -184,7 +188,6 @@
             <dd>{#if !checks}unavailable{:else if !checks.length}<code class="state not_run">not_run</code>{:else if failed}<code class="state failed">failed</code> ({failed} of {checks.length}){:else if checks.some(c => c.state !== 'passed')}<code class="state not_run">not_run</code> ({checks.filter(c => c.state !== 'passed').length} of {checks.length} not passed){:else}<code class="state passed">passed</code> ({checks.length} recorded){/if}</dd>
           </dl>
           <ContractPanel events={d.events} checks={d.checks} compact />
-          <p class="hint">Read-only. This tab cannot say that a card is ready to publish.<InfoNote topic="publishing" data-publish-note>The controller enforces the policy; it is read-only here. The API does not expose the publication target, the candidate revision or the required-check list, so this tab cannot say that a card is ready to publish. Effect records (idempotency keys) cannot be looked up here: the controller has no endpoint that lists them, and the keys are opaque hashes. They are not typed in by hand.</InfoNote></p>
         {:else if ui.tab === 'conversations'}
           {#key card.id}<ConversationsView project={card.project_id} card={card.id} />{/key}
         {:else if ui.tab === 'files'}

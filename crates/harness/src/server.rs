@@ -2082,6 +2082,33 @@ impl Api {
                     Err(err) => not_found(&err.to_string()),
                 }
             }
+            ("GET", ["api", "cards", card_id, "publish"]) => {
+                match self.controller.board.publication(card_id) {
+                    Ok(row) => ok(row.map_or(Value::Null, |row| row.summary())),
+                    Err(err) => not_found(&err.to_string()),
+                }
+            }
+            ("POST", ["api", "cards", card_id, "publish", action @ ("retry" | "abandon")]) => {
+                if serde_json::from_str::<Value>(body)
+                    .ok()
+                    .and_then(|v| v["confirm"].as_bool())
+                    != Some(true)
+                {
+                    return bad("Confirm the publication action first.");
+                }
+                let Ok(_guard) = self.controller.publish_gate.try_lock() else {
+                    return (409, json!({"error": "Publication is in progress. Try again after the current step."}).to_string());
+                };
+                match self
+                    .controller
+                    .board
+                    .publication_action(card_id, *action == "retry")
+                {
+                    Ok(row) => ok(row.summary()),
+                    Err(crate::board::BoardError::NotFound(err)) => not_found(&err),
+                    Err(err) => (409, json!({"error": err.to_string()}).to_string()),
+                }
+            }
             ("POST", ["api", "cards", card_id, "inspect"]) => {
                 match self.controller.board.inspect(card_id) {
                     Ok(card) => ok(json!(card)),
@@ -2179,6 +2206,7 @@ impl Api {
                     "instructions": instructions,
                     "offline": settings.offline,
                     "local_only": settings.local_only,
+                    "verification_command": settings.verification_command,
                     "sandbox": settings.sandbox,
                     "transfers": settings.transfers,
                     "formatters": formatters,
@@ -3341,11 +3369,14 @@ impl Api {
 
     fn card_with_forge_wait(&self, card: &crate::board::Card) -> Value {
         let mut view = json!(card);
+        if let Ok(Some(row)) = self.controller.board.publication(&card.id) {
+            view["publish"] = row.summary();
+        }
         if card.status == crate::board::CardStatus::Blocked {
             match self.controller.board.active_forge_block(&card.id) {
                 Ok(Some((kind, data))) if kind == "waiting_on_forge" => {
                     if let Ok(wait) = serde_json::from_str::<crate::forge_wait::Parked>(&data) {
-                        view["waiting_on_forge"] = wait.summary();
+                        view["waiting_on_forge"] = wait.tool_result();
                     }
                 }
                 Ok(Some((_, reason))) => view["forge_block_reason"] = json!(reason),
@@ -3361,6 +3392,13 @@ impl Api {
             self.controller.browser.set_controller_address(address);
         }
         let sweeper = Arc::clone(self);
+        let publisher = Arc::clone(&self.controller);
+        std::thread::spawn(move || loop {
+            if let Err(err) = publisher.sweep_publications(chrono::Utc::now()) {
+                eprintln!("publish sweep failed: {err}");
+            }
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        });
         std::thread::spawn(move || loop {
             let controller = &sweeper.controller;
             if let Err(err) = controller.run_due_schedules() {
@@ -3651,6 +3689,18 @@ fn apply_project_settings(
     }
     if let Some(value) = payload.remove("formatters") {
         *formatters = formatters.updated(value, partial).map_err(BoardError::Io)?;
+    }
+    if let Some(value) = payload.get("verification_command") {
+        if !value.is_null()
+            && !value.as_str().is_some_and(|command| {
+                !command.trim().is_empty() && command.len() <= 1024 && !command.contains('\0')
+            })
+        {
+            return Err(BoardError::Io(
+                "verification_command must be null or a nonempty command of at most 1024 bytes"
+                    .into(),
+            ));
+        }
     }
     let worker = if partial {
         let Value::Object(mut current) = json!(settings) else {
