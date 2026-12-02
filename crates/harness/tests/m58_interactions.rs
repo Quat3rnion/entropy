@@ -689,3 +689,23 @@ fn chromium_opens_reads_screenshots_and_closes() {
         .unwrap()
         .starts_with(b"\x89PNG\r\n\x1a\n"));
 }
+
+/// Screenshots are served by exact id only; no path can be named.
+#[test]
+fn screenshots_are_served_by_id_only() {
+    let dir = harness::controller::Controller::scratch("m58-shot");
+    let controller = std::sync::Arc::new(harness::controller::Controller::open(&dir, 1).unwrap());
+    let id = format!("shot-{}", uuid::Uuid::new_v4());
+    std::fs::create_dir_all(dir.join("screenshots")).unwrap();
+    std::fs::write(
+        dir.join("screenshots").join(format!("{id}.png")),
+        b"\x89PNG",
+    )
+    .unwrap();
+    std::fs::write(dir.join("secret.png"), b"nope").unwrap();
+    let api = harness::server::Api::new(controller);
+    assert_eq!(api.screenshot(&id).as_deref(), Some(&b"\x89PNG"[..]));
+    assert!(api.screenshot("../secret").is_none());
+    assert!(api.screenshot("shot-../../secret").is_none());
+    assert!(api.screenshot("shot-not-a-uuid").is_none());
+}

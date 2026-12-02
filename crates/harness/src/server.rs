@@ -2664,6 +2664,23 @@ impl Api {
         self.handle_inner(method, path, body)
     }
 
+    /// PNG bytes of a browser screenshot. Only ids of the shape the browser
+    /// writes (shot-<uuid>) are accepted, so no path can be named.
+    pub fn screenshot(&self, id: &str) -> Option<Vec<u8>> {
+        let uuid = id.strip_prefix("shot-")?;
+        uuid::Uuid::parse_str(uuid).ok()?;
+        if uuid.len() != 36 {
+            return None;
+        }
+        std::fs::read(
+            self.controller
+                .dir
+                .join("screenshots")
+                .join(format!("{id}.png")),
+        )
+        .ok()
+    }
+
     /// Sign-in is on when the environment forces it or an owner switched it
     /// on from the panel.
     fn auth_required(&self) -> bool {
@@ -3011,6 +3028,38 @@ impl Api {
                 let _ = writer.flush();
             }
             return;
+        }
+        // Browser screenshots are PNG files, served by id only after the
+        // same sign-in and role check as every other read.
+        if method == "GET" {
+            if let Some(id) = route.strip_prefix("/api/screenshots/") {
+                if let Err((status, text)) = self.authorize("GET", &route, token.as_deref()) {
+                    let _ = request.respond(json_response(status, text));
+                    return;
+                }
+                match self.screenshot(id) {
+                    Some(png) => {
+                        let response = Response::from_data(png)
+                            .with_header(
+                                Header::from_bytes(&b"Content-Type"[..], &b"image/png"[..])
+                                    .unwrap(),
+                            )
+                            .with_header(
+                                Header::from_bytes(
+                                    &b"Cache-Control"[..],
+                                    &b"private, max-age=3600"[..],
+                                )
+                                .unwrap(),
+                            );
+                        let _ = request.respond(response);
+                    }
+                    None => {
+                        let (status, text) = not_found(id);
+                        let _ = request.respond(json_response(status, text));
+                    }
+                }
+                return;
+            }
         }
         let (status, text) = self.handle_with_auth(&method, &path, &body, token.as_deref());
         let mut response = json_response(status, text.clone());
