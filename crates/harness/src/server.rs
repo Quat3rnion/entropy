@@ -2596,44 +2596,131 @@ impl Api {
         token: Option<&str>,
     ) -> (u16, String) {
         let route = path.split('?').next().unwrap_or(path);
-        if let Err(refusal) = self.authorize(route, token) {
+        if let Err(refusal) = self.authorize(method, route, token) {
             return refusal;
+        }
+        if let Some(answer) = self.handle_auth(method, route, body, token) {
+            return answer;
         }
         self.handle_inner(method, path, body)
     }
 
-    /// The session check every route shares, streamed or not.
-    fn authorize(&self, route: &str, token: Option<&str>) -> Result<(), (u16, String)> {
+    /// Sign-in is on when the environment forces it or an owner switched it
+    /// on from the panel.
+    fn auth_required(&self) -> bool {
+        self.require_auth || self.controller.auth.required().unwrap_or(true)
+    }
+
+    /// The session and role check every route shares, streamed or not.
+    fn authorize(
+        &self,
+        method: &str,
+        route: &str,
+        token: Option<&str>,
+    ) -> Result<(), (u16, String)> {
         let public = matches!(
             route,
-            "/api/health" | "/api/auth/login" | "/api/auth/session"
+            "/api/health"
+                | "/api/auth/login"
+                | "/api/auth/session"
+                | "/api/auth/state"
+                | "/api/auth/setup"
         );
-        // Changing credentials is an owner action, never a viewer action.
-        if self.require_auth && route == "/api/auth/password" {
-            let owner = match token {
-                Some(token) => self
-                    .controller
-                    .auth
-                    .require(token, crate::auth::Role::Owner),
-                None => Err("an owner session is required".to_string()),
-            };
-            if let Err(err) = owner {
-                return Err((401, json!({"error": err}).to_string()));
-            }
+        if public || !self.auth_required() {
+            return Ok(());
         }
-        if self.require_auth && !public {
-            let role = match token {
-                Some(token) => self
-                    .controller
-                    .auth
-                    .require(token, crate::auth::Role::Viewer),
-                None => Err("a session token is required".to_string()),
-            };
-            if let Err(err) = role {
-                return Err((401, json!({"error": err}).to_string()));
-            }
+        let principal = match token {
+            Some(token) => self
+                .controller
+                .auth
+                .session(token)
+                .map_err(|err| (500, json!({"error": err}).to_string()))?,
+            None => None,
+        };
+        let Some(principal) = principal else {
+            return Err((401, json!({"error": "sign in required"}).to_string()));
+        };
+        let needed = minimum_role(method, route);
+        if principal.role < needed {
+            return Err((
+                403,
+                json!({
+                    "error": format!("the {} role is required", needed.key()),
+                    "required": needed.key(),
+                    "role": principal.role.key(),
+                })
+                .to_string(),
+            ));
         }
         Ok(())
+    }
+
+    /// Auth routes that need the caller's session token.
+    fn handle_auth(
+        &self,
+        method: &str,
+        route: &str,
+        body: &str,
+        token: Option<&str>,
+    ) -> Option<(u16, String)> {
+        let auth = &self.controller.auth;
+        let me = token.and_then(|token| auth.session(token).ok().flatten());
+        let payload = || serde_json::from_str::<Value>(body).unwrap_or(json!({}));
+        let result = match (method, route) {
+            ("GET", "/api/auth/state") => ok(json!({
+                "required": self.auth_required(),
+                "env_forced": self.require_auth,
+                "has_users": auth.has_users().unwrap_or(false),
+                "principal": me,
+            })),
+            ("POST", "/api/auth/setup") => {
+                let payload = payload();
+                match auth.setup_owner(
+                    payload["name"].as_str().unwrap_or(""),
+                    payload["password"].as_str().unwrap_or(""),
+                ) {
+                    Ok(Some(session)) => ok(json!(session)),
+                    Ok(None) => (
+                        409,
+                        json!({"error": "setup is closed: a user already exists"}).to_string(),
+                    ),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", "/api/auth/logout") => {
+                if let Some(token) = token {
+                    let _ = auth.revoke(token);
+                }
+                ok(json!({"signed_out": true}))
+            }
+            ("PUT", "/api/auth/settings") => {
+                let required = payload()["required"].as_bool().unwrap_or(false);
+                if !required && self.require_auth {
+                    return Some((
+                        409,
+                        json!({"error": "ENTROPY_REQUIRE_AUTH forces sign-in on"}).to_string(),
+                    ));
+                }
+                match auth.set_required(required) {
+                    Ok(()) => ok(json!({"required": self.auth_required()})),
+                    Err(err) => (409, json!({"error": err}).to_string()),
+                }
+            }
+            ("GET", "/api/auth/users") => match auth.principals() {
+                Ok(users) => ok(json!(users)),
+                Err(err) => bad(&err),
+            },
+            ("DELETE", path) if path.starts_with("/api/auth/users/") => {
+                let name = percent_decode(&path["/api/auth/users/".len()..]);
+                match auth.remove_principal(&name) {
+                    Ok(true) => ok(json!({"removed": name})),
+                    Ok(false) => not_found(&name),
+                    Err(err) => (409, json!({"error": err}).to_string()),
+                }
+            }
+            _ => return None,
+        };
+        Some(result)
     }
 
     pub fn handle(&self, method: &str, path: &str, body: &str) -> (u16, String) {
@@ -2796,11 +2883,30 @@ impl Api {
                         None
                     }
                 })
+            })
+            .filter(|token| !token.is_empty())
+            .or_else(|| {
+                // Scripts and the CLI send the token as a bearer header.
+                request.headers().iter().find_map(|header| {
+                    if !header
+                        .field
+                        .as_str()
+                        .as_str()
+                        .eq_ignore_ascii_case("authorization")
+                    {
+                        return None;
+                    }
+                    header
+                        .value
+                        .as_str()
+                        .strip_prefix("Bearer ")
+                        .map(|token| token.trim().to_string())
+                })
             });
         let route = path.split('?').next().unwrap_or(&path).to_string();
         if method == "POST" && route == "/api/chat/stream" {
             // Authorize exactly like any other route before streaming.
-            if let Err((status, text)) = self.authorize(&route, token.as_deref()) {
+            if let Err((status, text)) = self.authorize("POST", &route, token.as_deref()) {
                 let _ = request.respond(json_response(status, text));
                 return;
             }
@@ -2841,7 +2947,57 @@ impl Api {
             return;
         }
         let (status, text) = self.handle_with_auth(&method, &path, &body, token.as_deref());
-        let _ = request.respond(json_response(status, text));
+        let mut response = json_response(status, text.clone());
+        // The panel keeps its session in an HttpOnly cookie; the token in the
+        // JSON body stays for CLI clients. SameSite=Strict blocks cross-site
+        // requests from carrying it.
+        if status == 200 && (route == "/api/auth/login" || route == "/api/auth/setup") {
+            if let Some(token) = parse_json(&text)["token"].as_str() {
+                let cookie = format!("entropy_session={token}; Path=/; HttpOnly; SameSite=Strict");
+                if let Ok(header) = Header::from_bytes(&b"Set-Cookie"[..], cookie.as_bytes()) {
+                    response = response.with_header(header);
+                }
+            }
+        }
+        if route == "/api/auth/logout" {
+            let cookie = "entropy_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0";
+            if let Ok(header) = Header::from_bytes(&b"Set-Cookie"[..], cookie.as_bytes()) {
+                response = response.with_header(header);
+            }
+        }
+        let _ = request.respond(response);
+    }
+}
+
+fn parse_json(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or(Value::Null)
+}
+
+/// Least role a request needs when sign-in is on. Reads are for viewers;
+/// work (cards, chat, runs, approvals, queue) for operators; configuration
+/// for admins; users and the sign-in switch for owners.
+fn minimum_role(method: &str, route: &str) -> crate::auth::Role {
+    use crate::auth::Role;
+    let segments: Vec<&str> = route.trim_matches('/').split('/').collect();
+    let area = segments.get(1).copied().unwrap_or("");
+    if area == "auth" {
+        return match segments.get(2).copied().unwrap_or("") {
+            "password" | "settings" | "users" => Role::Owner,
+            _ => Role::Viewer,
+        };
+    }
+    if method == "GET" || method == "HEAD" {
+        return Role::Viewer;
+    }
+    // Deciding an approval is operating work, not configuration.
+    if area == "permissions" && segments.get(2) == Some(&"approvals") {
+        return Role::Operator;
+    }
+    match area {
+        "providers" | "permissions" | "plugins" | "mcp" | "extensions" | "registry" | "skills"
+        | "schedules" | "model-routes" | "concurrency" | "lsp" | "agents" | "otlp"
+        | "maintenance" | "settings" | "sections" => Role::Admin,
+        _ => Role::Operator,
     }
 }
 

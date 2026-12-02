@@ -21,7 +21,7 @@ pub enum Role {
 }
 
 impl Role {
-    fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Self::Viewer => "viewer",
             Self::Operator => "operator",
@@ -79,6 +79,10 @@ impl AuthStore {
                  token_hash BLOB PRIMARY KEY NOT NULL,
                  principal_id TEXT NOT NULL REFERENCES auth_principals (id),
                  created_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS auth_settings (
+                 key TEXT PRIMARY KEY NOT NULL,
+                 value TEXT NOT NULL
              );",
         )
         .map_err(storage_error)?;
@@ -188,6 +192,111 @@ impl AuthStore {
             )
             .map_err(storage_error)?;
         Ok(())
+    }
+
+    /// Whether the operator switched sign-in on from the panel.
+    pub fn required(&self) -> Result<bool, String> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT value FROM auth_settings WHERE key = 'required'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(storage_error)?
+            .as_deref()
+            == Some("1"))
+    }
+
+    /// Switch sign-in on or off. Turning it on needs at least one owner, so
+    /// the switch can never lock everyone out.
+    pub fn set_required(&self, required: bool) -> Result<(), String> {
+        if required && !self.has_owner()? {
+            return Err("Create an owner before turning sign-in on.".into());
+        }
+        self.conn()
+            .execute(
+                "INSERT INTO auth_settings (key, value) VALUES ('required', ?1)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                [if required { "1" } else { "0" }],
+            )
+            .map_err(storage_error)?;
+        Ok(())
+    }
+
+    pub fn has_users(&self) -> Result<bool, String> {
+        self.conn()
+            .query_row("SELECT COUNT(*) FROM auth_principals", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map(|count| count > 0)
+            .map_err(storage_error)
+    }
+
+    pub fn has_owner(&self) -> Result<bool, String> {
+        self.conn()
+            .query_row(
+                "SELECT COUNT(*) FROM auth_principals WHERE role = 'owner'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .map_err(storage_error)
+    }
+
+    /// Every principal (id, name, role), by name. Never password data.
+    pub fn principals(&self) -> Result<Vec<Principal>, String> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare("SELECT id, name, role FROM auth_principals ORDER BY name")
+            .map_err(storage_error)?;
+        let rows = stmt.query_map([], read_principal).map_err(storage_error)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(storage_error)
+    }
+
+    /// Remove a principal and its sessions. The last owner cannot be removed.
+    pub fn remove_principal(&self, name: &str) -> Result<bool, String> {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction().map_err(storage_error)?;
+        let target: Option<(String, String)> = tx
+            .query_row(
+                "SELECT id, role FROM auth_principals WHERE name = ?1",
+                [name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        let Some((id, role)) = target else {
+            return Ok(false);
+        };
+        if role == "owner" {
+            let owners: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM auth_principals WHERE role = 'owner'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)?;
+            if owners <= 1 {
+                return Err("The last owner cannot be removed.".into());
+            }
+        }
+        tx.execute("DELETE FROM auth_sessions WHERE principal_id = ?1", [&id])
+            .map_err(storage_error)?;
+        tx.execute("DELETE FROM auth_principals WHERE id = ?1", [&id])
+            .map_err(storage_error)?;
+        tx.commit().map_err(storage_error)?;
+        Ok(true)
+    }
+
+    /// Create the first owner and sign it in. Refused once any user exists.
+    pub fn setup_owner(&self, name: &str, password: &str) -> Result<Option<Session>, String> {
+        if self.has_users()? {
+            return Ok(None);
+        }
+        self.set_password(name, Role::Owner, password)?;
+        self.authenticate(name, password)
     }
 
     pub fn require(&self, token: &str, minimum: Role) -> Result<Principal, String> {

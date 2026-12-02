@@ -84,7 +84,10 @@ fn credential_changes_require_an_owner_session() {
     assert_eq!(status, 401);
     let (status, _) =
         api.handle_with_auth("POST", "/api/auth/password", &body, Some(&viewer.token));
-    assert_eq!(status, 401, "viewer must not change credentials");
+    assert_eq!(
+        status, 403,
+        "a signed-in viewer is refused, not asked to sign in"
+    );
     let (status, _) = api.handle_with_auth("POST", "/api/auth/password", &body, Some(&owner.token));
     assert_eq!(status, 200);
     std::env::remove_var("ENTROPY_REQUIRE_AUTH");
