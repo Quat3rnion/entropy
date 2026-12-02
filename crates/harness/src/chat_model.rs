@@ -153,9 +153,14 @@ impl ChatEvent {
                 }),
             ),
             Self::ToolResult { id, name, output } => {
-                let output_bytes = output.len();
-                let shown: String = output.chars().take(4000).collect();
-                let truncated = shown.len() < output_bytes;
+                let mut chars = output.chars();
+                let limit = match name.as_str() {
+                    "web_fetch" => crate::web_fetch::STREAM_CHARS,
+                    "mcp" => crate::tools::MCP_STREAM_CHARS,
+                    _ => 4000,
+                };
+                let shown: String = chars.by_ref().take(limit).collect();
+                let truncated = chars.next().is_some();
                 (
                     "tool_result",
                     json!({"id":id,"name":name,"output":shown,"truncated":truncated}),

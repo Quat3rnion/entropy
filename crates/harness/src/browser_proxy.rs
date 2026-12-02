@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use url::{Host, Url};
 
-fn parse_web_url(input: &str) -> Result<Url, String> {
+pub(crate) fn parse_web_url(input: &str) -> Result<Url, String> {
     let url = Url::parse(input).map_err(|_| "browser allows only http and https URLs")?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host().is_none()

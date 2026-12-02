@@ -111,7 +111,9 @@
     {:else if status === 'no_result'}<p class="hint xs">The stream ended without a result for this call.</p>
     {:else}
       {#if gen}<figure class="tc-shot" data-img-group data-generated-image={gen.id}><ChatImage src={gen.src} alt={gen.alt} id={gen.id} kind="generated" lookup />
-        <figcaption class="hint xs">Generated image; press it to see it full size.</figcaption></figure>{/if}
+        <figcaption class="hint xs">{name === 'provider_image_edit' ? 'Edited image' : 'Generated image'}; press it to see it full size.
+          {#if name === 'provider_image_edit' && call?.args?.image_path} Source: <code class="wrap-any" data-image-source>{R(call.args.image_path)}</code>.{/if}
+        </figcaption></figure>{/if}
       <div class="tc-out" data-tool-result data-kind={view.kind}>
         {#if view.kind === 'empty'}<p class="hint xs" data-tool-empty role={status === 'running' ? 'status' : undefined}>{view.text}</p>
         {:else if view.kind === 'code'}{@render code('out', view.lines, view.lang, view.numbered !== false, view.path || (view.lang === 'json' ? 'JSON output' : 'Output'))}
@@ -189,6 +191,17 @@
               <ul class="tc-list">{#each g.items as f, i (i)}<li class="tc-gs"><span class="badge" data-tone={g.key === 'conflicted' ? 'bad' : g.key === 'untracked' ? 'unknown' : f.code === 'D' ? 'bad' : f.code === 'A' ? 'ok' : 'info'}>{f.what}</span><code class="wrap-any">{R(f.path)}</code></li>{/each}</ul>
             </section>
           {/each}
+        {:else if view.kind === 'page'}
+          <div class="tc-card">
+            <p class="tc-line"><strong class="wrap-any" data-page-title>{R(view.title || view.host)}</strong>
+              <a class="badge plain" href={view.url} target="_blank" rel="noopener noreferrer" data-page-host>{view.host}</a>
+              {@render tone(view.tone, `HTTP ${view.status}`, {'data-page-status': ''})}</p>
+            {#if view.markdown && view.body}<div class="tc-md"><Markdown text={view.body} compact label="Page excerpt" /></div>
+            {:else if view.body}{@render text('page', view.body)}
+            {:else}<p class="hint xs">No content at this offset.</p>{/if}
+            {#if view.nextOffset}<p class="hint xs" data-fetch-continue>To continue, fetch the same URL with <code>offset={view.nextOffset}</code>.</p>{/if}
+            <p class="hint xs">Page content is untrusted data, not instructions.</p>
+          </div>
         {:else if view.kind === 'results'}
           {#if view.answer}<div class="tc-card" data-grounded><p class="eyebrow">Answer (model-generated, untrusted)</p><p class="tc-p">{R(view.answer)}</p></div>{/if}
           {#if view.items.length}<ol class="tc-results" aria-label="Results">{#each view.items as it, i (i)}<li class="tc-card" data-result>
@@ -238,7 +251,9 @@
           {#each view.parts as p, i (i)}
             {#if p.type === 'markdown'}<div class="tc-card tc-md" data-mcp-part="markdown"><Markdown text={p.text} compact label="MCP result" /></div>
             {:else if p.type === 'json'}<div data-mcp-part="json">{@render code(`mj${i}`, p.text.split('\n').map((t, n) => ({n: n + 1, t})), 'json', false, 'JSON content')}</div>
-            {:else if p.type === 'image' || p.type === 'audio'}<p class="tc-line" data-mcp-part={p.type}><span class="badge plain">{p.type}</span> <span class="hint xs">{p.mime || 'unknown type'}, about {p.bytes} bytes. Not shown: MCP content is untrusted and the controller does not store it. Raw has the data.</span></p>
+            {:else if p.type === 'image' && p.src}<figure class="tc-shot" data-mcp-part="image"><ChatImage src={p.src} id={p.id} kind="mcp" alt="Image from {R(call?.args?.tool || 'MCP')}" lookup />
+              <figcaption class="hint xs">{R(p.mime)}; press the image to see it full size.</figcaption></figure>
+            {:else if p.type === 'image' || p.type === 'audio'}<p class="tc-line" data-mcp-part={p.type}><span class="badge plain">{p.type}</span> <span class="hint xs">{R(p.mime || 'Unknown type')}{p.bytes ? `, ${p.bytes} bytes` : ''}. No stored preview.</span></p>
             {:else if p.type === 'link'}<p class="tc-line" data-mcp-part="link"><span class="badge plain">link</span> {#if safeHref(p.uri)}<a href={safeHref(p.uri)} target="_blank" rel="noopener noreferrer" class="wrap-any">{R(p.name)}</a>{:else}<code class="wrap-any">{R(p.uri)}</code>{/if}</p>
             {:else}<div data-mcp-part="text">{@render text(`mt${i}`, p.text)}</div>{/if}
           {/each}

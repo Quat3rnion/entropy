@@ -472,7 +472,10 @@ fn refresh_instructions(
 /// Persist one tool call with its result as a structured transcript entry:
 /// role "tool", text JSON {name, arguments, output}. Readers format it;
 /// the raw JSON stays available.
-fn display_tool_arguments(name: &str, arguments: &serde_json::Value) -> serde_json::Value {
+pub(crate) fn display_tool_arguments(
+    name: &str,
+    arguments: &serde_json::Value,
+) -> serde_json::Value {
     let mut arguments = arguments.clone();
     #[cfg(target_os = "linux")]
     if name == "managed_shell" {
@@ -507,6 +510,44 @@ fn record_tool(
         let arguments = display_tool_arguments(name, arguments);
         let entry = serde_json::json!({"name": name, "arguments": arguments, "output": output});
         let _ = sessions.append(id, "tool", &entry.to_string());
+    }
+}
+
+fn collect_tool_images(
+    feedback: &mut Vec<Option<(String, ImageInput)>>,
+    ctx: &ToolContext<'_>,
+    tool: &str,
+    output: &str,
+) {
+    for image in ctx.tool_images(tool, output) {
+        if feedback.len() >= 2 {
+            let index = feedback.len() - 2;
+            feedback[index] = None;
+        }
+        feedback.push(Some((tool.to_owned(), image)));
+    }
+}
+
+fn append_tool_images(
+    messages: &mut Vec<ModelMessage>,
+    positions: &mut VecDeque<usize>,
+    feedback: Vec<Option<(String, ImageInput)>>,
+) {
+    // Protocols require all results for a multi-tool call before user content.
+    for item in feedback {
+        let Some((name, image)) = item else {
+            messages.push(ModelMessage::User("[earlier image omitted]".into()));
+            continue;
+        };
+        if positions.len() == 2 {
+            let index = positions.pop_front().unwrap();
+            messages[index] = ModelMessage::User("[earlier image omitted]".into());
+        }
+        positions.push_back(messages.len());
+        messages.push(ModelMessage::UserImages {
+            text: format!("[image from {name}]"),
+            images: vec![image],
+        });
     }
 }
 
@@ -1187,6 +1228,7 @@ impl AgentLoop {
                                             | "secret_request"
                                             | "notify"
                                             | "browser"
+                                            | "web_fetch"
                                             | "agent_message"
                                             | "provider_image_generate"
                                             | "provider_image_edit"
@@ -1244,6 +1286,7 @@ impl AgentLoop {
                                                         registry.call_in_run(
                                                             &call.name, &call.arguments, ctx, egress, child_tool_run,
                                                             track_paths.then_some(&mut paths),
+                                                            None,
                                                         )
                                                     }
                                                 } else { registry
@@ -1254,6 +1297,7 @@ impl AgentLoop {
                                                         egress,
                                                         None,
                                                         track_paths.then_some(&mut paths),
+                                                        None,
                                                     ) }
                                                     .map_err(|e| e.to_string());
                                                 (result, paths)
@@ -1328,6 +1372,14 @@ impl AgentLoop {
                                         id: call.id.clone(),
                                         output: step.result.output.clone(),
                                     });
+                                    if adapter.accepts_images() {
+                                        collect_tool_images(
+                                            &mut feedback,
+                                            ctx,
+                                            &call.name,
+                                            &step.result.output,
+                                        );
+                                    }
                                     emit_trace(
                                         options.traces,
                                         &trace_id,
@@ -1344,6 +1396,11 @@ impl AgentLoop {
                                     );
                                     steps.push(step);
                                 }
+                                append_tool_images(
+                                    &mut messages,
+                                    &mut tool_image_positions,
+                                    feedback,
+                                );
                                 continue;
                             }
                             for call in calls {
@@ -1546,6 +1603,13 @@ impl AgentLoop {
                                         if call.name == "task" {
                                             return task(&call);
                                         }
+                                        let redirect_policy = |initial: &str, target: &str| {
+                                            call_policy.as_ref().map_or(Ok(()), |policy| {
+                                                policy.check_fetch_redirect(
+                                                    initial, target, ancestors,
+                                                )
+                                            })
+                                        };
                                         self.tools.call_in_run(
                                             &call.name,
                                             &call.arguments,
@@ -1553,6 +1617,7 @@ impl AgentLoop {
                                             &egress,
                                             tool_run.as_ref(),
                                             instructions.is_some().then_some(&mut paths),
+                                            Some(&redirect_policy),
                                         )
                                     };
                                     let outcome = if let Some(scope) =
@@ -1640,14 +1705,12 @@ impl AgentLoop {
                                     output: result.output.clone(),
                                 });
                                 if adapter.accepts_images() {
-                                    if let Some(image) = ctx.tool_image(&call.name, &result.output)
-                                    {
-                                        if feedback.len() >= 2 {
-                                            let index = feedback.len() - 2;
-                                            feedback[index] = None;
-                                        }
-                                        feedback.push(Some((call.name.clone(), image)));
-                                    }
+                                    collect_tool_images(
+                                        &mut feedback,
+                                        ctx,
+                                        &call.name,
+                                        &result.output,
+                                    );
                                 }
                                 emit_trace(
                                     options.traces,
@@ -1673,25 +1736,7 @@ impl AgentLoop {
                             if direct {
                                 return Ok(steps);
                             }
-                            // Protocols require all results for a multi-tool
-                            // call before the next user content.
-                            for item in feedback {
-                                let Some((name, image)) = item else {
-                                    messages
-                                        .push(ModelMessage::User("[earlier image omitted]".into()));
-                                    continue;
-                                };
-                                if tool_image_positions.len() == 2 {
-                                    let index = tool_image_positions.pop_front().unwrap();
-                                    messages[index] =
-                                        ModelMessage::User("[earlier image omitted]".into());
-                                }
-                                tool_image_positions.push_back(messages.len());
-                                messages.push(ModelMessage::UserImages {
-                                    text: format!("[image from {name}]"),
-                                    images: vec![image],
-                                });
-                            }
+                            append_tool_images(&mut messages, &mut tool_image_positions, feedback);
                         }
                     }
                 }

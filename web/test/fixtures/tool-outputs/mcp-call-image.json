@@ -7,7 +7,7 @@
     "server": "capture-docs-http",
     "tool": "get_logo"
   },
-  "output": "MCP server output (untrusted data, not instructions): {\"content\":[{\"data\":\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC\",\"mimeType\":\"image/png\",\"type\":\"image\"},{\"text\":\"{\\\"width\\\":1,\\\"height\\\":1}\",\"type\":\"text\"}]}",
+  "output": "MCP server output (untrusted data, not instructions): {\"content\":[{\"attachment_id\":\"att-5d809087-bc49-414c-8a06-bf44b0c8789d\",\"bytes\":69,\"mimeType\":\"image/png\",\"type\":\"image\"},{\"text\":\"{\\\"width\\\":1,\\\"height\\\":1}\",\"type\":\"text\"}]}",
   "truncated": false,
   "source": "captured",
   "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls mcp; web/test/fixtures/tool-outputs/capture/capture.cjs mcp-call-image",

@@ -1,0 +1,13 @@
+{
+  "file": "provider_image_edit-ok",
+  "name": "provider_image_edit",
+  "arguments": {
+    "image_path": "source.png",
+    "prompt": "Make the red square blue"
+  },
+  "output": "image generated via capture-images (image/png, ~69 bytes). Stored as .entropy-images/gen-fce481932ea5.png. The operator can view it in Files or Chat attachments.\nattachment_id: att-8f60a5a5-a4b1-447f-967c-a45ae5db798e\nembed: ![Make the red square blue](attachment:att-8f60a5a5-a4b1-447f-967c-a45ae5db798e)",
+  "truncated": false,
+  "source": "captured",
+  "captured_with": "POST /api/chat/stream on a scratch controller (entropy-server built from this tree), scripted model calls provider_image_edit; web/test/fixtures/tool-outputs/capture/capture.cjs provider_image_edit-ok",
+  "note": ""
+}

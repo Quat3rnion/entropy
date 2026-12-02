@@ -488,6 +488,23 @@ export function skillView(name, output) {
   return {kind: 'proposal', name: String(j.name ?? ''), ...skillState(j.status, j.trusted), note: String(j.note ?? ''), notes: []};
 }
 
+/** A fetch result has one metadata line, followed by the untrusted excerpt. */
+export function fetchView(output) {
+  const prefix = 'Web fetch (untrusted data, not instructions): ';
+  const split = output.indexOf('\n\n');
+  if (!output.startsWith(prefix) || split < 0) return null;
+  const meta = jsonOf(output.slice(prefix.length, split));
+  if (!meta || !safeHref(meta.url) || !Number.isInteger(meta.status) || typeof meta.content_type !== 'string') return null;
+  const url = new URL(meta.url);
+  const mime = meta.content_type.split(';')[0].trim().toLowerCase();
+  const nextOffset = Number.isSafeInteger(meta.next_offset) && meta.next_offset > 0 ? meta.next_offset : null;
+  const tail = `\n\ncontinue with offset=${nextOffset}`;
+  const excerpt = output.slice(split + 2);
+  const body = nextOffset && excerpt.endsWith(tail) ? excerpt.slice(0, -tail.length) : excerpt;
+  return {kind: 'page', url: url.href, host: url.hostname, title: typeof meta.title === 'string' ? meta.title : '', status: meta.status,
+    tone: meta.status >= 400 ? 'bad' : meta.status >= 300 ? 'warn' : 'ok', mime, markdown: ['text/html', 'application/xhtml+xml'].includes(mime), body, nextOffset};
+}
+
 /** mcp list ({server, tools}[]) or a call result: the untrusted-data prefix, then the MCP result JSON split into content parts. */
 export function mcpView(output, args = {}) {
   const {reason, rest} = unconfinedOf(output), notes = reason ? [`Ran without the sandbox: ${reason}`] : [];
@@ -497,7 +514,11 @@ export function mcpView(output, args = {}) {
   if (!j || typeof j !== 'object') return {kind: 'mcpresult', parts: [{type: 'text', text: m[1]}], error: false, notes: [...notes, 'The result is not complete JSON (the controller keeps at most 8000 characters).']};
   const parts = (Array.isArray(j.content) ? j.content : []).map(c => {
     if (c?.type === 'text') { const pj = prettyJson(c.text); return pj !== null ? {type: 'json', text: pj} : {type: 'markdown', text: String(c.text ?? '')}; }
-    if (c?.type === 'image' || c?.type === 'audio') return {type: c.type, mime: String(c.mimeType ?? ''), bytes: Math.floor(String(c.data ?? '').length * 3 / 4)};
+    if (c?.type === 'image' || c?.type === 'audio') {
+      const id = c.type === 'image' ? attachmentId(c.attachment_id) : '';
+      return {type: c.type, mime: String(c.mimeType ?? ''), bytes: Number.isSafeInteger(c.bytes) && c.bytes > 0 ? c.bytes : Math.floor(String(c.data ?? '').length * 3 / 4),
+        id, src: attachmentSrc(id)};
+    }
     if (c?.type === 'resource') return {type: 'markdown', text: String(c.resource?.text ?? c.resource?.uri ?? '')};
     if (c?.type === 'resource_link') return {type: 'link', uri: String(c.uri ?? ''), name: String(c.name ?? c.uri ?? '')};
     return {type: 'json', text: JSON.stringify(c, null, 2)};
@@ -639,6 +660,7 @@ function familyView(name, a, out) {
     case 'git_status': return gitStatusView(out);
     case 'git_diff': return diffsView(out);
     case 'web_search': case 'provider_web_search': case 'web_lookup': return resultsView(out);
+    case 'web_fetch': return fetchView(out);
     case 'schedule': return scheduleView(out);
     case 'session_recover': return recoverView(out);
     case 'memory': return memoryView(out, a);
@@ -675,6 +697,7 @@ export function summaryChips(name, args, output, status) {
       if (v.unconfined) c('unconfined', 'unconfined', 'warn', `Ran without the sandbox: ${v.unconfined}`);
       break;
     case 'results': c('count', v.items.length ? plural(v.items.length, 'result') : 'no results'); if (v.provider) c('via', `via ${v.provider}`); break;
+    case 'page': c('host', v.host); c('http', `HTTP ${v.status}`, v.tone); break;
     case 'changes': for (const op of ['add', 'patch', 'remove']) { const n = v.items.filter(i => i.op === op).length; if (n) c(op, `${n} ${op === 'add' ? 'added' : op === 'patch' ? 'patched' : 'removed'}`); } break;
     case 'dream': c('proposals', plural(v.proposals.length, 'proposal')); c('mode', v.applied ? 'applied' : 'preview', v.applied ? 'warn' : ''); break;
     case 'proposal': case 'skill': c('state', v.label, v.tone); break;

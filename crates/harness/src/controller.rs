@@ -37,7 +37,7 @@ use crate::scheduler::{ScheduleStore, ScheduleTarget};
 use crate::secret_store::SecretStore;
 use crate::sections::SectionStore;
 use crate::sessions::SessionRegistry;
-use crate::tool_permissions::PermissionStore;
+use crate::tool_permissions::{ApprovalScope, CallAuthorization, CallPolicy, PermissionStore};
 use crate::tools::{ToolContext, ToolEgress, ToolRegistry};
 use crate::traces::TraceStore;
 use crate::types::{scratch_root, Revision};
@@ -2416,7 +2416,7 @@ impl Controller {
         provider_id: Option<&str>,
         route_key: Option<&str>,
         attachments: &[ChatAttachment],
-        sink: Option<&mut dyn FnMut(chat_model::ChatEvent)>,
+        mut sink: Option<&mut dyn FnMut(chat_model::ChatEvent)>,
         kind: UsageKind,
     ) -> Result<orchestrator::ChatResponse, String> {
         let parent = if let Some(id) = session_id {
@@ -2680,7 +2680,7 @@ impl Controller {
                                 attachments,
                                 &transcript,
                                 &answers,
-                                sink,
+                                sink.as_mut().map(|emit| &mut **emit as &mut dyn FnMut(_)),
                                 kind,
                                 &mut response.instructions,
                                 command,
@@ -2795,6 +2795,15 @@ impl Controller {
                         .create_card(project_id, title, body, *priority, &[]);
                 }
                 OrchestratorAction::RunTool { name, arguments } => {
+                    let agent = self.agents.global()?;
+                    if !self.permissions.saved(&agent.name)? {
+                        self.permissions.set(
+                            &agent.name,
+                            &crate::tool_permissions::PermissionSet::new(
+                                crate::tool_permissions::ToolPermission::Allow,
+                            ),
+                        )?;
+                    }
                     let project = self.board.project(project_id).ok();
                     let enrolled = project.and_then(|p| p.directory);
                     let root = enrolled
@@ -2806,7 +2815,7 @@ impl Controller {
                         root: workspace.root.clone(),
                         workspace: Arc::new(workspace),
                         card_id: session_id.unwrap_or("chat").to_string(),
-                        owner: "orchestrator".to_string(),
+                        owner: agent.name.clone(),
                         services: crate::tools::ToolServices {
                             memory: Some(self.memory.clone()),
                             plugins: Some(self.plugins.clone()),
@@ -2815,7 +2824,7 @@ impl Controller {
                             extensions: Some(self.extensions.clone()),
                             schedules: Some(self.schedules.clone()),
                             messaging: Some(self.messaging.clone()),
-                            agent: Some("orchestrator".to_string()),
+                            agent: Some(agent.name.clone()),
                             project: Some(project_id.to_string()),
                             state_dir: Some(self.dir.clone()),
                             attachment_scope: Some((
@@ -2835,23 +2844,130 @@ impl Controller {
                         policy: crate::tools::NetworkPolicy::Online,
                     };
                     let registry = ToolRegistry::builtins();
-                    let execute = || registry.call(name, arguments, &ctx, &egress);
-                    let outcome = if let Some(id) = session_id.filter(|_| {
-                        enrolled.is_some() && registry.may_write_workspace(name, arguments)
-                    }) {
-                        let scope = crate::checkpoints::RunScope {
-                            store: &self.checkpoints,
-                            session: Some(id),
-                            card: None,
-                            message_index: response.message_index,
-                        };
-                        scope
-                            .store
-                            .capture_tool(scope, &ctx.root, 0, name, execute)
-                            .unwrap_or_else(|err| Err(crate::tools::ToolError::Workspace(err)))
-                    } else {
-                        execute()
+                    let policy = CallPolicy {
+                        store: &self.permissions,
+                        scope: ApprovalScope {
+                            project: Some(project_id),
+                            session: session_id,
+                            caller: &ctx.card_id,
+                        },
+                        agent: &agent.name,
+                        ctx: &ctx,
                     };
+                    let call_id = uuid::Uuid::new_v4().to_string();
+                    let display = crate::agent::display_tool_arguments(name, arguments);
+                    if let Some(emit) = &mut sink {
+                        emit(chat_model::ChatEvent::ToolCall {
+                            id: call_id.clone(),
+                            name: name.clone(),
+                            arguments: display.clone(),
+                        });
+                    }
+                    let cancelled = || session_id.is_some_and(|id| self.sessions.is_stopped(id));
+                    let wait = self
+                        .interaction_wait
+                        .unwrap_or(std::time::Duration::from_secs(45));
+                    let authorization =
+                        if !agent.tool_allow.is_empty() && !agent.tool_allow.contains(name) {
+                            Err(format!(
+                                "tool {name} is not allowed for agent {}",
+                                agent.name
+                            ))
+                        } else {
+                            policy.authorize_inherited(
+                                name,
+                                arguments,
+                                wait,
+                                &[],
+                                cancelled,
+                                |request| {
+                                    if let Some(emit) = &mut sink {
+                                        emit(chat_model::ChatEvent::AwaitingApproval {
+                                            id: call_id.clone(),
+                                            name: name.clone(),
+                                            request_id: request.id.clone(),
+                                            arguments: display.clone(),
+                                            resources: request.resources.clone(),
+                                            remember_options: request.remember_options.clone(),
+                                        });
+                                    }
+                                },
+                            )
+                        };
+                    let run = crate::tools::ToolRun {
+                        interaction: crate::tools::InteractionContext {
+                            controller: self,
+                            card_id: None,
+                            session_id,
+                        },
+                        agent: &agent.name,
+                        wait,
+                        observer: None,
+                        cancellation: None,
+                        chat_session: None,
+                        chat_input: input,
+                        chat_attachments: &[],
+                        #[cfg(target_os = "linux")]
+                        workstation: None,
+                    };
+                    let redirect_policy = |initial: &str, target: &str| {
+                        policy.check_fetch_redirect(initial, target, &[])
+                    };
+                    let execute = || {
+                        registry.call_in_run(
+                            name,
+                            arguments,
+                            &ctx,
+                            &egress,
+                            matches!(name.as_str(), "web_fetch" | "web_lookup" | "browser")
+                                .then_some(&run),
+                            None,
+                            Some(&redirect_policy),
+                        )
+                    };
+                    let denied = |error| Err(crate::tools::ToolError::Workspace(error));
+                    let outcome = match authorization {
+                        Err(error) => denied(error),
+                        Ok(CallAuthorization::Pending(id)) => {
+                            denied(format!("tool {name} awaits operator approval ({id})"))
+                        }
+                        _ if cancelled() => denied("session stopped".into()),
+                        _ => {
+                            if let Some(id) = session_id.filter(|_| {
+                                enrolled.is_some() && registry.may_write_workspace(name, arguments)
+                            }) {
+                                let scope = crate::checkpoints::RunScope {
+                                    store: &self.checkpoints,
+                                    session: Some(id),
+                                    card: None,
+                                    message_index: response.message_index,
+                                };
+                                scope
+                                    .store
+                                    .capture_tool(scope, &ctx.root, 0, name, execute)
+                                    .unwrap_or_else(|err| {
+                                        Err(crate::tools::ToolError::Workspace(err))
+                                    })
+                            } else {
+                                execute()
+                            }
+                        }
+                    };
+                    let output = outcome
+                        .as_ref()
+                        .map(|result| result.output.clone())
+                        .unwrap_or_else(|err| format!("error: {err}"));
+                    if let Some(emit) = &mut sink {
+                        emit(chat_model::ChatEvent::ToolResult {
+                            id: call_id,
+                            name: name.clone(),
+                            output: output.clone(),
+                        });
+                    }
+                    if let Some(id) = session_id {
+                        let entry = json!({"name":name, "arguments":display, "output":output});
+                        let _ = self.sessions.append(id, "tool", &entry.to_string());
+                    }
                     match outcome {
                         Ok(result) => {
                             let excerpt: String = result.output.chars().take(1200).collect();
@@ -2865,7 +2981,11 @@ impl Controller {
                                 }
                             ));
                         }
-                        Err(err) => response.text.push_str(&format!("\n{name} failed: {err}")),
+                        Err(err) => {
+                            let error = format!("{name} failed: {err}");
+                            response.error = Some(error.clone());
+                            response.text.push_str(&format!("\n{error}"));
+                        }
                     }
                 }
                 OrchestratorAction::AskApproval { id } => {

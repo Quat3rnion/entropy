@@ -28,6 +28,7 @@ pub enum AttachmentKind {
     Upload,
     Generated,
     Screenshot,
+    Mcp,
 }
 
 impl AttachmentKind {
@@ -36,6 +37,7 @@ impl AttachmentKind {
             Self::Upload => "upload",
             Self::Generated => "generated",
             Self::Screenshot => "screenshot",
+            Self::Mcp => "mcp",
         }
     }
 }
@@ -238,6 +240,7 @@ impl AttachmentStore {
                 "upload" => AttachmentKind::Upload,
                 "generated" => AttachmentKind::Generated,
                 "screenshot" => AttachmentKind::Screenshot,
+                "mcp" => AttachmentKind::Mcp,
                 _ => return Err(rusqlite::Error::InvalidQuery),
             },
         })
