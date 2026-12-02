@@ -25,7 +25,7 @@ use crate::lifecycle::{Lifecycle, RunState, TerminalKind};
 use crate::lsp::LspSettings;
 use crate::memory_graph::{MemoryFilter, MemoryGraphStore};
 use crate::messaging::Messaging;
-use crate::model_routing::ModelRouteStore;
+use crate::model_routing::{ModelRouteStore, ModelTarget};
 use crate::notifications::{NotificationKind, NotificationStore};
 use crate::orchestrator::{self, OrchestratorAction};
 use crate::otlp::OtlpExporter;
@@ -468,6 +468,8 @@ impl Controller {
         message_index: Option<i64>,
         provider: &ProviderConfig,
         secret: Option<String>,
+        permit: crate::concurrency::OwnedPermit,
+        remaining: Vec<ModelTarget>,
         system: &str,
         input: &str,
         attachments: &[ChatAttachment],
@@ -532,11 +534,6 @@ impl Controller {
             scope: scope.to_string(),
             scope_id: scope_id.clone(),
         });
-        // Compact before the model's own limit when it is known.
-        let budget = adapter
-            .window()
-            .map(|window| (window as usize).saturating_mul(3) / 4)
-            .unwrap_or(96_000);
         let record = adapter.record();
         let project_settings = self
             .board
@@ -547,6 +544,15 @@ impl Controller {
             local_only: project_settings.local_only,
             offline: project_settings.offline,
         };
+        let adapter = adapter.with_failover(
+            permit,
+            crate::chat_tools::Failover {
+                providers: self.providers.clone(),
+                gate: self.gate.clone(),
+                local_only: policy.local_only || policy.offline,
+            },
+            remaining,
+        );
         let vision = provider.accepts_images(&provider.model);
         let mut earlier = Vec::new();
         if !answers.is_empty() {
@@ -676,7 +682,6 @@ impl Controller {
                     audit_goal: command.map(|_| input),
                     system_extra: Some(system),
                     observer: Some(&observer),
-                    context_budget: Some(budget),
                     tool_errors_to_model: true,
                     checkpoint,
                     interactions: Some(crate::tools::InteractionContext {
@@ -727,6 +732,13 @@ impl Controller {
                             });
                             let _ = self.sessions.append(id, "tool", &entry.to_string());
                         }
+                        chat_model::ChatEvent::ModelSwitched { from, to, reason } => {
+                            let _ = self.sessions.append(
+                                id,
+                                "system",
+                                &format!("model switched from {from} to {to}: {reason}"),
+                            );
+                        }
                         _ => {}
                     }
                 }
@@ -752,6 +764,7 @@ impl Controller {
             text: record.last_text,
             thinking: Some(record.thinking).filter(|text| !text.is_empty()),
             tools_used: steps.into_iter().filter_map(|step| step.tool).collect(),
+            model: record.model,
         })
     }
 
@@ -2077,6 +2090,16 @@ impl Controller {
         provider_id: Option<&str>,
         route_key: Option<&str>,
     ) -> Option<ProviderConfig> {
+        self.chat_targets(project_id, provider_id, route_key)
+            .map(|(provider, _)| provider)
+    }
+
+    fn chat_targets(
+        &self,
+        project_id: &str,
+        provider_id: Option<&str>,
+        route_key: Option<&str>,
+    ) -> Option<(ProviderConfig, Vec<ModelTarget>)> {
         let usable = |provider: &ProviderConfig| -> bool {
             provider.enabled
                 && matches!(
@@ -2085,7 +2108,13 @@ impl Controller {
                 )
         };
         if let Some(id) = provider_id {
-            return self.providers.get(id).ok().flatten().filter(&usable);
+            return self
+                .providers
+                .get(id)
+                .ok()
+                .flatten()
+                .filter(&usable)
+                .map(|provider| (provider, Vec::new()));
         }
         let mut keys: Vec<&str> = Vec::new();
         if let Some(key) = route_key {
@@ -2093,30 +2122,18 @@ impl Controller {
         }
         keys.push("orchestrator");
         keys.push(project_id);
-        self.routed_provider(&keys)
+        self.routed_targets(project_id, &keys)
     }
 
-    fn command_provider(&self, project_id: &str, binding: &str) -> Option<ProviderConfig> {
+    fn command_targets(
+        &self,
+        project_id: &str,
+        binding: &str,
+    ) -> Option<(ProviderConfig, Vec<ModelTarget>)> {
         let Some(key) = binding.strip_prefix("route:") else {
-            return self.chat_provider(project_id, Some(binding), None);
+            return self.chat_targets(project_id, Some(binding), None);
         };
-        let route = self.routes.get(key).ok().flatten()?;
-        if route
-            .project_id
-            .as_deref()
-            .is_some_and(|id| id != project_id)
-        {
-            return None;
-        }
-        std::iter::once(route.primary)
-            .chain(route.fallbacks)
-            .find_map(|target| {
-                self.chat_provider(project_id, Some(&target.provider_id), None)
-                    .map(|mut provider| {
-                        provider.model = target.model;
-                        provider
-                    })
-            })
+        self.targets_for_route(project_id, key)
     }
 
     /// Provider for an agent's card run: routes keyed by the card, then the
@@ -2126,13 +2143,17 @@ impl Controller {
         project_id: &str,
         card_id: &str,
         agent: &str,
-    ) -> Option<ProviderConfig> {
-        self.routed_provider(&[card_id, agent, project_id])
+    ) -> Option<(ProviderConfig, Vec<ModelTarget>)> {
+        self.routed_targets(project_id, &[card_id, agent, project_id])
     }
 
     /// First usable route target among `keys`, in order; otherwise the first
     /// enabled, authenticated provider with a default model.
-    fn routed_provider(&self, keys: &[&str]) -> Option<ProviderConfig> {
+    fn routed_targets(
+        &self,
+        project_id: &str,
+        keys: &[&str],
+    ) -> Option<(ProviderConfig, Vec<ModelTarget>)> {
         let usable = |provider: &ProviderConfig| -> bool {
             provider.enabled
                 && matches!(
@@ -2141,19 +2162,8 @@ impl Controller {
                 )
         };
         for key in keys.iter().copied().filter(|key| !key.is_empty()) {
-            let target = match self.routes.resolve(key, |target| {
-                self.providers
-                    .get(&target.provider_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|provider| usable(&provider))
-            }) {
-                Ok(target) => target,
-                Err(_) => continue,
-            };
-            if let Ok(Some(mut provider)) = self.providers.get(&target.provider_id) {
-                provider.model = target.model;
-                return Some(provider);
+            if let Some(targets) = self.targets_for_route(project_id, key) {
+                return Some(targets);
             }
         }
         // No route: the controller picks a provider itself, as the UI says.
@@ -2164,6 +2174,31 @@ impl Controller {
             .ok()?
             .into_iter()
             .find(|provider| usable(provider) && !provider.model.trim().is_empty())
+            .map(|provider| (provider, Vec::new()))
+    }
+
+    fn targets_for_route(
+        &self,
+        project_id: &str,
+        key: &str,
+    ) -> Option<(ProviderConfig, Vec<ModelTarget>)> {
+        let route = self.routes.get(key).ok().flatten()?;
+        if route
+            .project_id
+            .as_deref()
+            .is_some_and(|id| id != project_id)
+        {
+            return None;
+        }
+        let mut targets = std::iter::once(route.primary).chain(route.fallbacks);
+        let provider = targets.find_map(|target| {
+            self.chat_targets(project_id, Some(&target.provider_id), None)
+                .map(|(mut provider, _)| {
+                    provider.model = target.model;
+                    provider
+                })
+        })?;
+        Some((provider, targets.collect()))
     }
 
     /// Prepare and apply operator chat intents for a project. When a usable
@@ -2423,12 +2458,12 @@ impl Controller {
                 return Ok(response);
             }
             let binding = command.and_then(|(file, _)| file.model.as_deref());
-            let provider = match binding {
-                Some(binding) => self.command_provider(project_id, binding),
-                None => self.chat_provider(project_id, provider_id, route_key),
+            let targets = match binding {
+                Some(binding) => self.command_targets(project_id, binding),
+                None => self.chat_targets(project_id, provider_id, route_key),
             };
-            match provider {
-                Some(provider) => {
+            match targets {
+                Some((provider, remaining)) => {
                     // Only operator-approved skills the message names with $skill
                     // are loaded, bounded, and framed as guidance data.
                     let mut skill_context = String::new();
@@ -2454,13 +2489,12 @@ impl Controller {
                     );
                     match self.providers.resolve_secret(&provider.id) {
                         Ok(secret) => {
-                            let label = format!("{}:{}", provider.name, provider.model);
                             // Interactive chat fails fast when the provider is
                             // at its concurrency limit rather than blocking
                             // the operator's request.
                             let permit = self
                                 .gate
-                                .try_acquire(&provider.id)
+                                .try_acquire_owned(&provider.id)
                                 .map_err(|err| err.to_string());
                             let permit = match permit {
                                 Ok(permit) => permit,
@@ -2482,13 +2516,14 @@ impl Controller {
                                     return Ok(response);
                                 }
                             };
-                            let _ = &permit;
                             let outcome = self.chat_agent_turn(
                                 project_id,
                                 session_id,
                                 response.message_index,
                                 &provider,
                                 secret,
+                                permit,
+                                remaining,
                                 &system,
                                 input,
                                 attachments,
@@ -2506,14 +2541,14 @@ impl Controller {
                                     response.thinking = turn.thinking;
                                     response.context = turn.context;
                                     response.tool_calls.extend(turn.tools_used);
-                                    response.model = Some(label.clone());
+                                    response.model = Some(turn.model.clone());
                                     self.plugins.emit(
                                         "model_response",
                                         &crate::plugin_api::envelope(
                                             "model_response",
                                             serde_json::json!({
                                                 "project_id": project_id,
-                                                "model": label,
+                                                "model": turn.model,
                                                 "text": response.text
                                             }),
                                         ),
@@ -2812,4 +2847,5 @@ struct ChatTurn {
     text: String,
     thinking: Option<String>,
     tools_used: Vec<String>,
+    model: String,
 }

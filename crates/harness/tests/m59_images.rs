@@ -13,19 +13,11 @@ fn controller(label: &str) -> Arc<Controller> {
 }
 
 fn http_api(controller: Arc<Controller>) -> String {
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let listen = probe.local_addr().unwrap();
-    drop(probe);
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
     let api = Arc::new(Api::new(controller));
-    std::thread::spawn(move || api.serve(&listen.to_string()).unwrap());
-    let base = format!("http://{listen}");
-    for _ in 0..100 {
-        if reqwest::blocking::get(format!("{base}/api/health")).is_ok() {
-            return base;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    panic!("API did not start");
+    std::thread::spawn(move || api.serve_bound(server).unwrap());
+    base
 }
 
 #[test]

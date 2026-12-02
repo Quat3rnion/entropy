@@ -556,6 +556,7 @@ impl Builtin {
         run: Option<&ToolRun<'_>>,
         mut touched: Option<&mut std::collections::BTreeSet<PathBuf>>,
         sandbox: &Sandbox,
+        formatter: Option<&crate::formatters::Formatter<'_>>,
     ) -> Result<ToolResult, ToolError> {
         if matches!(
             self,
@@ -890,9 +891,20 @@ impl Builtin {
                         "provide old_string/new_string or after".to_string(),
                     ));
                 };
+                let (formatted, format_notice) = formatter
+                    .filter(|_| current != edited)
+                    .map(|formatter| formatter.format(path, &edited))
+                    .unwrap_or_default();
+                let edited = formatted.unwrap_or(edited);
                 let delta = ctx
                     .workspace
-                    .edit(&ctx.card_id, path, &ctx.owner, &edited)
+                    .edit_from(
+                        &ctx.card_id,
+                        path,
+                        &ctx.owner,
+                        &edited,
+                        Some(&crate::types::revision_of(current.as_bytes())),
+                    )
                     .map_err(|e: AttributionError| ToolError::Workspace(e.to_string()))?;
                 if let Some(paths) = touched {
                     paths.insert(ctx.root.join(path));
@@ -920,14 +932,17 @@ impl Builtin {
                 }
                 Ok(ToolResult {
                     output: format!(
-                        "recorded {} at revision {}\n{}",
+                        "recorded {} at revision {}\n{}{}",
                         delta.path,
                         delta.result_revision,
                         if diff.is_empty() {
                             "(no textual change)"
                         } else {
                             &diff
-                        }
+                        },
+                        format_notice
+                            .map(|notice| format!("\n{notice}"))
+                            .unwrap_or_default()
                     ),
                     log_handle: None,
                     revision: Some(delta.result_revision),
@@ -2358,9 +2373,9 @@ impl ToolRegistry {
         let builtin = self.known.get(name).copied().ok_or_else(|| {
             ToolError::Missing(format!("{name} (available: {})", self.names().join(", ")))
         })?;
-        let mut settings = match (&ctx.board, &ctx.services.project) {
-            (Some(board), Some(project)) => match board.project_settings(project) {
-                Ok(settings) => settings,
+        let (mut settings, fmt) = match (&ctx.board, &ctx.services.project) {
+            (Some(board), Some(project)) => match board.project_configuration(project) {
+                Ok((_, settings, fmt)) => (settings, Some((fmt, &board.formatter_notices))),
                 Err(crate::board::BoardError::NotFound(_))
                     if run.is_none() && ctx.services.state_dir.is_none() =>
                 {
@@ -2381,7 +2396,119 @@ impl ToolRegistry {
                 .map(|run| run.interaction.controller.dir.clone())
                 .or_else(|| ctx.services.state_dir.clone()),
         };
-        builtin.call(args, ctx, run, touched, &sandbox)
+        let attachment_session = ctx
+            .services
+            .attachment_scope
+            .as_ref()
+            .map(|(_, id)| id.as_str());
+        let formatter = fmt
+            .as_ref()
+            .map(|(settings, notices)| crate::formatters::Formatter {
+                settings,
+                sandbox: &sandbox,
+                root: &ctx.root,
+                notices,
+                session: run
+                    .and_then(|run| run.interaction.session_id)
+                    .or(attachment_session)
+                    .unwrap_or(&ctx.card_id),
+            });
+        let shell = builtin == Builtin::Shell;
+        let deltas_before =
+            (shell && formatter.is_some()).then(|| ctx.workspace.deltas_for(&ctx.card_id).len());
+        let snapshot = formatter
+            .as_ref()
+            .filter(|_| {
+                !shell
+                    && builtin != Builtin::Edit
+                    && builtin != Builtin::SkillManage
+                    && builtin.may_write_workspace(args)
+            })
+            .map(|formatter| formatter.snapshot());
+        let mut outcome = builtin.call(args, ctx, run, touched, &sandbox, formatter.as_ref());
+        if let Some(formatter) = formatter.as_ref() {
+            let mut notices = Vec::new();
+            let mut revision = None;
+            if let Some(before) = deltas_before {
+                for delta in ctx
+                    .workspace
+                    .deltas_for(&ctx.card_id)
+                    .into_iter()
+                    .skip(before)
+                {
+                    let path = &delta.path;
+                    let (formatted, notice) = formatter.format(path, &delta.after);
+                    if let Some(formatted) = formatted {
+                        match ctx.workspace.amend_format(&delta, &formatted) {
+                            Ok(result) => {
+                                notices.extend(notice);
+                                revision = Some(result);
+                                let _ = ctx.workspace.rebase(path, &ctx.owner);
+                            }
+                            Err(err) => notices.push(format!("formatter failed: {path}: {err}")),
+                        }
+                    } else {
+                        notices.extend(notice);
+                    }
+                }
+            }
+            if let Some(before) = snapshot {
+                let mut files: Vec<_> = formatter
+                    .snapshot()
+                    .into_iter()
+                    .filter(|(path, revision)| before.get(path) != Some(revision))
+                    .collect();
+                files.sort_unstable();
+                for (path, expected) in files {
+                    if ctx.workspace.is_protected(&path) {
+                        continue;
+                    }
+                    let Ok(file) = workspace_path(&ctx.root, &path) else {
+                        continue;
+                    };
+                    let Ok(source) = std::fs::read_to_string(file) else {
+                        continue;
+                    };
+                    if crate::types::revision_of(source.as_bytes()) != expected {
+                        continue;
+                    }
+                    let (formatted, notice) = formatter.format(&path, &source);
+                    if let Some(formatted) = formatted {
+                        match ctx.workspace.record_worker_edit(
+                            &ctx.card_id,
+                            &path,
+                            &ctx.owner,
+                            &formatted,
+                            &expected,
+                            before.get(&path),
+                        ) {
+                            Ok(delta) => {
+                                notices.extend(notice);
+                                revision = Some(delta.result_revision);
+                                let _ = ctx.workspace.rebase(&path, &ctx.owner);
+                            }
+                            Err(err) => notices.push(format!("formatter failed: {path}: {err}")),
+                        }
+                    } else {
+                        notices.extend(notice);
+                    }
+                }
+            }
+            if !notices.is_empty() {
+                let report = notices.join("\n");
+                match &mut outcome {
+                    Ok(result) => {
+                        result.output.push('\n');
+                        result.output.push_str(&report);
+                        if revision.is_some() {
+                            result.revision = revision;
+                        }
+                    }
+                    Err(err) => *err = ToolError::Workspace(format!("{err}\n{report}")),
+                }
+            }
+        }
+        outcome
     }
 }
 

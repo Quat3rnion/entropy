@@ -228,15 +228,9 @@ fn the_served_stream_arrives_incrementally_and_does_not_block_other_requests() {
         )
         .unwrap();
     let api = Arc::new(harness::server::Api::new(controller));
-    let port = {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap().port()
-    };
-    let addr = format!("127.0.0.1:{port}");
-    let serving = Arc::clone(&api);
-    let listen = addr.clone();
-    std::thread::spawn(move || serving.serve(&listen));
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr();
+    std::thread::spawn(move || api.serve_bound(server).unwrap());
 
     let started = std::time::Instant::now();
     let client = reqwest::blocking::Client::new();

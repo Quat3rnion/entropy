@@ -39,10 +39,25 @@ enough. See [Authentication](#authentication) for the role table.
 | POST | `/api/cards/:id/release` | Finish the open attempt and free the slot of a Running card. Returns the card to Ready; does not start a new attempt. |
 | POST | `/api/tick` | Dispatch eligible cards and reconcile intents. |
 | GET | `/api/board` | Full board state. |
-| GET, PATCH | `/api/projects/:id/settings` | Read project settings or replace the instruction file list. `PATCH` takes `{"instructions": ["docs/guidelines.md", ".cursor/rules/*.md"]}` and requires the admin role when sign-in is on. |
+| GET, PUT, PATCH | `/api/projects/:id/settings` | Get or update project settings. Writes require the admin role when sign-in is on. See [Project formatter settings](#project-formatter-settings). |
 | GET | `/api/projects/:id/sections` | Sections. |
 | POST | `/api/projects/:id/sections` | Create a section. |
 | DELETE | `/api/sections/:id` | Delete a section. |
+
+### Project formatter settings
+
+The settings object includes `formatters: {enabled, overrides, disabled}`.
+The default is `{"enabled":true,"overrides":{},"disabled":[]}`. A `PATCH`
+updates only the formatter fields it contains. A `PUT` without `formatters`
+keeps the saved formatter settings. Read the saved values with `GET`.
+
+Use `disabled` to list formatter names to skip. Use `overrides` to map a file
+extension to a command, for example `{"rs":"rustfmt --edition 2024"}`. The
+controller splits a command into arguments; it does not start a shell to
+interpret them. It appends the path of a private copy to the arguments. The
+command must update that copy in place. These commands run without network
+access and can write only the copy and sandbox scratch files. A failed formatter
+does not discard the edit. The tool reports its failure or a missing program.
 
 ## Filesystem and cloning
 
@@ -127,7 +142,7 @@ the project ID. See [Custom slash commands](chat.md#custom-slash-commands).
 ### Stream frames
 
 `POST /api/chat/stream` sends these events: `thinking`, `delta`, `tool_call`, `tool_result`, `instructions`, `approval`, `context`, `interaction`,
-`interaction_resolved`, `done` and `error`.
+`interaction_resolved`, `model_switched`, `done` and `error`.
 
 - Each frame contains an `event:` line, a `data:` line with JSON, and a blank line. The controller sends an HTTP JSON error for invalid
   input or failed authorization before it opens the stream.
@@ -135,6 +150,8 @@ the project ID. See [Custom slash commands](chat.md#custom-slash-commands).
   `{id, name, output, truncated}`. The stream sends at most 4000 characters of each tool result.
 - `approval` carries `{id, name, request_id, arguments, resources, remember_options}`. Use `request_id` to decide the request. `resources` contains the normalized match values, and `remember_options` lists the available scopes.
 - `context` carries `{tokens, window, estimated, compactions}`. See [Context occupancy](#context-occupancy).
+- `model_switched` carries `{from, to, reason}`. The first two fields are
+  `provider:model` labels. Future context frames use the new model's window.
 - `event: instructions` has the data `{"paths": [...]}`. It lists the guidance files loaded at the start of a turn or after a file tool result.
 - The `done` frame, `POST /api/chat` and the card auto-run response include `instructions`, an array of paths. The global file appears as `<state>/AGENTS.md`. All other paths are relative to the checkout.
 - `event: interaction` has the data `{id, kind, payload}`. The kind is `question`, `render` or `secret`. The payload is the same as in
