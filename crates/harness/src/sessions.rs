@@ -110,6 +110,9 @@ impl SessionRegistry {
                  id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
                  at TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS session_instructions (
+                 session_id TEXT PRIMARY KEY, payload TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS card_sessions (
                  card_id TEXT NOT NULL, session_id TEXT NOT NULL PRIMARY KEY,
                  created_at TEXT NOT NULL
@@ -253,6 +256,42 @@ impl SessionRegistry {
             params![Utc::now().to_rfc3339(), id],
         )
         .map_err(|e| SessionError::Io(e.to_string()))?;
+        Ok(())
+    }
+
+    pub(crate) fn instructions(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::instructions::Instructions>, String> {
+        let conn = self.lock().map_err(|error| error.to_string())?;
+        let payload: Option<String> = conn
+            .query_row(
+                "SELECT payload FROM session_instructions WHERE session_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        payload
+            .map(|text| serde_json::from_str(&text))
+            .transpose()
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn save_instructions(
+        &self,
+        id: &str,
+        instructions: &crate::instructions::Instructions,
+    ) -> Result<(), String> {
+        let payload = serde_json::to_string(instructions).map_err(|error| error.to_string())?;
+        self.lock()
+            .map_err(|error| error.to_string())?
+            .execute(
+                "INSERT INTO session_instructions (session_id, payload) VALUES (?1, ?2)
+             ON CONFLICT (session_id) DO UPDATE SET payload = excluded.payload",
+                params![id, payload],
+            )
+            .map_err(|error| error.to_string())?;
         Ok(())
     }
 

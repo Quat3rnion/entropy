@@ -34,6 +34,9 @@ pub struct ChatResponse {
     pub commands: Vec<String>,
     pub skills: Vec<String>,
     pub tool_calls: Vec<String>,
+    /// Repository-relative guidance paths, plus `<state>/AGENTS.md` if present.
+    #[serde(default)]
+    pub instructions: Vec<String>,
     pub actions: Vec<OrchestratorAction>,
     /// Provider/model that produced `text`, when a model answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -61,6 +64,7 @@ pub fn prepare(
         commands: Vec::new(),
         skills: Vec::new(),
         tool_calls: Vec::new(),
+        instructions: Vec::new(),
         actions: Vec::new(),
         model: None,
         error: None,

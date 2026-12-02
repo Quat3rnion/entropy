@@ -59,6 +59,16 @@ pub struct Project {
     pub git_url: Option<String>,
     #[serde(default)]
     pub default_branch: Option<String>,
+    /// Checkout-relative files or glob patterns for repository guidance.
+    #[serde(default)]
+    pub instructions: Vec<String>,
+}
+
+fn project_instructions(row: &rusqlite::Row<'_>) -> rusqlite::Result<Vec<String>> {
+    row.get::<_, Option<String>>(6)?
+        .map(|payload| serde_json::from_str(&payload).map_err(|_| rusqlite::Error::InvalidQuery))
+        .transpose()
+        .map(Option::unwrap_or_default)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,7 +191,7 @@ impl Board {
              PRAGMA busy_timeout=5000;
              CREATE TABLE IF NOT EXISTS projects (
                  id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL,
-                 directory TEXT, git_url TEXT, default_branch TEXT
+                 directory TEXT, git_url TEXT, default_branch TEXT, instructions TEXT
              );
              CREATE TABLE IF NOT EXISTS cards (
                  id TEXT PRIMARY KEY,
@@ -223,7 +233,7 @@ impl Board {
               );",
         )
         .map_err(|e| BoardError::Io(e.to_string()))?;
-        for column in ["directory", "git_url", "default_branch"] {
+        for column in ["directory", "git_url", "default_branch", "instructions"] {
             let exists = conn
                 .prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name = ?1")
                 .and_then(|mut stmt| stmt.exists(params![column]))
@@ -251,7 +261,7 @@ impl Board {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, created_at, directory, git_url, default_branch
+                "SELECT id, name, created_at, directory, git_url, default_branch, instructions
                  FROM projects ORDER BY created_at",
             )
             .map_err(|e| BoardError::Io(e.to_string()))?;
@@ -265,6 +275,7 @@ impl Board {
                     directory: row.get(3)?,
                     git_url: row.get(4)?,
                     default_branch: row.get(5)?,
+                    instructions: project_instructions(row)?,
                 })
             })
             .map_err(|e| BoardError::Io(e.to_string()))?;
@@ -313,6 +324,7 @@ impl Board {
             directory: None,
             git_url: None,
             default_branch: None,
+            instructions: Vec::new(),
         };
         conn.execute(
             "INSERT INTO projects (id, name, created_at) VALUES (?1, ?2, ?3)",
@@ -326,7 +338,7 @@ impl Board {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, created_at, directory, git_url, default_branch
+                "SELECT id, name, created_at, directory, git_url, default_branch, instructions
                  FROM projects WHERE id = ?1",
             )
             .map_err(|e| BoardError::Io(e.to_string()))?;
@@ -339,9 +351,40 @@ impl Board {
                 directory: row.get(3)?,
                 git_url: row.get(4)?,
                 default_branch: row.get(5)?,
+                instructions: project_instructions(row)?,
             })
         })
         .map_err(|_| BoardError::NotFound(id.to_string()))
+    }
+
+    /// Change the operator-configured list of checkout-relative guidance patterns.
+    pub fn set_project_instructions(
+        &self,
+        id: &str,
+        instructions: &[String],
+    ) -> Result<(), BoardError> {
+        if instructions
+            .iter()
+            .any(|path| !crate::instructions::valid_pattern(path))
+        {
+            return Err(BoardError::Io(
+                "instructions must be valid relative file or glob patterns".into(),
+            ));
+        }
+        let payload = serde_json::to_string(instructions)
+            .map_err(|error| BoardError::Io(error.to_string()))?;
+        if self
+            .lock()?
+            .execute(
+                "UPDATE projects SET instructions = ?1 WHERE id = ?2",
+                params![payload, id],
+            )
+            .map_err(board_io)?
+            == 0
+        {
+            return Err(BoardError::NotFound(id.into()));
+        }
+        Ok(())
     }
 
     /// Remove a project that was created but never enrolled successfully.
@@ -684,7 +727,18 @@ impl Board {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
-        let mut card = Self::card_in(&tx, id)?;
+        let card = Self::block_in(&tx, id, kind, reason)?;
+        tx.commit().map_err(board_io)?;
+        Ok(card)
+    }
+
+    fn block_in(
+        conn: &Connection,
+        id: &str,
+        kind: BlockKind,
+        reason: &str,
+    ) -> Result<Card, BoardError> {
+        let mut card = Self::card_in(conn, id)?;
         if !matches!(
             card.status,
             CardStatus::Todo
@@ -692,14 +746,14 @@ impl Board {
                 | CardStatus::Running
                 | CardStatus::Paused
                 | CardStatus::Review
-        ) || Self::active_block_source(&tx, id)?.is_some()
+        ) || Self::active_block_source(conn, id)?.is_some()
         {
             return Err(BoardError::InvalidTransition {
                 from: card.status,
                 to: CardStatus::Blocked,
             });
         }
-        let previous: Option<u32> = tx
+        let previous: Option<u32> = conn
             .query_row(
                 "SELECT count FROM blocks WHERE card_id = ?1 AND kind = ?2 AND reason = ?3",
                 params![id, kind.as_str(), reason],
@@ -717,12 +771,12 @@ impl Board {
         };
         let (to, event) = if block.count >= BLOCK_RECURRENCE_LIMIT {
             (CardStatus::Triage, "block.recurrence_triage")
-        } else if kind == BlockKind::Dependency && Self::has_open_parent(&tx, id)? {
+        } else if kind == BlockKind::Dependency && Self::has_open_parent(conn, id)? {
             (CardStatus::Todo, "dependency_wait")
         } else {
             (CardStatus::Blocked, "card.blocked")
         };
-        tx.execute(
+        conn.execute(
             "INSERT INTO blocks (card_id, kind, reason, count, source_phase, created_at, active)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(card_id, kind, reason) DO UPDATE SET
@@ -741,8 +795,7 @@ impl Board {
         .map_err(board_io)?;
         let detail =
             serde_json::to_string(&block).map_err(|e| BoardError::Corrupt(e.to_string()))?;
-        Self::move_card(&tx, &mut card, to, event, &detail)?;
-        tx.commit().map_err(board_io)?;
+        Self::move_card(conn, &mut card, to, event, &detail)?;
         Ok(card)
     }
 
@@ -1353,6 +1406,60 @@ impl Board {
             .map_err(|e| BoardError::Io(e.to_string()))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| BoardError::Io(e.to_string()))
+    }
+
+    /// Persist the outcome and close its owning reservation before a retry
+    /// can start. Failure evidence and the board transition are one write.
+    pub(crate) fn finish_card_run(
+        &self,
+        attempt_id: &str,
+        detail: &str,
+        failure: Option<&str>,
+    ) -> Result<CardStatus, BoardError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        let payload: String = tx
+            .query_row(
+                "SELECT payload FROM attempts WHERE id = ?1",
+                [attempt_id],
+                |row| row.get(0),
+            )
+            .map_err(board_io)?;
+        let mut attempt: Attempt = serde_json::from_str(&payload)
+            .map_err(|error| BoardError::Corrupt(error.to_string()))?;
+        let mut card = Self::card_in(&tx, &attempt.card_id)?;
+        if attempt.finished_at.is_some() || card.status != CardStatus::Running {
+            return Err(BoardError::Io(
+                "card run no longer owns its reservation".into(),
+            ));
+        }
+        attempt.finished_at = Some(Utc::now());
+        let payload = serde_json::to_string(&attempt)
+            .map_err(|error| BoardError::Corrupt(error.to_string()))?;
+        tx.execute(
+            "UPDATE attempts SET status = ?1, payload = ?2 WHERE id = ?3",
+            params![
+                if failure.is_some() {
+                    "released"
+                } else {
+                    "finished"
+                },
+                payload,
+                attempt_id
+            ],
+        )
+        .map_err(board_io)?;
+        Self::event(&tx, &card.id, "attempt.run_outcome", detail)?;
+        if let Some(reason) = failure {
+            Self::event(&tx, &card.id, "attempt.released", attempt_id)?;
+            card = Self::block_in(&tx, &card.id, BlockKind::Transient, reason)?;
+        } else {
+            Self::move_card(&tx, &mut card, CardStatus::Review, "card.review", "review")?;
+        }
+        tx.commit().map_err(board_io)?;
+        Ok(card.status)
     }
 
     /// Atomically close an owning attempt and restore its card for retry.

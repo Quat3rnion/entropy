@@ -1,0 +1,61 @@
+M63 context files and retry context
+Lane: lane/context (base b0dae10)
+Tasks: t_c31cc403, t_54160a9f
+
+Test setup
+  TMPDIR=/arboretum
+  CARGO_TARGET_DIR=/arboretum/entropy-wt-context-target
+  CARGO_BUILD_JOBS=4
+  Cargo builds used the shared build queue.
+
+Red
+  cargo test -p harness --test m63_context_files
+  Initial run: four tests failed on the baseline. The provider did not
+  receive global or card instructions, the PATCH settings route was absent,
+  and the chat response did not expose instruction paths.
+  After the guidance slice: retry goals lacked prior evidence, and a review
+  rerun could not reserve the card because the successful attempt was open.
+  The recorded-session regression also failed when a deleted root AGENTS.md
+  incorrectly triggered the CLAUDE.md fallback on the next turn.
+  A substituted checkout root symlink was incorrectly accepted before the
+  enrolled root boundary check.
+
+Green
+  cargo test -p harness --test m63_context_files --test m45_card_run
+  Initial green: 7 M63 and 9 M45 tests passed. M63 checks the provider's
+  request bodies, on-disk session and retry persistence, project settings,
+  instruction limits and symlink refusal, parallel tool touches, and SSE.
+  Initial `cargo test --workspace --no-fail-fast`: 400 passed, zero failed
+  across 103 test targets.
+  After the checkout-root boundary fix, M63 passed 8/8.
+  Final `cargo test --workspace --no-fail-fast`: 399 passed, 2 failed across
+  103 targets. Both failures were in m38_lsp: rust-analyzer returned no
+  diagnostics for the fixture type errors. m44_parallel_tools passed 3/3.
+  Final isolated reruns: `cargo test -p harness --test m38_lsp` passed 5/5;
+  `cargo test -p harness --test m44_parallel_tools` passed 3/3.
+  `cargo fmt --all`, `cargo fmt --all -- --check`, and `git diff --check` passed.
+
+API and limits
+  GET/PATCH /api/projects/:id/settings adds the instructions array.
+  PATCH replaces it. Pass [] to clear it. With sign-in on, PATCH needs Admin.
+  POST /api/chat, its SSE done response, and POST /api/cards/:id/auto-run
+  return the instruction paths. SSE instructions frames contain {"paths":[]}
+  with the paths that were loaded at that point, not their text.
+  The global path is labeled <state>/AGENTS.md; others are checkout-relative.
+  The system prompt estimate counts guidance with the other system text.
+  A recorded chat retains its guidance across turns and controller restart.
+  A card worktree uses its own checkout root. Nested guidance comes from
+  successful read/edit paths or actual grep matches.
+  Instruction reads fail closed on hosts without confined Linux openat2.
+  Retry evidence uses board reservation order. It includes at most two
+  previous attempts, with up to 60 lines or 4 KiB per failed check. Existing
+  pre-M63 attempts do not have stored check excerpts. Existing circuit
+  breaker and recurrence limits still govern whether a retry can start.
+  A retry includes evidence; it does not automatically replay old edits.
+
+Files
+  Cargo.toml, Cargo.lock, crates/harness/Cargo.toml
+  crates/harness/src/{agent,board,card_run,chat_model,controller,instructions}.rs
+  crates/harness/src/{lib,orchestrator,server,sessions,tools,verifier}.rs
+  crates/harness/tests/m63_context_files.rs
+  docs/api-reference.md, docs/evidence/M63-context-files.txt

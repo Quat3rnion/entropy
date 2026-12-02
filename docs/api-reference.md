@@ -34,7 +34,7 @@ enough. See [Authentication](#authentication) for the role table.
 | POST | `/api/cards/:id/{triage,specify,block,unblock,changes,reopen-review,archive,complete,contract,link,unlink}` | Card workflow. |
 | POST | `/api/tick` | Dispatch eligible cards and reconcile intents. |
 | GET | `/api/board` | Full board state. |
-| GET | `/api/projects/:id/settings` | Project settings. |
+| GET, PATCH | `/api/projects/:id/settings` | Read project settings or replace the instruction file list. `PATCH` takes `{"instructions": ["docs/guidelines.md", ".cursor/rules/*.md"]}` and requires the admin role when sign-in is on. |
 | GET | `/api/projects/:id/sections` | Sections. |
 | POST | `/api/projects/:id/sections` | Create a section. |
 | DELETE | `/api/sections/:id` | Delete a section. |
@@ -108,9 +108,11 @@ enough. See [Authentication](#authentication) for the role table.
 
 ### Stream frames
 
-`POST /api/chat/stream` sends these events: `thinking`, `delta`, `tool_call`, `tool_result`, `approval`, `context`, `interaction`,
+`POST /api/chat/stream` sends these events: `thinking`, `delta`, `tool_call`, `tool_result`, `instructions`, `approval`, `context`, `interaction`,
 `interaction_resolved`, `done` and `error`.
 
+- `event: instructions` has the data `{"paths": [...]}`. It lists the guidance files loaded at the start of a turn or after a file tool result.
+- The `done` frame, `POST /api/chat` and the card auto-run response include `instructions`, an array of paths. The global file appears as `<state>/AGENTS.md`. All other paths are relative to the checkout.
 - `event: interaction` has the data `{id, kind, payload}`. The kind is `question`, `render` or `secret`. The payload is the same as in
   the interaction row.
 - `event: interaction_resolved` has the data `{id, state}`. The state is `answered` or `declined` when the operator answers while the
@@ -118,6 +120,20 @@ enough. See [Authentication](#authentication) for the role table.
   with `await` set to `later` sends no resolution frame. Read the row to get its state.
 - A recorded transcript has the role `interaction` with the text JSON `{id, kind, title}`. The title is the first question header,
   the render title or the secret label. Read the row by ID to get the payload and the outcome.
+
+### Repository guidance
+
+Chat and card runs with an enrolled checkout load the state directory `AGENTS.md`, then the checkout root `AGENTS.md`. They use the
+root `CLAUDE.md` only if the root `AGENTS.md` is absent. They then load the configured files and globs. A successful read, edit or
+grep match loads `AGENTS.md` files from the file's parent directories. The model gets at most 16 KiB per file and 48 KiB of
+guidance in total. Recorded sessions keep the loaded text for later turns. Use a new session to load current copies of those files.
+The loader fails closed if the host cannot safely open files beneath the checkout or state directory. The guidance cannot change
+operator permissions or approvals.
+
+`POST /api/cards/:id/auto-run` adds evidence from at most the two previous attempts to a retry goal. The board event
+`attempt.run_outcome` stores the attempt ID, guidance paths, changed paths, error and failed checks. Each check excerpt contains
+at most the last 60 lines and 4 KiB. The controller masks common credential formats, but checks must not write secrets to their
+output. The retry also includes available operator change requests.
 
 ## Operator interactions
 

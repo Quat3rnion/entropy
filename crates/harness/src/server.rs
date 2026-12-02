@@ -1960,11 +1960,32 @@ impl Api {
                     .collect();
                 ok(json!({"cards": cards, "decisions": decisions}))
             }
-            ("GET", ["api", "projects", project_id, "settings"]) => ok(json!({
-                "project_id": project_id,
-                "policy": "draft_pr_mr",
-                "enforced_by": "controller"
-            })),
+            ("GET" | "PATCH", ["api", "projects", project_id, "settings"]) => {
+                if method == "PATCH" {
+                    let instructions: Vec<String> = match serde_json::from_str::<Value>(body)
+                        .and_then(|payload| serde_json::from_value(payload["instructions"].clone()))
+                    {
+                        Ok(paths) => paths,
+                        Err(_) => return bad("instructions must be an array of strings"),
+                    };
+                    if let Err(error) = self
+                        .controller
+                        .board
+                        .set_project_instructions(project_id, &instructions)
+                    {
+                        return bad(&error.to_string());
+                    }
+                }
+                match self.controller.board.project(project_id) {
+                    Ok(project) => ok(json!({
+                        "project_id": project_id,
+                        "policy": "draft_pr_mr",
+                        "enforced_by": "controller",
+                        "instructions": project.instructions
+                    })),
+                    Err(error) => bad(&error.to_string()),
+                }
+            }
             ("GET", ["api", "cards", card_id, "workspace"]) => ok(json!({
                 "card_id": card_id,
                 "file_owner": Value::Null,
@@ -2921,6 +2942,9 @@ impl Api {
             let text = match event {
                 ChatEvent::Thinking(text) => frame("thinking", &json!(text)),
                 ChatEvent::Delta(text) => frame("delta", &json!(text)),
+                ChatEvent::Instructions { paths } => {
+                    frame("instructions", &json!({"paths": paths}))
+                }
                 ChatEvent::ToolCall {
                     id,
                     name,
@@ -3291,6 +3315,9 @@ fn minimum_role(method: &str, route: &str) -> crate::auth::Role {
     // Deciding an approval is operating work, not configuration.
     if area == "permissions" && segments.get(2) == Some(&"approvals") {
         return Role::Operator;
+    }
+    if area == "projects" && segments.get(3) == Some(&"settings") {
+        return Role::Admin;
     }
     match area {
         "providers" | "permissions" | "plugins" | "mcp" | "extensions" | "registry" | "skills"

@@ -412,6 +412,22 @@ fn notify(
     }
 }
 
+fn refresh_instructions(
+    message: &mut ModelMessage,
+    system: &str,
+    instructions: &mut crate::instructions::Instructions,
+    observer: Option<&(dyn Fn(crate::chat_model::ChatEvent) + Sync)>,
+) {
+    *message = ModelMessage::System(format!("{system}{}", instructions.text()));
+    let paths = instructions.take_new_paths();
+    if !paths.is_empty() {
+        notify(
+            observer,
+            crate::chat_model::ChatEvent::Instructions { paths },
+        );
+    }
+}
+
 /// Persist one tool call with its result as a structured transcript entry:
 /// role "tool", text JSON {name, arguments, output}. Readers format it;
 /// the raw JSON stays available.
@@ -453,6 +469,17 @@ impl AgentLoop {
         policy: ProjectPolicy,
         ctx: &ToolContext,
         options: RunOptions<'a>,
+    ) -> Result<Vec<Step>, AgentError> {
+        self.run_with_instructions(goal, policy, ctx, options, None)
+    }
+
+    pub(crate) fn run_with_instructions(
+        &self,
+        goal: &str,
+        policy: ProjectPolicy,
+        ctx: &ToolContext,
+        options: RunOptions<'_>,
+        mut instructions: Option<&mut crate::instructions::Instructions>,
     ) -> Result<Vec<Step>, AgentError> {
         let adapter = self.router.select(policy)?;
         let mut selected_model: Option<ModelTarget> = None;
@@ -629,7 +656,10 @@ impl AgentLoop {
                     system.push_str("\n\n");
                     system.push_str(extra);
                 }
-                let mut messages = vec![ModelMessage::System(system)];
+                let mut messages = vec![ModelMessage::System(system.clone())];
+                if let Some(instructions) = instructions.as_deref_mut() {
+                    refresh_instructions(&mut messages[0], &system, instructions, options.observer);
+                }
                 if let Some(history) = options.history {
                     messages.extend(history.iter().cloned());
                 }
@@ -908,35 +938,42 @@ impl AgentLoop {
                                 // in a parallel batch exactly as they do one
                                 // at a time. Observability and effects stay in
                                 // the parent, which records them after the join.
-                                let outcomes: Vec<Result<ToolResult, String>> =
-                                    std::thread::scope(|scope| {
-                                        let registry = &self.tools;
-                                        let handles: Vec<_> = calls
-                                            .iter()
-                                            .map(|call| {
-                                                let egress = &egress;
-                                                scope.spawn(move || {
-                                                    registry
-                                                        .call(
-                                                            &call.name,
-                                                            &call.arguments,
-                                                            ctx,
-                                                            egress,
-                                                        )
-                                                        .map_err(|e| e.to_string())
-                                                })
+                                let track_paths = instructions.is_some();
+                                let outcomes: Vec<_> = std::thread::scope(|scope| {
+                                    let registry = &self.tools;
+                                    let handles: Vec<_> = calls
+                                        .iter()
+                                        .map(|call| {
+                                            let egress = &egress;
+                                            scope.spawn(move || {
+                                                let mut paths = Default::default();
+                                                let result = registry
+                                                    .call_in_run(
+                                                        &call.name,
+                                                        &call.arguments,
+                                                        ctx,
+                                                        egress,
+                                                        None,
+                                                        track_paths.then_some(&mut paths),
+                                                    )
+                                                    .map_err(|e| e.to_string());
+                                                (result, paths)
                                             })
-                                            .collect();
-                                        handles
-                                            .into_iter()
-                                            .map(|handle| {
-                                                handle.join().unwrap_or_else(|_| {
-                                                    Err("tool thread panicked".to_string())
-                                                })
+                                        })
+                                        .collect();
+                                    handles
+                                        .into_iter()
+                                        .map(|handle| {
+                                            handle.join().unwrap_or_else(|_| {
+                                                (
+                                                    Err("tool thread panicked".to_string()),
+                                                    Default::default(),
+                                                )
                                             })
-                                            .collect()
-                                    });
-                                for (call, outcome) in calls.iter().zip(&outcomes) {
+                                        })
+                                        .collect()
+                                });
+                                for (call, (outcome, _)) in calls.iter().zip(&outcomes) {
                                     if outcome
                                         .as_ref()
                                         .map_or(true, |r| r.output.starts_with("error:"))
@@ -945,7 +982,7 @@ impl AgentLoop {
                                             1;
                                     }
                                 }
-                                for (call, outcome) in calls.iter().zip(outcomes) {
+                                for (call, (outcome, paths)) in calls.iter().zip(outcomes) {
                                     let result = match outcome {
                                         Ok(result) => result,
                                         Err(error) if options.tool_errors_to_model => ToolResult {
@@ -967,6 +1004,17 @@ impl AgentLoop {
                                             output: step.result.output.clone(),
                                         },
                                     );
+                                    if !paths.is_empty() {
+                                        if let Some(instructions) = instructions.as_deref_mut() {
+                                            instructions.load_touched(paths);
+                                            refresh_instructions(
+                                                &mut messages[0],
+                                                &system,
+                                                instructions,
+                                                options.observer,
+                                            );
+                                        }
+                                    }
                                     record_tool(
                                         options.sessions,
                                         session_id.as_deref(),
@@ -1219,6 +1267,7 @@ impl AgentLoop {
                                     },
                                     None => None,
                                 };
+                                let mut paths = Default::default();
                                 let result = if let Some(status) = previously_done {
                                     emit_trace(
                                         options.traces,
@@ -1241,6 +1290,7 @@ impl AgentLoop {
                                         ctx,
                                         &egress,
                                         tool_run.as_ref(),
+                                        instructions.is_some().then_some(&mut paths),
                                     ) {
                                         Ok(executed) => executed,
                                         Err(crate::tools::ToolError::InteractionPending(id)) => {
@@ -1293,6 +1343,17 @@ impl AgentLoop {
                                         output: result.output.clone(),
                                     },
                                 );
+                                if !paths.is_empty() {
+                                    if let Some(instructions) = instructions.as_deref_mut() {
+                                        instructions.load_touched(paths);
+                                        refresh_instructions(
+                                            &mut messages[0],
+                                            &system,
+                                            instructions,
+                                            options.observer,
+                                        );
+                                    }
+                                }
                                 record_tool(
                                     options.sessions,
                                     session_id.as_deref(),
