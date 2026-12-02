@@ -22,6 +22,7 @@
   import Inspector from './components/Inspector.svelte';
   import Palette from './components/Palette.svelte';
   import Lightbox from './components/Lightbox.svelte';
+  import FiremanEgg from './components/FiremanEgg.svelte';
   import {lightbox} from './lib/lightbox.svelte.js';
   import SignIn from './components/SignIn.svelte';
   import {ui, startPolling, selectCard, focusProjects, projectLabel, loadAuth} from './lib/store.svelte.js';
@@ -110,4 +111,5 @@
 <HealthFooter bind:el={footEl} />
 <Palette />
 {#if lightbox.open}<Lightbox />{/if}
+<FiremanEgg />
 {/if}
