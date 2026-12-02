@@ -302,9 +302,9 @@ pub(crate) fn report(
     let kind = param("kind");
     if kind
         .as_deref()
-        .is_some_and(|v| !matches!(v, "chat" | "card" | "schedule"))
+        .is_some_and(|v| !matches!(v, "chat" | "card" | "schedule" | "subagent"))
     {
-        return Err("kind must be chat, card or schedule".into());
+        return Err("kind must be chat, card, schedule or subagent".into());
     }
     let requested_bucket = match param("bucket").as_deref() {
         Some("hour") => Some(Bucket::Hour),

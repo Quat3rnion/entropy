@@ -161,6 +161,11 @@ the project ID. See [Custom slash commands](chat.md#custom-slash-commands).
   with `await` set to `later` sends no resolution frame. Read the row to get its state.
 - A recorded transcript has the role `interaction` with the text JSON `{id, kind, title}`. The title is the first question header,
   the render title or the secret label. Read the row by ID to get the payload and the outcome.
+- `subagent_started` carries `{id, parent_session, session_id, agent, description, depth}`. The `id` matches the `task` call ID.
+  `subagent_event` carries `{id, event: {type, data}}` and uses the chat event names and payloads, recursively for a grandchild.
+  `subagent_finished` carries `{id, status, result_excerpt, usage: {tokens, cost}}`. The status is `done`, `error` or `stopped`.
+  Cost can be null. An estimated usage count also includes `estimated: true`. If a chat started without a session and recorded
+  one to run a task, the `done` response includes the recorded `session_id`.
 - `done` carries the same response object as `POST /api/chat`. `error` carries a JSON error string. If the client disconnects, the
   controller stops sending frames, but does not stop the run.
 
@@ -378,6 +383,10 @@ The project settings `transfers.max_file_bytes`,
 `transfers.max_message_bytes` and `transfers.retention_days` default to
 2,000,000,000, 10,000,000,000 and 30. Retention starts after the last
 message reference goes away. Backups include the transfer store.
+
+Child sessions expose `parent_id` and, for card runs, `card_id`. They do not appear as separate card runs in `runs`. The parent
+transcript has a `subagent` entry for each child. An operator can send `{"project_id":"..."}` to `POST /api/sessions/:id/stop`
+to require that project; the request returns 404 if the session belongs to another project. Stop also stops active descendants.
 
 ## Knowledge, usage and traces
 

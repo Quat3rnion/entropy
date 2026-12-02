@@ -3,7 +3,8 @@
 import {toolStatus} from './toolfmt.js';
 
 /** Thinking and tool parts of a streamed turn are work; text and approvals are not (an approval blocks the run, so it stays visible). */
-export const isWorkPart = p => p?.kind === 'thinking' || p?.kind === 'tool';
+// M773: a subagent block is work too; the approvals and questions inside it are drawn beside the line, so they stay visible.
+export const isWorkPart = p => p?.kind === 'thinking' || p?.kind === 'tool' || p?.kind === 'subagent';
 
 /**
  * Split an ordered list into runs. Consecutive items for which isWork(item) is true become one {work: true, key, items: [{item, index}]};
@@ -29,6 +30,9 @@ export function workStats(entries) {
       s.thoughts++;
       if (p.startedAt !== null && p.startedAt !== undefined && p.endedAt === null) s.streaming = true;
       else if (Number.isFinite(p.startedAt) && Number.isFinite(p.endedAt)) s.thoughtMs = (s.thoughtMs ?? 0) + Math.max(0, p.endedAt - p.startedAt);
+    } else if (p?.kind === 'subagent') {
+      s.subagents = (s.subagents ?? 0) + 1;
+      if (p.status === 'running') s.streaming = true; else if (p.status === 'error') s.errors++;
     } else if (p?.kind === 'tool') {
       s.tools++;
       const st = toolStatus(p.state || 'done', p.output);
@@ -48,7 +52,7 @@ export function zenParts(parts, streaming = false) {
 }
 
 /** Recorded tool calls ({name, args, output}) as one work run. */
-export const callStats = calls => workStats((Array.isArray(calls) ? calls : []).map(c => ({kind: 'tool', state: '', output: c?.output})));
+export const callStats = calls => workStats((Array.isArray(calls) ? calls : []).map(c => (c?.kind === 'subagent' ? c : {kind: 'tool', state: '', output: c?.output})));
 
 const plural = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`;
 /** "thought 6s", "thought <1s", or "thought" when the time is not known. */
@@ -62,6 +66,7 @@ export function thoughtText(s) {
 export function workLabel(s) {
   const facts = [];
   if (s?.tools) facts.push(plural(s.tools, 'tool'));
+  if (s?.subagents) facts.push(plural(s.subagents, 'subagent'));
   const t = thoughtText(s); if (t) facts.push(t);
   return {head: s?.streaming ? 'Working\u2026' : 'Worked', facts, error: s?.errors ? plural(s.errors, 'error') : ''};
 }

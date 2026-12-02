@@ -11,6 +11,7 @@
   import AttachmentList from './AttachmentList.svelte';
   import CheckpointRestore from './CheckpointRestore.svelte';
   import {callImages} from '../lib/images.js';
+  import SubagentBlock from './SubagentBlock.svelte';
   import {runs as zenRuns, callStats} from '../lib/zen.js';
   import {ui, cards, need} from '../lib/store.svelte.js';
   import {api, enc, post} from '../lib/api.js';
@@ -25,7 +26,8 @@
   const checkpoints = $derived(new Map(snapshots.filter(row => row.session_id === run && row.changed?.length).map(row => [row.step, row])));
   const items = $derived(transcriptItems(data?.entries));
   // Zen (M7.29): consecutive tool entries fold into one line; messages stay.
-  const zenItems = $derived(zenRuns(items, x => x.role === 'tool'));
+  // M773: subagent blocks fold into the same line ("· 2 subagents").
+  const zenItems = $derived(zenRuns(items, x => x.role === 'tool' || x.role === 'subagent'));
   const runs = $derived(Array.isArray(data?.runs) ? data.runs : []);
   const choices = $derived(runChoices(runs, sessions, data?.session));
   const toolCount = $derived(items.filter(x => x.role === 'tool').length);
@@ -68,11 +70,12 @@
 </script>
 
 {#snippet tool(it)}
+  {#if it.role === 'subagent'}<SubagentBlock part={it.sub} {cardTitle} />{:else}
   <ToolCallRow call={it.call} {cardTitle} />
   {@const checkpoint = checkpoints.get(it.step)}
   {#if canRestore && checkpoint && data?.session?.status !== 'running'}
     <button class="btn ghost small" type="button" onclick={() => (restore = checkpoint)}>Restore to before this</button>
-  {/if}
+  {/if}{/if}
 {/snippet}
 {#if restore}<CheckpointRestore checkpoint={restore} onclose={() => (restore = null)} onredo={restore.session_id ? redo : undefined} />{/if}
 
@@ -105,13 +108,13 @@
         <ol class="ctr-list" aria-label="Run transcript">
           {#if ui.zen}
             {#each zenItems as g (g.key)}
-              {#if g.work}<li data-role="tool" data-zen-group><ZenWork stats={callStats(g.items.map(x => x.item.call))} images={callImages(g.items.map(x => x.item.call))}>{#each g.items as x (x.item.i)}{@render tool(x.item)}{/each}</ZenWork></li>
+              {#if g.work}<li data-role="tool" data-zen-group><ZenWork stats={callStats(g.items.map(x => x.item.call ?? x.item.sub))} images={callImages(g.items.map(x => x.item.call).filter(Boolean))}>{#each g.items as x (x.item.i)}{@render tool(x.item)}{/each}</ZenWork></li>
               {:else}<li data-role={g.item.role}>{@render msg(g.item, true)}</li>{/if}
             {/each}
           {:else}
           {#each items as it (it.i)}
             <li data-role={it.role}>
-              {#if it.role === 'tool'}{@render tool(it)}
+              {#if it.role === 'tool' || it.role === 'subagent'}{@render tool(it)}
               {:else}{@render msg(it, false)}{/if}
             </li>
           {/each}

@@ -349,12 +349,30 @@ impl InteractionStore {
     /// Return the row on resolution or timeout. Defer a still-pending answer
     /// before unlocking, so it cannot fall between this run and the next.
     pub fn wait(&self, id: &str, timeout: Duration) -> Result<Interaction, String> {
+        self.wait_in_run(id, timeout, None)
+    }
+
+    pub(crate) fn wait_in_run(
+        &self,
+        id: &str,
+        timeout: Duration,
+        cancel: Option<&crate::subagents::Cancellation>,
+    ) -> Result<Interaction, String> {
         let started = Instant::now();
         let mut conn = self.lock()?;
         loop {
             let item = Self::get_in(&conn, id)?.ok_or("interaction not found")?;
             if item.state != State::Pending {
                 return Ok(item);
+            }
+            if cancel.is_some_and(|token| token.stopped()) {
+                conn.execute(
+                    "UPDATE interactions SET state = 'expired' WHERE id = ?1 AND state = 'pending'",
+                    [id],
+                )
+                .map_err(db_error)?;
+                self.changed.notify_all();
+                return Err("session stopped".into());
             }
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
@@ -363,9 +381,14 @@ impl InteractionStore {
                 return Ok(item);
             }
             // Check periodically for a second controller opened on this DB.
+            let interval = if cancel.is_some() {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_secs(1)
+            };
             (conn, _) = self
                 .changed
-                .wait_timeout(conn, remaining.min(Duration::from_secs(1)))
+                .wait_timeout(conn, remaining.min(interval))
                 .map_err(|e| e.to_string())?;
         }
     }

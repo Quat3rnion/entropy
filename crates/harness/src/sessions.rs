@@ -7,9 +7,13 @@
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, Weak,
+};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +58,9 @@ pub struct Injection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
+    pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_id: Option<String>,
     pub agent: String,
     pub project: String,
     pub goal: String,
@@ -93,6 +100,7 @@ impl std::error::Error for SessionError {}
 #[derive(Debug)]
 pub struct SessionRegistry {
     conn: Mutex<Connection>,
+    cancels: Mutex<HashMap<String, Weak<AtomicBool>>>,
 }
 
 impl SessionRegistry {
@@ -107,7 +115,7 @@ impl SessionRegistry {
              CREATE TABLE IF NOT EXISTS sessions (
                  id TEXT PRIMARY KEY, agent TEXT NOT NULL, project TEXT NOT NULL,
                  goal TEXT NOT NULL, status TEXT NOT NULL,
-                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL, parent_id TEXT
              );
              CREATE TABLE IF NOT EXISTS transcript (
                  id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
@@ -143,8 +151,26 @@ impl SessionRegistry {
             conn.execute("ALTER TABLE transcript ADD COLUMN rewind_id TEXT", [])
                 .map_err(|e| SessionError::Io(e.to_string()))?;
         }
+        if conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('sessions') WHERE name='parent_id'",
+                [],
+                |row| row.get::<_, u32>(0),
+            )
+            .map_err(|e| SessionError::Io(e.to_string()))?
+            == 0
+        {
+            conn.execute("ALTER TABLE sessions ADD COLUMN parent_id TEXT", [])
+                .map_err(|e| SessionError::Io(e.to_string()))?;
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS sessions_parent ON sessions (parent_id)",
+            [],
+        )
+        .map_err(|e| SessionError::Io(e.to_string()))?;
         Ok(Self {
             conn: Mutex::new(conn),
+            cancels: Mutex::new(HashMap::new()),
         })
     }
 
@@ -160,6 +186,8 @@ impl SessionRegistry {
         let status: String = row.get(4)?;
         Ok(Session {
             id: row.get(0)?,
+            parent_id: row.get(7)?,
+            card_id: row.get(8)?,
             agent: row.get(1)?,
             project: row.get(2)?,
             goal: row.get(3)?,
@@ -178,10 +206,71 @@ impl SessionRegistry {
     }
 
     pub fn create(&self, agent: &str, project: &str, goal: &str) -> Result<Session, SessionError> {
-        let conn = self.lock()?;
+        self.create_session(agent, project, goal, None, None)
+            .map(|(session, _)| session)
+    }
+
+    pub(crate) fn create_child(
+        &self,
+        agent: &str,
+        parent: &Session,
+        goal: &str,
+        card: Option<&str>,
+        call_id: &str,
+        description: &str,
+    ) -> Result<(Session, i64), SessionError> {
+        let (session, index) = self.create_session(
+            agent,
+            &parent.project,
+            goal,
+            Some((&parent.id, call_id, description)),
+            card,
+        )?;
+        Ok((session, index.expect("child has parent transcript entry")))
+    }
+
+    fn create_session(
+        &self,
+        agent: &str,
+        project: &str,
+        goal: &str,
+        parent: Option<(&str, &str, &str)>,
+        card: Option<&str>,
+    ) -> Result<(Session, Option<i64>), SessionError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        if let Some((parent, ..)) = parent {
+            let status: String = tx
+                .query_row(
+                    "SELECT status FROM sessions WHERE id = ?1",
+                    [parent],
+                    |row| row.get(0),
+                )
+                .map_err(|e| SessionError::Io(e.to_string()))?;
+            if status == "stopped" {
+                return Err(SessionError::Stopped(parent.into()));
+            }
+            let running: i64 = tx
+                .query_row(
+                    "SELECT count(*) FROM sessions WHERE parent_id = ?1 AND status = 'running'",
+                    [parent],
+                    |row| row.get(0),
+                )
+                .map_err(|e| SessionError::Io(e.to_string()))?;
+            if running >= crate::subagents::MAX_RUNNING {
+                return Err(SessionError::Io(format!(
+                    "at most {} subagents can run per parent",
+                    crate::subagents::MAX_RUNNING
+                )));
+            }
+        }
         let now = Utc::now();
         let session = Session {
             id: format!("ses-{}", Uuid::new_v4()),
+            parent_id: parent.map(|(id, ..)| id.to_string()),
+            card_id: card.map(str::to_string),
             agent: agent.to_string(),
             project: project.to_string(),
             goal: goal.to_string(),
@@ -189,9 +278,9 @@ impl SessionRegistry {
             created_at: now,
             updated_at: now,
         };
-        conn.execute(
-            "INSERT INTO sessions (id, agent, project, goal, status, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        tx.execute(
+            "INSERT INTO sessions (id, agent, project, goal, status, created_at, updated_at, parent_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 session.id,
                 session.agent,
@@ -199,19 +288,39 @@ impl SessionRegistry {
                 session.goal,
                 "running",
                 now.to_rfc3339(),
-                now.to_rfc3339()
+                now.to_rfc3339(),
+                session.parent_id,
             ],
         )
         .map_err(|e| SessionError::Io(format!("create: {e}")))?;
-        Ok(session)
+        if let Some(card) = card {
+            tx.execute(
+                "INSERT INTO card_sessions (card_id, session_id, created_at) VALUES (?1, ?2, ?3)",
+                params![card, session.id, now.to_rfc3339()],
+            )
+            .map_err(|e| SessionError::Io(format!("link child to card: {e}")))?;
+        }
+        let index = parent.map(|(id, call_id, description)| {
+            let text = serde_json::json!({
+                "id":call_id, "session_id":session.id, "agent":agent, "description":description,
+                "status":"running", "result_excerpt":"",
+            }).to_string();
+            tx.execute(
+                "INSERT INTO transcript (session_id, at, role, text) VALUES (?1, ?2, 'subagent', ?3)",
+                params![id, now.to_rfc3339(), text],
+            ).map(|_| tx.last_insert_rowid()).map_err(|e| SessionError::Io(e.to_string()))
+        }).transpose()?;
+        tx.commit().map_err(|e| SessionError::Io(e.to_string()))?;
+        Ok((session, index))
     }
 
     pub fn get(&self, id: &str) -> Result<Option<Session>, SessionError> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, agent, project, goal, status, created_at, updated_at
-                 FROM sessions WHERE id = ?1",
+                "SELECT s.id, s.agent, s.project, s.goal, s.status, s.created_at, s.updated_at,
+                        s.parent_id, c.card_id
+                 FROM sessions s LEFT JOIN card_sessions c ON c.session_id = s.id WHERE s.id = ?1",
             )
             .map_err(|e| SessionError::Io(e.to_string()))?;
         let found = stmt
@@ -225,7 +334,9 @@ impl SessionRegistry {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, agent, project, goal, status, created_at, updated_at FROM sessions",
+                "SELECT s.id, s.agent, s.project, s.goal, s.status, s.created_at, s.updated_at,
+                        s.parent_id, c.card_id
+                 FROM sessions s LEFT JOIN card_sessions c ON c.session_id = s.id",
             )
             .map_err(|e| SessionError::Io(e.to_string()))?;
         let rows = stmt
@@ -242,6 +353,9 @@ impl SessionRegistry {
     }
 
     pub fn set_status(&self, id: &str, status: SessionStatus) -> Result<(), SessionError> {
+        if status == SessionStatus::Stopped {
+            return self.stop(id, None);
+        }
         let conn = self.lock()?;
         let label = match status {
             SessionStatus::Running => "running",
@@ -253,14 +367,110 @@ impl SessionRegistry {
         };
         let changed = conn
             .execute(
-                "UPDATE sessions SET status = ?1, updated_at = ?2 WHERE id = ?3",
+                "UPDATE sessions SET status = ?1, updated_at = ?2 WHERE id = ?3 AND status != 'stopped'",
                 params![label, Utc::now().to_rfc3339(), id],
             )
             .map_err(|e| SessionError::Io(e.to_string()))?;
-        if changed == 0 {
+        if changed == 0
+            && !conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+                    [id],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(|e| SessionError::Io(e.to_string()))?
+        {
             return Err(SessionError::NotFound(id.to_string()));
         }
         Ok(())
+    }
+
+    pub(crate) fn fail_running(&self, id: &str) -> Result<(), SessionError> {
+        self.lock()?.execute(
+            "UPDATE sessions SET status = 'failed', updated_at = ?2 WHERE id = ?1 AND status = 'running'",
+            params![id, Utc::now().to_rfc3339()],
+        ).map_err(|e| SessionError::Io(e.to_string()))?;
+        Ok(())
+    }
+
+    /// A new, explicit operator message can reopen a stopped root chat.
+    /// Neither cancelled tool calls nor child sessions are replayed.
+    pub(crate) fn resume_stopped(&self, id: &str) -> Result<(), SessionError> {
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                "UPDATE sessions SET status = 'running', updated_at = ?2
+             WHERE id = ?1 AND status = 'stopped' AND parent_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM card_sessions WHERE session_id = ?1)",
+                params![id, Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        if changed != 0 {
+            self.cancels
+                .lock()
+                .map_err(|e| SessionError::Io(e.to_string()))?
+                .remove(id);
+        }
+        Ok(())
+    }
+
+    /// Stop this session and its active descendants in one transaction.
+    pub(crate) fn stop(&self, id: &str, project: Option<&str>) -> Result<(), SessionError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.lock()?;
+        let changed = conn
+            .prepare(
+                "WITH RECURSIVE family(id) AS (
+                 SELECT id FROM sessions WHERE id = ?1 AND (?2 IS NULL OR project = ?2)
+                 UNION ALL
+                 SELECT s.id FROM sessions s JOIN family f ON s.parent_id = f.id
+             )
+             UPDATE sessions SET status = 'stopped', updated_at = ?3
+             WHERE id IN (SELECT id FROM family)
+               AND (id = ?1 OR status IN ('running', 'waiting'))
+             RETURNING id",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map(params![id, project, now], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        if changed.is_empty() {
+            return Err(SessionError::NotFound(id.to_string()));
+        }
+        if let Ok(cancels) = self.cancels.lock() {
+            for id in changed {
+                if let Some(token) = cancels.get(&id).and_then(Weak::upgrade) {
+                    token.store(true, Ordering::Release);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cancellation(&self, id: &str) -> Arc<AtomicBool> {
+        // Match stop's lock order to avoid losing a Stop between the durable
+        // state read and token registration.
+        self.lock()
+            .ok()
+            .and_then(|conn| {
+                let mut cancels = self.cancels.lock().ok()?;
+                cancels.retain(|_, token| token.strong_count() > 0);
+                if let Some(token) = cancels.get(id).and_then(Weak::upgrade) {
+                    return Some(token);
+                }
+                let stopped = conn
+                    .query_row(
+                        "SELECT status = 'stopped' FROM sessions WHERE id = ?1",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(true);
+                let token = Arc::new(AtomicBool::new(stopped));
+                cancels.insert(id.to_string(), Arc::downgrade(&token));
+                Some(token)
+            })
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(true)))
     }
 
     pub fn append(&self, id: &str, role: &str, text: &str) -> Result<(), SessionError> {
@@ -273,6 +483,30 @@ impl SessionRegistry {
         conn.execute(
             "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
             params![Utc::now().to_rfc3339(), id],
+        )
+        .map_err(|e| SessionError::Io(e.to_string()))?;
+        Ok(())
+    }
+
+    pub(crate) fn finish_subagent(
+        &self,
+        parent: &str,
+        index: i64,
+        text: &str,
+    ) -> Result<(), SessionError> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE transcript SET text = ?1 WHERE session_id = ?2 AND id = ?3 AND role = 'subagent'",
+            params![text, parent, index],
+        ).map_err(|e| SessionError::Io(e.to_string()))?;
+        if changed == 0 {
+            return Err(SessionError::Io(
+                "subagent transcript entry is missing".into(),
+            ));
+        }
+        conn.execute(
+            "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
+            params![Utc::now().to_rfc3339(), parent],
         )
         .map_err(|e| SessionError::Io(e.to_string()))?;
         Ok(())
@@ -436,8 +670,9 @@ impl SessionRegistry {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT session_id FROM card_sessions WHERE card_id = ?1
-                 ORDER BY created_at DESC, rowid DESC",
+                "SELECT c.session_id FROM card_sessions c JOIN sessions s ON s.id = c.session_id
+                 WHERE c.card_id = ?1 AND s.parent_id IS NULL
+                 ORDER BY c.created_at DESC, c.rowid DESC",
             )
             .map_err(|e| SessionError::Io(e.to_string()))?;
         let rows = stmt
@@ -651,8 +886,10 @@ impl SessionRegistry {
         let pattern = format!("%{needle}%");
         let mut stmt = conn
             .prepare(
-                "SELECT DISTINCT s.id, s.agent, s.project, s.goal, s.status, s.created_at, s.updated_at
+                "SELECT DISTINCT s.id, s.agent, s.project, s.goal, s.status, s.created_at, s.updated_at,
+                                 s.parent_id, c.card_id
                  FROM sessions s LEFT JOIN transcript t ON t.session_id = s.id
+                 LEFT JOIN card_sessions c ON c.session_id = s.id
                  WHERE s.project = ?1 AND (s.goal LIKE ?2 OR t.text LIKE ?2)
                  ORDER BY s.updated_at DESC",
             )

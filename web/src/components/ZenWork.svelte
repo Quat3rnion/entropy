@@ -4,7 +4,8 @@
   // M7.32: images the steps produced (generated images, screenshots) show as a strip of small thumbnails on the line, so Zen never hides them.
   import ChatImage from './ChatImage.svelte';
   import {workLabel, workText} from '../lib/zen.js';
-  let {stats, children, images = []} = $props();
+  // M773: pinned holds approvals and questions from subagents in this run; it shows while the line is collapsed (expanded, the blocks show them).
+  let {stats, children, images = [], pinned = null, pinnedArg = undefined} = $props();
   const uid = 'zw-' + Math.random().toString(36).slice(2, 8);
   let open = $state(false);
   const l = $derived(workLabel(stats));
@@ -20,5 +21,6 @@
       {#each images as im (im.src)}<li><ChatImage src={im.src} alt={im.alt} id={im.id} kind={im.kind} size="mini" lookup={!!im.id} /></li>{/each}
     </ul>
   {/if}
+  {#if pinned && !open}<div class="zen-pinned" data-zen-pinned>{@render pinned(pinnedArg)}</div>{/if}
   <div class="zen-b" id={uid} hidden={!open}>{#if open}{@render children?.()}{/if}</div>
 </div>

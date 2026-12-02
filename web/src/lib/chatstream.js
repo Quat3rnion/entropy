@@ -2,6 +2,7 @@
 // done and error. These helpers parse the stream and fold the events into one turn object, in the order they came. They are pure (no DOM, no
 // fetch), so node tests cover them. The done event carries the same answer as POST /api/chat and is authoritative for the final text.
 import {makeTurn} from './orchestrator.js';
+import {usageOf} from './subagents.js';
 
 /** An incremental SSE parser. push() takes text chunks split anywhere; each complete event calls onEvent(name, data). */
 export function sseParser(onEvent) {
@@ -47,6 +48,7 @@ export const isErrorOutput = s => /^\s*error:/i.test(String(s ?? ''));
 /** Fold one stream event into the turn. Mutates and returns it. now is a millisecond clock. */
 export function applyEvent(turn, name, data, now = 0) {
   const parts = turn.parts, last = parts.at(-1);
+  if (name.startsWith('subagent_') || ((name === 'tool_call' || name === 'tool_result') && isTaskEvent(turn, data))) return applySubagent(turn, name, data, now);
   if (name === 'thinking') {
     if (last?.kind === 'thinking' && last.endedAt === null) last.text += str(data);
     else parts.push({kind: 'thinking', text: str(data), startedAt: now, endedAt: null});
@@ -87,7 +89,92 @@ function endStream(turn) {
   for (const p of turn.parts) {
     if (p.kind === 'tool' && p.state === 'pending') p.state = turn.stopped ? 'stopped' : 'no_result';
     if (p.kind === 'approval' && !p.decision) p.orphan = true;
+    // M773: a subagent with no finished event when the parent stream ends: stopped when the operator stopped, else it ended without a result.
+    if (p.kind === 'subagent') {
+      if (!p.finished) p.status = turn.stopped ? 'stopped' : 'lost';
+      if (p.child.streaming) { unknownThinking(p.child); p.child.stopped = turn.stopped || p.status === 'stopped'; endStream(p.child); }
+    }
   }
+}
+
+const unknownThinking = t => { const p = t.parts.at(-1); if (p?.kind === 'thinking' && p.endedAt === null) p.startedAt = null; };
+
+// ---- M773: subagents ----
+// event: subagent_started {id, parent_session, session_id, agent, description, depth}; event: subagent_event {id, event: {type, data}} with an existing
+// event name and payload; event: subagent_finished {id, status, result_excerpt, usage: {tokens, cost}}. The subagent id is the id of the task tool call,
+// so that call becomes the subagent part instead of a tool row. A child's events fold into part.child with this same reducer (recursion), and events may
+// arrive out of order: a finished or nested event before started creates the part, and started then fills it in without resetting its status.
+export const SUB_STATUSES = ['running', 'done', 'error', 'stopped', 'lost'];
+const subPart = (id, owner) => ({kind: 'subagent', id, sessionId: '', parentSession: '', agent: '', description: '', prompt: '', depth: (owner?.depth ?? 0) + 1,
+  status: 'running', resultExcerpt: '', usage: null, output: '', taskCall: false, started: false, finished: false,
+  child: {id: 'sa-' + id, depth: (owner?.depth ?? 0) + 1, parts: [], streaming: true, stopped: false, streamError: '', context: null}});
+
+/** The subagent part with this id anywhere under parts (depth first), or null. */
+export function findSub(parts, id) {
+  for (const p of parts ?? []) if (p.kind === 'subagent') { if (p.id === id) return p; const f = findSub(p.child.parts, id); if (f) return f; }
+  return null;
+}
+function findSubBySession(parts, sid) {
+  for (const p of parts ?? []) if (p.kind === 'subagent') { if (sid && p.sessionId === sid) return p; const f = findSubBySession(p.child.parts, sid); if (f) return f; }
+  return null;
+}
+function ownerList(parts, target) {
+  if (parts.includes(target)) return parts;
+  for (const p of parts) if (p.kind === 'subagent') { const l = ownerList(p.child.parts, target); if (l) return l; }
+  return null;
+}
+function isTaskEvent(turn, data) {
+  const id = str(data?.id);
+  return (id && !!findSub(turn.parts, id)) || str(data?.name) === 'task';
+}
+function ensureSub(turn, id, now) {
+  let p = findSub(turn.parts, id);
+  if (!p) { closeThinking(turn, now); p = subPart(id, turn); turn.parts.push(p); }
+  return p;
+}
+const setIf = (p, k, v) => { if (typeof v === 'string' && v) p[k] = v; };
+
+function applySubagent(turn, name, data, now) {
+  const d = data && typeof data === 'object' ? data : {}, id = str(d.id);
+  if (name === 'tool_call') {
+    // The task tool call (name "task", arguments {agent, prompt, description}).
+    const a = d.arguments && typeof d.arguments === 'object' ? d.arguments : {};
+    const p = id ? ensureSub(turn, id, now) : (closeThinking(turn, now), turn.parts[turn.parts.push(subPart('task-' + turn.parts.length, turn)) - 1]);
+    p.taskCall = true; p.args = a; if (!p.agent) setIf(p, 'agent', a.agent); if (!p.description) setIf(p, 'description', a.description); setIf(p, 'prompt', a.prompt);
+  } else if (name === 'tool_result') {
+    const p = (id && findSub(turn.parts, id)) || turn.parts.find(x => x.kind === 'subagent' && x.taskCall && !x.output);
+    // A task the controller refused (unknown agent, too many siblings) never starts a child: it stays a generic task tool row.
+    if (p && !p.started && !p.finished && !p.child.parts.length) {
+      const list = ownerList(turn.parts, p), out = str(d.output);
+      list[list.indexOf(p)] = {kind: 'tool', id: p.id, name: 'task', args: p.args ?? {}, state: isErrorOutput(out) ? 'error' : 'done', output: out, truncated: d.truncated === true};
+    } else if (p) { p.output = str(d.output); if (!p.finished && isErrorOutput(p.output)) p.status = 'error'; }
+    else turn.parts.push({kind: 'tool', id, name: 'task', args: null, state: isErrorOutput(d.output) ? 'error' : 'done', output: str(d.output), truncated: d.truncated === true});
+  } else if (name === 'subagent_started') {
+    if (!id) return turn;
+    let p = findSub(turn.parts, id);
+    if (!p) {
+      const owner = findSubBySession(turn.parts, str(d.parent_session));
+      closeThinking(turn, now); p = subPart(id, owner?.child ?? turn); (owner ? owner.child.parts : turn.parts).push(p);
+    }
+    p.started = true; setIf(p, 'agent', d.agent); setIf(p, 'description', d.description); setIf(p, 'sessionId', d.session_id); setIf(p, 'parentSession', d.parent_session);
+    if (Number.isInteger(d.depth) && d.depth > 0) { p.depth = d.depth; p.child.depth = d.depth; }
+    // A sessionless chat: the controller recorded a parent session for this subagent. The page adopts it.
+    if (p.depth <= 1 && p.parentSession && !turn.parentSession && turn.depth === undefined) turn.parentSession = p.parentSession;
+  } else if (name === 'subagent_event') {
+    if (!id) return turn;
+    const e = d.event && typeof d.event === 'object' ? d.event : null, type = str(e?.type);
+    if (!type || type === 'done') return turn;
+    const p = ensureSub(turn, id, now);
+    applyEvent(p.child, type, e.data, now);
+  } else if (name === 'subagent_finished') {
+    if (!id) return turn;
+    const p = ensureSub(turn, id, now), st = str(d.status);
+    p.finished = true; p.status = ['done', 'error', 'stopped'].includes(st) ? st : 'done';
+    p.resultExcerpt = str(d.result_excerpt);
+    p.usage = usageOf(d.usage);
+    if (p.child.streaming) { closeThinking(p.child, now); p.child.stopped = p.status === 'stopped'; endStream(p.child); }
+  }
+  return turn;
 }
 
 /** Apply the done answer. Its text replaces the text streamed after the last tool round; earlier text stays as it came. */

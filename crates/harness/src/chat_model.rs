@@ -80,7 +80,9 @@ pub enum ChatEvent {
         reason: String,
     },
     /// Newly loaded repository guidance. Only paths are streamed.
-    Instructions { paths: Vec<String> },
+    Instructions {
+        paths: Vec<String>,
+    },
     /// The model called a tool.
     ToolCall {
         id: String,
@@ -120,6 +122,86 @@ pub enum ChatEvent {
         estimated: bool,
         compactions: u64,
     },
+    SubagentStarted(Value),
+    SubagentEvent {
+        id: String,
+        event: Box<ChatEvent>,
+    },
+    SubagentFinished(Value),
+}
+
+impl ChatEvent {
+    pub(crate) fn wire(self) -> (&'static str, Value) {
+        match self {
+            Self::Thinking(text) => ("thinking", json!(text)),
+            Self::Delta(text) => ("delta", json!(text)),
+            Self::ModelSwitched { from, to, reason } => (
+                "model_switched",
+                json!({"from":from,"to":to,"reason":reason}),
+            ),
+            Self::Instructions { paths } => ("instructions", json!({"paths":paths})),
+            Self::ToolCall {
+                id,
+                name,
+                arguments,
+            } => (
+                "tool_call",
+                json!({
+                    "id":id,"name":name,"arguments":arguments
+                }),
+            ),
+            Self::ToolResult { id, name, output } => {
+                let output_bytes = output.len();
+                let shown: String = output.chars().take(4000).collect();
+                let truncated = shown.len() < output_bytes;
+                (
+                    "tool_result",
+                    json!({"id":id,"name":name,"output":shown,"truncated":truncated}),
+                )
+            }
+            Self::Context {
+                tokens,
+                window,
+                estimated,
+                compactions,
+            } => (
+                "context",
+                json!({
+                    "tokens":tokens,"window":window,"estimated":estimated,"compactions":compactions
+                }),
+            ),
+            Self::AwaitingApproval {
+                id,
+                name,
+                request_id,
+                arguments,
+                resources,
+                remember_options,
+            } => (
+                "approval",
+                json!({
+                    "id":id,"name":name,"request_id":request_id,"arguments":arguments,
+                    "resources":resources,"remember_options":remember_options
+                }),
+            ),
+            Self::Interaction { id, kind, payload } => (
+                "interaction",
+                json!({"id":id,"kind":kind,"payload":payload}),
+            ),
+            Self::InteractionResolved { id, state } => {
+                ("interaction_resolved", json!({"id":id,"state":state}))
+            }
+            Self::SubagentStarted(data) => ("subagent_started", data),
+            Self::SubagentEvent { id, event } => {
+                let (kind, data) = event.wire();
+                (
+                    "subagent_event",
+                    json!({"id":id,"event":{"type":kind,"data":data}}),
+                )
+            }
+            Self::SubagentFinished(data) => ("subagent_finished", data),
+        }
+    }
 }
 
 /// Splits inline `<think>...</think>` reasoning out of answer text that
@@ -235,10 +317,15 @@ impl<'a> Accumulator<'a> {
 /// (with its `event:` name, if any) to `on_data`. Stops at `[DONE]`.
 pub(crate) fn read_sse(
     response: reqwest::blocking::Response,
+    on_data: impl FnMut(Option<&str>, &str),
+) -> Result<bool, ChatModelError> {
+    read_sse_lines(std::io::BufReader::new(response), on_data)
+}
+
+pub(crate) fn read_sse_lines(
+    reader: impl std::io::BufRead,
     mut on_data: impl FnMut(Option<&str>, &str),
 ) -> Result<bool, ChatModelError> {
-    use std::io::BufRead;
-    let reader = std::io::BufReader::new(response);
     let mut event: Option<String> = None;
     for line in reader.lines() {
         let line = line.map_err(|err| ChatModelError::Decode(err.to_string()))?;

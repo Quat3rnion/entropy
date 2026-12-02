@@ -101,6 +101,35 @@ A recent-actions strip stays inside the console. The decode speed indicator is
 a small floating element on the composer, not part of the global header. Before
 any recorded usage it shows `unknown`.
 
+## Subagents
+
+Start a message with `@agent-name` and a prompt to send that prompt to the
+named agent. The composer lists the agent definitions that apply to the
+selected project. The model can also call `task` in chat and card runs. Each
+child has a new session and its own model context. It uses the same project
+and sandbox rules. Its tool permissions cannot exceed those of its parent.
+Approve a child tool call in the parent chat. A child approval is for one
+call and cannot change an agent's saved permissions.
+
+A parent can run up to four children at once. A child can delegate until the
+third level. The tool returns up to 8 KiB, including the link to the complete
+transcript. Expand the nested block to see the work or open the child session.
+Child transcripts are read-only in chat. If a chat has no session when the
+first task starts, the controller records the current turn in a new parent
+session. It cannot recover earlier unrecorded turns.
+
+Stop cancels active children and closes their provider requests. A sandboxed
+command that is already running can finish or reach its tool timeout. The
+controller does not start another tool or model request after Stop.
+
+The chat stream sends `subagent_started`, `subagent_event` and
+`subagent_finished`. A nested event is `{id, event: {type, data}}` and its
+`type` and `data` use the same format as a chat event. The task call ID matches
+the `id` on the nested block. In a recorded transcript, `subagent` entries hold
+JSON with `id`, `session_id`, `agent`, `description`, `status`,
+`result_excerpt` and, when finished, `usage`. Use `parent_id` on a child
+session to find the parent.
+
 ## Usage
 
 `GET /api/usage` returns input, output, cache read and cache write tokens,
@@ -108,3 +137,9 @@ cost, latency and record count. `output_tokens_per_second` is output tokens
 divided by summed latency across recorded runs. It is an average over recorded
 runs, not a streaming rate. It is null when there are no records or no timing
 data; the UI then shows `unknown` and explains why.
+
+Session usage includes descendants. Use `GET /api/stats?kind=subagent` for
+child work only. The usage export identifies these records with
+`kind: "subagent"` and `parent_session_id`. On Stop, a partial record keeps
+the reported tokens; if prompt tokens were not reported, it marks the
+input estimate with `estimated: true`. Cost can be unknown.

@@ -688,6 +688,7 @@ dependencies = [
  "shlex",
  "thiserror",
  "tiny_http",
+ "tokio",
  "toml",
  "url",
  "uuid",

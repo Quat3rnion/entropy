@@ -78,6 +78,8 @@ pub mod skills;
 pub mod slash_commands;
 mod stats;
 pub mod store;
+#[doc(hidden)]
+pub mod subagents;
 #[cfg(target_os = "linux")]
 mod terminal;
 pub mod tool_permissions;

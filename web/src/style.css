@@ -1444,3 +1444,28 @@ th[aria-sort] .th-dir { color: var(--accent-text); }
 .tc-foot { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--s-1); min-width: 0; max-width: 100%; }
 .tc-foot > .badge { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .tc-foot code { font-size: var(--fs-xs); overflow-wrap: anywhere; }
+/* Subagents (M773): a nested block per subagent in assistant turns and transcripts; the status sets the left bar, like a tool row. The child's
+   steps are indented under a soft rule. Approvals and questions from a collapsed block sit under its header (.sub-asks) or beside a Zen line. */
+.sub { min-width: 0; border: 1px solid var(--line-soft); border-left: 3px solid var(--info); border-radius: var(--r-sm); background: var(--bg); }
+.sub[data-status='done'] { border-left-color: var(--ok); } .sub[data-status='error'] { border-left-color: var(--bad); }
+.sub[data-status='stopped'] { border-left-color: var(--warn); } .sub[data-status='lost'] { border-left-color: var(--line-strong); }
+.sub-h { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1) var(--s-2); min-width: 0; padding-right: var(--s-2); }
+.sub-h:hover { background: var(--surface-2); }
+.sub-t { display: flex; flex: 1 1 16rem; flex-wrap: wrap; align-items: center; gap: var(--s-1) var(--s-2); min-width: 0; min-height: var(--ctl-sm); padding: 2px var(--s-2); border: 0; background: none; color: var(--text); font: inherit; font-size: var(--fs-sm); text-align: left; cursor: pointer; }
+.sub-t:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: var(--r-sm); }
+.sub-t[aria-expanded='true'] .think-chev { transform: rotate(90deg); }
+.sub-k { color: var(--muted); font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: 0.04em; }
+.sub-a { overflow-wrap: anywhere; }
+.sub-d { min-width: 0; color: var(--text-2); overflow-wrap: anywhere; }
+.sub-u { margin-left: auto; white-space: nowrap; }
+.sub-asks, .zen-pinned { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-1); min-width: 0; padding: var(--s-2); border-top: 1px solid var(--line-soft); }
+.zen-pinned { padding: var(--s-1) 0 0; border-top: 0; }
+.sub-asks > .hint, .zen-pinned > .hint { margin: 0; }
+.sub-b { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap-in); min-width: 0; margin: 0 var(--s-2) var(--s-2) var(--s-3); padding-left: var(--s-3); border-left: 2px solid var(--line-soft); }
+.sub-b[hidden] { display: none; }
+.sub-b > p, .sub-tr > p { margin: 0; }
+.sub-tr { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap-in); min-width: 0; }
+.sub-msg { margin: 0; overflow-wrap: anywhere; }
+.sub-res { display: grid; gap: var(--s-1); min-width: 0; padding-top: var(--gap-in); border-top: 1px solid var(--line-soft); }
+.sub-f { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); }
+.c-child { margin: 0 var(--pad-panel) var(--s-2); }

@@ -15,7 +15,7 @@ use crate::agent::{
     AgentError, InferenceRoute, ModelAdapter, ModelMessage, ModelResponse, ModelUsage, ToolCall,
 };
 use crate::chat_model::{
-    join_url, read_sse, status_error, streaming_client, Accumulator, ChatEvent, ChatModelError,
+    join_url, read_sse_lines, status_error, Accumulator, ChatEvent, ChatModelError,
 };
 use crate::concurrency::{ConcurrencyGate, OwnedPermit};
 use crate::model_routing::ModelTarget;
@@ -23,7 +23,10 @@ use crate::provider_config::{ProviderConfig, ProviderKind, ProviderProtocol, Pro
 use crate::usage::UsageSample;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::future::{poll_fn, Future};
+use std::io::{self, Cursor, Read};
 use std::sync::{mpsc, Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime};
 
 /// One model turn: answer text, reasoning, and the tools it asked to call.
@@ -44,7 +47,7 @@ struct FirstToken {
 }
 
 impl FirstToken {
-    fn new(started: Instant, response: &reqwest::blocking::Response) -> Self {
+    fn new(started: Instant, response: &reqwest::Response) -> Self {
         Self {
             started,
             elapsed: std::cell::Cell::new(None),
@@ -103,7 +106,7 @@ fn parse_arguments(raw: &str) -> Value {
     serde_json::from_str(raw).unwrap_or_else(|_| json!({ "_raw": raw }))
 }
 
-fn is_event_stream(response: &reqwest::blocking::Response) -> bool {
+fn is_event_stream(response: &reqwest::Response) -> bool {
     response
         .headers()
         .get("content-type")
@@ -114,7 +117,8 @@ fn is_event_stream(response: &reqwest::blocking::Response) -> bool {
 /// Providers can echo rejected request bodies. Do not return an upstream
 /// error body when the request included image bytes.
 fn request_status_error(
-    response: reqwest::blocking::Response,
+    io: &RequestIo<'_>,
+    response: reqwest::Response,
     secret: Option<&str>,
     messages: &[ModelMessage],
 ) -> ChatModelError {
@@ -142,7 +146,11 @@ fn request_status_error(
             "HTTP {status}: provider rejected a request containing images"
         ))
     } else {
-        status_error(status, &response.text().unwrap_or_default(), secret)
+        status_error(
+            status,
+            &io.run(|| response.text()).unwrap_or_default(),
+            secret,
+        )
     };
     match error {
         ChatModelError::Http(message)
@@ -154,6 +162,107 @@ fn request_status_error(
             }
         }
         other => other,
+    }
+}
+
+/// A synchronous facade for the provider request and its body. Dropping the
+/// selected I/O future on Stop closes our stream without abandoning a thread.
+struct RequestIo<'a> {
+    runtime: tokio::runtime::Runtime,
+    client: reqwest::Client,
+    cancellation: Option<&'a crate::subagents::Cancellation>,
+    partial_usage: std::cell::RefCell<Option<UsageSample>>,
+}
+
+impl<'a> RequestIo<'a> {
+    fn new(
+        cancellation: Option<&'a crate::subagents::Cancellation>,
+    ) -> Result<Self, ChatModelError> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| ChatModelError::Http(err.to_string()))?;
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(900))
+            .build()
+            .map_err(transport_error)?;
+        Ok(Self {
+            runtime,
+            client,
+            cancellation,
+            partial_usage: Default::default(),
+        })
+    }
+
+    fn run<T, F: Future<Output = Result<T, reqwest::Error>>>(
+        &self,
+        request: impl FnOnce() -> F,
+    ) -> Result<T, ChatModelError> {
+        self.runtime.block_on(async {
+            let request = request();
+            let Some(token) = self.cancellation else {
+                return request.await.map_err(transport_error);
+            };
+            let mut request = std::pin::pin!(request);
+            let mut wake = tokio::time::interval(Duration::from_millis(50));
+            poll_fn(|cx| {
+                if token.stopped() {
+                    return Poll::Ready(Err(ChatModelError::Http("session stopped".into())));
+                }
+                // Tick again even when the socket has no new data to wake us.
+                while wake.poll_tick(cx).is_ready() {}
+                request
+                    .as_mut()
+                    .poll(cx)
+                    .map(|result| result.map_err(transport_error))
+            })
+            .await
+        })
+    }
+
+    fn sse(
+        &self,
+        response: reqwest::Response,
+        on_data: impl FnMut(Option<&str>, &str),
+    ) -> Result<bool, ChatModelError> {
+        struct ResponseRead<'a, 'b> {
+            io: &'a RequestIo<'b>,
+            response: reqwest::Response,
+            pending: Cursor<Vec<u8>>,
+        }
+        impl Read for ResponseRead<'_, '_> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                loop {
+                    let read = self.pending.read(buffer)?;
+                    if read > 0 || buffer.is_empty() {
+                        return Ok(read);
+                    }
+                    let Some(chunk) = self
+                        .io
+                        .run(|| self.response.chunk())
+                        .map_err(io::Error::other)?
+                    else {
+                        return Ok(0);
+                    };
+                    self.pending = Cursor::new(chunk.to_vec());
+                }
+            }
+        }
+        read_sse_lines(
+            io::BufReader::new(ResponseRead {
+                io: self,
+                response,
+                pending: Cursor::default(),
+            }),
+            on_data,
+        )
+    }
+
+    fn capture_partial(&self, sample: &UsageSample) {
+        if self.cancellation.is_some_and(|token| token.stopped()) {
+            self.partial_usage.replace(Some(sample.clone()));
+        }
     }
 }
 
@@ -200,6 +309,24 @@ pub fn converse(
     tools: &[Value],
     sink: &mut dyn FnMut(ChatEvent),
 ) -> Result<Turn, ChatModelError> {
+    converse_with(
+        &RequestIo::new(None)?,
+        provider,
+        secret,
+        messages,
+        tools,
+        sink,
+    )
+}
+
+fn converse_with(
+    io: &RequestIo<'_>,
+    provider: &ProviderConfig,
+    secret: Option<&str>,
+    messages: &[ModelMessage],
+    tools: &[Value],
+    sink: &mut dyn FnMut(ChatEvent),
+) -> Result<Turn, ChatModelError> {
     let endpoint = provider
         .endpoint
         .as_deref()
@@ -207,11 +334,11 @@ pub fn converse(
         .ok_or(ChatModelError::MissingEndpoint)?;
     let tools = normalized(tools);
     match provider.protocol {
-        ProviderProtocol::OpenAI => openai(provider, endpoint, secret, messages, &tools, sink),
+        ProviderProtocol::OpenAI => openai(io, provider, endpoint, secret, messages, &tools, sink),
         ProviderProtocol::Anthropic => {
-            anthropic(provider, endpoint, secret, messages, &tools, sink)
+            anthropic(io, provider, endpoint, secret, messages, &tools, sink)
         }
-        ProviderProtocol::Gemini => gemini(provider, endpoint, secret, messages, &tools, sink),
+        ProviderProtocol::Gemini => gemini(io, provider, endpoint, secret, messages, &tools, sink),
     }
 }
 
@@ -258,6 +385,7 @@ fn openai_messages(messages: &[ModelMessage]) -> Vec<Value> {
 }
 
 fn openai(
+    io: &RequestIo<'_>,
     provider: &ProviderConfig,
     endpoint: &str,
     secret: Option<&str>,
@@ -286,13 +414,13 @@ fn openai(
             .collect::<Vec<_>>());
     }
     let started = Instant::now();
-    let mut request = streaming_client()?.post(join_url(endpoint, "chat/completions"));
+    let mut request = io.client.post(join_url(endpoint, "chat/completions"));
     if let Some(secret) = secret {
         request = request.bearer_auth(secret);
     }
-    let response = request.json(&body).send().map_err(transport_error)?;
+    let response = io.run(|| request.json(&body).send())?;
     if !response.status().is_success() {
-        return Err(request_status_error(response, secret, messages));
+        return Err(request_status_error(io, response, secret, messages));
     }
     let first = FirstToken::new(started, &response);
     let mut observe = |event| {
@@ -323,7 +451,7 @@ fn openai(
     if first.streaming {
         let mut stream_error = false;
         let mut complete = false;
-        let end = read_sse(response, |event, data| {
+        let end = io.sse(response, |event, data| {
             let Ok(chunk) = serde_json::from_str::<Value>(data) else {
                 return;
             };
@@ -368,6 +496,7 @@ fn openai(
             }
             usage(&chunk["usage"], &mut sample);
         });
+        io.capture_partial(&sample);
         if stream_error {
             return Err(ChatModelError::Http(
                 "provider returned an error in the stream".into(),
@@ -375,7 +504,7 @@ fn openai(
         }
         check_stream(end, complete, first.elapsed.get().is_some())?;
     } else {
-        let raw = response.text().map_err(transport_error)?;
+        let raw = io.run(|| response.text())?;
         let parsed: Value =
             serde_json::from_str(&raw).map_err(|err| ChatModelError::Decode(err.to_string()))?;
         let message = &parsed["choices"][0]["message"];
@@ -486,6 +615,7 @@ fn anthropic_messages(messages: &[ModelMessage]) -> Vec<Value> {
 }
 
 fn anthropic(
+    io: &RequestIo<'_>,
     provider: &ProviderConfig,
     endpoint: &str,
     secret: Option<&str>,
@@ -504,15 +634,16 @@ fn anthropic(
         body["tools"] = json!(tools);
     }
     let started = Instant::now();
-    let mut request = streaming_client()?
+    let mut request = io
+        .client
         .post(join_url(endpoint, "v1/messages"))
         .header("anthropic-version", "2023-06-01");
     if let Some(secret) = secret {
         request = request.header("x-api-key", secret);
     }
-    let response = request.json(&body).send().map_err(transport_error)?;
+    let response = io.run(|| request.json(&body).send())?;
     if !response.status().is_success() {
-        return Err(request_status_error(response, secret, messages));
+        return Err(request_status_error(io, response, secret, messages));
     }
     let first = FirstToken::new(started, &response);
     let mut observe = |event| {
@@ -526,7 +657,7 @@ fn anthropic(
     if first.streaming {
         let mut stream_error = false;
         let mut complete = false;
-        let end = read_sse(response, |name, data| {
+        let end = io.sse(response, |name, data| {
             let Ok(event) = serde_json::from_str::<Value>(data) else {
                 return;
             };
@@ -602,6 +733,7 @@ fn anthropic(
                 _ => {}
             }
         });
+        io.capture_partial(&sample);
         if stream_error {
             return Err(ChatModelError::Http(
                 "provider returned an error in the stream".into(),
@@ -609,7 +741,7 @@ fn anthropic(
         }
         check_stream(end, complete, first.elapsed.get().is_some())?;
     } else {
-        let raw = response.text().map_err(transport_error)?;
+        let raw = io.run(|| response.text())?;
         let parsed: Value =
             serde_json::from_str(&raw).map_err(|err| ChatModelError::Decode(err.to_string()))?;
         for (index, block) in parsed["content"]
@@ -667,6 +799,7 @@ fn anthropic(
 // ---------------------------------------------------------------- Gemini --
 
 fn gemini(
+    io: &RequestIo<'_>,
     provider: &ProviderConfig,
     endpoint: &str,
     secret: Option<&str>,
@@ -737,16 +870,17 @@ fn gemini(
             .collect::<Vec<_>>()}]);
     }
     let started = Instant::now();
-    let response = streaming_client()?
-        .post(format!("{endpoint}/v1beta/models/{model}:generateContent"))
-        .header("x-goog-api-key", secret.unwrap_or(""))
-        .json(&body)
-        .send()
-        .map_err(transport_error)?;
+    let response = io.run(|| {
+        io.client
+            .post(format!("{endpoint}/v1beta/models/{model}:generateContent"))
+            .header("x-goog-api-key", secret.unwrap_or(""))
+            .json(&body)
+            .send()
+    })?;
     if !response.status().is_success() {
-        return Err(request_status_error(response, secret, messages));
+        return Err(request_status_error(io, response, secret, messages));
     }
-    let raw = response.text().map_err(transport_error)?;
+    let raw = io.run(|| response.text())?;
     let parsed: Value =
         serde_json::from_str(&raw).map_err(|err| ChatModelError::Decode(err.to_string()))?;
     let mut acc = Accumulator::new(sink);
@@ -859,6 +993,7 @@ pub struct ProviderAdapter {
     events: Option<Mutex<mpsc::Sender<ChatEvent>>>,
     record: Arc<Mutex<AdapterRecord>>,
     context_sink: Option<ContextSink>,
+    cancellation: Option<crate::subagents::Cancellation>,
 }
 
 struct ActiveTarget {
@@ -939,12 +1074,13 @@ impl ProviderAdapter {
                 ..Default::default()
             })),
             context_sink: None,
+            cancellation: None,
         }
     }
 
     pub(crate) fn with_failover(
         mut self,
-        permit: OwnedPermit,
+        permit: impl Into<Option<OwnedPermit>>,
         failover: Failover,
         remaining: Vec<ModelTarget>,
     ) -> Self {
@@ -954,9 +1090,30 @@ impl ProviderAdapter {
             .into_iter()
             .filter(|target| seen.insert((target.provider_id.clone(), target.model.clone())))
             .collect();
-        active.permit = Some(permit);
+        active.permit = permit.into();
         self.fallback = Some(failover);
         self
+    }
+
+    pub(crate) fn with_cancellation(
+        mut self,
+        cancellation: crate::subagents::Cancellation,
+    ) -> Self {
+        self.cancellation = Some(cancellation);
+        self
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancellation
+            .as_ref()
+            .is_some_and(|token| token.stopped())
+    }
+
+    fn check_cancelled(&self) -> Result<(), AgentError> {
+        if self.cancelled() {
+            return Err(AgentError::Tool("session stopped".into()));
+        }
+        Ok(())
     }
 
     /// Persist each context measurement as the latest snapshot of a scope.
@@ -990,6 +1147,12 @@ impl ModelAdapter for ProviderAdapter {
         self.initial_route
     }
 
+    fn yield_provider(&self) {
+        if let Ok(mut active) = self.active.lock() {
+            drop(active.permit.take());
+        }
+    }
+
     fn accepts_images(&self) -> bool {
         self.active
             .lock()
@@ -1009,6 +1172,7 @@ impl ModelAdapter for ProviderAdapter {
     }
 
     fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
+        self.check_cancelled()?;
         // The agent loop has no turn limit of its own; a model that keeps
         // calling tools is stopped here with an honest error.
         if self
@@ -1026,7 +1190,7 @@ impl ModelAdapter for ProviderAdapter {
             .as_ref()
             .and_then(|sender| sender.lock().ok().map(|sender| sender.clone()));
         let mut sink = |event: ChatEvent| {
-            if let Some(sender) = &events {
+            if let Some(sender) = events.as_ref().filter(|_| !self.cancelled()) {
                 let _ = sender.send(event);
             }
         };
@@ -1034,10 +1198,32 @@ impl ModelAdapter for ProviderAdapter {
             .active
             .lock()
             .map_err(|err| AgentError::Tool(err.to_string()))?;
+        if let Some(failover) = self.fallback.as_ref().filter(|_| active.permit.is_none()) {
+            let deadline = Instant::now() + Duration::from_secs(45);
+            loop {
+                self.check_cancelled()?;
+                let wait = deadline.saturating_duration_since(Instant::now());
+                match failover
+                    .gate
+                    .acquire_owned(&active.provider.id, wait.min(Duration::from_millis(100)))
+                {
+                    Ok(permit) => {
+                        active.permit = Some(permit);
+                        break;
+                    }
+                    Err(crate::concurrency::GateError::Busy { .. }) if !wait.is_zero() => continue,
+                    Err(err) => return Err(AgentError::Tool(err.to_string())),
+                }
+            }
+        }
         let mut retries = 0;
+        let io = RequestIo::new(self.cancellation.as_ref())
+            .map_err(|err| AgentError::Tool(err.to_string()))?;
         let turn = loop {
+            self.check_cancelled()?;
             let started = Instant::now();
-            match converse(
+            match converse_with(
+                &io,
                 &active.provider,
                 active.secret.as_deref(),
                 messages,
@@ -1045,6 +1231,29 @@ impl ModelAdapter for ProviderAdapter {
                 &mut sink,
             ) {
                 Ok(turn) => break turn,
+                Err(_) if self.cancelled() => {
+                    let latency = (started.elapsed().as_millis() as u64).max(1);
+                    let mut partial = io.partial_usage.take().unwrap_or_default();
+                    let estimated = partial.input_tokens == 0
+                        && partial.cache_read_tokens == 0
+                        && partial.cache_write_tokens == 0;
+                    if estimated {
+                        let prompt = messages.iter().map(message_tokens).sum::<usize>()
+                            + crate::compaction::estimate_tokens(
+                                &serde_json::to_string(&self.tools).unwrap_or_default(),
+                            );
+                        partial.input_tokens = prompt as u64;
+                    }
+                    partial.latency_ms = latency;
+                    let protocol = active.provider.protocol;
+                    let usage = active.usage.last_mut().expect("active model usage");
+                    usage.metrics.requests += 1;
+                    usage.metrics.estimated |= estimated;
+                    accumulate(&mut usage.sample, &partial, protocol, usage.turns == 0);
+                    usage.turns += 1;
+                    drop(active.permit.take());
+                    return Err(AgentError::Tool("session stopped".into()));
+                }
                 Err(error) => {
                     let latency = (started.elapsed().as_millis() as u64).max(1);
                     let usage = active.usage.last_mut().expect("active model usage");
@@ -1060,7 +1269,15 @@ impl ModelAdapter for ProviderAdapter {
                         let requested = retry_after.unwrap_or_default();
                         if retries < 2 && requested <= Duration::from_secs(30) {
                             let backoff = Duration::from_millis(100 * (1 << retries));
-                            std::thread::sleep(requested.max(backoff));
+                            let deadline = Instant::now() + requested.max(backoff);
+                            while Instant::now() < deadline {
+                                self.check_cancelled()?;
+                                std::thread::sleep(
+                                    deadline
+                                        .saturating_duration_since(Instant::now())
+                                        .min(Duration::from_millis(100)),
+                                );
+                            }
                             retries += 1;
                             continue;
                         }

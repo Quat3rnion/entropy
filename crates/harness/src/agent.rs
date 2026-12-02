@@ -10,6 +10,7 @@ use crate::lifecycle::{Lifecycle, TerminalKind};
 use crate::model_routing::{ModelRouteStore, ModelTarget};
 use crate::provider_config::{AuthStatus, ProviderKind, ProviderStore};
 use crate::sessions::{InjectionKind, SessionRegistry, SessionStatus};
+use crate::subagents::{SubagentRun, Tasks};
 use crate::tool_permissions::{ApprovalScope, CallAuthorization, CallPolicy, PermissionStore};
 use crate::tools::{ToolContext, ToolEgress, ToolRegistry, ToolResult};
 use crate::traces::{TraceEvent, TraceOutcome, TraceStore};
@@ -167,6 +168,7 @@ pub struct InferenceMeasurements {
     pub errors: u64,
     pub reasoning_tokens: u64,
     pub ttft_ms: Option<u64>,
+    pub estimated: bool,
 }
 
 #[derive(Clone)]
@@ -180,6 +182,8 @@ pub struct ModelUsage {
 pub trait ModelAdapter: Send {
     fn route(&self) -> InferenceRoute;
     fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError>;
+    /// A parent waiting synchronously for task results is not using inference.
+    fn yield_provider(&self) {}
     fn accepts_images(&self) -> bool {
         false
     }
@@ -370,6 +374,14 @@ pub struct RunOptions<'a> {
     /// Workers keep the default (a tool error ends the run).
     pub tool_errors_to_model: bool,
     pub checkpoint: Option<crate::checkpoints::RunScope<'a>>,
+    #[doc(hidden)]
+    pub subagent: Option<SubagentRun<'a>>,
+    #[doc(hidden)]
+    pub task_parent: Option<&'a Mutex<Option<crate::sessions::Session>>>,
+    #[doc(hidden)]
+    pub task_attachments: &'a [&'a str],
+    #[doc(hidden)]
+    pub first_task: Option<ToolCall>,
 }
 
 impl Default for RunOptions<'_> {
@@ -402,6 +414,10 @@ impl Default for RunOptions<'_> {
             observer: None,
             tool_errors_to_model: false,
             checkpoint: None,
+            subagent: None,
+            task_parent: None,
+            task_attachments: &[],
+            first_task: None,
         }
     }
 }
@@ -484,6 +500,9 @@ fn record_tool(
     arguments: &serde_json::Value,
     output: &str,
 ) {
+    if name == "task" && output.contains("\n\nfull transcript: session ses-") {
+        return;
+    }
     if let (Some(sessions), Some(id)) = (sessions, session_id) {
         let arguments = display_tool_arguments(name, arguments);
         let entry = serde_json::json!({"name": name, "arguments": arguments, "output": output});
@@ -599,6 +618,11 @@ impl AgentLoop {
         #[cfg(target_os = "linux")]
         let mut terminal_brief = String::new();
         #[cfg(target_os = "linux")]
+        let inherited_workstation = options
+            .subagent
+            .as_ref()
+            .and_then(|child| child.workstation);
+        #[cfg(target_os = "linux")]
         let workstation = if let (Some(interactions), Some(project)) =
             (options.interactions, ctx.services.project.as_deref())
         {
@@ -619,9 +643,9 @@ impl AgentLoop {
                     &sandbox.settings.workstation,
                     true,
                 )?;
-                let session = interactions
+                let session = options
                     .session_id
-                    .or(options.session_id)
+                    .or(interactions.session_id)
                     .or_else(|| {
                         ctx.services
                             .attachment_scope
@@ -630,8 +654,7 @@ impl AgentLoop {
                     })
                     .unwrap_or(&ctx.card_id);
                 let card_run = interactions.card_id.is_some() && options.run_id.is_some();
-                let overlay = sandbox
-                    .confined()
+                let overlay = (inherited_workstation.is_none() && sandbox.confined())
                     .then(|| {
                         station.begin(
                             &sandbox,
@@ -654,6 +677,14 @@ impl AgentLoop {
         } else {
             None
         };
+        #[cfg(target_os = "linux")]
+        let work = inherited_workstation.or(workstation.as_ref());
+        let cancellation = options.interactions.and_then(|scope| {
+            options
+                .session_id
+                .or(scope.session_id)
+                .map(|id| crate::subagents::Cancellation::new(&scope.controller.sessions, id))
+        });
         let tool_run = options
             .interactions
             .map(|interaction| crate::tools::ToolRun {
@@ -667,8 +698,9 @@ impl AgentLoop {
                     })
                 }),
                 observer: options.observer,
+                cancellation: cancellation.as_ref(),
                 #[cfg(target_os = "linux")]
-                workstation: workstation.as_ref(),
+                workstation: work,
             });
         let attempt_id = format!("attempt-{}", uuid::Uuid::new_v4());
         let session_id = options.session_id.map(str::to_string);
@@ -677,13 +709,75 @@ impl AgentLoop {
             scope: ApprovalScope {
                 project: ctx.services.project.as_deref(),
                 session: options
-                    .session_id
+                    .subagent
+                    .as_ref()
+                    .map(|child| child.approval_session_id)
+                    .or(options.session_id)
                     .or_else(|| options.interactions.and_then(|scope| scope.session_id)),
-                caller: &ctx.card_id,
+                caller: options
+                    .session_id
+                    .filter(|_| options.subagent.is_some())
+                    .unwrap_or(&ctx.card_id),
             },
             agent: &agent_name,
             ctx,
         });
+        let controller_session = options.interactions.and_then(|scope| {
+            options
+                .session_id
+                .or(scope.session_id)
+                .map(|id| (scope.controller, id))
+        });
+        let local_parent = Mutex::new(
+            controller_session
+                .and_then(|(controller, id)| controller.sessions.get(id).ok().flatten()),
+        );
+        let parent = options.task_parent.unwrap_or(&local_parent);
+        let tasks = options.interactions.map(|scope| Tasks {
+            controller: scope.controller,
+            ctx,
+            policy,
+            options: &options,
+            parent_agent: &agent_name,
+            observer: options.observer,
+            parent,
+            #[cfg(target_os = "linux")]
+            workstation: work,
+        });
+        let ancestors = options
+            .subagent
+            .as_ref()
+            .map_or(&[][..], |child| &child.ancestors);
+        let allows = |name: &String| {
+            options
+                .agent
+                .is_none_or(|agent| agent.tool_allow.is_empty() || agent.tool_allow.contains(name))
+                && options.subagent.as_ref().is_none_or(|child| {
+                    child
+                        .allowlists
+                        .iter()
+                        .all(|allow| allow.is_empty() || allow.contains(name))
+                })
+        };
+        let cancelled = || {
+            options.interactions.is_some_and(|scope| {
+                parent
+                    .lock()
+                    .ok()
+                    .and_then(|entry| entry.as_ref().map(|s| s.id.clone()))
+                    .is_some_and(|id| scope.controller.sessions.is_stopped(&id))
+            })
+        };
+        let task = |call: &ToolCall| {
+            tasks
+                .as_ref()
+                .ok_or_else(|| {
+                    crate::tools::ToolError::Workspace(
+                        "task requires an active controller run".into(),
+                    )
+                })?
+                .call(call, options.audit_goal.unwrap_or(goal))
+        };
         let mut system = match options.agent {
             Some(agent) => format!("{}\n\n{}", agent.soul_md, agent.system_prompt),
             None => "You are a harness worker. Use tools, then finish with text.".to_string(),
@@ -797,7 +891,12 @@ impl AgentLoop {
                 });
                 let mut tool_image_positions = VecDeque::new();
                 let mut steps = Vec::new();
+                let mut first_task = options.first_task.clone();
+                let mut task_ids = std::collections::HashSet::new();
                 loop {
+                    if cancelled() {
+                        return Ok(steps);
+                    }
                     if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
                         if sessions.is_stopped(id) {
                             emit_trace(
@@ -958,10 +1057,19 @@ impl AgentLoop {
                         }
                     }
 
-                    requests += 1;
-                    let response = adapter.infer(&messages).inspect_err(|_| {
-                        inference_errors += 1;
-                    })?;
+                    let direct = first_task.is_some();
+                    let response = if let Some(call) = first_task.take() {
+                        ModelResponse::ToolCalls(vec![call])
+                    } else {
+                        requests += 1;
+                        let result = adapter.infer(&messages).inspect_err(|_| {
+                            inference_errors += 1;
+                        });
+                        if cancelled() {
+                            return Ok(steps);
+                        }
+                        result?
+                    };
                     match response {
                         ModelResponse::ModelSwitched { from, to, reason } => {
                             let detail = format!("model switched from {from} to {to}: {reason}");
@@ -1020,9 +1128,18 @@ impl AgentLoop {
                             );
                             return Ok(steps);
                         }
-                        ModelResponse::ToolCalls(calls) => {
+                        ModelResponse::ToolCalls(mut calls) => {
                             if calls.is_empty() {
                                 return Ok(steps);
+                            }
+                            if calls.iter().any(|call| call.name == "task") {
+                                adapter.yield_provider();
+                            }
+                            for call in calls.iter_mut().filter(|call| call.name == "task") {
+                                if !task_ids.insert(call.id.clone()) {
+                                    call.id = format!("task-{}", uuid::Uuid::new_v4());
+                                    task_ids.insert(call.id.clone());
+                                }
                             }
                             messages.push(ModelMessage::Assistant {
                                 text: String::new(),
@@ -1075,15 +1192,18 @@ impl AgentLoop {
                                     {
                                         return false;
                                     }
-                                    let allowed = options.agent.is_none_or(|agent| {
-                                        agent.tool_allow.is_empty()
-                                            || agent.tool_allow.contains(&call.name)
-                                    });
+                                    let allowed = allows(&call.name);
                                     allowed
                                         && call_policy.as_ref().is_none_or(|policy| {
-                                            policy.check(&call.name, &call.arguments).is_ok_and(
-                                                |check| !check.denied && check.ask.is_empty(),
-                                            )
+                                            policy
+                                                .check_inherited(
+                                                    &call.name,
+                                                    &call.arguments,
+                                                    ancestors,
+                                                )
+                                                .is_ok_and(|check| {
+                                                    !check.denied && check.ask.is_empty()
+                                                })
                                         })
                                 });
                             if parallel {
@@ -1093,6 +1213,10 @@ impl AgentLoop {
                                 // at a time. Observability and effects stay in
                                 // the parent, which records them after the join.
                                 let track_paths = instructions.is_some();
+                                let task = &task;
+                                let cancelled = &cancelled;
+                                let child_tool_run =
+                                    tool_run.as_ref().filter(|_| options.subagent.is_some());
                                 let outcomes: Vec<_> = std::thread::scope(|scope| {
                                     let registry = &self.tools;
                                     let handles: Vec<_> = calls
@@ -1101,7 +1225,25 @@ impl AgentLoop {
                                             let egress = &egress;
                                             scope.spawn(move || {
                                                 let mut paths = Default::default();
-                                                let result = registry
+                                                let result = if cancelled() {
+                                                    Err(crate::tools::ToolError::Workspace("session stopped".into()))
+                                                } else if call.name == "task" || child_tool_run.is_some() {
+                                                    if let Some(reason) = plugin_event(
+                                                        options.plugins, "tool_call",
+                                                        serde_json::json!({"tool":call.name,"arguments":call.arguments,
+                                                            "agent":ctx.owner,"card_id":ctx.card_id}),
+                                                        true,
+                                                    ) {
+                                                        Err(crate::tools::ToolError::Workspace(format!("{} blocked by plugin: {reason}", call.name)))
+                                                    } else if call.name == "task" {
+                                                        task(call)
+                                                    } else {
+                                                        registry.call_in_run(
+                                                            &call.name, &call.arguments, ctx, egress, child_tool_run,
+                                                            track_paths.then_some(&mut paths),
+                                                        )
+                                                    }
+                                                } else { registry
                                                     .call_in_run(
                                                         &call.name,
                                                         &call.arguments,
@@ -1109,7 +1251,7 @@ impl AgentLoop {
                                                         egress,
                                                         None,
                                                         track_paths.then_some(&mut paths),
-                                                    )
+                                                    ) }
                                                     .map_err(|e| e.to_string());
                                                 (result, paths)
                                             })
@@ -1127,6 +1269,9 @@ impl AgentLoop {
                                         })
                                         .collect()
                                 });
+                                if cancelled() {
+                                    return Ok(steps);
+                                }
                                 for (call, (outcome, _)) in calls.iter().zip(&outcomes) {
                                     if outcome
                                         .as_ref()
@@ -1199,17 +1344,16 @@ impl AgentLoop {
                                 continue;
                             }
                             for call in calls {
+                                if cancelled() {
+                                    return Ok(steps);
+                                }
                                 let count = usage_tools.entry(call.name.clone()).or_default();
-                                if let Some(agent) = options.agent {
-                                    if !agent.tool_allow.is_empty()
-                                        && !agent.tool_allow.contains(&call.name)
-                                    {
-                                        count.errors += 1;
-                                        return Err(AgentError::Tool(format!(
-                                            "tool {} is not allowed for agent {}",
-                                            call.name, agent.name
-                                        )));
-                                    }
+                                if !allows(&call.name) {
+                                    count.errors += 1;
+                                    return Err(AgentError::Tool(format!(
+                                        "tool {} is not allowed for agent {}",
+                                        call.name, agent_name
+                                    )));
                                 }
                                 if let Some(reason) = plugin_event(
                                     options.plugins,
@@ -1259,10 +1403,12 @@ impl AgentLoop {
                                         .approval_wait
                                         .unwrap_or(std::time::Duration::from_secs(45));
                                     let authorization =
-                                        policy.authorize(
+                                        policy.authorize_inherited(
                                             &call.name,
                                             &call.arguments,
                                             wait,
+                                            ancestors,
+                                            cancelled,
                                             |request| {
                                                 emit_trace(
                                                     options.traces,
@@ -1339,6 +1485,9 @@ impl AgentLoop {
                                         }
                                     }
                                 }
+                                if cancelled() {
+                                    return Ok(steps);
+                                }
                                 emit_trace(
                                     options.traces,
                                     &trace_id,
@@ -1391,6 +1540,9 @@ impl AgentLoop {
                                     }
                                 } else {
                                     let mut execute = || {
+                                        if call.name == "task" {
+                                            return task(&call);
+                                        }
                                         self.tools.call_in_run(
                                             &call.name,
                                             &call.arguments,
@@ -1514,6 +1666,9 @@ impl AgentLoop {
                                     tool: Some(call.name),
                                     result,
                                 });
+                            }
+                            if direct {
+                                return Ok(steps);
                             }
                             // Protocols require all results for a multi-tool
                             // call before the next user content.
@@ -1671,6 +1826,12 @@ impl AgentLoop {
             }
         }
         if let Some(ledger) = options.usage {
+            let recorded_parent = options.task_parent.and_then(|parent| {
+                parent
+                    .lock()
+                    .ok()
+                    .and_then(|session| session.as_ref().map(|s| s.id.clone()))
+            });
             let fallback_model = options
                 .agent
                 .map(|a| a.model.clone())
@@ -1705,8 +1866,9 @@ impl AgentLoop {
                 let _ = ledger.record_with_details(
                     &UsageRecord {
                         id: format!("usage-{}", uuid::Uuid::new_v4()),
-                        session_id: options
-                            .usage_session_id
+                        session_id: recorded_parent
+                            .as_deref()
+                            .or(options.usage_session_id)
                             .map(str::to_string)
                             .or_else(|| session_id.clone())
                             .unwrap_or_default(),
@@ -1726,8 +1888,17 @@ impl AgentLoop {
                                 .filter(|m| !m.is_empty())
                         }),
                         kind: options.usage_kind,
-                        card_id: (options.usage_kind == UsageKind::Card)
-                            .then(|| ctx.card_id.clone()),
+                        card_id: options
+                            .interactions
+                            .and_then(|scope| scope.card_id.map(str::to_string))
+                            .or_else(|| {
+                                (options.usage_kind == UsageKind::Card).then(|| ctx.card_id.clone())
+                            }),
+                        parent_session_id: options
+                            .subagent
+                            .as_ref()
+                            .map(|child| child.parent_session_id.to_string()),
+                        estimated: metrics.estimated,
                         reasoning_tokens: metrics.reasoning_tokens,
                         requests: metrics.requests,
                         errors: metrics.errors,

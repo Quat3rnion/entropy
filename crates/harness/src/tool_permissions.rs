@@ -11,7 +11,7 @@ use std::time::Instant;
 use uuid::Uuid;
 
 const APPROVAL_COLUMNS: &str =
-    "id, agent, tool, arguments_hash, state, created_at, project, session, scope_key, resources";
+    "id, agent, tool, arguments_hash, state, created_at, project, session, scope_key, resources, once_only";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -631,10 +631,28 @@ pub(crate) struct CallPolicy<'a> {
 }
 
 impl CallPolicy<'_> {
-    pub(crate) fn check(&self, tool: &str, args: &Value) -> Result<ToolCheck, String> {
+    pub(crate) fn check_inherited(
+        &self,
+        tool: &str,
+        args: &Value,
+        ancestors: &[String],
+    ) -> Result<ToolCheck, String> {
         let set = self.store.get(self.agent)?;
-        ToolCheck::evaluate(&set, tool, args, self.ctx)
-            .map_err(|err| format!("invalid permission resource for {tool}: {err}"))
+        let evaluate = |set: &PermissionSet| {
+            ToolCheck::evaluate(set, tool, args, self.ctx)
+                .map_err(|err| format!("invalid permission resource for {tool}: {err}"))
+        };
+        let mut effective = evaluate(&set)?;
+        for ancestor in ancestors {
+            let parent = evaluate(&self.store.get(ancestor)?)?;
+            effective.denied |= parent.denied;
+            for resource in parent.ask {
+                if !effective.ask.contains(&resource) {
+                    effective.ask.push(resource);
+                }
+            }
+        }
+        Ok(effective)
     }
 
     /// The dispatchers share the same resource, approval and recheck rules.
@@ -645,7 +663,19 @@ impl CallPolicy<'_> {
         wait: Duration,
         on_pending: impl FnOnce(&ApprovalRequest),
     ) -> Result<CallAuthorization, String> {
-        let check = self.check(tool, args)?;
+        self.authorize_inherited(tool, args, wait, &[], || false, on_pending)
+    }
+
+    pub(crate) fn authorize_inherited(
+        &self,
+        tool: &str,
+        args: &Value,
+        wait: Duration,
+        ancestors: &[String],
+        cancelled: impl Fn() -> bool,
+        on_pending: impl FnOnce(&ApprovalRequest),
+    ) -> Result<CallAuthorization, String> {
+        let check = self.check_inherited(tool, args, ancestors)?;
         let denied = || format!("tool {tool} is denied for agent {}", self.agent);
         if check.denied {
             return Err(denied());
@@ -653,31 +683,44 @@ impl CallPolicy<'_> {
         let remembered = |check: &ToolCheck| {
             if check.ask.is_empty() {
                 Ok(true)
-            } else {
+            } else if ancestors.is_empty() {
                 self.store
                     .session_allows(&self.scope, self.agent, tool, &check.ask)
+            } else {
+                // A reusable grant to one identity cannot grant another
+                // identity's Ask permission.
+                Ok(false)
             }
         };
         if remembered(&check)? {
             return Ok(CallAuthorization::Allowed);
         }
         let hash = crate::types::revision_of(args.to_string().as_bytes());
-        let request = self
-            .store
-            .request_call(self.agent, tool, &hash, &self.scope, &check.ask)?;
+        let request = self.store.request_inner(
+            self.agent,
+            tool,
+            &hash,
+            Some(&self.scope),
+            &check.ask,
+            !ancestors.is_empty(),
+        )?;
         if request.state == ApprovalState::Pending {
             on_pending(&request);
         }
         let decision = self
             .store
-            .take_decision(&request.id, Instant::now() + wait)?;
+            .take_decision(&request.id, Instant::now() + wait, &cancelled)?;
+        if cancelled() {
+            let _ = self.store.deny(&request.id);
+            return Err("session stopped".into());
+        }
         let Some(decision) = decision else {
             return Ok(CallAuthorization::Pending(request.id));
         };
         if matches!(decision, ApprovalDecision::Denied) {
             return Err(format!("tool {tool} was denied by the operator"));
         }
-        let fresh = self.check(tool, args)?;
+        let fresh = self.check_inherited(tool, args, ancestors)?;
         let approved = match decision {
             ApprovalDecision::Once => fresh
                 .ask
@@ -744,6 +787,13 @@ impl PermissionStore {
             );",
         )
         .map_err(db_error)?;
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tool_approval_requests_v2') WHERE name = 'once_only')",
+            [], |row| row.get::<_, bool>(0),
+        ).map_err(db_error)? {
+            tx.execute("ALTER TABLE tool_approval_requests_v2 ADD COLUMN once_only INTEGER NOT NULL DEFAULT 0", [])
+                .map_err(db_error)?;
+        }
         let legacy: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'tool_approval_requests')",
             [], |row| row.get(0),
@@ -798,18 +848,7 @@ impl PermissionStore {
         tool: &str,
         arguments_hash: &str,
     ) -> Result<ApprovalRequest, String> {
-        self.request_inner(agent, tool, arguments_hash, None, &[])
-    }
-
-    fn request_call(
-        &self,
-        agent: &str,
-        tool: &str,
-        hash: &str,
-        scope: &ApprovalScope<'_>,
-        resources: &[PermissionResource],
-    ) -> Result<ApprovalRequest, String> {
-        self.request_inner(agent, tool, hash, Some(scope), resources)
+        self.request_inner(agent, tool, arguments_hash, None, &[], false)
     }
 
     fn request_inner(
@@ -819,6 +858,7 @@ impl PermissionStore {
         arguments_hash: &str,
         scope: Option<&ApprovalScope<'_>>,
         resources: &[PermissionResource],
+        once_only: bool,
     ) -> Result<ApprovalRequest, String> {
         let mut conn = self.lock()?;
         let tx = conn
@@ -828,12 +868,12 @@ impl PermissionStore {
         let resource_json = serde_json::to_string(resources).map_err(|err| err.to_string())?;
         tx.execute(
             "INSERT OR IGNORE INTO tool_approval_requests_v2
-             (id, agent, tool, arguments_hash, state, created_at, project, session, scope_key, resources)
-             VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?9)",
+             (id, agent, tool, arguments_hash, state, created_at, project, session, scope_key, resources, once_only)
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 Uuid::new_v4().to_string(), agent, tool, arguments_hash,
                 Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
-                scope.and_then(|s| s.project), scope.and_then(|s| s.session), key, resource_json
+                scope.and_then(|s| s.project), scope.and_then(|s| s.session), key, resource_json, once_only
             ],
         ).map_err(db_error)?;
         let request = tx.query_row(
@@ -977,8 +1017,12 @@ impl PermissionStore {
         &self,
         id: &str,
         deadline: Instant,
+        cancelled: impl Fn() -> bool,
     ) -> Result<Option<ApprovalDecision>, String> {
         loop {
+            if cancelled() {
+                return Ok(None);
+            }
             {
                 let conn = self.lock()?;
                 let approved = conn
@@ -1118,7 +1162,8 @@ fn read_approval(row: &Row<'_>) -> rusqlite::Result<ApprovalRequest> {
     let resources: Vec<PermissionResource> = serde_json::from_str(row.get_ref(9)?.as_str()?)
         .map_err(|err| rusqlite::Error::FromSqlConversionFailure(9, Type::Text, Box::new(err)))?;
     let mut remember_options = vec![Remember::Once];
-    if !resources.is_empty()
+    if !row.get::<_, bool>(10)?
+        && !resources.is_empty()
         && resources.iter().all(|resource| !resource.is_empty())
         && project.is_some()
     {
