@@ -217,3 +217,14 @@ reset with its part select (the POST body is asserted), a refused reset in the r
 reason), the empty, 404 and error states, the footer chips in a recorded chat tool row (removed from the output, kept in Raw; a malformed
 footer stays), the rail, palette and `?view=workstations`, Tab order and 360px. `GET /api/workstations` answers 404 on older controllers;
 the harness ignores that console line.
+
+## Conversations (M775)
+
+`suites/m775.cjs` covers agent messages and the Conversations view. The chat stream is fed through `window.__sse` (as in m726).
+`GET /api/messages`, `GET /api/messages/threads` and `GET /api/agents` are a stateful mock, and `POST /api/messages` is mocked; the test
+reads its multipart body (metadata first, `reply_to` only for a reply, the file part). It checks live and reloaded message lines (route,
+sent and received tint, Markdown, the six-line clamp with "more", files with the download link and the inbox path, "reply to #id", Raw of the
+`agent_message` call), batch pairing (each message goes to the earliest pending call; `join` is a muted system line), read state (`read_by`
+lists only readers; `✓ delivered`, `✓✓ 1/3 read`, `✓✓ read`, "time unknown"), Zen folding (`· 2 messages`), the card transcript with a
+child-card block (`~` usage, result, Open card), the inspector and session Conversations tabs, the Ops view with filters, a nested thread,
+the operator reply, a refused send, the thread-endpoint 404 fallback, a read error, a viewer, and 360px by keyboard.

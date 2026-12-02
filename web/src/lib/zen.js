@@ -4,7 +4,8 @@ import {toolStatus} from './toolfmt.js';
 
 /** Thinking and tool parts of a streamed turn are work; text and approvals are not (an approval blocks the run, so it stays visible). */
 // M773: a subagent block is work too; the approvals and questions inside it are drawn beside the line, so they stay visible.
-export const isWorkPart = p => p?.kind === 'thinking' || p?.kind === 'tool' || p?.kind === 'subagent';
+// M775: an agent message line is work too ("· 3 messages").
+export const isWorkPart = p => p?.kind === 'thinking' || p?.kind === 'tool' || p?.kind === 'subagent' || p?.kind === 'message';
 
 /**
  * Split an ordered list into runs. Consecutive items for which isWork(item) is true become one {work: true, key, items: [{item, index}]};
@@ -33,6 +34,13 @@ export function workStats(entries) {
     } else if (p?.kind === 'subagent') {
       s.subagents = (s.subagents ?? 0) + 1;
       if (p.status === 'running') s.streaming = true; else if (p.status === 'error') s.errors++;
+    } else if (p?.kind === 'message') {
+      s.messages = (s.messages ?? 0) + 1;
+    } else if (p?.kind === 'tool' && p.messages?.length) {
+      // M775: an agent_message call with its messages counts as those messages, not as a tool.
+      s.messages = (s.messages ?? 0) + p.messages.length;
+      const st = toolStatus(p.state || 'done', p.output);
+      if (st === 'running') s.streaming = true; else if (st === 'error') s.errors++;
     } else if (p?.kind === 'tool') {
       s.tools++;
       const st = toolStatus(p.state || 'done', p.output);
@@ -52,7 +60,7 @@ export function zenParts(parts, streaming = false) {
 }
 
 /** Recorded tool calls ({name, args, output}) as one work run. */
-export const callStats = calls => workStats((Array.isArray(calls) ? calls : []).map(c => (c?.kind === 'subagent' ? c : {kind: 'tool', state: '', output: c?.output})));
+export const callStats = calls => workStats((Array.isArray(calls) ? calls : []).map(c => (c?.kind === 'subagent' || c?.kind === 'message' || c?.kind === 'child_card' ? c : {kind: 'tool', state: '', output: c?.output, ...(c?.messages?.length ? {messages: c.messages} : {})})));
 
 const plural = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`;
 /** "thought 6s", "thought <1s", or "thought" when the time is not known. */
@@ -67,6 +75,7 @@ export function workLabel(s) {
   const facts = [];
   if (s?.tools) facts.push(plural(s.tools, 'tool'));
   if (s?.subagents) facts.push(plural(s.subagents, 'subagent'));
+  if (s?.messages) facts.push(plural(s.messages, 'message'));
   const t = thoughtText(s); if (t) facts.push(t);
   return {head: s?.streaming ? 'Working\u2026' : 'Worked', facts, error: s?.errors ? plural(s.errors, 'error') : ''};
 }

@@ -699,6 +699,9 @@ impl AgentLoop {
                 }),
                 observer: options.observer,
                 cancellation: cancellation.as_ref(),
+                chat_session: options.task_parent,
+                chat_input: options.audit_goal.unwrap_or(goal),
+                chat_attachments: options.task_attachments,
                 #[cfg(target_os = "linux")]
                 workstation: work,
             });

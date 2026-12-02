@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock, Weak};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +177,7 @@ impl std::error::Error for BoardError {}
 #[derive(Debug)]
 pub struct Board {
     conn: Mutex<Connection>,
+    child_sessions: OnceLock<Weak<crate::sessions::SessionRegistry>>,
     pub(crate) formatter_notices: crate::formatters::MissingNotices,
 }
 
@@ -232,6 +233,11 @@ impl Board {
               CREATE TABLE IF NOT EXISTS completion_contracts (
                   card_id TEXT PRIMARY KEY, required_checks TEXT NOT NULL
               );
+              CREATE TABLE IF NOT EXISTS delegated_card_links (
+                  card_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL, assignee TEXT NOT NULL
+              );
+              CREATE INDEX IF NOT EXISTS delegated_card_links_parent
+                  ON delegated_card_links(parent_id);
               CREATE TABLE IF NOT EXISTS blocks (
                   card_id TEXT NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL,
                   count INTEGER NOT NULL, source_phase TEXT NOT NULL,
@@ -262,8 +268,67 @@ impl Board {
         }
         Ok(Self {
             conn: Mutex::new(conn),
+            child_sessions: OnceLock::new(),
             formatter_notices: Default::default(),
         })
+    }
+
+    pub(crate) fn bind_child_sessions(
+        &self,
+        sessions: &std::sync::Arc<crate::sessions::SessionRegistry>,
+    ) {
+        let _ = self.child_sessions.set(std::sync::Arc::downgrade(sessions));
+    }
+
+    pub(crate) fn register_delegated_child(
+        &self,
+        parent: &str,
+        child: &str,
+        assignee: &str,
+    ) -> Result<(), BoardError> {
+        self.lock()?
+            .execute(
+                "INSERT OR IGNORE INTO delegated_card_links (card_id, parent_id, assignee)
+             VALUES (?1, ?2, ?3)",
+                params![child, parent, assignee],
+            )
+            .map_err(board_io)?;
+        if let Some(sessions) = self.child_sessions.get().and_then(Weak::upgrade) {
+            // The board link is authoritative. Transcript reads can retry a failed projection.
+            let _ = sessions.sync_child_cards(parent);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn delegated_cards(
+        &self,
+        parent: &str,
+    ) -> Result<Vec<(Card, String, Option<String>)>, BoardError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT c.payload, l.assignee, h.summary
+             FROM delegated_card_links l JOIN cards c ON c.id = l.card_id
+             JOIN cards p ON p.id = l.parent_id AND p.project_id = c.project_id
+             LEFT JOIN card_handoffs h ON h.card_id = c.id
+             WHERE l.parent_id = ?1 ORDER BY c.created_at, c.rowid",
+            )
+            .map_err(board_io)?;
+        let rows = stmt
+            .query_map([parent], |row| {
+                Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(board_io)?;
+        rows.map(|row| {
+            let (payload, assignee, summary) = row.map_err(board_io)?;
+            Ok((
+                serde_json::from_str(&payload)
+                    .map_err(|err| BoardError::Corrupt(err.to_string()))?,
+                assignee,
+                summary,
+            ))
+        })
+        .collect()
     }
 
     /// Event-writing connection for integration adapters such as the Discord

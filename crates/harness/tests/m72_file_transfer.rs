@@ -340,7 +340,9 @@ fn operator_upload_and_viewer_download_and_list_respect_auth_and_scope() {
         json!([])
     );
     assert!(f.tool("reader", json!({"tool":"read"})).is_ok());
-    assert_eq!(list()[0]["read_by"], json!(["reader"]));
+    let read = list()[0]["read_by"][0].clone();
+    assert_eq!(read["address"], "reader");
+    assert!(read["read_at"].as_str().is_some());
 
     let response = http.post(format!("{url}/messages")).bearer_auth(&operator).json(&json!({
         "project": f.project, "session": session.id, "recipient": "reader", "files": [{"name":"base64.txt","data_base64":"aGVsbG8="}]

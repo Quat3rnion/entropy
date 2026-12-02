@@ -3,6 +3,9 @@
 // fetch), so node tests cover them. The done event carries the same answer as POST /api/chat and is authoritative for the final text.
 import {makeTurn} from './orchestrator.js';
 import {usageOf} from './subagents.js';
+import {messageOf, liveCallFor, resultIds} from './messages.js';
+
+const allMessages = parts => (parts ?? []).flatMap(p => (p.kind === 'message' ? [p] : p.kind === 'tool' && p.messages ? p.messages : []));
 
 /** An incremental SSE parser. push() takes text chunks split anywhere; each complete event calls onEvent(name, data). */
 export function sseParser(onEvent) {
@@ -61,7 +64,7 @@ export function applyEvent(turn, name, data, now = 0) {
   } else if (name === 'tool_result') {
     const d = data ?? {};
     const p = parts.find(x => x.kind === 'tool' && x.state === 'pending' && d.id && x.id === d.id) ?? parts.find(x => x.kind === 'tool' && x.state === 'pending' && x.name === d.name);
-    if (p) { p.output = str(d.output); p.truncated = d.truncated === true; p.state = isErrorOutput(p.output) ? 'error' : 'done'; }
+    if (p) { p.output = str(d.output); p.truncated = d.truncated === true; p.state = isErrorOutput(p.output) ? 'error' : 'done'; if (p.name === 'agent_message') confirmMessages(parts, p); }
     else parts.push({kind: 'tool', id: str(d.id), name: str(d.name) || 'tool', args: null, state: isErrorOutput(d.output) ? 'error' : 'done', output: str(d.output), truncated: d.truncated === true});
   } else if (name === 'approval') {
     closeThinking(turn, now); const d = data ?? {};
@@ -76,12 +79,44 @@ export function applyEvent(turn, name, data, now = 0) {
   } else if (name === 'interaction_resolved') {
     const d = data ?? {}, p = parts.find(x => x.kind === 'interaction' && x.id === str(d.id));
     if (p && typeof d.state === 'string') { p.state = d.state; p.rev = (p.rev ?? 0) + 1; }
+  } else if (name === 'message') {
+    // M775: an agent message. It joins the agent_message call that made it (that call then draws as a conversation line, its Raw kept);
+    // without one it is a line of its own. A repeated id is ignored.
+    const m = messageOf(data);
+    if (m && !allMessages(parts).some(x => x.id === m.id)) {
+      const call = liveCallFor(parts, m);
+      if (call) call.messages = [...(call.messages ?? []), m]; else { closeThinking(turn, now); parts.push(m); }
+    }
   } else if (name === 'done') {
     finishTurn(turn, data, now);
   } else if (name === 'error') {
     closeThinking(turn, now); endStream(turn); turn.streamError = str(data) || 'the stream reported an error without a message';
   }
   return turn;
+}
+
+/**
+ * M775: an agent_message call finished. Its result names the message ids it made or read: messages paired with it that it does not name leave
+ * it (to the earliest call still running that can take them, else a line of their own after it); messages it names that sit elsewhere join it.
+ * A result that names no id (an error, an unknown shape) leaves the pairing as it is.
+ */
+function confirmMessages(parts, call) {
+  const ids = resultIds(call.output);
+  if (!ids) return;
+  const want = new Set(ids), mine = call.messages ?? [];
+  const out = mine.filter(m => !want.has(m.id));
+  let keep = mine.filter(m => want.has(m.id));
+  for (const id of ids) {
+    if (keep.some(m => m.id === id)) continue;
+    const at = parts.findIndex(x => x.kind === 'message' && x.id === id);
+    if (at >= 0) { keep.push(parts[at]); parts.splice(at, 1); continue; }
+    const other = parts.find(x => x !== call && x.kind === 'tool' && x.messages?.some(m => m.id === id));
+    if (other) { keep.push(other.messages.find(m => m.id === id)); other.messages = other.messages.filter(m => m.id !== id); }
+  }
+  keep = keep.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
+  if (keep.length) call.messages = keep; else delete call.messages;
+  let pos = parts.indexOf(call) + 1;
+  for (const m of out) { const next = liveCallFor(parts, m); if (next) next.messages = [...(next.messages ?? []), m]; else parts.splice(pos++, 0, m); }
 }
 
 function endStream(turn) {

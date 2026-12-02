@@ -12,6 +12,10 @@
   import CheckpointRestore from './CheckpointRestore.svelte';
   import {callImages} from '../lib/images.js';
   import SubagentBlock from './SubagentBlock.svelte';
+  import MessageRow from './MessageRow.svelte';
+  import MessageCall from './MessageCall.svelte';
+  import ChildCardBlock from './ChildCardBlock.svelte';
+  import {messagesPath, readsById, isMessagingLine} from '../lib/messages.js';
   import {runs as zenRuns, callStats} from '../lib/zen.js';
   import {ui, cards, need} from '../lib/store.svelte.js';
   import {api, enc, post} from '../lib/api.js';
@@ -27,7 +31,18 @@
   const items = $derived(transcriptItems(data?.entries));
   // Zen (M7.29): consecutive tool entries fold into one line; messages stay.
   // M773: subagent blocks fold into the same line ("· 2 subagents").
-  const zenItems = $derived(zenRuns(items, x => x.role === 'tool' || x.role === 'subagent'));
+  // M775: message lines fold too ("· 3 messages"); child-card blocks stay visible.
+  const zenItems = $derived(zenRuns(items, x => x.role === 'tool' || x.role === 'subagent' || x.role === 'message'));
+  // M775: read state of the card's messages, read once per transcript load when it has messages.
+  let reads = $state(null);
+  const hasMessages = $derived(items.some(x => x.role === 'message' || x.call?.messages?.length));
+  $effect(() => {
+    if (!hasMessages || !ui.project) return;
+    const p = ui.project, id = card.id; let active = true;
+    ui.transcriptRev;
+    api(messagesPath({project: p, card: id})).then(r => { if (active) reads = readsById(r); }).catch(() => { if (active) reads = null; });
+    return () => { active = false; };
+  });
   const runs = $derived(Array.isArray(data?.runs) ? data.runs : []);
   const choices = $derived(runChoices(runs, sessions, data?.session));
   const toolCount = $derived(items.filter(x => x.role === 'tool').length);
@@ -70,7 +85,7 @@
 </script>
 
 {#snippet tool(it)}
-  {#if it.role === 'subagent'}<SubagentBlock part={it.sub} {cardTitle} />{:else}
+  {#if it.role === 'subagent'}<SubagentBlock part={it.sub} {cardTitle} />{:else if it.role === 'message'}<MessageRow msg={it.msg} readBy={reads?.get(it.msg.id)} />{:else if isMessagingLine(it.call)}<MessageCall call={it.call} {reads} />{:else}
   <ToolCallRow call={it.call} {cardTitle} />
   {@const checkpoint = checkpoints.get(it.step)}
   {#if canRestore && checkpoint && data?.session?.status !== 'running'}
@@ -108,13 +123,15 @@
         <ol class="ctr-list" aria-label="Run transcript">
           {#if ui.zen}
             {#each zenItems as g (g.key)}
-              {#if g.work}<li data-role="tool" data-zen-group><ZenWork stats={callStats(g.items.map(x => x.item.call ?? x.item.sub))} images={callImages(g.items.map(x => x.item.call).filter(Boolean))}>{#each g.items as x (x.item.i)}{@render tool(x.item)}{/each}</ZenWork></li>
+              {#if g.work}<li data-role="tool" data-zen-group><ZenWork stats={callStats(g.items.map(x => x.item.call ?? x.item.sub ?? x.item.msg))} images={callImages(g.items.map(x => x.item.call).filter(Boolean))}>{#each g.items as x (x.item.i)}{@render tool(x.item)}{/each}</ZenWork></li>
+              {:else if g.item.role === 'child_card'}<li data-role="child_card"><ChildCardBlock child={g.item.child} /></li>
               {:else}<li data-role={g.item.role}>{@render msg(g.item, true)}</li>{/if}
             {/each}
           {:else}
           {#each items as it (it.i)}
             <li data-role={it.role}>
-              {#if it.role === 'tool' || it.role === 'subagent'}{@render tool(it)}
+              {#if it.role === 'tool' || it.role === 'subagent' || it.role === 'message'}{@render tool(it)}
+              {:else if it.role === 'child_card'}<ChildCardBlock child={it.child} />
               {:else}{@render msg(it, false)}{/if}
             </li>
           {/each}

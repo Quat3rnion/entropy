@@ -36,6 +36,10 @@
   import {rememberRecords} from '../lib/attachrecords.js';
   import {callImages} from '../lib/images.js';
   import SubagentBlock from './SubagentBlock.svelte';
+  import MessageRow from './MessageRow.svelte';
+  import MessageCall from './MessageCall.svelte';
+  import ChildCardBlock from './ChildCardBlock.svelte';
+  import {messagesPath, readsById, isMessagingLine} from '../lib/messages.js';
   import {allParts, asksIn, agentCompletions} from '../lib/subagents.js';
 
   let sessions = $state(null), sessErr = $state(''), sid = $state(''), history = $state(null), histErr = $state('');
@@ -267,6 +271,16 @@
   // Persisted transcript entries (M7.28): tool rows recorded between a message and the answer sit inside the answer, as in the live stream; an
   // "echo" mark when the controller's answer repeats the message before it.
   const histRows = $derived(chatHistory(history));
+  // M775: read state of this session's agent messages, read when the history or a finished turn has messages.
+  let chatReads = $state(null);
+  const msgCount = $derived((history ?? []).filter(e => e?.role === 'message').length + turns.reduce((n, t) => n + allParts(t.parts).filter(p => p.kind === 'message' || p.messages?.length).length, 0));
+  $effect(() => {
+    const id = eff, p = ui.project, n = msgCount; streaming;
+    if (!id || !p || !n || streaming) return;
+    let active = true;
+    api(messagesPath({project: p, session: id})).then(r => { if (active) chatReads = readsById(r); }).catch(() => { if (active) chatReads = null; });
+    return () => { active = false; };
+  });
   // Raw data is opt-in (M7.28): approval arguments and action JSON show only after Raw.
   let rawOn = $state({});
   const cardTitle = id => cards().find(c => c.id === id)?.title ?? '';
@@ -309,6 +323,10 @@
     </div>
   {:else if p.kind === 'text'}
     <div class="m-text" data-answer><AnswerText text={p.text} label="assistant message" copy onaction={blockAction} disabled={t.streaming} /></div>
+  {:else if p.kind === 'message'}
+    <MessageRow msg={p} readBy={chatReads?.get(p.id)} />
+  {:else if p.kind === 'tool' && isMessagingLine(p)}
+    <MessageCall call={{name: p.name, args: p.args, output: p.output, messages: p.messages}} phase={p.state} reads={chatReads} />
   {:else if p.kind === 'tool'}
     <ToolCallRow call={{name: p.name, args: p.args, output: p.output, truncated: p.truncated}} phase={p.state} truncLimit="4000" {cardTitle} />
   {:else if p.kind === 'subagent'}
@@ -338,7 +356,7 @@
 {/snippet}
 {#snippet zenAsks(asks)}{#each asks as a (a.part.id + ':' + a.index)}<p class="hint xs">From subagent <b>{a.agent || 'subagent'}</b>:</p>{@render part(a.owner, a.part, a.index)}{/each}{/snippet}
 {#snippet histCall(c)}
-  {#if c.kind === 'subagent'}<SubagentBlock part={c} onopen={openChild} {cardTitle} />{:else}<ToolCallRow call={c} {cardTitle} />{/if}
+  {#if c.kind === 'subagent'}<SubagentBlock part={c} onopen={openChild} {cardTitle} />{:else if c.kind === 'message'}<MessageRow msg={c} readBy={chatReads?.get(c.id)} />{:else if c.kind === 'child_card'}<ChildCardBlock child={c} />{:else if isMessagingLine(c)}<MessageCall call={c} reads={chatReads} />{:else}<ToolCallRow call={c} {cardTitle} />{/if}
 {/snippet}
 {#snippet meter()}
   {#if ctxErr}<span class="cm cm-err xs" data-context-error title={ctxErr}><span class="truncate">Context: {ctxErr}</span></span>

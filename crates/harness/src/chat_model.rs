@@ -95,6 +95,8 @@ pub enum ChatEvent {
         name: String,
         output: String,
     },
+    /// An agent sent or read a message through the messaging tool.
+    Message(Value),
     /// An Ask-gated call is waiting for the operator's decision. Approve or
     /// deny it with POST /api/permissions/approvals/:request_id/(approve|deny).
     AwaitingApproval {
@@ -170,6 +172,7 @@ impl ChatEvent {
                     "tokens":tokens,"window":window,"estimated":estimated,"compactions":compactions
                 }),
             ),
+            Self::Message(data) => ("message", data),
             Self::AwaitingApproval {
                 id,
                 name,

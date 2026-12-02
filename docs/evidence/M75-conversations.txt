@@ -1,0 +1,94 @@
+M75 - Agent conversations and delegated cards
+Lane: lane/convo, based on eabd397.
+
+Message transcript and SSE
+--------------------------
+The transcript role is "message". Parse the entry's text as JSON.
+The frame below carries the same JSON. Example (one line of payload):
+
+event: message
+data: {"id":8,"direction":"received","sender":"writer","recipients":["reader"],"channel":null,"reply_to":null,"body_excerpt":"See the note.","files":[{"name":"note.txt","size":5,"sha256":"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824","transfer_id":"da39f65d-250d-4ab4-9b6b-2ec99d5acd91"}],"delivered_paths":["~/inbox/8/note.txt"]}
+
+IDs and sizes are numbers. The direction is "sent" or "received".
+The sender and recipient addresses are strings. Channel is a string or
+null. Reply-to is a message ID or null. The excerpt has at most 2048 UTF-8
+bytes and does not split a character. Files is always an array.
+Delivered paths are present only when a read delivers transferred files.
+Subagents use the same event inside the existing subagent_event wrapper.
+The tool output is unchanged. The first message in an unrecorded chat
+records the current turn; previous unrecorded turns are not recovered.
+
+HTTP listings
+-------------
+GET /api/messages?project=p1&card=c1&session=s1&thread=8&participant=reader
+GET /api/messages?project=p1&channel=project&unread_for=reader
+GET /api/messages/threads?project=p1&card=c1&session=s1
+
+The project is required. The other filters are optional and apply
+together. Session and card match the send scope or a recorded receive
+scope. Viewer and operator auth can see the project. The agent tool
+only reads messages delivered to its own controller-bound address.
+Reading the HTTP endpoints does not move cursors or mark messages as read.
+
+Example message row:
+{"id":9,"project":"p1","sender":"reader","recipients":["writer"],"channel":null,"reply_to":8,"body":"Thanks.","files":[],"created_at":"2026-12-02T15:00:10+00:00","read_by":[{"address":"writer","read_at":"2026-12-02T15:00:21+00:00"}]}
+
+Read state lists only recipients who read or acknowledged the message.
+read_at is the RFC 3339 time of the first recorded read or ack.
+It is null for migrated records with no known time. A missing reader is
+unread. The existing inbox cursor and tool output rules are unchanged.
+
+Example thread summary:
+{"root_id":8,"channel":null,"participants":["reader","writer"],"last_at":"2026-12-02T15:00:10+00:00","count":2,"unread_count":0,"subject":"See the note."}
+
+List and thread routes return arrays, newest first by message order.
+Thread members resolve to the same root in the project; a scoped thread
+can contain a reply without its root. Subject is the first line of the
+root, limited to 2048 bytes. last_at is the time of the latest scoped
+member or null. unread_count counts messages with any unread recipient.
+
+POST /api/messages accepts optional numeric reply_to in the JSON or
+multipart metadata. The target must exist in the same project, or the
+server returns 400. Example:
+{"project":"p1","recipient":"writer","body":"Please check the export.","reply_to":9}
+
+Delegated cards
+---------------
+The transcript role is "child_card". Parse the entry's text as JSON:
+{"card_id":"card-parser","title":"Check the parser","status":"done","assignee":"reader","result_excerpt":"Parser verified.","usage":{"tokens":9,"cost":null}}
+
+Status is the board status, not the subagent status. The result is a
+bounded excerpt of the handoff or last recorded answer if available.
+The usage is for the latest child run, including nested child sessions.
+It is null when no usage was recorded; cost can be null and estimated
+is sent only when true. A child keeps its original parent run and row
+index. If there is no parent run yet, the first run can show the entry.
+The delegation service records trusted parent links, not arbitrary
+board dependency links or user-written card bodies. There is no callable
+delegation tool or child-card SSE on main. The transcript endpoint
+refreshes the snapshot from the board, result and usage records.
+
+Verification
+------------
+Rust commands use TMPDIR=/arboretum, CARGO_BUILD_JOBS=2 and
+CARGO_TARGET_DIR=/arboretum/entropy-wt-convo-target under build-gate.sh.
+RED: m75_conversations failed for the missing message SSE, ignored
+thread filter, absent child_card transcript entry, and unrecognized
+operator reply_to field.
+GREEN: cargo test -p harness --test m75_conversations -- --nocapture
+passed 4 tests. It exercises both recorded chat sessions, matching SSE
+payloads, transferred-file references and delivered paths, operator
+and viewer read access, agent inbox restrictions, thread grouping and
+unread counts, JSON and multipart replies, and child state updates.
+The focused M72 transfer regression passed all 7 tests.
+Final cargo test --workspace --no-fail-fast: 484 passed, 0 failed
+across 116 test results. M38, M58, M59 and the M61 redirect test passed
+in that run; no isolated reruns were necessary.
+cargo fmt --all, cargo fmt --all -- --check, and git diff --check passed.
+
+Backend files
+-------------
+crates/harness/src/{agent,board,chat_model,controller,delegation,messaging,
+server,sessions,subagents,tools,types}.rs and src/server/transfers.rs.
+Tests: crates/harness/tests/{m72_file_transfer,m75_conversations}.rs.
+API contract: docs/api-reference.md and this file.

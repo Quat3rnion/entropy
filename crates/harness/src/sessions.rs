@@ -101,6 +101,7 @@ impl std::error::Error for SessionError {}
 pub struct SessionRegistry {
     conn: Mutex<Connection>,
     cancels: Mutex<HashMap<String, Weak<AtomicBool>>>,
+    child_cards: std::sync::OnceLock<Mutex<crate::delegation::ChildTranscripts>>,
 }
 
 impl SessionRegistry {
@@ -132,6 +133,9 @@ impl SessionRegistry {
              CREATE TABLE IF NOT EXISTS card_sessions (
                  card_id TEXT NOT NULL, session_id TEXT NOT NULL PRIMARY KEY,
                  created_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS child_card_entries (
+                 card_id TEXT PRIMARY KEY, transcript_id INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS injections (
                  id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT NOT NULL,
@@ -171,6 +175,7 @@ impl SessionRegistry {
         Ok(Self {
             conn: Mutex::new(conn),
             cancels: Mutex::new(HashMap::new()),
+            child_cards: std::sync::OnceLock::new(),
         })
     }
 
@@ -488,6 +493,27 @@ impl SessionRegistry {
         Ok(())
     }
 
+    /// Start recording the current chat turn when its first durable tool runs.
+    pub(crate) fn ensure_chat(
+        &self,
+        parent: &std::sync::Mutex<Option<Session>>,
+        agent: &str,
+        project: &str,
+        input: &str,
+        attachments: &[&str],
+    ) -> Result<Session, SessionError> {
+        let mut slot = parent
+            .lock()
+            .map_err(|_| SessionError::Io("parent session unavailable".into()))?;
+        if let Some(session) = slot.as_ref() {
+            return Ok(session.clone());
+        }
+        let session = self.create(agent, project, input)?;
+        self.append_chat_user(&session.id, input, attachments)?;
+        *slot = Some(session.clone());
+        Ok(session)
+    }
+
     pub(crate) fn finish_subagent(
         &self,
         parent: &str,
@@ -682,7 +708,98 @@ impl SessionRegistry {
             .map_err(|e| SessionError::Io(e.to_string()))
     }
 
+    pub(crate) fn bind_child_cards(
+        &self,
+        board: Arc<crate::board::Board>,
+        usage: Arc<crate::usage::UsageLedger>,
+    ) {
+        let _ = self
+            .child_cards
+            .set(Mutex::new(crate::delegation::ChildTranscripts {
+                board,
+                usage,
+            }));
+    }
+
+    pub(crate) fn sync_child_cards(&self, parent: &str) -> Result<(), SessionError> {
+        if let Some(cards) = self.child_cards.get() {
+            cards
+                .lock()
+                .map_err(|err| SessionError::Io(err.to_string()))?
+                .sync(self, parent)
+                .map_err(SessionError::Io)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn put_child_card(
+        &self,
+        parent: &str,
+        child: &crate::board::Card,
+        text: &str,
+    ) -> Result<(), SessionError> {
+        let err = |e: rusqlite::Error| SessionError::Io(e.to_string());
+        let conn = self.lock()?;
+        let tx = conn.unchecked_transaction().map_err(err)?;
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT transcript_id FROM child_card_entries WHERE card_id = ?1",
+                [&child.id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(err)?;
+        if let Some(id) = existing {
+            tx.execute(
+                "UPDATE transcript SET text = ?1 WHERE id = ?2 AND text != ?1",
+                params![text, id],
+            )
+            .map_err(err)?;
+        } else {
+            let created = child.created_at.to_rfc3339();
+            let session: Option<String> = tx.query_row(
+                "SELECT c.session_id FROM card_sessions c JOIN sessions s ON s.id = c.session_id
+                 WHERE c.card_id = ?1 AND s.project = ?2 AND s.parent_id IS NULL
+                 ORDER BY CASE WHEN julianday(c.created_at) <= julianday(?3) THEN 0 ELSE 1 END,
+                   CASE WHEN julianday(c.created_at) <= julianday(?3) THEN c.rowid END DESC,
+                   c.rowid LIMIT 1",
+                 params![parent, child.project_id, created],
+                 |row| row.get(0),
+            ).optional().map_err(err)?;
+            if let Some(session) = session {
+                tx.execute(
+                    "INSERT INTO transcript (session_id, at, role, text) VALUES (?1, ?2, 'child_card', ?3)",
+                    params![session, created, text],
+                ).map_err(err)?;
+                let transcript_id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO child_card_entries (card_id, transcript_id) VALUES (?1, ?2)",
+                    params![child.id, transcript_id],
+                )
+                .map_err(err)?;
+            }
+        }
+        tx.commit().map_err(err)
+    }
+
+    pub(crate) fn last_assistant(&self, id: &str) -> Result<Option<String>, SessionError> {
+        self.lock()?
+            .query_row(
+                "SELECT text FROM transcript WHERE session_id = ?1 AND role = 'assistant'
+             AND rewind_id IS NULL ORDER BY id DESC LIMIT 1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| SessionError::Io(err.to_string()))
+    }
+
     pub fn transcript(&self, id: &str) -> Result<Vec<TranscriptEntry>, SessionError> {
+        if self.child_cards.get().is_some() {
+            if let Some(card) = self.card_for_session(id)? {
+                self.sync_child_cards(&card)?;
+            }
+        }
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(

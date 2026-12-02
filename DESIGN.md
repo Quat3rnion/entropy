@@ -65,7 +65,7 @@ Groups, and where a new view goes:
 | Work | Board, Chat, Queue, Activity | Cards and their flow: planning, dispatching, talking to the orchestrator, watching events |
 | Code | Files, Git, GitLab | The project's checkout, its history and its forge |
 | Intelligence | Knowledge, Memory, Skills, MCP servers, Plugins | What agents know and what they can use |
-| Ops | Sessions, Workstations, Stats, Control Center | Running sessions, agent workstations, usage statistics and cost, and configuration of the controller and the browser |
+| Ops | Sessions, Conversations, Workstations, Stats, Control Center | Running sessions, agent messages, agent workstations, usage statistics and cost, and configuration of the controller and the browser |
 
 - Within a group, order views from the most used to the least used. Control
   Center stays last.
@@ -424,6 +424,18 @@ button (`aria-pressed`), with Copy. Editors of configuration JSON are not raw da
 is unknown, never 0), a warn badge when the overlay is unavailable, the terminals, and Reset (part select plus `ConfirmButton`) and Snapshot
 (admin). A `managed_shell` row parses the trailing `[terminal NAME · cwd … · env +N · venv … · exit N]` line (`splitShellFooter`) into chips on
 the collapsed line and removes it from the output body; a malformed footer stays in the output. Raw keeps the exact output.
+
+**Agent messages and conversations (M775).** An agent message is a `MessageRow.svelte` (`.msgl`, `data-msg-id`, `data-direction`) in the chat
+stream, recorded chats, card and session transcripts and the Conversations view, never a generic tool row. The header has `sender → recipients`
+(or `→ #channel`), the id, the time when known and, on a sent line, the read state: `✓ delivered`, `✓✓ 2/3 read`, `✓✓ read`. `read_by` lists only
+the recipients who read it; `recipients` is the denominator; a `read_at` of null is a read with time unknown. The readers are in an `InfoNote`. The
+text is sanitised Markdown clamped to six lines with "more". Files are chips with the size and a download link; a received file shows its inbox
+path. Sent lines have the accent bar and tint, received lines the info bar on `--surface-2`, and both carry a "sent"/"received" label. An
+`agent_message` call with its messages is a `MessageCall.svelte`: the lines plus Raw for the exact call. `lib/messages.js` pairs a message with
+the call that made it (`pairMessages`, `liveCallFor`). In Zen, messages fold into the work line (`· 3 messages`). A `child_card` entry is a
+`ChildCardBlock.svelte` (the `.sub` look) with Open card; it stays visible in Zen. `ConversationsView.svelte` is the Ops view, the card inspector
+tab and the session detail tab: a thread list with filters beside the thread (reply nesting) and the operator composer (multipart
+`POST /api/messages`).
 
 **Zen mode (M7.29).** One browser setting (`ui.zen`, stored with the other preferences) shown as a `ZenToggle` (`aria-pressed`, label
 "Zen") in the chat header, the card Transcript and the Sessions transcript header, and in the palette. With Zen on, a transcript shows the

@@ -4,6 +4,7 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -125,6 +126,13 @@ pub(crate) struct Address<'a> {
     pub channel: Option<&'a str>,
 }
 
+#[derive(Default)]
+pub(crate) struct MessageFilter<'a> {
+    pub thread: Option<i64>,
+    pub participant: Option<&'a str>,
+    pub unread_for: Option<&'a str>,
+}
+
 #[derive(Serialize)]
 pub(crate) struct ListedMessage {
     id: i64,
@@ -136,7 +144,54 @@ pub(crate) struct ListedMessage {
     body: String,
     files: Vec<TransferredFile>,
     created_at: Option<String>,
-    read_by: Vec<String>,
+    read_by: Vec<MessageRead>,
+}
+
+#[derive(Serialize)]
+struct MessageRead {
+    address: String,
+    read_at: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ThreadSummary {
+    root_id: i64,
+    channel: Option<String>,
+    participants: BTreeSet<String>,
+    last_at: Option<String>,
+    count: usize,
+    unread_count: usize,
+    subject: String,
+}
+
+#[derive(Clone)]
+struct ThreadRoot {
+    id: i64,
+    channel: Option<String>,
+    subject: String,
+}
+
+impl ListedMessage {
+    fn unread_for(&self, address: &str) -> bool {
+        self.recipients.iter().any(|name| name == address)
+            && !self.read_by.iter().any(|read| read.address == address)
+    }
+
+    pub(crate) fn transcript_event(
+        self,
+        direction: &str,
+        delivered_paths: Option<&serde_json::Value>,
+    ) -> serde_json::Value {
+        let mut event = serde_json::json!({
+            "id": self.id, "direction": direction, "sender": self.sender,
+            "recipients": self.recipients, "channel": self.channel, "reply_to": self.reply_to,
+            "body_excerpt": crate::types::excerpt(&self.body, 2048), "files": self.files,
+        });
+        if let Some(paths) = delivered_paths {
+            event["delivered_paths"] = paths.clone();
+        }
+        event
+    }
 }
 
 impl Messaging {
@@ -205,10 +260,26 @@ impl Messaging {
              );
              CREATE INDEX IF NOT EXISTS message_scope_project ON message_scope(project, id);
              CREATE TABLE IF NOT EXISTS message_reads (
-                 id INTEGER NOT NULL, worker TEXT NOT NULL, PRIMARY KEY (id, worker)
-             );",
+                 id INTEGER NOT NULL, worker TEXT NOT NULL, read_at TEXT, PRIMARY KEY (id, worker)
+             );
+             CREATE TABLE IF NOT EXISTS message_observations (
+                 id INTEGER NOT NULL, project TEXT NOT NULL, session TEXT NOT NULL, card TEXT,
+                 PRIMARY KEY (id, session)
+             );
+             CREATE INDEX IF NOT EXISTS message_observations_scope
+                 ON message_observations(project, session, card);",
         )
         .map_err(db)?;
+        let tx = Worker::transaction(&conn)?;
+        if !tx
+            .prepare("SELECT 1 FROM pragma_table_info('message_reads') WHERE name = 'read_at'")
+            .and_then(|mut stmt| stmt.exists([]))
+            .map_err(db)?
+        {
+            tx.execute("ALTER TABLE message_reads ADD COLUMN read_at TEXT", [])
+                .map_err(db)?;
+        }
+        tx.commit().map_err(db)?;
         conn.execute_batch(transfer::SCHEMA).map_err(db)?;
         Ok(Self {
             db: std::sync::Mutex::new(conn),
@@ -223,6 +294,7 @@ impl Messaging {
         recipients: &[&str],
         body: &str,
         upload: &Upload<'_>,
+        reply_to: Option<i64>,
     ) -> Result<i64, String> {
         if recipients.is_empty()
             || recipients.len() > 256
@@ -236,16 +308,24 @@ impl Messaging {
         let worker = self.worker(address.project, sender)?;
         let conn = self.conn();
         let tx = Worker::transaction(&conn)?;
+        let kind = if let Some(question) = reply_to {
+            if Self::thread_parent(&tx, address.project, question)?.is_none() {
+                return Err("reply_to must identify a message in this project".into());
+            }
+            MessageKind::Reply { question }
+        } else {
+            MessageKind::Direct
+        };
         let id = worker.insert_scoped(
             &tx,
-            MessageKind::Direct,
+            kind,
             body,
             vec![],
             transfer::file_refs(&upload.files),
             address,
         )?;
         self.persist_files(&tx, id, &upload.files, upload.limits)?;
-        let recipients: std::collections::BTreeSet<_> = recipients.iter().copied().collect();
+        let recipients: BTreeSet<_> = recipients.iter().copied().collect();
         for name in recipients {
             worker.enqueue(&tx, name, id, true)?;
         }
@@ -253,7 +333,149 @@ impl Messaging {
         Ok(id)
     }
 
-    pub(crate) fn list(&self, address: Address<'_>) -> Result<Vec<ListedMessage>, String> {
+    pub(crate) fn list(
+        &self,
+        address: Address<'_>,
+        filter: MessageFilter<'_>,
+    ) -> Result<Vec<ListedMessage>, String> {
+        let mut messages = self.list_inner(address, None)?;
+        if let Some(thread) = filter.thread {
+            let roots = self.roots(address.project, &messages)?;
+            messages.retain(|message| roots[&message.id].id == thread);
+        }
+        messages.retain(|message| {
+            filter.participant.is_none_or(|name| {
+                message.sender == name
+                    || message.recipients.iter().any(|recipient| recipient == name)
+            }) && filter
+                .unread_for
+                .is_none_or(|name| message.unread_for(name))
+        });
+        Ok(messages)
+    }
+
+    pub(crate) fn threads(&self, address: Address<'_>) -> Result<Vec<ThreadSummary>, String> {
+        let messages = self.list_inner(address, None)?;
+        let roots = self.roots(address.project, &messages)?;
+        let mut groups: Vec<ThreadSummary> = Vec::new();
+        let mut positions = HashMap::new();
+        // Message IDs preserve insertion order, including entries with unknown dates.
+        for message in messages {
+            let root = &roots[&message.id];
+            let position = positions.entry(root.id).or_insert_with(|| {
+                let position = groups.len();
+                groups.push(ThreadSummary {
+                    root_id: root.id,
+                    channel: root.channel.clone(),
+                    participants: BTreeSet::new(),
+                    last_at: message.created_at.clone(),
+                    count: 0,
+                    unread_count: 0,
+                    subject: root.subject.clone(),
+                });
+                position
+            });
+            let summary = &mut groups[*position];
+            summary.count += 1;
+            summary.unread_count += usize::from(message.recipients.len() > message.read_by.len());
+            summary.participants.insert(message.sender);
+            summary.participants.extend(message.recipients);
+        }
+        Ok(groups)
+    }
+
+    fn roots(
+        &self,
+        project: &str,
+        messages: &[ListedMessage],
+    ) -> Result<HashMap<i64, ThreadRoot>, String> {
+        let conn = self.conn();
+        let mut roots: HashMap<i64, ThreadRoot> = HashMap::new();
+        for message in messages.iter().rev() {
+            let mut root = ThreadRoot {
+                id: message.id,
+                channel: message.channel.clone(),
+                subject: first_line(&message.body),
+            };
+            let mut reply_to = message.reply_to;
+            let mut visited = Vec::new();
+            // IDs increase on send. A corrupt forward reference cannot form a loop.
+            while let Some(id) = reply_to.filter(|id| *id < root.id) {
+                if let Some(found) = roots.get(&id) {
+                    root = found.clone();
+                    break;
+                }
+                let found = Self::thread_parent(&conn, project, id)?;
+                let Some((payload, channel)) = found else {
+                    break;
+                };
+                let previous = decode(id, &payload)?;
+                let (channel, parent_id) = message_route(channel, &previous.kind);
+                root = ThreadRoot {
+                    id,
+                    channel,
+                    subject: first_line(&previous.body),
+                };
+                visited.push(id);
+                reply_to = parent_id;
+            }
+            for id in visited {
+                roots.insert(id, root.clone());
+            }
+            roots.insert(message.id, root);
+        }
+        Ok(roots)
+    }
+
+    fn thread_parent(
+        conn: &Connection,
+        project: &str,
+        id: i64,
+    ) -> Result<Option<(String, Option<String>)>, String> {
+        conn.prepare_cached(
+            "SELECT m.payload, coalesce(s.channel, b.channel) FROM m4_messages m
+             LEFT JOIN message_scope s ON s.id = m.id
+             LEFT JOIN m4_broadcasts b ON b.message_id = m.id
+             WHERE m.id = ?2 AND (s.project = ?1 OR (s.id IS NULL AND (b.project = ?1
+               OR EXISTS (SELECT 1 FROM m4_inbox i WHERE i.id = m.id AND i.project = ?1))))",
+        )
+        .map_err(db)?
+        .query_row(params![project, id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()
+        .map_err(db)
+    }
+
+    pub(crate) fn observe(&self, address: Address<'_>, id: i64) -> Result<ListedMessage, String> {
+        self.list_inner(
+            Address {
+                card: None,
+                session: None,
+                channel: None,
+                ..address
+            },
+            Some(id),
+        )?
+        .pop()
+        .ok_or_else(|| "message not found in the caller's project".into())
+        .and_then(|message| {
+            if let Some(session) = address.session {
+                self.conn()
+                    .execute(
+                        "INSERT OR IGNORE INTO message_observations (id, project, session, card)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![id, address.project, session, address.card],
+                    )
+                    .map_err(db)?;
+            }
+            Ok(message)
+        })
+    }
+
+    fn list_inner(
+        &self,
+        address: Address<'_>,
+        id: Option<i64>,
+    ) -> Result<Vec<ListedMessage>, String> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT m.id, m.payload, coalesce(s.channel, b.channel), coalesce(s.created_at, b.created_at)
@@ -262,14 +484,18 @@ impl Messaging {
              LEFT JOIN m4_broadcasts b ON b.message_id = m.id
              WHERE (s.project = ?1 OR (s.id IS NULL AND (b.project = ?1 OR EXISTS
                  (SELECT 1 FROM m4_inbox i WHERE i.id = m.id AND i.project = ?1))))
-               AND (?2 IS NULL OR s.card = ?2
-                    OR (s.id IS NULL AND json_extract(m.payload, '$.kind.Post.channel.feature') = ?2))
-               AND (?3 IS NULL OR s.session = ?3)
+               AND (((?2 IS NULL OR s.card = ?2
+                      OR (s.id IS NULL AND json_extract(m.payload, '$.kind.Post.channel.feature') = ?2))
+                     AND (?3 IS NULL OR s.session = ?3))
+                    OR EXISTS (SELECT 1 FROM message_observations o
+                         WHERE o.id = m.id AND o.project = ?1
+                           AND (?2 IS NULL OR o.card = ?2) AND (?3 IS NULL OR o.session = ?3)))
+               AND (?4 IS NULL OR m.id = ?4)
              ORDER BY m.id DESC",
         ).map_err(db)?;
         let rows = stmt
             .query_map(
-                params![address.project, address.card, address.session],
+                params![address.project, address.card, address.session, id],
                 |row| {
                     Ok((
                         row.get(0)?,
@@ -282,7 +508,7 @@ impl Messaging {
             .map_err(db)?;
         let mut audience = conn
             .prepare(
-                "SELECT i.worker, (r.worker IS NOT NULL OR w.cursor >= i.id)
+                "SELECT i.worker, (r.worker IS NOT NULL OR coalesce(w.cursor >= i.id, 0)), r.read_at
              FROM m4_inbox i LEFT JOIN m4_workers w ON w.project = i.project AND w.name = i.worker
              LEFT JOIN message_reads r ON r.id = i.id AND r.worker = i.worker
              WHERE i.project = ?1 AND i.id = ?2 ORDER BY i.worker",
@@ -292,10 +518,7 @@ impl Messaging {
         for row in rows {
             let (id, payload, channel, created_at) = row.map_err(db)?;
             let msg = decode(id, &payload)?;
-            let channel = channel.or_else(|| match &msg.kind {
-                MessageKind::Post { channel } => Some(channel_name(channel).into()),
-                _ => None,
-            });
+            let (channel, reply_to) = message_route(channel, &msg.kind);
             if address
                 .channel
                 .is_some_and(|filter| channel.as_deref() != Some(filter))
@@ -306,13 +529,20 @@ impl Messaging {
             let mut read_by = Vec::new();
             let readers = audience
                 .query_map(params![address.project, id], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<bool>>(1)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, bool>(1)?,
+                        row.get(2)?,
+                    ))
                 })
                 .map_err(db)?;
             for reader in readers {
-                let (name, read) = reader.map_err(db)?;
-                if read == Some(true) {
-                    read_by.push(name.clone());
+                let (name, read, read_at) = reader.map_err(db)?;
+                if read {
+                    read_by.push(MessageRead {
+                        address: name.clone(),
+                        read_at,
+                    });
                 }
                 recipients.push(name);
             }
@@ -322,10 +552,7 @@ impl Messaging {
                 sender: msg.sender,
                 recipients,
                 channel,
-                reply_to: match msg.kind {
-                    MessageKind::Reply { question } => Some(question),
-                    _ => None,
-                },
+                reply_to,
                 body: msg.body,
                 files: msg.files,
                 created_at,
@@ -681,14 +908,16 @@ impl Worker<'_> {
     }
 
     pub(crate) fn mark_read(&self, id: i64) -> Result<(), String> {
-        self.mail
-            .conn()
-            .execute(
-                "INSERT OR IGNORE INTO message_reads
-             SELECT id, worker FROM m4_inbox WHERE id = ?1 AND project = ?2 AND worker = ?3",
-                params![id, self.project, self.name],
-            )
-            .map_err(db)?;
+        self.record_read(&self.mail.conn(), id)
+    }
+
+    fn record_read(&self, conn: &Connection, id: i64) -> Result<(), String> {
+        conn.execute(
+            "INSERT OR IGNORE INTO message_reads (id, worker, read_at)
+             SELECT id, worker, ?4 FROM m4_inbox WHERE id = ?1 AND project = ?2 AND worker = ?3",
+            params![id, self.project, self.name, Utc::now().to_rfc3339()],
+        )
+        .map_err(db)?;
         Ok(())
     }
 
@@ -729,6 +958,7 @@ impl Worker<'_> {
             params![self.project, self.name, id],
         )
         .map_err(db)?;
+        self.record_read(&tx, id)?;
         tx.commit().map_err(db)?;
         Ok(reply)
     }
@@ -849,6 +1079,20 @@ fn channel_name(channel: &Channel) -> &str {
     match channel {
         Channel::Project => "project",
         Channel::Feature(card) => card,
+    }
+}
+
+fn first_line(body: &str) -> String {
+    crate::types::excerpt(body.lines().next().unwrap_or_default(), 2048).to_owned()
+}
+
+fn message_route(channel: Option<String>, kind: &MessageKind) -> (Option<String>, Option<i64>) {
+    match kind {
+        MessageKind::Post { channel: post } => {
+            (channel.or_else(|| Some(channel_name(post).into())), None)
+        }
+        MessageKind::Reply { question } => (channel, Some(*question)),
+        _ => (channel, None),
     }
 }
 

@@ -7,6 +7,7 @@ use crate::controller::Controller;
 use crate::lifecycle::Lifecycle;
 use crate::sessions::{Session, SessionRegistry};
 use crate::tools::{InteractionContext, ToolContext, ToolError, ToolRegistry, ToolResult};
+use crate::types::excerpt as bounded;
 use crate::usage::UsageKind;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -121,17 +122,6 @@ pub(crate) struct Tasks<'a> {
     pub workstation: Option<&'a crate::workstation::Run>,
 }
 
-fn bounded(text: &str, bytes: usize) -> &str {
-    if text.len() <= bytes {
-        return text;
-    }
-    let end = (0..=bytes)
-        .rev()
-        .find(|&i| text.is_char_boundary(i))
-        .unwrap_or_default();
-    &text[..end]
-}
-
 fn emit(observer: Option<Observer<'_>>, event: ChatEvent) {
     if let Some(observer) = observer {
         observer(event);
@@ -168,25 +158,17 @@ impl Tasks<'_> {
             .resolve(name, project)
             .map_err(err)?
             .ok_or_else(|| err(format!("unknown subagent: {name}")))?;
-        let parent = {
-            let mut slot = self
-                .parent
-                .lock()
-                .map_err(|_| err("parent session unavailable".into()))?;
-            if slot.is_none() {
-                let session = self
-                    .controller
-                    .sessions
-                    .create(self.parent_agent, project, goal)
-                    .map_err(|e| err(e.to_string()))?;
-                self.controller
-                    .sessions
-                    .append_chat_user(&session.id, goal, self.options.task_attachments)
-                    .map_err(|e| err(e.to_string()))?;
-                *slot = Some(session);
-            }
-            slot.as_ref().expect("parent recorded").clone()
-        };
+        let parent = self
+            .controller
+            .sessions
+            .ensure_chat(
+                self.parent,
+                self.parent_agent,
+                project,
+                goal,
+                self.options.task_attachments,
+            )
+            .map_err(|e| err(e.to_string()))?;
         let card = self.options.interactions.and_then(|scope| scope.card_id);
         let (child, transcript_index) = self
             .controller
