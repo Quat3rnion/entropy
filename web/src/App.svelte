@@ -26,6 +26,7 @@
   import Palette from './components/Palette.svelte';
   import Lightbox from './components/Lightbox.svelte';
   import FiremanEgg from './components/FiremanEgg.svelte';
+  import Fireworks from './components/Fireworks.svelte';
   import {lightbox} from './lib/lightbox.svelte.js';
   import SignIn from './components/SignIn.svelte';
   import {ui, startPolling, selectCard, focusProjects, projectLabel, loadAuth} from './lib/store.svelte.js';
@@ -118,4 +119,5 @@
 <Palette />
 {#if lightbox.open}<Lightbox />{/if}
 <FiremanEgg />
+<Fireworks />
 {/if}

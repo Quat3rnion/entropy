@@ -275,3 +275,14 @@ contrast in Entropy Night and Catppuccin Latte; and the card and Sessions transc
 this change (the tracked `web/dist` of main 411fa21). Record them again only when the Comfy layout changes on purpose:
 `M737_RECORD=1 GREP='m737 comfy' npm run test:browser` against that reference build.
 
+
+## Celebrate completed cards (M7.38)
+
+`suites/m738.cjs` covers the fireworks. `GET /api/board` is passed through `page.route` with chosen cards forced to a status, so a test
+moves a card to done between two polls and nothing is written to the controller. The harness stores `celebrate: false` in
+`entropy.operator.v2` for every test (other suites never animate); a test sets `celebrate: true` in its definition to turn it on. It
+checks the canvas (fixed, `--z-celebrate`, pointer-events none, the viewport size, the device pixel ratio cap, pixels drawn) and the toast
+("Card done: <title>", polite, a link that opens the card), a real click on a row under the running show, removal after the show, a card
+already done at load, two cards in one read (one show, four bursts, "2 cards done"), reduced motion (toast only), a hidden tab (no show),
+the setting off and Control Center → Display by keyboard (kept across a reload), Firehouse Night, and 360px. A page-side
+`MutationObserver` counts the shows (`window.__fw`).

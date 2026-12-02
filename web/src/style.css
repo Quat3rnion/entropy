@@ -24,11 +24,12 @@
       44  --z-scrim         scrim behind the rail sheet
       45  --z-rail          rail slide-over (<= 760px), above its scrim and the drawer
       60  --z-popover       searchable select lists (portaled to <body>)
+     65  --z-celebrate     completed-card fireworks canvas and toast (pointer-events none on the canvas)
       70  --z-modal-scrim   command palette scrim
       71  --z-modal         command palette
      100  --z-skip          skip link */
   --z-sticky: 2; --z-side: 10; --z-foot: 20; --z-chrome: 30; --z-drawer: 35; --z-drawer-sheet: 42; --z-scrim: 44; --z-rail: 45;
-  --z-popover: 60; --z-modal-scrim: 70; --z-modal: 71; --z-skip: 100;
+  --z-popover: 60; --z-celebrate: 65; --z-modal-scrim: 70; --z-modal: 71; --z-skip: 100;
   --rail-w: 252px; --drawer-w: 440px; --chrome-h: 56px; --foot-h: 34px; --row-py: 8px;
   /* Control heights. One set per breakpoint: every field, select, button and segmented button takes its height from here, so companion controls in one row match.
      --ctl is a field or a button; --ctl-sm a small button (a segmented button sits in 2px of padding, so --ctl-sm + 6px = --ctl); --ctl-bar a header or toolbar control;

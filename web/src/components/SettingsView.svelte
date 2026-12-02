@@ -214,6 +214,8 @@
             <div class="cluster"><label class="check"><input type="radio" name="chat-dens" value="comfy" bind:group={ui.chatDensity}> Comfy</label>
               <label class="check"><input type="radio" name="chat-dens" value="compact" bind:group={ui.chatDensity}> Compact</label>
               <InfoNote topic="chat density">Comfy shows each message as a block with its own header. Compact shows one line per message, <code>HH:MM nick&gt; text</code>, like an IRC client, so about twice as many messages fit on the screen. It applies to the chat, card transcripts and the Sessions transcript, together with Zen.</InfoNote></div></fieldset>
+          <div class="cluster" data-celebrate-setting><label class="check"><input type="checkbox" bind:checked={ui.celebrate}> Celebrate completed cards</label>
+            <InfoNote topic="celebrating completed cards">When this browser sees a card move to done, a short fireworks show plays over the page and a note names the card. Cards that were already done when the board loaded never celebrate. With reduced motion turned on in the system, only the note shows.</InfoNote></div>
           <p class="hint">Saved in this browser.<InfoNote topic="display settings">Every theme uses the same geometry. The choices are saved in this browser.</InfoNote></p>
           <label class="field narrow"><span>Reviewer name</span><input bind:value={ui.reviewer} autocomplete="off" maxlength="120" data-reviewer></label>
           <p class="hint">A label kept in this browser.<InfoNote topic="the reviewer name" data-reviewer-hint>Used when you approve a plan or request changes in Knowledge, and shared with that view. It is kept only in this browser (local storage), not on the controller, and it is a label, not a sign-in.</InfoNote></p>
