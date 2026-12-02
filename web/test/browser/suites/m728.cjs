@@ -188,7 +188,9 @@ module.exports = suite('m728', [
     }
     const board = await get(`board?project=${p}`); const card = (board.cards ?? []).find(c => c.status !== 'archived');
     if (card) {
-      const r = await get(`cards/${card.id}/transcript`); await t.open({view: 'board'}); await t.openDrawer(card.title); const tr = t.page.locator('[data-card-transcript]');
+      const r = await get(`cards/${card.id}/transcript`);
+      if (sessions.length) await t.go('board'); else await t.open({view: 'board'});
+      await t.openDrawer(card.title); const tr = t.page.locator('[data-card-transcript]');
       if (r === null) await tr.locator('summary', {hasText: 'never ran'}).waitFor();
       else { await tr.locator('[data-transcript-count]').waitFor(); assert.match(await tr.locator('[data-transcript-count]').innerText(), new RegExp(`^${r.entries.length} entr`)); await noRawJson(tr, 'live card transcript'); }
       await t.shot('m728-live-card.png'); checked++;

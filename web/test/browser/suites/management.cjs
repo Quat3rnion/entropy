@@ -2,7 +2,7 @@
 // focus when the project list is absent). The controller is MOCKED in the browser with page.route (a small stateful fake) so the
 // read-only pass writes nothing. Tests named WRITE use a SCRATCH controller (ALLOW_WRITES=1) and the real endpoints.
 const {suite, assert, Skip, BASE, VIEWS} = require('../lib.cjs');
-const {json} = require('./_shared.cjs');
+const {json, explanation} = require('./_shared.cjs');
 
 const api = async (method, path, body) => {
   const r = await fetch(BASE + 'api' + path, {method, headers: {'Content-Type': 'application/json'}, body: body ? JSON.stringify(body) : undefined});
@@ -64,7 +64,7 @@ module.exports = suite('management', [
     assert.equal(await items.count(), 3); const a = items.nth(0), b = items.nth(1), c = items.nth(2);
     assert.match(await a.innerText(), /hosted[\s\S]*enabled[\s\S]*credential present[\s\S]*big-model-1[\s\S]*https:\/\/api\.example\/v1[\s\S]*env MAIN_KEY/i); assert.equal(await a.locator('[data-auth]').getAttribute('data-tone'), 'ok');
     assert.match(await b.innerText(), /local[\s\S]*disabled[\s\S]*no credential needed[\s\S]*none \(local provider\)/i); assert.equal(await c.locator('[data-auth]').getAttribute('data-tone'), 'bad'); assert.match(await c.innerText(), /credential missing \(file:\/etc\/entropy\/backup\.key\)/);
-    assert.match(await panel(t).innerText(), /Secrets stay on the controller host/); assert.match(await panel(t).innerText(), /sends a real authenticated request/); await noOverflow(t); await t.shot(`mg-providers-${t.vpName}.png`);
+    assert.match(await panel(t).innerText(), /Secrets stay on the controller host/); await explanation(panel(t), 'About provider credentials and tests', /sends a real authenticated request/); await noOverflow(t); await t.shot(`mg-providers-${t.vpName}.png`);
   }},
   {name: 'Providers: references refuse secret-shaped text (variable NAME, file PATH, endpoint); the only secret field is the key input in key mode', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeProviders(t, PV, {authFor: PV_AUTH}); await cc(t, 'Providers'); await t.page.getByRole('button', {name: 'Add provider'}).click(); const form = t.page.locator('#pv-form');
@@ -94,11 +94,12 @@ module.exports = suite('management', [
     assert.match(await v.innerText(), /Enabled and credential present\. This is a configuration check; no request was sent to the model\./); assert.ok(await v.evaluate(e => e.classList.contains('ok')));
   }},
   {name: 'Providers: states are visible: loading, empty, failed read, 404 from an older controller, failed auth probe (mocked)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const refresh = t.page.locator('section[aria-labelledby=pv-h]').getByRole('button', {name: 'Refresh', exact: true});
     let release; const gate = new Promise(r => { release = r; }); await t.page.route('**/api/providers', async r => { await gate; return json(r, []); });
     await t.open({view: 'settings'}); await t.page.locator('.cc-nav').getByRole('button', {name: 'Providers', exact: true}).click(); assert.match(await panel(t).innerText(), /Loading providers/); release(); await t.page.getByRole('heading', {name: 'No providers'}).waitFor();
-    await t.page.unroute('**/api/providers'); await t.page.route('**/api/providers', r => json(r, {error: 'not found'}, 404)); await t.page.getByRole('button', {name: 'Refresh'}).click(); assert.match(await t.page.locator('#cc-panel .note.bad[role=alert]').innerText(), /no provider endpoint \(HTTP 404\)/);
-    await t.page.unroute('**/api/providers'); await t.page.route('**/api/providers', r => json(r, {error: 'database is locked'}, 500)); await t.page.getByRole('button', {name: 'Refresh'}).click(); await t.page.waitForTimeout(200); assert.match(await t.page.locator('#cc-panel .note.bad[role=alert]').innerText(), /could not be read[\s\S]*database is locked/); await t.shot('mg-provider-error.png');
-    await t.page.unroute('**/api/providers'); fakeProviders(t, PV, {failAuth: true}); await t.page.getByRole('button', {name: 'Refresh'}).click(); await t.page.locator('[data-provider]').first().waitFor(); await t.page.waitForTimeout(300);
+    await t.page.unroute('**/api/providers'); await t.page.route('**/api/providers', r => json(r, {error: 'not found'}, 404)); await refresh.click(); assert.match(await t.page.locator('#cc-panel .note.bad[role=alert]').innerText(), /no provider endpoint \(HTTP 404\)/);
+    await t.page.unroute('**/api/providers'); await t.page.route('**/api/providers', r => json(r, {error: 'database is locked'}, 500)); await refresh.click(); await t.page.waitForTimeout(200); assert.match(await t.page.locator('#cc-panel .note.bad[role=alert]').innerText(), /could not be read[\s\S]*database is locked/); await t.shot('mg-provider-error.png');
+    await t.page.unroute('**/api/providers'); fakeProviders(t, PV, {failAuth: true}); await refresh.click(); await t.page.locator('[data-provider]').first().waitFor(); await t.page.waitForTimeout(300);
     assert.equal(await t.page.locator('[data-auth]', {hasText: 'credential state unavailable'}).count(), 3); assert.equal(await t.page.locator('[data-auth][data-tone=ok]').count(), 0, 'a failed probe looked healthy');
   }},
   {name: 'Control Center lists Providers and Agents in Models and agents; Extensions is gone from the page', viewports: ['mobile'], allowResourceErrors: true, needs: ['project'], fn: async t => {
@@ -127,8 +128,10 @@ module.exports = suite('management', [
     await mockTranscript(t, [{role: 'tool', text: compact, at}, {role: 'tool', text: small, at}]); const tr = t.page.getByRole('list', {name: 'Transcript'}), grp = t.page.getByRole('group', {name: 'Transcript view'});
     await grp.getByRole('button', {name: 'Source'}).click(); const pres = tr.locator('pre.md-plain'); assert.equal(await pres.count(), 2); assert.equal(await tr.locator('details').count(), 0, 'a structured disclosure was shown in Source mode');
     assert.equal(await pres.nth(0).innerText(), compact.replace('sk-abcdefghijklmnop1234', '[redacted]')); assert.match(await pres.nth(0).innerText(), /12345678901234567890/); assert.doesNotMatch(await pres.nth(0).innerText(), /12345678901234567000/); assert.equal(await pres.nth(1).innerText(), small, 'compact JSON was pretty-printed in Source mode');
-    await grp.getByRole('button', {name: 'Rendered'}).click(); const lis = tr.locator('li'); assert.match(await lis.nth(0).innerText(), /Shown exactly as sent[\s\S]*12345678901234567890/); assert.doesNotMatch(await lis.nth(0).innerText(), /12345678901234567000/); assert.equal(await lis.nth(0).locator('details').count(), 0);
-    await lis.nth(1).locator('summary').click(); assert.equal((await lis.nth(1).locator('details pre').innerText()), JSON.stringify(JSON.parse(small), null, 2), 'small JSON keeps the pretty view in Rendered mode'); await t.shot(`mg-sessions-source-${t.vpName}.png`);
+    await grp.getByRole('button', {name: 'Rendered'}).click(); const rows = tr.locator('[data-tool-call]');
+    await rows.nth(0).locator('summary').click(); const largeOut = await rows.nth(0).locator('[data-tool-result]').innerText();
+    assert.match(largeOut, /12345678901234567890/); assert.doesNotMatch(largeOut, /12345678901234567000/);
+    await rows.nth(1).locator('summary').click(); assert.equal((await rows.nth(1).locator('[data-tool-result] pre').innerText()).trim(), JSON.stringify(JSON.parse(small), null, 2), 'small JSON keeps the pretty view in Rendered mode'); await t.shot(`mg-sessions-source-${t.vpName}.png`);
   }},
   {name: 'first install: with no project, Go to the project list and both skip links move focus to the always-present Create, enroll or clone control', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await t.page.route('**/api/projects', r => r.request().method() === 'GET' ? json(r, []) : r.continue()); await t.open({project: ''}); const focusId = () => t.page.evaluate(() => document.activeElement?.id ?? '');

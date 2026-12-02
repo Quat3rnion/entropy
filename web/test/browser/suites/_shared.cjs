@@ -42,4 +42,14 @@ function assertDisjoint(r, names = ['header', 'jobs', 'rail', 'drawer', 'foot'],
 const fakeRun = (i, now = new Date().toISOString()) => ({id: `run-mock-${i}`, card_id: `card-mock-${i}`, attempt_id: `attempt-mock-${i}`, worker: `worker-with-a-rather-long-name-${i}`, state: 'active', terminal: null, last_heartbeat: now, failures: 0});
 const json = (route, body, status = 200) => route.fulfill({status, contentType: 'application/json', body: JSON.stringify(body)});
 
-module.exports = {assertListPlaced, rects, assertDisjoint, fakeRun, json};
+async function explanation(scope, label, text) {
+  const button = scope.getByRole('button', {name: label, exact: true});
+  await button.click();
+  const note = scope.locator(`[id="${await button.getAttribute('aria-controls')}"]`);
+  await note.waitFor();
+  assert.match(await note.innerText(), text);
+  await button.press('Escape');
+  await note.waitFor({state: 'hidden'});
+}
+
+module.exports = {assertListPlaced, rects, assertDisjoint, fakeRun, json, explanation};

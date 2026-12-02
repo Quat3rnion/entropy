@@ -1,4 +1,5 @@
 const {suite, assert, VIEWS} = require('../lib.cjs');
+const {explanation} = require('./_shared.cjs');
 
 // Free-text fields (not comboboxes, checkboxes, radios or numbers) with their accessible label.
 const textFields = p => p.evaluate(() => [...document.querySelectorAll('input:not([type=checkbox]):not([type=radio]):not([type=number]):not([type=hidden]), textarea')]
@@ -67,7 +68,7 @@ module.exports = suite('ids', [
   }},
   {name: 'Publish tab has no effect-key field and says why', needs: ['cards'], fn: async t => {
     await t.open(); await t.openDrawer(); await t.page.getByRole('tablist', {name: 'Card detail'}).getByRole('tab', {name: 'Publish'}).click();
-    await t.page.getByText(/Effect records \(idempotency keys\) cannot be looked up here/).waitFor(); assert.equal(await t.page.getByText('Look up an effect by key').count(), 0);
+    await explanation(t.page, 'About publishing', /Effect records \(idempotency keys\) cannot be looked up here/); assert.equal(await t.page.getByText('Look up an effect by key').count(), 0);
   }},
   {name: 'filters are selects or segmented buttons, not text', needs: ['cards'], fn: async t => {
     await t.open(); const f = t.page.locator('[role=search]'); assert.ok(await f.getByRole('group', {name: 'Status filter'}).count() === 1);

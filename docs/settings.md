@@ -20,7 +20,32 @@ budgets stay with their views because they are not global settings.
 | Notifications | List and mark read. This is an action surface, not configuration. |
 | Usage | All-session and selected-session token, cost, latency and decode speed. |
 | Runtime | Read-only status for process-start values and host-side secrets. No endpoint reports the values themselves. |
+| Language servers | Check if a language server is installed, missing or disabled. An admin can set an executable override or disable it. |
 | Display | Theme, row density and the reviewer name used by Knowledge. |
+| This tab's action log | See actions and results from the current tab. |
+
+The Providers panel also sets a concurrency cap for each provider. A blank
+cap removes the limit. `0` pauses work that uses the cap. The Providers
+panel also lists waiting requests under Queued work. An operator can remove
+an individual item. Removing a waiting item does not cancel an active run. See
+[Provider concurrency](api-reference.md#provider-concurrency).
+
+## Controls outside Control Center
+
+- The chat and card views show context occupancy when the controller has
+  measured it. An unknown token count or model limit is not zero. Card
+  inspectors can show the recorded run transcript and select earlier runs.
+- The header interaction inbox lists operator requests. An operator can
+  answer or decline a request. Use the secret form for a secret. Do not
+  enter a secret in a chat message or question answer.
+- Stats shows usage and cost by range, project, provider, model and work
+  kind. The Prices panel shows catalog status and saved overrides. An admin
+  can refresh the catalog or set and remove an override. The price unit is
+  USD per million tokens. An unknown cost is not zero.
+- Zen folds thinking and tool steps in chat and transcripts. Open a folded
+  group to see the steps. Zen changes the display, not controller state.
+
+See the [HTTP API reference](api-reference.md) for routes and access roles.
 
 ## Host-side configuration
 
@@ -36,7 +61,9 @@ change them and never displays secret values:
 - `ENTROPY_SECRET_KEY` - key for inline credentials; otherwise a generated
   `secret.key` is used.
 - `ENTROPY_OTLP_ENDPOINT` - OTLP export destination.
-- Filesystem roots and scratch root.
+- `ENTROPY_FS_ROOTS` - colon-separated directory roots for the file picker.
+- `TMPDIR` - root for scratch files and worktrees. Use a directory under
+  `/arboretum`.
 
 Where no endpoint exposes a value, the Runtime panel says so instead of
 showing a guessed number.

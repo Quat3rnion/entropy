@@ -13,49 +13,49 @@
 This rule governs development of the harness. It does not require end users running patch-only or offline projects to connect the harness to GitLab.
 
 ## Steps
-- [ ] M1 — Recover two independent patches from one dirty checkout without losing a human edit.
-- [ ] M2 — Dispatch a Ready card exactly once and recover its run after a crash.
+- [x] M1 — Recover two independent patches from one dirty checkout without losing a human edit. [Evidence](evidence/M1.5-gate.md)
+- [x] M2 — Dispatch a Ready card exactly once and recover its run after a crash. [Evidence](evidence/M2.5-gate.txt)
 - [ ] M3 — Fix a real bug from the CLI and return a reproducible, verified patch.
-- [ ] M4 — Assemble two agents' contributions into one tested feature candidate.
+- [x] M4 — Assemble two agents' contributions into one tested feature candidate. [Evidence](evidence/M4.4-gate.md)
 - [ ] M5 — Enforce project handoff policy and publish the verified revision on both forges.
-- [ ] M6 — Give workers scoped memory, reversible skills, and explicit extension boundaries.
+- [x] M6 — Give workers scoped memory, reversible skills, and explicit extension boundaries. [Evidence](evidence/M6.4-gate.md)
 - [ ] M7 — Operate the same sessions and tasks from the web board, CLI, and Discord.
 - [ ] M8 — Install, restore, and qualify the full release on a single Linux host.
 
 ## M1 — Workspace correctness
 **Depends on:** nothing. **Produces:** a Rust workspace service, a pinned test environment, and a repeatable race/crash suite.
-- [ ] M1.1 Create the Rust workspace and a disposable Git fixture with a committed baseline, an uncommitted maintainer edit, and two scripted workers. Write a failing regression: A and B request the same file concurrently; exactly one may change it.
-- [ ] M1.2 Trial the Rust client and SurrealDB deployment mode on Linux. Implement atomic whole-file claims with an owner and generation. Verify distinct files can be claimed concurrently; reject a stale generation and require a fresh read on handoff. Record working versions and the transaction behavior tested.
-- [ ] M1.3 Put all attributed edits through the workspace service. Capture the starting file version and each card's delta as it happens. Reconstruct A and B independently in clean checkouts. Reject a stale base, preserve the maintainer's edit, and report ambiguous attribution instead of guessing.
-- [ ] M1.4 Implement shared-tree default and project/card-selectable worktrees. Constrain child-process writes to claimed paths or run broad writers in isolation or an exclusive window. Test a formatter that touches several files. Choose the Linux isolation mechanism from this test.
-- [ ] M1.5 Kill the owner while its child process is still alive. Prevent reassignment until the old writer cannot write; restart and hand off. **Gate:** attach race results, both reconstructed diffs, and the original human diff. No stale process can alter the successor's output.
+- [x] M1.1 Create the Rust workspace and a disposable Git fixture with a committed baseline, an uncommitted maintainer edit, and two scripted workers. Write a failing regression: A and B request the same file concurrently; exactly one may change it. [Red](evidence/M1.1-red.txt), [green](evidence/M1.2-green.txt)
+- [x] M1.2 Trial the Rust client and SurrealDB deployment mode on Linux. Implement atomic whole-file claims with an owner and generation. Verify distinct files can be claimed concurrently; reject a stale generation and require a fresh read on handoff. Record working versions and the transaction behavior tested. [Trial](evidence/M1.2-surreal-trial.md), [tests](evidence/M1.2-green.txt)
+- [x] M1.3 Put all attributed edits through the workspace service. Capture the starting file version and each card's delta as it happens. Reconstruct A and B independently in clean checkouts. Reject a stale base, preserve the maintainer's edit, and report ambiguous attribution instead of guessing. [Evidence](evidence/M1.3-test.txt)
+- [x] M1.4 Implement shared-tree default and project/card-selectable worktrees. Constrain child-process writes to claimed paths or run broad writers in isolation or an exclusive window. Test a formatter that touches several files. Choose the Linux isolation mechanism from this test. [Decision and results](evidence/M1.4-isolation.md)
+- [x] M1.5 Kill the owner while its child process is still alive. Prevent reassignment until the old writer cannot write; restart and hand off. **Gate:** attach race results, both reconstructed diffs, and the original human diff. No stale process can alter the successor's output. [Evidence](evidence/M1.5-gate.md)
 
 ## M2 — Board, scheduler, and recovery
 **Depends on:** M1. **Produces:** a controller API and headless CLI usable with a scripted worker.
-- [ ] M2.1 Persist projects, cards, dependency edges, priorities, attempts, and an ordered event history. Implement create, ready, inspect, pause, cancel, resume, and review operations. Test that creating or viewing a card never starts it.
-- [ ] M2.2 Implement dispatch: Ready authorizes work; completed dependencies and available capacity make it eligible. Pick highest priority, oldest Ready on ties. Atomically reserve one attempt and show why every other card waits. Reject dependency cycles.
-- [ ] M2.3 Record tool intent and observed outcome separately. Restart the controller before dispatch, after claim, and after a tool takes effect but before its reply is recorded. Reconcile unknown outcomes before retrying. Recover the patch, prior checks, unread questions, and next action.
-- [ ] M2.4 Implement bounded and boundless runs. Count time, usage and retries across restarts; expose costs or explicitly report when unknown. Bounded runs pause at configured limits. Boundless runs have no hidden caps, remain cancellable, and release capacity on real blockers.
-- [ ] M2.5 **Gate:** enqueue blocked, tied, and higher-priority cards; disconnect the client; crash and restart the controller. Attach the dispatch trace showing ordering, a single effective run per claim, cancellation, and no duplicate side effects.
+- [x] M2.1 Persist projects, cards, dependency edges, priorities, attempts, and an ordered event history. Implement create, ready, inspect, pause, cancel, resume, and review operations. Test that creating or viewing a card never starts it. [Evidence](evidence/M2.1-test.txt)
+- [x] M2.2 Implement dispatch: Ready authorizes work; completed dependencies and available capacity make it eligible. Pick highest priority, oldest Ready on ties. Atomically reserve one attempt and show why every other card waits. Reject dependency cycles. [Evidence](evidence/M2.2-trace.txt)
+- [x] M2.3 Record tool intent and observed outcome separately. Restart the controller before dispatch, after claim, and after a tool takes effect but before its reply is recorded. Reconcile unknown outcomes before retrying. Recover the patch, prior checks, unread questions, and next action. [Evidence](evidence/M2.3-test.txt)
+- [x] M2.4 Implement bounded and boundless runs. Count time, usage and retries across restarts; expose costs or explicitly report when unknown. Bounded runs pause at configured limits. Boundless runs have no hidden caps, remain cancellable, and release capacity on real blockers. [Evidence](evidence/M2.4-test.txt)
+- [x] M2.5 **Gate:** enqueue blocked, tied, and higher-priority cards; disconnect the client; crash and restart the controller. Attach the dispatch trace showing ordering, a single effective run per claim, cancellation, and no duplicate side effects. [Evidence](evidence/M2.5-gate.txt)
 
 ## M3 — First useful bug fix
 **Depends on:** M2. **Produces:** a patch and evidence bundle with no remote forge or third-party plugin required.
 - [ ] M3.1 Implement the model/tool loop in Rust with a scripted model for deterministic tests. Add one hosted adapter and one local adapter. Separate inference routing from tool egress. Refuse hosted fallback on local-only projects and all outbound access under offline policy.
 - [ ] M3.2 Register built-ins for read, glob, grep, symbol navigation, diagnostics, attributed edit/patch, managed shell, tests, Git status/diff, web/docs lookup, and operator questions. Expose board/session operations. Show missing tools explicitly. Default commands to isolation; exercise explicit trusted-host opt-in without exposing publishing credentials.
-- [ ] M3.3 Persist command, exit status, revision and full output; return a bounded excerpt and log handle to the model. Pause a headless question, release its slot, and resume on the answer without losing context.
-- [ ] M3.4 Build the clean verifier: reconstruct just the card's patch, run its regression first on the base then on the candidate, and identify each tested revision. Distinguish failed, passed, and not run. Test the negative case where unrelated dirty-tree changes make the shared checkout pass.
+- [x] M3.3 Persist command, exit status, revision and full output; return a bounded excerpt and log handle to the model. Pause a headless question, release its slot, and resume on the answer without losing context. [Evidence](evidence/M3.3-test.txt)
+- [x] M3.4 Build the clean verifier: reconstruct just the card's patch, run its regression first on the base then on the candidate, and identify each tested revision. Distinguish failed, passed, and not run. Test the negative case where unrelated dirty-tree changes make the shared checkout pass. [Evidence](evidence/M3.4-test.txt)
 - [ ] M3.5 **Gate:** select a reproducible repository bug, mark it Ready from the CLI, disconnect, then return to the diff and failing-before/passing-after evidence. Attach the commands, revision IDs and logs. Exercise both adapters and an offline run.
 
 ## M4 — Parallel agents, one feature
 **Depends on:** M3. **Produces:** durable agent messaging and one parent-owned integration candidate.
-- [ ] M4.1 Add named worker addresses, project/feature channels, directed questions, correlated replies, mentions, unread cursors, and bounded wakeups. Expose these as built-in tools. Restart a recipient before delivery and recover the unanswered question without duplicate processing. External IRC is not required.
-- [ ] M4.2 Implement delegation as linked child cards with explicit deliverables, file claims, and inherited authority and budgets. Name the integration owner on the parent. Link the accepted, versioned interface contract; distinguish a proposed change in chat from an accepted revision.
-- [ ] M4.3 Build the parent assembler. Collect child deltas into a feature candidate; prevent children from publishing to target independently. Make conflicts and missing dependencies visible to the owner. Retain standalone-card verification for unrelated changes.
-- [ ] M4.4 **Gate:** give separate workers the API and CLI halves of a feature. Change the API contract while the CLI worker is down. Show that two green child suites can produce a red parent test; restore the unread handoff, correct the mismatch, and pass the same end-to-end test. Attach both outcomes and their candidate IDs.
+- [x] M4.1 Add named worker addresses, project/feature channels, directed questions, correlated replies, mentions, unread cursors, and bounded wakeups. Expose these as built-in tools. Restart a recipient before delivery and recover the unanswered question without duplicate processing. External IRC is not required. [Message tests](evidence/M4.1-messaging.txt), [tool test](evidence/integration-wiring.txt)
+- [x] M4.2 Implement delegation as linked child cards with explicit deliverables, file claims, and inherited authority and budgets. Name the integration owner on the parent. Link the accepted, versioned interface contract; distinguish a proposed change in chat from an accepted revision. [Delegation tests](evidence/M4.2-delegation.txt), [contract gate](evidence/M4.4-gate.md)
+- [x] M4.3 Build the parent assembler. Collect child deltas into a feature candidate; prevent children from publishing to target independently. Make conflicts and missing dependencies visible to the owner. Retain standalone-card verification for unrelated changes. [Assembler tests](evidence/M4.3-assembler.txt), [publisher test](evidence/integration-wiring.txt)
+- [x] M4.4 **Gate:** give separate workers the API and CLI halves of a feature. Change the API contract while the CLI worker is down. Show that two green child suites can produce a red parent test; restore the unread handoff, correct the mismatch, and pass the same end-to-end test. Attach both outcomes and their candidate IDs. [Evidence](evidence/M4.4-gate.md)
 
 ## M5 — Review and publish
 **Depends on:** M3 verifier and M4 assembler. **Produces:** a separate publisher for GitHub and GitLab; local-only projects still need no accounts.
-- [ ] M5.1 Implement per-project policies: patch only, draft PR/MR, human approval, and automatic merge. Cards may tighten but never weaken requirements. Route edits to governing checks to a human under the prior policy.
+- [x] M5.1 Implement per-project policies: patch only, draft PR/MR, human approval, and automatic merge. Cards may tighten but never weaken requirements. Route edits to governing checks to a human under the prior policy. [Evidence](evidence/M5.5-gate.md)
 - [ ] M5.2 Give only the publisher narrowly scoped forge credentials. Persist the target and candidate IDs plus required checks. If the target advances, invalidate the evidence and rebuild/recheck; do not merge using an earlier green result.
 - [ ] M5.3 Implement the GitHub adapter. In a designated test repo, create a draft PR, return it for revision, and complete an authorized merge. Simulate losing the publish response; look up the existing remote result instead of opening another PR.
 - [ ] M5.4 Implement the equivalent GitLab MR flow in its own test repo. Run the same acceptance cases, including denied credentials and an advanced target. M5.3 and M5.4 can proceed independently after M5.2.
@@ -63,10 +63,10 @@ This rule governs development of the harness. It does not require end users runn
 
 ## M6 — Memory, skills, and extensions
 **Depends on:** M3 tool registry and identity model. Can run alongside M4/M5. **Produces:** inspectable context that survives a session without leaking to another project.
-- [ ] M6.1 Implement persistent project facts, private user preferences, intentionally shared global conventions, and separately searchable session history. Add source, scope, revision, inspect, correct, and forget. Test concurrent corrections and prevent automatic project-to-global promotion.
-- [ ] M6.2 Implement on-demand skill loading and automatic activation of versioned project skills. Record the originating card and consuming runs. Use a learned procedure on a later card, disable it, and roll it back. A skill cannot grant permissions or install executable code.
-- [ ] M6.3 Define the worker plugin interface from a lifecycle-hook prototype. Load explicitly installed trusted plugins inside workers only. Add opt-in MCP discovery and calls; account for external write capabilities instead of allowing untracked changes to the shared tree.
-- [ ] M6.4 **Gate:** seed private data in project B and inspect the actual context assembled for project A. Attach scope, conflicting-write, deletion, and skill-rollback results. Exercise an MCP tool and a worker plugin separately; rerun M3 with neither installed.
+- [x] M6.1 Implement persistent project facts, private user preferences, intentionally shared global conventions, and separately searchable session history. Add source, scope, revision, inspect, correct, and forget. Test concurrent corrections and prevent automatic project-to-global promotion. [Evidence](evidence/M6.1-test.txt)
+- [x] M6.2 Implement on-demand skill loading and automatic activation of versioned project skills. Record the originating card and consuming runs. Use a learned procedure on a later card, disable it, and roll it back. A skill cannot grant permissions or install executable code. [Evidence](evidence/M6.2-test.txt)
+- [x] M6.3 Define the worker plugin interface from a lifecycle-hook prototype. Load explicitly installed trusted plugins inside workers only. Add opt-in MCP discovery and calls; account for external write capabilities instead of allowing untracked changes to the shared tree. [Evidence](evidence/M6.4-gate.md)
+- [x] M6.4 **Gate:** seed private data in project B and inspect the actual context assembled for project A. Attach scope, conflicting-write, deletion, and skill-rollback results. Exercise an MCP tool and a worker plugin separately; rerun M3 with neither installed. [Evidence](evidence/M6.4-gate.md)
 
 ## M7 — Operator clients and Discord
 **Depends on:** M2 API for the board, M4 for session routing, M5/M6 for full qualification. **Produces:** one operator workflow across three clients.
@@ -79,7 +79,7 @@ This rule governs development of the harness. It does not require end users runn
 **Depends on:** M1–M7. **Produces:** a release candidate a maintainer can install and recover.
 - [ ] M8.1 Package the single-host Linux services, Svelte assets and CLI; document first start, project enrollment, provider configuration, database migrations, and how to stop or roll back. Test installation on a clean host.
 - [ ] M8.2 Back up the database, recoverable Git objects, logs, contracts, and skill revisions. Restore an in-flight feature on a fresh instance. Reconcile claims and remote effects before dispatch resumes; confirm that no restored worker repeats a publish.
-- [ ] M8.3 Inspect operator-visible logs, stored tool output, and Discord summaries for seeded dummy secrets. Test cancellation during a long command and confirm a blocked or cancelled card releases capacity.
+- [x] M8.3 Inspect operator-visible logs, stored tool output, and Discord summaries for seeded dummy secrets. Test cancellation during a long command and confirm a blocked or cancelled card releases capacity. [Audit](evidence/M8.3-privacy.md), [tests](evidence/M8.3-test.txt)
 - [ ] M8.4 **Release gate:** on the installed candidate, rerun the CLI single-bug case and the Discord two-agent feature case. Link red/green evidence, crash/recovery traces, privacy checks and both forge merge records to the release card. Leave the release unchecked if any required path was skipped.
 
 ## Design references

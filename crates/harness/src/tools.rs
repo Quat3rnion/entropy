@@ -58,6 +58,7 @@ pub struct ToolServices<'a> {
     pub memory: Option<Arc<MemoryGraphStore>>,
     pub extensions: Option<Arc<ExtensionManager>>,
     pub schedules: Option<Arc<crate::scheduler::ScheduleStore>>,
+    pub messaging: Option<Arc<crate::messaging::Messaging>>,
     pub plugins: Option<Arc<crate::plugin_api::PluginStore>>,
     pub lsp: Option<Arc<crate::lsp::LspSettings>>,
     pub providers: Option<&'a crate::provider_config::ProviderStore>,
@@ -1128,7 +1129,11 @@ impl Builtin {
                 })
             }
             Self::AgentMessage => {
-                let store = Self::arg_str(args, "store")?;
+                let messaging = ctx
+                    .services
+                    .messaging
+                    .as_ref()
+                    .ok_or_else(|| ToolError::Workspace("no messaging service".to_string()))?;
                 let project = Self::arg_str(args, "project")?;
                 let worker = Self::arg_str(args, "worker")?;
                 let tool: crate::messaging::MessagingTool =
@@ -1136,8 +1141,6 @@ impl Builtin {
                         ToolError::BadArguments("missing 'tool' object".to_string())
                     })?)
                     .map_err(|e| ToolError::BadArguments(e.to_string()))?;
-                let messaging = crate::messaging::Messaging::open(std::path::Path::new(store))
-                    .map_err(ToolError::Workspace)?;
                 let identity = messaging
                     .worker(project, worker)
                     .map_err(ToolError::Workspace)?;
@@ -2474,7 +2477,7 @@ pub fn schema(name: &str) -> Option<Value> {
             json!([]),
         ),
         "session_recover" => ("Report the next recovery action for this card's journal.", json!({}), json!([])),
-        "agent_message" => ("Send or read worker-to-worker messages.", json!({"store": {"type": "string"}, "project": {"type": "string"}, "worker": {"type": "string"}, "tool": {"type": "object"}}), json!(["store", "project", "worker", "tool"])),
+        "agent_message" => ("Send or read worker-to-worker messages.", json!({"project": {"type": "string"}, "worker": {"type": "string"}, "tool": {"type": "object"}}), json!(["project", "worker", "tool"])),
         "memory" => (
             "Save, patch or remove durable memories with provenance. One idea per entry; never secrets.",
             json!({"target": {"type": "string", "description": "user or memory"}, "operations": {"type": "array", "description": "add/patch/remove operations, at most 32"}}),

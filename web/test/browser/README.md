@@ -41,6 +41,7 @@ Keep scratch files off `/tmp` on this host (use `/arboretum`).
 | `CHROMIUM_PATH` | Chromium or chrome-headless-shell. Default: the newest `~/.cache/ms-playwright/chromium_headless_shell-*`. |
 | `SHOT_DIR` | If set, tests save screenshots there (and `FAIL-*.png` for failures). |
 | `GREP` | Run only tests whose name contains this text. |
+| `SUITES` | Run only these comma-separated suite names (the filenames without `.cjs`). |
 | `REPORT` | Write a JSON report to this path. |
 
 Tests that need data the controller does not have (running cards, sessions, runs, agents, more than
@@ -57,6 +58,10 @@ skipped otherwise, and `scratch.sh` runs them in a second pass only when `WITH_W
 The seed needs a controller where `POST /api/cards/:id/<operation>` reaches the typed handlers. Reading the board also runs the
 dispatcher's promote step, so a todo card without an open parent becomes ready on the next read; tests ask the controller for the
 current status instead of trusting the list read at start-up.
+
+To check that the seed works with only one dispatch slot, use
+`ENTROPY_CAPACITY=1 SEED_ONLY=1 test/browser/scratch.sh`. This starts a scratch
+controller and checks that seeding succeeds. It does not start Chromium.
 
 ## Explorer, kanban and graph tests
 

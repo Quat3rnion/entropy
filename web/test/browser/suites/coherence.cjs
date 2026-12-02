@@ -1,7 +1,7 @@
 // M7.15: Plugins, dream history, the Get started checklist, saved and unsaved permissions, and the scope and naming of Control Center.
 // The controller is MOCKED with small stateful fakes (page.route), so the read-only pass writes nothing. WRITE tests use the real endpoints of a SCRATCH controller built from 1b1ce71 or later.
 const {suite, assert, BASE} = require('../lib.cjs');
-const {json} = require('./_shared.cjs');
+const {json, explanation} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 const {pick} = H;
 
@@ -70,7 +70,7 @@ module.exports = suite('coherence', [
   // ================= plugins =================
   {name: 'plugins: a proposal, an enabled and a disabled plugin show manifest, scope, status and granted capabilities; a proposal has no granted capabilities and says so; docs/plugin-api.md is named', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     fakePlugins(t, {plugins: [PL('alpha-plugin', {status: 'proposed'}), PL('beta-plugin', {status: 'enabled', enabled: true, trusted: true, granted: ['hooks:observe', 'storage'], scope: {type: 'project', id: P(t)}}), PL('gamma-plugin', {status: 'disabled', trusted: true, granted: ['storage']})]});
-    await open(t, 'plugins'); await card(t, 'alpha-plugin').waitFor(); assert.equal(await t.page.locator('[data-count]').innerText(), '3'); assert.match(await t.page.locator('[data-what]').innerText(), /docs\/plugin-api\.md/);
+    await open(t, 'plugins'); await card(t, 'alpha-plugin').waitFor(); assert.equal(await t.page.getByRole('main').locator('[data-count]').innerText(), '3'); await explanation(t.page, 'About what a plugin is', /docs\/plugin-api\.md/);
     const a = card(t, 'alpha-plugin'); assert.equal(await a.locator('[data-state]').innerText(), 'proposed: not trusted, not running'); assert.match(await a.locator('[data-granted]').innerText(), /nothing: it has no SDK access/); assert.match(await a.locator('[data-requested]').innerText(), /Observe events[\s\S]*Store data[\s\S]*only a request until you grant it/); assert.equal(await a.locator('[data-scope]').innerText(), 'global');
     const b = card(t, 'beta-plugin'); assert.equal(await b.locator('[data-state]').innerText(), 'enabled'); assert.deepEqual(await b.locator('[data-granted] [data-cap]').allInnerTexts(), ['Observe events', 'Store data']); assert.match(await b.locator('[data-scope]').innerText(), /^project /); assert.ok(await b.getByRole('button', {name: 'Disable beta plugin'}).isVisible()); assert.equal(await a.getByRole('button', {name: /Disable/}).count(), 0);
     assert.equal(await card(t, 'gamma-plugin').locator('[data-state]').innerText(), 'disabled'); await t.shot(`co-plugins-${t.vpName}.png`); await noOverflow(t);
@@ -98,7 +98,7 @@ module.exports = suite('coherence', [
   {name: 'plugins: receipts per plugin show ok and failed with detail and redact secrets; the configuration editor saves JSON and refuses bad JSON; the source is shown as text', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakePlugins(t, {plugins: [PL('alpha-plugin', {status: 'enabled', enabled: true, trusted: true, granted: ['hooks:observe'], config: {level: 1}})], receipts: {'alpha-plugin': [RC('alpha-plugin', true, 'handled session_start'), RC('alpha-plugin', false, 'handler error: attempt to index nil API_TOKEN=hunter2hunter2', 'tool_call')]}});
     await open(t, 'plugins'); const a = card(t, 'alpha-plugin'); await a.getByRole('button', {name: 'Receipts'}).click(); const rc = a.locator('[data-receipts]'); await rc.locator('[data-receipt]').first().waitFor(); assert.deepEqual(await rc.locator('[data-receipt]').evaluateAll(es => es.map(e => e.dataset.receipt)), ['ok', 'failed']); assert.match(await rc.innerText(), /1 ok, 1 failed/); assert.ok(!(await rc.innerText()).includes('hunter2hunter2')); await t.shot(`co-plugin-receipts-${t.vpName}.png`);
-    assert.match(await t.page.locator('[data-all-receipt]').first().innerText(), /alpha-plugin/); assert.match(await t.page.locator('main').innerText(), /not the same as the action log of this browser tab, and not the delivery status of a message/);
+    assert.match(await t.page.locator('[data-all-receipt]').first().innerText(), /alpha-plugin/); await explanation(t.page, 'About plugin receipts', /not the same as the action log of this browser tab, and not the delivery status of a message/);
     await a.locator('summary', {hasText: 'Lua source'}).click(); assert.match(await a.locator('[data-source]').innerText(), /function setup\(entropy\)/); await a.locator('summary', {hasText: 'Configuration'}).click(); const ta = a.locator('[data-plugin-config]'); await ta.fill('{bad'); assert.ok(await a.getByRole('button', {name: 'Save configuration'}).isDisabled()); await ta.fill('{"level": 3}'); await a.getByRole('button', {name: 'Save configuration'}).click(); await t.page.waitForFunction(() => true); await t.page.waitForTimeout(200); assert.deepEqual(st.calls.at(-1), {m: 'PUT', path: '/alpha-plugin/config', body: {config: {level: 3}}});
     await noOverflow(t);
   }},
@@ -170,7 +170,7 @@ module.exports = suite('coherence', [
 
   // ================= Real controller =================
   {name: 'live read-only: the Plugins page loads from the real controller and the Control Center has no Extensions entry', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    await open(t, 'plugins'); await t.page.getByRole('heading', {name: 'Plugins', exact: true}).first().waitFor(); await t.page.waitForTimeout(400); const probe = await call('GET', '/plugins'); if (probe.status === 200) assert.equal(await t.page.locator('[data-count]').innerText(), String(probe.body.length)); else assert.ok(await t.page.locator('[data-list-error]').count());
+    await open(t, 'plugins'); await t.page.getByRole('heading', {name: 'Plugins', exact: true}).first().waitFor(); await t.page.waitForTimeout(400); const probe = await call('GET', '/plugins'); if (probe.status === 200) assert.equal(await t.page.getByRole('main').locator('[data-count]').innerText(), String(probe.body.length)); else assert.ok(await t.page.locator('[data-list-error]').count());
     await open(t, 'memory'); await t.page.getByRole('tab', {name: 'Dreams', exact: true}).click(); await t.page.locator('[data-dream], [data-dream-empty], [data-dream-error]').first().waitFor(); const d = await call('GET', '/memory/dreams'); if (d.status === 200) assert.equal(await t.page.locator('[data-dream]').count(), Math.min(d.body.length, 20));
   }},
   {name: 'WRITE plugins on the real controller: install is a proposal (not running), enabling needs trust and capabilities, a granted plugin runs on an emitted event and leaves a receipt, disable stops it, delete removes it and its receipts', writes: true, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {

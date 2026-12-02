@@ -1,0 +1,130 @@
+M64: Seed, test stability, SQLite path and documentation
+Base: b0dae10; worktree lane/evidence
+
+Scratch seed
+------------
+The default capacity of 12 did not reproduce the failure. With
+ENTROPY_CAPACITY=1 the original seed returned HTTP 400:
+{"error":"invalid transition Ready -> Review"}.
+The first tick filled the only slot with the higher-priority running
+fixture. "Document dispatch capacity limits" was still Ready when the
+seed asked for Review. The seed did not check the tick's reservations.
+
+The seed now dispatches each review, done and archive fixture before it
+reserves the long-lived fixtures. It checks the reservation before each
+transition. No board transition changed. The one-slot regression ran
+against the real controller and seeded 13 cards with one Running card.
+Run it without Chromium:
+
+  ENTROPY_BIN=/arboretum/entropy-wt-evidence-target/release/entropy-server \
+  TMPDIR=/arboretum CONTROLLER_PORT=19392 WEB_PORT=19393 \
+  SCRATCH_DIR=/arboretum/entropy-evidence-seed ENTROPY_CAPACITY=1 \
+  SEED_ONLY=1 SKIP_BUILD=1 bash web/test/browser/scratch.sh
+
+Rust tests under build load
+---------------------------
+The old parallel test compared file I/O against a fixed 1.1 s limit and
+used the same content in both files, so it could not detect reversed
+output. The test now compares the same reads in one tool batch and in
+serial model turns. Each file has a different marker. The cutoff is 75%
+of the mean of two serial measurements taken before and after the batch.
+
+The diagnostics tool starts rust-analyzer for each call and waits six
+seconds. An initial empty publication can arrive before crate indexing
+and cargo check finish. The tests now retry for up to 120 s while the
+expected result is absent. The broken fixtures require a real rustc
+type error; the clean fixture requires an actual empty publication.
+The edit test does the same edit with a new tool context on each retry.
+Both original suites passed in the baseline run; that run did not
+reproduce their intermittent failures.
+
+Built the test binaries with:
+
+  TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-wt-evidence-target \
+  CARGO_PROFILE_DEV_DEBUG=0 cargo test -j 2 -p harness \
+    --test m44_parallel_tools --test m38_lsp --test integration_wiring --no-run
+
+Ran both test binaries directly with --nocapture three times from
+crates/harness, while CARGO_PROFILE_RELEASE_DEBUG=1 cargo build
+--release --workspace -j 2 compiled in the same target directory. The
+build process was active before and after each round. Direct execution
+avoided a Cargo build-directory lock between the build and the tests.
+
+Round  M44 pass/fail  M38 pass/fail  Parallel  Serial baseline  Ratio
+1      3/0            5/0            0.577 s   1.133 s          51%
+2      3/0            5/0            0.583 s   1.130 s          52%
+3      3/0            5/0            0.589 s   1.118 s          53%
+
+The default release workspace build and cargo check --workspace --tests
+also passed. The load-run shell
+could not collect the debug-info build's exit status from its logging
+subshell; this did not affect the test results or verified overlap.
+
+Stray SQLite file
+-----------------
+The original checkout's board file contains only the m4_* messaging
+tables and one registered card worker. Board::open uses board.db in the
+controller, and its tests use scratch files or in-memory databases.
+The agent_message tool called Messaging::open with a path from the
+model. A relative name was resolved from the process working directory.
+The exact run that wrote board was not identified. The file in the
+original checkout was inspected read-only and left in place.
+
+The tool now uses the controller-owned Messaging service. It no longer
+advertises store in its schema; an old caller's store value is ignored.
+Without the service it returns an error. The tool registry test passed
+a scratch path with ../../escape in it. Before the fix the test failed
+because the file appeared outside the state directory. After the fix
+the file was absent and the message was delivered in the configured
+database. integration_wiring: 2 passed, 0 failed.
+
+Documentation
+-------------
+Before: 222 of 245 routes documented; 13 stale method/path pairs.
+After: 245 of 245 routes documented; no stale pairs.
+Counted distinct HTTP method and path patterns in server.rs. Expanded
+card actions and interaction actions; included auth guards and routes
+that the HTTP transport serves directly. Ignored query parameters.
+
+Missing routes added:
+  GET /api/cards/:id/transcript
+  GET /api/context
+  GET /api/projects/:id/context
+  GET /api/projects/:id/stalled
+  POST /api/cards/:id/release
+  POST /api/cards/:id/auto-run
+  POST /api/cards/triage
+  POST /api/cards/:id/{ready,pause,cancel,resume,review,done}
+  GET /api/queue
+  POST /api/queue/drain
+  DELETE /api/queue/:id
+  GET /api/providers/antigravity/start
+  POST /api/providers/antigravity/exchange
+  POST /api/providers/:id/antigravity/refresh
+  GET, PUT /api/plugins/:id/storage
+  POST /api/plugins/:id/call
+  POST /api/maintenance/prune
+
+The reference now lists the data for all ten chat stream events. It
+also checks the existing auth, interaction, screenshot, attachment,
+statistics and price routes against the code. The README gives install,
+start, panel and CLI instructions. Checked plan items link their
+evidence. The release gate remains open: the recorded forge and Discord
+runs used fixtures, not the installed service with live integrations.
+
+Browser results: see M8-battery.md.
+
+Files changed
+-------------
+README.md; docs/api-reference.md, docs/settings.md and docs/plan.md;
+docs/evidence/M64-evidence.txt and docs/evidence/M8-battery.md.
+
+Controller/CLI: crates/harness/src/{tools,controller,card_run}.rs and
+crates/cli/src/main.rs. Tests: crates/harness/tests/{integration_wiring,
+m38_lsp,m44_parallel_tools}.rs.
+
+Browser: web/src/style.css; web/test/browser/{README.md,run.cjs,
+scratch.sh,seed.cjs}; web/test/browser/suites/{_shared,catalog,coherence,
+concurrency,console,explorer,git,ids,m722,m725,m726,m728,m729,management,
+markdown,memory,orchestrator,routing,settings,uploads,workflow}.cjs.
+The combined UI lanes need to regenerate web/dist at integration.

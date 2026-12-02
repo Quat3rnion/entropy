@@ -1,8 +1,8 @@
 # HTTP API reference
 
 The controller serves `/api` only. A static host serves `web/dist` and proxies
-`/api` to the controller. All responses are JSON. Mutating requests take a JSON
-body unless noted. Identifiers in request bodies come from loaded lists in the
+`/api` to the controller. Responses are JSON except for streams and file
+content. Write requests take a JSON body unless noted. Identifiers in request bodies come from loaded lists in the
 UI; no manually typed ID is required.
 
 A path with braces, such as `/api/cards/:id/{triage,specify}`, is shorthand
@@ -21,17 +21,22 @@ enough. See [Authentication](#authentication) for the role table.
 | --- | --- | --- |
 | GET, POST | `/api/projects` | List or create projects. |
 | GET | `/api/boards`, `/api/boards/current` | Boards. |
-| POST | `/api/boards`, `/api/boards/slug/current`, `/api/boards/slug/tenant` | Board and tenant control. |
+| POST | `/api/boards`, `/api/boards/:slug/current`, `/api/boards/:slug/tenant` | Board and tenant control. |
 | GET | `/api/projects/:id/cards` | Cards in a project. |
 | POST | `/api/projects/:id/cards` | Create a card. |
+| POST | `/api/cards/triage` | Create a triage card with `{project_id, title, body?, priority?}`. |
 | GET | `/api/cards/:id` | Read a card. |
 | POST | `/api/cards/:id/inspect` | Inspection record. |
 | GET | `/api/cards/:id/events`, `/api/cards/:id/attempts` | History. |
 | GET, PUT | `/api/cards/:id/execution` | Execution settings. |
-| GET | `/api/cards/:id/workspace`, `/api/cards/:id/budget`, `/api/cards/:id/patch`, `/api/cards/:id/execution` | Card views. |
+| GET | `/api/cards/:id/workspace`, `/api/cards/:id/budget`, `/api/cards/:id/patch` | Card views. |
 | GET | `/api/checks/:id` | Verification checks. |
-| POST | `/api/cards/:id/move`, `/api/cards/:id/action` | Movement and lifecycle actions. |
-| POST | `/api/cards/:id/{triage,specify,block,unblock,changes,reopen-review,archive,complete,contract,link,unlink}` | Card workflow. |
+| POST | `/api/cards/:id/move` | Move a card to another section. |
+| POST | `/api/cards/:id/{ready,pause,cancel,resume,review,done}` | Card lifecycle actions. No body is necessary. The controller checks the source state. |
+| POST | `/api/cards/:id/{specify,block,unblock,changes,reopen-review,archive,complete,contract,link,unlink}` | Card workflow. |
+| POST | `/api/cards/:id/auto-run` | Reserve, run and verify a card. Body `{max_attempts?}` (default 3, maximum 10). Returns the outcome and final card state. |
+| GET | `/api/projects/:id/stalled?minutes=` | Running cards without recent worker activity. Default age: 10 minutes; range: 0 to 1440. Returns rows with `card_id`, `title`, `attempt_id`, `last_seen` and `reason`. |
+| POST | `/api/cards/:id/release` | Finish the open attempt and free the slot of a Running card. Returns the card to Ready; does not start a new attempt. |
 | POST | `/api/tick` | Dispatch eligible cards and reconcile intents. |
 | GET | `/api/board` | Full board state. |
 | GET, PATCH | `/api/projects/:id/settings` | Read project settings or replace the instruction file list. `PATCH` takes `{"instructions": ["docs/guidelines.md", ".cursor/rules/*.md"]}` and requires the admin role when sign-in is on. |
@@ -57,7 +62,8 @@ enough. See [Authentication](#authentication) for the role table.
 | GET, POST | `/api/agents/definitions/global` | Global definitions. |
 | GET, POST | `/api/projects/:id/agents` | Effective project definitions. |
 | DELETE | `/api/agents/:name?scope=` | Delete a definition. |
-| GET, POST, DELETE | `/api/model-routes`, `/api/model-routes/:key` | Model routes with fallbacks. |
+| GET, POST | `/api/model-routes` | List or save model routes with fallbacks. |
+| GET, DELETE | `/api/model-routes/:key` | Read or delete one route. |
 | GET, PUT | `/api/permissions/:agent` | Permission policy. |
 | POST | `/api/permissions/:agent/request` | Create an approval request. |
 | GET | `/api/permissions/pending?agent=` | Pending approvals. |
@@ -75,6 +81,9 @@ enough. See [Authentication](#authentication) for the role table.
 | POST | `/api/providers/:id/models/refresh` | Probe and refresh. |
 | POST | `/api/providers/:id/test` | Real authenticated probe. |
 | GET | `/api/providers/presets`, `/api/providers/presets/oauth` | Inert preset metadata. |
+| GET | `/api/providers/antigravity/start?project=` | Start Antigravity OAuth. Returns `{url, verifier, redirect_uri}`. The authorization URL contains the state. |
+| POST | `/api/providers/antigravity/exchange` | Exchange `{code, state}`. Include `name` and `endpoint` (and optional `model`) to create a provider with an encrypted credential. Without them the response contains a sensitive `refresh_pair`; do not log it. |
+| POST | `/api/providers/:id/antigravity/refresh` | Test the saved OAuth credential. Returns project, expiry and an email hint, not the credential. |
 
 ## Chat and commands
 
@@ -84,7 +93,8 @@ enough. See [Authentication](#authentication) for the role table.
 | GET | `/api/commands/catalog` | Slash command catalog. |
 | POST | `/api/commands/parse` | Parse a command without applying it. |
 | POST | `/api/compaction`, `/api/compaction/shake` | Context compaction. |
-| GET, POST, DELETE | `/api/chat/attachments`, `/api/chat/attachments/:id` | Chat file uploads. `GET ?session=` lists the records of a session. |
+| GET, POST | `/api/chat/attachments` | List upload records (optional `?session=`), or upload with `{session_id, name, mime, data}`. `data` is base64. |
+| DELETE | `/api/chat/attachments/:id` | Delete one attachment. |
 | GET | `/api/attachments/:id` | One attachment record, or 404. |
 | GET | `/api/attachments/:id/content` | The bytes of an attachment. See "Attachments" below. |
 | POST | `/api/chat/stream` | Chat as `text/event-stream`. Same body as `/api/chat`. See "Stream frames" below. |
@@ -111,6 +121,12 @@ enough. See [Authentication](#authentication) for the role table.
 `POST /api/chat/stream` sends these events: `thinking`, `delta`, `tool_call`, `tool_result`, `instructions`, `approval`, `context`, `interaction`,
 `interaction_resolved`, `done` and `error`.
 
+- Each frame contains an `event:` line, a `data:` line with JSON, and a blank line. The controller sends an HTTP JSON error for invalid
+  input or failed authorization before it opens the stream.
+- `thinking` and `delta` carry JSON strings. `tool_call` carries `{id, name, arguments}`. `tool_result` carries
+  `{id, name, output, truncated}`. The stream sends at most 4000 characters of each tool result.
+- `approval` carries `{id, name, request_id, arguments}`. The `request_id` identifies the approval request.
+- `context` carries `{tokens, window, estimated, compactions}`. See [Context occupancy](#context-occupancy).
 - `event: instructions` has the data `{"paths": [...]}`. It lists the guidance files loaded at the start of a turn or after a file tool result.
 - The `done` frame, `POST /api/chat` and the card auto-run response include `instructions`, an array of paths. The global file appears as `<state>/AGENTS.md`. All other paths are relative to the checkout.
 - `event: interaction` has the data `{id, kind, payload}`. The kind is `question`, `render` or `secret`. The payload is the same as in
@@ -120,6 +136,19 @@ enough. See [Authentication](#authentication) for the role table.
   with `await` set to `later` sends no resolution frame. Read the row to get its state.
 - A recorded transcript has the role `interaction` with the text JSON `{id, kind, title}`. The title is the first question header,
   the render title or the secret label. Read the row by ID to get the payload and the outcome.
+- `done` carries the same response object as `POST /api/chat`. `error` carries a JSON error string. If the client disconnects, the
+  controller stops sending frames, but does not stop the run.
+
+### Context occupancy
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/context?card=`, `/api/context?session=`, `/api/context?project=` | Latest snapshot for one card, session or project's chat. Supply one of the three filters. Returns `null` if not measured. |
+| GET | `/api/projects/:id/context` | `{chat, cards}` for the project. `chat` is a snapshot or `null`. `cards` is a map keyed by the ID of each measured card. |
+
+A snapshot is `{scope, scope_id, model, tokens, window, estimated, compactions, recorded_at}`. `tokens` counts the prompt and
+completion of the latest request, not the sum of all tool rounds. `estimated` marks a local count. `window` is `null` if the model
+limit is unknown.
 
 ### Repository guidance
 
@@ -182,7 +211,8 @@ See `docs/memory.md` for payload shapes.
 | GET | `/api/memory/recall` | Ranked recall for `q`. |
 | GET | `/api/memory/explain/:id`, `/api/memory/chain/:id` | Explanation and path. |
 | GET | `/api/memory/links` | Links for one entry. |
-| GET, POST, PUT, DELETE | `/api/memory/entries`, `/api/memory/entries/:id` | Entry CRUD. |
+| POST | `/api/memory/entries` | Create an entry. |
+| GET, PUT, DELETE | `/api/memory/entries/:id` | Read, update or delete one entry. |
 | POST | `/api/memory/entries/:id/retract` | Retract. |
 | POST | `/api/memory/links`, `/api/memory/links/remove` | Link CRUD. |
 | GET | `/api/memory/dreams` | Dream runs. |
@@ -199,6 +229,8 @@ See `docs/plugin-api.md` for the plugin SDK and payload shapes.
 | PUT | `/api/plugins/:id/config` | Update config. |
 | DELETE | `/api/plugins/:id` | Delete. |
 | GET | `/api/plugins/receipts`, `/api/plugins/:id/receipts` | Receipts. |
+| GET, PUT | `/api/plugins/:id/storage` | Read scoped storage with `?scope=` or write `{scope?, entries}`. Default scope: `global`. |
+| POST | `/api/plugins/:id/call` | Call an exported function with `{function, arguments?}` and return `{result}`. |
 | POST | `/api/plugins/emit` | Dispatch one event. |
 | GET, POST | `/api/extensions` | Extension metadata catalog. |
 | PUT | `/api/extensions/:id/config` | Update config without granting trust. |
@@ -251,6 +283,11 @@ See `docs/lsp.md` for states and the registry.
 | --- | --- | --- |
 | GET | `/api/concurrency` | Per-provider limits and live counters. |
 | PUT | `/api/concurrency/:provider_id` | Set or clear `{max}`; `0` pauses the provider. |
+| GET | `/api/queue` | Provider queue rows: `{provider_id, depth, items}`. Items appear in drain order. |
+| POST | `/api/queue/drain` | Try to run queued work where capacity is available. Returns a report. |
+| DELETE | `/api/queue/:id` | Remove one waiting item. Returns `{id, removed}`. It does not stop a run that already started. |
+
+Each queue item is `{id, provider_id, kind, target_id, project_id, enqueued_at}`.
 
 ## Skills, MCP servers and registry index
 
@@ -290,6 +327,7 @@ See `docs/schedules.md` for target and cadence shapes.
 | --- | --- | --- |
 | GET, POST | `/api/sessions` | List or create sessions. |
 | GET | `/api/sessions/search`, `/api/sessions/:id`, `/api/sessions/:id/transcript`, `/api/sessions/:id/injections` | Session views. |
+| GET | `/api/cards/:id/transcript?session=` | `{session, entries, runs}` for a card run; `null` if none was recorded. `runs` contains session IDs. An omitted or unknown `session` selects the latest run. |
 | POST | `/api/sessions/:id/{inject,stop,reconcile}` | Session control. |
 | POST | `/api/messages/broadcast` | Broadcast a message. |
 | GET | `/api/runs`, `/api/runs/:id` | Worker runs. |
@@ -306,8 +344,10 @@ See `docs/schedules.md` for target and cadence shapes.
 | GET | `/api/knowledge/pinned`, `/api/knowledge/search` | Pins and search. |
 | GET | `/api/usage`, `/api/usage/export` | Usage summary and records. |
 | GET | `/api/traces`, `/api/traces/:id`, `/api/traces/:id/export/:format` | Traces. |
-| GET, POST | `/api/notifications`, `/api/notifications/:id/read` | Notification inbox. |
+| GET | `/api/notifications` | List inbox entries. |
+| POST | `/api/notifications/:id/read` | Mark an inbox entry as read. |
 | POST | `/api/otlp/export` | Force an OTLP export. |
+| POST | `/api/maintenance/prune` | Prune history with `{keep_days?}` (default 30, range 1 to 3650). Returns a report. Unlike the automatic operational sweep, this can prune usage. |
 
 ## Statistics and prices
 
@@ -364,8 +404,8 @@ Response rules:
 | GET | `/api/auth/users` | Owner. Returns `[{id, name, role}]`. It never returns password data. |
 | DELETE | `/api/auth/users/:name` | Owner. Removes one user. Removal of the last owner returns 409. |
 | POST | `/api/auth/password` | Owner. Body `{name, password, role}`. Creates a user or changes the password and role of a user. |
-| GET | `/api/auth/session?token=` | Resolve a token. |
-| POST | `/api/auth/revoke` | Revoke a token. |
+| GET | `/api/auth/session?token=` | Public. Returns the principal for the token, or 401. |
+| POST | `/api/auth/revoke` | Body `{token}`. Revokes that token and returns `{revoked: true}`. |
 | GET | `/api/health` | Public health check. |
 
 ### Sessions
@@ -386,7 +426,7 @@ least role that the request needs. The roles are ordered:
 | --- | --- |
 | `GET` and `HEAD` on any route | `viewer` |
 | Writes to cards, chat, runs, the queue, projects, and `/api/permissions/approvals/...` | `operator` |
-| Writes to `providers`, `permissions`, `plugins`, `mcp`, `extensions`, `registry`, `skills`, `schedules`, `model-routes`, `concurrency`, `lsp`, `agents`, `otlp`, `maintenance`, `settings` and `sections` | `admin` |
+| Writes to `providers`, `permissions`, `plugins`, `mcp`, `extensions`, `registry`, `skills`, `schedules`, `model-routes`, `concurrency`, `lsp`, `agents`, `otlp`, `maintenance`, `settings`, `sections` and `pricing` | `admin` |
 | `/api/auth/password`, `/api/auth/settings` and `/api/auth/users` (all methods) | `owner` |
 
 A request without a session returns 401 `{"error": "sign in required"}`. A

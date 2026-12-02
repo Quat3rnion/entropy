@@ -13,7 +13,11 @@ const inside = async (page, loc, vp) => {
   assert.ok(r.x >= 0 && r.y >= 0 && r.x + r.width <= vp.width + 0.5 && r.y + r.height <= vp.height + 0.5, `popup leaves the viewport: ${JSON.stringify(r)} in ${vp.width}x${vp.height}`);
   return r;
 };
-async function chat(t) { await t.open({view: 'chat'}); await trig(t, 'the chat model').waitFor(); }
+async function chat(t) {
+  await t.open({view: 'chat'});
+  await t.page.getByRole('button', {name: /^Model: /}).click();
+  await trig(t, 'the chat model').waitFor();
+}
 
 // Views with notes after the conversion. Each must show at least one trigger with a tooltip that has text.
 const SAMPLE = ['chat', 'board', 'queue', 'git', 'skills', 'mcp', 'plugins', 'memory', 'sessions', 'settings'];
@@ -31,9 +35,9 @@ module.exports = suite('m725', [
     await t.page.mouse.move(5, 5); await pop.waitFor({state: 'hidden'}); assert.equal(await isOpen(b), false);
   }},
   {name: 'm725 click: a click pins the note open, a second click closes it, a press outside closes it', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
-    await chat(t); const b = trig(t, 'the chat route'); const pop = await popOf(t, b);
+    await t.open({view: 'chat'}); const b = trig(t, 'the composer'); const pop = await popOf(t, b);
     await b.click(); await pop.waitFor({state: 'visible'}); assert.equal(await isOpen(b), true);
-    assert.match(await pop.innerText(), /next message uses the new model/);
+    assert.match(await pop.innerText(), /Enter sends/);
     await inside(t.page, pop, t.vp); await noOverflow(t); await t.shot(`m725-click-${t.vpName}.png`);
     await b.click(); await pop.waitFor({state: 'hidden'});
     await b.click(); await pop.waitFor({state: 'visible'});
@@ -55,7 +59,7 @@ module.exports = suite('m725', [
     try {
       await page.goto(`${BASE}?project=${encodeURIComponent(t.data.projectId)}`); await page.locator('.topbar').waitFor(); await page.waitForLoadState('networkidle').catch(() => {});
       await page.getByRole('button', {name: 'Open navigation'}).tap(); await page.waitForTimeout(260); await page.locator('#view-chat').tap(); await page.waitForTimeout(300);
-      const b = page.getByRole('button', {name: 'About the chat route', exact: true}).first();
+      const b = page.getByRole('button', {name: 'About the composer', exact: true});
       await b.waitFor(); await b.scrollIntoViewIfNeeded();
       const pop = page.locator('#' + await b.getAttribute('aria-controls'));
       await b.tap(); await pop.waitFor({state: 'visible'}); await page.waitForTimeout(100);
@@ -145,7 +149,7 @@ module.exports = suite('m725', [
   }},
   {name: 'm725 live read-only: the live Chat route note agrees with the controller (routes and providers as read), and the strip marks orphans', viewports: ['desktop'], needs: ['project'], fn: async t => {
     const get = async p => (await t.page.request.get(BASE + 'api/' + p)).json();
-    await chat(t); const routes = await get('model-routes'); const note = await (await popOf(t, trig(t, 'the chat route'))).textContent();
+    await chat(t); const routes = await get('model-routes'); const note = await t.page.locator('[data-chat-route-note]').textContent();
     if (!routes.length) assert.match(note, /first enabled provider that has credentials and a default model/);
     assert.doesNotMatch(note, /picks a provider itself/);
     const cards = t.data.cards.filter(c => c.status === 'running'); const runs = await get('runs'); const stalled = await get(`projects/${t.data.projectId}/stalled`);

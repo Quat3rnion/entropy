@@ -36,7 +36,7 @@ module.exports = suite('concurrency', [
   {name: 'concurrency: every provider card (Gemini, OpenAI-compatible local, Anthropic) has a Concurrency section under Capabilities; the cap is matched by provider_id, empty means No limit; the semantics and the starvation warning are shown', viewports: ['desktop', 'tablet', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeGate(t, [GEM, OAI, ANT], {limits: [{provider_id: OAI.id, max: 2, in_flight: 1, waiting: 3}]}); await cc(t, 'Providers'); await conc(t, GEM.id).locator('[data-conc-input]').waitFor();
     assert.equal(st.gets, 1, 'the cap list is read once for all cards');
-    for (const p of [GEM, OAI, ANT]) { const c = conc(t, p.id); assert.equal(await c.locator('legend').innerText(), 'Concurrency'); assert.ok(await c.locator('[data-conc-input]').isVisible(), p.name); }
+    for (const p of [GEM, OAI, ANT]) { const c = conc(t, p.id); assert.equal((await c.locator('legend').innerText()).trim(), 'Concurrency'); assert.ok(await c.locator('[data-conc-input]').isVisible(), p.name); }
     const g = conc(t, GEM.id); assert.equal(await g.locator('[data-conc-input]').inputValue(), ''); assert.equal(await g.locator('[data-conc-input]').getAttribute('placeholder'), 'No limit'); assert.match(await g.locator('[data-conc-summary]').innerText(), /^No limit/);
     assert.equal(await g.locator('[data-conc-live]').count(), 0, 'counters shown without a cap'); assert.ok(await g.locator('[data-conc-clear]').isDisabled());
     const o = conc(t, OAI.id); assert.equal(await o.locator('[data-conc-input]').inputValue(), '2'); assert.match(await o.locator('[data-conc-counters]').innerText(), /1 of 2 in flight, 3 waiting/);

@@ -88,6 +88,7 @@ fn tool_context<'a>(
             memory: Some(controller.memory.clone()),
             extensions: Some(controller.extensions.clone()),
             schedules: Some(controller.schedules.clone()),
+            messaging: Some(controller.messaging.clone()),
             plugins: Some(controller.plugins.clone()),
             lsp: Some(controller.lsp.clone()),
             providers: Some(controller.providers.as_ref()),
