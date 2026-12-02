@@ -67,7 +67,7 @@ if (typeof document !== 'undefined') {
       try { if (storage && storage.getItem(REVIEWER_KEY) !== ui.reviewer.trim()) storage.setItem(REVIEWER_KEY, ui.reviewer.trim()); } catch { /* storage may be unavailable */ }
       prefs.save(storage, $state.snapshot({
         project: ui.project, view: ui.view, boardMode: ui.boardMode, theme: ui.theme, themeFollow: ui.themeFollow, themeDark: ui.themeDark, themeLight: ui.themeLight, density: ui.density,
-        grouped: ui.grouped, zen: ui.zen, recents: ui.recents, pinned: ui.pinned, archived: ui.archived, filters: ui.filters
+        grouped: ui.grouped, zen: ui.zen, sessionsGrouped: ui.sessionsGrouped, recents: ui.recents, pinned: ui.pinned, archived: ui.archived, archivedProjects: ui.archivedProjects, filters: ui.filters
       }));
     });
   });
@@ -258,9 +258,9 @@ export function openProject(id, name = '') {
   refreshBoard();
 }
 
-// The place keyboard focus goes for "projects": the search box when the list exists, otherwise (loading, or no project yet) the Create, enroll or
-// clone disclosure, which the rail always renders.
-export const projectFocusTarget = () => document.getElementById('rail-project-search') ?? document.getElementById('rail-create-summary');
+// The place keyboard focus goes for "projects": the search box when the list exists, otherwise (loading, or no project yet) the rail's
+// "All projects" link to the Projects page, which the rail always renders.
+export const projectFocusTarget = () => document.getElementById('rail-project-search') ?? document.getElementById('rail-all-projects');
 
 // Move keyboard focus to the project list in the left rail. Below 761px the rail is a slide-over, so open it first.
 export function focusProjects() {
@@ -465,10 +465,10 @@ export async function refreshReadiness() {
 }
 // The dismissal is stored with the list of steps that were open, so a step that becomes undone brings the card back.
 export function dismissReadiness(openIds) { ui.readyDismissed = [...openIds].sort().join(','); try { storage?.setItem(READY_KEY, ui.readyDismissed); } catch { /* ignore */ } }
-// Go where a readiness step points: a view, a Control Center page, or the one place that creates projects (the Projects panel in the sidebar).
+// Go where a readiness step points: a view, a Control Center page, or the one place that creates projects (the Projects page, M7.36).
 export function goTo(view) {
   const t = readinessTarget(view); if (!t) return false;
-  if (t.view === 'projects') { ui.rail = true; ui.createOpen = true; setTimeout(() => document.getElementById('rail-create-summary')?.focus(), 250); return true; }
+  if (t.view === 'projects') { ui.view = 'projects'; ui.rail = false; ui.createOpen = true; setTimeout(() => document.getElementById('proj-create-summary')?.focus(), 250); return true; }
   ui.view = t.view; if (t.cc) ui.cc = t.cc; ui.rail = false; return true;
 }
 

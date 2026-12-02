@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Entry point of `npm run test:browser`. See README.md in this folder.
 const {runAll} = require('./lib.cjs');
-const names = ['stacking', 'picker', 'ids', 'evidence', 'views', 'a11y', 'enrollment', 'workflow', 'explorer', 'markdown', 'navigation', 'management', 'orchestrator', 'console', 'uploads', 'routing', 'memory', 'settings', 'alignment', 'catalog', 'coherence', 'forge', 'git', 'lsp', 'capabilities', 'concurrency', 'm722', 'm723', 'm724', 'm725', 'm726', 'm727', 'm728', 'm729', 'm730', 'm731', 'm732', 'm733', 'm765', 'm766', 'egg', 'm770', 'm772', 'm773', 'm775', 'm734', 'm735'];
+const names = ['stacking', 'picker', 'ids', 'evidence', 'views', 'a11y', 'enrollment', 'workflow', 'explorer', 'markdown', 'navigation', 'management', 'orchestrator', 'console', 'uploads', 'routing', 'memory', 'settings', 'alignment', 'catalog', 'coherence', 'forge', 'git', 'lsp', 'capabilities', 'concurrency', 'm722', 'm723', 'm724', 'm725', 'm726', 'm727', 'm728', 'm729', 'm730', 'm731', 'm732', 'm733', 'm765', 'm766', 'egg', 'm770', 'm772', 'm773', 'm775', 'm734', 'm735', 'm736'];
 const requested = process.env.SUITES?.split(',').map(n => n.trim()) ?? names;
 const unknown = requested.filter(n => !names.includes(n));
 if (unknown.length) { console.error(`unknown browser suites: ${unknown.join(', ')}`); process.exit(2); }

@@ -3,7 +3,7 @@
   import {onMount} from 'svelte';
   import Tabs from './Tabs.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
-  import {ui, submit, togglePin, toggleArchive, refreshAgents, cards} from '../lib/store.svelte.js';
+  import {ui, submit, togglePin, toggleArchive, refreshAgents, cards, projectLabel} from '../lib/store.svelte.js';
   import UsageRing from './UsageRing.svelte';
   import ContextMeter from './ContextMeter.svelte';
   import UsageTiles from './UsageTiles.svelte';
@@ -28,7 +28,7 @@
   import {runs as zenRuns, callStats} from '../lib/zen.js';
   import {api, post, enc} from '../lib/api.js';
   import {relTime, clock, shortId, usageStats, pct, num, sessionRows, splitInjections, redactText, liveSession, sessionOptions, runOptions, recipientOptions, agentOptions} from '../lib/format.js';
-  import {sessionSearchPath, searchProblem, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, UNKNOWN_HINT} from '../lib/sessions.js';
+  import {sessionSearchPath, searchProblem, RECONCILE_OUTCOMES, canReconcile, reconciledStatus, withStatus, UNKNOWN_HINT, nestSessions, groupSessions, projectFilterOptions} from '../lib/sessions.js';
 
   let top = $state('sessions'), scope = $state(ui.project ? 'project' : 'all');
   let list = $state(null), listErr = $state('');
@@ -46,6 +46,17 @@
   const searchPath = $derived(scope === 'project' && ui.project ? sessionSearchPath(ui.project, q) : null);
   const searchNote = $derived(searchProblem(scope === 'project' ? ui.project : '', q));
   const rows = $derived(searchPath ? sessionRows(found, {filter, pinned: ui.pinned, archived: ui.archived}) : sessionRows(list, {q, filter, pinned: ui.pinned, archived: ui.archived}));
+  // M7.36: with scope "All projects", a project filter and (by default) one collapsible group per project; subagent sessions nest under
+  // their parent in both layouts. The grouped/flat choice is a browser preference (ui.sessionsGrouped).
+  let projFilter = $state(''), collapsed = $state({});
+  const allScope = $derived(scope === 'all');
+  const filtered = $derived(allScope && projFilter ? rows.filter(r => r.s.project === projFilter) : rows);
+  const nameOf = id => projectLabel(id);
+  const grouped = $derived(allScope && ui.sessionsGrouped);
+  const groups = $derived(grouped ? groupSessions(filtered, nameOf) : []);
+  const flat = $derived(grouped ? [] : nestSessions(filtered));
+  const projChoices = $derived(projectFilterOptions(ui.projects, list, nameOf));
+  const toggleGroup = p => (collapsed = {...collapsed, [p]: !collapsed[p]});
   const sessChoices = $derived(sessionOptions(list));
   const recipChoices = $derived(recipientOptions({agents: ui.agents ?? [], global: ui.agentsGlobal, runs: runs ?? ui.runs ?? [], sessions: list ?? []}));
   const runChoices = $derived(runOptions(shownRuns, ui.board?.cards ?? []));
@@ -164,6 +175,21 @@
   });
 </script>
 
+{#snippet srow(r)}
+  <li class="rowitem" class:on={ui.session === r.s.id} class:sub-child={r.depth > 0} style={r.depth > 0 ? `--depth:${r.depth}` : undefined} data-session-row={r.s.id} data-depth={r.depth}>
+    <button class="rowbtn" aria-pressed={ui.session === r.s.id} onclick={() => (ui.session = r.s.id)}>
+      <span class="grow"><span class="title truncate block">{#if r.pinned}<span class="pinmark" title="Pinned in this browser">Pinned</span>{' '}{/if}{#if r.subagent}<span class="badge plain" data-subagent-badge>subagent</span>{' '}{/if}{r.s.goal || '(no goal)'}</span>
+        <span class="sub truncate">{r.s.agent} | project {shortId(r.s.project)} | {relTime(r.s.updated_at, ui.now)}{#if r.children} | {r.children} {r.children === 1 ? 'subagent' : 'subagents'}{/if}</span>
+        {#if canReconcile(r.s)}<span class="sub warn-t" data-unknown-sub>Outcome unknown: open it to reconcile.</span>{/if}</span>
+      <span class="badge" data-session={r.s.status} title={canReconcile(r.s) ? UNKNOWN_HINT : null}><span class="shape" aria-hidden="true"></span>{r.s.status}</span>
+    </button>
+    <span class="acts">
+      {#if !r.archived}<button class="btn small ghost pin" aria-pressed={r.pinned} aria-label="{r.pinned ? 'Unpin' : 'Pin'} session {r.s.goal || r.s.agent}" title="Saved in this browser only" onclick={() => togglePin(r.s.id)}>{r.pinned ? 'Unpin' : 'Pin'}</button>{/if}
+      <button class="btn small ghost" aria-label="{r.archived ? 'Restore' : 'Archive'} session {r.s.goal || r.s.agent}" title="Saved in this browser only" onclick={() => toggleArchive(r.s.id)}>{r.archived ? 'Restore' : 'Archive'}</button>
+    </span>
+  </li>
+{/snippet}
+
 {#snippet entry(t, zen)}
   {@const j = trSource ? null : entryJson(t.text)}{@const wide = !trSource && /^\s*[{[]/.test(t.text) && j === null && /(?<![\w.])-?\d{16,}(?![\w.])/.test(t.text)}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -214,6 +240,13 @@
             <button aria-pressed={filter === 'pinned'} onclick={() => (filter = 'pinned')}>Pinned<span class="count">{pinnedCount}</span></button>
             <button aria-pressed={filter === 'archived'} onclick={() => (filter = 'archived')}>Archived<span class="count">{archivedCount}</span></button>
           </div>
+          {#if allScope}<div class="sess-tools" data-sess-tools>
+            <Combo label="Project filter" bind:value={projFilter} options={projChoices} clearable loading={list === null && !listErr} error={listErr && !projChoices.length ? listErr : ''}
+              empty="No project is known yet." placeholder="All projects" fallback={projFilter ? nameOf(projFilter) : ''} />
+            <div class="field"><span id="sess-layout-l" class="xs muted">Layout</span><div class="seg" role="group" aria-labelledby="sess-layout-l" data-sess-layout>
+              <button type="button" aria-pressed={ui.sessionsGrouped} onclick={() => (ui.sessionsGrouped = true)}>By project</button>
+              <button type="button" aria-pressed={!ui.sessionsGrouped} onclick={() => (ui.sessionsGrouped = false)}>Flat</button></div></div>
+          </div>{/if}
           <p id="sess-q-hint" class="hint xs" class:warn-t={!!searchNote} style="flex-basis:100%" data-search-hint aria-live="polite">{#if searchPath}Showing the controller's matches in goals and transcripts of this project. Clear the search to see every session.{:else if searchNote}{searchNote}{:else if searchable}Typing searches goals and transcripts of this project on the controller.{:else}Choose scope "This project" to search transcripts too.{/if}</p>
           <p class="faint xs" style="flex-basis:100%">Pin and archive marks are saved in this browser only. The controller has no pin or archive endpoint, so the sessions themselves do not change.</p>
         </div>
@@ -231,22 +264,25 @@
           {:else if !searchPath && !list.length}<div class="empty"><h3>No sessions</h3><p>Sessions appear here when an agent run is recorded.</p></div>
           {:else if !rows.length}<div class="empty"><h3>No session matches</h3><p>Change the search or the filter.</p></div>
           {:else}
-            <ul class="rows" aria-label="Sessions">
-              {#each rows as r (r.s.id)}
-                <li class="rowitem" class:on={ui.session === r.s.id}>
-                  <button class="rowbtn" aria-pressed={ui.session === r.s.id} onclick={() => (ui.session = r.s.id)}>
-                    <span class="grow"><span class="title truncate block">{#if r.pinned}<span class="pinmark" title="Pinned in this browser">Pinned</span>{' '}{/if}{r.s.goal || '(no goal)'}</span>
-                      <span class="sub truncate">{r.s.agent} | project {shortId(r.s.project)} | {relTime(r.s.updated_at, ui.now)}</span>
-                      {#if canReconcile(r.s)}<span class="sub warn-t" data-unknown-sub>Outcome unknown: open it to reconcile.</span>{/if}</span>
-                    <span class="badge" data-session={r.s.status} title={canReconcile(r.s) ? UNKNOWN_HINT : null}><span class="shape" aria-hidden="true"></span>{r.s.status}</span>
-                  </button>
-                  <span class="acts">
-                    {#if !r.archived}<button class="btn small ghost pin" aria-pressed={r.pinned} aria-label="{r.pinned ? 'Unpin' : 'Pin'} session {r.s.goal || r.s.agent}" title="Saved in this browser only" onclick={() => togglePin(r.s.id)}>{r.pinned ? 'Unpin' : 'Pin'}</button>{/if}
-                    <button class="btn small ghost" aria-label="{r.archived ? 'Restore' : 'Archive'} session {r.s.goal || r.s.agent}" title="Saved in this browser only" onclick={() => toggleArchive(r.s.id)}>{r.archived ? 'Restore' : 'Archive'}</button>
-                  </span>
-                </li>
-              {/each}
-            </ul>
+            {#if !filtered.length}<div class="empty"><h3>No session in this project</h3><p>{projFilter ? `No session of ${nameOf(projFilter)} matches.` : ''} Clear the project filter or change the search.</p></div>
+            {:else if grouped}
+              <div class="sess-groups" data-sess-groups>
+                {#each groups as g (g.project)}
+                  {@const open = !collapsed[g.project]}
+                  <section class="sg-group" data-sess-group={g.project}>
+                    <h3 style="margin:0;font-size:inherit"><button type="button" class="sg-head" aria-expanded={open} aria-controls="sg-{g.project || 'none'}" onclick={() => toggleGroup(g.project)}>
+                      <span class="sg-caret" aria-hidden="true">{open ? '▾' : '▸'}</span><span class="sg-name">{g.project ? g.name || shortId(g.project) : 'No project'}</span>
+                      <span class="sg-counts" data-sg-counts>
+                        {#if g.counts.running}<span class="badge" data-session="running"><span class="shape" aria-hidden="true"></span>{g.counts.running} running</span>{/if}
+                        {#if g.counts.unknown}<span class="badge" data-session="unknown"><span class="shape" aria-hidden="true"></span>{g.counts.unknown} unknown</span>{/if}
+                        <span class="badge plain">{g.counts.total} total</span></span></button></h3>
+                    {#if open}<ul class="rows" id="sg-{g.project || 'none'}" aria-label="Sessions in {g.project ? g.name || shortId(g.project) : 'no project'}">{#each g.rows as r (r.s.id)}{@render srow(r)}{/each}</ul>{/if}
+                  </section>
+                {/each}
+              </div>
+            {:else}
+              <ul class="rows" aria-label="Sessions">{#each flat as r (r.s.id)}{@render srow(r)}{/each}</ul>
+            {/if}
           {/if}
         </div>
         {/if}

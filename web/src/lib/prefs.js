@@ -1,11 +1,11 @@
 // Remembered operator view state. Storage is injected so the logic is testable.
 const KEY = 'entropy.operator.v2';
-export const VIEWS = ['board', 'chat', 'queue', 'activity', 'files', 'git', 'gitlab', 'knowledge', 'memory', 'skills', 'mcp', 'plugins', 'sessions', 'conversations', 'workstations', 'stats', 'settings'];
+export const VIEWS = ['board', 'chat', 'queue', 'activity', 'projects', 'files', 'git', 'gitlab', 'knowledge', 'memory', 'skills', 'mcp', 'plugins', 'sessions', 'conversations', 'workstations', 'stats', 'settings'];
 export const BOARD_MODES = ['kanban', 'list', 'graph'];
 
 export const DEFAULTS = {
-  project: '', view: 'board', boardMode: 'kanban', theme: 'dark', themeFollow: false, themeDark: 'entropy-night', themeLight: 'entropy-day', density: 'compact', grouped: true, zen: false,
-  recents: [], pinned: [], archived: [], filters: {status: [], owner: 'all', priority: 'all', search: '', showArchived: false}
+  project: '', view: 'board', boardMode: 'kanban', theme: 'dark', themeFollow: false, themeDark: 'entropy-night', themeLight: 'entropy-day', density: 'compact', grouped: true, zen: false, sessionsGrouped: true,
+  recents: [], pinned: [], archived: [], archivedProjects: [], filters: {status: [], owner: 'all', priority: 'all', search: '', showArchived: false}
 };
 
 const str = (v, d) => (typeof v === 'string' ? v : d);
@@ -27,7 +27,9 @@ export function sanitize(raw) {
     boardMode: BOARD_MODES.includes(r.boardMode) ? r.boardMode : DEFAULTS.boardMode,
     grouped: r.grouped !== false,
     zen: r.zen === true,
-    pinned: idList(r.pinned), archived: idList(r.archived),
+    // M7.36: Sessions grouped by project (default) or one flat list; projects archived in this browser (the controller has no project archive).
+    sessionsGrouped: r.sessionsGrouped !== false,
+    pinned: idList(r.pinned), archived: idList(r.archived), archivedProjects: idList(r.archivedProjects),
     recents: Array.isArray(r.recents)
       ? r.recents.filter(x => x && typeof x.id === 'string' && x.id).slice(0, 12).map(x => ({id: x.id, name: str(x.name, '')}))
       : [],

@@ -78,7 +78,7 @@ module.exports = suite('m730', [
     await t.go('chat'); const send = t.page.locator('.composer button.primary', {hasText: 'Send'}); await send.waitFor(); assert.ok(await send.isDisabled()); assert.equal(await t.page.locator('.composer [data-role-need=operator]').count(), 1);
     await noOverflow(t);
     // A request the page did not disable: the controller answers 403 and the normal error note shows its text.
-    await t.openCreateForm(); await t.rail().getByRole('textbox', {name: 'Project name'}).fill('m730-denied'); await t.rail().getByRole('button', {name: 'Create project'}).click();
+    await t.openCreateForm(); await t.createForm().getByRole('textbox', {name: 'Project name'}).fill('m730-denied'); await t.createForm().getByRole('button', {name: 'Create project'}).click();
     const fail = t.page.locator('.note.bad[role=alert]', {hasText: 'Request failed.'}); await fail.waitFor(); assert.match(await fail.innerText(), /\/projects: the operator role is required \(403\)/);
     if (t.vpName === 'mobile') await t.page.keyboard.press('Escape');
     // Header menu, keyboard only: focus the chip, Enter opens it with focus inside, Escape closes it and focus returns.
@@ -164,9 +164,9 @@ module.exports = suite('m730', [
       const add = p2.getByRole('button', {name: 'Add provider', exact: true}); await add.waitFor(); assert.ok(await add.isDisabled());
       assert.match(await p2.locator('[data-role-need=admin]').first().textContent(), /Needs the admin role/);
       if (SHOT()) await p2.screenshot({path: SHOT('m730-w-viewer-providers.png')});
-      // 7. A 403 from the real controller, shown inline: the rail's Create project.
-      await p2.locator('details.mini summary').click(); await p2.getByRole('navigation', {name: 'Workspace'}).getByRole('textbox', {name: 'Project name'}).fill('m730-denied');
-      await p2.getByRole('navigation', {name: 'Workspace'}).getByRole('button', {name: 'Create project'}).click();
+      // 7. A 403 from the real controller, shown inline: Create project on the Projects page.
+      await p2.locator('#rail-all-projects').click(); const pf = p2.locator('[data-pj-create]'); await pf.waitFor(); if (await pf.locator('details').getAttribute('open') === null) await pf.locator('summary').click();
+      await pf.getByRole('textbox', {name: 'Project name'}).fill('m730-denied'); await pf.getByRole('button', {name: 'Create project'}).click();
       const fail = p2.locator('.note.bad[role=alert]', {hasText: 'Request failed.'}); await fail.waitFor(); assert.match(await fail.innerText(), /\/projects: the operator role is required \(403\)/);
       if (SHOT()) await p2.screenshot({path: SHOT('m730-w-viewer-403.png')});
       // 8. Sign out from the header menu.

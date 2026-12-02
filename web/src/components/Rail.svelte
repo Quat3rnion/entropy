@@ -1,6 +1,5 @@
 <script>
   import ProjectLocation from './ProjectLocation.svelte';
-  import ProjectEnroll from './ProjectEnroll.svelte';
   import Readiness from './Readiness.svelte';
   import RailNav from './RailNav.svelte';
   import {ui, cards, dispatchTick, projectFocusTarget, openProject, closeProject, selectCard, projectRows, activeTheme, themePair, useMode} from '../lib/store.svelte.js';
@@ -13,7 +12,7 @@
   const label = r => r.name || shortId(r.id);
   const plist = $derived(projectRows());
   const current = $derived(plist.rows.find(r => r.id === ui.project));
-  let createOpen = $state(false), pq = $state(''), railEl = $state(), listEl = $state(), opened = false;
+  let pq = $state(''), railEl = $state(), listEl = $state(), opened = false;
   const shownProjects = $derived(filterProjects(plist.rows, pq));
   const tabStop = $derived(shownProjects.some(r => r.id === ui.project) ? ui.project : shownProjects[0]?.id);
   function projectKeys(e) {
@@ -33,10 +32,8 @@
     if (ui.rail) { opened = true; tick().then(() => setTimeout(() => { if (ui.rail && !railEl?.contains(document.activeElement)) (document.getElementById('view-' + ui.view) ?? projectFocusTarget())?.focus(); }, 200)); }
     else if (opened) { opened = false; if (railEl?.contains(document.activeElement) || document.activeElement === document.body) document.querySelector('.topbar .menu')?.focus(); }
   });
-  // First install: the controller answered and has no project, so the create form is the thing to do.
-  $effect(() => { if (Array.isArray(ui.projects) && !ui.projects.length) createOpen = true; });
-  // The one place that creates projects can be opened from anywhere (the Get started list and Control Center link here).
-  $effect(() => { if (ui.createOpen) { createOpen = true; ui.createOpen = false; } });
+  // M7.36: create, enroll and clone live on the Projects page; the rail links there.
+  function allProjects() { ui.view = 'projects'; ui.rail = false; if (Array.isArray(ui.projects) && !ui.projects.length) ui.createOpen = true; }
   function openWork(id) { ui.view = 'board'; selectCard(id); ui.rail = false; }
   function openSession(id) { ui.view = 'sessions'; ui.session = id; ui.rail = false; }
 </script>
@@ -45,7 +42,8 @@
   <RailNav />
   <Readiness variant="card" />
   <section class="panel" aria-labelledby="rail-projects">
-    <header><h2 id="rail-projects" class="eyebrow">Projects {#if plist.rows.length}<span class="count">{pq.trim() ? `${shownProjects.length} of ${plist.rows.length}` : plist.rows.length}</span>{/if}</h2></header>
+    <header><h2 id="rail-projects" class="eyebrow">Projects {#if plist.rows.length}<span class="count">{pq.trim() ? `${shownProjects.length} of ${plist.rows.length}` : plist.rows.length}</span>{/if}</h2>
+      <button id="rail-all-projects" class="btn small ghost" aria-current={ui.view === 'projects' ? 'page' : undefined} onclick={allProjects}>All projects</button></header>
     <div class="body">
       {#if ui.projectsError}
         <p class="note bad" role="alert">Could not read projects from the controller: {ui.projectsError}{plist.source === 'browser' ? ' Showing projects remembered in this browser instead.' : ' Showing the last list received.'}</p>
@@ -64,11 +62,7 @@
             </button></li>
           {:else}<li class="hint" style="padding: var(--s-2)">No project matches "{pq}". <button class="link" onclick={() => (pq = '')}>Clear the search</button></li>{/each}
         </ul>
-      {:else if plist.source === 'controller'}<p class="hint" style="padding: var(--s-2)">The controller has no projects yet. Create one below.</p>{/if}
-      <details class="mini" bind:open={createOpen}>
-        <summary id="rail-create-summary">Create, enroll or clone</summary>
-        <ProjectEnroll />
-      </details>
+      {:else if plist.source === 'controller'}<p class="hint" style="padding: var(--s-2)">The controller has no projects yet. Create one on the Projects page: choose All projects.</p>{/if}
     </div>
   </section>
 

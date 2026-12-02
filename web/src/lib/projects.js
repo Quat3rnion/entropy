@@ -1,0 +1,95 @@
+// Projects page (M7.36). Pure helpers: map GET /api/projects/summary rows, the 7-day cost per project from GET /api/stats, search, sort
+// and the archived filter. No fetch, no DOM.
+// Contract: GET /api/projects/summary (crates/harness, M7.36) answers one row per project. A count the controller could not read is null
+// and is shown as unknown, never as 0. The controller has no project archive: "archived" is a mark saved in this browser only.
+import {STATUSES} from './format.js';
+import {costText} from './stats.js';
+
+const isNum = v => typeof v === 'number' && Number.isFinite(v);
+const count = v => (isNum(v) && v >= 0 ? Math.round(v) : null);
+const str = v => (typeof v === 'string' && v ? v : null);
+
+export const SORTS = [['activity', 'Last activity'], ['name', 'Name'], ['cost', '7-day cost']];
+export const SHOW = [['active', 'Active'], ['archived', 'Archived'], ['all', 'All']];
+
+/** One summary row as the page uses it. `fallback` rows (from GET /api/projects, older controllers) carry only the name and folder. */
+export function summaryRow(raw, {fallback = false} = {}) {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const by = r.cards && typeof r.cards === 'object' && r.cards.by_status && typeof r.cards.by_status === 'object' ? r.cards.by_status : null;
+  const counts = by
+    ? Object.entries(by).map(([status, n]) => ({status, n: count(n)})).filter(c => c.n !== null && c.n > 0)
+      .sort((a, b) => rank(a.status) - rank(b.status) || a.status.localeCompare(b.status))
+    : null;
+  const repo = r.repo && typeof r.repo === 'object'
+    ? {branch: str(r.repo.branch), dirty: typeof r.repo.dirty === 'boolean' ? r.repo.dirty : null, changed: count(r.repo.changed_files)}
+    : null;
+  const sb = r.sandbox && typeof r.sandbox === 'object' ? r.sandbox : null;
+  const errors = r.errors && typeof r.errors === 'object' ? Object.fromEntries(Object.entries(r.errors).filter(([, v]) => typeof v === 'string')) : {};
+  return {
+    id: String(r.id ?? ''), name: typeof r.name === 'string' ? r.name : '', directory: str(r.directory), gitUrl: str(r.git_url ?? r.gitUrl),
+    fallback,
+    repo, repoError: errors.repo ?? null,
+    counts, total: counts ? counts.reduce((s, c) => s + c.n, 0) : null,
+    running: count(r.running), stalled: count(r.stalled),
+    sessionsActive: count(r.sessions_active), interactionsPending: count(r.interactions_pending),
+    lastActivity: str(r.last_activity_at),
+    sandbox: sb ? {mode: str(sb.mode), network: str(sb.network), offline: sb.offline === true, localOnly: sb.local_only === true} : null,
+    errors
+  };
+}
+
+const rank = s => { const i = STATUSES.indexOf(s); return i < 0 ? STATUSES.length : i; };
+
+/** Rows from the summary endpoint, or from the plain project list when the summary is absent (every count unknown). */
+export function summaryRows(summary, projects) {
+  if (Array.isArray(summary)) return summary.filter(r => r && typeof r.id === 'string' && r.id).map(r => summaryRow(r));
+  if (Array.isArray(projects)) return projects.filter(p => p && typeof p.id === 'string' && p.id).map(p => summaryRow({id: p.id, name: p.name, directory: p.directory, git_url: p.git_url}, {fallback: true}));
+  return [];
+}
+
+/** The 7-day window start for GET /api/stats as a UTC date (YYYY-MM-DD). */
+export function weekStart(now) {
+  const d = new Date(now - 6 * 86400000);
+  return d.toISOString().slice(0, 10);
+}
+export const costPath = (id, now, enc = encodeURIComponent) => `/stats?project=${enc(id)}&from=${weekStart(now)}`;
+
+/** Cost state from one stats answer: {state: 'ok'|'error'|'loading', cost, unpriced, requests, text}. */
+export function costOf(entry) {
+  if (!entry) return {state: 'loading', cost: null, unpriced: null, requests: null, text: 'loading'};
+  if (entry.error) return {state: 'error', cost: null, unpriced: null, requests: null, text: 'unavailable', error: entry.error};
+  const t = entry.stats?.totals ?? {};
+  const cost = isNum(t.cost) ? t.cost : null, unpriced = count(t.unpriced_requests), requests = count(t.requests);
+  if (requests === 0) return {state: 'ok', cost: 0, unpriced: 0, requests: 0, text: 'no requests'};
+  return {state: 'ok', cost, unpriced, requests, text: costText(cost, unpriced ?? 0)};
+}
+
+const textOf = r => `${r.name} ${r.id} ${r.directory ?? ''} ${r.gitUrl ?? ''} ${r.repo?.branch ?? ''}`.toLowerCase();
+
+/** Search, archived filter and sort. Unknown values sort last in every order. */
+export function viewRows(rows, {q = '', sort = 'activity', show = 'active', archived = [], costs = {}} = {}) {
+  const arch = new Set(archived), needle = String(q ?? '').trim().toLowerCase();
+  const out = rows.filter(r => (show === 'all' || (show === 'archived') === arch.has(r.id)) && (!needle || textOf(r).includes(needle)))
+    .map(r => ({...r, archived: arch.has(r.id)}));
+  const byName = (a, b) => (a.name || a.id).localeCompare(b.name || b.id);
+  const last = (a, b, f) => { const x = f(a), y = f(b); if (x === null && y === null) return 0; if (x === null) return 1; if (y === null) return -1; return 0; };
+  if (sort === 'name') out.sort(byName);
+  else if (sort === 'cost') {
+    const c = r => { const v = costOf(costs[r.id]); return v.state === 'ok' && isNum(v.cost) ? v.cost : null; };
+    out.sort((a, b) => last(a, b, c) || ((c(b) ?? 0) - (c(a) ?? 0)) || byName(a, b));
+  } else {
+    const t = r => r.lastActivity;
+    out.sort((a, b) => last(a, b, t) || String(t(b) ?? '').localeCompare(String(t(a) ?? '')) || byName(a, b));
+  }
+  return out;
+}
+
+/** Plain words for the sandbox settings, or null when unknown. */
+export function sandboxText(sb) {
+  if (!sb) return null;
+  const mode = {required: 'required', best_effort: 'best effort', off: 'off'}[sb.mode] ?? sb.mode ?? 'unknown';
+  const net = sb.offline ? 'offline' : sb.localOnly ? 'local only' : ({none: 'no network', host: 'host network'}[sb.network] ?? sb.network ?? 'network unknown');
+  return {mode, net};
+}
+
+export const toggleArchived = (list, id) => (list.includes(id) ? list.filter(x => x !== id) : [...list, id].slice(-200));

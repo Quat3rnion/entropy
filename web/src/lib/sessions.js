@@ -37,3 +37,50 @@ export function reconciledStatus(resp) {
 
 // Replace the status of one session in a list, keeping every other row unchanged.
 export const withStatus = (list, id, status) => list ? list.map(s => (s.id === id ? {...s, status} : s)) : list;
+
+// ---- M7.36: grouping by project and subagent nesting ----
+// Rows are sessionRows() output ({s, pinned, archived}). A subagent session (s.parent_id, M73) follows its parent with depth + 1; a child whose
+// parent is not in the list stays at the top level, still marked as a subagent. Order otherwise stays as given.
+export function nestSessions(rows) {
+  const list = rows ?? [], ids = new Set(list.map(r => r.s.id)), kids = new Map();
+  for (const r of list) {
+    const p = r.s.parent_id;
+    if (p && ids.has(p) && p !== r.s.id) { if (!kids.has(p)) kids.set(p, []); kids.get(p).push(r); }
+  }
+  const out = [], seen = new Set();
+  const walk = (r, depth) => {
+    if (seen.has(r.s.id)) return; seen.add(r.s.id);
+    const children = kids.get(r.s.id) ?? [];
+    out.push({...r, depth, subagent: !!r.s.parent_id, children: children.length});
+    for (const c of children) walk(c, depth + 1);
+  };
+  for (const r of list) if (!(r.s.parent_id && ids.has(r.s.parent_id) && r.s.parent_id !== r.s.id)) walk(r, 0);
+  for (const r of list) walk(r, 0); // a parent cycle: anything not reached yet stays at the top level
+  return out;
+}
+
+export const sessionCounts = rows => ({
+  running: rows.filter(r => r.s.status === 'running').length,
+  unknown: rows.filter(r => r.s.status === 'unknown').length,
+  total: rows.length
+});
+
+// Groups by project: [{project, name, rows (nested), counts}]. Groups with a running session come first, then the most recently updated.
+// `nameOf(id)` gives a display name or ''. Sessions with no project form one group with project ''.
+export function groupSessions(rows, nameOf = () => '') {
+  const by = new Map();
+  for (const r of rows ?? []) { const p = r.s.project || ''; if (!by.has(p)) by.set(p, []); by.get(p).push(r); }
+  const latest = list => list.reduce((m, r) => (String(r.s.updated_at ?? '') > m ? String(r.s.updated_at ?? '') : m), '');
+  return [...by.entries()].map(([project, list]) => ({project, name: project ? nameOf(project) : '', rows: nestSessions(list), counts: sessionCounts(list), latest: latest(list)}))
+    .sort((a, b) => ((b.counts.running > 0) - (a.counts.running > 0)) || b.latest.localeCompare(a.latest) || a.project.localeCompare(b.project));
+}
+
+// Project filter choices for the Sessions view: every project the controller lists plus any project a session names.
+export function projectFilterOptions(projects, sessions, nameOf = () => '') {
+  const seen = new Map();
+  for (const p of projects ?? []) if (p?.id) seen.set(p.id, p.name || '');
+  for (const s of sessions ?? []) if (s?.project && !seen.has(s.project)) seen.set(s.project, nameOf(s.project));
+  const n = id => (sessions ?? []).filter(s => s.project === id).length;
+  return [...seen.entries()].map(([id, name]) => ({value: id, label: name || id, sub: `${id} · ${n(id)} ${n(id) === 1 ? 'session' : 'sessions'}`, keywords: id}))
+    .sort((a, b) => a.label.localeCompare(b.label));
+}

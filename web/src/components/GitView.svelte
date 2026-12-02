@@ -42,7 +42,7 @@
     <div class="body">
       {#if err && noDir}
         <div class="empty left" data-git-nodir><h3>No directory is enrolled for this project</h3>
-          <p>Git needs the project's checkout on the controller host. Enroll a directory: open <b>Control Center, Project location</b> and choose the checkout, or create or clone the project with a directory from the Projects panel.</p>
+          <p>Git needs the project's checkout on the controller host. Enroll a directory: open <b>Control Center, Project location</b> and choose the checkout, or create or clone the project with a directory from the Projects page.</p>
           <div class="cluster"><button class="btn small primary" onclick={() => goTo('settings:location')} data-git-goto-location>Open Project location</button></div>
           <p class="hint xs" data-git-error>{err.startsWith('the project list') ? 'The project list from the controller has no directory for this project, so git was not asked.' : `The controller said: ${err}`}</p>
           <div class="cluster"><button class="btn small" onclick={reloadAll} data-git-recheck>Ask the controller again</button></div></div>

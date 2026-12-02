@@ -150,8 +150,8 @@
       </section>
       <section class="panel" aria-labelledby="pe-h">
         <header><h2 id="pe-h">Creating a project</h2></header>
-        <div class="body"><p class="hint">Create projects in the Projects panel.<InfoNote topic="creating projects" data-create-elsewhere>Projects are created, enrolled and cloned in one place: the <b>Projects panel</b> in the left sidebar. This page only changes where the open project's checkout is.</InfoNote></p>
-          <div><button class="btn small primary" onclick={() => goTo('projects')}>Open the Projects panel</button></div></div>
+        <div class="body"><p class="hint">Create projects on the Projects page.<InfoNote topic="creating projects" data-create-elsewhere>Projects are created, enrolled and cloned in one place: the <b>Projects page</b> (Work group, or All projects in the left sidebar). This page only changes where the open project's checkout is.</InfoNote></p>
+          <div><button class="btn small primary" onclick={() => goTo('projects')}>Open the Projects page</button></div></div>
       </section>
       <SshNote />
 
