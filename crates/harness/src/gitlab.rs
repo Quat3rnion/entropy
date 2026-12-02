@@ -290,6 +290,90 @@ impl GitLab {
         }
     }
 
+    // Forge reads bind the token to the enrolled host and never redirect it.
+    fn forge_read(
+        &self,
+        path: &str,
+    ) -> Result<reqwest::blocking::Response, crate::forge::ForgeError> {
+        use crate::forge::ForgeError;
+        let client = reqwest::blocking::Client::builder()
+            .timeout(TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("entropy-harness")
+            .build()
+            .map_err(|error| ForgeError::Read(error.to_string()))?;
+        let response = client
+            .get(format!(
+                "{}/{path}",
+                self.endpoints.api.trim_end_matches('/')
+            ))
+            .header("PRIVATE-TOKEN", &self.token)
+            .send()
+            .map_err(|error| ForgeError::Read(error.to_string()))?;
+        if response.status().as_u16() == 429 {
+            return Err(ForgeError::RateLimited(
+                response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(crate::forge_cli::retry_delay)
+                    .unwrap_or(std::time::Duration::from_secs(60)),
+            ));
+        }
+        response
+            .error_for_status()
+            .map_err(|error| ForgeError::Read(error.to_string()))
+    }
+
+    pub fn status(
+        &self,
+        project: &str,
+        pr: u64,
+    ) -> Result<crate::forge::ChangeStatus, crate::forge::ForgeError> {
+        use crate::forge::ForgeError;
+        let path = format!("projects/{}", url_encode(project));
+        let mr: Value = self
+            .forge_read(&format!("{path}/merge_requests/{pr}"))?
+            .json()
+            .map_err(|error| ForgeError::Read(error.to_string()))?;
+        let mut jobs = Vec::new();
+        if let Some(id) = mr["head_pipeline"]["id"].as_u64() {
+            let mut page = Some(1u32);
+            while let Some(index) = page {
+                let response = self.forge_read(&format!(
+                    "{path}/pipelines/{id}/jobs?per_page=100&page={index}"
+                ))?;
+                page = response
+                    .headers()
+                    .get("x-next-page")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .filter(|next| *next > index);
+                jobs.extend(
+                    response
+                        .json::<Vec<Value>>()
+                        .map_err(|error| ForgeError::Read(error.to_string()))?,
+                );
+            }
+        }
+        crate::forge_cli::gitlab_status(&mr, &Value::Array(jobs))
+    }
+
+    pub fn failed_log(
+        &self,
+        project: &str,
+        check: &crate::forge::Check,
+    ) -> Result<Option<String>, crate::forge::ForgeError> {
+        let Some(id) = crate::forge_cli::gitlab_job_id(check) else {
+            return Ok(None);
+        };
+        let response =
+            self.forge_read(&format!("projects/{}/jobs/{id}/trace", url_encode(project)))?;
+        crate::forge_cli::read_tail(response, 4096)
+            .map(Some)
+            .map_err(crate::forge_cli::read_error)
+    }
+
     fn request(
         &self,
         method: reqwest::Method,

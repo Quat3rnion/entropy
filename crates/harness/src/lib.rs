@@ -37,6 +37,7 @@ pub mod forge;
 pub mod forge_cli;
 pub mod forge_store;
 pub mod forge_transport;
+pub mod forge_wait;
 mod formatters;
 pub mod fs;
 pub mod git_projects;

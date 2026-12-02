@@ -11,6 +11,7 @@
   import WorkflowTab from './WorkflowTab.svelte';
   import LinksTab from './LinksTab.svelte';
   import ForgeCardLinks from './ForgeCardLinks.svelte';
+  import ForgeWaitBadge from './ForgeWaitBadge.svelte';
   import CardWorktree from './CardWorktree.svelte';
   import Markdown from './Markdown.svelte';
   import ContractPanel from './ContractPanel.svelte';
@@ -87,6 +88,7 @@
           <div class="cluster"><ConfirmButton small danger={false} label="Release to ready" confirmLabel="Confirm release" disabled={ui.busy} onconfirm={() => releaseCard(card.id, card.title)} /></div></div>
         {:else if ui.stalled === null && presence.state === 'orphan'}<p class="note warn" role="status" data-orphan-card><b>No worker reports on this card.</b> The controller reserved {#if presence.attempt}attempt <code>{shortId(presence.attempt.id)}</code> {relTime(presence.attempt.reserved_at, ui.now)}{:else}an attempt{/if}, but no open run exists, so nothing works on it. It still takes a capacity slot. {ui.stalledAbsent ? 'This controller has no stalled-card endpoint, so it cannot release the card; pause or cancel it to free the slot.' : 'The stalled-card list could not be read.'}</p>
         {:else if presence.state === 'unknown'}<p class="hint xs" data-orphan-card="unknown">The run list is not loaded, so it is unknown whether a worker reports on this card.</p>{/if}
+        <ForgeWaitBadge wait={card.waiting_on_forge} reason={card.forge_block_reason} explain />
         <CardInteractions {card} />
         {#if !NO_AUTORUN.has(card.status)}<CardAutoRun {card} />{/if}
       {:else}<h2 id="insp-title">{d ? 'Card unavailable' : 'Loading card...'}</h2>{/if}

@@ -380,6 +380,9 @@ impl ToolCheck {
                     resource.host = arg("url").as_deref().and_then(host)
                 }
                 "web_fetch" => resource.host = arg("url").as_deref().and_then(host),
+                "forge_status" | "forge_wait" => {
+                    resource.host = Some(crate::forge_wait::permission_host(ctx, args)?);
+                }
                 "web_lookup" => {
                     if let Some(store) = ctx.services.providers {
                         resource.host = crate::provider_capabilities::pick_provider(

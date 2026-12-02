@@ -1,0 +1,55 @@
+M78: Forge status and wait
+Worktree: lane/prwait (base 2a5bb3c)
+
+Live GitHub test, 2026-12-02 UTC
+
+Only the operator-approved public test repository was used:
+  https://github.com/Quat3rnion/entropy-publish-test/pull/1
+  https://github.com/Quat3rnion/entropy-publish-test/pull/2
+
+Controller: scratch state, project enrolled from a local clone of the test
+repository. The scripted model called the real forge_wait tool via AgentLoop
+with the resource permission check and the host's authenticated gh CLI.
+
+  M78_LIVE_REPO=<test clone> M78_PR=<number> M78_CONDITION=<condition> \
+    M78_EXPECT=<outcome> cargo test -p harness --test m78_forge_wait \
+    live_forge_tool -- --ignored --nocapture
+
+PR #1, for=checks:
+  forge_wait: state=open, passed=1, failed=0, pending=0, total=1
+  result: outcome=checks_passed, test=success, head=b564ec4558734619f270714616ad8d326379162e
+  check: https://github.com/Quat3rnion/entropy-publish-test/actions/runs/46953900789/job/143722630534
+  check time: 2026-12-02T19:36:45Z to 2026-12-02T19:36:50Z
+
+PR #2, for=checks, fail_fast=true:
+  forge_wait: state=open, passed=0, failed=1, pending=0, total=1
+  result: outcome=checks_failed, test=failure, head=aed23987e95fa6e83119a51a611f68d1cdf1cba2
+  check: https://github.com/Quat3rnion/entropy-publish-test/actions/runs/46953889558/job/143722593679
+  actual log excerpt:
+    test  Run ./test.sh  2026-12-02T19:36:44.7253870Z add failed
+    test  Run ./test.sh  2026-12-02T19:36:44.7263834Z ##[error]Process completed with exit code 1.
+
+PR #1 merged with gh pr merge --merge, then for=merge:
+  forge_wait: state=merged, passed=1, failed=0, pending=0, total=1
+  result: outcome=merged, merge_commit=5a9fcea49af801272604d5f850af58f0b868ca8a
+
+PR #2 closed without merge, then for=either:
+  forge_wait: state=closed, passed=0, failed=1, pending=0, total=1
+  result: outcome=closed, merge_commit=null
+
+Both scratch branches were deleted. Checks had settled before the live tool
+read them. The mock tests exercise polling between status changes. No live
+GitLab calls were made; glab is blocked by the host keyring.
+
+Verification
+
+RED: cargo test -p harness --test m78_forge_wait initially failed to compile:
+ChangeState and Forge::status did not exist.
+RED: node --test web/test/forgewait.test.js failed with 'other' instead of 'forge'.
+GREEN: npm test (441 passed), npm run build (passed; chunk-size warning),
+and GREP='m778 ' SUITES=m778 bash web/test/browser/scratch.sh (3 passed).
+Restored web/dist to the worktree base after the checks.
+GREEN: cargo test --workspace --no-fail-fast, run through build-gate.sh quiet
+with the assigned target directory and two build jobs: 505 passed, 1 ignored
+(the explicit live test above). M78: 9 passed, 1 ignored. No isolated reruns
+were needed. cargo fmt --all -- --check and git diff --check also passed.

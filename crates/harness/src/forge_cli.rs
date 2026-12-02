@@ -13,10 +13,12 @@
 //! is reported as keyring-blocked, with the fix in the message.
 
 use crate::forge::{
-    Change, Forge, ForgeError, ForgeKind, Review, ReviewState, ScopedToken, Target,
+    Change, ChangeState, ChangeStatus, Check, CheckState, Forge, ForgeError, ForgeKind, Review,
+    ReviewState, Scope, ScopedToken, Target,
 };
 use crate::types::Revision;
 use serde_json::{json, Value};
+use std::io::Read;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -43,6 +45,7 @@ pub enum CliForgeError {
     Failed(String),
     /// The CLI's output was not the shape the operation expected.
     UnexpectedOutput(String),
+    RateLimited(Duration),
 }
 
 impl std::fmt::Display for CliForgeError {
@@ -62,6 +65,7 @@ impl std::fmt::Display for CliForgeError {
             Self::UnexpectedOutput(detail) => {
                 write!(f, "forge CLI returned unexpected output: {detail}")
             }
+            Self::RateLimited(delay) => write!(f, "forge rate limited for {}s", delay.as_secs()),
         }
     }
 }
@@ -74,22 +78,6 @@ impl From<CliForgeError> for ForgeError {
     }
 }
 
-fn which(cli: &str) -> Result<(), CliForgeError> {
-    let installed = Command::new("sh")
-        .args(["-c", &format!("command -v {cli} >/dev/null 2>&1")])
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false);
-    if installed {
-        Ok(())
-    } else {
-        Err(CliForgeError::Missing(match cli {
-            "glab" => "glab",
-            _ => "gh",
-        }))
-    }
-}
-
 fn truncate(text: &str) -> String {
     text.chars().take(200).collect()
 }
@@ -98,38 +86,77 @@ fn truncate(text: &str) -> String {
 /// closed, output bounded. Detects the keyring hang: on timeout the child is
 /// killed and the fault reported as KeyringBlocked.
 fn run(cli: &'static str, args: &[&str], timeout: Duration) -> Result<String, CliForgeError> {
-    which(cli)?;
-    let mut child = Command::new(cli)
+    run_output(cli, args, timeout, false, 4 * 1024 * 1024)
+}
+
+fn run_output(
+    cli: &'static str,
+    args: &[&str],
+    timeout: Duration,
+    checks: bool,
+    limit: usize,
+) -> Result<String, CliForgeError> {
+    let mut command = Command::new(cli);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    // glab also accepts environment tokens. For an explicit self-managed
+    // host, use only that host's CLI credential (or the scoped REST reader).
+    if cli == "glab"
+        && args.windows(2).any(|pair| match pair[0] {
+            "--hostname" => pair[1] != "gitlab.com",
+            "--repo" => !pair[1].starts_with("https://gitlab.com/"),
+            _ => false,
+        })
+    {
+        command
+            .env_remove("GITLAB_TOKEN")
+            .env_remove("GITLAB_ACCESS_TOKEN")
+            .env_remove("OAUTH_TOKEN")
+            .env_remove("CI_JOB_TOKEN")
+            .env_remove("GITLAB_HOST");
+    }
+    let mut child = command
         .args(args)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| CliForgeError::Failed(e.to_string()))?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child
-            .try_wait()
-            .map_err(|e| CliForgeError::Failed(e.to_string()))?
-        {
-            Some(status) => {
-                let output = child
-                    .wait_with_output()
-                    .map_err(|e| CliForgeError::Failed(e.to_string()))?;
-                let text = String::from_utf8_lossy(&output.stdout).to_string();
-                if !status.success() {
-                    return Err(CliForgeError::Failed(format!(
-                        "exit {status}: {}",
-                        truncate(&String::from_utf8_lossy(&output.stderr))
-                    )));
-                }
-                return Ok(text);
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                CliForgeError::Missing(cli)
+            } else {
+                CliForgeError::Failed(e.to_string())
             }
-            None => {
-                if Instant::now() >= deadline {
-                    let _ = Command::new("kill")
-                        .args(["-9", &child.id().to_string()])
-                        .status();
+        })?;
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let deadline = Instant::now() + timeout;
+    std::thread::scope(|scope| {
+        let stdout = scope.spawn(move || read_tail(stdout, limit));
+        let stderr = scope.spawn(move || read_tail(stderr, 8192));
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                result => {
+                    // Helpers can inherit our pipe handles; kill the group
+                    // before waiting for those readers on a timeout.
+                    #[cfg(unix)]
+                    unsafe {
+                        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Err(error) = result {
+                        return Err(CliForgeError::Failed(error.to_string()));
+                    }
                     return Err(match cli {
                         "glab" => CliForgeError::KeyringBlocked,
                         _ => {
@@ -137,9 +164,101 @@ fn run(cli: &'static str, args: &[&str], timeout: Duration) -> Result<String, Cl
                         }
                     });
                 }
-                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let text = stdout.join().unwrap()?;
+        let stderr = stderr.join().unwrap()?;
+        if let Some(delay) = rate_limit(&stderr).or_else(|| rate_limit(&text)) {
+            // Only inspect stdout for HTTP headers or errors, not log output.
+            if !status.success() || stderr.to_ascii_lowercase().contains("rate limit") {
+                return Err(CliForgeError::RateLimited(delay));
             }
         }
+        if status.success()
+            || (checks
+                && matches!(status.code(), Some(1 | 8))
+                && text.trim_start().starts_with('['))
+        {
+            return Ok(text);
+        }
+        if checks && stderr.contains("no checks reported") {
+            return Ok("[]".to_string());
+        }
+        Err(CliForgeError::Failed(format!(
+            "exit {status}: {}",
+            truncate(&crate::traces::TraceStore::redact(&stderr))
+        )))
+    })
+}
+
+pub(crate) fn read_tail(mut input: impl Read, limit: usize) -> Result<String, CliForgeError> {
+    let mut tail = Vec::new();
+    let mut buf = [0; 8192];
+    loop {
+        let count = input
+            .read(&mut buf)
+            .map_err(|error| CliForgeError::Failed(error.to_string()))?;
+        if count == 0 {
+            return Ok(String::from_utf8_lossy(&tail).into_owned());
+        }
+        if count >= limit {
+            tail.clear();
+            tail.extend_from_slice(&buf[count - limit..count]);
+        } else {
+            let excess = (tail.len() + count).saturating_sub(limit);
+            tail.drain(..excess);
+            tail.extend_from_slice(&buf[..count]);
+        }
+    }
+}
+
+pub(crate) fn retry_delay(value: &str) -> Option<Duration> {
+    value
+        .trim()
+        .parse()
+        .ok()
+        .map(Duration::from_secs)
+        .or_else(|| {
+            let date = chrono::DateTime::parse_from_rfc2822(value.trim()).ok()?;
+            (date.with_timezone(&chrono::Utc) - chrono::Utc::now())
+                .to_std()
+                .ok()
+        })
+}
+
+fn rate_limit(text: &str) -> Option<Duration> {
+    let text = text.to_ascii_lowercase();
+    if ![
+        "rate limit",
+        "http 429",
+        "too many requests",
+        "retry-after:",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+    {
+        return None;
+    }
+    text.lines()
+        .find_map(|line| line.strip_prefix("retry-after:").and_then(retry_delay))
+        .or_else(|| {
+            let reset = text.lines().find_map(|line| {
+                line.strip_prefix("x-ratelimit-reset:")?
+                    .trim()
+                    .parse::<i64>()
+                    .ok()
+            })?;
+            Some(Duration::from_secs(
+                reset.saturating_sub(chrono::Utc::now().timestamp()).max(0) as u64,
+            ))
+        })
+        .or(Some(Duration::from_secs(60)))
+}
+
+pub(crate) fn read_error(error: CliForgeError) -> ForgeError {
+    match error {
+        CliForgeError::RateLimited(delay) => ForgeError::RateLimited(delay),
+        _ => ForgeError::Read(error.to_string()),
     }
 }
 
@@ -152,8 +271,8 @@ pub struct GlabCli {
 
 impl GlabCli {
     fn call(&self, args: &[&str]) -> Result<Value, CliForgeError> {
-        let mut argv: Vec<&str> = vec!["--hostname", &self.host];
-        argv.extend_from_slice(args);
+        let mut argv: Vec<&str> = vec![args[0], "--hostname", &self.host];
+        argv.extend_from_slice(&args[1..]);
         let output = run("glab", &argv, call_timeout())?;
         let value: Value = serde_json::from_str(&output).map_err(|error| {
             CliForgeError::UnexpectedOutput(format!("{error}: {}", truncate(&output)))
@@ -161,6 +280,9 @@ impl GlabCli {
         // glab api exits 0 with an HTTP error body on the wire; detect that
         // shape or the result is a confident wrong answer.
         if let Some(message) = value["message"].as_str() {
+            if let Some(delay) = rate_limit(message) {
+                return Err(CliForgeError::RateLimited(delay));
+            }
             if ["401", "403", "404", "405", "406", "409"]
                 .iter()
                 .any(|code| message.starts_with(code))
@@ -203,6 +325,71 @@ fn review_from(value: &Value, change: &Change) -> Option<Review> {
 impl Forge for GlabCli {
     fn kind(&self) -> ForgeKind {
         ForgeKind::GitLab
+    }
+
+    fn status(&self, token: &ScopedToken, change: &Change) -> Result<ChangeStatus, ForgeError> {
+        token.authorize(self.kind(), &change.target, Scope::Draft)?;
+        let path = format!("projects/{}", Self::project_path(&change.target));
+        let repo = format!("https://{}/{}", self.host, change.target.project_id);
+        let mr = run(
+            "glab",
+            &[
+                "mr",
+                "view",
+                &change.candidate_id,
+                "--repo",
+                &repo,
+                "--output",
+                "json",
+            ],
+            call_timeout(),
+        )
+        .map_err(read_error)?;
+        let mr = json_value(&mr)?;
+        let mut jobs = Vec::new();
+        if let Some(id) = mr["head_pipeline"]["id"].as_u64() {
+            for page in 1.. {
+                let rows = self
+                    .call(&[
+                        "api",
+                        &format!("{path}/pipelines/{id}/jobs?per_page=100&page={page}"),
+                    ])
+                    .map_err(read_error)?;
+                let rows = rows
+                    .as_array()
+                    .ok_or_else(|| ForgeError::Read("missing GitLab jobs list".into()))?;
+                jobs.extend(rows.iter().cloned());
+                if rows.len() < 100 {
+                    break;
+                }
+            }
+        }
+        gitlab_status(&mr, &Value::Array(jobs))
+    }
+
+    fn failed_log(
+        &self,
+        token: &ScopedToken,
+        change: &Change,
+        check: &Check,
+    ) -> Result<Option<String>, ForgeError> {
+        token.authorize(self.kind(), &change.target, Scope::Draft)?;
+        let Some(id) = gitlab_job_id(check) else {
+            return Ok(None);
+        };
+        let endpoint = format!(
+            "projects/{}/jobs/{id}/trace",
+            Self::project_path(&change.target)
+        );
+        run_output(
+            "glab",
+            &["api", "--hostname", &self.host, &endpoint],
+            call_timeout(),
+            false,
+            4096,
+        )
+        .map(Some)
+        .map_err(read_error)
     }
 
     fn head(&self, _token: &ScopedToken, target: &Target) -> Result<Revision, ForgeError> {
@@ -300,6 +487,91 @@ impl Forge for GhCli {
         ForgeKind::GitHub
     }
 
+    fn status(&self, token: &ScopedToken, change: &Change) -> Result<ChangeStatus, ForgeError> {
+        token.authorize(self.kind(), &change.target, Scope::Draft)?;
+        let repo = self.repo(change);
+        let pr = &change.candidate_id;
+        let view = run(
+            "gh",
+            &[
+                "pr",
+                "view",
+                pr,
+                "--repo",
+                &repo,
+                "--json",
+                "state,isDraft,mergeable,headRefOid,statusCheckRollup,reviewDecision,mergeCommit",
+            ],
+            call_timeout(),
+        )
+        .map_err(read_error)?;
+        let view = json_value(&view)?;
+        let checks = run_output(
+            "gh",
+            &[
+                "pr",
+                "checks",
+                pr,
+                "--repo",
+                &repo,
+                "--json",
+                "name,state,link,startedAt,completedAt,bucket",
+            ],
+            call_timeout(),
+            true,
+            4 * 1024 * 1024,
+        )
+        .map_err(read_error)?;
+        github_status(&view, &json_value(&checks)?)
+    }
+
+    fn failed_log(
+        &self,
+        token: &ScopedToken,
+        change: &Change,
+        check: &Check,
+    ) -> Result<Option<String>, ForgeError> {
+        token.authorize(self.kind(), &change.target, Scope::Draft)?;
+        let Some(url) = &check.url else {
+            return Ok(None);
+        };
+        let parsed = reqwest::Url::parse(url).ok();
+        let repo = self.repo(change);
+        let prefix = format!("/{}/actions/runs/", change.target.project_id);
+        let Some((id, job)) = parsed
+            .as_ref()
+            .filter(|url| url.host_str() == Some(self.host.as_deref().unwrap_or("github.com")))
+            .and_then(|url| {
+                url.path()
+                    .get(..prefix.len())
+                    .filter(|part| part.eq_ignore_ascii_case(&prefix))
+                    .map(|_| &url.path()[prefix.len()..])
+            })
+            .and_then(|path| path.split_once("/job/"))
+            .filter(|(id, job)| id.parse::<u64>().is_ok() && job.parse::<u64>().is_ok())
+        else {
+            return Ok(None);
+        };
+        run_output(
+            "gh",
+            &[
+                "run",
+                "view",
+                id,
+                "--job",
+                job,
+                "--log-failed",
+                "--repo",
+                &repo,
+            ],
+            call_timeout(),
+            false,
+            4096,
+        )
+        .map(Some)
+        .map_err(read_error)
+    }
+
     fn head(&self, _token: &ScopedToken, target: &Target) -> Result<Revision, ForgeError> {
         // gh api needs the numeric owner/repo form; Target.project_id is the
         // full path for both forges.
@@ -371,6 +643,183 @@ impl Forge for GhCli {
         self.lookup(_token, change)?
             .ok_or(ForgeError::MissingReview)
     }
+}
+
+impl GhCli {
+    fn repo(&self, change: &Change) -> String {
+        format!(
+            "{}/{}",
+            self.host.as_deref().unwrap_or("github.com"),
+            change.target.project_id
+        )
+    }
+}
+
+fn json_value(text: &str) -> Result<Value, ForgeError> {
+    serde_json::from_str(text)
+        .map_err(|error| ForgeError::Read(format!("invalid forge JSON: {error}")))
+}
+
+fn field(value: &Value, name: &str) -> Option<String> {
+    value[name]
+        .as_str()
+        .filter(|value| !value.is_empty() && !value.starts_with("0001-01-01"))
+        .map(str::to_owned)
+}
+
+fn check_state(state: &str) -> CheckState {
+    match state.to_ascii_lowercase().as_str() {
+        "success" => CheckState::Success,
+        "failure" | "failed" | "error" | "timed_out" | "action_required" | "startup_failure"
+        | "stale" => CheckState::Failure,
+        "cancelled" | "canceled" => CheckState::Cancelled,
+        "neutral" | "skipped" => CheckState::Skipped,
+        "running" | "in_progress" => CheckState::Running,
+        _ => CheckState::Queued,
+    }
+}
+
+/// Normalize the two GitHub CLI responses. The PR rollup has typed entries
+/// (including legacy status contexts); the checks command supplies details
+/// such as links for jobs when available.
+pub fn github_status(view: &Value, checks: &Value) -> Result<ChangeStatus, ForgeError> {
+    let state = match view["state"].as_str() {
+        Some("OPEN") if view["isDraft"] == true => ChangeState::Draft,
+        Some("OPEN") => ChangeState::Open,
+        Some("MERGED") => ChangeState::Merged,
+        Some("CLOSED") => ChangeState::Closed,
+        _ => return Err(ForgeError::Read("unknown GitHub PR state".into())),
+    };
+    let mut rows = Vec::new();
+    let check_rows = checks
+        .as_array()
+        .ok_or_else(|| ForgeError::Read("missing GitHub checks list".into()))?;
+    let rollup = view["statusCheckRollup"]
+        .as_array()
+        .ok_or_else(|| ForgeError::Read("missing GitHub check rollup".into()))?;
+    for item in rollup {
+        let Some(name) = field(item, "name").or_else(|| field(item, "context")) else {
+            continue;
+        };
+        let link = field(item, "detailsUrl").or_else(|| field(item, "targetUrl"));
+        let cli = check_rows.iter().find(|row| {
+            row["name"] == name.as_str() && link.as_deref().is_none_or(|link| row["link"] == link)
+        });
+        let status = field(item, "conclusion")
+            .or_else(|| field(item, "state"))
+            .or_else(|| field(item, "status"));
+        rows.push(Check {
+            name,
+            status: check_state(status.as_deref().unwrap_or_default()),
+            url: link.or_else(|| cli.and_then(|row| field(row, "link"))),
+            started_at: field(item, "startedAt")
+                .or_else(|| cli.and_then(|row| field(row, "startedAt"))),
+            finished_at: field(item, "completedAt")
+                .or_else(|| cli.and_then(|row| field(row, "completedAt"))),
+        });
+    }
+    // Do not turn a newer check response into success if view still had an
+    // older, incomplete rollup.
+    for item in check_rows {
+        let Some(name) = field(item, "name") else {
+            continue;
+        };
+        let url = field(item, "link");
+        if !rows.iter().any(|row| row.name == name && row.url == url) {
+            rows.push(Check {
+                name,
+                status: check_state(item["state"].as_str().unwrap_or_default()),
+                url,
+                started_at: field(item, "startedAt"),
+                finished_at: field(item, "completedAt"),
+            });
+        }
+    }
+    Ok(ChangeStatus {
+        state,
+        mergeable: match view["mergeable"].as_str() {
+            Some("MERGEABLE") => Some(true),
+            Some("CONFLICTING") => Some(false),
+            _ => None,
+        },
+        head_sha: field(view, "headRefOid")
+            .ok_or_else(|| ForgeError::Read("missing GitHub head SHA".into()))?,
+        overall: ChangeStatus::overall(&rows),
+        checks: rows,
+        review_decision: field(view, "reviewDecision"),
+        merge_commit: field(&view["mergeCommit"], "oid"),
+    })
+}
+
+pub(crate) fn gitlab_job_id(check: &Check) -> Option<u64> {
+    check.url.as_deref()?.split_once("/-/jobs/")?.1.parse().ok()
+}
+
+pub(crate) fn gitlab_status(mr: &Value, jobs: &Value) -> Result<ChangeStatus, ForgeError> {
+    let state = match mr["state"].as_str() {
+        Some("opened") if mr["draft"] == true || mr["work_in_progress"] == true => {
+            ChangeState::Draft
+        }
+        Some("opened") => ChangeState::Open,
+        Some("merged") => ChangeState::Merged,
+        Some("closed" | "locked") => ChangeState::Closed,
+        _ => return Err(ForgeError::Read("unknown GitLab MR state".into())),
+    };
+    let pipeline = &mr["head_pipeline"];
+    let mut checks: Vec<_> = jobs
+        .as_array()
+        .ok_or_else(|| ForgeError::Read("missing GitLab jobs list".into()))?
+        .iter()
+        .filter_map(|job| {
+            Some(Check {
+                name: field(job, "name")?,
+                status: check_state(job["status"].as_str().unwrap_or_default()),
+                url: field(job, "web_url"),
+                started_at: field(job, "started_at"),
+                finished_at: field(job, "finished_at"),
+            })
+        })
+        .collect();
+    let pipeline_state = field(pipeline, "status");
+    if let Some(status) = &pipeline_state {
+        if checks.is_empty()
+            || (check_state(status).failed() && !checks.iter().any(|check| check.status.failed()))
+        {
+            checks.push(Check {
+                name: "Pipeline".into(),
+                status: check_state(status),
+                url: field(pipeline, "web_url"),
+                started_at: field(pipeline, "started_at"),
+                finished_at: field(pipeline, "finished_at"),
+            });
+        }
+    }
+    let overall = match pipeline_state.as_deref().map(check_state) {
+        Some(status) if status.failed() => crate::forge::Overall::Failure,
+        Some(CheckState::Success | CheckState::Skipped) => crate::forge::Overall::Success,
+        _ => crate::forge::Overall::Pending,
+    };
+    Ok(ChangeStatus {
+        state,
+        mergeable: match mr["detailed_merge_status"].as_str() {
+            Some("mergeable") => Some(true),
+            Some(
+                "conflict"
+                | "not_approved"
+                | "draft_status"
+                | "blocked_status"
+                | "discussions_not_resolved",
+            ) => Some(false),
+            _ => None,
+        },
+        head_sha: field(mr, "sha")
+            .or_else(|| field(&mr["diff_refs"], "head_sha"))
+            .ok_or_else(|| ForgeError::Read("missing GitLab head SHA".into()))?,
+        checks,
+        overall,
+        review_decision: field(mr, "detailed_merge_status").filter(|state| state == "not_approved"),
+        merge_commit: field(mr, "merge_commit_sha").or_else(|| field(mr, "squash_commit_sha")),
+    })
 }
 
 /// Version probe with a short timeout: installed and responsive. A hang

@@ -29,7 +29,7 @@
   const facts = $derived(call?.legacy ? [] : summaryChips(name, call?.args, body, status));
   const label = $derived(`${call?.legacy ? 'Tool call (name not recorded)' : `Tool ${name || 'call'}`} (${fam.label}), ${STATUS_LABEL[status]}: ${summaryText(sum)}`);
   const fullLabel = $derived([label, ...facts.map(c => c.title), chips.length ? chips.map(c => c.title).join(', ') : ''].filter(Boolean).join('; '));
-  const view = $derived(formatOutput(name, call?.args, body, {status}));
+  const view = $derived(formatOutput(name, call?.args, body, {status, progress: call?.progress}));
   const change = $derived(argsDiff(name, call?.args));
   const content = $derived(argsContent(name, call?.args));
   const command = $derived(['managed_shell', 'shell', 'bash', 'tests', 'run_tests'].includes(name) && typeof call?.args?.command === 'string' ? call.args.command : '');
@@ -39,6 +39,8 @@
   const cut = (key, lines) => (all[key] ? {shown: lines, total: lines.length, cut: 0} : collapse(lines, LIMIT));
   const SEV_TONE = {error: 'bad', warning: 'warn', info: 'info', hint: 'unknown'};
   const SEV_LABEL = {error: 'Errors', warning: 'Warnings', info: 'Information', hint: 'Hints'};
+  const CHECK = {success: ['✓', 'passed', 'ok'], failure: ['×', 'failed', 'bad'], running: ['◌', 'running', 'info'],
+    queued: ['○', 'queued', 'unknown'], cancelled: ['×', 'cancelled', 'bad'], skipped: ['−', 'skipped', 'unknown']};
   const OP = {add: ['added', 'ok'], patch: ['patched', 'info'], remove: ['removed', 'bad']};
   const when = iso => { const d = iso ? new Date(iso) : null; return d && !isNaN(d) ? d.toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : ''; };
   async function copy() {
@@ -183,6 +185,32 @@
               </li>{/each}</ul>
             </section>
           {/each}
+        {:else if view.kind === 'forge'}
+          <p class="tc-line">
+            {#if view.url}<a href={view.url} target="_blank" rel="noopener noreferrer">PR #{view.pr}</a>{:else}<strong>PR #{view.pr}</strong>{/if}
+            {#if view.state}<span class="badge plain">{view.state}</span>{/if}
+            {#if view.outcome === 'parked'}<span class="badge" data-tone="info">parked</span>{/if}
+            {#if view.counts?.total}<span class="faint xs" aria-live="polite">{view.counts.passed}/{view.counts.total} checks passed</span>{/if}
+            {#if view.mergeCommit}<span class="xs">Merge commit <code class="wrap-any">{R(view.mergeCommit)}</code></span>{/if}
+          </p>
+          {#if view.checks.length}
+            {@const c = cut('forge', view.checks)}
+            <ul class="tc-list" aria-label="Checks" data-forge-checks>
+              {#each c.shown as check, i (i)}
+                {@const [icon, label, toneName] = CHECK[check.status] ?? ['?', 'unknown', 'unknown']}
+                <li data-forge-check={check.status}>
+                  <p class="tc-line">
+                    <span class="badge" data-tone={toneName}><span aria-hidden="true">{icon}</span> {label}</span>
+                    {#if check.url}<a class="wrap-any" href={check.url} target="_blank" rel="noopener noreferrer">{R(check.name)}</a>{:else}<span class="wrap-any">{R(check.name)}</span>{/if}
+                    {#if check.duration}<span class="faint xs">{check.duration}</span>{/if}
+                  </p>
+                  {#if check.log}<details><summary class="xs">Log tail</summary>{@render text(`forge${i}`, check.log)}</details>
+                  {:else if check.error}<p class="hint xs">Could not read the log: {R(check.error)}</p>{/if}
+                </li>
+              {/each}
+            </ul>
+            {@render more('forge', c, 'checks')}
+          {:else if !view.counts?.total}<p class="hint xs">The forge has not reported checks.</p>{/if}
         {:else if view.kind === 'gitstatus'}
           {#if !view.total}<p class="hint xs">The working tree is clean.</p>{/if}
           {#each view.groups as g (g.key)}

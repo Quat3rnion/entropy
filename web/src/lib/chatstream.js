@@ -61,6 +61,9 @@ export function applyEvent(turn, name, data, now = 0) {
   } else if (name === 'tool_call') {
     closeThinking(turn, now); const d = data ?? {};
     parts.push({kind: 'tool', id: str(d.id), name: str(d.name) || 'tool', args: d.arguments ?? {}, state: 'pending', output: '', truncated: false});
+  } else if (name === 'forge_wait') {
+    const call = parts.find(p => p.kind === 'tool' && p.name === 'forge_wait' && p.state === 'pending' && p.id === str(data?.id));
+    if (call) call.progress = data;
   } else if (name === 'tool_result') {
     const d = data ?? {};
     const p = parts.find(x => x.kind === 'tool' && x.state === 'pending' && d.id && x.id === d.id) ?? parts.find(x => x.kind === 'tool' && x.state === 'pending' && x.name === d.name);
