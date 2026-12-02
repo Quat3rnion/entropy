@@ -64,7 +64,7 @@ module.exports = suite('m729', [
   {name: 'm729 zen chat: only the answers and one line per run of work; Working… while streaming; an error tints the line; expanding shows the rows in order with Raw', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await open(t, {zen: true}); await ask(t, 'check'); const a = asst(t); await a.waitFor();
     await ev(t, 'thinking', 'Plan the read.'); await ev(t, 'tool_call', {id: 'r', name: 'read', arguments: {path: 'src/lib.rs'}});
-    const g1 = a.locator('[data-zen-work]').first(); await g1.waitFor();
+    const g1 = a.locator('[data-zen-work]').first(); await g1.locator('[data-zen-label]', {hasText: '1 tool'}).waitFor();
     assert.equal(await g1.getAttribute('data-live'), 'true'); assert.match(await label(g1), /^Working… · 1 tool · thought/); assert.equal(await g1.locator('.spin').count(), 1, 'no spinner while working');
     assert.equal(await a.locator('[data-waiting]').count(), 0, 'Waiting for the model shows beside Working…'); assert.equal(await a.locator('[data-tool-call], [data-thinking]').count(), 0, 'rows are visible in Zen');
     await view(t); await t.shot(`m729-working-${t.vpName}.png`);

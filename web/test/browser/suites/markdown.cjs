@@ -58,7 +58,7 @@ async function openKnowledge(t, tab, mocks = {}) {
 }
 
 module.exports = suite('markdown', [
-  {name: 'transcript: assistant and tool messages render headings, lists, tables, quotes, code with a language label, inline code and safe links', viewports: ['desktop', 'mobile'], needs: ['sessions'], fn: async t => {
+  {name: 'transcript: assistant messages render rich Markdown and tool entries show their recorded output', viewports: ['desktop', 'mobile'], needs: ['sessions'], fn: async t => {
     await openTranscript(t, [msg('user', 'Please **summarise** the run.'), msg('assistant', RICH), msg('tool', '## Tool output\n\n```text\nline 1\nline 2\n```')]);
     const md = tr(t).locator('li[data-role=assistant] .md');
     assert.equal(await md.locator('h3.md-h1').innerText(), 'Release notes'); assert.ok(await md.locator('h4.md-h2').count() >= 1, 'second level heading');
@@ -71,7 +71,9 @@ module.exports = suite('markdown', [
     assert.equal(await md.locator('p code').innerText(), 'inline_code()'); assert.equal(await md.locator('strong').first().innerText(), 'bold'); assert.equal(await md.locator('em').first().innerText(), 'italic'); assert.equal(await md.locator('del').first().innerText(), 'gone');
     const ext = md.locator('a[href^="https://example.com"]'); assert.equal(await ext.getAttribute('target'), '_blank'); assert.match(await ext.getAttribute('rel'), /noopener/);
     const internal = md.locator('a[href="/api/health"]'); assert.equal(await internal.getAttribute('target'), null); assert.equal(await md.locator('a[href="#anchor"], a[href="#top"]').count(), 1);
-    assert.match(await tr(t).locator('li[data-role=user] strong').innerText(), /summarise/); assert.equal(await tr(t).locator('li[data-role=tool] figcaption').innerText(), 'text');
+    assert.match(await tr(t).locator('li[data-role=user] strong').innerText(), /summarise/);
+    const tool = tr(t).locator('li[data-role=tool] [data-tool-call]'); await tool.locator('summary').click();
+    assert.match(await tool.locator('[data-tool-result]').innerText(), /Tool output[\s\S]*line 1[\s\S]*line 2/);
     const tasks = await md.locator('li .sr').allInnerTexts(); assert.deepEqual(tasks.slice(-2).map(x => x.trim()), ['done:', 'open:'], 'task list states');
     await noOverflow(t); await t.shot(`md-transcript-${t.vpName}.png`);
   }},
@@ -84,8 +86,8 @@ module.exports = suite('markdown', [
       hrefs: [...e.querySelectorAll('[href], [src], [action], [xlink\\:href]')].map(x => x.getAttribute('href') ?? x.getAttribute('src') ?? x.getAttribute('action')),
       tags: [...new Set([...e.querySelectorAll('*')].map(x => x.tagName.toLowerCase()))]}));
     assert.equal(live.bad, 0, 'forbidden elements in the output: ' + live.tags); assert.equal(live.handlers, 0, 'event handler, style or srcdoc attributes survived');
-    for (const h of live.hrefs) assert.match(h, /^(https?:\/\/|\/(?![/\\])|#)/, 'unsafe href kept: ' + h); assert.deepEqual(live.hrefs, ['https://example.com/ok']);
-    const text = await md.innerText(); assert.match(text, /<script>window\.__pwned = 1<\/script>/, 'the payload should be visible as text'); assert.match(text, /\[image: tracking pixel\]/); assert.match(text, /md js link/);
+    assert.deepEqual(live.hrefs, ['https://tracker.example/p.png', 'https://example.com/ok'], 'only ordinary links may survive');
+    const text = await md.innerText(); assert.match(text, /<script>window\.__pwned = 1<\/script>/, 'the payload should be visible as text'); assert.match(text, /External image not loaded: tracking pixel/); assert.match(text, /md js link/);
     assert.equal(await md.locator('.md-badlink').count(), 2, 'blocked links stay as text with a marker (md js link, data link)');
     assert.equal(await t.page.locator('img').evaluateAll(es => es.filter(e => /tracker\.example/.test(e.src)).length), 0, 'a remote image was requested');
     await t.page.locator('.transcript').evaluate(e => e.scrollIntoView({block: 'start'})); await t.page.waitForTimeout(100); const cov = await t.page.evaluate(coveredShare, '.transcript'); assert.ok(cov.ok >= cov.total - 1, 'transcript covered by ' + cov.bad.join(', '));
@@ -96,7 +98,9 @@ module.exports = suite('markdown', [
     const grp = t.page.getByRole('group', {name: 'Transcript view'}); assert.equal(await grp.getByRole('button', {name: 'Rendered'}).getAttribute('aria-pressed'), 'true');
     await grp.getByRole('button', {name: 'Source'}).click(); assert.equal(await tr(t).locator('.md').count(), 0); const src = tr(t).locator('pre.md-plain');
     assert.equal(await src.count(), 2); assert.equal((await src.nth(0).innerText()).trim(), EVIL.trim(), 'the source differs from the original text'); assert.equal((await src.nth(1).innerText()).trim(), RICH.trim());
-    assert.equal(await t.page.evaluate(() => window.__pwned), undefined); await grp.getByRole('button', {name: 'Rendered'}).click(); assert.equal(await tr(t).locator('.md').count(), 2);
+    assert.equal(await t.page.evaluate(() => window.__pwned), undefined); await grp.getByRole('button', {name: 'Rendered'}).click();
+    assert.equal(await tr(t).locator('li[data-role=assistant] .md').count(), 1);
+    assert.equal(await tr(t).locator('li[data-role=tool] [data-tool-call]').count(), 1);
   }},
   {name: 'when rendering fails the original text is shown as plain text with a reason (oversized message)', needs: ['sessions'], fn: async t => {
     const big = '# start\n' + 'word '.repeat(45_000) + '\nTHE END'; await openTranscript(t, [msg('assistant', big)]);

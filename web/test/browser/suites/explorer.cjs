@@ -2,6 +2,7 @@
 // Tests named WRITE create data through the API or the UI of a SCRATCH controller (ALLOW_WRITES=1). The rest only read,
 // and mock refusals or delays in the browser with page.route, so no write reaches the controller.
 const {suite, assert, Skip, BASE, getJson, coveredShare} = require('../lib.cjs');
+const {explanation} = require('./_shared.cjs');
 
 const api = async (method, path, body) => {
   const r = await fetch(BASE + 'api' + path, {method, headers: {'Content-Type': 'application/json'}, body: body ? JSON.stringify(body) : undefined});
@@ -61,7 +62,7 @@ module.exports = suite('explorer', [
   }},
   {name: 'Files view: secrets are redacted in the preview and the page says how many values were masked', needs: ['fs', 'directory'], fn: async t => {
     const e = need(await projectRoot(t), 'settings.conf'); await openFiles(t); await item(t, e.path).click(); const pre = t.page.getByLabel('Contents of settings.conf'); await pre.waitFor(); const text = await pre.innerText();
-    assert.doesNotMatch(text, /hunter2hunter2/); assert.doesNotMatch(text, /sk-test-abcdef/); assert.match(text, /REGION=eu/); assert.match(await t.page.getByLabel('Preview status').innerText(), /\d+ values? redacted/); assert.match(await t.page.locator('main').innerText(), /Redaction cannot be switched off here/); await t.shot('ex-redacted.png');
+    assert.doesNotMatch(text, /hunter2hunter2/); assert.doesNotMatch(text, /sk-test-abcdef/); assert.match(text, /REGION=eu/); assert.match(await t.page.getByLabel('Preview status').innerText(), /\d+ values? redacted/); await explanation(t.page, 'About redaction in files', /Redaction cannot be switched off here/); await t.shot('ex-redacted.png');
   }},
   {name: 'Files view: empty file, binary file and empty directory each say what they are', needs: ['fs', 'directory'], fn: async t => {
     const root = await projectRoot(t); const empty = need(root, 'empty.txt'), bin = need(root, 'data.bin'), dir = need(root, 'empty'); await openFiles(t);
@@ -200,7 +201,8 @@ module.exports = suite('explorer', [
     assert.match(await sec.innerText(), /probably refused/); await cb.click(); await cb.fill('paused'); await t.page.keyboard.press('Enter'); assert.match(await sec.innerText(), /a transition the controller accepts/); await go.click(); await t.page.locator('.note.ok').first().waitFor(); assert.deepEqual(reqs.map(r => r.b), [{status: 'paused'}]);
   }},
   {name: 'section manager: explains the status mapping, offers to save the defaults, and has no id field', boardMode: 'kanban', needs: ['project'], fn: async t => {
-    await t.open(); const sm = t.page.getByLabel('Sections', {exact: true}); await sm.locator('summary').click(); const txt = await sm.innerText(); assert.match(txt, /maps to one card status/); assert.match(txt, /controller enforces the status rules/);
+    await t.open(); const sm = t.page.getByLabel('Sections', {exact: true}); await sm.locator('summary').click();
+    await explanation(sm, 'About sections', /maps to one card status[\s\S]*controller refuses moves the workflow does not allow/);
     const failed = await t.page.getByText(/Sections could not be loaded/).count(); if (failed) assert.match(await t.page.locator('.note.bad[role=alert]', {hasText: 'Sections could not be loaded'}).innerText(), /404|not found/i); else if (!t.data.sections.length) assert.equal(await sm.getByRole('button', {name: 'Save the default sections'}).count(), 1);
     const add = sm.getByRole('form', {name: 'Add a section'}); assert.ok(await add.getByRole('button', {name: 'Add section'}).isDisabled()); assert.equal(await sm.locator('input:not([role=combobox])').count() >= 1, true);
     const statuses = await add.locator('select option').allInnerTexts(); assert.deepEqual(statuses, ['triage', 'todo', 'draft', 'ready', 'running', 'paused', 'blocked', 'review', 'done', 'canceled', 'archived']); await t.shot('ex-sections-manager.png');

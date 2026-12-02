@@ -17,22 +17,31 @@ const stamp = '2026-11-29T08:00:00Z';
   const P = (await call('POST', '/projects', {name: 'Scheduler hardening'})).id;
   if (process.env.SEED_DIRECTORY) await call('POST', `/projects/${P}/location`, {directory: process.env.SEED_DIRECTORY}); // enroll a checkout so the Files view has data
   const card = async (title, body, priority, deps = []) => (await call('POST', `/projects/${P}/cards`, {title, body, priority, dependencies: deps})).id;
+  const tick = () => call('POST', '/tick', {project_id: P});
+  const dispatch = async (id, title) => {
+    await call('POST', `/cards/${id}/ready`);
+    const report = await tick();
+    if (!report.reserved.includes(id)) throw new Error(`could not reserve "${title}": ${report.waiting[id] ?? 'no reservation'}`);
+  };
+  // Finish the workflow fixtures before reserving long-lived runs. The tick
+  // respects capacity, even when the scratch controller has only one slot.
+  const c3 = await card('Document dispatch capacity limits', '', 0);
+  await dispatch(c3, 'Document dispatch capacity limits');
+  await call('POST', `/cards/${c3}/review`);
+  const d1 = await card('Write release notes', 'Summarize the scheduler changes.', 1);
+  await dispatch(d1, 'Write release notes');
+  await call('POST', `/cards/${d1}/complete`, {summary: 'Release notes drafted.', metadata: {changed_files: ['docs/release.md'], checks_passed: []}});
+  const a1 = await card('Remove the legacy worktree flag', 'Obsolete after the fenced reserve.', -5);
+  await dispatch(a1, 'Remove the legacy worktree flag');
+  await call('POST', `/cards/${a1}/cancel`); await call('POST', `/cards/${a1}/archive`);
+
   const c1 = await card('Fix lease expiry race in dispatcher', 'The dispatcher reserves a card twice when two ticks overlap. Add a fenced reserve.', 3);
   const c2 = await card('Add regression test for overlapping ticks', 'Cover the race with a deterministic test.', 2, [c1]);
-  const c3 = await card('Document dispatch capacity limits', '', 0);
   await card('Rotate scratch worktrees after cancel', 'Cleanup follow-up.', -1);
   const c5 = await card('Review scheduler evidence bundle with a deliberately long title that must truncate in rows and strips', 'Check red/green evidence before merge.', 1);
-  for (const c of [c1, c2, c3]) await call('POST', `/cards/${c}/ready`);
-  await call('POST', '/tick', {project_id: P});
-  await call('POST', `/cards/${c5}/ready`); await call('POST', '/tick', {project_id: P});
-  // Workflow states. Done after the last tick that matters, so nothing here is promoted or reserved unexpectedly.
-  await call('POST', `/cards/${c3}/review`); // running -> review
-  const d1 = await card('Write release notes', 'Summarize the scheduler changes.', 1);
-  await call('POST', `/cards/${d1}/ready`); await call('POST', '/tick', {project_id: P});
-  await call('POST', `/cards/${d1}/complete`, {summary: 'Release notes drafted.', metadata: {changed_files: ['docs/release.md'], checks_passed: []}}); // running -> done
-  const a1 = await card('Remove the legacy worktree flag', 'Obsolete after the fenced reserve.', -5);
-  await call('POST', `/cards/${a1}/ready`); await call('POST', '/tick', {project_id: P});
-  await call('POST', `/cards/${a1}/cancel`); await call('POST', `/cards/${a1}/archive`); // running -> canceled -> archived
+  for (const c of [c1, c2, c5]) await call('POST', `/cards/${c}/ready`);
+  await tick(); // c1 runs; c5 can remain Ready if c1 uses the only slot.
+  // Add these after the last tick, so it cannot promote or reserve them.
   await call('POST', '/cards/triage', {project_id: P, title: 'Idea: rate-limit the tick endpoint', body: 'Operators can overload the controller with repeated ticks.', priority: 4});
   await call('POST', '/cards/triage', {project_id: P, title: 'Idea: show queue wait reason on every card', body: '', priority: 0});
   const sp = (await call('POST', '/cards/triage', {project_id: P, title: 'Idea: document the four block kinds', body: 'Operators confuse needs_input and capability.', priority: 0})).id;

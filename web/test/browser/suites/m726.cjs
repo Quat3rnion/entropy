@@ -37,7 +37,7 @@ module.exports = suite('m726', [
     await open(t); await ask(t, 'hello');
     const calls = await t.page.evaluate(() => window.__sse.calls); assert.deepEqual(calls, [{project_id: t.data.projectId, input: 'hello'}]);
     const a = asst(t); await a.waitFor(); assert.equal(await a.getAttribute('data-streaming'), 'true'); await a.locator('[data-waiting]').waitFor();
-    assert.ok(await t.page.locator('[data-stop]').isVisible(), 'Stop is not shown while streaming'); assert.equal(await t.page.getByRole('button', {name: 'Send'}).count(), 0, 'Send is shown while streaming');
+    assert.ok(await t.page.locator('[data-stop]').isVisible(), 'Stop is not shown while streaming'); assert.equal(await t.page.getByRole('button', {name: 'Send', exact: true}).count(), 0, 'Send is shown while streaming');
     await ev(t, 'delta', 'Hello **wor'); await a.locator('[data-answer]').waitFor(); assert.match(await a.locator('[data-answer]').innerText(), /Hello \*\*wor/);
     await a.locator('[data-caret]').waitFor();
     await ev(t, 'delta', 'ld**, here is a list:\n\n- one\n- two'); await a.locator('strong').waitFor(); assert.equal(await a.locator('strong').innerText(), 'world'); assert.equal(await a.locator('li').count(), 2);
@@ -46,7 +46,7 @@ module.exports = suite('m726', [
     await ev(t, 'done', DONE('Hello **world**, here is a list:\n\n- one\n- two')); await t.page.waitForFunction(() => !document.querySelector('.msg[data-role=assistant][data-streaming]'));
     assert.equal(await a.locator('[data-caret]').count(), 0); const chip = a.locator('[data-model]'); assert.equal(await chip.innerText(), 'model Halogen:halogen-v2-abliterated');
     const box = await chip.boundingBox(), body = await a.locator('.m-body').boundingBox(); assert.ok(box.y + box.height <= body.y + 1, `chip ${JSON.stringify(box)} overlaps body ${JSON.stringify(body)}`);
-    assert.ok(box.x + box.width <= t.vp.width, 'chip leaves the viewport'); assert.ok(await t.page.getByRole('button', {name: 'Send'}).isVisible()); await noOverflow(t); await view(t); await t.shot(`m726-done-${t.vpName}.png`);
+    assert.ok(box.x + box.width <= t.vp.width, 'chip leaves the viewport'); assert.ok(await t.page.getByRole('button', {name: 'Send', exact: true}).isVisible()); await noOverflow(t); await view(t); await t.shot(`m726-done-${t.vpName}.png`);
   }},
   {name: 'm726 thinking: the block is open and live while reasoning streams, collapses when the answer starts with its duration, and opens again by keyboard', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await open(t); await ask(t, 'think'); const a = asst(t); await a.waitFor();
@@ -101,7 +101,7 @@ module.exports = suite('m726', [
     assert.equal(await t.page.evaluate(() => window.__sse.aborted), 1, 'the fetch was not aborted'); assert.equal(await a.getAttribute('data-stopped'), 'true');
     assert.equal(await a.locator('[data-stream-state=stopped]').innerText(), 'stopped'); assert.match(await a.locator('[data-answer]').innerText(), /Partial answer so far\./); assert.equal(await a.locator('[data-tool-call=grep]').getAttribute('data-state'), 'stopped');
     assert.match(await a.locator('[data-stopped-note]').innerText(), /Stopped by you/); assert.equal(await a.locator('[data-stream-error]').count(), 0, 'a stop is shown as an error');
-    assert.ok(await t.page.getByRole('button', {name: 'Send'}).isVisible()); assert.equal(await t.page.evaluate(() => document.activeElement.getAttribute('role')), 'combobox'); await view(t); await t.shot('m726-stopped.png');
+    assert.ok(await t.page.getByRole('button', {name: 'Send', exact: true}).isVisible()); assert.equal(await t.page.evaluate(() => document.activeElement.getAttribute('role')), 'combobox'); await view(t); await t.shot('m726-stopped.png');
   }},
   {name: 'm726 scroll: the list follows the stream at the bottom; scrolled up it stops following and shows Jump to latest, which returns and follows again', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await open(t); await ask(t, 'many lines'); await asst(t).waitFor();

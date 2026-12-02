@@ -9,6 +9,20 @@ const P2 = {id: 'prv-m2', name: 'Spare', kind: 'local', model: 'tiny-3', models:
 const noOverflow = async t => { const w = await t.page.evaluate(() => document.documentElement.scrollWidth); assert.ok(w <= t.vp.width, 'page overflows horizontally: ' + w); };
 const provs = (t, list, status = 200) => t.page.route(/\/api\/providers(\/[^/]+\/auth)?$/, r => r.request().url().endsWith('/auth') ? json(r, {status: 'present'}) : status === 200 ? json(r, list) : json(r, {error: 'providers store is locked'}, status));
 const options = t => t.page.locator('ul[role=listbox] [role=option] .o-l').allInnerTexts();
+const routeModel = 'Model of the chat route orchestrator';
+async function openRouteCombo(t) {
+  await H.modelPop(t);
+  // Opening the popover focuses the per-message model and opens its list.
+  // Dismiss that list before clicking the route model below it.
+  const messageModel = t.combo('Model for this chat');
+  if (await messageModel.getAttribute('aria-expanded') === 'true') await messageModel.press('Escape');
+  await t.combo(routeModel).click();
+  return t.page.getByRole('listbox', {name: routeModel, exact: true});
+}
+async function pickRoute(t, name) {
+  const list = await openRouteCombo(t);
+  await list.getByRole('option', {name}).click();
+}
 
 function fakeRoutes(t, seed, {postError = '', readBack = null} = {}) {
   const st = {list: seed.map(r => JSON.parse(JSON.stringify(r))), calls: []};
@@ -77,22 +91,22 @@ module.exports = suite('m722', [
     await H.chatOpen(t); await H.modelPop(t); const box = t.page.locator('[data-chat-route]'); await box.locator('[data-chat-route-current]').waitFor();
     assert.equal(await box.locator('[data-chat-route-current]').innerText(), 'Main / big-1'); assert.match(await box.locator('[data-chat-route-fallbacks]').innerText(), /Spare \/ tiny-3/);
     assert.match(await box.locator('[data-chat-route-note]').innerText(), /next message uses the new model/); assert.ok(await box.locator('[data-chat-route-save]').isDisabled(), 'Switch is enabled with no change');
-    const name = 'Model of the chat route orchestrator'; await H.openCombo(t, name); assert.deepEqual(await options(t), ['Main / big-1', 'Main / small-2', 'Spare / tiny-3']);
-    await t.page.locator('ul[role=listbox]').getByRole('option', {name: /Spare \/ tiny-3/}).click(); assert.match(await box.locator('[data-problem]').innerText(), /already a fallback/); assert.ok(await box.locator('[data-chat-route-save]').isDisabled());
-    await H.pick(t, name, /Main \/ small-2/); await box.locator('[data-chat-route-save]').click(); await box.locator('[data-chat-route-done]').waitFor();
+    const list = await openRouteCombo(t); await list.waitFor(); assert.deepEqual(await options(t), ['Main / big-1', 'Main / small-2', 'Spare / tiny-3']);
+    await list.getByRole('option', {name: /Spare \/ tiny-3/}).click(); assert.match(await box.locator('[data-problem]').innerText(), /already a fallback/); assert.ok(await box.locator('[data-chat-route-save]').isDisabled());
+    await pickRoute(t, /Main \/ small-2/); await box.locator('[data-chat-route-save]').click(); await box.locator('[data-chat-route-done]').waitFor();
     assert.deepEqual(st.calls.at(-1).body, {key: 'orchestrator', project_id: null, primary: {provider_id: P1.id, model: 'small-2'}, fallbacks: [{provider_id: P2.id, model: 'tiny-3'}]});
     assert.match(await box.locator('[data-chat-route-done]').innerText(), /now uses Main \/ small-2 \(read back from the controller\)/); assert.equal(await box.locator('[data-chat-route-current]').innerText(), 'Main / small-2');
     await noOverflow(t); await box.scrollIntoViewIfNeeded(); await t.shot(`m722-chat-route-${t.vpName}.png`);
   }},
   {name: 'm722 chat: with no route the switcher creates the global orchestrator route; a refused save and a read-back mismatch are inline alerts', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     provs(t, [P1]); let st = fakeRoutes(t, []); await H.chatOpen(t); await H.modelPop(t); const box = t.page.locator('[data-chat-route]'); await box.locator('[data-chat-route-note]').waitFor({state: 'attached'});
-    assert.match(await box.locator('[data-chat-route-note]').innerText(), /No chat route yet/); await H.pick(t, 'Model of the chat route orchestrator', /Main \/ big-1/);
+    assert.match(await box.locator('[data-chat-route-note]').innerText(), /No chat route yet/); await pickRoute(t, /Main \/ big-1/);
     await box.getByRole('button', {name: 'Create route'}).click(); await box.locator('[data-chat-route-done]').waitFor(); assert.deepEqual(st.calls.at(-1).body, {key: 'orchestrator', project_id: null, primary: {provider_id: P1.id, model: 'big-1'}, fallbacks: []});
     await t.page.unroute(/\/api\/model-routes(\/[^/?]+)?(\?.*)?$/); st = fakeRoutes(t, [{key: 'orchestrator', project_id: null, primary: {provider_id: P1.id, model: 'big-1'}, fallbacks: []}], {postError: 'key, provider and model are required'});
-    await H.chatOpen(t); await H.pick(t, 'Model of the chat route orchestrator', /Main \/ small-2/); await box.locator('[data-chat-route-save]').click();
+    await H.chatOpen(t); await pickRoute(t, /Main \/ small-2/); await box.locator('[data-chat-route-save]').click();
     const e = box.locator('[data-chat-route-save-error]'); await e.waitFor(); assert.equal(await e.getAttribute('role'), 'alert'); assert.match(await e.innerText(), /key, provider and model are required \(400\)/); await t.shot('m722-chat-route-error.png');
     await t.page.unroute(/\/api\/model-routes(\/[^/?]+)?(\?.*)?$/); fakeRoutes(t, [{key: 'orchestrator', project_id: null, primary: {provider_id: P1.id, model: 'big-1'}, fallbacks: []}], {readBack: {key: 'orchestrator', project_id: null, primary: {provider_id: P1.id, model: 'big-1'}, fallbacks: []}});
-    await H.chatOpen(t); await H.pick(t, 'Model of the chat route orchestrator', /Main \/ small-2/); await box.locator('[data-chat-route-save]').click(); await e.waitFor(); assert.match(await e.innerText(), /reading it back shows Main \/ big-1/);
+    await H.chatOpen(t); await pickRoute(t, /Main \/ small-2/); await box.locator('[data-chat-route-save]').click(); await e.waitFor(); assert.match(await e.innerText(), /reading it back shows Main \/ big-1/);
   }},
   // ---------- 3. queued work ----------
   {name: 'm722 providers: Queued work lists depths with provider names (an unknown id stays an id), says an older controller cannot cancel single items, and Drain shows ran/failed', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {

@@ -1,5 +1,9 @@
 #!/usr/bin/env node
 // Entry point of `npm run test:browser`. See README.md in this folder.
 const {runAll} = require('./lib.cjs');
-const suites = ['stacking', 'picker', 'ids', 'evidence', 'views', 'a11y', 'enrollment', 'workflow', 'explorer', 'markdown', 'navigation', 'management', 'orchestrator', 'console', 'uploads', 'routing', 'memory', 'settings', 'alignment', 'catalog', 'coherence', 'forge', 'git', 'lsp', 'capabilities', 'concurrency', 'm722', 'm723', 'm724', 'm725', 'm726', 'm727', 'm728', 'm729', 'm730', 'm731', 'm732', 'm733'].map(n => require(`./suites/${n}.cjs`));
+const names = ['stacking', 'picker', 'ids', 'evidence', 'views', 'a11y', 'enrollment', 'workflow', 'explorer', 'markdown', 'navigation', 'management', 'orchestrator', 'console', 'uploads', 'routing', 'memory', 'settings', 'alignment', 'catalog', 'coherence', 'forge', 'git', 'lsp', 'capabilities', 'concurrency', 'm722', 'm723', 'm724', 'm725', 'm726', 'm727', 'm728', 'm729', 'm730', 'm731', 'm732', 'm733'];
+const requested = process.env.SUITES?.split(',').map(n => n.trim()) ?? names;
+const unknown = requested.filter(n => !names.includes(n));
+if (unknown.length) { console.error(`unknown browser suites: ${unknown.join(', ')}`); process.exit(2); }
+const suites = names.filter(n => requested.includes(n)).map(n => require(`./suites/${n}.cjs`));
 runAll(suites).then(code => process.exit(code), e => { console.error('runner error:', e); process.exit(2); });

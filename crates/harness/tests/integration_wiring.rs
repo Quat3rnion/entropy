@@ -18,20 +18,25 @@ use uuid::Uuid;
 
 #[test]
 fn messaging_is_exposed_through_the_tool_registry() {
-    let root = scratch_root();
-    std::fs::create_dir_all(&root).unwrap();
-    let path = root.join(format!("wiring-msg-{}.db", Uuid::new_v4()));
     let repo = DisposableRepo::new("wiring-msg");
+    let state = repo.root.join("state");
+    std::fs::create_dir_all(state.join("nested")).unwrap();
+    let path = state.join("messaging.db");
+    let outside_state = repo.root.join("escape");
+    let traversal = state.join("nested/../../escape");
+    let messaging = Arc::new(Messaging::open(&path).unwrap());
     let ctx = ToolContext {
         root: repo.root.clone(),
         workspace: Arc::new(repo.workspace()),
         card_id: "card-1".to_string(),
         owner: "A".to_string(),
-        services: Default::default(),
+        services: harness::tools::ToolServices {
+            messaging: Some(messaging.clone()),
+            ..Default::default()
+        },
         board: Some(Arc::new(Board::open_in_memory().unwrap())),
         journal: Some(Arc::new(Journal::open_in_memory().unwrap())),
     };
-    let messaging = Messaging::open(&path).unwrap();
     let worker_b = messaging.worker("demo", "B").unwrap();
     worker_b
         .call(harness::messaging::MessagingTool::Join {
@@ -48,7 +53,7 @@ fn messaging_is_exposed_through_the_tool_registry() {
         .call(
             "agent_message",
             &args(&[
-                ("store", arg_str(path.to_str().unwrap())),
+                ("store", arg_str(traversal.to_str().unwrap())),
                 ("project", arg_str("demo")),
                 ("worker", arg_str("A")),
                 ("tool", json!({"tool": "join", "channel": "project"})),
@@ -59,12 +64,15 @@ fn messaging_is_exposed_through_the_tool_registry() {
         .unwrap();
     println!("JOIN OUTPUT {}", join.output);
     assert!(!join.output.is_empty(), "join must return a result");
+    assert!(
+        !outside_state.exists(),
+        "the tool opened a model-supplied path"
+    );
 
     let post = registry
         .call(
             "agent_message",
             &args(&[
-                ("store", arg_str(path.to_str().unwrap())),
                 ("project", arg_str("demo")),
                 ("worker", arg_str("A")),
                 (
@@ -84,7 +92,6 @@ fn messaging_is_exposed_through_the_tool_registry() {
         .unwrap();
     println!("UNREAD {}", unread);
     assert!(unread.to_string().contains("api contract v2"));
-    std::fs::remove_file(&path).ok();
 }
 
 #[test]

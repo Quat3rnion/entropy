@@ -148,7 +148,10 @@ module.exports = suite('git', [
     const card = C(t), gets = []; t.page.on('request', r => { if (/\/worktree/.test(r.url())) gets.push(r.method() + ' ' + r.url()); });
     await t.open(); await t.openDrawer(card.title); await t.page.locator('#insp-workspace').click(); const w = t.page.locator('[data-card-worktree]'); await w.waitFor();
     await w.locator('[data-no-worktree], [data-worktree], [data-worktree-nodir]').first().waitFor(); assert.equal(gets.length, 0, 'opening the inspector called GET worktree, which provisions: ' + gets.join());
-    if (await w.locator('[data-worktree-nodir]').count()) return; assert.match(await w.innerText(), /board data has no worktree field/); await w.locator('[data-override-form] input[type=checkbox]').waitFor();
+    if (await w.locator('[data-worktree-nodir]').count()) return;
+    await require('./_shared.cjs').explanation(w, 'About card worktrees', /board data has no worktree field/);
+    assert.ok(await w.getByRole('button', {name: 'Provision worktree'}).isVisible());
+    await w.locator('[data-override-form] input[type=checkbox]').waitFor();
     await t.combo('Base branch').click(); await t.page.locator('ul[role=listbox] li').first().waitFor(); await t.page.keyboard.press('Escape'); await t.shot(`git-worktree-none-${t.vpName}.png`); await noOverflow(t);
   }},
   {name: 'card worktree: a dirty refusal says why and offers no forced removal; Remove is two steps; saving the run settings sends the other fields unchanged', viewports: ['desktop'], needs: ['project', 'cards'], allowResourceErrors: true, noWaitRows: true, fn: async t => {

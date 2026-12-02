@@ -8,12 +8,12 @@ use harness::board::Board;
 use harness::controller::Controller;
 use harness::fixture::DisposableRepo;
 use harness::journal::Journal;
-use harness::lsp::{self, LanguageOverride, LspSettings};
+use harness::lsp::LanguageOverride;
 use harness::server::Api;
 use harness::tools::{ToolContext, ToolEgress, ToolRegistry, ToolServices};
 use serde_json::{json, Value};
-use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 fn parsed(body: &str) -> Value {
     serde_json::from_str(body).unwrap_or(Value::Null)
@@ -34,7 +34,7 @@ fn context<'a>(repo: &DisposableRepo, controller: &'a Arc<Controller>) -> ToolCo
     }
 }
 
-fn context_without_lsp(repo: &DisposableRepo) -> ToolContext {
+fn context_without_lsp(repo: &DisposableRepo) -> ToolContext<'_> {
     ToolContext {
         root: repo.root.clone(),
         workspace: Arc::new(harness::workspace::Workspace::new(repo.root.clone())),
@@ -44,6 +44,23 @@ fn context_without_lsp(repo: &DisposableRepo) -> ToolContext {
         board: None,
         journal: None,
     }
+}
+
+fn await_diagnostics(mut read: impl FnMut() -> String, ready: impl Fn(&str) -> bool) -> String {
+    // The tool starts rust-analyzer per request and waits 6 seconds for
+    // diagnostics. An early empty publication can precede cargo check.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let output = read();
+        if ready(&output) || Instant::now() >= deadline {
+            return output;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn has_type_error(output: &str) -> bool {
+    output.contains("status: ok") && output.contains("expected") && output.contains("error [rustc]")
 }
 
 #[test]
@@ -162,43 +179,37 @@ fn lsp_diagnostics_report_real_errors_from_rust_analyzer() {
     let ctx = context(&repo, &controller);
     let registry = ToolRegistry::builtins();
 
-    let result = registry
-        .call(
-            "diagnostics",
-            &json!({"path": "src/broken.rs"}),
-            &ctx,
-            &ToolEgress {
-                policy: harness::tools::NetworkPolicy::Offline,
-            },
-        )
-        .expect("rust-analyzer is installed on this host");
-    let output = &result.output;
+    let diagnose = |path| {
+        registry
+            .call(
+                "diagnostics",
+                &json!({"path": path}),
+                &ctx,
+                &ToolEgress {
+                    policy: harness::tools::NetworkPolicy::Offline,
+                },
+            )
+            .expect("rust-analyzer is installed on this host")
+            .output
+    };
+    let output = await_diagnostics(|| diagnose("src/broken.rs"), has_type_error);
     assert!(output.contains("src/broken.rs"), "{output}");
     assert!(
         output.contains("status: ok"),
         "rust-analyzer should diagnose a crate member: {output}"
     );
     assert!(
-        output.contains("expected") && output.contains("error [rustc]"),
+        has_type_error(&output),
         "a real type error must be reported: {output}"
     );
 
-    // A clean file reports no diagnostics when the server answers.
-
-    let result = registry
-        .call(
-            "diagnostics",
-            &json!({"path": "src/clean.rs"}),
-            &ctx,
-            &ToolEgress {
-                policy: harness::tools::NetworkPolicy::Offline,
-            },
-        )
-        .unwrap();
-    let output = &result.output;
+    // A clean file must receive a publication, not time out as pending.
+    let clean =
+        |output: &str| output.contains("status: ok") && output.contains("no diagnostics reported");
+    let output = await_diagnostics(|| diagnose("src/clean.rs"), clean);
     assert!(output.contains("src/clean.rs"), "{output}");
     assert!(
-        output.contains("status: ok") && output.contains("no diagnostics reported"),
+        clean(&output),
         "a valid file should come back clean: {output}"
     );
 }
@@ -324,24 +335,14 @@ fn the_agent_loop_sees_lsp_diagnostics_after_an_edit() {
         "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )
     .unwrap();
-    std::fs::write(repo.root.join("src/lib.rs"), "pub fn old() -> i32 { 1 }\n").unwrap();
-    let ws = Arc::new(harness::workspace::Workspace::new(repo.root.clone()));
-    ws.claim("src/lib.rs", "A").unwrap();
     let controller = Arc::new(Controller::open(&Controller::scratch("m38-loop-ctl"), 1).unwrap());
-    let ctx = ToolContext {
-        root: repo.root.clone(),
-        workspace: ws,
-        card_id: "card-1".to_string(),
-        owner: "A".to_string(),
-        services: ToolServices {
-            lsp: Some(controller.lsp.clone()),
-            ..ToolServices::default()
-        },
-        board: Some(Arc::new(Board::open_in_memory().unwrap())),
-        journal: Some(Arc::new(Journal::open_in_memory().unwrap())),
-    };
-    let loop_ = AgentLoop::new(
-        InferenceRouter::new(vec![Box::new(ScriptedModel::new(vec![
+    let run = || {
+        // Repeat the same edit and diagnostics sequence, not just the probe
+        // on a file that a previous run already changed.
+        std::fs::write(repo.root.join("src/lib.rs"), "pub fn old() -> i32 { 1 }\n").unwrap();
+        let ctx = context(&repo, &controller);
+        ctx.workspace.claim("src/lib.rs", "A").unwrap();
+        let script = vec![
             ModelResponse::ToolCalls(vec![ToolCall {
                 id: "c1".to_string(),
                 name: "attributed_edit".to_string(),
@@ -358,25 +359,26 @@ fn the_agent_loop_sees_lsp_diagnostics_after_an_edit() {
                 arguments: json!({"path": "src/lib.rs"}),
             }]),
             ModelResponse::Text("done".to_string()),
-        ]))]),
-        ToolRegistry::builtins(),
-    );
-    let steps = loop_
-        .run_with(
-            "change the return type",
-            ProjectPolicy::scripted(),
-            &ctx,
-            RunOptions::default(),
-        )
-        .unwrap();
-    assert_eq!(steps.len(), 2);
-    let diagnostics = &steps[1].result.output;
+        ];
+        let loop_ = AgentLoop::new(
+            InferenceRouter::new(vec![Box::new(ScriptedModel::new(script))]),
+            ToolRegistry::builtins(),
+        );
+        let steps = loop_
+            .run_with(
+                "change the return type",
+                ProjectPolicy::scripted(),
+                &ctx,
+                RunOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(steps.len(), 2);
+        steps.into_iter().nth(1).unwrap().result.output
+    };
+    let diagnostics = await_diagnostics(run, has_type_error);
     assert!(diagnostics.contains("src/lib.rs"), "{}", diagnostics);
     assert!(
-        diagnostics.contains("status: ok")
-            && diagnostics.contains("expected")
-            && diagnostics.contains("error [rustc]"),
+        has_type_error(&diagnostics),
         "the edit introduced a type error the agent can see: {diagnostics}"
     );
-    let _ = LspSettings::open_in_memory;
 }

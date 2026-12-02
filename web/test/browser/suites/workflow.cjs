@@ -3,6 +3,7 @@
 // (the seed creates a card in every workflow state; see seed.cjs).
 const {suite, assert, Skip, BASE, getJson} = require('../lib.cjs');
 const {coveredShare} = require('../lib.cjs');
+const {explanation} = require('./_shared.cjs');
 
 const T = {triage: 'Idea: rate-limit the tick endpoint', child: 'Wire the fenced reserve into the worker', blocked: 'Provision the release signing key',
   review: 'Document dispatch capacity limits', done: 'Write release notes', archived: 'Remove the legacy worktree flag', parent: 'Fix lease expiry race in dispatcher',
@@ -31,6 +32,16 @@ const section = (t, name) => panel(t).locator(`[aria-label="${name}"]`);
 const accepted = t => t.page.locator('.note.ok').filter({hasText: 'Accepted.'});
 const refused = t => t.page.locator('.note.bad[role=alert]');
 const status = async id => (await api('GET', `/cards/${encodeURIComponent(id)}`)).status;
+async function chooseReviewer(t) {
+  const input = t.combo('Reviewer');
+  await input.scrollIntoViewIfNeeded();
+  await input.fill('operator');
+  await t.page.getByRole('option', {name: /^operator\b/}).waitFor();
+  await input.press('Enter');
+  // Typed text and a selected reviewer look alike until the list closes.
+  await t.page.getByRole('listbox', {name: 'Reviewer'}).waitFor({state: 'hidden'});
+  assert.equal(await input.inputValue(), 'operator');
+}
 // A card created by the test, moved to the wanted state through the API.
 async function make(t, title, to) {
   const P = t.data.projectId, id = (await api('POST', `/projects/${P}/cards`, {title, body: 'test card', priority: 0, dependencies: []})).id;
@@ -80,7 +91,7 @@ module.exports = suite('workflow', [
   {name: 'new card form starts in triage; draft shows the parent select; triage hides it with the reason', needs: ['project'], fn: async t => {
     await t.open({view: 'board'}); await t.page.locator('details.disclosure > summary').first().click(); const g = t.page.getByRole('group', {name: 'Start in'});
     assert.equal(await g.getByRole('button', {name: 'Triage'}).getAttribute('aria-pressed'), 'true'); assert.equal(await t.combo('Depends on (cards in this project)').count(), 0);
-    assert.match(await t.page.locator('details.disclosure').first().innerText(), /Parents are linked after the card is specified/);
+    await explanation(t.page.locator('details.disclosure').first(), 'About parents in triage', /Parents are linked after the card is specified/);
     await g.getByRole('button', {name: 'Draft'}).click(); assert.equal(await t.combo('Depends on (cards in this project)').count(), 1);
   }},
   // ---------- read-only: inspector per state ----------
@@ -90,7 +101,7 @@ module.exports = suite('workflow', [
     const go = f.getByRole('button', {name: /Specify and promote to todo/}); assert.ok(await go.isDisabled());
     await f.getByRole('textbox', {name: 'Goal'}).fill('g'); assert.ok(await go.isDisabled(), 'enabled without acceptance'); await f.getByRole('textbox', {name: 'Acceptance criteria'}).fill('a'); assert.ok(!(await go.isDisabled()));
     for (const n of ['Block this card', 'Archive', 'Complete', 'Unblock']) assert.equal(await panel(t).locator(`[aria-label="${n}"]`).count(), 0, n + ' offered for a triage card');
-    assert.match(await f.innerText(), /cannot be shown again here/); await t.shot('wf-triage-specify.png');
+    await explanation(f, 'About specifying', /cannot be shown again here/); await t.shot('wf-triage-specify.png');
   }},
   {name: 'todo card with an open parent: promotion note, block form and no manual promote button', needs: ['cards'], fn: async t => {
     const c = find(t, T.child); await t.open(); await workflowTab(t, c.title);
@@ -111,8 +122,8 @@ module.exports = suite('workflow', [
   {name: 'review card: request changes needs reviewer and rationale from selects; reopen and complete are offered', needs: ['cards'], fn: async t => {
     const c = find(t, T.review); if (c.status !== 'review') throw new Skip('card is ' + c.status); await t.open(); await workflowTab(t, c.title);
     const r = section(t, 'Review'), go = r.getByRole('button', {name: 'Request changes'}); assert.ok(await go.isDisabled());
-    const rv = t.combo('Reviewer'); await rv.click(); const o = await t.page.locator('ul[role=listbox] > li[role=option]').allInnerTexts(); assert.ok(o.some(x => x.startsWith('operator')), 'operator missing: ' + o); await t.page.keyboard.press('Enter');
-    assert.equal(await rv.inputValue(), 'operator'); assert.ok(await go.isDisabled(), 'enabled without a rationale'); await r.getByRole('textbox', {name: 'Rationale'}).fill('x'); assert.ok(!(await go.isDisabled()));
+    await chooseReviewer(t);
+    assert.ok(await go.isDisabled(), 'enabled without a rationale'); await r.getByRole('textbox', {name: 'Rationale'}).fill('x'); assert.ok(!(await go.isDisabled()));
     assert.equal(await r.getByRole('button', {name: 'Reopen review'}).count(), 1); assert.equal(await section(t, 'Complete').count(), 1);
     const typed = await t.page.evaluate(() => [...document.querySelectorAll('#insp-panel input[type=text]:not([role=combobox]), #insp-panel textarea')].map(e => (e.closest('label')?.textContent || '').trim())); assert.ok(typed.every(l => !/\bIDs?\b/i.test(l)), typed.join(' | '));
     await t.shot('wf-review-actions.png');
@@ -157,7 +168,8 @@ module.exports = suite('workflow', [
   {name: 'contract and evidence: required checks with no record are not_run, never passed (Checks and Publish)', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {
     const c = find(t, T.contract); await t.open(); await pick(t, c.title); await tab(t, /^Checks/).click();
     const cp = panel(t).locator('[aria-label="Completion contract"]'); await cp.waitFor(); const txt = await cp.innerText();
-    assert.match(txt, /2 required checks/); assert.match(txt, /unit-tests/); assert.match(txt, /lint/); assert.match(txt, /2 not passed \(2 not_run\)/); assert.match(txt, /never passed/);
+    assert.match(txt, /2 required checks/); assert.match(txt, /unit-tests/); assert.match(txt, /lint/); assert.match(txt, /2 not passed \(2 not_run\)/);
+    await explanation(cp, 'About missing checks', /never passed/);
     assert.equal(await cp.locator('ul[aria-label="Required checks"] code.state.not_run').count(), 2); assert.equal(await panel(t).locator('.state.passed').count(), 0);
     await tab(t, 'Publish').click(); await panel(t).locator('code.state.not_run').first().waitFor(); assert.equal(await panel(t).locator('.state.passed').count(), 0); assert.match(await panel(t).innerText(), /2 required checks/);
     await t.shot(`wf-contract-${t.vpName}.png`);
@@ -208,7 +220,7 @@ module.exports = suite('workflow', [
   }},
   {name: 'WRITE review flow: request changes, complete refused by an unmet contract with the controller error, then completed and archived', writes: true, allowResourceErrors: true, needs: ['project'], fn: async t => {
     const title = uniq('UI review'), id = await make(t, title, 'review'); await t.open(); await workflowTab(t, title);
-    const rv = t.combo('Reviewer'); await rv.click(); await t.page.keyboard.type('operator'); await t.page.keyboard.press('Enter'); await section(t, 'Review').getByRole('textbox', {name: 'Rationale'}).fill('Needs a regression test');
+    await chooseReviewer(t); await section(t, 'Review').getByRole('textbox', {name: 'Rationale'}).fill('Needs a regression test');
     await section(t, 'Review').getByRole('button', {name: 'Request changes'}).click(); await accepted(t).filter({hasText: 'Changes requested by operator. The card is now ready.'}).waitFor(); assert.equal(await status(id), 'ready');
     const ev = await api('GET', `/cards/${id}/events`); assert.ok(ev.some(e => e.kind === 'review.changes_requested' && /Needs a regression test/.test(e.detail)));
     // The controller keeps the old run active after changes are requested, so a tick answers "already running" and the card cannot be
