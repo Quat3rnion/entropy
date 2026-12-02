@@ -1,0 +1,205 @@
+<script>
+  import {tick} from 'svelte';
+  import {api, enc, post, del} from '../lib/api.js';
+  import {need, refreshBoard, refreshDetail, ui} from '../lib/store.svelte.js';
+  import {PUBLISH_POLICIES, reviewLocation, reviewThreads} from '../lib/review.js';
+  import {clock} from '../lib/format.js';
+  import ConfirmButton from './ConfirmButton.svelte';
+  import GitDiff from './GitDiff.svelte';
+
+  let {card, review = $bindable(null)} = $props();
+  const cardId = $derived(card.id);
+  const base = $derived(`/cards/${enc(cardId)}/review`);
+  const readOnly = $derived(!!need('POST', `${base}/comments`));
+  const waiting = $derived(review?.publish_requested);
+  const canDecide = $derived(!readOnly && card.status === 'review' && !!review?.attempt_id && !waiting);
+  const author = $derived(ui.auth.principal?.name ?? 'operator');
+  const threads = $derived(reviewThreads(review?.attempt_id, review?.comments));
+  let history = $derived((review?.attempts ?? []).map(attempt => ({
+    ...attempt,
+    rows: threads.history.get(attempt.id) ?? [],
+    decisions: review.history.filter(decision => decision.attempt_id === attempt.id),
+  })).filter(attempt => attempt.rows.length || attempt.decisions.length || attempt.id === review.attempt_id));
+
+  let anchor = $state(null), inlineBody = $state(''), generalBody = $state(''), summary = $state(''), note = $state('');
+  let editing = $state(''), editBody = $state(''), busy = $state(false), error = $state(''), readError = $state('');
+  let inlineField = $state(null);
+  let readNumber = 0;
+
+  async function load(path) {
+    const number = ++readNumber;
+    try {
+      const result = await api(`${path}/comments`);
+      if (path === base && number === readNumber) {
+        readError = '';
+        review = result;
+      }
+    } catch (e) {
+      if (path === base && number === readNumber) readError = e.message;
+    }
+  }
+  $effect(() => { const path = base; card.status; ui.loadedAt; void load(path); });
+  $effect(() => {
+    review?.attempt_id;
+    anchor = null; inlineBody = generalBody = summary = note = editBody = ''; editing = '';
+  });
+  const sameAnchor = (a, b) => a && b && a.path === b.path && a.side === b.side && a.line === b.line;
+  async function chooseAnchor(row) {
+    anchor = row; inlineBody = '';
+    await tick();
+    inlineField?.focus();
+  }
+  async function write(action, finish, updateCard = false) {
+    const path = base;
+    busy = true; error = '';
+    try {
+      await action(path);
+      if (path !== base) return;
+      finish?.();
+      await load(path);
+      if (updateCard) await Promise.all([refreshDetail(), refreshBoard()]);
+    } catch (e) {
+      if (path === base) {
+        error = e.message;
+        if (e.status === 409) void load(path);
+      }
+    } finally {
+      busy = false;
+    }
+  }
+  function add(text, location = {}) {
+    const attempt_id = review.attempt_id;
+    return write(path => post(`${path}/comments`, {attempt_id, ...location, body: text}), () => {
+      if (location.line) { anchor = null; inlineBody = ''; }
+      else generalBody = '';
+    });
+  }
+  const edit = (row, patch, finish) => write(path => api(`${path}/comments/${enc(row.id)}`, {method: 'PATCH', body: JSON.stringify(patch)}), finish);
+  const remove = row => write(path => del(`${path}/comments/${enc(row.id)}`));
+  function decide(action) {
+    const {attempt_id, publish_policy} = review;
+    const payload = action === 'approve' ? {attempt_id, publish_policy, note} : {attempt_id, summary};
+    return write(path => post(`${path}/${action}`, payload), () => { summary = note = ''; anchor = null; }, true);
+  }
+  const decisionLabel = kind => ({'review.changes_requested': 'Changes requested', 'review.approved': 'Approved', 'review.publish_requested': 'Publication requested'})[kind];
+</script>
+
+{#snippet commentRow(row, showLocation = false)}
+  <article class="item-card review-comment" data-review-comment={row.id} aria-label={`Review comment by ${row.author}`}>
+    <div class="cluster">
+      <strong class="wrap-any">{row.author}</strong>
+      <time class="faint xs" datetime={row.created_at}>{clock(row.created_at)}</time>
+      {#if showLocation}<span class="muted wrap-any">{reviewLocation(row)}</span>{/if}
+      {#if row.outdated}<span class="badge" data-tone="warn">Outdated</span>{/if}
+      {#if row.resolved_at}<span class="badge" data-tone="ok">Resolved</span>{/if}
+    </div>
+    {#if editing === row.id}
+      <form class="form" onsubmit={e => { e.preventDefault(); edit(row, {body: editBody}, () => editing = ''); }}>
+        <label class="field">Edit comment<textarea rows="2" maxlength="2048" required bind:value={editBody}></textarea></label>
+        <div class="cluster">
+          <button class="btn small" disabled={busy || !editBody.trim()}>Save comment</button>
+          <button class="btn small ghost" type="button" onclick={() => editing = ''}>Cancel edit</button>
+        </div>
+      </form>
+    {:else}
+      <p class="review-text wrap-any">{row.body}</p>
+    {/if}
+    {#if !readOnly && editing !== row.id}
+      <div class="cluster">
+        <button class="btn small" type="button" disabled={busy} onclick={() => edit(row, {resolved: !row.resolved_at})}>{row.resolved_at ? 'Unresolve' : 'Resolve'}</button>
+        {#if row.author === author}
+          <button class="btn small ghost" type="button" disabled={busy} onclick={() => { editing = row.id; editBody = row.body; }}>Edit</button>
+          <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={busy} onconfirm={() => remove(row)} />
+        {/if}
+      </div>
+    {/if}
+  </article>
+{/snippet}
+
+{#snippet inlineThread(row, comments)}
+  {#if comments.length || (canDecide && sameAnchor(row, anchor))}
+    <div class="stack tight inline-thread" data-review-thread={reviewLocation(row)}>
+      {#each comments as comment (comment.id)}{@render commentRow(comment)}{/each}
+      {#if canDecide && sameAnchor(row, anchor)}
+        <form class="form" onsubmit={e => { e.preventDefault(); add(inlineBody, row); }}>
+          <label class="field">Comment on {reviewLocation(row)}<textarea rows="2" maxlength="2048" required bind:this={inlineField} bind:value={inlineBody}></textarea></label>
+          <div class="cluster">
+            <button class="btn small" disabled={busy || !inlineBody.trim()}>Add inline comment</button>
+            <button type="button" class="btn small ghost" onclick={() => anchor = null}>Cancel comment</button>
+          </div>
+        </form>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
+{#if readError}<p class="note bad" role="alert">Review unavailable. {readError}</p>
+{:else if !review}<p class="hint">Loading review.</p>
+{:else}
+  {#if error}<p class="note bad" role="alert">{error}</p>{/if}
+  {#if waiting}<p class="note info" role="status" data-publish-requested>Approved: waiting for publish ({PUBLISH_POLICIES[waiting.policy]?.label ?? waiting.policy}).</p>{/if}
+  {#if review.manual_rework && card.status === 'todo'}<p class="note info">Changes requested. This card stays in Todo until an operator starts the next run.</p>{/if}
+  {#if review.attempt_id}
+    <h4>Candidate diff</h4>
+    <p class="hint">Candidate checks: regression {review.checks?.regression ?? 'not_run'}, base {review.checks?.base ?? 'not_run'}.</p>
+    {#if canDecide}<p class="hint">Select a line number to add a comment.</p>{/if}
+    <GitDiff patch={review.patch ?? ''} truncated={review.truncated} reviewThread={inlineThread} onanchor={canDecide ? chooseAnchor : undefined} threadsFor={threads.at} />
+    <h4>General comments</h4>
+    {#each threads.general as comment (comment.id)}{@render commentRow(comment)}{/each}
+    {#if canDecide}
+      <form class="form" onsubmit={e => { e.preventDefault(); add(generalBody); }}>
+        <label class="field">General comment<textarea rows="2" maxlength="2048" required bind:value={generalBody}></textarea></label>
+        <div><button class="btn small" disabled={busy || !generalBody.trim()}>Add general comment</button></div>
+      </form>
+    {:else if !threads.general.length}<p class="hint">No general comments.</p>{/if}
+  {:else}<p class="hint">No verified candidate diff is available for this attempt.</p>{/if}
+  {#if canDecide}
+    <form class="form" onsubmit={e => { e.preventDefault(); decide('request-changes'); }}>
+      <h4>Request changes</h4>
+      <label class="field">Summary<textarea rows="3" maxlength="2048" required bind:value={summary}></textarea></label>
+      {#if threads.unresolved.length}
+        <p class="hint">Unresolved comments for the next run:</p>
+        <ul class="plain stack tight" aria-label="Unresolved comments">
+          {#each threads.unresolved as comment (comment.id)}
+            <li class="wrap-any"><b>{reviewLocation(comment)}</b> — {comment.body}{#if comment.outdated} <span class="badge" data-tone="warn">Outdated</span>{/if}</li>
+          {/each}
+        </ul>
+      {:else}<p class="hint">No unresolved comments. The next run receives the summary.</p>{/if}
+      <div><button class="btn" disabled={busy || !summary.trim()}>Request changes</button></div>
+    </form>
+    <div class="form">
+      <h4>Approve</h4>
+      <label class="field">Approval note (optional)<textarea rows="2" maxlength="2048" bind:value={note}></textarea></label>
+      {#if review.publish_policy === 'patch_only'}
+        <p class="hint">Approval completes the card and keeps the candidate as a local patch.</p>
+        <div><button type="button" class="btn primary" disabled={busy} onclick={() => decide('approve')}>Approve</button></div>
+      {:else if PUBLISH_POLICIES[review.publish_policy]}
+        <p class="hint">Approval requests publication: {PUBLISH_POLICIES[review.publish_policy].label}.</p>
+        <div>{#key `${review.attempt_id}/${review.publish_policy}`}
+          <ConfirmButton danger={false} label="Approve" confirmLabel="Confirm publication request" disabled={busy} onconfirm={() => decide('approve')} />
+        {/key}</div>
+      {:else}<p class="hint">The publication policy is unavailable.</p>{/if}
+    </div>
+  {:else if readOnly && card.status === 'review'}<p class="hint">The operator role is required to review this card.</p>{/if}
+  <h4>Review history</h4>
+  {#each history as attempt (attempt.id)}
+    <details class="disclosure">
+      <summary>Attempt {attempt.number}{attempt.id === review.attempt_id ? ' (current)' : ''}</summary>
+      <div class="stack tight history-body">
+        {#each attempt.decisions as decision}
+          <p class="review-text wrap-any"><b>{decisionLabel(decision.kind)}</b> — {decision.reviewer}, {clock(decision.at)}{#if decision.summary || decision.note}: {decision.summary || decision.note}{/if}</p>
+        {/each}
+        {#each attempt.rows as comment (comment.id)}{@render commentRow(comment, true)}{/each}
+        {#if !attempt.rows.length && !attempt.decisions.length}<p class="hint">No review decision.</p>{/if}
+      </div>
+    </details>
+  {:else}<p class="hint">No review history.</p>{/each}
+{/if}
+
+<style>
+  .inline-thread, .history-body {min-width: 0; padding: var(--s-2);}
+  .inline-thread {background: var(--surface-2); border-block: 1px solid var(--line-soft);}
+  .review-comment {min-width: 0; background: var(--surface);}
+  .review-text {white-space: pre-wrap;}
+  textarea {width: 100%; min-width: 0;}
+</style>

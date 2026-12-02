@@ -10,7 +10,9 @@ const TABLE = [
   ['GET', '/api/auth/state', 'viewer'], ['POST', '/api/auth/login', 'viewer'], ['POST', '/api/auth/logout', 'viewer'], ['POST', '/api/auth/setup', 'viewer'],
   ['POST', '/api/auth/password', 'owner'], ['PUT', '/api/auth/settings', 'owner'], ['GET', '/api/auth/users', 'owner'], ['DELETE', '/api/auth/users/ana', 'owner'],
   ['POST', '/api/cards', 'operator'], ['POST', '/api/cards/c1/complete', 'operator'], ['POST', '/api/chat', 'operator'], ['POST', '/api/chat/stream', 'operator'],
-  ['POST', '/api/runs/r1/stop', 'operator'], ['DELETE', '/api/queue/q1', 'operator'], ['POST', '/api/projects', 'operator'], ['PUT', '/api/projects/p/settings', 'operator'],
+  ['POST', '/api/runs/r1/stop', 'operator'], ['DELETE', '/api/queue/q1', 'operator'], ['POST', '/api/projects', 'operator'], ['PUT', '/api/projects/p/settings', 'admin'],
+  ['PATCH', '/api/projects/p/settings', 'admin'], ['GET', '/api/cards/c1/review/comments', 'viewer'],
+  ['POST', '/api/cards/c1/review/approve', 'operator'], ['PATCH', '/api/cards/c1/review/comments/a', 'operator'],
   ['POST', '/api/permissions/approvals/a1/approve', 'operator'], ['PUT', '/api/permissions/policy', 'admin'],
   ...ADMIN_AREAS.map(a => ['POST', `/api/${a}`, 'admin']), ['DELETE', '/api/providers/x', 'admin'], ['PUT', '/api/lsp/rust', 'admin'], ['PUT', '/api/model-routes/r', 'admin']
 ];

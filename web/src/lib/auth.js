@@ -21,6 +21,7 @@ export function minimumRole(method, path) {
   if (area === 'checkpoints') return 'operator';
   if (m === 'GET' || m === 'HEAD') return 'viewer';
   if (area === 'permissions' && s[1] === 'approvals') return 'operator';
+  if (area === 'projects' && s[2] === 'settings') return 'admin';
   return ADMIN_AREAS.includes(area) ? 'admin' : 'operator';
 }
 

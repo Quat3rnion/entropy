@@ -153,6 +153,52 @@ struct Remote {
     token: ScopedToken,
 }
 
+pub(crate) fn initialize_policy(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS publish_policy (
+            project TEXT PRIMARY KEY, settings TEXT NOT NULL
+        );",
+    )
+}
+
+pub(crate) fn project_policy(
+    db: &Connection,
+    project: &str,
+) -> Result<ProjectPolicy, PublishError> {
+    let settings: Option<String> = db
+        .query_row(
+            "SELECT settings FROM publish_policy WHERE project = ?1",
+            [project],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match settings {
+        Some(settings) => Ok(serde_json::from_str(&settings)?),
+        // Local-only by default; a project never gains forge effects by
+        // leaving publication unconfigured.
+        None => Ok(ProjectPolicy::new(
+            Policy::PatchOnly,
+            [ProjectPolicy::DEFAULT_REVIEW_CHECK],
+            [] as [&str; 0],
+        )
+        .expect("valid default publication policy")),
+    }
+}
+
+pub(crate) fn set_project_mode(
+    db: &Connection,
+    project: &str,
+    mode: Policy,
+) -> Result<(), PublishError> {
+    let settings = serde_json::to_string(&project_policy(db, project)?.with_mode(mode))?;
+    db.execute(
+        "INSERT INTO publish_policy VALUES (?1, ?2)
+         ON CONFLICT(project) DO UPDATE SET settings = excluded.settings",
+        params![project, settings],
+    )?;
+    Ok(())
+}
+
 /// Trusted publisher for one project target. The operator supplies its policy
 /// and optional token; neither is accepted from a worker or a candidate.
 pub struct Publisher {
@@ -167,11 +213,9 @@ impl Publisher {
     /// reopening with different settings cannot silently weaken them.
     pub fn open(path: &Path, target: Target, policy: ProjectPolicy) -> Result<Self, PublishError> {
         let db = Connection::open(path)?;
+        initialize_policy(&db)?;
         db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS publish_policy (
-                project TEXT PRIMARY KEY, settings TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS publish_candidate (
+            "CREATE TABLE IF NOT EXISTS publish_candidate (
                 id TEXT PRIMARY KEY, record TEXT NOT NULL
             );",
         )?;
@@ -292,6 +336,11 @@ impl Publisher {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A live publisher cannot keep using its old policy after a settings
+        // change. Already prepared evidence must be rebuilt under new policy.
+        if project_policy(&tx, &self.target.project_id)? != self.policy {
+            return Err(PublishError::ConfigurationChanged);
+        }
         if let Some(existing) = load(&tx, &self.target, &candidate_id)? {
             if existing.policy != record.policy {
                 return Err(PublishError::CandidatePolicyChanged);
@@ -420,7 +469,25 @@ impl Publisher {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if project_policy(&tx, &self.target.project_id)? != self.policy {
+            return Err(PublishError::ConfigurationChanged);
+        }
         let mut record = load(&tx, &self.target, id)?.ok_or(PublishError::MissingCandidate)?;
+        if record.policy < self.policy.effective_mode(None)
+            || !record
+                .checks
+                .iter()
+                .map(|check| &check.command)
+                .eq(self.policy.required_checks())
+            || record.governing_edit
+                != record
+                    .change
+                    .files
+                    .keys()
+                    .any(|path| self.policy.governs(path))
+        {
+            return Err(PublishError::CandidatePolicyChanged);
+        }
         let result = action(&mut record, self.remote.as_ref());
         // Keep stale evidence as an audit record, but never mark it usable again.
         save(&tx, &record)?;

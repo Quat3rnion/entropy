@@ -1,0 +1,59 @@
+M79 — Review and rework
+Base: 2a5bb3c; worktree: /arboretum/entropy-wt/review
+
+RED
+- cargo test -p harness --test m79_review_loop -- --nocapture: the review
+  fixture reached Review, then GET /api/cards/:id/review/comments returned 404.
+- cd web && node --test test/review.test.js: missing review model.
+
+GREEN
+- cargo test -p harness --test m79_review_loop -- --nocapture: 3 passed.
+- cargo test --workspace --no-fail-fast: 499 passed, no failures. No
+  standalone reruns of m38, m58, m59 or the m61 redirect were necessary.
+- cargo build -p entropy-server: passed.
+- cargo fmt --all -- --check and git diff --check: passed.
+- cd web && npm test: 442 passed.
+- cd web && npm run build: passed; existing Svelte and chunk-size warnings.
+  Restored tracked dist and removed the new generated assets after testing.
+- cd web && GREP='m779 ' SUITES=m779 npm run test:browser: 6 passed,
+  no skips. The scratch controller supplies the board seed; review and
+  settings requests use mocks. The 60-second scratch boot timed out on one
+  rerun during high host I/O pressure. A rerun with a longer startup wait
+  passed.
+
+Coverage
+- The Rust fixture uses a scratch controller, a real Git verifier checkout,
+  and a recording scripted model. It checks that only the candidate changes
+  are shown, invalid anchors are rejected, and the next model request includes
+  the summary, unresolved comment and five-line diff excerpt. It also checks
+  old-side anchors, outdated comments, manual and automatic rework routing,
+  and the circuit breaker.
+- API tests exercise the viewer, operator and admin roles, author ownership,
+  approval, and publication policy. The publication request and resolved
+  comments are read again after reopening the controller.
+- The m779 browser suite mocks review and publication writes. It covers
+  keyboard comments, resolution, history, approval confirmation, and policy
+  settings. The inline flow runs at desktop width and at 360px.
+
+Publication boundary
+- Patch-only approval completes the card. Other modes record the approved
+  attempt and policy in review.publish_requested. No forge operation runs
+  in this lane (t_d126bb6f).
+
+Limits
+- The review view uses the verifier's text patch, capped at 256 KiB. It
+  does not infer inline anchors for binary files or for omitted patch lines.
+- The prompt includes up to 8 KiB of review feedback. Full comments remain
+  on their original attempts in the Inspector.
+- Attempts recorded before M79 have no candidate diff. The Inspector
+  identifies this and retains the old manual review controls for those cards.
+
+Integration notes
+- The Publisher and project settings share the publish_policy table in
+  board.db. The pending event contains the attempt ID, verifier candidate
+  revision, policy, reviewer and note.
+- Board changes are limited to review, project settings, and the
+  verification finish transaction. The card-run changes are in verification
+  and prior-attempt feedback. No forge code or board badges changed.
+- The gated Rust target reached 21.7 GB and was removed. The generated M1.5,
+  M2.5 and M7.4 evidence changed only run IDs and was restored.

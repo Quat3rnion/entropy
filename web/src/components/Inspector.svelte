@@ -170,7 +170,7 @@
         {:else if ui.tab === 'activity'}
           {#if !d.events}<p class="hint err">Events unavailable.</p>{:else}<EventGroups events={d.events} />{/if}
         {:else if ui.tab === 'workflow'}
-          <WorkflowTab {card} events={d.events} checks={d.checks} />
+          {#key card.id}<WorkflowTab {card} events={d.events} checks={d.checks} />{/key}
         {:else if ui.tab === 'links'}
           <LinksTab {card} />
           <ForgeCardLinks {card} />
