@@ -11,6 +11,8 @@
   import Markdown from './Markdown.svelte';
   import ToolCallRow from './ToolCallRow.svelte';
   import {parseToolEntry} from '../lib/toolfmt.js';
+  import SubagentBlock from './SubagentBlock.svelte';
+  import {parseSubagentEntry} from '../lib/subagents.js';
   import InteractionCard from './InteractionCard.svelte';
   import {parseEntry as parseInteraction} from '../lib/interactions.js';
   import ZenToggle from './ZenToggle.svelte';
@@ -111,7 +113,7 @@
       list = withStatus(list, id, st); found = withStatus(found, id, st);
     } catch (e) { rcErr = {id, msg: e.message}; throw e; }
   }, `Session reconciled as ${outcome}.`, id); };
-  const stop = () => submit(async () => { await post(`/sessions/${enc(ui.session)}/stop`); await loadList(); }, 'Session stopped.');
+  const stop = () => submit(async () => { await post(`/sessions/${enc(ui.session)}/stop`, {project_id: sel?.project || ui.project}); await loadList(); }, 'Session stopped.');
   const create = () => submit(async () => {
     const s = await post('/sessions', {agent, project: ui.project, goal: goal.trim()});
     goal = ''; agent = ''; showNew = false; ui.session = s.id; await loadList();
@@ -131,14 +133,20 @@
   }
   const outcome = t => String(t.status).toLowerCase();
   const topTabs = [{id: 'sessions', label: 'Sessions'}, {id: 'traces', label: 'Traces'}, {id: 'runs', label: 'Runs'}, {id: 'broadcast', label: 'Broadcast'}];
-  const canSend = $derived(sel && live(sel) && text.trim() && !ui.busy);
+  // M773: a subagent's session is read-only for messages; it links to its parent.
+  const parentOf = $derived(sel?.parent_id || '');
+  const canSend = $derived(sel && live(sel) && !parentOf && text.trim() && !ui.busy);
+  const isSubEntry = t => t?.role === 'subagent' && !!parseSubagentEntry(t.text);
+  const shown = list => foldAttachments(list);
+  const entryCall = t => (isSubEntry(t) ? parseSubagentEntry(t.text) : parseToolEntry(t.text));
 </script>
 
 {#snippet entry(t, zen)}
   {@const j = trSource ? null : entryJson(t.text)}{@const wide = !trSource && /^\s*[{[]/.test(t.text) && j === null && /(?<![\w.])-?\d{16,}(?![\w.])/.test(t.text)}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <li data-role={t.role}><div class="between"><b title={zen ? clock(t.at) : undefined}>{t.role}</b>{#if zen}<time class="sr" datetime={t.at}>{clock(t.at)}</time>{:else}<time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time>{/if}</div>
-      {#if t.role === 'tool' && !trSource}<ToolCallRow call={parseToolEntry(t.text)} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />
+      {#if isSubEntry(t) && !trSource}<SubagentBlock part={parseSubagentEntry(t.text)} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />
+      {:else if t.role === 'tool' && !trSource}<ToolCallRow call={parseToolEntry(t.text)} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />
       {:else if t.role === 'interaction' && !trSource && parseInteraction(t.text)}<InteractionCard id={parseInteraction(t.text).id} />
       {:else if j}<details class="disclosure"><summary>Structured payload ({t.text.length} chars)</summary><div class="dbody"><pre>{redactText(j)}</pre></div></details>{:else if wide}<p class="hint xs">Shown exactly as sent: this JSON holds integers too large to be reformatted without changing them.</p><pre class="md-plain" tabindex="0" aria-label="{t.role} message, original text">{redactText(t.text)}</pre>{:else if t.text || !t.attachments?.length}<Markdown text={t.text} source={trSource} label="{t.role} message" />{/if}{#if t.attachments?.length && !trSource}<AttachmentList ids={t.attachments} />{/if}</li>
 {/snippet}
@@ -232,6 +240,9 @@
               <span class="badge" data-session={sel.status} data-detail-status title={canReconcile(sel) ? UNKNOWN_HINT : null}><span class="shape" aria-hidden="true"></span>{sel.status}</span>
             </header>
             <div class="body">
+              {#if parentOf}<div class="note info slim cluster" role="status" data-child-session>Subagent session: read-only. Continue in the parent chat.
+                <button type="button" class="btn small" data-open-parent onclick={() => (ui.session = parentOf)}>Open the parent session</button>
+                <button type="button" class="btn small" data-open-parent-chat onclick={() => { ui.chatOpenSession = parentOf; ui.view = 'chat'; }}>Open the parent chat</button></div>{/if}
               {#if canReconcile(sel)}<p class="note warn" role="status" data-unknown-note><b>Outcome unknown.</b> {UNKNOWN_HINT} Choose the outcome you confirmed from the logs, the worktree or the card; the controller does not guess it.</p>{/if}
               <p class="small muted">{#if usage && usage.records}Ring: cache read share {pct(stats.cacheShare)}. Input {num(usage.input_tokens)} | output {num(usage.output_tokens)} tokens. The API reports no context window size, so this is not a "context used" gauge.{:else if usage}No usage recorded for this session, so the ring shows n/a.{:else if usageErr}Usage unavailable: {usageErr}{:else}Loading usage...{/if}</p>
               <div class="cluster">
@@ -262,12 +273,12 @@
                 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                 <ol class="transcript" aria-label="Transcript" tabindex="0">
                   {#if ui.zen && !trSource}
-                    {#each zenRuns(foldAttachments(transcript), x => x.role === 'tool') as g (g.key)}
-                      {#if g.work}{@const calls = g.items.map(x => parseToolEntry(x.item.text))}<li data-role="tool" data-zen-group><ZenWork stats={callStats(calls)} images={callImages(calls)}>{#each calls as c, k (k)}<ToolCallRow call={c} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />{/each}</ZenWork></li>
+                    {#each zenRuns(shown(transcript), x => x.role === 'tool' || isSubEntry(x)) as g (g.key)}
+                      {#if g.work}{@const calls = g.items.map(x => entryCall(x.item))}<li data-role="tool" data-zen-group><ZenWork stats={callStats(calls)} images={callImages(calls.filter(c => c.kind !== 'subagent'))}>{#each calls as c, k (k)}{#if c.kind === 'subagent'}<SubagentBlock part={c} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />{:else}<ToolCallRow call={c} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />{/if}{/each}</ZenWork></li>
                       {:else}{@render entry(g.item, true)}{/if}
                     {/each}
                   {:else}
-                  {#each trSource ? transcript : foldAttachments(transcript) as t, i (i)}{@render entry(t, false)}{/each}
+                  {#each trSource ? transcript : shown(transcript) as t, i (i)}{@render entry(t, false)}{/each}
                   {/if}
                 </ol>
               {/if}
@@ -316,12 +327,13 @@
           <section class="panel" aria-labelledby="ct-h">
             <header><h2 id="ct-h">Steer or queue a message</h2></header>
             <form class="body form" onsubmit={e => e.preventDefault()}>
-              <label class="field"><span>Message to the agent</span><textarea rows="3" bind:value={text} disabled={!live(sel)}></textarea></label>
+              <label class="field"><span>Message to the agent</span><textarea rows="3" bind:value={text} disabled={!live(sel) || !!parentOf}></textarea></label>
               <div class="cluster">
                 <button class="btn primary" disabled={!canSend} onclick={() => inject('steer')} title="Deliver after the agent's next tool call">Steer</button>
                 <button class="btn" disabled={!canSend} onclick={() => inject('queue')} title="Deliver as the next turn">Queue</button>
               </div>
-              {#if !live(sel)}<p class="hint">This session is {sel.status}; it cannot take new messages.</p>{/if}
+              {#if parentOf}<p class="hint" data-child-locked>Subagent session: read-only. Continue in the parent chat.</p>
+              {:else if !live(sel)}<p class="hint">This session is {sel.status}; it cannot take new messages.</p>{/if}
               <p class="hint"><InfoNote topic="steer, queue and stop">Steer injects after the next tool call. Queue waits for the next turn. Stop ends the session and is separate from both. Delivery is not guaranteed if the turn has already finished.</InfoNote></p>
             </form>
           </section>

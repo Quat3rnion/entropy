@@ -39,12 +39,14 @@ export function commandWithArguments(text, commands) {
   return commands?.find(x => x.name === name);
 }
 export const commandHint = (text, commands) => commandWithArguments(text, commands)?.argument_hint ?? '';
-export function suggest(token, commands, skills, limit = 8, tools = []) {
+// M773: after @, the project's agents (agentCompletions in subagents.js: {name, description}) come first, then the tools.
+export function suggest(token, commands, skills, limit = 8, tools = [], agents = []) {
   if (!token) return [];
-  const q = token.query.toLowerCase(), list = token.kind === 'command' ? commands : token.kind === 'tool' ? (tools ?? []).map(n => ({name: n, description: 'built-in tool'})) : skills;
+  const q = token.query.toLowerCase(), list = token.kind === 'command' ? commands : token.kind === 'tool' ? [...(agents ?? []).map(a => ({...a, agent: true})), ...(tools ?? []).map(n => ({name: n, description: 'built-in tool'}))] : skills;
   const name = x => (token.kind === 'command' ? x.name.slice(1) : x.name).toLowerCase();
-  const starts = list.filter(x => name(x).startsWith(q)), has = list.filter(x => !name(x).startsWith(q) && name(x).includes(q));
-  return [...starts, ...has].slice(0, limit).map(x => ({kind: token.kind, name: x.name, insert: token.kind === 'command' ? x.name : token.kind === 'tool' ? '@' + x.name : '$' + x.name, description: x.description,
+  const rank = l => [...l.filter(x => name(x).startsWith(q)), ...l.filter(x => !name(x).startsWith(q) && name(x).includes(q))].slice(0, limit);
+  // Agents and tools are ranked and capped separately, so agents never push tools out of the list.
+  return (token.kind === 'tool' ? [...rank(list.filter(x => x.agent)), ...rank(list.filter(x => !x.agent))] : rank(list)).map(x => ({kind: x.agent ? 'agent' : token.kind, name: x.name, insert: token.kind === 'command' ? x.name : token.kind === 'tool' ? '@' + x.name : '$' + x.name, description: x.description,
     ...(token.kind === 'command' ? {source: x.source, argument_hint: x.argument_hint, ...(x.conflict ? {conflict: x.conflict} : {})} : {})}));
 }
 

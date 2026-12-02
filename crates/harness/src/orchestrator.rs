@@ -40,6 +40,8 @@ pub struct ChatResponse {
     pub actions: Vec<OrchestratorAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_index: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     /// Provider/model that produced `text`, when a model answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -69,6 +71,7 @@ pub fn prepare(
         instructions: Vec::new(),
         actions: Vec::new(),
         message_index: None,
+        session_id: None,
         model: None,
         error: None,
         thinking: None,

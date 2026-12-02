@@ -1,0 +1,93 @@
+M73 / M773: Subagents from chat and card runs
+
+Lane: lane/subagents, based on main e9c7054
+
+Behavior verified
+-----------------
+- Model task schema lists effective project agent definitions. A leading
+  @agent mention runs that agent directly; the term is not executed as an
+  implicit tool mention. The child starts with its own prompt and model route.
+- The child session links to its parent and, for cards, the card. The card's
+  list of runs still lists the root run only. The parent transcript records a
+  running subagent entry before inference and updates it with status, result
+  and usage. The tool result is limited to 8 KiB including the session link.
+- Independent task calls overlap. The same provider works at a cap of one:
+  the parent frees its slot while children run. The fourth generation is
+  rejected, and a parent cannot have more than four active children.
+- Child permissions intersect all ancestor permissions and agent allowlists,
+  including resource-level rules. A child Ask appears in the parent chat
+  and the operator's approval is for one call.
+- Stop closes child provider requests and cancels pending tool approvals.
+  A sandboxed command that is already running finishes or reaches its own
+  timeout. Stop does not roll back a completed command or start another tool.
+- Usage records use kind subagent and parent_session_id. Session totals
+  include descendants. Stop retains reported partial tokens or marks
+  estimated input when the provider did not report prompt tokens.
+- Chat shows nested live reasoning, tools, approvals, statuses, token counts,
+  results, and child links. Zen counts subagents. Recorded chat, card and
+  Sessions views load the child transcript when the operator expands it.
+
+Wire and limits
+---------------
+subagent_started {id, parent_session, session_id, agent, description, depth}
+subagent_event {id, event: {type, data}}; recursively wraps descendant events.
+subagent_finished {id, status, result_excerpt, usage: {tokens, cost}}
+The id matches the task call ID. Cost can be null. Estimated usage also
+includes estimated:true. Text fragments coalesce at roughly 10 updates per
+second; approval and tool boundaries are sent immediately.
+
+GET /api/agents?project=ID lists effective definitions for completion.
+GET /api/sessions/:id exposes parent_id and, when linked to a card, card_id.
+GET /api/stats?kind=subagent reports child work. GET /api/usage?session=ID
+includes descendants; GET /api/usage/export exposes the parent link.
+POST /api/sessions/:id/stop is operator-only when auth is enabled. A
+project_id in the body makes the server refuse a session in another project.
+
+The first task in unrecorded chat persists the current turn in a new
+session. Earlier unrecorded turns are not part of the chat API request and
+cannot be recovered. Cards store nested transcript snapshots; their run API
+does not stream SSE. Child sessions are read-only in chat.
+
+Verification
+------------
+RED: cargo test -p harness --test m73_subagents -- --nocapture failed on
+e9c7054 because the model request did not contain the task schema. The same
+tracer passed after the backend change, including the child result and links.
+
+Rust commands used TMPDIR=/arboretum, CARGO_BUILD_JOBS=2 and
+CARGO_TARGET_DIR=/arboretum/entropy-wt-subagents-target under build-gate.sh.
+`cargo test --workspace --no-fail-fast`: 473 passed, 0 failed. M38 (5),
+M58 (14), M59 (10), and the M61 redirect test passed in the workspace gate,
+so they did not need separate reruns. `cargo fmt --all -- --check` and
+`git diff --check` passed.
+Focused backend suite: 8 passed, including a Stop while the provider had
+not yet emitted a response.
+After the restart and stopped-descendant frame changes:
+cargo test -p harness --test m48_session_unknown --test m73_subagents --
+--test-threads=1: 11 passed.
+
+From web/: TMPDIR=/arboretum npm test: 340 passed.
+npm run build (via scratch.sh): passed; Vite reported a large chunk.
+SUITES=m773 GREP='m773 ' test/browser/scratch.sh: 16 passed, no skips.
+Browser tests used mocked chat SSE against a scratch preview. web/dist
+was restored after the run.
+
+Additional browser smoke run: 213 passed, 3 failed, 6 write tests skipped.
+The m728 live transcript case failed on a checkpoint API 404 with the old
+scratch controller; it passed on a rerun with this lane's entropy-server.
+Two legacy console @tool fixtures selected a real matching agent instead of
+their mocked tool. This did not affect the passing m773 completion cases.
+
+Files
+-----
+Backend: crates/harness/src/subagents.rs, agent.rs, card_run.rs, chat_model.rs,
+chat_tools.rs, concurrency.rs, controller.rs, interactions.rs, lib.rs,
+orchestrator.rs, server.rs, sessions.rs, stats.rs, tool_permissions.rs,
+tools.rs and usage.rs; crates/harness/Cargo.toml and Cargo.lock.
+Backend tests: crates/harness/tests/m73_subagents.rs.
+Web: web/src/components/{ChatView,ChatComposer,CardTranscript,SessionsView,
+ZenWork,SubagentBlock,SubagentTranscript}.svelte; web/src/lib/{chatstream,
+orchestrator,store.svelte,subagents,toolfmt,zen}.js and web/src/style.css.
+Web tests: web/test/subagents.test.js, web/test/browser/run.cjs and
+web/test/browser/suites/{m773,capabilities,console}.cjs.
+API documentation: docs/api-reference.md and docs/chat.md.

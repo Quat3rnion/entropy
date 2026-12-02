@@ -19,7 +19,8 @@
   import {MAX_LABEL, fileProblem, officeKind, imageFileName, isImage, tokenFor, chipsInText, removeToken, insertToken, serializeInput, isSendKey, pickerStep, pickerAccept, pushHistory, historyKey, recall, joinAbs, isAbs, cardRef} from '../lib/attachments.js';
 
   let {text = $bindable(''), sid = '', project = '', commands = null, skills = null, tools = null, sending = false, usage = null, usageErr = '', usageScope = 'all',
-    onsend, onslash, onstart, cmdErr = '', cmdLoading = false, skillErr = '', toolErr = '', catalogLine = '', streaming = false, onstop, picker, meter} = $props();
+    onsend, onslash, onstart, cmdErr = '', cmdLoading = false, skillErr = '', toolErr = '', catalogLine = '', streaming = false, onstop, picker, meter,
+    agents = [], stopping = false, locked = ''} = $props();
 
   let caret = $state(0), dismissed = $state(false), active = $state(0), area = $state(), fileInput = $state();
   let chips = $state([]), undo = $state(null), records = $state(null), recErr = $state(''), uploading = $state([]), uploadErr = $state(''), dragOver = $state(false);
@@ -30,7 +31,7 @@
 
   const invokedCommand = $derived(commandWithArguments(text, commands));
   const token = $derived(dismissed || ['project', 'global'].includes(invokedCommand?.source) ? null : tokenAt(text, caret));
-  const items = $derived(suggest(token, commands ?? [], skills ?? [], token?.kind === 'command' && !token.query ? Infinity : 8, tools ?? []));
+  const items = $derived(suggest(token, commands ?? [], skills ?? [], token?.kind === 'command' && !token.query ? Infinity : 8, tools ?? [], agents ?? []));
   const open = $derived(items.length > 0);
   const slashDraft = $derived(text.trimStart().startsWith('/'));
   const hint = $derived(commandHint(text, commands));
@@ -94,7 +95,7 @@
   }
 
   async function send() {
-    if (sending || !text.trim() || !project || opNeed) return;
+    if (sending || !text.trim() || !project || opNeed || locked) return;
     const r = serializeInput(text, chips, records ?? []);
     if (r.missing.length) { uploadErr = `${r.missing.map(c => c.name).join(', ')} is not in the controller's attachment list any more, so it was not sent. Remove it from the message or attach it again.`; return; }
     uploadErr = '';
@@ -203,12 +204,13 @@
   <!-- M7.27: one bordered surface: the text, then a toolbar inside it. Left: model and route picker, attach, active skill chips. Right: context meter, Send or Stop. -->
   <div class="composer-box" data-composer-surface>
     {#if open}
-      <ul class="suggest" id="sug-{uid}" role="listbox" aria-label={token?.kind === 'command' ? 'Slash commands' : token?.kind === 'tool' ? 'Tools' : 'Skills'}>
-        {#each items as it, i (it.name)}
+      <ul class="suggest" id="sug-{uid}" role="listbox" aria-label={token?.kind === 'command' ? 'Slash commands' : token?.kind === 'tool' ? (items.some(x => x.kind === 'agent') ? 'Agents and tools' : 'Tools') : 'Skills'}>
+        {#each items as it, i (it.kind + ':' + it.name)}
           <!-- svelte-ignore a11y_click_events_have_key_events -->
-          <li id="sug-{uid}-{i}" role="option" aria-selected={i === active} class:on={i === active} onmousedown={e => { e.preventDefault(); accept(i); }}>
+          <li id="sug-{uid}-{i}" data-sug-kind={it.kind} role="option" aria-selected={i === active} class:on={i === active} onmousedown={e => { e.preventDefault(); accept(i); }}>
             <b>{it.insert}</b>
             {#if it.source === 'project' || it.source === 'global'}<span class="badge plain">{it.source}</span>{/if}
+            {#if it.kind === 'agent'}<span class="badge plain" data-sug-agent>agent</span>{:else if token?.kind === 'tool'}<span class="badge plain">tool</span>{/if}
             {#if it.description}<span class="faint xs">{it.description}</span>{/if}
             {#if it.argument_hint}<code class="faint xs">{it.argument_hint}</code>{/if}
             {#if it.conflict}<span class="faint xs">{it.conflict}</span>{/if}
@@ -220,7 +222,7 @@
       <textarea bind:this={area} bind:value={text} rows="2" role="combobox" aria-label="Message to the orchestrator" aria-autocomplete="list" aria-expanded={open} aria-controls={open ? `sug-${uid}` : undefined}
         aria-describedby={hint ? `command-hint-${uid}` : undefined}
         aria-activedescendant={open ? `sug-${uid}-${active}` : undefined} aria-haspopup="listbox" spellcheck="false"
-        placeholder="Message the orchestrator. / commands, $ skills, @ tools, + attach" oninput={oninput} onkeydown={keydown} onkeyup={sync} onclick={sync} onselect={sync} onpaste={paste}></textarea></label>
+        disabled={!!locked} placeholder={locked || 'Message the orchestrator. / commands, $ skills, @ agents and tools, + attach'} oninput={oninput} onkeydown={keydown} onkeyup={sync} onclick={sync} onselect={sync} onpaste={paste}></textarea></label>
     {#if dragOver}<div class="drop-hint" aria-hidden="true">Drop files to attach</div>{/if}
     {#if hint}<p id="command-hint-{uid}" class="command-hint hint xs wrap-any" data-command-hint>{hint}</p>{/if}
 
@@ -261,8 +263,8 @@
         {@render meter?.()}
         <span class="c-keys"><InfoNote topic="the composer" data-limit>Enter sends. Shift+Enter adds a line. Up and Down recall earlier messages. Files up to {MAX_LABEL}. Attached file content may be sent to the providers you configured. Drop files here, paste an image, or use +.{#if catalogLine}{' '}<span data-catalog>{catalogLine}</span> Only a trusted, enabled skill that a message names with <code>$name</code> adds its instructions to the model request (up to 6000 characters).{/if}</InfoNote></span>
         <!-- While an answer streams, Stop replaces Send (M7.26). Focus stays in the text area, so the next message can be written meanwhile. -->
-        {#if streaming}<button type="button" class="btn small danger" data-stop onclick={() => { onstop?.(); area?.focus(); }}>Stop</button>
-        {:else}<button class="btn primary small" disabled={sending || !text.trim() || !!opNeed}>{sending ? 'Sending...' : 'Send'}</button><RoleNeed need={opNeed} what="Send" />{/if}
+        {#if streaming}<button type="button" class="btn small danger" data-stop disabled={stopping} aria-busy={stopping} onclick={() => { onstop?.(); area?.focus(); }}>{stopping ? 'Stopping...' : 'Stop'}</button>
+        {:else}<button class="btn primary small" disabled={sending || !text.trim() || !!opNeed || !!locked}>{sending ? 'Sending...' : 'Send'}</button><RoleNeed need={opNeed} what="Send" />{/if}
       </div>
     </div>
   </div>

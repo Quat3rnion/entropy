@@ -2374,12 +2374,26 @@ impl Api {
                 }
             }
             ("POST", ["api", "sessions", session_id, "stop"]) => {
+                let project = if body.trim().is_empty() {
+                    None
+                } else {
+                    match serde_json::from_str::<Value>(body) {
+                        Ok(value) if value.get("project_id").is_none() => None,
+                        Ok(value) => match value["project_id"].as_str().filter(|id| !id.is_empty())
+                        {
+                            Some(id) => Some(id.to_string()),
+                            None => return bad("project_id must be a non-empty string"),
+                        },
+                        Err(err) => return bad(&err.to_string()),
+                    }
+                };
                 match self
                     .controller
                     .sessions
-                    .set_status(session_id, crate::sessions::SessionStatus::Stopped)
+                    .stop(session_id, project.as_deref())
                 {
                     Ok(()) => ok(json!({"session_id": session_id, "status": "stopped"})),
+                    Err(crate::sessions::SessionError::NotFound(_)) => not_found(session_id),
                     Err(err) => bad(&err.to_string()),
                 }
             }
@@ -3135,72 +3149,8 @@ impl Api {
     ) -> Result<(), String> {
         let frame = |event: &str, data: &Value| format!("event: {event}\ndata: {data}\n\n");
         let mut forward = |event: crate::chat_model::ChatEvent| {
-            use crate::chat_model::ChatEvent;
-            let text = match event {
-                ChatEvent::Thinking(text) => frame("thinking", &json!(text)),
-                ChatEvent::Delta(text) => frame("delta", &json!(text)),
-                ChatEvent::ModelSwitched { from, to, reason } => frame(
-                    "model_switched",
-                    &json!({"from":from,"to":to,"reason":reason}),
-                ),
-                ChatEvent::Instructions { paths } => {
-                    frame("instructions", &json!({"paths": paths}))
-                }
-                ChatEvent::ToolCall {
-                    id,
-                    name,
-                    arguments,
-                } => frame(
-                    "tool_call",
-                    &json!({"id": id, "name": name, "arguments": arguments}),
-                ),
-                ChatEvent::ToolResult { id, name, output } => {
-                    // Bound what crosses the wire; the model saw the full text.
-                    let shown: String = output.chars().take(4000).collect();
-                    frame(
-                        "tool_result",
-                        &json!({
-                            "id": id, "name": name, "output": shown,
-                            "truncated": output.chars().count() > 4000
-                        }),
-                    )
-                }
-                ChatEvent::Context {
-                    tokens,
-                    window,
-                    estimated,
-                    compactions,
-                } => frame(
-                    "context",
-                    &json!({
-                        "tokens": tokens, "window": window,
-                        "estimated": estimated, "compactions": compactions
-                    }),
-                ),
-                ChatEvent::AwaitingApproval {
-                    id,
-                    name,
-                    request_id,
-                    arguments,
-                    resources,
-                    remember_options,
-                } => frame(
-                    "approval",
-                    &json!({
-                        "id": id, "name": name, "request_id": request_id,
-                        "arguments": arguments, "resources": resources,
-                        "remember_options": remember_options
-                    }),
-                ),
-                ChatEvent::Interaction { id, kind, payload } => frame(
-                    "interaction",
-                    &json!({"id":id,"kind":kind,"payload":payload}),
-                ),
-                ChatEvent::InteractionResolved { id, state } => {
-                    frame("interaction_resolved", &json!({"id":id,"state":state}))
-                }
-            };
-            emit(&text);
+            let (kind, data) = event.wire();
+            emit(&frame(kind, &data));
         };
         let result = self.controller.chat_with(
             payload["project_id"].as_str().unwrap_or(""),

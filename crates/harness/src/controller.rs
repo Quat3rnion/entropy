@@ -466,7 +466,7 @@ impl Controller {
         message_index: Option<i64>,
         provider: &ProviderConfig,
         secret: Option<String>,
-        permit: crate::concurrency::OwnedPermit,
+        permit: Option<crate::concurrency::OwnedPermit>,
         remaining: Vec<ModelTarget>,
         system: &str,
         input: &str,
@@ -477,6 +477,8 @@ impl Controller {
         kind: UsageKind,
         instruction_paths: &mut Vec<String>,
         command: Option<(&Command, &str)>,
+        first_task: Option<crate::agent::ToolCall>,
+        task_parent: &std::sync::Mutex<Option<crate::sessions::Session>>,
     ) -> Result<ChatTurn, String> {
         let default_agent = self.agents.global()?;
         let selected_agent = match command.and_then(|(command, _)| command.agent.as_deref()) {
@@ -499,21 +501,14 @@ impl Controller {
                 ),
             );
         }
-        let permitted = self
-            .permissions
-            .get(&agent.name)
-            .map_err(|e| e.to_string())?;
         let registry = ToolRegistry::builtins();
-        let schemas: Vec<serde_json::Value> = registry
-            .names()
-            .into_iter()
-            .filter(|name| {
-                permitted.advertises(project_id, name)
-                    && (agent.tool_allow.is_empty()
-                        || agent.tool_allow.iter().any(|allowed| allowed == name))
-            })
-            .filter_map(crate::tools::schema)
-            .collect();
+        let schemas = crate::subagents::schemas(
+            self,
+            project_id,
+            &agent.name,
+            std::slice::from_ref(&agent.tool_allow),
+            &[],
+        )?;
 
         let (sender, receiver) = std::sync::mpsc::channel::<chat_model::ChatEvent>();
         let adapter = crate::chat_tools::ProviderAdapter::new(
@@ -542,7 +537,7 @@ impl Controller {
             local_only: project_settings.local_only,
             offline: project_settings.offline,
         };
-        let adapter = adapter.with_failover(
+        let mut adapter = adapter.with_failover(
             permit,
             crate::chat_tools::Failover {
                 providers: self.providers.clone(),
@@ -551,6 +546,10 @@ impl Controller {
             },
             remaining,
         );
+        if let Some(id) = session_id {
+            adapter =
+                adapter.with_cancellation(crate::subagents::Cancellation::new(&self.sessions, id));
+        }
         let vision = provider.accepts_images(&provider.model);
         let mut earlier = Vec::new();
         if !answers.is_empty() {
@@ -660,7 +659,12 @@ impl Controller {
             }
         };
         let usage_session = attachment_scope(project_id, session_id);
+        let task_attachments: Vec<_> = attachments
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect();
 
+        let direct = first_task.is_some();
         let (result, steps) = std::thread::scope(|scope| {
             let run = scope.spawn(|| {
                 let loop_ = crate::agent::AgentLoop::new(
@@ -677,7 +681,7 @@ impl Controller {
                     plugins: Some(self.plugins.as_ref()),
                     history: Some(&earlier),
                     user_images: &images,
-                    audit_goal: command.map(|_| input),
+                    audit_goal: Some(input),
                     system_extra: Some(system),
                     observer: Some(&observer),
                     tool_errors_to_model: true,
@@ -688,6 +692,9 @@ impl Controller {
                         session_id,
                     }),
                     interaction_wait: self.interaction_wait,
+                    task_parent: Some(task_parent),
+                    task_attachments: &task_attachments,
+                    first_task,
                     ..crate::agent::RunOptions::default()
                 };
                 let outcome = loop_.run_with_instructions(
@@ -725,6 +732,14 @@ impl Controller {
                                 .remove(call)
                                 .map(|(_, arguments)| arguments)
                                 .unwrap_or(serde_json::Value::Null);
+                            if name == "task"
+                                && output.contains("\n\nfull transcript: session ses-")
+                            {
+                                if let Some(sink) = sink.as_mut() {
+                                    sink(event);
+                                }
+                                continue;
+                            }
                             let entry = serde_json::json!({
                                 "name": name, "arguments": arguments, "output": output
                             });
@@ -757,12 +772,34 @@ impl Controller {
         result?;
         let record = record.lock().map_err(|e| e.to_string())?.clone();
         let context = self.usage.context(scope, &scope_id).ok().flatten();
+        let stopped = task_parent
+            .lock()
+            .ok()
+            .and_then(|s| s.as_ref().map(|s| s.id.clone()))
+            .is_some_and(|id| self.sessions.is_stopped(&id));
+        if stopped {
+            return Err("Session stopped.".into());
+        }
+        let text = if direct {
+            let output = steps
+                .last()
+                .ok_or("Subagent did not start.")?
+                .result
+                .output
+                .clone();
+            if let Some(error) = output.strip_prefix("error: ") {
+                return Err(error.to_string());
+            }
+            output
+        } else {
+            record.last_text
+        };
         Ok(ChatTurn {
             context,
-            text: record.last_text,
+            text,
             thinking: Some(record.thinking).filter(|text| !text.is_empty()),
             tools_used: steps.into_iter().filter_map(|step| step.tool).collect(),
-            model: record.model,
+            model: (!direct).then_some(record.model),
         })
     }
 
@@ -1023,9 +1060,9 @@ impl Controller {
 
     /// At startup, sessions still marked running or waiting that cannot have
     /// a live run become unknown, for the operator to reconcile: card-run
-    /// sessions (their loop lived in the previous process) and sessions of a
-    /// project that no longer exists. Recorded chat sessions stay open; they
-    /// span many turns and restarts. Returns how many were marked.
+    /// and child sessions (their loop lived in the previous process), and
+    /// sessions of a project that no longer exists. Root chat sessions stay
+    /// open across restarts. Returns how many were marked.
     pub fn reconcile_orphan_sessions(&self) -> usize {
         let Ok(sessions) = self.sessions.list(None) else {
             return 0;
@@ -1061,7 +1098,7 @@ impl Controller {
                 }
             }
             let orphaned = self.board.project(&session.project).is_err();
-            if (card_run || orphaned)
+            if (card_run || orphaned || session.parent_id.is_some())
                 && self
                     .sessions
                     .set_status(&session.id, crate::sessions::SessionStatus::Unknown)
@@ -1070,7 +1107,9 @@ impl Controller {
                 let _ = self.sessions.append(
                     &session.id,
                     "system",
-                    if card_run {
+                    if session.parent_id.is_some() {
+                        "controller restarted while this subagent was live; outcome unknown"
+                    } else if card_run {
                         "controller restarted while this card run was live; outcome unknown"
                     } else {
                         "project no longer exists; outcome unknown"
@@ -2199,6 +2238,77 @@ impl Controller {
         Some((provider, targets.collect()))
     }
 
+    pub(crate) fn subagent_targets(
+        &self,
+        project: &str,
+        agent: &crate::agents::AgentDefinition,
+        policy: crate::agent::ProjectPolicy,
+    ) -> Option<(ProviderConfig, Vec<ModelTarget>)> {
+        let usable = |provider: &ProviderConfig| {
+            (!(policy.offline || policy.local_only)
+                || provider.kind == crate::provider_config::ProviderKind::Local)
+                && provider.enabled
+                && provider
+                    .endpoint
+                    .as_deref()
+                    .is_some_and(|url| !url.trim().is_empty())
+                && matches!(
+                    self.providers.auth_status(&provider.id),
+                    Ok(AuthStatus::Present | AuthStatus::NotRequired)
+                )
+        };
+        let model = agent.model.trim();
+        let key = model.strip_prefix("route:").unwrap_or(if model.is_empty() {
+            &agent.name
+        } else {
+            model
+        });
+        if let Some(route) = self
+            .routes
+            .get(key)
+            .ok()
+            .flatten()
+            .filter(|route| route.project_id.as_deref().is_none_or(|id| id == project))
+        {
+            let mut targets = std::iter::once(route.primary).chain(route.fallbacks);
+            let provider = targets.find_map(|target| {
+                let mut provider = self
+                    .providers
+                    .get(&target.provider_id)
+                    .ok()
+                    .flatten()
+                    .filter(&usable)?;
+                provider.model = target.model;
+                Some(provider)
+            })?;
+            return Some((provider, targets.collect()));
+        }
+        if model.starts_with("route:") {
+            return None;
+        }
+        let providers = self.providers.list().ok()?;
+        let provider = providers
+            .into_iter()
+            .filter(&usable)
+            .find_map(|mut provider| {
+                if model.is_empty() || provider.id == model || provider.model == model {
+                    return Some(provider);
+                }
+                let model_id = model
+                    .strip_prefix(&format!("{}/", provider.id))
+                    .or_else(|| {
+                        provider
+                            .models
+                            .iter()
+                            .any(|id| id == model)
+                            .then_some(model)
+                    })?;
+                provider.model = model_id.to_string();
+                Some(provider)
+            })?;
+        Some((provider, Vec::new()))
+    }
+
     /// Prepare and apply operator chat intents for a project. When a usable
     /// model is configured, conversational turns are answered by the model;
     /// slash commands keep their deterministic control response.
@@ -2305,7 +2415,7 @@ impl Controller {
         sink: Option<&mut dyn FnMut(chat_model::ChatEvent)>,
         kind: UsageKind,
     ) -> Result<orchestrator::ChatResponse, String> {
-        if let Some(id) = session_id {
+        let parent = if let Some(id) = session_id {
             let session = self
                 .sessions
                 .get(id)
@@ -2314,7 +2424,14 @@ impl Controller {
             if session.project != project_id {
                 return Err("chat session belongs to another project".into());
             }
-        }
+            if session.parent_id.is_some() {
+                return Err("Child sessions are read-only in chat.".into());
+            }
+            Some(session)
+        } else {
+            None
+        };
+        let task_parent = std::sync::Mutex::new(parent);
         let mut skills: Vec<String> = self
             .extensions
             .list(
@@ -2335,12 +2452,21 @@ impl Controller {
         let tools = ToolRegistry::builtins()
             .names()
             .into_iter()
+            .filter(|name| *name != "task")
             .map(str::to_string)
             .collect::<Vec<_>>();
         let custom = custom_commands::invocation(self, project_id, input)?;
         let command = custom.as_ref().map(|(file, args)| (file, *args));
-        let mut response =
-            orchestrator::prepare(if command.is_some() { "" } else { input }, &skills, &tools);
+        let first_task = crate::subagents::mention(self, project_id, input);
+        let mut response = orchestrator::prepare(
+            if command.is_some() || first_task.is_some() {
+                ""
+            } else {
+                input
+            },
+            &skills,
+            &tools,
+        );
         let is_command = command.is_none() && input.trim_start().starts_with('/');
         if let Ok(
             rewind @ (crate::slash_commands::SlashCommand::Undo
@@ -2374,6 +2500,11 @@ impl Controller {
         let _session_lease = session_id
             .map(|id| self.checkpoints.session_lease(id))
             .transpose()?;
+        if let Some(id) = session_id.filter(|_| !is_command) {
+            self.sessions
+                .resume_stopped(id)
+                .map_err(|err| err.to_string())?;
+        }
         if let Some((file, _)) = command {
             response.commands.push(file.name.clone());
         } else if let Some(command) = response.commands.first().cloned() {
@@ -2456,10 +2587,24 @@ impl Controller {
                 return Ok(response);
             }
             let binding = command.and_then(|(file, _)| file.model.as_deref());
-            let targets = match binding {
+            let direct_targets = first_task.as_ref().and_then(|task| {
+                let name = task.arguments["agent"].as_str()?;
+                let agent = self.agents.resolve(name, project_id).ok().flatten()?;
+                let settings = self.board.project_settings(project_id).ok()?;
+                self.subagent_targets(
+                    project_id,
+                    &agent,
+                    crate::agent::ProjectPolicy {
+                        offline: settings.offline,
+                        local_only: settings.local_only,
+                        ..crate::agent::ProjectPolicy::scripted()
+                    },
+                )
+            });
+            let targets = direct_targets.or_else(|| match binding {
                 Some(binding) => self.command_targets(project_id, binding),
                 None => self.chat_targets(project_id, provider_id, route_key),
-            };
+            });
             match targets {
                 Some((provider, remaining)) => {
                     // Only operator-approved skills the message names with $skill
@@ -2490,10 +2635,14 @@ impl Controller {
                             // Interactive chat fails fast when the provider is
                             // at its concurrency limit rather than blocking
                             // the operator's request.
-                            let permit = self
-                                .gate
-                                .try_acquire_owned(&provider.id)
-                                .map_err(|err| err.to_string());
+                            let permit = if first_task.is_some() {
+                                Ok(None)
+                            } else {
+                                self.gate
+                                    .try_acquire_owned(&provider.id)
+                                    .map(Some)
+                                    .map_err(|err| err.to_string())
+                            };
                             let permit = match permit {
                                 Ok(permit) => permit,
                                 Err(err) => {
@@ -2531,6 +2680,8 @@ impl Controller {
                                 kind,
                                 &mut response.instructions,
                                 command,
+                                first_task,
+                                &task_parent,
                             );
                             match outcome {
                                 Ok(turn) => {
@@ -2539,7 +2690,7 @@ impl Controller {
                                     response.thinking = turn.thinking;
                                     response.context = turn.context;
                                     response.tool_calls.extend(turn.tools_used);
-                                    response.model = Some(turn.model.clone());
+                                    response.model = turn.model.clone();
                                     self.plugins.emit(
                                         "model_response",
                                         &crate::plugin_api::envelope(
@@ -2581,8 +2732,27 @@ impl Controller {
             }
         }
 
-        if let Some(id) = session_id {
+        let parent = task_parent.into_inner().map_err(|err| err.to_string())?;
+        if let Some(id) = session_id.or_else(|| parent.as_ref().map(|s| s.id.as_str())) {
             let _ = self.sessions.append(id, "assistant", &response.text);
+            if session_id.is_none() {
+                if !self.sessions.is_stopped(id) {
+                    let _ = self.sessions.set_status(
+                        id,
+                        if response.error.is_some() {
+                            crate::sessions::SessionStatus::Failed
+                        } else {
+                            crate::sessions::SessionStatus::Completed
+                        },
+                    );
+                }
+                response.session_id = Some(id.to_string());
+                response.message_index = self.sessions.transcript(id).ok().and_then(|rows| {
+                    rows.into_iter()
+                        .find(|row| row.role == "user")
+                        .map(|row| row.index)
+                });
+            }
         }
         for action in &response.actions {
             match action {
@@ -2845,5 +3015,5 @@ struct ChatTurn {
     text: String,
     thinking: Option<String>,
     tools_used: Vec<String>,
-    model: String,
+    model: Option<String>,
 }

@@ -53,7 +53,7 @@ pub struct ToolResult {
 
 /// Optional controller services available to knowledge tools. The tools fail
 /// explicitly when a service is missing; they never fabricate a result.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ToolServices<'a> {
     pub memory: Option<Arc<MemoryGraphStore>>,
     pub extensions: Option<Arc<ExtensionManager>>,
@@ -121,6 +121,7 @@ pub(crate) struct ToolRun<'a> {
     pub agent: &'a str,
     pub wait: std::time::Duration,
     pub observer: Option<&'a (dyn Fn(crate::chat_model::ChatEvent) + Sync)>,
+    pub cancellation: Option<&'a crate::subagents::Cancellation>,
     #[cfg(target_os = "linux")]
     pub workstation: Option<&'a crate::workstation::Run>,
 }
@@ -179,6 +180,7 @@ pub enum Builtin {
     ProviderSearch,
     ProviderImageGenerate,
     ProviderImageEdit,
+    Task,
 }
 
 impl Builtin {
@@ -217,6 +219,7 @@ impl Builtin {
             Self::ProviderSearch => "provider_web_search",
             Self::ProviderImageGenerate => "provider_image_generate",
             Self::ProviderImageEdit => "provider_image_edit",
+            Self::Task => "task",
         }
     }
 
@@ -255,6 +258,7 @@ impl Builtin {
             Self::ProviderSearch,
             Self::ProviderImageGenerate,
             Self::ProviderImageEdit,
+            Self::Task,
         ]
     }
 
@@ -486,7 +490,7 @@ impl Builtin {
         let item = if item.state == State::Pending {
             controller
                 .interactions
-                .wait(&item.id, run.wait)
+                .wait_in_run(&item.id, run.wait, run.cancellation)
                 .map_err(ToolError::Workspace)?
         } else {
             item
@@ -573,6 +577,9 @@ impl Builtin {
                 .map_err(ToolError::Workspace)?;
         }
         match self {
+            Self::Task => Err(ToolError::Workspace(
+                "task requires an active agent loop".into(),
+            )),
             Self::Read => {
                 let path = Self::arg_str(args, "path")?;
                 let full = std::fs::read_to_string(workspace_path(&ctx.root, path)?)
@@ -2794,6 +2801,15 @@ impl ToolRegistry {
 /// dispatcher still validates the arguments it reads.
 pub fn schema(name: &str) -> Option<Value> {
     let (description, properties, required) = match name {
+        "task" => (
+            "Run a named subagent in a fresh session and return its final answer.",
+            json!({
+                "agent": {"type": "string", "description": "Agent definition name"},
+                "prompt": {"type": "string", "maxLength": 16000},
+                "description": {"type": "string", "maxLength": 120}
+            }),
+            json!(["agent", "prompt", "description"]),
+        ),
         "read" => (
             "Read a file with line numbers. Bounded: returns at most 2000 lines per call with an explicit continuation offset. Use offset/limit for large files; do not re-read the whole file.",
             json!({

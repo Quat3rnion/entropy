@@ -179,6 +179,7 @@ impl ConcurrencyGate {
             .state
             .lock()
             .map_err(|_| GateError::Persist("state lock poisoned".into()))?;
+        let mut waiting = false;
         loop {
             let limit = self.limit_for(provider_id).map_err(GateError::Persist)?;
             let slot = state.slot(provider_id, limit);
@@ -188,20 +189,27 @@ impl ConcurrencyGate {
             };
             if admitted {
                 slot.in_flight += 1;
-                slot.waiting = slot.waiting.saturating_sub(1);
+                if waiting {
+                    slot.waiting -= 1;
+                }
                 return Ok(());
             }
-            slot.waiting += 1;
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 let max = slot.max.unwrap_or(0);
                 let waited = timeout;
-                slot.waiting = slot.waiting.saturating_sub(1);
+                if waiting {
+                    slot.waiting -= 1;
+                }
                 return Err(GateError::Busy {
                     provider: provider_id.to_string(),
                     max,
                     waited,
                 });
+            }
+            if !waiting {
+                slot.waiting += 1;
+                waiting = true;
             }
             let (guard, timeout_result) = self
                 .released
@@ -224,7 +232,15 @@ impl ConcurrencyGate {
         self: &Arc<Self>,
         provider_id: &str,
     ) -> Result<OwnedPermit, GateError> {
-        self.admit(provider_id, Duration::ZERO)?;
+        self.acquire_owned(provider_id, Duration::ZERO)
+    }
+
+    pub(crate) fn acquire_owned(
+        self: &Arc<Self>,
+        provider_id: &str,
+        timeout: Duration,
+    ) -> Result<OwnedPermit, GateError> {
+        self.admit(provider_id, timeout)?;
         Ok(OwnedPermit {
             gate: self.clone(),
             provider_id: provider_id.to_string(),

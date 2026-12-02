@@ -35,6 +35,8 @@
   import AttachmentList from './AttachmentList.svelte';
   import {rememberRecords} from '../lib/attachrecords.js';
   import {callImages} from '../lib/images.js';
+  import SubagentBlock from './SubagentBlock.svelte';
+  import {allParts, asksIn, agentCompletions} from '../lib/subagents.js';
 
   let sessions = $state(null), sessErr = $state(''), sid = $state(''), history = $state(null), histErr = $state('');
   let commands = $state(null), cmdErr = $state(''), cmdLoading = $state(false), skills = $state(null), skillErr = $state(''), tools = $state(null), toolErr = $state('');
@@ -43,6 +45,9 @@
   // Streaming (M7.26): the turn being streamed, its AbortController, whether the list follows the stream, operator choices per thinking block and per approval.
   let streaming = $state(false), follow = $state(true), thinkOpen = $state({}), decisions = $state({}), rev = $state(0);
   let abortCtl = null;
+  // M773: Stop with a recorded session asks the controller to stop the run (POST /sessions/:id/stop) and keeps reading, so the subagents' finished
+  // events arrive. stopping is true from the request until the stream ends; stopErr keeps a refusal.
+  let stopping = $state(false), stopErr = $state(''), stopTimer = 0, streamSid = '';
   let snapshots = $state([]), restore = $state(null), rewindNote = $state(''), rewindError = $state(''), checkpointError = $state('');
   const canRestore = $derived(!need('POST', '/checkpoints/id/restore'));
   const checkpoints = $derived(turnCheckpoints(snapshots));
@@ -55,6 +60,16 @@
   const ready = $derived(readinessView(ui.readiness));
   const sessionChoices = $derived(sessionOptions(sessions));
   const sel = $derived((sessions ?? []).find(s => s.id === sid));
+  // M773: a sessionless chat that called a subagent is recorded from then on in the parent session the controller made (subagent_started's
+  // parent_session). It is kept per project in ui.chatBound; later turns, Stop and the child links use it. The tab keeps the earlier turns.
+  const bound = $derived(sid ? '' : (ui.chatBound?.[ui.project] ?? ''));
+  const eff = $derived(sid || bound);
+  // A subagent's own session is read-only for chat: the controller refuses POST /api/chat for it.
+  const parentOf = $derived(sel?.parent_id || '');
+  // @agent completion: GET /api/agents?project=ID lists the effective definitions of this project; the global list is the fallback.
+  let projAgents = $state(null);
+  const agentSugg = $derived(agentCompletions(projAgents?.agents ?? ui.agents, projAgents?.global ?? ui.agentsGlobal, ui.project));
+  async function loadAgents() { const p = ui.project; projAgents = null; if (!p) return; try { const r = await api(`/agents?project=${enc(p)}`); if (p === ui.project) projAgents = r; } catch { /* the global list stays */ } }
   const orchestrator = $derived(ui.agentsGlobal?.name ?? 'orchestrator');
   const uid = Math.random().toString(36).slice(2, 7);
   // Every action of this tab, newest first, for the activity rail.
@@ -66,8 +81,8 @@
   const target = $derived(pickerTarget(modelSel, routes, providers, chatRoute, normalize(ctx)?.model ?? ''));
   const targetLabel = $derived(pickerText(target));
   const targetTitle = $derived(`${target.via === 'default' ? 'No model chosen: the controller picks one.' + (target.model ? ` The latest measured request used ${target.model}.` : '') : `${target.via === 'chat-route' ? `Chat route ${target.route}` : target.via === 'route' ? `Route ${target.route}` : 'Direct provider'}: ${[target.provider, target.model].filter(Boolean).join(' / ')}.`} ${target.via === 'default' ? '' : windowText(target.window) + '.'}`.trim());
-  const waiting = $derived(turns.some(t => t.streaming && t.parts?.some(p => p.kind === 'approval' && !p.orphan && !['approved', 'denied'].includes(decisions[p.requestId]?.state))));
-  const runState = $derived(waiting ? {label: 'waiting for approval', tone: 'warn', k: 'waiting'} : streaming ? {label: 'running', tone: 'info', k: 'running'} : null);
+  const waiting = $derived(turns.some(t => t.streaming && allParts(t.parts).some(p => p.kind === 'approval' && !p.orphan && !['approved', 'denied'].includes(decisions[p.requestId]?.state))));
+  const runState = $derived(waiting ? {label: 'waiting for approval', tone: 'warn', k: 'waiting'} : stopping ? {label: 'stopping', tone: 'warn', k: 'stopping'} : streaming ? {label: 'running', tone: 'info', k: 'running'} : null);
   async function loadContext() {
     const path = chatContextPath(ui.project, sid), k = key; ctx = null; ctxErr = ''; if (!path) return;
     try { const r = await api(path); if (k === key) ctx = r; } catch (e) { if (k === key) ctxErr = e.message; }
@@ -135,7 +150,7 @@
   }
   async function reloadRoutes() { try { routes = await api('/model-routes'); routesErr = ''; } catch (e) { routesErr = e.message; } }
   onMount(loadSessions);
-  $effect(() => { ui.project; sid = ''; commands = null; cmdErr = ''; cmdLoading = false; loadSessions(); loadCatalogs(); loadModels(); });
+  $effect(() => { ui.project; sid = ''; commands = null; cmdErr = ''; cmdLoading = false; loadSessions(); loadCatalogs(); loadModels(); loadAgents(); });
   // M7.31: the inbox opens a chat session here.
   $effect(() => { const s = ui.chatOpenSession; if (s) untrack(() => { sid = s; ui.chatOpenSession = ''; }); });
   $effect(() => { sid; loadHistory(); });
@@ -161,9 +176,9 @@
     if (input.trim() === '/undo' || input.trim() === '/redo') return rewind(input.trim().slice(1));
     // The records come from the composer's state; a plain copy, because the turn is stored with structuredClone.
     const ids = Array.isArray(att?.ids) ? [...att.ids] : [], recs = ids.length ? $state.snapshot(att.records ?? []) : [];
-    if ((!input && !ids.length) || sending || streaming || !ui.project) return false;
+    if ((!input && !ids.length) || sending || streaming || !ui.project || parentOf) return false;
     sending = true; follow = true; const k = key, at = new Date().toISOString(), id = at + (ui.chat[k]?.length ?? 0);
-    const body = {project_id: ui.project, ...(sid ? {session_id: sid} : {}), ...chatModelFields(modelSel, modelOpts), input, ...(ids.length ? {attachment_ids: ids} : {})};
+    const body = {project_id: ui.project, ...(eff ? {session_id: eff} : {}), ...chatModelFields(modelSel, modelOpts), input, ...(ids.length ? {attachment_ids: ids} : {})};
     if (ids.length) rememberRecords(recs);
     const withAtt = turn => (ids.length ? Object.assign(turn, {attachments: recs}) : turn);
     const ctl = new AbortController(); let res = null;
@@ -179,8 +194,8 @@
       const detail = await res.json().catch(() => ({})); refusal(k, at, input, `/chat/stream: ${detail.error || res.statusText || 'request failed'} (${res.status})`, recs);
       sending = false; await scroll(); return false;
     }
-    const turn = withAtt(streamTurn(input, at, id)); store(k, turn); abortCtl = ctl; streaming = true; sending = false;
-    read(res, turn, k, ctl);
+    const turn = withAtt(streamTurn(input, at, id)); store(k, turn); abortCtl = ctl; streaming = true; sending = false; streamSid = eff; stopErr = '';
+    streamTurnRef = turn; read(res, turn, k, ctl);
     return true;
   }
   async function read(res, turn, k, ctl) {
@@ -188,7 +203,14 @@
     const flush = () => { frame = 0; store(k, turn); };
     const later = () => { if (!frame) frame = requestAnimationFrame(flush); };
     const parser = sseParser((name, data) => {
+      if (name === 'done' && turn.stopVia === 'controller') turn.stopped = true;
       applyEvent(turn, name, data, now()); later();
+      // M773: the controller recorded a parent session for a sessionless chat; adopt it once, and say so on this turn.
+      // The done frame may carry session_id when the controller recorded the root session lazily.
+      const made = name === 'subagent_started' ? turn.parentSession : name === 'done' && typeof data?.session_id === 'string' ? data.session_id : '';
+      if (made && !streamSid && !k.split('|')[1]) {
+        streamSid = made; turn.recordingStarted = true; ui.chatBound = {...(ui.chatBound ?? {}), [k.split('|')[0]]: made};
+      }
       // The meter follows the stream: each model request reports its prompt size; the done answer carries the recorded snapshot.
       if (k === key && name === 'context') ctx = fromEvent(normalize(ctx) ?? ctx, data);
       else if (k === key && name === 'done' && data?.context) ctx = data.context;
@@ -198,14 +220,27 @@
       // done and error end the turn: stop reading then, even if the connection stays open a moment longer.
       for (;;) { const {value, done} = await reader.read(); if (done) break; parser.push(dec.decode(value, {stream: true})); if (!turn.streaming) { reader.cancel().catch(() => {}); break; } }
       if (turn.streaming) { parser.push(dec.decode()); parser.end(); }
+      if (turn.streaming && turn.stopVia === 'controller') stopTurn(turn, now());
       if (turn.streaming) applyEvent(turn, 'error', 'The stream ended before the controller sent the final answer. What arrived is kept.', now());
     } catch (e) {
-      if (ctl.signal.aborted) stopTurn(turn, now()); else applyEvent(turn, 'error', `The stream broke: ${e.message}. What arrived is kept.`, now());
+      if (ctl.signal.aborted || turn.stopVia === 'controller') stopTurn(turn, now()); else applyEvent(turn, 'error', `The stream broke: ${e.message}. What arrived is kept.`, now());
     } finally {
-      if (frame) cancelAnimationFrame(frame); flush(); streaming = false; abortCtl = null; loadUsage(); if (sid) loadSessions(); if (sid && canRestore) loadCheckpoints(); if (sid && k === key && histRows.some(m => m.redoable)) loadHistory();
+      if (frame) cancelAnimationFrame(frame); flush(); streaming = false; abortCtl = null; stopping = false; clearTimeout(stopTimer); streamTurnRef = null; loadUsage(); if (sid) loadSessions(); if (sid && canRestore) loadCheckpoints(); if (sid && k === key && histRows.some(m => m.redoable)) loadHistory();
     }
   }
-  function stop() { abortCtl?.abort(); }
+  // Without a recorded session there is nothing the controller can stop by id: the page stops listening (the fetch is aborted).
+  // With one, POST /sessions/:id/stop stops the run and its subagents, and the stream is read to its end. If that request fails, or the stream
+  // does not end within 20 seconds, the page stops listening as before.
+  let streamTurnRef = null;
+  async function stop() {
+    const s = streamSid, ctl = abortCtl;
+    if (!s || !ctl) { ctl?.abort(); return; }
+    if (stopping) return;
+    stopping = true; stopErr = '';
+    const t = streamTurnRef; if (t) t.stopVia = 'controller';
+    try { await post(`/sessions/${enc(s)}/stop`, {project_id: ui.project}); stopTimer = setTimeout(() => { if (abortCtl === ctl) ctl.abort(); }, 20000); }
+    catch (e) { stopErr = `The controller did not stop the run: ${e.message}. This page stopped listening instead.`; if (t) t.stopVia = ''; ctl.abort(); }
+  }
   // M7.31: a Button in an openui-lang block of an answer sends its message as the operator's next chat message.
   async function blockAction(r) {
     if (sending || streaming) throw new Error('The orchestrator is still answering. Press the button again when the answer is complete.');
@@ -220,6 +255,8 @@
     const ok = await submit(() => post(approvalPath(rid, verb), verb === 'approve' && p.options?.length ? {remember} : {}), `${verb === 'approve' ? 'Approved' : 'Denied'} ${p.name} in chat.`, p.name);
     decisions[rid] = ok ? {state: verb === 'approve' ? 'approved' : 'denied', verb, error: ''} : {state: 'failed', verb, error: ui.failure || 'Another action is still running. Try again when it finishes.'};
   }
+  // M773: Open session on a subagent block opens the child's read-only transcript here; its note links back to the parent.
+  function openChild(id) { if (id) { sid = id; follow = true; loadSessions(); } }
   const thinkShown = (t, i, p) => thinkOpen[t.id + ':' + i] ?? (p.endedAt === null && p.startedAt !== null);
   const lastIsText = t => t.parts?.at(-1)?.kind === 'text';
   async function startSession() {
@@ -274,6 +311,8 @@
     <div class="m-text" data-answer><AnswerText text={p.text} label="assistant message" copy onaction={blockAction} disabled={t.streaming} /></div>
   {:else if p.kind === 'tool'}
     <ToolCallRow call={{name: p.name, args: p.args, output: p.output, truncated: p.truncated}} phase={p.state} truncLimit="4000" {cardTitle} />
+  {:else if p.kind === 'subagent'}
+    <SubagentBlock part={p} renderPart={part} onopen={openChild} {cardTitle} depth={p.depth} />
   {:else if p.kind === 'interaction'}
     <InteractionCard id={p.id} seed={{kind: p.ikind, payload: p.payload, state: p.state, rev: p.rev}} />
   {:else if p.kind === 'approval'}
@@ -297,6 +336,10 @@
     </div>
   {/if}
 {/snippet}
+{#snippet zenAsks(asks)}{#each asks as a (a.part.id + ':' + a.index)}<p class="hint xs">From subagent <b>{a.agent || 'subagent'}</b>:</p>{@render part(a.owner, a.part, a.index)}{/each}{/snippet}
+{#snippet histCall(c)}
+  {#if c.kind === 'subagent'}<SubagentBlock part={c} onopen={openChild} {cardTitle} />{:else}<ToolCallRow call={c} {cardTitle} />{/if}
+{/snippet}
 {#snippet meter()}
   {#if ctxErr}<span class="cm cm-err xs" data-context-error title={ctxErr}><span class="truncate">Context: {ctxErr}</span></span>
   {:else}<ContextMeter snap={ctx} name="Chat context" />{/if}
@@ -311,14 +354,14 @@
     <header class="c-head">
       <h2 id="ch-h">Chat</h2>
       <span class="c-proj" data-context="project"><span class="truncate">{projectLabel(ui.project)}</span> <code class="faint">{shortId(ui.project)}</code></span>
-      <ChatPop label="Session" bind:open={sessOpen} side="down" align="end" btnLabel="Session: {sid ? (sel?.goal || shortId(sid)) : 'not recorded'}. Change" title={sid ? `Recorded in session ${sid}` : 'Messages are kept only in this browser tab'} data-session-pop>
-        {#snippet button()}<span class="cpop-k">Session</span><span class="truncate cpop-v" data-session-label>{sid ? (sel?.goal || shortId(sid)) : 'not recorded'}</span>{/snippet}
+      <ChatPop label="Session" bind:open={sessOpen} side="down" align="end" btnLabel="Session: {sid ? (sel?.goal || shortId(sid)) : bound ? `recorded ${shortId(bound)}` : 'not recorded'}. Change" title={eff ? `Recorded in session ${eff}` : 'Messages are kept only in this browser tab'} data-session-pop>
+        {#snippet button()}<span class="cpop-k">Session</span><span class="truncate cpop-v" data-session-label data-bound={bound || undefined}>{sid ? (sel?.goal || shortId(sid)) : bound ? `recorded ${shortId(bound)}` : 'not recorded'}</span>{/snippet}
         <div class="c-sess"><Combo label="Record in session" bind:value={sid} options={sessionChoices} clearable loading={sessions === null && !sessErr} error={sessErr}
           empty="This project has no sessions. Start a recorded session, or chat without recording." placeholder="Search sessions" onchange={() => (sessOpen = false)} /></div>
         <div class="cluster"><button type="button" class="btn small" disabled={starting} onclick={async () => { await startSession(); sessOpen = false; }}>Start recorded session</button>
           <InfoNote topic="recorded sessions">A recorded session keeps the transcript on the controller and allows file uploads. Without one, messages are kept only in this browser tab.</InfoNote></div>
       </ChatPop>
-      {#if runState || sid}<span class="badge" data-tone={runState ? runState.tone : sel && liveSession(sel) ? 'ok' : 'info'} data-context="session" data-run-state={runState?.k}><span class="shape" aria-hidden="true"></span>{runState ? runState.label : `session ${sel?.status ?? 'selected'}`}</span>{/if}
+      {#if runState || eff}<span class="badge" data-tone={runState ? runState.tone : sel && liveSession(sel) ? 'ok' : 'info'} data-context="session" data-run-state={runState?.k}><span class="shape" aria-hidden="true"></span>{runState ? runState.label : sid ? `session ${sel?.status ?? 'selected'}` : 'recorded'}</span>{/if}
       <ZenToggle />
     </header>
 
@@ -340,7 +383,7 @@
           {/if}
           <div class="msg" data-role={m.role} data-source="transcript">
             <div class="m-head"><span class="m-role" title={ui.zen && m.at ? clock(m.at) : undefined}>{m.role}</span>{#if m.at}{#if ui.zen}<time class="sr" datetime={m.at}>{clock(m.at)}</time>{:else}<time class="faint xs" datetime={m.at} title={clock(m.at)}>{relTime(m.at, ui.now)}</time>{/if}{/if}{#if m.echo}<span class="badge plain" data-echo title="The controller repeated the message: no model reply was generated">echo</span>{/if}</div>
-            <div class="m-body">{#if ui.zen && m.tools.length}<ZenWork stats={callStats(m.tools)} images={callImages(m.tools)}>{#each m.tools as c, k (k)}<ToolCallRow call={c} {cardTitle} />{/each}</ZenWork>{:else}{#each m.tools as c, k (k)}<ToolCallRow call={c} {cardTitle} />{/each}{/if}{#if m.role === 'user'}{#if m.text}<p class="pre-wrap">{redactText(m.text)}</p>{/if}{#if m.attachments?.length}<AttachmentList ids={m.attachments} />{/if}{:else if m.ref}{#if m.reverted}<p class="hint">Interaction from a reverted turn.</p>{:else}<InteractionCard id={m.ref.id} />{/if}{:else if m.role === 'assistant'}<AnswerText text={m.text} label="assistant message" onaction={blockAction} disabled={m.reverted} />{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>
+            <div class="m-body">{#if ui.zen && m.tools.length}<ZenWork stats={callStats(m.tools)} images={callImages(m.tools)}>{#each m.tools as c, k (k)}{@render histCall(c)}{/each}</ZenWork>{:else}{#each m.tools as c, k (k)}{@render histCall(c)}{/each}{/if}{#if m.role === 'user'}{#if m.text}<p class="pre-wrap">{redactText(m.text)}</p>{/if}{#if m.attachments?.length}<AttachmentList ids={m.attachments} />{/if}{:else if m.ref}{#if m.reverted}<p class="hint">Interaction from a reverted turn.</p>{:else}<InteractionCard id={m.ref.id} />{/if}{:else if m.role === 'assistant'}<AnswerText text={m.text} label="assistant message" onaction={blockAction} disabled={m.reverted} />{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>
           </div>
           {#if (m.role === 'assistant' || m.role === 'tool') && !m.reverted}{@render restoreButton(m.turn)}{/if}
         </li>
@@ -388,20 +431,24 @@
                 <div class="m-body">
                   {#if ui.zen}
                     {#each zenParts(t.parts, t.streaming) as g (g.key)}
-                      {#if g.work}<ZenWork stats={g.stats} images={callImages(g.items.map(x => x.item).filter(p => p.kind === 'tool' && p.state !== 'pending'))}>{#each g.items as x (x.index)}{@render part(t, x.item, x.index)}{/each}</ZenWork>
+                      {#if g.work}{@const asks = asksIn(g.items.map(x => x.item)).filter(a => a.part.kind === 'interaction' ? a.part.state === 'pending' : !a.part.orphan)}
+                        <ZenWork stats={g.stats} images={callImages(g.items.map(x => x.item).filter(p => p.kind === 'tool' && p.state !== 'pending'))} pinned={asks.length ? zenAsks : null} pinnedArg={asks}>
+                          {#each g.items as x (x.index)}{@render part(t, x.item, x.index)}{/each}</ZenWork>
                       {:else}{@render part(t, g.item, g.index)}{/if}
                     {/each}
                   {:else}
                     {#each t.parts ?? [] as p, i (i)}{@render part(t, p, i)}{/each}
                   {/if}
-                  {#if t.streaming && !lastIsText(t) && !(ui.zen && t.parts?.length) && !t.parts?.some(p => (p.kind === 'thinking' && p.endedAt === null) || (p.kind === 'tool' && p.state === 'pending') || (p.kind === 'interaction' && p.state === 'pending'))}<p class="hint xs wait" role="status" data-waiting><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span> Waiting for the model...</p>{/if}
+                  {#if t.streaming && !lastIsText(t) && !(ui.zen && t.parts?.length) && !t.parts?.some(p => (p.kind === 'thinking' && p.endedAt === null) || (p.kind === 'tool' && p.state === 'pending') || (p.kind === 'interaction' && p.state === 'pending') || (p.kind === 'subagent' && p.status === 'running'))}<p class="hint xs wait" role="status" data-waiting><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span> Waiting for the model...</p>{/if}
                   {#if t.streaming && lastIsText(t)}<span class="caret" aria-hidden="true" data-caret></span>{/if}
                   {#if t.modelError}
                     {#if isBusy(t.text) || isBusy(t.modelError)}<p class="note warn" role="alert" data-chat-model-error data-chat-busy><b>Model busy.</b> {redactText(t.modelError)}</p>
                     {:else}<p class="note bad" role="alert" data-chat-model-error><b>No model answered.</b> {redactText(t.modelError)}</p>{/if}
                   {/if}
                   {#if t.streamError}<p class="note bad" role="alert" data-stream-error>{t.streamError}</p>{/if}
-                  {#if t.stopped}<p class="hint xs" data-stopped-note>Stopped by you. What arrived is kept{t.done ? '' : '; the controller may still finish the run, but this page no longer listens'}.</p>{/if}
+                  {#if t.stopped && t.stopVia === 'controller'}<p class="hint xs" data-stopped-note data-stop-via="controller">Stopped by you. The controller stopped the run and its subagents; what arrived is kept.</p>
+                  {:else if t.stopped}<p class="hint xs" data-stopped-note>Stopped by you. What arrived is kept{t.done ? '' : '; the controller may still finish the run, but this page no longer listens'}.</p>{/if}
+                  {#if t.recordingStarted}<p class="note info slim" role="status" data-recording-started>Recording started with this message. A subagent needs a recorded session, so the controller made one; earlier messages of this tab are not in it.</p>{/if}
                 </div>
               </div>
             {/if}
@@ -454,7 +501,10 @@
     </div>
 
     {#if modelErr}<p class="note bad slim c-model-err" role="alert" data-model-error>The model choices could not be fully loaded. {modelErr}</p>{/if}
-    <ChatComposer bind:text {sid} project={ui.project} {commands} {skills} {tools} sending={sending || streaming} {streaming} onstop={stop} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={loadCommands}
+    {#if parentOf}<div class="note info slim cluster c-child" role="status" data-child-session>Subagent session: read-only. Continue in the parent chat.
+      <button type="button" class="btn small" data-open-parent onclick={() => (sid = parentOf)}>Open the parent chat</button></div>{/if}
+    {#if stopErr}<p class="note bad slim" role="alert" data-stop-error>{stopErr}</p>{/if}
+    <ChatComposer bind:text sid={eff} agents={agentSugg} {stopping} locked={parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : ''} project={ui.project} {commands} {skills} {tools} sending={sending || streaming} {streaming} onstop={stop} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={loadCommands}
       onstart={startSession} {cmdErr} {cmdLoading} {skillErr} {toolErr} {catalogLine} {picker} {meter} />
   </section>
 </div>

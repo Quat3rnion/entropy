@@ -29,6 +29,7 @@ httpdate = "1.0.3"
 multer = "4.0.0-rc.1"
 futures-executor = "0.3.34"
 futures-util = { version = "0.3.34", default-features = false }
+tokio = { version = "1.54.1", features = ["rt", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2.191"

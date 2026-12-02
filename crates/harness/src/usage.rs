@@ -79,6 +79,7 @@ pub enum UsageKind {
     Chat,
     Card,
     Schedule,
+    Subagent,
     #[default]
     Other,
 }
@@ -89,6 +90,7 @@ impl UsageKind {
             Self::Chat => "chat",
             Self::Card => "card",
             Self::Schedule => "schedule",
+            Self::Subagent => "subagent",
             Self::Other => "other",
         }
     }
@@ -108,6 +110,8 @@ pub struct UsageDetails {
     pub model_id: Option<String>,
     pub kind: UsageKind,
     pub card_id: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub estimated: bool,
     pub reasoning_tokens: u64,
     pub tool_calls: u64,
     pub tool_errors: u64,
@@ -125,6 +129,8 @@ impl Default for UsageDetails {
             model_id: None,
             kind: UsageKind::Other,
             card_id: None,
+            parent_session_id: None,
+            estimated: false,
             reasoning_tokens: 0,
             tool_calls: 0,
             tool_errors: 0,
@@ -150,6 +156,8 @@ pub struct UsageSummary {
     pub cost: Option<f64>,
     pub latency_ms: u64,
     pub records: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub estimated: bool,
 }
 
 impl UsageSummary {
@@ -250,6 +258,8 @@ impl UsageLedger {
             ("model_id", "TEXT"),
             ("kind", "TEXT NOT NULL DEFAULT 'other'"),
             ("card_id", "TEXT"),
+            ("parent_session_id", "TEXT"),
+            ("estimated", "INTEGER NOT NULL DEFAULT 0"),
             ("reasoning_tokens", "INTEGER NOT NULL DEFAULT 0"),
             ("tool_calls", "INTEGER NOT NULL DEFAULT 0"),
             ("tool_errors", "INTEGER NOT NULL DEFAULT 0"),
@@ -267,6 +277,7 @@ impl UsageLedger {
         }
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS usage_records_time ON usage_records (recorded_at);
+             CREATE INDEX IF NOT EXISTS usage_records_parent ON usage_records (parent_session_id);
              CREATE TABLE IF NOT EXISTS usage_tool_counts (
                  record_id TEXT NOT NULL REFERENCES usage_records(id) ON DELETE CASCADE,
                  tool TEXT NOT NULL, calls INTEGER NOT NULL, errors INTEGER NOT NULL,
@@ -311,9 +322,9 @@ impl UsageLedger {
                      id, session_id, attempt_id, agent, model, input_tokens, output_tokens,
                      cache_read_tokens, cache_write_tokens, cost, latency_ms, recorded_at,
                      project_id, provider_id, model_id, kind, card_id, reasoning_tokens,
-                     tool_calls, tool_errors, requests, errors, ttft_ms
+                     tool_calls, tool_errors, requests, errors, ttft_ms, parent_session_id, estimated
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                           ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                           ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
             params![
                 record.id,
                 record.session_id,
@@ -340,6 +351,8 @@ impl UsageLedger {
                 counter(details.requests)?,
                 counter(details.errors)?,
                 details.ttft_ms.map(counter).transpose()?,
+                details.parent_session_id,
+                details.estimated,
             ],
         )
         .map_err(ledger_error)?;
@@ -420,7 +433,7 @@ impl UsageLedger {
                 "SELECT id, session_id, attempt_id, agent, model, input_tokens, output_tokens,
                     cache_read_tokens, cache_write_tokens, cost, latency_ms, recorded_at,
                     project_id, provider_id, model_id, kind, card_id, reasoning_tokens,
-                    tool_calls, tool_errors, requests, errors, ttft_ms
+                    tool_calls, tool_errors, requests, errors, ttft_ms, parent_session_id, estimated
              FROM usage_records
              WHERE (?1 IS NULL OR project_id = ?1) AND (?2 IS NULL OR provider_id = ?2)
                AND (?3 IS NULL OR COALESCE(model_id, model) = ?3)
@@ -451,9 +464,12 @@ impl UsageLedger {
                                 "chat" => UsageKind::Chat,
                                 "card" => UsageKind::Card,
                                 "schedule" => UsageKind::Schedule,
+                                "subagent" => UsageKind::Subagent,
                                 _ => UsageKind::Other,
                             },
                             card_id: row.get(16)?,
+                            parent_session_id: row.get(23)?,
+                            estimated: row.get(24)?,
                             reasoning_tokens: unsigned(row, 17)?,
                             tool_calls: unsigned(row, 18)?,
                             tool_errors: unsigned(row, 19)?,
@@ -558,7 +574,16 @@ impl UsageLedger {
         if session_id == "chat" {
             return self.summary("WHERE session_id = 'chat' OR session_id GLOB 'chat:*'", []);
         }
-        self.summary("WHERE session_id = ?1", [session_id])
+        self.summary(
+            "WHERE session_id IN (
+                WITH RECURSIVE family(id) AS (
+                    VALUES (?1)
+                    UNION
+                    SELECT u.session_id FROM usage_records u JOIN family f ON u.parent_session_id = f.id
+                ) SELECT id FROM family
+             )",
+            [session_id],
+        )
     }
 
     pub fn summary_for_agent(&self, agent: &str) -> Result<UsageSummary, String> {
@@ -575,15 +600,36 @@ impl UsageLedger {
         let mut stmt = conn
             .prepare(
                 "SELECT id, session_id, attempt_id, agent, model, input_tokens, output_tokens,
-                        cache_read_tokens, cache_write_tokens, cost, latency_ms, recorded_at
+                        cache_read_tokens, cache_write_tokens, cost, latency_ms, recorded_at,
+                        kind, parent_session_id, estimated
                  FROM usage_records ORDER BY recorded_at, id",
             )
             .map_err(ledger_error)?;
         let records = stmt
-            .query_map([], read_record)
+            .query_map([], |row| {
+                let record = read_record(row)?;
+                let kind: String = row.get(12)?;
+                let parent: Option<String> = row.get(13)?;
+                let estimated: bool = row.get(14)?;
+                Ok((record, kind, parent, estimated))
+            })
             .map_err(ledger_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(ledger_error)?;
+        let records: Vec<_> = records
+            .into_iter()
+            .map(|(record, kind, parent, estimated)| {
+                let mut row = serde_json::json!(record);
+                if let Some(parent) = parent {
+                    row["kind"] = serde_json::json!(kind);
+                    row["parent_session_id"] = serde_json::json!(parent);
+                }
+                if estimated {
+                    row["estimated"] = serde_json::json!(estimated);
+                }
+                row
+            })
+            .collect();
         serde_json::to_string(&records).map_err(ledger_error)
     }
 
@@ -592,7 +638,7 @@ impl UsageLedger {
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                        cost, latency_ms FROM usage_records {filter}"
+                        cost, latency_ms, estimated FROM usage_records {filter}"
             ))
             .map_err(ledger_error)?;
         let mut rows = stmt.query(bindings).map_err(ledger_error)?;
@@ -601,12 +647,14 @@ impl UsageLedger {
             ..UsageSample::default()
         };
         let mut records = 0;
+        let mut estimated = false;
         while let Some(row) = rows.next().map_err(ledger_error)? {
             let sample = UsageSample::from_row(row, 0).map_err(ledger_error)?;
             total = total
                 .checked_add(&sample)
                 .ok_or("usage ledger: summary counter overflow")?;
             records += 1;
+            estimated |= row.get::<_, bool>(6).map_err(ledger_error)?;
         }
         if total.cost.is_some_and(|cost| !cost.is_finite()) {
             return Err("usage ledger: summary cost overflow".into());
@@ -619,6 +667,7 @@ impl UsageLedger {
             cost: if records == 0 { None } else { total.cost },
             latency_ms: total.latency_ms,
             records,
+            estimated,
         })
     }
 }

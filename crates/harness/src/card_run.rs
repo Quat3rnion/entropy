@@ -376,6 +376,15 @@ pub fn run_card(
     policy.local_only |= settings.local_only;
     settings.offline |= policy.offline;
     settings.local_only |= policy.local_only;
+    // Do not replace an operator's saved policy.
+    if !controller.permissions.saved(&agent_name).unwrap_or(true) {
+        let _ = controller.permissions.set(
+            &agent_name,
+            &crate::tool_permissions::PermissionSet::new(
+                crate::tool_permissions::ToolPermission::Allow,
+            ),
+        );
+    }
     // Without an injected router the run uses the configured provider, the
     // same model chat uses, and holds a concurrency permit for its duration.
     let loop_ = match &run.router_builder {
@@ -394,11 +403,20 @@ pub fn run_card(
                         return before_model_failure(controller, &card, &worker, &error.to_string())
                     }
                 };
-                let schemas = ToolRegistry::builtins()
-                    .names()
-                    .into_iter()
-                    .filter_map(crate::tools::schema)
-                    .collect();
+                let allow = run
+                    .agent
+                    .as_ref()
+                    .map_or(&[][..], |agent| std::slice::from_ref(&agent.tool_allow));
+                let schemas = match crate::subagents::schemas(
+                    controller,
+                    &card.project_id,
+                    &agent_name,
+                    allow,
+                    &[],
+                ) {
+                    Ok(schemas) => schemas,
+                    Err(error) => return before_model_failure(controller, &card, &worker, &error),
+                };
                 policy.inference = crate::chat_tools::ProviderAdapter::route_for(&provider);
                 let adapter =
                     crate::chat_tools::ProviderAdapter::new(provider, secret, schemas, None)
@@ -472,18 +490,6 @@ pub fn run_card(
     if !answers.is_empty() {
         goal.push_str("\n\n");
         goal.push_str(&crate::interactions::operator_answers(&answers));
-    }
-    // The operator chose "allow everything" for workers; seed that once so
-    // enforcing the store does not deny every tool. A saved set (edited in
-    // Agents) is never overwritten.
-
-    if !controller.permissions.saved(&agent_name).unwrap_or(true) {
-        let _ = controller.permissions.set(
-            &agent_name,
-            &crate::tool_permissions::PermissionSet::new(
-                crate::tool_permissions::ToolPermission::Allow,
-            ),
-        );
     }
     // Each run gets a session, linked to the card, so its transcript (model
     // turns, tool calls and results) can be read back from the card.
