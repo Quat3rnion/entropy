@@ -11,6 +11,8 @@
   import Markdown from './Markdown.svelte';
   import ToolCallRow from './ToolCallRow.svelte';
   import {parseToolEntry} from '../lib/toolfmt.js';
+  import InteractionCard from './InteractionCard.svelte';
+  import {parseEntry as parseInteraction} from '../lib/interactions.js';
   import ZenToggle from './ZenToggle.svelte';
   import ZenWork from './ZenWork.svelte';
   import {runs as zenRuns, callStats} from '../lib/zen.js';
@@ -134,6 +136,7 @@
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <li data-role={t.role}><div class="between"><b title={zen ? clock(t.at) : undefined}>{t.role}</b>{#if zen}<time class="sr" datetime={t.at}>{clock(t.at)}</time>{:else}<time class="faint xs" datetime={t.at} title={clock(t.at)}>{relTime(t.at, ui.now)}</time>{/if}</div>
       {#if t.role === 'tool' && !trSource}<ToolCallRow call={parseToolEntry(t.text)} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />
+      {:else if t.role === 'interaction' && !trSource && parseInteraction(t.text)}<InteractionCard id={parseInteraction(t.text).id} />
       {:else if j}<details class="disclosure"><summary>Structured payload ({t.text.length} chars)</summary><div class="dbody"><pre>{redactText(j)}</pre></div></details>{:else if wide}<p class="hint xs">Shown exactly as sent: this JSON holds integers too large to be reformatted without changing them.</p><pre class="md-plain" tabindex="0" aria-label="{t.role} message, original text">{redactText(t.text)}</pre>{:else}<Markdown text={t.text} source={trSource} label="{t.role} message" />{/if}</li>
 {/snippet}
 

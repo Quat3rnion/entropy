@@ -8,7 +8,7 @@
   let {call, phase = '', cardTitle = undefined, truncLimit = ''} = $props();
   const uid = Math.random().toString(36).slice(2, 7);
   const LIMIT = 20;
-  let raw = $state(false), all = $state({}), copyState = $state('');
+  let raw = $state(false), all = $state({}), copyState = $state(''), shotErr = $state(false);
   const name = $derived(call?.name ?? '');
   const status = $derived(toolStatus(phase || 'done', call?.output));
   const sum = $derived(toolSummary(name, call?.args, {cardTitle}));
@@ -81,6 +81,16 @@
           <div class="table-wrap"><table class="data tc-table"><thead><tr><th>Card</th><th>Status</th><th class="num">Priority</th></tr></thead>
             <tbody>{#each cut('table', view.rows).shown as row, ri (ri)}<tr><td data-label="Card" class="wrap"><span class="block">{R(row.title || '(no title)')}</span><code class="cell-sub" title={row.id}>{shortId(row.id)}</code></td><td data-label="Status"><span class="badge" data-status={row.status}><span class="shape" aria-hidden="true"></span>{row.status}</span></td><td data-label="Priority" class="num">{row.priority}</td></tr>{/each}</tbody></table></div>
           {@render more('table', cut('table', view.rows))}
+        {:else if view.kind === 'browser'}
+          {#if view.title}<p class="tc-page" data-browser-title><span class="eyebrow">Page</span> <span class="wrap-any">{R(view.title)}</span></p>{/if}
+          {#if view.shot}
+            {#if shotErr}<p class="note warn slim" role="status" data-screenshot-error>The screenshot could not be loaded from the controller ({view.shot.src}).</p>
+            {:else}<figure class="tc-shot"><a href={view.shot.src} target="_blank" rel="noopener noreferrer"><img src={view.shot.src} alt={view.title || 'Screenshot of the page'} loading="lazy" decoding="async" data-screenshot={view.shot.id} onerror={() => (shotErr = true)}></a>
+              <figcaption class="hint xs">Screenshot <code>{view.shot.id.slice(5, 13)}</code>; open it full size in a new tab.</figcaption></figure>{/if}
+          {/if}
+          {#if view.text !== null}{#if view.text}{@render text('out', view.text)}{:else}<p class="hint xs">The page has no visible text.</p>{/if}
+            {#if view.next !== null}<p class="hint xs" data-browser-more>More text follows; the next read starts at character {view.next}.</p>{/if}{/if}
+          {#if !view.title && !view.shot && view.text === null}<p class="hint xs">Done. The browser returned no page details.</p>{/if}
         {:else if view.kind === 'kv'}
           <dl class="kv small-kv">{#each view.pairs as [k, v] (k)}<dt>{k}</dt><dd>{#if k === 'Card'}<code title={v}>{cardTitle?.(v) || shortId(v)}</code>{:else}{v}{/if}</dd>{/each}</dl>
         {:else}{@render text('out', view.lines.join('\n'), view.tone === 'bad' ? 'tc-err' : view.tone === 'warn' ? 'tc-warn' : '')}{/if}

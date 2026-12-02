@@ -28,6 +28,8 @@ export function autoRunView(o) {
       return {...base, tone: 'bad', role: 'alert', title: 'Run failed', text: 'The run did not finish. The controller error is below.'};
     case 'circuit_broken':
       return {...base, tone: 'bad', role: 'alert', title: 'Circuit breaker open', text: 'The card failed its automatic runs too many times in a row, so the controller stopped retrying and blocked it. Fix the cause, then unblock the card before you run it again.'};
+    case 'waiting_for_operator':
+      return {...base, tone: 'warn', role: 'status', title: 'Waiting for you', text: 'The agent asked you something and stopped; the card is blocked until you answer. The question is shown above. Answering makes the card eligible again; it does not start it.'};
     case 'already_running':
       return {...base, tone: 'info', role: 'status', title: 'Already running', text: 'The card is already reserved by a run. Nothing new was started.'};
     default:

@@ -85,6 +85,56 @@ enough. See [Authentication](#authentication) for the role table.
 | POST | `/api/commands/parse` | Parse a command without applying it. |
 | POST | `/api/compaction`, `/api/compaction/shake` | Context compaction. |
 | GET, POST, DELETE | `/api/chat/attachments`, `/api/chat/attachments/:id` | Chat file uploads. |
+| POST | `/api/chat/stream` | Chat as `text/event-stream`. See "Stream frames" below. |
+
+### Stream frames
+
+`POST /api/chat/stream` sends these events: `thinking`, `delta`, `tool_call`, `tool_result`, `approval`, `context`, `interaction`,
+`interaction_resolved`, `done` and `error`.
+
+- `event: interaction` has the data `{id, kind, payload}`. The kind is `question`, `render` or `secret`. The payload is the same as in
+  the interaction row.
+- `event: interaction_resolved` has the data `{id, state}`. The state is `answered` or `declined` when the operator answers while the
+  run waits. It is `pending` when the wait times out. A display-only render (`await` is `none`) sends `answered` immediately. A render
+  with `await` set to `later` sends no resolution frame. Read the row to get its state.
+- A recorded transcript has the role `interaction` with the text JSON `{id, kind, title}`. The title is the first question header,
+  the render title or the secret label. Read the row by ID to get the payload and the outcome.
+
+## Operator interactions
+
+An agent asks the operator through the tools `question`, `ask_operator`, `render` and `secret_request`. The controller stores each
+request as a row: `{id, kind, project_id, card_id, session_id, agent, payload, state, answer, summary, created_at, answered_at}`. The
+state is `pending`, `answered`, `declined` or `expired`. The fields `card_id`, `session_id`, `answer`, `summary` and `answered_at` can
+be null. Reads need the viewer role. Answers need the operator role.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/interactions?project=&card=&session=&state=` | List rows. The filters are optional and intersect. `state` is `pending` (default) or `all`. |
+| GET | `/api/interactions/:id` | One row, or 404. |
+| POST | `/api/interactions/:id/answer` | Answer a question or a render. Body `{answer, summary?}`. Returns the row. |
+| POST | `/api/interactions/:id/decline` | Decline. No body is necessary. Returns the row. |
+| POST | `/api/interactions/:id/secret` | Body `{value}`. Secret rows only. The response `answer` is `{name}`; it never contains the value. |
+
+- Payloads: a question is `{questions: [{question, header, options: [{label, description}], multiple?}]}` with 1 to 4 questions. A
+  render is `{title, html | ui, await}`, where `ui` is an openui-lang program and `await` is `now`, `later` or `none`. A secret is
+  `{label, reason, env, placeholder?, save_as?}`; it has no value field.
+- A question answer is `{answers: [string | [labels]], note?}`, with one entry for each question. A string is free text. An array
+  holds the chosen option labels: one label unless `multiple` is true, and each label must be an option of that question.
+- A render answer can be any JSON. The web UI sends `{button, value?, values}` from an openui-lang page, and the data that a page gives
+  to `window.entropy.submit(data, summary)` from an HTML page.
+- Errors: 400 for invalid data or the wrong endpoint for the kind, 404 for an unknown ID, 409 when the row is no longer pending.
+- Card runs: an automatic run that asks the operator returns the status `waiting_for_operator`, and the card becomes blocked with a
+  "waiting for the operator" reason. An answer or a decline makes the card eligible again. It does not start the card. The next run
+  receives `Operator answers:` in its goal.
+
+## Browser screenshots
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/screenshots/:id` | The PNG of a `browser` tool screenshot. The ID has the form `shot-<uuid>`. Same sign-in and role check as other reads (viewer). |
+
+The `browser` tool output is JSON text. `open` gives `{title}`, `read` gives `{title, text, offset, next_offset}` and `screenshot`
+gives `{id, path, title}`. The path is local to the controller host; use the ID with this route.
 
 ## Memory and dreaming
 

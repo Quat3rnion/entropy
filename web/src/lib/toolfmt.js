@@ -2,6 +2,7 @@
 // A recorded tool entry is JSON {name, arguments, output}; older controllers stored the bare output text. A row shows a one-line summary built from
 // the arguments, a formatted view of the output when expanded, and the exact data only when the operator asks for it (Raw). Pure: no DOM.
 import {splitPatch, diffKind} from './git.js';
+import {parseEntry as parseInteraction} from './interactions.js';
 
 const str = v => (typeof v === 'string' ? v : v === null || v === undefined ? '' : JSON.stringify(v));
 const oneLine = (s, max = 120) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > max ? t.slice(0, max - 1) + '\u2026' : t; };
@@ -85,6 +86,24 @@ export function toolSummary(name, args, opts = {}) {
     case 'provider_web_search': return S('Search the web:', s('query'), 'grounded by a provider', {mono: false});
     case 'web_fetch': case 'fetch': return S('Fetch', s('url'));
     case 'ask_operator': return S('Ask the operator:', s('prompt'), '', {mono: false, max: 100});
+    // M7.31: operator interactions and the controller's browser.
+    case 'question': {
+      const qs = Array.isArray(a.questions) ? a.questions : [];
+      return S('Ask the operator:', String(qs[0]?.question ?? qs[0]?.header ?? ''), qs.length > 1 ? `${plural(qs.length, 'question')}` : '', {mono: false, max: 100});
+    }
+    case 'render': return S(a.await === 'none' ? 'Show a page:' : 'Show a page and ask:', s('title'), a.ui ? 'openui-lang' : a.html ? 'HTML' : '', {mono: false});
+    case 'secret_request': return S('Ask for a secret:', s('label'), a.env ? `as ${s('env')}` : '', {mono: false});
+    case 'notify': return S('Notify the operator:', s('title'), a.level && a.level !== 'info' ? s('level') : '', {mono: false});
+    case 'browser': {
+      const act = s('action');
+      if (act === 'open') return S('Open in the browser', s('url'));
+      if (act === 'screenshot') return S('Take a screenshot of the page');
+      if (act === 'read') return S('Read the page', '', a.offset ? `from character ${s('offset')}` : '');
+      if (act === 'click') return S('Click', s('selector'));
+      if (act === 'type') return S('Type into', s('selector'));
+      if (act === 'close') return S('Close the browser');
+      return S('Browser', act);
+    }
     case 'board_inspect': {
       const id = s('card_id').trim();
       if (!id) return S('List cards');
@@ -188,10 +207,26 @@ export function formatOutput(name, args, output, {status = ''} = {}) {
       if (one) return {kind: 'kv', pairs: [['Card', one.id], ['Status', one.status], ['Priority', one.priority]]};
       return textView(out);
     }
+    case 'browser': { const v = browserView(out); if (v) return v; break; }
   }
   const pj = prettyJson(out);
   if (pj !== null) return {kind: 'code', lang: 'json', lines: pj.split('\n').map((t, i) => ({n: i + 1, t})), notes: [], numbered: false};
   return textView(out);
+}
+
+/** A browser screenshot ID the controller makes: shot-<uuid>. Only such an ID goes into the image address. */
+export const shotId = v => (typeof v === 'string' && /^shot-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v) ? v : '');
+/**
+ * The browser tool's JSON output (M58): open {title}; read {title, text, offset, next_offset}; screenshot {id, path, title}. Returns
+ * {kind: 'browser', title, text, offset, next, shot} or null when the output is not that JSON (an error stays text).
+ */
+export function browserView(output) {
+  let j; try { j = JSON.parse(String(output ?? '').trim()); } catch { return null; }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) return null;
+  const title = typeof j.title === 'string' ? j.title : '';
+  const shot = shotId(j.id);
+  return {kind: 'browser', title, text: typeof j.text === 'string' ? j.text : null, offset: Number.isFinite(j.offset) ? j.offset : null,
+    next: Number.isFinite(j.next_offset) ? j.next_offset : null, shot: shot ? {id: shot, src: `/api/screenshots/${encodeURIComponent(shot)}`} : null, notes: []};
 }
 
 // "[0-3 of 120 lines] continue with offset 3" -> "Lines 1-3 of 120; the file continues (offset 3)."
@@ -288,7 +323,9 @@ export function chatHistory(entries) {
       out.push({role, at: e?.at, text, tools: pending, echo}); pending = []; lastUser = null; continue;
     }
     if (pending.length) { out.push({role: 'tool', at: pendingAt, text: '', tools: pending, echo: false}); pending = []; }
-    out.push({role, at: e?.at, text, tools: [], echo: false}); lastUser = role === 'user' ? text : null;
+    // M7.31: an interaction entry is JSON {id, kind, title}; the page reads the row by id for its payload and outcome.
+    const ref = role === 'interaction' ? parseInteraction(text) : null;
+    out.push({role, at: e?.at, text, tools: [], echo: false, ...(ref ? {ref} : {})}); lastUser = role === 'user' ? text : null;
   }
   if (pending.length) out.push({role: 'tool', at: pendingAt, text: '', tools: pending, echo: false});
   return out;
@@ -296,5 +333,7 @@ export function chatHistory(entries) {
 
 /** Group transcript entries into rendered items: messages, and tool calls parsed with parseToolEntry. */
 export function transcriptItems(entries) {
-  return (Array.isArray(entries) ? entries : []).map((e, i) => (e?.role === 'tool' ? {i, at: e.at, role: 'tool', call: parseToolEntry(e.text)} : {i, at: e?.at, role: String(e?.role ?? ''), text: String(e?.text ?? '')}));
+  return (Array.isArray(entries) ? entries : []).map((e, i) => (e?.role === 'tool' ? {i, at: e.at, role: 'tool', call: parseToolEntry(e.text)}
+    : e?.role === 'interaction' && parseInteraction(e.text) ? {i, at: e.at, role: 'interaction', text: String(e.text ?? ''), ref: parseInteraction(e.text)}
+    : {i, at: e?.at, role: String(e?.role ?? ''), text: String(e?.text ?? '')}));
 }

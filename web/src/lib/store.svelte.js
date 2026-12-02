@@ -29,6 +29,7 @@ export const ui = $state({
   cardList: null, cardsError: '', forgeLinks: null, forgeLinksError: '', agents: null, agentsGlobal: null, agentsError: '',
   health: null, usage: null, usageError: '', runs: null, now: Date.now(),
   stalled: null, stalledError: '', stalledAbsent: false, cardCtx: null, cardCtxError: '', transcriptRev: 0,
+  interactions: null, interactionsError: '', interactionsAbsent: false, interactionsRev: 0, chatOpenSession: '',
   receipts: [], lastTick: null, readiness: null, readinessError: '', readyDismissed: readDismissed(), createOpen: false,
   busy: false, notice: '', failure: '',
   auth: initialAuth()
@@ -91,7 +92,35 @@ export async function refreshBoard() {
   const next = await readAll({board: `/board?project=${enc(project)}`, settings: `/projects/${enc(project)}/settings`});
   if (token !== boardToken || project !== ui.project) return;
   ui.board = next.board; ui.settings = next.settings; ui.boardErrors = next.errors; ui.loadedAt = Date.now();
-  refreshMeta(project); refreshCardList(); refreshSections(); refreshForgeLinks(); refreshStalled(); refreshCardContext();
+  refreshMeta(project); refreshCardList(); refreshSections(); refreshForgeLinks(); refreshStalled(); refreshCardContext(); refreshInteractions();
+}
+
+// Pending operator interactions of the project (M7.31): the inbox. Read with every board load (the 5s cadence), and after an answer. An older
+// controller answers 404; the inbox then says it cannot tell, and shows no count.
+let interactionsToken = 0;
+export async function refreshInteractions() {
+  const project = ui.project, my = ++interactionsToken;
+  if (!project) { ui.interactions = null; ui.interactionsError = ''; ui.interactionsAbsent = false; return; }
+  try {
+    const rows = await api(`/interactions?project=${enc(project)}&state=pending`);
+    if (my !== interactionsToken || project !== ui.project) return;
+    ui.interactions = Array.isArray(rows) ? rows : []; ui.interactionsError = ''; ui.interactionsAbsent = false;
+  } catch (e) {
+    if (my !== interactionsToken || project !== ui.project) return;
+    ui.interactionsAbsent = e.status === 404; ui.interactionsError = ui.interactionsAbsent ? '' : e.message; if (ui.interactionsAbsent) ui.interactions = null;
+  }
+}
+// After the operator answered or declined: the inbox, and the card the interaction belongs to (it is eligible again).
+export function interactionResolved(row) {
+  ui.interactionsRev++;
+  refreshInteractions();
+  if (row?.card_id) { refreshBoard(); if (ui.selected === row.card_id) refreshDetail(); ui.transcriptRev = (ui.transcriptRev ?? 0) + 1; }
+}
+// Open the place an interaction belongs to: its card in the inspector, or its chat session.
+export function openInteraction(r) {
+  if (r?.card?.id) { ui.view = 'board'; selectCard(r.card.id, 'overview'); }
+  else { ui.chatOpenSession = r?.session?.id ?? ''; ui.view = 'chat'; }
+  ui.rail = false;
 }
 
 // Stalled running cards (M7.25): the controller decides what is stalled (no heartbeat for 10 minutes by default). An older controller
@@ -200,7 +229,7 @@ export function openProject(id, name = '') {
   const changed = id !== ui.project;
   ui.project = id; ui.recents = prefs.remember(ui.recents, id, name);
   if (changed) {
-    boardToken++; ui.board = null; ui.settings = null; ui.meta = {}; ui.boardErrors = []; ui.cardList = null; ui.cardsError = ''; ui.forgeLinks = null; ui.forgeLinksError = ''; ui.sections = null; ui.sectionsError = ''; ui.stalled = null; ui.stalledError = ''; ui.stalledAbsent = false; ui.cardCtx = null; ui.cardCtxError = '';
+    boardToken++; ui.board = null; ui.settings = null; ui.meta = {}; ui.boardErrors = []; ui.cardList = null; ui.cardsError = ''; ui.forgeLinks = null; ui.forgeLinksError = ''; ui.sections = null; ui.sectionsError = ''; ui.stalled = null; ui.stalledError = ''; ui.stalledAbsent = false; ui.cardCtx = null; ui.cardCtxError = ''; ui.interactions = null; ui.interactionsError = ''; ui.interactionsAbsent = false;
     selectCard(''); ui.sessions = null; ui.session = '';
     refreshSessions();
     ui.notice = ui.failure = '';

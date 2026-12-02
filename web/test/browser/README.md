@@ -177,3 +177,17 @@ non-owner. The live test reads the real `GET /api/auth/state` and checks the gat
 with **no user**: it creates the first owner, which closes `POST /api/auth/setup` for good, so never run it against a controller you keep.
 It turns sign-in on, adds a viewer, signs in as the viewer in a second context, gets a real 403, signs out, has the last-owner removal
 refused (409), removes the viewer and turns sign-in off again. Other suites assume sign-in is off.
+
+## Operator interactions and openui-lang (M7.31)
+
+`suites/m731.cjs` covers the interaction tooling. Answer text with ```` ```openui-lang ```` blocks is fed through `window.__sse` (as in
+m726): every component draws, a parse error shows its source, Tabs and the radio work by keyboard, a Button sends one chat message with the
+block's values, and Buttons in several Cards are collected (Send choices sends early). The interactions API is a stateful mock
+(`page.route` on `/api/interactions*`), so answers, declines and secrets never reach the controller: a question answers by keyboard and
+another declines; a render `ui` page answers with its button; an `html` page runs with `sandbox="allow-scripts"` only and the CSP first,
+cannot read `parent.document` or storage, sizes itself and submits through `window.entropy.submit`; a secret is saved and its value is in no
+field or DOM text afterwards; Zen keeps the cards visible; a recorded `interaction` entry is read by ID. The board test mocks a blocked card:
+the inspector shows its pending question and "eligible again" after the answer, the header Inbox counts and links (Escape returns focus),
+and the card transcript shows the entry. The browser tool row shows a mocked `/api/screenshots/:id` image. The live test only reads
+`GET /api/interactions` and compares the Inbox count (the empty state when nothing waits). `GET /api/interactions` answers 404 on older
+controllers; the harness ignores that console line.

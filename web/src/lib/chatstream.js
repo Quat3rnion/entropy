@@ -67,6 +67,13 @@ export function applyEvent(turn, name, data, now = 0) {
   } else if (name === 'context') {
     // M7.27: one per model request; the latest is current. The meter reads it; nothing is added to the parts.
     if (data && typeof data === 'object') turn.context = {...(turn.context ?? {}), ...data, live: true};
+  } else if (name === 'interaction') {
+    // M7.31: an operator interaction (question, render, secret). It stays visible in Zen, like an approval.
+    closeThinking(turn, now); const d = data ?? {};
+    if (d.id && !parts.some(p => p.kind === 'interaction' && p.id === str(d.id))) parts.push({kind: 'interaction', id: str(d.id), ikind: str(d.kind), payload: d.payload && typeof d.payload === 'object' ? d.payload : {}, state: 'pending'});
+  } else if (name === 'interaction_resolved') {
+    const d = data ?? {}, p = parts.find(x => x.kind === 'interaction' && x.id === str(d.id));
+    if (p && typeof d.state === 'string') { p.state = d.state; p.rev = (p.rev ?? 0) + 1; }
   } else if (name === 'done') {
     finishTurn(turn, data, now);
   } else if (name === 'error') {

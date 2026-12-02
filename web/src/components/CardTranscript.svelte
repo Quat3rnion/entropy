@@ -2,7 +2,8 @@
   // Card run transcript (M7.28): GET /api/cards/:id/transcript -> {session, entries, runs} or null when the card never ran with a recorded session.
   // ?session=ID picks an older run; runs come newest first. Model turns are Markdown, tool calls are ToolCallRows with raw data behind Raw.
   import Combo from './Combo.svelte';
-  import Markdown from './Markdown.svelte';
+  import AnswerText from './AnswerText.svelte';
+  import InteractionCard from './InteractionCard.svelte';
   import ToolCallRow from './ToolCallRow.svelte';
   import InfoNote from './InfoNote.svelte';
   import ZenToggle from './ZenToggle.svelte';
@@ -54,7 +55,7 @@
 {#snippet msg(it, zen)}
   <div class="ctr-msg" data-role={it.role}>
     <div class="between"><b class="xs" title={zen && it.at ? clock(it.at) : undefined}>{it.role}</b>{#if it.at}{#if zen}<time class="sr" datetime={it.at}>{clock(it.at)}</time>{:else}<time class="faint xs" datetime={it.at} title={clock(it.at)}>{relTime(it.at, ui.now)}</time>{/if}{/if}</div>
-    {#if it.role === 'user' || it.role === 'system'}<p class="pre-wrap small">{redactText(it.text)}</p>{:else}<Markdown text={it.text} label="{it.role} message" compact />{/if}
+    {#if it.role === 'user' || it.role === 'system'}<p class="pre-wrap small">{redactText(it.text)}</p>{:else if it.ref}<InteractionCard id={it.ref.id} where="card" />{:else}<AnswerText text={it.text} label="{it.role} message" compact />{/if}
   </div>
 {/snippet}
 

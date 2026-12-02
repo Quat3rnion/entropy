@@ -3,6 +3,7 @@
   import {connection, shortId} from '../lib/format.js';
   import {viewLabel} from '../lib/nav.js';
   import UserMenu from './UserMenu.svelte';
+  import Inbox from './Inbox.svelte';
   const pname = $derived(ui.project ? projectLabel(ui.project) : '');
   const conn = $derived(connection(ui.health, ui.now));
 </script>
@@ -25,5 +26,6 @@
     <button aria-pressed={ui.theme === 'dark'} onclick={() => (ui.theme = 'dark')}>Dark</button>
     <button aria-pressed={ui.theme === 'light'} onclick={() => (ui.theme = 'light')}>Light</button>
   </div>
+  <Inbox />
   <UserMenu />
 </header>

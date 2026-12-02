@@ -17,6 +17,7 @@
   import CardSchedule from './CardSchedule.svelte';
   import CardAutoRun from './CardAutoRun.svelte';
   import CardTranscript from './CardTranscript.svelte';
+  import CardInteractions from './CardInteractions.svelte';
   import InfoNote from './InfoNote.svelte';
   import ContextMeter from './ContextMeter.svelte';
   import {shortId, relTime, clock, redactText, runPresence, stallOf} from '../lib/format.js';
@@ -84,6 +85,7 @@
           <div class="cluster"><ConfirmButton small danger={false} label="Release to ready" confirmLabel="Confirm release" disabled={ui.busy} onconfirm={() => releaseCard(card.id, card.title)} /></div></div>
         {:else if ui.stalled === null && presence.state === 'orphan'}<p class="note warn" role="status" data-orphan-card><b>No worker reports on this card.</b> The controller reserved {#if presence.attempt}attempt <code>{shortId(presence.attempt.id)}</code> {relTime(presence.attempt.reserved_at, ui.now)}{:else}an attempt{/if}, but no open run exists, so nothing works on it. It still takes a capacity slot. {ui.stalledAbsent ? 'This controller has no stalled-card endpoint, so it cannot release the card; pause or cancel it to free the slot.' : 'The stalled-card list could not be read.'}</p>
         {:else if presence.state === 'unknown'}<p class="hint xs" data-orphan-card="unknown">The run list is not loaded, so it is unknown whether a worker reports on this card.</p>{/if}
+        <CardInteractions {card} />
         {#if !NO_AUTORUN.has(card.status)}<CardAutoRun {card} />{/if}
       {:else}<h2 id="insp-title">{d ? 'Card unavailable' : 'Loading card...'}</h2>{/if}
       {#if d?.errors?.length}<p class="note bad" role="alert">{d.errors.join(' | ')}</p>{/if}

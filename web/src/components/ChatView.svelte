@@ -14,6 +14,8 @@
   import ContextMeter from './ContextMeter.svelte';
   import InfoNote from './InfoNote.svelte';
   import ToolCallRow from './ToolCallRow.svelte';
+  import AnswerText from './AnswerText.svelte';
+  import InteractionCard from './InteractionCard.svelte';
   import ZenToggle from './ZenToggle.svelte';
   import ZenWork from './ZenWork.svelte';
   import {zenParts, workStats, callStats} from '../lib/zen.js';
@@ -98,6 +100,8 @@
   async function reloadRoutes() { try { routes = await api('/model-routes'); routesErr = ''; } catch (e) { routesErr = e.message; } }
   onMount(loadSessions);
   $effect(() => { ui.project; sid = ''; commands = null; cmdErr = ''; loadSessions(); loadCatalogs(); loadModels(); });
+  // M7.31: the inbox opens a chat session here.
+  $effect(() => { const s = ui.chatOpenSession; if (s) untrack(() => { sid = s; ui.chatOpenSession = ''; }); });
   $effect(() => { sid; loadHistory(); });
   $effect(() => { sid; usage = null; loadUsage(); });
 
@@ -158,6 +162,13 @@
     }
   }
   function stop() { abortCtl?.abort(); }
+  // M7.31: a Button in an openui-lang block of an answer sends its message as the operator's next chat message.
+  async function blockAction(r) {
+    if (sending || streaming) throw new Error('The orchestrator is still answering. Press the button again when the answer is complete.');
+    const ok = await send(r.text);
+    if (!ok) throw new Error('The controller refused the message; the reason is in the conversation.');
+    return true;
+  }
   // Approve or deny an Ask-gated tool call from its card. The outcome stays on the card; the controller's error text is shown there unchanged.
   async function decide(p, verb) {
     const rid = p.requestId; if (!rid || decisions[rid]?.state === 'sending' || decisions[rid]?.state === 'approved' || decisions[rid]?.state === 'denied') return;
@@ -202,9 +213,11 @@
       <div class="think-b" id="think-{uid}-{t.id}-{i}" hidden={!open}><p class="pre-wrap">{redactText(p.text)}</p></div>
     </div>
   {:else if p.kind === 'text'}
-    <div class="m-text" data-answer><Markdown text={p.text} label="assistant message" copy /></div>
+    <div class="m-text" data-answer><AnswerText text={p.text} label="assistant message" copy onaction={blockAction} disabled={t.streaming} /></div>
   {:else if p.kind === 'tool'}
     <ToolCallRow call={{name: p.name, args: p.args, output: p.output, truncated: p.truncated}} phase={p.state} truncLimit="4000" {cardTitle} />
+  {:else if p.kind === 'interaction'}
+    <InteractionCard id={p.id} seed={{kind: p.ikind, payload: p.payload, state: p.state, rev: p.rev}} />
   {:else if p.kind === 'approval'}
     {@const d = decisions[p.requestId]}{@const rk = 'appr:' + t.id + ':' + i}{@const cmd = typeof p.args?.command === 'string' ? p.args.command : ''}
     <div class="appr" data-chat-approval={p.requestId} data-state={d?.state ?? (p.orphan ? 'orphan' : 'pending')}>
@@ -263,7 +276,7 @@
         <li class="turn hist">
           <div class="msg" data-role={m.role} data-source="transcript">
             <div class="m-head"><span class="m-role" title={ui.zen && m.at ? clock(m.at) : undefined}>{m.role}</span>{#if m.at}{#if ui.zen}<time class="sr" datetime={m.at}>{clock(m.at)}</time>{:else}<time class="faint xs" datetime={m.at} title={clock(m.at)}>{relTime(m.at, ui.now)}</time>{/if}{/if}{#if m.echo}<span class="badge plain" data-echo title="The controller repeated the message: no model reply was generated">echo</span>{/if}</div>
-            <div class="m-body">{#if ui.zen && m.tools.length}<ZenWork stats={callStats(m.tools)}>{#each m.tools as c, k (k)}<ToolCallRow call={c} {cardTitle} />{/each}</ZenWork>{:else}{#each m.tools as c, k (k)}<ToolCallRow call={c} {cardTitle} />{/each}{/if}{#if m.role === 'user'}<p class="pre-wrap">{redactText(m.text)}</p>{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>
+            <div class="m-body">{#if ui.zen && m.tools.length}<ZenWork stats={callStats(m.tools)}>{#each m.tools as c, k (k)}<ToolCallRow call={c} {cardTitle} />{/each}</ZenWork>{:else}{#each m.tools as c, k (k)}<ToolCallRow call={c} {cardTitle} />{/each}{/if}{#if m.role === 'user'}<p class="pre-wrap">{redactText(m.text)}</p>{:else if m.ref}<InteractionCard id={m.ref.id} />{:else if m.role === 'assistant'}<AnswerText text={m.text} label="assistant message" onaction={blockAction} />{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>
           </div>
         </li>
       {/each}
@@ -315,7 +328,7 @@
                   {:else}
                     {#each t.parts ?? [] as p, i (i)}{@render part(t, p, i)}{/each}
                   {/if}
-                  {#if t.streaming && !lastIsText(t) && !(ui.zen && t.parts?.length) && !t.parts?.some(p => (p.kind === 'thinking' && p.endedAt === null) || (p.kind === 'tool' && p.state === 'pending'))}<p class="hint xs wait" role="status" data-waiting><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span> Waiting for the model...</p>{/if}
+                  {#if t.streaming && !lastIsText(t) && !(ui.zen && t.parts?.length) && !t.parts?.some(p => (p.kind === 'thinking' && p.endedAt === null) || (p.kind === 'tool' && p.state === 'pending') || (p.kind === 'interaction' && p.state === 'pending'))}<p class="hint xs wait" role="status" data-waiting><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span> Waiting for the model...</p>{/if}
                   {#if t.streaming && lastIsText(t)}<span class="caret" aria-hidden="true" data-caret></span>{/if}
                   {#if t.modelError}
                     {#if isBusy(t.text) || isBusy(t.modelError)}<p class="note warn" role="alert" data-chat-model-error data-chat-busy><b>Model busy.</b> {redactText(t.modelError)}</p>

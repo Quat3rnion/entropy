@@ -48,6 +48,8 @@ The card inspector has a Workflow tab (actions valid for the card's status: spec
 
 Ids are never typed. Projects, cards, sessions, runs, agents, recipients, plans, notes and artifact owners are chosen from searchable selects (`Combo.svelte`) filled from the controller list endpoints. With no data, the select is disabled and says why. Effect keys cannot be looked up because the controller has no list of them.
 
+Operator interactions (M7.31). Agents ask the operator with the `question`, `render` and `secret_request` tools (`GET/POST /api/interactions*`). `InteractionCard.svelte` draws one request the same way in the chat stream (`event: interaction`), recorded chats and card transcripts (role `interaction`, read by ID), the inspector of a blocked card (`CardInteractions.svelte`) and the header **Inbox** (pending requests of the project, read with each board load). A question is a form with Recommended options marked and an "Other answer" in your own words; a render is an openui-lang block or agent HTML in `HtmlFrame.svelte` (`sandbox="allow-scripts"` only, a strict CSP, a checked `postMessage` bridge `window.entropy.submit`); a secret is a password field that is cleared before Save is sent. Answering needs the operator role. Answer text with ```` ```openui-lang ```` fences renders in place (`OpenUI.svelte`, `lib/openui.js`); a Button sends its label, value and the block's values as the next chat message. The browser tool row shows its screenshot from `GET /api/screenshots/:id`. Evidence: `docs/evidence/M7.31-interactions.md`.
+
 ## Rules the UI keeps
 
 - A card with no recorded check shows `not_run`. A failed read shows "unavailable". Neither is shown as passed.

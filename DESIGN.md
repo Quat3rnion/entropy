@@ -241,6 +241,10 @@ overrides in `:root[data-theme='light']`. The store sets
 - Status: `--ok`, `--warn`, `--bad`, `--info`, `--review`, with the tints
   `--ok-bg`/`--ok-line`, `--warn-bg`/`--warn-line`, `--crit-bg`/`--crit-line`
   and `--info-bg`/`--info-line`
+- Charts (M7.31): `--chart-1` .. `--chart-6`, one per series in this order.
+  They map to the palette (accent, info, ok, warn, review, bad), so a chart
+  follows the theme. A chart is inline SVG with a `title`, a `desc` and a
+  "Data table" disclosure; colour is never the only way to read a value.
 
 No colour literals in components. **No shadows.** The older rules have a few
 `box-shadow` values: inset accent bars on selected rows, and the running
@@ -418,6 +422,13 @@ button (`aria-pressed`), with Copy. Editors of configuration JSON are not raw da
 answers only: each run of consecutive thinking blocks and tool calls is one `ZenWork` line (`lib/zen.js` groups and counts them), collapsed by
 default, that expands to the same rows. Approvals, errors, Model busy and Stop stay visible; a tool error tints the line. Message headers drop
 the time and model chip (they move to the role's `title` and a screen-reader `time`). Zen off renders exactly as without it.
+
+**Interactions and openui-lang (M7.31).** An agent request to the operator (question, rendered page, secret) is an
+`InteractionCard.svelte` (`.ia`, warn left border while pending), the same in the chat stream, recorded chats, card transcripts, the
+inspector and the Inbox dialog. Like approvals, it stays visible in Zen. A ```` ```openui-lang ```` fence in an answer is drawn in place by
+`OpenUI.svelte` (`lib/openui.js` parses it); a block that does not parse shows its source and the error. Agent HTML runs only in
+`HtmlFrame.svelte`: `sandbox="allow-scripts"` and nothing else, a CSP meta first in `srcdoc`, the theme tokens as CSS variables, and a
+`postMessage` bridge checked against the frame's window and a per-frame channel. A secret value lives only in its password field until Save.
 
 **Form rows.**
 - A field: `<label class="field"><span>Name</span><input ...></label>`. A
