@@ -392,6 +392,14 @@ pub struct RunOptions<'a> {
     pub first_task: Option<ToolCall>,
     #[doc(hidden)]
     pub initial_user_recorded: bool,
+    #[doc(hidden)]
+    pub delegated_tools: Option<&'a [String]>,
+    #[doc(hidden)]
+    pub permission_ceilings: &'a [crate::tool_permissions::PermissionSet],
+    #[doc(hidden)]
+    pub card_budget: Option<(&'a crate::budget::BudgetLedger, &'a str)>,
+    #[doc(hidden)]
+    pub deadline: Option<std::time::Instant>,
 }
 
 impl Default for RunOptions<'_> {
@@ -430,6 +438,10 @@ impl Default for RunOptions<'_> {
             task_attachments: &[],
             first_task: None,
             initial_user_recorded: false,
+            delegated_tools: None,
+            permission_ceilings: &[],
+            card_budget: None,
+            deadline: None,
         }
     }
 }
@@ -742,8 +754,9 @@ impl AgentLoop {
                     .map(|id| (scope.controller.sessions.as_ref(), id))
             })
         });
-        let cancellation =
-            session_scope.map(|(registry, id)| crate::subagents::Cancellation::new(registry, id));
+        let cancellation = session_scope.map(|(registry, id)| {
+            crate::subagents::Cancellation::new(registry, id).with_deadline(options.deadline)
+        });
         let interrupt = || cancellation.as_ref().and_then(|token| token.reason());
         let tool_run = options
             .interactions
@@ -751,6 +764,8 @@ impl AgentLoop {
                 interaction,
                 plan_read_only: options.plan_read_only,
                 agent: &agent_name,
+                tool_allow: options.agent.map_or(&[], |agent| &agent.tool_allow),
+                subagent: options.subagent.is_some(),
                 forge_window: options
                     .approval_wait
                     .unwrap_or(std::time::Duration::from_secs(45)),
@@ -792,6 +807,7 @@ impl AgentLoop {
             agent: &agent_name,
             ctx,
             plan_read_only: options.plan_read_only,
+            ceilings: options.permission_ceilings,
         });
         let controller_session = options.interactions.and_then(|scope| {
             options
@@ -821,8 +837,11 @@ impl AgentLoop {
             .map_or(&[][..], |child| &child.ancestors);
         let allows = |name: &String| {
             options
-                .agent
-                .is_none_or(|agent| agent.tool_allow.is_empty() || agent.tool_allow.contains(name))
+                .delegated_tools
+                .is_none_or(|tools| tools.contains(name))
+                && options.agent.is_none_or(|agent| {
+                    agent.tool_allow.is_empty() || agent.tool_allow.contains(name)
+                })
                 && options.subagent.as_ref().is_none_or(|child| {
                     child
                         .allowlists
@@ -975,6 +994,14 @@ impl AgentLoop {
                 let mut started = false;
                 let mut checkpoint = options.checkpoint;
                 loop {
+                    if options
+                        .deadline
+                        .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                    {
+                        return Err(AgentError::Tool(
+                            "Card budget: duration limit reached".into(),
+                        ));
+                    }
                     if cancelled() {
                         return Ok(steps);
                     }
@@ -1186,6 +1213,9 @@ impl AgentLoop {
                     let response = if let Some(call) = first_task.take() {
                         ModelResponse::ToolCalls(vec![call])
                     } else {
+                        if let Some((ledger, card)) = options.card_budget {
+                            ledger.charge_model_call(card).map_err(AgentError::Tool)?;
+                        }
                         requests += 1;
                         let result = adapter.infer(&messages).inspect_err(|_| {
                             inference_errors += 1;

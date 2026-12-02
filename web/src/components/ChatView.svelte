@@ -356,6 +356,8 @@
     <GuidanceLine {p} />
   {:else if p.kind === 'message'}
     <MessageRow msg={p} readBy={chatReads?.get(p.id)} />
+  {:else if p.kind === 'child_card'}
+    <ChildCardBlock child={p} />
   {:else if p.kind === 'tool' && isMessagingLine(p)}
     <MessageCall call={{name: p.name, args: p.args, output: p.output, messages: p.messages}} phase={p.state} reads={chatReads} />
   {:else if p.kind === 'tool'}

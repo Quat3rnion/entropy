@@ -3,7 +3,7 @@
 // fetch), so node tests cover them. The done event carries the same answer as POST /api/chat and is authoritative for the final text.
 import {makeTurn} from './orchestrator.js';
 import {usageOf} from './subagents.js';
-import {messageOf, liveCallFor, resultIds} from './messages.js';
+import {messageOf, liveCallFor, resultIds, parseChildCard} from './messages.js';
 import {deliveredRole} from './steering.js';
 
 const allMessages = parts => (parts ?? []).flatMap(p => (p.kind === 'message' ? [p] : p.kind === 'tool' && p.messages ? p.messages : []));
@@ -98,6 +98,11 @@ export function applyEvent(turn, name, data, now = 0) {
     if (m && !allMessages(parts).some(x => x.id === m.id)) {
       const call = liveCallFor(parts, m);
       if (call) call.messages = [...(call.messages ?? []), m]; else { closeThinking(turn, now); parts.push(m); }
+    }
+  } else if (name === 'child_card') {
+    const child = parseChildCard(JSON.stringify(data));
+    if (child && !parts.some(p => p.kind === 'child_card' && p.cardId === child.cardId)) {
+      closeThinking(turn, now); parts.push(child);
     }
   } else if (name === 'done') {
     finishTurn(turn, data, now);

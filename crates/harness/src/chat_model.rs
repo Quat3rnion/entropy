@@ -110,6 +110,7 @@ pub enum ChatEvent {
     },
     /// An agent sent or read a message through the messaging tool.
     Message(Value),
+    ChildCard(Value),
     /// An Ask-gated call is waiting for the operator's decision. Approve or
     /// deny it with POST /api/permissions/approvals/:request_id/(approve|deny).
     AwaitingApproval {
@@ -211,6 +212,7 @@ impl ChatEvent {
                 }),
             ),
             Self::Message(data) => ("message", data),
+            Self::ChildCard(data) => ("child_card", data),
             Self::AwaitingApproval {
                 id,
                 name,

@@ -998,6 +998,7 @@ pub struct ProviderAdapter {
     record: Arc<Mutex<AdapterRecord>>,
     context_sink: Option<ContextSink>,
     cancellation: Option<crate::subagents::Cancellation>,
+    transport_retries: bool,
     partial: Mutex<String>,
 }
 
@@ -1080,6 +1081,7 @@ impl ProviderAdapter {
             })),
             context_sink: None,
             cancellation: None,
+            transport_retries: true,
             partial: Mutex::new(String::new()),
             observer: None,
         }
@@ -1112,6 +1114,13 @@ impl ProviderAdapter {
 
     pub(crate) fn with_observer(mut self, observer: Arc<dyn Fn(ChatEvent) + Send + Sync>) -> Self {
         self.observer = Some(observer);
+        self
+    }
+
+    pub(crate) fn without_transport_retries(mut self) -> Self {
+        // One actual request per budgeted model call. Retrying a child
+        // requires a new, budget-checked card attempt.
+        self.transport_retries = false;
         self
     }
 
@@ -1302,7 +1311,9 @@ impl ModelAdapter for ProviderAdapter {
                         record.errors += 1;
                         record.sample.latency_ms += latency;
                     }
-                    if let ChatModelError::Transient { retry_after, .. } = &error {
+                    if let (true, ChatModelError::Transient { retry_after, .. }) =
+                        (self.transport_retries, &error)
+                    {
                         let requested = retry_after.unwrap_or_default();
                         if retries < 2 && requested <= Duration::from_secs(30) {
                             let backoff = Duration::from_millis(100 * (1 << retries));

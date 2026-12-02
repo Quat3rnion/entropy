@@ -250,6 +250,8 @@ struct RunEvidence {
     error: Option<String>,
     files_changed: String,
     failed_checks: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    assembled_deliverables: String,
 }
 
 pub(crate) fn consecutive_failures(board: &crate::board::Board, card: &str) -> Result<u32, String> {
@@ -483,6 +485,25 @@ fn run_card_inner(
             instructions: Vec::new(),
         });
     }
+    let assignment = controller
+        .board
+        .child_assignment(card_id)
+        .map_err(|e| e.to_string())?;
+    let assigned_agent = assignment
+        .as_ref()
+        .map(|child| {
+            controller
+                .agents
+                .resolve(&child.spec.owner, &card.project_id)?
+                .ok_or_else(|| {
+                    format!(
+                        "The child owner profile no longer exists: {}",
+                        child.spec.owner
+                    )
+                })
+        })
+        .transpose()?;
+    let agent = assigned_agent.as_ref().or(run.agent.as_ref());
     if card.status == CardStatus::Blocked {
         if let Some((kind, reason)) = controller
             .board
@@ -563,6 +584,19 @@ fn run_card_inner(
         },
         |plan| plan.state != PlanState::Approved,
     );
+    let assembling = !planning
+        && controller
+            .board
+            .has_assignments(card_id)
+            .map_err(|e| e.to_string())?;
+    if assembling
+        && !controller
+            .board
+            .activate_assembly(card_id)
+            .map_err(|e| e.to_string())?
+    {
+        return waiting_for_children(&controller.board, card_id, Vec::new());
+    }
     let directory = project
         .directory
         .map(PathBuf::from)
@@ -571,7 +605,14 @@ fn run_card_inner(
 
     // Worktree execution: provision the card's isolated worktree when the
     // override asks for it.
-    let directory = {
+    let child_tree = assignment
+        .as_ref()
+        .filter(|_| !planning)
+        .map(|_| crate::execution::WorktreeGuard::detached(&directory))
+        .transpose()?;
+    let directory = if let Some(tree) = &child_tree {
+        tree.root.clone()
+    } else {
         let wants_worktree = !planning && override_.as_ref().is_some_and(|o| o.worktree);
         if wants_worktree {
             let record = controller.card_worktree(card_id)?;
@@ -587,13 +628,23 @@ fn run_card_inner(
     if current.status != CardStatus::Ready {
         controller.board.ready(card_id).map_err(|e| e.to_string())?;
     }
-    let tick = controller.tick(&card.project_id)?;
-    if !tick.reserved.iter().any(|id| id == card_id) {
-        let reason = tick
-            .waiting
-            .get(card_id)
-            .cloned()
-            .unwrap_or_else(|| "not eligible after readying".to_string());
+    let wait = if assembling || assignment.is_some() {
+        (!controller.reserve_card(
+            &card.project_id,
+            card_id,
+            &format!("attempt-{}", uuid::Uuid::new_v4()),
+        )?)
+        .then(|| "capacity full or card not eligible".to_string())
+    } else {
+        let tick = controller.tick(&card.project_id)?;
+        (!tick.reserved.iter().any(|id| id == card_id)).then(|| {
+            tick.waiting
+                .get(card_id)
+                .cloned()
+                .unwrap_or_else(|| "not eligible after readying".into())
+        })
+    };
+    if let Some(reason) = wait {
         return Ok(CardRunOutcome {
             card_id: card.id.clone(),
             status: "blocked".to_string(),
@@ -610,9 +661,7 @@ fn run_card_inner(
         });
     }
 
-    let agent_name = run
-        .agent
-        .as_ref()
+    let agent_name = agent
         .map(|agent| agent.name.clone())
         .unwrap_or_else(|| "worker".to_string());
     let worker = controller
@@ -620,6 +669,9 @@ fn run_card_inner(
         .run_for_card(card_id)
         .map_err(|error| error.to_string())?
         .ok_or("reserved card has no worker run")?;
+    if assembling {
+        return assemble_children(controller, &card, &worker, directory);
+    }
     let active_plan = if planning {
         let draft = controller
             .board
@@ -633,6 +685,17 @@ fn run_card_inner(
     } else {
         card.plan.clone()
     };
+    let budget_started = std::time::Instant::now();
+    let deadline = match assignment
+        .as_ref()
+        .map(|child| crate::delegation::prepare_budget(controller, card_id, child))
+        .transpose()
+    {
+        Ok(value) => value
+            .flatten()
+            .and_then(|left| budget_started.checked_add(left)),
+        Err(err) => return before_model_failure(controller, &card, &worker, &err),
+    };
     let mut ctx = tool_context(controller, &card, directory.clone());
     ctx.owner.clone_from(&agent_name);
     ctx.services.agent = Some(agent_name.clone());
@@ -642,7 +705,7 @@ fn run_card_inner(
     settings.offline |= policy.offline;
     settings.local_only |= policy.local_only;
     // Do not replace an operator's saved policy.
-    if !controller.permissions.saved(&agent_name).unwrap_or(true) {
+    if assignment.is_none() && !controller.permissions.saved(&agent_name).unwrap_or(true) {
         let _ = controller.permissions.set(
             &agent_name,
             &crate::tool_permissions::PermissionSet::new(
@@ -662,7 +725,8 @@ fn run_card_inner(
         .link_card(&card.id, &session.id)
         .map_err(|error| error.to_string())?;
     ctx.services.attachment_scope = Some((controller.attachments.clone(), session.id.clone()));
-    let cancellation = crate::subagents::Cancellation::new(&controller.sessions, &session.id);
+    let cancellation = crate::subagents::Cancellation::new(&controller.sessions, &session.id)
+        .with_deadline(deadline);
     let observer = |event: ChatEvent| {
         if let Some(stream) = stream {
             stream.event(event);
@@ -698,10 +762,7 @@ fn run_card_inner(
                         );
                     }
                 };
-                let allow = run
-                    .agent
-                    .as_ref()
-                    .map_or(&[][..], |agent| std::slice::from_ref(&agent.tool_allow));
+                let allow = agent.map_or(&[][..], |agent| std::slice::from_ref(&agent.tool_allow));
                 let mut schemas = match crate::subagents::schemas(
                     controller,
                     &card.project_id,
@@ -737,6 +798,13 @@ fn run_card_inner(
                         }
                     }
                 }
+                if let Some(child) = &assignment {
+                    schemas.retain(|schema| {
+                        schema["name"]
+                            .as_str()
+                            .is_some_and(|name| child.tools.iter().any(|tool| tool == name))
+                    });
+                }
                 policy.inference = crate::chat_tools::ProviderAdapter::route_for(&provider);
                 let mut adapter =
                     crate::chat_tools::ProviderAdapter::new(provider, secret, schemas, None)
@@ -755,6 +823,9 @@ fn run_card_inner(
                             scope_id: card.id.clone(),
                         })
                         .with_cancellation(cancellation.clone());
+                if assignment.is_some() {
+                    adapter = adapter.without_transport_retries();
+                }
                 if let Some(stream) = stream.cloned() {
                     adapter = adapter.with_observer(Arc::new(move |event| stream.event(event)));
                 }
@@ -779,7 +850,11 @@ fn run_card_inner(
             Ok(answers) => answers,
             Err(error) => return before_model_failure(controller, &card, &worker, &error),
         };
-    let mut goal = format!("{}\n\n{}", card.title, card.body);
+    let mut goal = format!(
+        "{}\n\n{}",
+        card.title,
+        crate::delegation::card_description(&card)
+    );
     if let Some(plan) = &active_plan {
         if planning {
             if let Some(comment) = &plan.comment {
@@ -841,7 +916,7 @@ fn run_card_inner(
         goal.push_str(&crate::interactions::operator_answers(&answers));
     }
     let options = RunOptions {
-        agent: run.agent.as_ref(),
+        agent,
         plan_read_only: planning,
         tool_errors_to_model: planning,
         providers: Some(controller.providers.as_ref()),
@@ -868,6 +943,12 @@ fn run_card_inner(
         traces: Some(controller.traces.as_ref()),
         usage: Some(controller.usage.as_ref()),
         usage_kind: crate::usage::UsageKind::Card,
+        delegated_tools: assignment.as_ref().map(|child| child.tools.as_slice()),
+        permission_ceilings: assignment
+            .as_ref()
+            .map_or(&[], |child| child.ceilings.as_slice()),
+        card_budget: assignment.as_ref().map(|_| (&controller.budgets, card_id)),
+        deadline,
         ..RunOptions::default()
     };
     // The options carry the agent, its permissions and the approval wait;
@@ -890,7 +971,19 @@ fn run_card_inner(
         files_changed: changed_files(&deltas),
         ..Default::default()
     };
-
+    if assignment.is_some() {
+        controller
+            .budgets
+            .add_usage(
+                card_id,
+                &crate::budget::Usage {
+                    elapsed_secs: budget_started.elapsed().as_secs(),
+                    cost: Some(0.0),
+                    ..Default::default()
+                },
+            )
+            .map_err(|err| err.to_string())?;
+    }
     let steps = steps.and_then(|steps| {
         if cancellation.stopped() {
             return Err(crate::agent::AgentError::Tool(
@@ -903,6 +996,47 @@ fn run_card_inner(
             .map_err(crate::agent::AgentError::Tool)?;
         Ok(steps)
     });
+    if let Some(steps) = steps.as_ref().ok().filter(|_| planning) {
+        let entries = controller
+            .sessions
+            .transcript(&session.id)
+            .map_err(|error| error.to_string())?;
+        let answer = entries
+            .iter()
+            .rfind(|entry| entry.role == "assistant")
+            .ok_or("The planning run did not finish with a plan.")?;
+        let draft = Draft::parse(&answer.text)?;
+        let detail = serde_json::to_string(&evidence).map_err(|error| error.to_string())?;
+        let card_state = controller
+            .board
+            .finish_plan(&worker.attempt_id, &session.id, draft, &detail)
+            .map_err(|error| error.to_string())?;
+        return Ok(CardRunOutcome {
+            card_id: card.id,
+            status: "plan_ready".into(),
+            card_state,
+            steps: steps.len(),
+            checks: json!({"regression": "not_run", "base": "not_run"}),
+            error: None,
+            steps_summary: steps
+                .iter()
+                .map(|step| json!({"tool": step.tool, "output_bytes": step.result.output.len()}))
+                .collect(),
+            instructions,
+        });
+    }
+    if !planning
+        && controller
+            .board
+            .has_assignments(card_id)
+            .map_err(|e| e.to_string())?
+    {
+        controller
+            .board
+            .park_for_children(&worker.attempt_id)
+            .map_err(|e| e.to_string())?;
+        return waiting_for_children(&controller.board, card_id, instructions);
+    }
     let steps = match steps {
         Ok(steps) => steps,
         Err(crate::agent::AgentError::ForgePending(wait)) => {
@@ -988,33 +1122,47 @@ fn run_card_inner(
             });
         }
     };
-    let steps_summary: Vec<Value> = steps
-        .iter()
-        .map(|step| json!({"tool": step.tool, "output_bytes": step.result.output.len()}))
-        .collect();
-    if planning {
-        let entries = controller
+    if let Some(child) = assignment.as_ref().filter(|_| !planning) {
+        let summary = controller
             .sessions
-            .transcript(&session.id)
-            .map_err(|error| error.to_string())?;
-        let answer = entries
-            .iter()
-            .rfind(|entry| entry.role == "assistant")
-            .ok_or("The planning run did not finish with a plan.")?;
-        let draft = Draft::parse(&answer.text)?;
-        let detail = serde_json::to_string(&evidence).map_err(|error| error.to_string())?;
+            .last_assistant(&session.id)
+            .map_err(|e| e.to_string())?;
+        let Some(summary) = summary.filter(|text| !text.trim().is_empty()) else {
+            return before_model_failure(
+                controller,
+                &card,
+                &worker,
+                "The child produced no deliverable summary.",
+            );
+        };
+        if !child.spec.files.is_empty() && deltas.is_empty() {
+            return before_model_failure(
+                controller,
+                &card,
+                &worker,
+                "The child produced no attributed edits.",
+            );
+        }
+        let result = crate::delegation::Deliverable {
+            summary: crate::traces::TraceStore::redact(&summary),
+            deltas,
+        };
+        let detail = serde_json::to_string(&evidence).map_err(|e| e.to_string())?;
         let card_state = controller
             .board
-            .finish_plan(&worker.attempt_id, &session.id, draft, &detail)
-            .map_err(|error| error.to_string())?;
+            .finish_delegated_run(&worker.attempt_id, &detail, None, None, Some(&result))
+            .map_err(|e| e.to_string())?;
+        if let Err(error) = controller.resume_delegated_parent(&child.parent_id) {
+            eprintln!("Could not resume parent {}: {error}", child.parent_id);
+        }
         return Ok(CardRunOutcome {
             card_id: card.id,
-            status: "plan_ready".into(),
+            status: "review".into(),
             card_state,
             steps: steps.len(),
-            checks: json!({"regression": "not_run", "base": "not_run"}),
+            checks: json!({"regression":"not_run"}),
             error: None,
-            steps_summary,
+            steps_summary: Vec::new(),
             instructions,
         });
     }
@@ -1033,6 +1181,24 @@ fn run_card_inner(
         &sandbox,
         true,
     );
+    verified_outcome(controller, &card, evidence, &steps, &sandbox, verification)
+}
+
+fn verified_outcome(
+    controller: &crate::controller::Controller,
+    card: &Card,
+    mut evidence: RunEvidence,
+    steps: &[crate::agent::Step],
+    sandbox: &crate::sandbox::Sandbox,
+    verification: Result<
+        (
+            crate::verifier::Verification,
+            crate::verifier::FailedExcerpts,
+            Option<crate::verifier::CandidatePatch>,
+        ),
+        String,
+    >,
+) -> Result<CardRunOutcome, String> {
     if let Ok((verification, _, _)) = &verification {
         for notice in verification
             .sandbox_notices
@@ -1101,7 +1267,118 @@ fn run_card_inner(
         steps: steps.len(),
         checks,
         error: evidence.error,
-        steps_summary,
+        steps_summary: steps
+            .iter()
+            .map(|step| json!({"tool": step.tool, "output_bytes": step.result.output.len()}))
+            .collect(),
+        instructions: evidence.instructions,
+    })
+}
+
+fn waiting_for_children(
+    board: &crate::board::Board,
+    card: &str,
+    instructions: Vec<String>,
+) -> Result<CardRunOutcome, String> {
+    Ok(CardRunOutcome {
+        card_id: card.into(),
+        status: "waiting_on_children".into(),
+        card_state: board.card(card).map_err(|e| e.to_string())?.status,
+        steps: 0,
+        checks: json!({}),
+        error: Some("Waiting for child card deliverables".into()),
+        steps_summary: Vec::new(),
         instructions,
     })
+}
+
+fn assemble_children(
+    controller: &crate::controller::Controller,
+    card: &Card,
+    worker: &crate::lifecycle::WorkerRun,
+    directory: PathBuf,
+) -> Result<CardRunOutcome, String> {
+    use crate::lifecycle::TerminalKind;
+    let repo = crate::fixture::DisposableRepo::wrap(directory);
+    let settings = controller
+        .board
+        .project_settings(&card.project_id)
+        .map_err(|e| e.to_string())?;
+    let sandbox = crate::sandbox::Sandbox {
+        settings,
+        state_dir: Some(controller.dir.clone()),
+        read_only: false,
+    };
+    controller
+        .lifecycle
+        .heartbeat(&worker.id, "Assembling child deliverables", None)
+        .map_err(|e| e.to_string())?;
+    let children = controller
+        .board
+        .assigned_children(&card.id)
+        .map_err(|e| e.to_string())?;
+    let (base, deltas, summary) = match crate::assembler::delegated_handoffs(&repo, children) {
+        Ok(result) => result,
+        Err(error) => return before_model_failure(controller, card, worker, &error.to_string()),
+    };
+    let evidence = RunEvidence {
+        attempt_id: worker.attempt_id.clone(),
+        files_changed: changed_files(&deltas),
+        assembled_deliverables: summary.clone(),
+        ..Default::default()
+    };
+    let session = controller
+        .sessions
+        .create("assembler", &card.project_id, &card.title)
+        .map_err(|e| e.to_string())?;
+    controller
+        .sessions
+        .link_card(&card.id, &session.id)
+        .map_err(|e| e.to_string())?;
+    controller
+        .sessions
+        .append(&session.id, "assistant", &summary)
+        .map_err(|e| e.to_string())?;
+    controller
+        .sessions
+        .set_status(&session.id, crate::sessions::SessionStatus::Completed)
+        .map_err(|e| e.to_string())?;
+    if deltas.is_empty() {
+        controller
+            .lifecycle
+            .terminal(&worker.id, TerminalKind::Review)
+            .map_err(|e| e.to_string())?;
+        return Ok(CardRunOutcome {
+            card_id: card.id.clone(),
+            status: "review".into(),
+            card_state: finish_run(&controller.board, &evidence)?,
+            steps: 0,
+            checks: json!({"regression":"not_run"}),
+            error: None,
+            steps_summary: Vec::new(),
+            instructions: Vec::new(),
+        });
+    }
+    let verification = crate::verifier::verify_at_revision(
+        &repo,
+        &card.id,
+        &deltas,
+        sandbox.settings.verification_command(),
+        &sandbox,
+        true,
+        &base,
+    );
+    let terminal = if verification
+        .as_ref()
+        .is_ok_and(|(check, _, _)| check.candidate == crate::verifier::CheckOutcome::Passed)
+    {
+        TerminalKind::Review
+    } else {
+        TerminalKind::Blocked
+    };
+    controller
+        .lifecycle
+        .terminal(&worker.id, terminal)
+        .map_err(|e| e.to_string())?;
+    verified_outcome(controller, card, evidence, &[], &sandbox, verification)
 }

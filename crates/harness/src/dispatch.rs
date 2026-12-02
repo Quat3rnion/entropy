@@ -64,7 +64,7 @@ impl Dispatcher {
                 });
                 continue;
             }
-            let unfinished: Vec<String> = card
+            let mut unfinished: Vec<String> = card
                 .dependencies
                 .iter()
                 .filter(|dep| {
@@ -75,6 +75,7 @@ impl Dispatcher {
                 })
                 .cloned()
                 .collect();
+            unfinished.extend(self.board.pending_children(&card.id)?);
             if !unfinished.is_empty() {
                 decisions.push(Decision::Waiting {
                     card_id: card.id.clone(),
@@ -167,6 +168,9 @@ impl Dispatcher {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
+        if !Board::pending_children_in(&tx, card_id)?.is_empty() {
+            return Ok(None);
+        }
         let payload: Option<String> = tx
             .query_row(
                 "SELECT payload FROM cards WHERE id = ?1 AND project_id = ?2 AND status = 'ready'

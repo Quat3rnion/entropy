@@ -558,7 +558,7 @@ fn route_approved(
     snapshot: &Snapshot,
     destination: Option<crate::publish_worker::Destination>,
 ) -> Result<(), BoardError> {
-    if policy == Policy::PatchOnly {
+    if policy == Policy::PatchOnly || crate::delegation::is_delegated(card) {
         let passed: Vec<_> = ["regression", "base"]
             .into_iter()
             .filter(|name| snapshot.checks[*name] == "passed")

@@ -22,6 +22,7 @@
   import CardPlan from './CardPlan.svelte';
   import CardLiveRun from './CardLiveRun.svelte';
   import CardTranscript from './CardTranscript.svelte';
+  import CardDelegation from './CardDelegation.svelte';
   import CardInteractions from './CardInteractions.svelte';
   import TransferredFiles from './TransferredFiles.svelte';
   import ConversationsView from './ConversationsView.svelte';
@@ -115,6 +116,7 @@
             <dt>Created</dt><dd><time datetime={card.created_at} title={clock(card.created_at)}>{relTime(card.created_at)}</time></dd>
             <dt>Context</dt><dd data-card-context>{#if ui.cardCtxError && !ui.cardCtx}<span class="bad-t" role="alert">Could not be read: {ui.cardCtxError}</span>{:else if ui.cardCtx === null}<span class="faint">loading...</span>{:else}<ContextMeter snap={cardContextOf(card.id)} empty="text" name="Card context" />{/if}</dd>
           </dl>
+          {#key card.id}<CardDelegation {card} />{/key}
           <h3>Attempts {d.attempts ? `(${d.attempts.length})` : ''}</h3>
           {#if !d.attempts}<p class="hint err">Attempts unavailable.</p>
           {:else if !d.attempts.length}<p class="hint">No attempts yet.</p>

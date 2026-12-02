@@ -23,7 +23,9 @@ export function autoRunView(o) {
     case 'plan_ready':
       return {...base, tone: 'info', role: 'status', title: 'Plan ready', text: 'The card waits for plan approval. Verification has not run.'};
     case 'review': case 'ran':
-      return {...base, tone: 'ok', role: 'status', title: 'Run landed on review', text: 'The candidate passed verification. The card waits for your review; the controller did not complete it.'};
+      return {...base, tone: 'ok', role: 'status', title: 'Run landed on review', text: o.checks?.regression === 'passed'
+        ? 'The candidate passed verification. The card waits for your review; the controller did not complete it.'
+        : 'A deliverable is available for review. The controller did not report a passed verification check.'};
     case 'blocked':
       return {...base, tone: 'warn', role: 'alert', title: 'Run blocked the card', text: 'Verification did not pass. The changes are kept for inspection, and the card is blocked.'};
     case 'failed':
@@ -32,6 +34,8 @@ export function autoRunView(o) {
       return {...base, tone: 'bad', role: 'alert', title: 'Circuit breaker open', text: 'The card failed its automatic runs too many times in a row, so the controller stopped retrying and blocked it. Fix the cause, then unblock the card before you run it again.'};
     case 'waiting_for_operator':
       return {...base, tone: 'warn', role: 'status', title: 'Waiting for you', text: 'The agent asked you something and stopped; the card is blocked until you answer. The question is shown above. Answering makes the card eligible again; it does not start it.'};
+    case 'waiting_on_children':
+      return {...base, tone: 'warn', role: 'status', title: 'Waiting for child cards', text: 'Run the child cards listed in the Overview. The controller assembles their deliverables after they finish.'};
     case 'already_running':
       return {...base, tone: 'info', role: 'status', title: 'Already running', text: 'The card is already reserved by a run. Nothing new was started.'};
     default:

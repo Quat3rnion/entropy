@@ -1163,6 +1163,11 @@ impl Controller {
     /// landing path a worker would.
     pub fn auto_sweep(&self) -> Result<Vec<crate::card_run::CardRunOutcome>, String> {
         let mut outcomes = Vec::new();
+        for parent in self.board.ready_for_assembly().map_err(|e| e.to_string())? {
+            if let Some(outcome) = self.resume_delegated_parent(&parent)? {
+                outcomes.push(outcome);
+            }
+        }
         for project in self.board.projects().map_err(|e| e.to_string())? {
             let cards = self.board.cards(&project.id).map_err(|e| e.to_string())?;
             for card in cards.iter().filter(|card| card.status == CardStatus::Ready) {
@@ -1189,6 +1194,22 @@ impl Controller {
             }
         }
         Ok(outcomes)
+    }
+
+    pub(crate) fn resume_delegated_parent(
+        &self,
+        parent: &str,
+    ) -> Result<Option<crate::card_run::CardRunOutcome>, String> {
+        if self
+            .board
+            .ready_for_assembly()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|id| id == parent)
+        {
+            return crate::card_run::run_card(self, parent, &Default::default()).map(Some);
+        }
+        Ok(None)
     }
 
     /// Drain provider queues FIFO: for each provider with queued work, pop
@@ -1283,27 +1304,9 @@ impl Controller {
                     card_id,
                     attempt_id,
                 } => {
-                    let Some(attempt) = self
-                        .dispatcher
-                        .claim(project_id, &card_id, &attempt_id, &self.lifecycle)
-                        .map_err(|e| e.to_string())?
-                    else {
-                        continue;
-                    };
-                    self.journal
-                        .begin_intent(&card_id, &attempt.id, "run", "", "unchanged")
-                        .map_err(|e| e.to_string())?;
-                    let _ = self.notifications.append(
-                        NotificationKind::Dispatched,
-                        "Run dispatched",
-                        &format!("Reserved attempt {} for {}", attempt.id, card_id),
-                        Some(&card_id),
-                        None,
-                    );
-                    self.budgets
-                        .set_budget(&card_id, &Budget::boundless())
-                        .map_err(|e| e.to_string())?;
-                    reserved.push(card_id);
+                    if self.reserve_card(project_id, &card_id, &attempt_id)? {
+                        reserved.push(card_id);
+                    }
                 }
                 Decision::Waiting { card_id, reason } => {
                     let text = match reason {
@@ -1325,6 +1328,42 @@ impl Controller {
             waiting,
             reconciled,
         })
+    }
+
+    pub(crate) fn reserve_card(
+        &self,
+        project: &str,
+        card: &str,
+        attempt_id: &str,
+    ) -> Result<bool, String> {
+        let Some(attempt) = self
+            .dispatcher
+            .claim(project, card, attempt_id, &self.lifecycle)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(false);
+        };
+        self.journal
+            .begin_intent(card, &attempt.id, "run", "", "unchanged")
+            .map_err(|e| e.to_string())?;
+        let _ = self.notifications.append(
+            NotificationKind::Dispatched,
+            "Run dispatched",
+            &format!("Reserved attempt {} for {card}", attempt.id),
+            Some(card),
+            None,
+        );
+        let assignment = self
+            .board
+            .child_assignment(card)
+            .map_err(|e| e.to_string())?;
+        self.budgets
+            .initialize_budget(
+                card,
+                &assignment.map_or_else(Budget::boundless, |child| child.budget),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(true)
     }
 
     /// Ordered first-run checklist computed from real controller state. Each
@@ -2845,6 +2884,7 @@ impl Controller {
                         agent: &agent.name,
                         ctx: &ctx,
                         plan_read_only: false,
+                        ceilings: &[],
                     };
                     let call_id = uuid::Uuid::new_v4().to_string();
                     let display = crate::agent::display_tool_arguments(name, arguments);
@@ -2905,6 +2945,8 @@ impl Controller {
                             session_id,
                         },
                         agent: &agent.name,
+                        tool_allow: &agent.tool_allow,
+                        subagent: false,
                         wait,
                         forge_window: wait,
                         park_forge: false,
@@ -2932,6 +2974,7 @@ impl Controller {
                                     | "browser"
                                     | "forge_status"
                                     | "forge_wait"
+                                    | "delegate"
                             )
                             .then_some(run),
                             None,
