@@ -4,6 +4,7 @@ use harness::tool_permissions::{
 use std::path::PathBuf;
 use std::sync::Barrier;
 use std::thread;
+use std::time::Duration;
 use ToolPermission::{Allow, Ask, Deny};
 
 fn scratch_db_path() -> PathBuf {
@@ -184,6 +185,37 @@ fn policies_and_approval_records_survive_reopen() {
         assert_eq!(store.pending(None).unwrap(), vec![pending]);
     }
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn request_waits_for_another_connection_to_release_the_write_lock() {
+    let path = scratch_db_path();
+    let store = PermissionStore::open(&path).unwrap();
+    let mut blocker = rusqlite::Connection::open(&path).unwrap();
+    let write_lock = blocker
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let start = Barrier::new(2);
+    let request = thread::scope(|scope| {
+        let requester = scope.spawn(|| {
+            start.wait();
+            store.request("agent", "files.read", "hash")
+        });
+        start.wait();
+        // Hold the lock past the original five-second busy timeout.
+        thread::sleep(Duration::from_secs(7));
+        write_lock.rollback().unwrap();
+        requester.join().unwrap()
+    });
+
+    drop((store, blocker));
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(
+        request
+            .expect("request should wait for the write lock")
+            .state,
+        ApprovalState::Pending
+    );
 }
 
 #[test]

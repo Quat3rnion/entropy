@@ -749,7 +749,9 @@ pub struct PermissionStore {
 impl PermissionStore {
     pub fn open(path: &Path) -> Result<Self, String> {
         let mut conn = Connection::open(path).map_err(db_error)?;
-        conn.busy_timeout(Duration::from_secs(5))
+        conn.busy_timeout(Duration::from_secs(30))
+            .map_err(db_error)?;
+        conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(db_error)?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
