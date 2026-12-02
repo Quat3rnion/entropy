@@ -379,6 +379,8 @@ pub struct RunOptions<'a> {
     /// ending the run, so an interactive model can correct its arguments.
     /// Workers keep the default (a tool error ends the run).
     pub tool_errors_to_model: bool,
+    /// A planning turn cannot execute anything beyond read queries.
+    pub plan_read_only: bool,
     pub checkpoint: Option<crate::checkpoints::RunScope<'a>>,
     #[doc(hidden)]
     pub subagent: Option<SubagentRun<'a>>,
@@ -421,6 +423,7 @@ impl Default for RunOptions<'_> {
             system_extra: None,
             observer: None,
             tool_errors_to_model: false,
+            plan_read_only: false,
             checkpoint: None,
             subagent: None,
             task_parent: None,
@@ -673,9 +676,11 @@ impl AgentLoop {
             .as_ref()
             .and_then(|child| child.workstation);
         #[cfg(target_os = "linux")]
-        let workstation = if let (Some(interactions), Some(project)) =
-            (options.interactions, ctx.services.project.as_deref())
-        {
+        let workstation = if let (false, Some(interactions), Some(project)) = (
+            options.plan_read_only,
+            options.interactions,
+            ctx.services.project.as_deref(),
+        ) {
             let controller = interactions.controller;
             let storage = (|| {
                 let settings = controller
@@ -685,6 +690,7 @@ impl AgentLoop {
                 let sandbox = crate::sandbox::Sandbox {
                     settings,
                     state_dir: Some(controller.dir.clone()),
+                    read_only: false,
                 };
                 let station = crate::workstation::Workstation::open(
                     &controller.dir,
@@ -743,6 +749,7 @@ impl AgentLoop {
             .interactions
             .map(|interaction| crate::tools::ToolRun {
                 interaction,
+                plan_read_only: options.plan_read_only,
                 agent: &agent_name,
                 forge_window: options
                     .approval_wait
@@ -784,6 +791,7 @@ impl AgentLoop {
             },
             agent: &agent_name,
             ctx,
+            plan_read_only: options.plan_read_only,
         });
         let controller_session = options.interactions.and_then(|scope| {
             options
@@ -846,25 +854,29 @@ impl AgentLoop {
             Some(agent) => format!("{}\n\n{}", agent.soul_md, agent.system_prompt),
             None => "You are a harness worker. Use tools, then finish with text.".to_string(),
         };
-        #[cfg(target_os = "linux")]
-        system.push_str(&terminal_brief);
-        if ctx.services.memory.is_some() {
-            system.push_str(
+        if options.plan_read_only {
+            system.push_str("\n\nPlan mode: read only. Investigate without making changes. Your final answer must be only a JSON object with three arrays of strings: \"steps\", \"files\", and \"checks\". Include at least one step. List the files you expect to change and the checks you would run after approval. Do not run checks that write or execute project code.");
+        } else {
+            #[cfg(target_os = "linux")]
+            system.push_str(&terminal_brief);
+            if ctx.services.memory.is_some() {
+                system.push_str(
                 "\n\nMemory: save durable user preferences, corrections, environment facts, conventions and non-trivial lessons with the `memory` tool (target `user` or `memory`, operations add/patch/remove). Do not save ephemeral or easily retrievable detail. Call `dream` to preview consolidation; it writes only with apply=true and an operator can restore preimages.",
             );
-        }
-        system.push_str(
+            }
+            system.push_str(
             "\n\nTools: read returns numbered lines, bounded at 2000 lines with a continuation offset - use offset/limit for large files. grep takes a regex with an optional glob filter, mode (content|files_with_matches|count), context and head_limit. symbol_navigation finds definitions. attributed_edit prefers old_string/new_string exact replacement: old_string must match exactly once unless replace_all is true; it returns a bounded diff, and on failure tells you why (not found, or ambiguous with the first match location) so you can retry with more context. managed_shell is confined: only allowed paths are applied; it reports exit status, applied and denied paths, stderr and truncation. Check your work: run tests or diagnostics after edits, and verify the diff the edit returns matches your intent.",
         );
-        if ctx.services.schedules.is_some() {
-            system.push_str(
+            if ctx.services.schedules.is_some() {
+                system.push_str(
                 "\n\nScheduling: use the `schedule` tool to create, list, enable or delete recurring work in this project. A schedule targets a card or a raw prompt; due schedules run on the controller's next sweep.",
             );
-        }
-        if ctx.services.extensions.is_some() {
-            system.push_str(
+            }
+            if ctx.services.extensions.is_some() {
+                system.push_str(
                 "\n\nSkills: record reusable workflows and failed-path lessons with `skill_manage` create/patch, and inspect them with `skills_list` and `skill_view`. Skills you create are proposals: an operator must trust and enable them before they are used.",
             );
+            }
         }
         plugin_event(
             options.plugins,
@@ -1034,6 +1046,21 @@ impl AgentLoop {
                         }
                     }
                     if turn_complete {
+                        if options.plan_read_only {
+                            let text = match messages.last() {
+                                Some(ModelMessage::Assistant { text, tool_calls })
+                                    if tool_calls.is_empty() =>
+                                {
+                                    text
+                                }
+                                _ => {
+                                    return Err(AgentError::Tool(
+                                        "The planning run did not finish with a plan.".into(),
+                                    ))
+                                }
+                            };
+                            crate::board::plan::Draft::parse(text).map_err(AgentError::Tool)?;
+                        }
                         return Ok(steps);
                     }
 
@@ -1238,7 +1265,9 @@ impl AgentLoop {
                                 turn_complete = true;
                                 continue;
                             }
-                            if calls.iter().any(|call| call.name == "task") {
+                            if !options.plan_read_only
+                                && calls.iter().any(|call| call.name == "task")
+                            {
                                 adapter.yield_provider();
                             }
                             for call in calls.iter_mut().filter(|call| call.name == "task") {
@@ -1271,7 +1300,8 @@ impl AgentLoop {
                             // serialize naturally). Results keep call order.
                             // Without a permission store, tools are ungated and
                             // parallel is safe.
-                            let parallel = calls.len() > 1
+                            let parallel = !options.plan_read_only
+                                && calls.len() > 1
                                 && calls.iter().all(|call| {
                                     if options.checkpoint.is_some()
                                         && self
@@ -1503,6 +1533,44 @@ impl AgentLoop {
                                     continue;
                                 }
                                 let count = usage_tools.entry(call.name.clone()).or_default();
+                                // Before plugin hooks, forge argument binding, or
+                                // approvals. Return the refusal to the planner.
+                                if let Err(error) = CallPolicy::check_plan(
+                                    options.plan_read_only,
+                                    &call.name,
+                                    &call.arguments,
+                                ) {
+                                    count.errors += 1;
+                                    let output = format!("error: {error}");
+                                    notify(
+                                        options.observer,
+                                        crate::chat_model::ChatEvent::ToolResult {
+                                            id: call.id.clone(),
+                                            name: call.name.clone(),
+                                            output: output.clone(),
+                                        },
+                                    );
+                                    record_tool(
+                                        options.sessions,
+                                        session_id.as_deref(),
+                                        &call.name,
+                                        &call.arguments,
+                                        &output,
+                                    );
+                                    messages.push(ModelMessage::ToolResult {
+                                        id: call.id,
+                                        output: output.clone(),
+                                    });
+                                    steps.push(Step {
+                                        tool: Some(call.name),
+                                        result: ToolResult {
+                                            output,
+                                            log_handle: None,
+                                            revision: None,
+                                        },
+                                    });
+                                    continue;
+                                }
                                 if !allows(&call.name) {
                                     count.errors += 1;
                                     return Err(AgentError::Tool(format!(

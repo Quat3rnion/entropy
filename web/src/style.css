@@ -210,7 +210,7 @@ input[type='checkbox'], input[type='radio'] { width: 16px; height: 16px; margin:
 [data-status='running'], [data-session='running'] { --tone: var(--accent); }
 [data-status='paused'], [data-session='waiting'] { --tone: var(--warn); }
 [data-status='blocked'], [data-session='failed'] { --tone: var(--bad); }
-[data-status='review'] { --tone: var(--review); }
+[data-status='review'], [data-status='plan_ready'] { --tone: var(--review); }
 [data-status='done'], [data-session='completed'] { --tone: var(--ok); }
 [data-status='canceled'] { --tone: var(--muted); }
 [data-status='triage'] { --tone: var(--warn); }
@@ -224,7 +224,7 @@ input[type='checkbox'], input[type='radio'] { width: 16px; height: 16px; margin:
 [data-status='draft'] .shape, [data-session='stopped'] .shape, [data-status='canceled'] .shape, [data-status='archived'] .shape, [data-status='todo'] .shape, [data-status='triage'] .shape, [data-tone='unknown'] .shape { background: transparent; border: 2px solid var(--tone); }
 [data-status='paused'] .shape, [data-session='waiting'] .shape, [data-tone='warn'] .shape { border-radius: 0; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
 [data-status='blocked'] .shape, [data-session='failed'] .shape, [data-tone='bad'] .shape { border-radius: 1px; transform: rotate(45deg) scale(0.85); }
-[data-status='review'] .shape { border-radius: 2px; }
+[data-status='review'] .shape, [data-status='plan_ready'] .shape { border-radius: 2px; }
 [data-status='triage'] .shape { border-style: dashed; }
 [data-status='todo'] .shape { border-radius: 2px; }
 [data-status='archived'] .shape { border-style: dotted; }

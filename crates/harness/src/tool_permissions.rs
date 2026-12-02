@@ -642,9 +642,51 @@ pub(crate) struct CallPolicy<'a> {
     pub scope: ApprovalScope<'a>,
     pub agent: &'a str,
     pub ctx: &'a crate::tools::ToolContext<'a>,
+    pub plan_read_only: bool,
 }
 
 impl CallPolicy<'_> {
+    pub(crate) fn planning_tool(name: &str) -> bool {
+        matches!(
+            name,
+            "read"
+                | "glob"
+                | "grep"
+                | "symbol_navigation"
+                | "diagnostics"
+                | "ast"
+                | "board_inspect"
+                | "skills_list"
+                | "skill_view"
+                | "web_fetch"
+                | "web_search"
+                | "provider_web_search"
+                | "web_lookup"
+        )
+    }
+
+    pub(crate) fn check_plan(read_only: bool, name: &str, args: &Value) -> Result<(), String> {
+        let query = match name {
+            // Without a path diagnostics runs cargo check. AST rewrite
+            // (even preview) and single-card inspection are not list queries.
+            "diagnostics" => args["path"]
+                .as_str()
+                .is_some_and(|path| !path.trim().is_empty()),
+            "ast" => {
+                args["action"] == "search" && args.get("rewrite").is_none() && args["apply"] != true
+            }
+            "board_inspect" => args["card_id"]
+                .as_str()
+                .is_none_or(|id| id.trim().is_empty()),
+            _ => Self::planning_tool(name),
+        };
+        if read_only && !query {
+            Err(format!("plan mode: read only ({name})"))
+        } else {
+            Ok(())
+        }
+    }
+
     pub(crate) fn check_fetch_redirect(
         &self,
         initial: &str,
@@ -672,6 +714,7 @@ impl CallPolicy<'_> {
         args: &Value,
         ancestors: &[String],
     ) -> Result<ToolCheck, String> {
+        Self::check_plan(self.plan_read_only, tool, args)?;
         let set = self.store.get(self.agent)?;
         let evaluate = |set: &PermissionSet| {
             ToolCheck::evaluate(set, tool, args, self.ctx)

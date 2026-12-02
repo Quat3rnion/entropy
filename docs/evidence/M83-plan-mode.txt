@@ -1,0 +1,49 @@
+M83: Read-only card planning
+============================
+
+Worktree: /arboretum/entropy-wt/plan, lane/plan, base 968ff04.
+
+The project default is off. A card can inherit it or set it on or off.
+The controller records planning intent before inference. It permits only
+read queries during planning and returns "plan mode: read only" for a
+refused tool. Normal resource and network permissions still apply. LSP
+and structural search need a read-only, network-isolated sandbox.
+Planning reads the enrolled directory without creating a worktree or
+running the verifier.
+
+A valid plan stores steps, files, and checks on the card and closes the
+attempt. Plan ready waits for the operator and does not consume a run slot.
+Edits and decisions check the stored revision. Approval puts that exact
+plan in the editing goal. Rejection passes the required comment to a new
+planning run. Decisions are durable before the next run starts. If capacity
+or configuration prevents immediate dispatch, retry from the ready card.
+Activity and the transcript retain the plan and the operator's decisions.
+
+Checks
+------
+Rust commands used TMPDIR=/arboretum,
+CARGO_TARGET_DIR=/arboretum/entropy-wt-plan-target, CARGO_BUILD_JOBS=2,
+and /home/quaternion/Projects/agent-resource-guarding/bin/build-gate.sh quiet.
+
+- RED: cargo test -p harness --test m83_plan_mode, against 968ff04 with the
+  regression test: 3 failed because the project settings rejected plan_mode.
+- GREEN: cargo test -p harness --test m83_plan_mode: 5 passed. The local mock
+  OpenAI provider covers read success; refusal of edit, shell, messaging, and
+  compiler diagnostics; plan storage and not_run checks; stale revision;
+  edit, approve, and actual edit with the approved plan in the goal; reject
+  and retry after feedback; project and card precedence; operator role;
+  Steer/Queue; and rejection of an invalid plan.
+- cargo test --workspace --no-fail-fast: 524 passed, 0 failed, 2 ignored
+  (the opt-in live forge tests in m78 and m80). No load-related reruns needed.
+- cargo fmt --all -- --check: passed.
+- npm test: 462 passed.
+- npm run build: passed; existing Svelte and chunk-size warnings.
+- SUITES=m783 GREP='m783 ' bash test/browser/scratch.sh: 5 passed, 0 skipped.
+  Scratch controller on port 18381, preview on 18382, writes mocked.
+  Screenshots: /arboretum/entropy-plan-shots/m783-plan-{desktop,mobile}.png.
+- SUITES=m781 GREP='m781 ' bash test/browser/scratch.sh: 4 passed.
+- SUITES=git GREP='card worktree:' bash test/browser/scratch.sh: 3 passed.
+  Scratch controller on port 18383, preview on 18384 for both regressions.
+
+Restored web/dist and the three regenerated gate evidence files. Removed
+the scratch Cargo target. Changes are unstaged.

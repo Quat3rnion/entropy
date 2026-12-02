@@ -34,6 +34,7 @@ fn card() -> Card {
         priority: 0,
         dependencies: vec![],
         created_at: Utc::now(),
+        plan: None,
     }
 }
 

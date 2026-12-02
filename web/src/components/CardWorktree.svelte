@@ -7,20 +7,26 @@
   import {untrack} from 'svelte';
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
-  import {ui, submit, projectRows} from '../lib/store.svelte.js';
+  import RoleNeed from './RoleNeed.svelte';
+  import {ui, need, submit, projectRows} from '../lib/store.svelte.js';
   import {api, put, del, enc} from '../lib/api.js';
   import {gitQuery, groupBranches, branchOptions, worktreeBranch, overridePayload, dirtyRefusal, isNoDirectory, enrolledDirectory, NO_DIRECTORY} from '../lib/git.js';
+  import {modeChoice, modeValue} from '../lib/planMode.js';
   let {card} = $props();
   const uid = Math.random().toString(36).slice(2, 7);
   let branches = $state(null), brErr = $state(''), wt = $state(null), wtErr = $state(''), loading = $state(false), removeErr = $state(''), removed = $state(false), gonePath = $state('');
   let ov = $state(null), ovErr = $state(''), useWt = $state(false), base = $state(''), ovSaved = $state(''), ovSaveErr = $state('');
+  let planMode = $state('inherit');
+  const overridePath = $derived(`/cards/${enc(card.id)}/execution`);
+  const role = $derived(need('PUT', overridePath));
   const mine = $derived((branches ?? []).find(b => b.name === worktreeBranch(card.id)));
   const known = $derived(wt ?? (mine?.worktree && mine.worktree !== gonePath ? {path: mine.worktree, branch: mine.name, base_branch: '', existing: true, fromList: true} : null));
   const bOpts = $derived(branchOptions(groupBranches(branches ?? []).local, {exclude: [worktreeBranch(card.id)]}));
   const dirty = $derived(dirtyRefusal(removeErr));
-  const dirtyForm = $derived(!!ov && (useWt !== !!ov.worktree || (base || '') !== (ov.base_branch || '')));
+  const dirtyForm = $derived(!!ov && (useWt !== !!ov.worktree || (base || '') !== (ov.base_branch || '') || planMode !== modeChoice(ov.plan_mode)));
   async function loadBranches() { if (enrolledDirectory(projectRows().rows, card.project_id || ui.project) === '') { brErr = NO_DIRECTORY; branches = []; return; } try { branches = await api('/git/branches' + gitQuery({project: card.project_id || ui.project})); brErr = ''; } catch (e) { brErr = e.message; branches = []; } }
-  async function loadOverride() { try { ov = await api(`/cards/${enc(card.id)}/execution`); ovErr = ''; useWt = !!ov.worktree; base = ov.base_branch ?? ''; } catch (e) { ovErr = e.message; } }
+  function setOverride(row) { ov = row; useWt = !!row.worktree; base = row.base_branch ?? ''; planMode = modeChoice(row.plan_mode); }
+  async function loadOverride() { try { setOverride(await api(overridePath)); ovErr = ''; } catch (e) { ovErr = e.message; } }
   $effect(() => { void card.id; wt = null; wtErr = ''; removeErr = ''; removed = false; gonePath = ''; untrack(() => { loadBranches(); loadOverride(); }); });
   async function show() {
     loading = true; wtErr = ''; removeErr = ''; removed = false;
@@ -32,8 +38,14 @@
     if (!ok) removeErr = ui.failure;
   }
   async function saveOverride() {
+    if (role || !dirtyForm) return;
     ovSaved = ''; ovSaveErr = '';
-    const ok = await submit(async () => { const r = await put(`/cards/${enc(card.id)}/execution`, overridePayload(ov, {worktree: useWt, base})); ov = r; useWt = !!r.worktree; base = r.base_branch ?? ''; ovSaved = 'Saved.'; return r; }, 'Execution settings saved.', card.title);
+    const ok = await submit(async () => {
+      const payload = overridePayload(ov, {worktree: useWt, base});
+      if (planMode !== modeChoice(ov.plan_mode)) payload.plan_mode = modeValue(planMode);
+      const r = await put(overridePath, payload);
+      setOverride(r); ovSaved = 'Saved.'; return r;
+    }, 'Execution settings saved.', card.title);
     if (!ok) ovSaveErr = ui.failure;
   }
   const fallback = $derived(base && !bOpts.some(o => o.value === base) ? `${base} (not a local branch now)` : '');
@@ -61,6 +73,7 @@
     {/if}
     {#if wtErr}<p class="note bad" role="alert" data-worktree-error>{wtErr}</p>{/if}
 
+  {/if}
     <form class="form" aria-label="Worktree settings of this card" onsubmit={e => { e.preventDefault(); saveOverride(); }} data-override-form>
       <h4>Run settings</h4>
       {#if ovErr}<p class="note bad" role="alert" data-override-error>The execution settings could not be read: {ovErr}</p>
@@ -68,10 +81,18 @@
       {:else}
         <label class="check"><input type="checkbox" bind:checked={useWt} data-override-worktree> Run this card in its worktree</label>
         <Combo label="Base branch" bind:value={base} options={bOpts} clearable {fallback} loading={branches === null && !brErr} error={brErr} empty="No local branches." placeholder="main, or the current HEAD" hint="Used when the worktree is provisioned. Empty: main, else master, else the current HEAD." />
-        <div class="cluster"><button class="btn small" disabled={ui.busy || !dirtyForm} data-override-save>Save run settings</button>{#if ovSaved && !dirtyForm}<span class="faint xs" role="status">{ovSaved}</span>{/if}</div>
-        <p class="hint xs">Only these two fields change.<InfoNote topic="run settings">Only these two fields change; the card's model, provider, skills and tool settings are sent back as they were. A base branch applies to the next provisioning, not to a worktree that exists.</InfoNote></p>
+        {#if typeof ui.settings?.plan_mode === 'boolean' || ov.plan_mode != null}
+          <label class="field"><span id="cw-plan-{uid}">Plan mode</span>
+            <select aria-labelledby="cw-plan-{uid}" bind:value={planMode} disabled={ui.busy || !!role}>
+              <option value="inherit">Use project setting</option>
+              <option value="on">Require plan approval</option>
+              <option value="off">Do not require a plan</option>
+            </select>
+          </label>
+        {/if}
+        <div class="cluster"><button class="btn small" disabled={ui.busy || !!role || !dirtyForm} data-override-save>Save run settings</button><RoleNeed need={role} what="changing run settings" />{#if ovSaved && !dirtyForm}<span class="faint xs" role="status">{ovSaved}</span>{/if}</div>
+        <p class="hint xs">Other execution settings do not change.<InfoNote topic="run settings">A base branch applies to the next provisioning, not to a worktree that exists. A plan that already started must still be approved, even if you change plan mode.</InfoNote></p>
         {#if ovSaveErr}<p class="note bad" role="alert" data-override-save-error>{ovSaveErr}</p>{/if}
       {/if}
     </form>
-  {/if}
 </section>

@@ -19,6 +19,7 @@
   import ContractPanel from './ContractPanel.svelte';
   import CardSchedule from './CardSchedule.svelte';
   import CardAutoRun from './CardAutoRun.svelte';
+  import CardPlan from './CardPlan.svelte';
   import CardLiveRun from './CardLiveRun.svelte';
   import CardTranscript from './CardTranscript.svelte';
   import CardInteractions from './CardInteractions.svelte';
@@ -31,9 +32,9 @@
   // Quick transitions only. Typed operations (specify, block, unblock, changes, complete, archive, contract) are in the Workflow tab.
   // Cancel is accepted from ready and running; the controller refuses it elsewhere.
   const QUICK = {draft: ['ready'], ready: ['pause'], running: ['review', 'pause'], paused: ['resume']};
-  const CANCELLABLE = new Set(['ready', 'running']);
+  const CANCELLABLE = new Set(['ready', 'running', 'plan_ready']);
   // Automatic runs (M7.22) are offered until the card is finished; the controller answers already_running for a running card.
-  const NO_AUTORUN = new Set(['done', 'canceled', 'archived']);
+  const NO_AUTORUN = new Set(['done', 'canceled', 'archived', 'plan_ready']);
   const NEEDS_WORKFLOW = new Set(['triage', 'todo', 'blocked', 'review', 'done', 'canceled']);
   const label = a => a[0].toUpperCase() + a.slice(1);
 
@@ -96,6 +97,7 @@
         <ForgeWaitBadge wait={card.waiting_on_forge} reason={card.forge_block_reason} explain />
         {#if card.publish && ui.tab !== 'publish'}<button class="btn small" onclick={() => (ui.tab = 'publish')}>{publicationLabel(card.publish)}</button>{/if}
         <CardInteractions {card} />
+        {#if card.plan}{#key card.id}<CardPlan {card} onrunning={markLaunching} />{/key}{/if}
         {#if !NO_AUTORUN.has(card.status)}<CardAutoRun {card} onrunning={markLaunching} />{/if}
       {:else}<h2 id="insp-title">{d ? 'Card unavailable' : 'Loading card...'}</h2>{/if}
       {#if d?.errors?.length}<p class="note bad" role="alert">{d.errors.join(' | ')}</p>{/if}
