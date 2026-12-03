@@ -1,16 +1,23 @@
-READY card-4ad78aba-7e89-4c13-a338-186331630d58 prj-6f2b9c03-5d83-4309-a2b2-33debe442bf8
+Installed command:
+  /arboretum/entropy-m84-gate/install/bin/entropy bugfix \
+    --dir /arboretum/entropy-m84-gate/cli-single-bug --adapter scripted
+
+READY card-13f7101c-62d3-4942-83b7-31dd88746d73 prj-3986bbc9-95c7-4579-89c2-05c71af85f28
 DISCONNECT client; controller stops before dispatch
-RESUME reserved=["card-4ad78aba-7e89-4c13-a338-186331630d58"]
+RESUME reserved=["card-13f7101c-62d3-4942-83b7-31dd88746d73"]
 STEPS 1
+Regression: grep -q FIXED app.rs
 BASE Failed CANDIDATE Passed SHARED Passed
-BASE_REV 6432de002efb3254817dfd8857c5f33fde7f25cd CANDIDATE_REV patch-c0659548b54add6d9da87d5e966e91f5df68966a204f81097bf55d09eb9eb37e
+BASE_REV 7d601b44fc4d795873688a39f24dbe12ca081e5f CANDIDATE_REV patch-f961d1a5eff2e6b69dd2a102b3e3117ea9f67e9163096ffe72718969ebcae692
 DIFF
 diff --git a/app.rs b/app.rs
-index 090265e..e8e52d4 100644
+index 090265e..1ab0f4b 100644
 --- a/app.rs
 +++ b/app.rs
-@@ -1 +1 @@
+@@ -1 +1,3 @@
 -pub fn add() -> i32 { 0 }
-+pub fn add() -> i32 { 1 } // FIXED
++pub fn add() -> i32 {
++    1
++} // FIXED
 
-EVIDENCE /arboretum/m8-4-release/evidence.txt
+EVIDENCE /arboretum/entropy-m84-gate/cli-single-bug/evidence.txt

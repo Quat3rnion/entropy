@@ -51,6 +51,29 @@ the card to Ready when the wait resolves, with the result for the next
 attempt. If the request closes without a merge or the wait expires, the card
 stays blocked for the operator.
 
+## Publish an approved card
+
+The controller publishes the verified commit from the enrolled GitLab project.
+Sign in with `glab` on the controller host for that GitLab instance. Give the
+publisher a credential with access to this project only. Set up the publisher's
+SSH key or agent and add the forge host to its SSH known hosts. The publisher
+uses the `git` SSH user and the default port. It does not use the checkout's
+Git settings or a custom SSH command. Workers cannot invoke the publisher.
+
+With `draft_pr`, the publisher opens a draft merge request and waits for an
+operator. With `approval`, it waits for a maintainer to merge the request on
+GitLab: unlike GitHub, the publisher cannot identify which commit the
+maintainer approved. When the controller sees the verified head merged, it
+records the merge SHA. With `auto_merge`, the publisher waits for a successful
+pipeline on that head and asks GitLab to merge it with a merge commit, without
+squash. Configure the project to allow this merge method.
+
+The controller checks the target branch again before it requests a merge.
+GitLab guards the head SHA, not the target SHA. The target can still change
+between that check and the merge. A failing pipeline returns the card to Ready
+with the failed job log. Close the failed merge request on GitLab if it is no
+longer needed. Closing a request while the publisher waits blocks the card.
+
 ## Data model
 
 - `ForgeSettings` per project: `gitlab_project` (id or URL-encoded path),
