@@ -1,0 +1,16 @@
+name: entropy-surreal
+services:
+  surrealdb:
+    image: surrealdb/surrealdb:v4.0.2
+    environment:
+      SURREAL_USER: ${SURREAL_USER:-root}
+      SURREAL_PASS: ${SURREAL_PASS:?Set the SurrealDB bootstrap password privately}
+      SURREAL_DATASTORE_SYNC: every
+    command: ["start", "--bind", "0.0.0.0:8000", "surrealkv:///data/entropy?sync=every"]
+    ports:
+      - "127.0.0.1:${SURREAL_PORT:-8000}:8000"
+    volumes:
+      - entropy-surreal-data:/data
+    restart: unless-stopped
+volumes:
+  entropy-surreal-data:

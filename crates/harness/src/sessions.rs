@@ -16,6 +16,12 @@ use std::sync::{
 };
 use uuid::Uuid;
 
+#[cfg(not(target_os = "android"))]
+#[path = "storage/sessions.rs"]
+mod adapter;
+#[cfg(not(target_os = "android"))]
+use adapter::SurrealStorage;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SessionStatus {

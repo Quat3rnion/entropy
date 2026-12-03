@@ -614,18 +614,6 @@ fn screenshot_is_a_scoped_attachment_and_legacy_png_route_still_works() {
 fn image_only_stream_and_provider_errors_never_return_the_payload() {
     let server = Server::http("127.0.0.1:0").unwrap();
     let base = format!("http://{}", server.server_addr());
-    let model = std::thread::spawn(move || {
-        let mut request = server
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
-        let mut text = String::new();
-        request.as_reader().read_to_string(&mut text).unwrap();
-        assert!(text.contains(IMAGE));
-        request
-            .respond(Response::from_string(text).with_status_code(400))
-            .unwrap();
-    });
     let controller = controller("m59-echo");
     let (project, session) = chat_fixture(&controller);
     let mut provider = provider(&controller, &base, ProviderProtocol::OpenAI);
@@ -635,6 +623,18 @@ fn image_only_stream_and_provider_errors_never_return_the_payload() {
         .attach(&session, "pixel.png", "image/png", IMAGE)
         .unwrap();
     let api = http_api(controller.clone());
+    let model = std::thread::spawn(move || {
+        let mut request = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect("image-only chat did not request the provider");
+        let mut text = String::new();
+        request.as_reader().read_to_string(&mut text).unwrap();
+        assert!(text.contains(IMAGE));
+        request
+            .respond(Response::from_string(text).with_status_code(400))
+            .unwrap();
+    });
     let response = reqwest::blocking::Client::new()
         .post(format!("{api}/api/chat/stream"))
         .json(&json!({
@@ -645,7 +645,11 @@ fn image_only_stream_and_provider_errors_never_return_the_payload() {
         .unwrap();
     assert_eq!(response.status(), 200);
     let frames = response.text().unwrap();
-    assert!(frames.contains("HTTP 400"));
+    assert!(
+        frames.contains("HTTP 400"),
+        "{}",
+        frames.replace(IMAGE, "[image bytes]")
+    );
     assert!(!frames.contains(IMAGE));
     model.join().unwrap();
     no_payload_in_databases(&controller, IMAGE);

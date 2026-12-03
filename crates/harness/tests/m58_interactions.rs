@@ -6,6 +6,10 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use tiny_http::{Header, Response, Server};
 
+#[cfg(not(target_os = "android"))]
+#[path = "support/surreal.rs"]
+mod surreal;
+
 fn tool(name: &str, arguments: Value) -> Value {
     json!({"tool_calls":[{"index":0,"id":"call-1","type":"function",
         "function":{"name":name,"arguments":arguments.to_string()}}]})
@@ -44,9 +48,14 @@ fn setup_with(
     base: &str,
     configure: impl FnOnce(Controller) -> Controller,
 ) -> (Arc<Controller>, String, String) {
-    let controller = Arc::new(configure(
-        Controller::open_fixture(&Controller::scratch("m58"), 1).unwrap(),
-    ));
+    setup_controller(
+        base,
+        configure(Controller::open_fixture(&Controller::scratch("m58"), 1).unwrap()),
+    )
+}
+
+fn setup_controller(base: &str, controller: Controller) -> (Arc<Controller>, String, String) {
+    let controller = Arc::new(controller);
     let project = controller.board.create_project("interactions").unwrap().id;
     controller
         .providers
@@ -239,6 +248,85 @@ fn render_rejects_external_resources() {
 
 #[test]
 fn secret_endpoint_and_shell_do_not_disclose_value() {
+    let dir = Controller::scratch("m58-secret");
+    let (controller, marker) = secret_endpoint_scenario(&dir);
+    if dir.join("surreal").is_dir() {
+        assert!(scan_surreal_files(&dir.join("surreal"), &marker) > 0);
+        assert_no_secret(&dir.join("secrets.db"), &marker);
+    } else {
+        for file in ["interactions.db", "sessions.db", "traces.db", "secrets.db"] {
+            assert_no_secret(&dir.join(file), &marker);
+        }
+    }
+    drop(controller);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn external_secret_endpoint_and_shell_do_not_disclose_value() {
+    if std::env::var_os("ENTROPY_STORE_BACKEND").is_some() {
+        // The unforced workspace run provides the external credentials.
+        return;
+    }
+    let dir = Controller::scratch("m58-secret-external");
+    if let Some(external) = surreal::Fixture::prepare(&dir) {
+        let (controller, marker) = secret_endpoint_scenario(&dir);
+        assert_no_secret(&dir.join("secrets.db"), &marker);
+        let export = external.export();
+        assert!(export.contains("INSERT"));
+        assert!(export.contains("m58-token"), "interaction was not exported");
+        assert!(
+            !export.contains(&marker),
+            "external export includes the private value"
+        );
+        drop(controller);
+        drop(external);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+fn assert_no_secret(path: &std::path::Path, marker: &str) {
+    fn check(path: &std::path::Path, marker: &str) {
+        let data = std::fs::read(path).unwrap();
+        assert!(
+            !data
+                .windows(marker.len())
+                .any(|row| row == marker.as_bytes()),
+            "private value found in {}",
+            path.display()
+        );
+    }
+    check(path, marker);
+    for suffix in ["-wal", "-journal"] {
+        let sidecar = path.with_file_name(format!(
+            "{}{suffix}",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        if sidecar.is_file() {
+            check(&sidecar, marker);
+        }
+    }
+}
+
+fn scan_surreal_files(dir: &std::path::Path, marker: &str) -> usize {
+    let mut count = 0;
+    for file in std::fs::read_dir(dir).unwrap() {
+        let file = file.unwrap();
+        let kind = file.file_type().unwrap();
+        if kind.is_dir() {
+            count += scan_surreal_files(&file.path(), marker);
+        } else if kind.is_file() && file.metadata().unwrap().len() > 0 {
+            assert_no_secret(&file.path(), marker);
+            count += 1;
+        }
+    }
+    count
+}
+
+fn secret_endpoint_scenario(dir: &std::path::Path) -> (Arc<Controller>, String) {
+    // Start the mock request deadline after opening durable state.
+    let controller = Controller::open_fixture(dir, 1).unwrap();
     let (base, requests) = mock(vec![
         tool(
             "secret_request",
@@ -250,15 +338,15 @@ fn secret_endpoint_and_shell_do_not_disclose_value() {
         ),
         json!({"content":"Done"}),
     ]);
-    let (controller, project, session) = setup(&base);
+    let (controller, project, session) = setup_controller(&base, controller);
     let api = Arc::new(Api::new(controller.clone()));
     let (frames, join) = chat(api.clone(), &project, &session);
     let event = interaction(frames);
     assert_eq!(event["kind"], "secret");
     let id = event["id"].as_str().unwrap();
-    let marker = "m58-secret-value-3dd6517";
+    let marker = format!("m58-secret-value-{}", uuid::Uuid::new_v4());
     let row = post(&api, id, "secret", json!({"value":marker}));
-    assert!(!row.to_string().contains(marker));
+    assert!(!row.to_string().contains(&marker));
     assert_eq!(
         controller
             .secrets
@@ -272,25 +360,12 @@ fn secret_endpoint_and_shell_do_not_disclose_value() {
         output.contains("exit 0") && output.contains("[REDACTED]"),
         "{output}"
     );
-    assert!(!output.contains(marker));
-    assert!(!format!("{:?}", controller.sessions.transcript(&session).unwrap()).contains(marker));
-    for file in ["interactions.db", "sessions.db", "traces.db", "secrets.db"] {
-        let bytes = std::fs::read(controller.dir.join(file)).unwrap();
-        assert!(
-            !bytes
-                .windows(marker.len())
-                .any(|window| window == marker.as_bytes()),
-            "{file}"
-        );
-        if let Ok(wal) = std::fs::read(controller.dir.join(format!("{file}-wal"))) {
-            assert!(
-                !wal.windows(marker.len())
-                    .any(|window| window == marker.as_bytes()),
-                "{file}-wal"
-            );
-        }
-    }
-    assert!(requests.iter().all(|body| !body.contains(marker)));
+    assert!(!output.contains(&marker));
+    assert!(!format!("{:?}", controller.sessions.transcript(&session).unwrap()).contains(&marker));
+    let requests: Vec<_> = requests.iter().collect();
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|body| !body.contains(&marker)));
+    (controller, marker)
 }
 
 #[test]

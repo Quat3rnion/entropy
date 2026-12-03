@@ -3,7 +3,7 @@
 //! into a run automatically.
 
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fmt,
     path::Path,
@@ -12,9 +12,15 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(not(target_os = "android"))]
+#[path = "storage/memory.rs"]
+mod adapter;
+#[cfg(not(target_os = "android"))]
+use adapter::SurrealStorage;
+
 /// Visibility of a memory item. A private preference belongs to a user in
 /// one project, not to every project that user can access.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MemoryScope {
     Project { project: String },
@@ -23,7 +29,7 @@ pub enum MemoryScope {
 }
 
 /// Inspectable current revision and the source of its text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryEntry {
     pub id: String,
     pub scope: MemoryScope,
@@ -34,7 +40,7 @@ pub struct MemoryEntry {
 
 /// Transcript entry scoped to the current project and user. The session ID
 /// is the source; this is not a learned fact or preference.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionHistory {
     pub id: String,
     pub session: String,
@@ -48,6 +54,7 @@ pub enum MemoryError {
     NotFound,
     Conflict,
     Storage(rusqlite::Error),
+    Backend(String),
 }
 
 impl fmt::Display for MemoryError {
@@ -56,6 +63,7 @@ impl fmt::Display for MemoryError {
             Self::NotFound => f.write_str("memory item not found"),
             Self::Conflict => f.write_str("memory revision is stale"),
             Self::Storage(err) => write!(f, "memory storage: {err}"),
+            Self::Backend(err) => write!(f, "memory storage: {err}"),
         }
     }
 }

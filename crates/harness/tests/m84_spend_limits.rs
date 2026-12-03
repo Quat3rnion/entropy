@@ -13,6 +13,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(not(target_os = "android"))]
+#[path = "support/surreal.rs"]
+mod surreal;
+
 struct Fixture {
     dir: std::path::PathBuf,
     _repo: DisposableRepo,
@@ -20,11 +24,16 @@ struct Fixture {
     project: String,
     card: String,
     provider: String,
+    #[cfg(not(target_os = "android"))]
+    _external: Option<surreal::Fixture>,
 }
 
 impl Fixture {
     fn new() -> Self {
         let dir = Controller::scratch("m84");
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(not(target_os = "android"))]
+        let external = surreal::Fixture::for_stats(&dir);
         let controller = Controller::open_fixture(&dir, 1).unwrap();
         let repo = DisposableRepo::new("m84");
         let project = controller.board.create_project("m84").unwrap().id;
@@ -42,6 +51,8 @@ impl Fixture {
             project,
             card,
             provider: String::new(),
+            #[cfg(not(target_os = "android"))]
+            _external: external,
         }
     }
 

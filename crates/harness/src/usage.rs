@@ -8,6 +8,12 @@ use std::ops::{Add, AddAssign};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
+#[cfg(not(target_os = "android"))]
+#[path = "storage/usage.rs"]
+mod adapter;
+#[cfg(not(target_os = "android"))]
+use adapter::SurrealStorage;
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageSample {
     pub input_tokens: u64,
@@ -96,14 +102,14 @@ impl UsageKind {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ToolCount {
     pub calls: u64,
     pub errors: u64,
 }
 
 /// Additional measurements kept separate from the legacy usage export.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageDetails {
     pub project_id: Option<String>,
     pub provider_id: Option<String>,
@@ -144,6 +150,7 @@ impl Default for UsageDetails {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 pub(crate) struct StatsRecord {
     pub usage: UsageRecord,
     pub details: UsageDetails,

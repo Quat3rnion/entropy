@@ -1,0 +1,169 @@
+use crate::controller::Controller;
+use crate::effect::EffectStatus;
+use crate::interactions::{Kind, State};
+use crate::usage::{UsageRecord, UsageSample};
+use chrono::Utc;
+use serde_json::json;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+mod external {
+    use crate as harness;
+    include!("../../tests/support/surreal.rs");
+}
+
+struct StateDir(PathBuf);
+
+impl StateDir {
+    fn new() -> Self {
+        let path = Controller::scratch("m105-crash");
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for StateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn commit_acknowledgments_survive_kill_but_open_transaction_does_not() {
+    let modes = ["sqlite", "surreal-embedded", "surreal-external"];
+    let mut count = 0;
+    for mode in modes {
+        if std::env::var("ENTROPY_STORE_BACKEND").is_ok() {
+            println!("Run the cross-backend crash matrix without ENTROPY_STORE_BACKEND.");
+            return;
+        }
+        let dir = StateDir::new();
+        let _external = if mode == "surreal-external" {
+            let Some(fixture) = external::Fixture::prepare(&dir.0) else {
+                continue;
+            };
+            Some(fixture)
+        } else {
+            super::configure(&dir.0, mode, &[]).unwrap();
+            None
+        };
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "storage::tests::crash_writer", "--nocapture"])
+            .env("ENTROPY_M105_CRASH_DIR", &dir.0)
+            .env_remove("ENTROPY_STORE_BACKEND")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let stdout = child.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                match line {
+                    Ok(line) if line.starts_with("writing ") => {
+                        let _ = send.send(line);
+                        break;
+                    }
+                    Ok(line) => println!("child: {line}"),
+                    Err(_) => break,
+                }
+            }
+        });
+        let writing = receive.recv_timeout(Duration::from_secs(30));
+        let _ = child.kill();
+        let status = child.wait().unwrap();
+        let writing = writing
+            .unwrap_or_else(|err| panic!("{mode} did not reach its write: {err} ({status})"));
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(9), "{mode}: {status}");
+        let id = writing.strip_prefix("writing ").unwrap();
+        let c = Controller::open_fixture(&dir.0, 1).unwrap();
+        assert_eq!(c.storage_health.backend, mode);
+        assert_eq!(
+            c.effects.get("key").unwrap().unwrap().status,
+            EffectStatus::Pending
+        );
+        assert_eq!(c.journal.unresolved().unwrap().len(), 1);
+        let usage = c.usage.summary_all().unwrap();
+        assert_eq!(usage.records, 1);
+        assert_eq!(usage.cost, None);
+        assert_eq!(
+            c.interactions.get(id).unwrap().unwrap().state,
+            State::Answered
+        );
+        assert!(c.interactions.decline(id).is_err());
+        c.journal
+            .finish_intent(&c.journal.unresolved().unwrap()[0].id, 0, "after", "log")
+            .unwrap();
+        assert!(c.journal.unresolved().unwrap().is_empty());
+        println!("verified crash recovery for {mode}");
+        count += 1;
+    }
+    assert!(count >= 2);
+}
+
+#[test]
+fn crash_writer() {
+    let Some(dir) = std::env::var_os("ENTROPY_M105_CRASH_DIR") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let c = Controller::open_fixture(&dir, 1).unwrap();
+    let intent = c
+        .journal
+        .begin_intent("card", "attempt", "tool", "args", "before")
+        .unwrap();
+    c.effects.begin("key", &intent.id).unwrap();
+    c.usage
+        .record(&UsageRecord {
+            id: "intent".into(),
+            session_id: "session".into(),
+            attempt_id: "attempt".into(),
+            agent: "agent".into(),
+            model: "unpriced".into(),
+            sample: UsageSample::default(),
+            recorded_at: Utc::now(),
+        })
+        .unwrap();
+    let item = c
+        .interactions
+        .create(
+            Kind::Render,
+            "project",
+            None,
+            None,
+            "agent",
+            json!({"await":"now"}),
+        )
+        .unwrap();
+    c.interactions
+        .answer(&item.id, json!({"answer":"ok"}), None)
+        .unwrap();
+
+    let hold = || -> ! {
+        println!("writing {}", item.id);
+        std::io::stdout().flush().unwrap();
+        loop {
+            std::thread::park();
+        }
+    };
+    let secrets = super::SecretStore::open(&dir).unwrap();
+    let storage = super::Storage::open(&dir, &secrets).unwrap();
+    if let Some(db) = storage.surreal {
+        db.transaction::<(), String>(|tx| {
+            tx.exec("UPDATE ONLY type::record('entropy_intent', $id) SET data.state='Observed' RETURN NONE",
+                json!({"id":intent.id}))?;
+            hold()
+        }).unwrap();
+    } else {
+        let db = rusqlite::Connection::open(dir.join("journal.db")).unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        tx.execute(
+            "UPDATE intents SET state='observed' WHERE id=?1",
+            [&intent.id],
+        )
+        .unwrap();
+        hold();
+    }
+}

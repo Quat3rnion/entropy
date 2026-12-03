@@ -8,6 +8,12 @@ use std::path::Path;
 use std::sync::Mutex;
 use uuid::Uuid;
 
+#[cfg(not(target_os = "android"))]
+#[path = "storage/notifications.rs"]
+mod adapter;
+#[cfg(not(target_os = "android"))]
+use adapter::SurrealStorage;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NotificationKind {

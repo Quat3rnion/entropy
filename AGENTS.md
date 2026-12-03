@@ -11,7 +11,7 @@
 ## Layout
 
 - Rust workspace: `crates/harness` (library with all services), `crates/cli` (`entropy-cli`), `crates/server` (`entropy-server`).
-- Controller state is a directory of SQLite files, opened by `Controller::open`; no external database service is required, despite the README's SurrealDB sentence.
+- `Controller::open` uses SQLite by default. For an optional SurrealDB installation or storage test, see `docs/install.md` and `docs/evidence/M105-surrealdb.txt`. Board events stay in SQLite.
 - `crates/harness/src/server.rs` is the API used by both CLI and web. `web/` is a Svelte 5 + Vite app; its browser suite is in `web/test/browser/`.
 - Tests regenerate `docs/evidence/M1.5-gate.md`, `M2.5-gate.txt` and `M7.4-gate.md` with fresh IDs; commit them after the final verification run.
 

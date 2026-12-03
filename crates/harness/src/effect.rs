@@ -6,6 +6,12 @@ use std::fmt::Write;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
+#[cfg(not(target_os = "android"))]
+#[path = "storage/effect.rs"]
+mod adapter;
+#[cfg(not(target_os = "android"))]
+use adapter::SurrealStorage;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EffectStatus {
     Pending,

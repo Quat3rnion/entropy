@@ -10,6 +10,12 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
+#[cfg(not(target_os = "android"))]
+#[path = "storage/traces.rs"]
+mod adapter;
+#[cfg(not(target_os = "android"))]
+use adapter::SurrealStorage;
+
 const DETAIL_LIMIT: usize = 4096;
 const REDACTED: &str = "[redacted]";
 
@@ -356,20 +362,7 @@ impl SqliteTraceStore {
         detail: &str,
         sensitive: bool,
     ) -> Result<(), String> {
-        let detail = TraceStore::redact(detail);
-        let mut end = detail.len().min(DETAIL_LIMIT);
-        while !detail.is_char_boundary(end) {
-            end -= 1;
-        }
-        let stored = TraceEvent {
-            detail: detail[..end].to_owned(),
-            agent: TraceStore::redact(&event.agent),
-            kind: TraceStore::redact(&event.kind),
-            attempt_id: TraceStore::redact(&event.attempt_id),
-            revision: event.revision.as_deref().map(TraceStore::redact),
-            session_id: event.session_id.clone(),
-            at: event.at,
-        };
+        let stored = sanitize(event, detail);
         let payload = serde_json::to_string(&stored).map_err(|e| e.to_string())?;
         let changed = conn
             .execute(
@@ -386,6 +379,23 @@ impl SqliteTraceStore {
             return Err("trace session does not exist or is already finished".into());
         }
         Ok(())
+    }
+}
+
+fn sanitize(event: &TraceEvent, detail: &str) -> TraceEvent {
+    let detail = TraceStore::redact(detail);
+    let mut end = detail.len().min(DETAIL_LIMIT);
+    while !detail.is_char_boundary(end) {
+        end -= 1;
+    }
+    TraceEvent {
+        detail: detail[..end].to_owned(),
+        agent: TraceStore::redact(&event.agent),
+        kind: TraceStore::redact(&event.kind),
+        attempt_id: TraceStore::redact(&event.attempt_id),
+        revision: event.revision.as_deref().map(TraceStore::redact),
+        session_id: event.session_id.clone(),
+        at: event.at,
     }
 }
 
@@ -431,12 +441,24 @@ fn read_events(tx: &Transaction<'_>, session: &mut TraceSession) -> Result<(), S
         .prepare("SELECT payload, sensitive FROM trace_events WHERE session_id = ?1 ORDER BY seq")
         .map_err(db_error)?;
     let mut rows = stmt.query([&session.id]).map_err(db_error)?;
-    let mut input = None;
-    let mut output = None;
+    let mut events = Vec::new();
     while let Some(row) = rows.next().map_err(db_error)? {
         let payload: String = row.get(0).map_err(db_error)?;
         let event: TraceEvent = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
         let sensitive: bool = row.get(1).map_err(db_error)?;
+        events.push((event, sensitive));
+    }
+    materialize_events(session, events);
+    Ok(())
+}
+
+fn materialize_events(
+    session: &mut TraceSession,
+    events: impl IntoIterator<Item = (TraceEvent, bool)>,
+) {
+    let mut input = None;
+    let mut output = None;
+    for (event, sensitive) in events {
         if !sensitive {
             if let Ok(detail) = serde_json::from_str::<Value>(&event.detail) {
                 add_tokens(&mut input, detail["input_tokens"].as_u64());
@@ -449,7 +471,6 @@ fn read_events(tx: &Transaction<'_>, session: &mut TraceSession) -> Result<(), S
         .finished_at
         .map(|end| (end - session.started_at).num_milliseconds().max(0) as u64);
     session.metadata = metadata(latency, input, output);
-    Ok(())
 }
 
 fn add_tokens(total: &mut Option<u64>, count: Option<u64>) {

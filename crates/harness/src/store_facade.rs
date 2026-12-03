@@ -35,6 +35,15 @@ macro_rules! store_facade {
                 }
             }
 
+            pub(crate) fn open_selected(path: &std::path::Path, storage: &crate::storage::Storage) -> Result<Self, $error> {
+                #[cfg(not(target_os = "android"))]
+                if let Some(db) = &storage.surreal {
+                    return Ok(Self::from_storage(SurrealStorage::new(db.clone())));
+                }
+                let _ = storage;
+                Self::open(path)
+            }
+
             $(
                 $(#[$attribute])*
                 $visibility fn $method(&self $(, $arg: $arg_type)*) -> $result {

@@ -430,11 +430,41 @@
           },
           "status": {
             "const": "ok"
+          },
+          "storage": {
+            "type": "object",
+            "properties": {
+              "backend": {
+                "enum": [
+                  "sqlite",
+                  "surreal-embedded",
+                  "surreal-external"
+                ]
+              },
+              "durability": {
+                "type": "string"
+              },
+              "declared_sync": {
+                "enum": [
+                  "every",
+                  "never",
+                  "interval"
+                ]
+              },
+              "warning": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "backend",
+              "durability"
+            ]
           }
         },
         "required": [
           "sandbox_warmup",
-          "status"
+          "status",
+          "storage"
         ],
         "type": "object"
       },

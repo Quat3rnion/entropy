@@ -97,6 +97,8 @@ pub mod slash_commands;
 #[doc(hidden)]
 pub mod spending;
 mod stats;
+#[doc(hidden)]
+pub mod storage;
 pub mod store;
 mod store_facade;
 #[doc(hidden)]

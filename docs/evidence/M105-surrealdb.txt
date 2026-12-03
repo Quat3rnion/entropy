@@ -1,0 +1,109 @@
+M105: optional storage backend
+
+Scope
+  SQLite remains the default. The refactor separates the store interfaces from
+  their SQLite and SurrealDB adapters. Board events and board state remain in
+  SQLite by operator decision. Configuration stores remain in SQLite.
+  SurrealDB applies only to new installs. No migration is supported.
+
+SurrealDB
+  Cargo registry: surrealdb 4.0.2 (SurrealKV and WebSocket with TLS).
+  External test: surrealdb/surrealdb:v4.0.2, bound to loopback, SurrealKV.
+  Embedded: datastore_sync=every, explicitly set in the SDK configuration.
+  External: the server API does not expose the datastore's sync policy.
+  Controller health separates operator-declared sync from verified behavior.
+  Compose startup independently logged "Sync mode: every transaction commit"
+  and returned success on /health.
+
+Checks
+  SQLite facade-only workspace run: 670 passed, 0 failed, 13 ignored,
+  and zero unexpected pricing requests. No evidence file changes retained.
+  First workspace sweep with all adapters: 676 passed, 1 failed, 14 ignored,
+  zero unexpected pricing requests. The one failure was m95 OpenAPI's health
+  schema overlay. The overlay now matches every generated schema.
+  Final default workspace: 678 passed, 0 failed, 14 ignored, zero
+  unexpected pricing requests. Includes m95, the three-mode M105 matrix,
+  three-mode SIGKILL recovery, and external credential-redaction export.
+  Session metadata backfill tracer: m60 (6/6) and m84 (11/11) passed on SQLite.
+  External spending/stats run: m60 (5 external behavior checks; 1 SQLite
+  migration fixture) and m84 (11 external checks) passed. The masked
+  pricing-fetch tripwire saw no unexpected requests. The m84 cases include
+  an unpriced intent before a model or tool dispatch.
+  Selector RED: m105 failed because /api/health had no storage.backend.
+  Required-external RED: ENTROPY_REQUIRE_SURREAL=1 with no test URL failed
+  explicitly instead of reporting an external pass.
+  Install smoke: packaged debug binaries for both Surreal modes.
+  Embedded: --store-backend enabled SurrealKV, reconfiguration was refused,
+  real /api/health reported sync-on-commit, and the SQLite backup script
+  refused the Surreal-backed state. External: the HTTP base URL normalized to
+  WS, the database password was not plaintext in secrets.db, health warned
+  that the declared sync was not verified, and another state directory could
+  not reopen the database. Zero pricing traffic in both smokes.
+  Crash matrix: child processes acknowledged a journal intent, effect
+  reservation, unpriced usage intent, and one interaction answer; each child
+  was then SIGKILLed with an open journal transaction. On restart, every
+  acknowledgment survived and the uncommitted update did not. Passed for
+  SQLite, embedded SurrealKV and the external Docker server. The test is a
+  process failure test, not a simulated power loss or disk failure.
+
+Embedded workspace sweep
+  Final full run: 669 passed, 1 failed, 14 ignored, zero unexpected pricing
+  requests. m58 chromium_opens_reads_screenshots_and_closes failed parsing
+  one tool result; a focused rerun on embedded passed (1/1, zero
+  unexpected pricing requests). No whole-workspace green result is claimed.
+  The m58 secret-redaction scenario runs against
+  all three backends. In addition to checking responses, outbound requests
+  and the transcript, it checks live SQLite files and sidecars, raw embedded
+  SurrealKV files, or an export scoped to the dedicated external fixture,
+  respectively. All three cases check the local encrypted secret store.
+  The m87, m90 and m93 process-recovery fixtures close the setup controller
+  before the child opens SurrealDB. The same assertions verify interrupted
+  attempt, container and runbook recovery after the child is killed. The
+  SQLite runs keep their original order. The m73 Stop test runs on both
+  backends; it only checks SQLite fsync counts when using SQLite.
+  Embedded m60 passed 5 portable tests; embedded m84 passed all 11.
+  Explicit workspace filters:
+    stats_migrates_legacy_rows_and_filters_zero_filled_buckets (m60):
+      creates an old SQLite usage schema to test SQLite migration.
+    legacy_session_and_schedule_rows_migrate_to_general (m94):
+      removes columns from the old SQLite session and schedule schemas.
+    cold_chat_syncs_the_intent_but_not_terminal_metadata_before_its_first_delta (m88):
+      counts fsyncs on named SQLite files, not on SurrealKV files.
+    sqlite_matrix, external_matrix, unreachable_external_refuses_startup,
+    selected_backend_is_reported_and_cannot_change (m105), and
+    commit_acknowledgments_survive_kill_but_open_transaction_does_not:
+      require selecting other backends; ran in the default workspace without
+      a global ENTROPY_STORE_BACKEND override.
+    external_secret_endpoint_and_shell_do_not_disclose_value returns early
+      with the global embedded override; ran against Docker in the default
+      workspace and the same scenario ran against embedded SurrealKV.
+  Standalone stores explicitly opened by existing tests remain SQLite; the
+  controller matrix exercises the selected adapters.
+
+Reproduce
+  Use the pinned Rust toolchain and the shared quiet build gate. Run:
+    python3 scripts/test-rust-offline-pricing.py cargo test --workspace --locked --test m105_storage
+    python3 scripts/test-rust-offline-pricing.py cargo test --workspace --locked --lib storage::tests
+  For the external cases, use an isolated SurrealDB test server and set
+  ENTROPY_REQUIRE_SURREAL=1, ENTROPY_TEST_SURREAL_URL,
+  ENTROPY_TEST_SURREAL_USER and ENTROPY_TEST_SURREAL_PASSWORD. The root test
+  credentials are used to create and drop a unique namespace per test; the
+  controller uses an encrypted database-scoped credential instead.
+  To run m60/m84 on that server, add ENTROPY_TEST_STATS_EXTERNAL=1.
+  To collect timings:
+    python3 scripts/test-rust-offline-pricing.py cargo test --workspace --locked --test m105_storage soak_stats_and_transcript_search -- --ignored --nocapture
+
+Soak timings: 100,000 usage rows and 10,000 sessions per backend
+  Seven queries per path, scoped to one project (10,000 usage rows and
+  1,000 sessions; 100 transcript matches). Debug build. Times in
+  milliseconds; no pass/fail latency threshold.
+  SQLite: stats median 88.500 (max 101.075);
+          transcript search median 9.978 (max 11.315).
+  Embedded SurrealKV: stats median 515.312 (max 772.695);
+                      transcript search median 69.372 (max 160.321).
+  External SurrealDB: not measured: stopped to free the shared build queue
+                     and disk.
+  The first soak reached the external write stage, then the quiet build
+  gate's one-hour hold limit stopped it. The external-only retry was stopped
+  before the query measurements. For a separate run, select surreal-external
+  with ENTROPY_SOAK_BACKEND.
