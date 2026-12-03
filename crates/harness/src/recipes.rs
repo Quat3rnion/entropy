@@ -304,7 +304,11 @@ fn parse(c: &Controller, project: &str, text: &str) -> Result<Recipe, String> {
         || recipe.version > i64::MAX as u64
         || recipe.description.trim().is_empty()
         || recipe.description.len() > 1024
-        || recipe.environment.as_ref().is_some_and(|e| !name_ok(e))
+        || recipe.environment.as_ref().is_some_and(|name| {
+            name.trim().is_empty()
+                || name.chars().count() > 100
+                || name.chars().any(char::is_control)
+        })
         || recipe
             .budget
             .as_ref()
@@ -635,6 +639,9 @@ impl Node {
     fn revalidate(&self, catalog: &Catalog<'_>) -> Result<(), String> {
         authority(catalog.c, catalog.project, &self.recipe)?;
         bind(&self.recipe, self.pin.parameters.clone(), &catalog.refs)?;
+        if let Some(name) = &self.recipe.environment {
+            catalog.c.recipe_environment_id(catalog.project, name)?;
+        }
         self.children
             .values()
             .try_for_each(|child| child.revalidate(catalog))

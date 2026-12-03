@@ -9,6 +9,7 @@ use crate::board::{plan, CardStatus};
 use crate::card_run::{CardRunOutcome, CardStream};
 use crate::chat_model::ChatEvent;
 use crate::chat_tools::{Failover, ProviderAdapter};
+use crate::environments::Runtime as Environment;
 use crate::lifecycle::{TerminalKind, WorkerRun};
 use crate::sandbox::Sandbox;
 use crate::subagents::Cancellation;
@@ -123,6 +124,7 @@ pub(crate) fn run(
     }
     let attempt = format!("attempt-{}", uuid::Uuid::new_v4());
     if !c.reserve_card(&card.project_id, id, &attempt)? {
+        c.board.recipe_set_retry(id, true).map_err(error)?;
         return report(
             c,
             &card,
@@ -130,6 +132,7 @@ pub(crate) fn run(
             Some("No work slot is available".into()),
         );
     }
+    c.board.recipe_set_retry(id, false).map_err(error)?;
     // Read the current projection after claiming. An approval in another
     // request can move the card from plan_ready to ready before this claim.
     card = c.board.card(id).map_err(error)?;
@@ -174,7 +177,15 @@ pub(crate) fn run(
         if settings.plan_mode {
             runtime.gate("@project-plan", "Run the pinned recipe in this project")?;
         }
-        runtime.node(&snapshot.root, "", &Values::new(), &[])
+        runtime.node(
+            &snapshot.root,
+            "",
+            &Values::new(),
+            Scope {
+                ceilings: &[],
+                environment: None,
+            },
+        )
     });
     let failure = |reason: Option<String>| {
         json!({
@@ -218,6 +229,7 @@ pub(crate) fn run(
         }
         Err(Stop::Capacity(reason)) => {
             runtime.terminal(TerminalKind::Blocked)?;
+            c.board.recipe_set_retry(id, true).map_err(error)?;
             c.board.retry_attempt(&attempt).map_err(error)?;
             ("waiting_on_model", Some(reason))
         }
@@ -276,6 +288,12 @@ struct Runtime<'a> {
     ctx: ToolContext<'a>,
 }
 
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    ceilings: &'a [PermissionSet],
+    environment: Option<&'a Environment>,
+}
+
 impl Runtime<'_> {
     fn heartbeat(&self, note: &str) -> Outcome<()> {
         self.c
@@ -301,12 +319,10 @@ impl Runtime<'_> {
     }
 
     fn current(&self, id: &str) -> Outcome<Option<Value>> {
-        Ok(self
-            .c
+        self.c
             .board
-            .recipe_progress(&self.card.id)
-            .map_err(error)?
-            .remove(id))
+            .recipe_step(&self.card.id, id)
+            .map_err(|e| error(e).into())
     }
 
     fn gate(&self, key: &str, label: &str) -> Outcome<()> {
@@ -325,63 +341,63 @@ impl Runtime<'_> {
         node: &Node,
         path: &str,
         input: &Values,
-        inherited: &[PermissionSet],
+        inherited: Scope<'_>,
     ) -> Outcome<String> {
-        // Until the environments lane is integrated, a named environment
-        // must never fall back to host execution.
-        if let Some(name) = &node.recipe.environment {
-            return Err(
-                format!("Recipe environment {name} is not available on this controller").into(),
-            );
-        }
-        let mut ceilings = inherited.to_vec();
+        let environment = if path.is_empty() || node.recipe.environment.is_some() {
+            let settings = self
+                .c
+                .board
+                .project_settings(&self.card.project_id)
+                .map_err(error)?;
+            self.c.environment_for_recipe(
+                self.card,
+                self.worker,
+                &self.ctx.root,
+                &settings,
+                node.recipe.environment.as_deref().map(|name| (path, name)),
+            )?
+        } else {
+            None
+        };
+        let mut ceilings = inherited.ceilings.to_vec();
         ceilings.push(ceiling(&node.recipe));
+        let scope = Scope {
+            ceilings: &ceilings,
+            environment: environment.as_ref().or(inherited.environment),
+        };
         let mut outputs = input.clone();
         let mut last = self.prompt(
             node,
             &format!("{path}prompt"),
             &node.recipe.prompt,
             &outputs,
-            &ceilings,
+            scope,
         )?;
         outputs.insert("prompt".into(), last.clone().into());
         let mut children_ceilings = ceilings.clone();
         let agent = agent(self.c, &self.card.project_id, &node.recipe.agent)?;
         children_ceilings.push(self.c.permissions.get(&agent.name)?);
+        let child_scope = Scope {
+            ceilings: &children_ceilings,
+            ..scope
+        };
         for step in &node.recipe.steps {
             if step.approval {
                 let key = format!("{path}{}", step.id);
                 self.gate(&key, &format!("Continue to recipe step {key}"))?;
             }
             if step.parallel.is_empty() {
-                last = self.member(
-                    node,
-                    step,
-                    &step.id,
-                    path,
-                    &outputs,
-                    &ceilings,
-                    &children_ceilings,
-                )?;
+                last = self.member(node, step, &step.id, path, &outputs, scope, child_scope)?;
                 outputs.insert(step.id.clone(), last.clone().into());
             } else {
-                let results = std::thread::scope(|scope| {
+                let results = std::thread::scope(|threads| {
                     step.parallel
                         .iter()
                         .map(|member| {
                             let key = format!("{}/{}", step.id, member.id);
-                            let (outputs, ceilings, children_ceilings) =
-                                (&outputs, &ceilings, &children_ceilings);
-                            scope.spawn(move || {
-                                self.member(
-                                    node,
-                                    member,
-                                    &key,
-                                    path,
-                                    outputs,
-                                    ceilings,
-                                    children_ceilings,
-                                )
+                            let outputs = &outputs;
+                            threads.spawn(move || {
+                                self.member(node, member, &key, path, outputs, scope, child_scope)
                             })
                         })
                         .collect::<Vec<_>>()
@@ -416,7 +432,7 @@ impl Runtime<'_> {
             }
         }
         for (name, command) in &node.recipe.checks {
-            self.check(node, &format!("{path}check:{name}"), command, &ceilings)?;
+            self.check(node, &format!("{path}check:{name}"), command, scope)?;
         }
         Ok(last)
     }
@@ -428,12 +444,12 @@ impl Runtime<'_> {
         key: &str,
         path: &str,
         outputs: &Values,
-        ceilings: &[PermissionSet],
-        children_ceilings: &[PermissionSet],
+        scope: Scope<'_>,
+        child_scope: Scope<'_>,
     ) -> Outcome<String> {
         let id = format!("{path}{key}");
         if let Some(child) = node.children.get(key) {
-            self.node(child, &format!("{id}/"), outputs, children_ceilings)
+            self.node(child, &format!("{id}/"), outputs, child_scope)
         } else {
             self.prompt(
                 node,
@@ -443,7 +459,7 @@ impl Runtime<'_> {
                     .as_deref()
                     .ok_or("Missing step prompt".to_string())?,
                 outputs,
-                ceilings,
+                scope,
             )
         }
     }
@@ -454,7 +470,7 @@ impl Runtime<'_> {
         id: &str,
         template: &str,
         outputs: &Values,
-        ceilings: &[PermissionSet],
+        scope: Scope<'_>,
     ) -> Outcome<String> {
         let mut prompt = node.render(template)?;
         if !outputs.is_empty() {
@@ -475,7 +491,7 @@ impl Runtime<'_> {
                 &prompt,
                 Some(planner),
                 true,
-                ceilings,
+                scope,
             )?;
             prompt.push_str("\n\nRead-only planner draft:\n");
             prompt.push_str(&draft);
@@ -485,7 +501,7 @@ impl Runtime<'_> {
             .editor_model
             .as_ref()
             .or(agent.editor_model.as_ref());
-        self.infer(node, &agent, id, &prompt, editor, false, ceilings)
+        self.infer(node, &agent, id, &prompt, editor, false, scope)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -497,7 +513,7 @@ impl Runtime<'_> {
         prompt: &str,
         target: Option<&PhaseTarget>,
         planning: bool,
-        ceilings: &[PermissionSet],
+        scope: Scope<'_>,
     ) -> Outcome<String> {
         if let Some(evidence) = self.current(id)? {
             match evidence["state"].as_str() {
@@ -607,7 +623,8 @@ impl Runtime<'_> {
             }),
             observer: Some(&observer),
             delegated_tools: Some(&node.recipe.tools),
-            permission_ceilings: ceilings,
+            permission_ceilings: scope.ceilings,
+            environment: scope.environment,
             plan_read_only: planning,
             phase: if planning {
                 Some(crate::model_routing::RunPhase::Planner)
@@ -723,16 +740,11 @@ impl Runtime<'_> {
         }
     }
 
-    fn check(
-        &self,
-        node: &Node,
-        id: &str,
-        command: &str,
-        ceilings: &[PermissionSet],
-    ) -> Outcome<()> {
+    fn check(&self, node: &Node, id: &str, command: &str, scope: Scope<'_>) -> Outcome<()> {
         if let Some(evidence) = self.current(id)? {
             return match evidence["state"].as_str() {
-                Some("passed" | "not_run") => Ok(()),
+                Some("passed") => Ok(()),
+                Some("not_run") if command.trim().is_empty() => Ok(()),
                 _ => Err(format!(
                     "Recipe check {id} did not pass; it will not replay automatically"
                 )
@@ -746,9 +758,9 @@ impl Runtime<'_> {
             );
         }
         const TOOL: &str = "managed_shell";
-        authority(self.c, &self.card.project_id, &node.recipe)?;
+        let agent = authority(self.c, &self.card.project_id, &node.recipe)?;
         let args = json!({"command": command});
-        let ctx = self.with_owner(&node.recipe.agent);
+        let ctx = self.with_owner(&agent.name);
         let policy = CallPolicy {
             store: &self.c.permissions,
             scope: ApprovalScope {
@@ -756,14 +768,14 @@ impl Runtime<'_> {
                 session: None,
                 caller: &self.card.id,
             },
-            agent: &node.recipe.agent,
+            agent: &agent.name,
             ctx: &ctx,
             plan_read_only: false,
-            ceilings,
+            ceilings: scope.ceilings,
         };
         let event = crate::plugin_api::envelope(
             "tool_call",
-            json!({"tool":TOOL,"arguments":args,"agent":node.recipe.agent,"card_id":self.card.id}),
+            json!({"tool":TOOL,"arguments":args,"agent":agent.name,"card_id":self.card.id}),
         );
         let allowed = self
             .c
@@ -811,14 +823,22 @@ impl Runtime<'_> {
                 .map_err(error)?,
             read_only: false,
             state_dir: Some(self.c.dir.clone()),
+            environment: scope.environment.cloned(),
         };
-        let process =
+        let mut process =
             crate::execution::ManagedProcess::new(&ctx.workspace, &ctx.card_id, &ctx.owner)
                 .with_sandbox(sandbox);
-        let result = process.run(
-            "/usr/bin/timeout",
-            &["--kill-after=1s", "120s", "sh", "-c", command],
-        );
+        let result = if let Some(environment) = scope.environment {
+            for (name, value) in environment.secret_env() {
+                process = process.with_secret_env(name, value.clone());
+            }
+            process.run("timeout", &["-k", "1", "120", "sh", "-c", command])
+        } else {
+            process.run(
+                "/usr/bin/timeout",
+                &["--kill-after=1s", "120s", "sh", "-c", command],
+            )
+        };
         match result {
             Ok(observed) => {
                 let passed = observed.exit_status == 0;

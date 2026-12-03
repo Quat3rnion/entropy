@@ -1213,11 +1213,17 @@ impl Controller {
             let cards = self.board.cards(&project.id).map_err(|e| e.to_string())?;
             for card in cards.iter().filter(|card| card.status == CardStatus::Ready) {
                 if card.recipe.is_some() {
-                    outcomes.push(crate::card_run::run_card(
-                        self,
-                        &card.id,
-                        &Default::default(),
-                    )?);
+                    if self
+                        .board
+                        .recipe_retry(&card.id)
+                        .map_err(|e| e.to_string())?
+                    {
+                        outcomes.push(crate::card_run::run_card(
+                            self,
+                            &card.id,
+                            &Default::default(),
+                        )?);
+                    }
                     continue;
                 }
                 if self

@@ -98,6 +98,15 @@ impl Fixture {
     }
 
     fn provider(&self) -> std::sync::mpsc::Receiver<String> {
+        self.provider_answer(
+            |_, prompt| json!({"content":format!("Output for {}", prompt.lines().next().unwrap())}),
+        )
+    }
+
+    fn provider_answer(
+        &self,
+        respond: impl Fn(&Value, &str) -> Value + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<String> {
         use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
         let server = Server::http("127.0.0.1:0").unwrap();
         self.controller
@@ -127,9 +136,9 @@ impl Fixture {
                 if send.send(prompt.clone()).is_err() {
                     break;
                 }
-                let response = format!("Output for {}", prompt.lines().next().unwrap());
+                let response = respond(&body, &prompt);
                 req.respond(Response::from_string(
-                    json!({"choices":[{"message":{"content":response}}]}).to_string(),
+                    json!({"choices":[{"message":response}]}).to_string(),
                 ))
                 .unwrap();
             }
@@ -425,4 +434,111 @@ fn viewers_cannot_create_edit_schedule_or_run_a_recipe() {
             .0,
         403
     );
+}
+
+#[test]
+fn a_named_environment_overrides_the_project_default_for_steps_and_checks() {
+    use std::process::Command;
+    if !Command::new("docker")
+        .args(["version", "--format", "{{.Server.Version}}"])
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        assert_ne!(std::env::var("ENTROPY_REQUIRE_DOCKER").as_deref(), Ok("1"));
+        eprintln!("Skipped Docker integration: Docker is not reachable");
+        return;
+    }
+    let f = Fixture::new();
+    f.allow_shell();
+    let owner: String = rusqlite::Connection::open(f.controller.dir.join("environments/state.db"))
+        .unwrap()
+        .query_row("SELECT id FROM owner", [], |r| r.get(0))
+        .unwrap();
+    struct RemoveImages(String);
+    impl Drop for RemoveImages {
+        fn drop(&mut self) {
+            let filter = format!("label=org.entropy.environment-owner={}", self.0);
+            if let Ok(images) = std::process::Command::new("docker")
+                .args(["image", "ls", "-aq", "--filter", &filter])
+                .output()
+            {
+                for image in String::from_utf8_lossy(&images.stdout).lines() {
+                    let _ = std::process::Command::new("docker")
+                        .args(["image", "rm", image])
+                        .output();
+                }
+            }
+        }
+    }
+    let _cleanup = RemoveImages(owner);
+    let requests = f.provider_answer(|body, _| {
+        if let Some(tool) = body["messages"].as_array().unwrap().iter().find(|m| m["role"] == "tool") {
+            assert!(tool["content"].as_str().unwrap().contains("named-docker"), "{tool}");
+            json!({"content":"The model step observed named-docker."})
+        } else {
+            json!({"tool_calls":[{"id":"docker-check","type":"function","function":{
+                "name":"managed_shell",
+                "arguments":json!({"command":"test -f /etc/alpine-release && printf '%s' \"$RECIPE_BACKEND\""}).to_string()
+            }}]})
+        }
+    });
+    let collection = format!("/api/projects/{}/environments", f.project);
+    let create = |name, value| {
+        let (status, env) = f.call(
+            "POST",
+            &collection,
+            json!({"name":name,"image":"alpine:3.23","variables":{"RECIPE_BACKEND":value}}),
+        );
+        assert_eq!(status, 201, "{env}");
+        env
+    };
+    let default = create("Default environment", "wrong");
+    create("Recipe environment", "named-docker");
+    let (status, selected) = f.call(
+        "PUT",
+        &format!("/api/projects/{}/environment", f.project),
+        json!({"environment_id":default["id"]}),
+    );
+    assert_eq!(status, 200, "{selected}");
+    let source = RECIPE.replace("[parameters.item]", r#"
+environment = "Recipe environment"
+tools = ["managed_shell"]
+[checks]
+docker = '''test "$RECIPE_BACKEND" = named-docker && test -f /etc/alpine-release && printf '%s' "$RECIPE_BACKEND"'''
+[parameters.item]"#);
+    f.write("example", &source.replace("Recipe environment", "Unknown"));
+    let (status, failed) = f.call(
+        "POST",
+        &f.recipes("/example/run"),
+        json!({"parameters":{"item":"test"}}),
+    );
+    assert_eq!(status, 201, "{failed}");
+    assert!(
+        failed["outcome"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown"),
+        "{failed}"
+    );
+    assert_eq!(requests.try_iter().count(), 0);
+    f.write("example", &source);
+    let (status, run) = f.call(
+        "POST",
+        &f.recipes("/example/run"),
+        json!({"parameters":{"item":"test"}}),
+    );
+    assert_eq!(status, 201, "{run}");
+    assert_eq!(run["outcome"]["status"], "review", "{run}");
+    assert_eq!(
+        run["outcome"]["steps_summary"][0]["evidence"]["output"],
+        "The model step observed named-docker."
+    );
+    assert_eq!(
+        run["outcome"]["checks"]["check:docker"]["output"]
+            .as_str()
+            .unwrap()
+            .trim(),
+        "named-docker"
+    );
+    assert_eq!(run["outcome"]["checks"]["check:docker"]["exit_code"], 0);
 }

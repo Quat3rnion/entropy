@@ -6,7 +6,8 @@ use serde_json::Value;
 pub(super) fn initialize(conn: &Connection) -> Result<(), BoardError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS recipe_runs (
-            card_id TEXT PRIMARY KEY, snapshot TEXT NOT NULL, limit_usd REAL
+            card_id TEXT PRIMARY KEY, snapshot TEXT NOT NULL, limit_usd REAL,
+            retry INTEGER NOT NULL DEFAULT 0
          );
          CREATE TABLE IF NOT EXISTS recipe_progress (
             card_id TEXT NOT NULL, step TEXT NOT NULL, evidence TEXT NOT NULL,
@@ -19,7 +20,7 @@ pub(super) fn initialize(conn: &Connection) -> Result<(), BoardError> {
 pub(super) fn insert(conn: &Connection, card: &str, snapshot: &Snapshot) -> Result<(), BoardError> {
     let text = serde_json::to_string(snapshot).map_err(corrupt)?;
     conn.execute(
-        "INSERT INTO recipe_runs VALUES (?1, ?2, ?3)",
+        "INSERT INTO recipe_runs (card_id, snapshot, limit_usd) VALUES (?1, ?2, ?3)",
         params![card, text, snapshot.limit_usd],
     )
     .map_err(board_io)?;
@@ -27,6 +28,26 @@ pub(super) fn insert(conn: &Connection, card: &str, snapshot: &Snapshot) -> Resu
 }
 
 impl Board {
+    pub(crate) fn recipe_set_retry(&self, id: &str, pending: bool) -> Result<(), BoardError> {
+        self.lock()?
+            .execute(
+                "UPDATE recipe_runs SET retry=?2 WHERE card_id=?1",
+                params![id, pending],
+            )
+            .map_err(board_io)?;
+        Ok(())
+    }
+
+    pub(crate) fn recipe_retry(&self, id: &str) -> Result<bool, BoardError> {
+        self.lock()?
+            .query_row(
+                "SELECT retry FROM recipe_runs WHERE card_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(board_io)
+    }
+
     pub(crate) fn recipe_snapshot(&self, card: &str) -> Result<Snapshot, BoardError> {
         let text: String = self
             .lock()?
@@ -70,6 +91,20 @@ impl Board {
             Ok((key, serde_json::from_str(&text).map_err(corrupt)?))
         })
         .collect()
+    }
+
+    pub(crate) fn recipe_step(&self, id: &str, step: &str) -> Result<Option<Value>, BoardError> {
+        let text: Option<String> = self
+            .lock()?
+            .query_row(
+                "SELECT evidence FROM recipe_progress WHERE card_id=?1 AND step=?2",
+                params![id, step],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(board_io)?;
+        text.map(|text| serde_json::from_str(&text).map_err(corrupt))
+            .transpose()
     }
 
     pub(crate) fn recipe_record(

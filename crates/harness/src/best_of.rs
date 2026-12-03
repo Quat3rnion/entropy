@@ -125,6 +125,11 @@ fn resolve(
 pub(crate) fn start(c: &Controller, card: &str, input: Start) -> Result<Value, BoardError> {
     let id = input.request_id.to_string();
     let card = c.board.card(card)?;
+    if card.recipe.is_some() {
+        return Err(BoardError::Io(
+            "Recipe cards cannot start a best-of batch.".into(),
+        ));
+    }
     if c.board.best_of_known(&card.id, &id)? {
         return Ok(c.board.best_of_view(&card.id, Some(&id))?);
     }

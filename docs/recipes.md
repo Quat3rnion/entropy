@@ -78,9 +78,10 @@ Rejecting an approval cancels the run. An optional `planner_model` and
 `editor_model` select the read-only planning and execution models. Each is
 either `{ route = "route-name" }` or
 `{ provider_id = "provider-id", model = "model-id" }`. The planner's draft
-is added to the editor's input. If `environment` is absent, the run uses
-the project's default execution settings. A controller that cannot resolve
-a specified environment refuses the run instead of using the host.
+is added to the editor's input. Set `environment` to the exact name of a
+registered environment in this project. It overrides the project default
+for tools and checks. A sub-recipe without a name uses its parent's
+environment. The controller refuses an unknown name without using the host.
 
 Checks require `managed_shell` and run only after the recipe's steps.
 The inspector records the exit code and output. Empty or unavailable
