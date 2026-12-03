@@ -1,0 +1,81 @@
+M88: served chat first-delta latency
+
+Finding
+- The quiet build gate does not isolate host I/O. Agent shells use
+  SCHED_IDLE and idle I/O. A user service used SCHED_OTHER and default I/O;
+  a user scope still inherited the idle classes.
+- No first bad merge was reproducible. The earliest tested revision
+  already failed. M84 added another synchronous write on the request path.
+  The empty fixture had no due goal, and M85's card repo map was not set.
+- Under the quiet gate, with five isolated M51 runs at each revision,
+  the number of failures and highest time to first delta were:
+    968ff04 (before M84): 1/5, 1.607 s
+    d8e5249 (M84's first parent): 0/5, 0.993 s
+    1eabb49 (M84 merge): 1/5, 7.794 s
+    2c3072b (M86 merge): 1/5, 2.561 s
+  In a separate quiet-gate user service: 968ff04 failed 1/5 at 5.631 s;
+  unmodified 0073f9d failed 1/5 at 8.228 s.
+- At 0073f9d, one failure took 7.628 s. Of that, 7.610 s elapsed
+  between SSE headers and the start of provider client setup. The usage
+  commit took 0.672 ms. The provider flushed its first chunk 0.233 ms
+  before the test read the delta.
+- A second failure took 2.173 s: the workstation brief took 0.742 s,
+  trace startup took 0.201 s, and the usage intent took 1.199 s. The
+  controller's initial spending check took less than 1 ms. Sync tracing
+  also caught cold terminal schema creation on this read-only path and
+  three file syncs per M84 rollback-journal intent transaction.
+
+Change and durability
+- Terminal summaries open existing storage read-only and do not create a
+  database or a schema. A missing file or table means no saved terminals.
+- Disk-backed usage and trace stores use SQLite WAL with synchronous=FULL.
+  Each steady-state commit syncs the WAL before returning. A checkpoint
+  can cause additional syncs. We did not use NORMAL, which can lose a
+  committed intent after power loss.
+- The request intent still commits before any provider HTTP dispatch.
+  A failed intent still prevents dispatch. Another connection can read
+  the unfinished intent as unpriced before the provider returns.
+  When power fails, SQLite can recover a committed intent from the WAL,
+  subject to the filesystem honoring sync. The change does not replay an
+  uncertain call. The state backup uses SQLite .backup, not a copy of the
+  main file alone.
+
+Regression
+- cargo test -p harness --test m88_chat_latency -- --nocapture
+  The Linux integration test counts fsync/fdatasync calls to the terminal,
+  trace, and usage database files in-process. A mock provider waits for
+  the first delta before closing, so later commits cannot satisfy this
+  assertion. The mock checks the intent from a second SQLite connection.
+  RED: terminals=3, traces=3, usage=3. GREEN: terminals=0, traces=1,
+  usage=1 (one trace start and one durable intent).
+- cargo test -p harness --lib summaries_read_existing_rows_and_do_not_create_storage
+  RED created a database while reading. GREEN covers a missing database,
+  an existing database with no terminal schema, and a populated store.
+
+Verification
+- The 1.4 s threshold and the served SSE test did not change.
+- Commands ran through build-gate.sh quiet. The regular service sets
+  -p IOWeight=100 -p LimitNOFILE=65536 with CARGO_BUILD_JOBS=2,
+  CARGO_PROFILE_{TEST,DEV}_DEBUG=0, TMPDIR=/arboretum, and
+  CARGO_TARGET_DIR=/arboretum/entropy-wt-latency-target.
+- With the fix, cargo test -p harness --test m51_chat_stream passed
+  5/5 runs in a regular service with default test parallelism. The served
+  test alone also passed 5/5 in a regular service. An earlier full-binary
+  run missed the limit at 2.998 s. Inherited idle classes passed 5/5 in
+  parallel but only 3/5 in isolation (failures at 14.006 s and 3.184 s).
+  Parallel siblings are not a necessary condition for the delay.
+- Five additional instrumented runs in a regular service saw the first
+  delta at 588, 37, 200, 531, and 80 ms. In the slowest of those, the
+  trace WAL sync took 365 ms and the usage WAL sync took 192 ms.
+  Five additional instrumented idle runs passed (84 to 321 ms).
+  The workstation brief took at most 1.2 ms across all ten runs.
+- The first cargo test --workspace --no-fail-fast run passed 550 and
+  ignored 3; 6 M58 tests failed to open setup databases. Its user
+  service had a 1024-file soft limit. With LimitNOFILE=65536, the
+  focused retest passed M38 (5), M58 (14), M59 (10), M60 (6),
+  the M61 redirect (1), M84 (9), M86 (3), M9 traces (3), M70 (7)
+  and M71 (6).
+- The corrected cargo test --workspace --no-fail-fast run passed 556,
+  failed 0, and ignored 3. Restored M1.5, M2.5, and M7.4 generated
+  evidence after the run.
+- cargo fmt --all -- --check and git diff --check passed.

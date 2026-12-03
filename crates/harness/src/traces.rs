@@ -56,7 +56,9 @@ impl TraceStore {
     pub fn open(path: &Path) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(db_error)?;
         conn.execute_batch(
-            "PRAGMA foreign_keys=ON;
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=FULL;
+             PRAGMA foreign_keys=ON;
              CREATE TABLE IF NOT EXISTS trace_sessions (
                  id TEXT PRIMARY KEY, agent TEXT NOT NULL, goal TEXT NOT NULL,
                  status TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT
