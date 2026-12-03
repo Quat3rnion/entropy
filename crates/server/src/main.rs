@@ -16,6 +16,30 @@ fn main() {
         .unwrap_or(2);
     let dir = PathBuf::from(&state);
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if matches!(
+        args.first().map(String::as_str),
+        Some("store-configure" | "surreal-credentials")
+    ) {
+        let result = match args.as_slice() {
+            [command, mode, extra @ ..] if command == "store-configure" => {
+                harness::storage::configure(&dir, mode, extra)
+            }
+            [command, username] if command == "surreal-credentials" => {
+                let mut password = String::new();
+                io::stdin().take(32_771).read_to_string(&mut password)
+                    .map_err(|_| "Cannot read the SurrealDB password.".to_string())
+                    .and_then(|_| harness::storage::save_credentials(
+                        &dir, username, password.trim_end_matches(['\r', '\n']),
+                    ))
+            }
+            _ => Err("Usage: entropy-server store-configure MODE [URL NS DB SYNC] or entropy-server surreal-credentials USER < private-file".into()),
+        };
+        if let Err(err) = result {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if matches!(args.first().map(String::as_str), Some("messaging-secret")) {
         let result = (|| {
             let [_, platform, field] = args.as_slice() else {

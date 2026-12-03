@@ -3,13 +3,24 @@
 //! into a run automatically.
 
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
-use serde::Serialize;
-use std::{fmt, path::Path, time::Duration};
+use serde::{Deserialize, Serialize};
+use std::{
+    fmt,
+    path::Path,
+    sync::{Mutex, MutexGuard},
+    time::Duration,
+};
 use uuid::Uuid;
+
+#[cfg(not(target_os = "android"))]
+#[path = "storage/memory.rs"]
+mod adapter;
+#[cfg(not(target_os = "android"))]
+use adapter::SurrealStorage;
 
 /// Visibility of a memory item. A private preference belongs to a user in
 /// one project, not to every project that user can access.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MemoryScope {
     Project { project: String },
@@ -18,7 +29,7 @@ pub enum MemoryScope {
 }
 
 /// Inspectable current revision and the source of its text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryEntry {
     pub id: String,
     pub scope: MemoryScope,
@@ -29,7 +40,7 @@ pub struct MemoryEntry {
 
 /// Transcript entry scoped to the current project and user. The session ID
 /// is the source; this is not a learned fact or preference.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionHistory {
     pub id: String,
     pub session: String,
@@ -43,6 +54,7 @@ pub enum MemoryError {
     NotFound,
     Conflict,
     Storage(rusqlite::Error),
+    Backend(String),
 }
 
 impl fmt::Display for MemoryError {
@@ -51,6 +63,7 @@ impl fmt::Display for MemoryError {
             Self::NotFound => f.write_str("memory item not found"),
             Self::Conflict => f.write_str("memory revision is stale"),
             Self::Storage(err) => write!(f, "memory storage: {err}"),
+            Self::Backend(err) => write!(f, "memory storage: {err}"),
         }
     }
 }
@@ -63,9 +76,29 @@ impl From<rusqlite::Error> for MemoryError {
     }
 }
 
-/// Durable memory catalog. Each caller can open an independent connection.
-pub struct MemoryStore {
-    db: Connection,
+crate::store_facade::store_facade! {
+    /// Durable memory catalog. Each caller can open an independent connection.
+    MemoryStore(MemoryStorage, SqliteMemoryStore) -> MemoryError;
+    []
+    fn insert(&self, scope: MemoryScope, source: &str, text: &str) -> Result<MemoryEntry, MemoryError>;
+    fn change(&self, project: &str, user: &str, selection: EditableScope, id: &str, revision: i64, correction: Option<(&str, &str)>) -> Result<Option<MemoryEntry>, MemoryError>;
+    fn inspect(&self, project: &str, user: &str, id: &str) -> Result<Option<MemoryEntry>, MemoryError>;
+    fn context(&self, project: &str, user: &str) -> Result<Vec<MemoryEntry>, MemoryError>;
+    fn append_history(&self, project: &str, user: &str, session: &str, text: &str) -> Result<SessionHistory, MemoryError>;
+    fn search_history(&self, project: &str, user: &str, needle: &str) -> Result<Vec<SessionHistory>, MemoryError>;
+    fn inspect_history(&self, project: &str, user: &str, id: &str) -> Result<Option<SessionHistory>, MemoryError>;
+    fn change_history(&self, project: &str, user: &str, id: &str, revision: i64, text: Option<&str>) -> Result<Option<SessionHistory>, MemoryError>;
+}
+
+#[derive(Clone, Copy)]
+enum EditableScope {
+    Local,
+    Global,
+}
+
+#[derive(Debug)]
+struct SqliteMemoryStore {
+    db: Mutex<Connection>,
 }
 
 /// Worker-visible scope. It cannot create, correct, or forget global items.
@@ -111,27 +144,6 @@ fn history(row: &Row<'_>) -> rusqlite::Result<SessionHistory> {
 }
 
 impl MemoryStore {
-    /// Open the catalog and enable SQLite's secure deletion for live pages.
-    pub fn open(path: &Path) -> Result<Self, MemoryError> {
-        let db = Connection::open(path)?;
-        db.busy_timeout(Duration::from_secs(5))?;
-        db.execute_batch(
-            "PRAGMA secure_delete = ON;
-             CREATE TABLE IF NOT EXISTS memory_items (
-                 id TEXT PRIMARY KEY, kind TEXT NOT NULL
-                     CHECK (kind IN ('project', 'private', 'global')),
-                 project TEXT NOT NULL, owner TEXT NOT NULL,
-                 source TEXT NOT NULL, revision INTEGER NOT NULL, text TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS memory_history (
-                 id TEXT PRIMARY KEY, project TEXT NOT NULL, owner TEXT NOT NULL,
-                 session TEXT NOT NULL, revision INTEGER NOT NULL, text TEXT NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS memory_history_scope ON memory_history(project, owner);",
-        )?;
-        Ok(Self { db })
-    }
-
     /// Bind a view to the trusted project and user identities.
     pub fn view<'a>(&'a self, project: &'a str, user: &'a str) -> MemoryView<'a> {
         MemoryView {
@@ -155,14 +167,50 @@ impl MemoryStore {
         source: &str,
         text: &str,
     ) -> Result<MemoryEntry, MemoryError> {
-        self.change("", "", GLOBAL, id, revision, Some((source, text)))?
-            .ok_or(MemoryError::NotFound)
+        self.change(
+            "",
+            "",
+            EditableScope::Global,
+            id,
+            revision,
+            Some((source, text)),
+        )?
+        .ok_or(MemoryError::NotFound)
     }
 
     /// Explicit operator action: forget a global convention.
     pub fn forget_convention(&self, id: &str, revision: i64) -> Result<(), MemoryError> {
-        self.change("", "", GLOBAL, id, revision, None)?;
+        self.change("", "", EditableScope::Global, id, revision, None)?;
         Ok(())
+    }
+}
+
+impl SqliteMemoryStore {
+    /// Open the catalog and enable SQLite's secure deletion for live pages.
+    fn open(path: &Path) -> Result<Self, MemoryError> {
+        let db = Connection::open(path)?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.execute_batch(
+            "PRAGMA secure_delete = ON;
+             CREATE TABLE IF NOT EXISTS memory_items (
+                 id TEXT PRIMARY KEY, kind TEXT NOT NULL
+                     CHECK (kind IN ('project', 'private', 'global')),
+                 project TEXT NOT NULL, owner TEXT NOT NULL,
+                 source TEXT NOT NULL, revision INTEGER NOT NULL, text TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS memory_history (
+                 id TEXT PRIMARY KEY, project TEXT NOT NULL, owner TEXT NOT NULL,
+                 session TEXT NOT NULL, revision INTEGER NOT NULL, text TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS memory_history_scope ON memory_history(project, owner);",
+        )?;
+        Ok(Self { db: Mutex::new(db) })
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Connection>, MemoryError> {
+        self.db
+            .lock()
+            .map_err(|_| MemoryError::Storage(rusqlite::Error::UnwindingPanic))
     }
 
     fn insert(
@@ -177,7 +225,7 @@ impl MemoryStore {
             MemoryScope::Private { project, user } => ("private", project.as_str(), user.as_str()),
             MemoryScope::Global => ("global", "", ""),
         };
-        Ok(self.db.query_row(
+        Ok(self.lock()?.query_row(
             "INSERT INTO memory_items (id, kind, project, owner, source, revision, text)
              VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6) RETURNING *",
             params![id, kind, project, owner, source, text],
@@ -190,12 +238,17 @@ impl MemoryStore {
         &self,
         project: &str,
         user: &str,
-        predicate: &str,
+        selection: EditableScope,
         id: &str,
         revision: i64,
         correction: Option<(&str, &str)>,
     ) -> Result<Option<MemoryEntry>, MemoryError> {
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let db = self.lock()?;
+        let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+        let predicate = match selection {
+            EditableScope::Local => LOCAL,
+            EditableScope::Global => GLOBAL,
+        };
         let current: i64 = tx
             .query_row(
                 &format!("SELECT revision FROM memory_items WHERE {predicate} AND id = ?3"),
@@ -253,24 +306,12 @@ impl MemoryView<'_> {
 
     /// Read one item if it is visible to the current run.
     pub fn inspect(&self, id: &str) -> Result<Option<MemoryEntry>, MemoryError> {
-        Ok(self
-            .store
-            .db
-            .query_row(
-                &format!("SELECT * FROM memory_items WHERE {VISIBLE} AND id = ?3"),
-                params![self.project, self.user, id],
-                entry,
-            )
-            .optional()?)
+        self.store.inspect(self.project, self.user, id)
     }
 
     /// Load only visible facts, preferences, and explicitly shared rules.
     pub fn context(&self) -> Result<Vec<MemoryEntry>, MemoryError> {
-        let mut stmt = self.store.db.prepare(&format!(
-            "SELECT * FROM memory_items WHERE {VISIBLE} ORDER BY rowid"
-        ))?;
-        let rows = stmt.query_map(params![self.project, self.user], entry)?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        self.store.context(self.project, self.user)
     }
 
     /// Replace local text and source if the caller has the current revision.
@@ -285,7 +326,7 @@ impl MemoryView<'_> {
             .change(
                 self.project,
                 self.user,
-                LOCAL,
+                EditableScope::Local,
                 id,
                 revision,
                 Some((source, text)),
@@ -295,48 +336,31 @@ impl MemoryView<'_> {
 
     /// Delete a local item if the caller has the current revision.
     pub fn forget(&self, id: &str, revision: i64) -> Result<(), MemoryError> {
-        self.store
-            .change(self.project, self.user, LOCAL, id, revision, None)?;
+        self.store.change(
+            self.project,
+            self.user,
+            EditableScope::Local,
+            id,
+            revision,
+            None,
+        )?;
         Ok(())
     }
 
     /// Append a transcript entry to this user's project history.
     pub fn append_history(&self, session: &str, text: &str) -> Result<SessionHistory, MemoryError> {
-        Ok(self.store.db.query_row(
-            "INSERT INTO memory_history (id, project, owner, session, revision, text)
-             VALUES (?1, ?2, ?3, ?4, 1, ?5) RETURNING *",
-            params![
-                Uuid::new_v4().to_string(),
-                self.project,
-                self.user,
-                session,
-                text
-            ],
-            history,
-        )?)
+        self.store
+            .append_history(self.project, self.user, session, text)
     }
 
     /// Search history using a literal substring. This never searches facts.
     pub fn search_history(&self, needle: &str) -> Result<Vec<SessionHistory>, MemoryError> {
-        let mut stmt = self.store.db.prepare(
-            "SELECT * FROM memory_history WHERE project = ?1 AND owner = ?2
-                 AND instr(text, ?3) > 0 ORDER BY rowid",
-        )?;
-        let rows = stmt.query_map(params![self.project, self.user, needle], history)?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        self.store.search_history(self.project, self.user, needle)
     }
 
     /// Read one transcript entry within the bound user and project.
     pub fn inspect_history(&self, id: &str) -> Result<Option<SessionHistory>, MemoryError> {
-        Ok(self
-            .store
-            .db
-            .query_row(
-                "SELECT * FROM memory_history WHERE project = ?1 AND owner = ?2 AND id = ?3",
-                params![self.project, self.user, id],
-                history,
-            )
-            .optional()?)
+        self.store.inspect_history(self.project, self.user, id)
     }
 
     /// Correct or redact a history entry without changing its source session.
@@ -362,11 +386,97 @@ impl MemoryView<'_> {
         revision: i64,
         text: Option<&str>,
     ) -> Result<Option<SessionHistory>, MemoryError> {
-        let tx = Transaction::new_unchecked(&self.store.db, TransactionBehavior::Immediate)?;
+        self.store
+            .change_history(self.project, self.user, id, revision, text)
+    }
+}
+
+impl SqliteMemoryStore {
+    fn inspect(
+        &self,
+        project: &str,
+        user: &str,
+        id: &str,
+    ) -> Result<Option<MemoryEntry>, MemoryError> {
+        Ok(self
+            .lock()?
+            .query_row(
+                &format!("SELECT * FROM memory_items WHERE {VISIBLE} AND id = ?3"),
+                params![project, user, id],
+                entry,
+            )
+            .optional()?)
+    }
+
+    fn context(&self, project: &str, user: &str) -> Result<Vec<MemoryEntry>, MemoryError> {
+        let db = self.lock()?;
+        let mut stmt = db.prepare(&format!(
+            "SELECT * FROM memory_items WHERE {VISIBLE} ORDER BY rowid"
+        ))?;
+        let rows = stmt.query_map(params![project, user], entry)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    fn append_history(
+        &self,
+        project: &str,
+        user: &str,
+        session: &str,
+        text: &str,
+    ) -> Result<SessionHistory, MemoryError> {
+        Ok(self.lock()?.query_row(
+            "INSERT INTO memory_history (id, project, owner, session, revision, text)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5) RETURNING *",
+            params![Uuid::new_v4().to_string(), project, user, session, text],
+            history,
+        )?)
+    }
+
+    fn search_history(
+        &self,
+        project: &str,
+        user: &str,
+        needle: &str,
+    ) -> Result<Vec<SessionHistory>, MemoryError> {
+        let db = self.lock()?;
+        let mut stmt = db.prepare(
+            "SELECT * FROM memory_history WHERE project = ?1 AND owner = ?2
+                 AND instr(text, ?3) > 0 ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map(params![project, user, needle], history)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    fn inspect_history(
+        &self,
+        project: &str,
+        user: &str,
+        id: &str,
+    ) -> Result<Option<SessionHistory>, MemoryError> {
+        Ok(self
+            .lock()?
+            .query_row(
+                "SELECT * FROM memory_history WHERE project = ?1 AND owner = ?2 AND id = ?3",
+                params![project, user, id],
+                history,
+            )
+            .optional()?)
+    }
+
+    fn change_history(
+        &self,
+        project: &str,
+        user: &str,
+        id: &str,
+        revision: i64,
+        text: Option<&str>,
+    ) -> Result<Option<SessionHistory>, MemoryError> {
+        let db = self.lock()?;
+        let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
         let current: i64 = tx
             .query_row(
                 "SELECT revision FROM memory_history WHERE project = ?1 AND owner = ?2 AND id = ?3",
-                params![self.project, self.user, id],
+                params![project, user, id],
                 |row| row.get(0),
             )
             .optional()?

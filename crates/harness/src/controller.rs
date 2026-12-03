@@ -132,6 +132,8 @@ pub struct Controller {
     pub(crate) publish_gate: std::sync::Mutex<()>,
     pub otlp: Option<OtlpExporter>,
     pub dir: PathBuf,
+    pub(crate) storage_health: crate::storage::Health,
+    pub memory_catalog: crate::memory::MemoryStore,
 }
 
 impl Drop for Controller {
@@ -205,8 +207,9 @@ impl Controller {
         } else {
             FileExplorer::default_roots()
         };
-        let board = Arc::new(Board::open(&dir.join("board.db")).map_err(|e| e.to_string())?);
         let secrets = Arc::new(SecretStore::open(dir).map_err(|e| e.to_string())?);
+        let storage = crate::storage::Storage::open(dir, &secrets)?;
+        let board = Arc::new(Board::open(&dir.join("board.db")).map_err(|e| e.to_string())?);
         let hosts = crate::hosts::Store::open(dir)?;
         // Built-in plugin pack: registered as untrusted proposals so the
         // operator grants capabilities deliberately.
@@ -220,16 +223,18 @@ impl Controller {
             dispatcher: Dispatcher::new(board.clone(), capacity),
             card_streams: Default::default(),
             phone_runs: Default::default(),
-            journal: Journal::open(&dir.join("journal.db")).map_err(|e| e.to_string())?,
+            journal: Journal::open_selected(&dir.join("journal.db"), &storage)
+                .map_err(|e| e.to_string())?,
             budgets: BudgetLedger::open(&dir.join("budget.db")).map_err(|e| e.to_string())?,
             agents: Arc::new(
                 AgentRegistry::open(&dir.join("agents.db")).map_err(|e| e.to_string())?,
             ),
             sessions: Arc::new(
-                SessionRegistry::open(&dir.join("sessions.db")).map_err(|e| e.to_string())?,
+                SessionRegistry::open_selected(&dir.join("sessions.db"), &storage)
+                    .map_err(|e| e.to_string())?,
             ),
-            traces: Arc::new(TraceStore::open(&dir.join("traces.db")).map_err(|e| e.to_string())?),
-            usage: Arc::new(UsageLedger::open(&dir.join("usage.db")).map_err(|e| e.to_string())?),
+            traces: Arc::new(TraceStore::open_selected(&dir.join("traces.db"), &storage)?),
+            usage: Arc::new(UsageLedger::open_selected(&dir.join("usage.db"), &storage)?),
             pricing: if fixture {
                 crate::pricing::Pricing::open_offline(dir)?
             } else {
@@ -238,9 +243,10 @@ impl Controller {
             spend_gate: Default::default(),
             messaging: Arc::new(Messaging::open_with_transfers(dir)?),
             gateway: crate::messaging::gateway::Gateway::open(dir)?,
-            effects: Arc::new(
-                EffectLedger::open(&dir.join("effects.db")).map_err(|e| e.to_string())?,
-            ),
+            effects: Arc::new(EffectLedger::open_selected(
+                &dir.join("effects.db"),
+                &storage,
+            )?),
             lifecycle: Arc::new(
                 Lifecycle::open(&dir.join("lifecycle.db")).map_err(|e| e.to_string())?,
             ),
@@ -250,12 +256,13 @@ impl Controller {
             overrides: Arc::new(
                 OverrideStore::open(&dir.join("overrides.db")).map_err(|e| e.to_string())?,
             ),
-            notifications: Arc::new(
-                NotificationStore::open(&dir.join("notifications.db"))
-                    .map_err(|e| e.to_string())?,
-            ),
-            interactions: crate::interactions::InteractionStore::open(
+            notifications: Arc::new(NotificationStore::open_selected(
+                &dir.join("notifications.db"),
+                &storage,
+            )?),
+            interactions: crate::interactions::InteractionStore::open_selected(
                 &dir.join("interactions.db"),
+                &storage,
             )?,
             discord: crate::discord::Bridge::new(),
             browser: crate::browser::Browser::new(dir),
@@ -289,8 +296,14 @@ impl Controller {
                 ModelRouteStore::open(&dir.join("routes.db")).map_err(|e| e.to_string())?,
             ),
             memory: Arc::new(
-                MemoryGraphStore::open(&dir.join("memory.db")).map_err(|e| e.to_string())?,
+                MemoryGraphStore::open_selected(&dir.join("memory.db"), &storage)
+                    .map_err(|e| e.to_string())?,
             ),
+            memory_catalog: crate::memory::MemoryStore::open_selected(
+                &dir.join("memory-catalog.db"),
+                &storage,
+            )
+            .map_err(|e| e.to_string())?,
             profiles: crate::profiles::ProfileStore::open(&dir.join("profiles.db"))?,
             upkeep: crate::user_model::Upkeep::open(&dir.join("upkeep.db"))?,
             gate: Arc::new(
@@ -326,9 +339,10 @@ impl Controller {
                 .map_err(|e| e.to_string())?,
             board,
             dir: dir.to_path_buf(),
+            storage_health: storage.health,
         };
         controller.usage.backfill(
-            &dir.join("sessions.db"),
+            &controller.sessions,
             &controller.providers.list().map_err(|e| e.to_string())?,
         )?;
         controller

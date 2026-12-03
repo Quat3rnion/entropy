@@ -532,6 +532,7 @@ fn local_ssh_runbooks_fence_changes_and_leave_card_evidence() {
     let crash = start(&api, "apt-upgrade");
     post(&api, &crash, "/approve", pin(&crash), 200);
     target.exec("touch /fixture/pause");
+    let setup_api = dir.join("sessions.db").is_file().then_some(api);
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "apply_in_child_controller", "--nocapture"])
         .env("ENTROPY_M93_CHILD_STATE", &dir)
@@ -551,15 +552,17 @@ fn local_ssh_runbooks_fence_changes_and_leave_card_evidence() {
             "SSH calls:\n{}",
             target.exec("cat /fixture/calls; cat /var/lib/dpkg/status")
         );
-        eprintln!(
-            "Run at timeout: {}",
-            invoke(&api, "GET", &run_route(&crash, ""), json!(null), 200)
-        );
+        if let Some(api) = &setup_api {
+            eprintln!(
+                "Run at timeout: {}",
+                invoke(api, "GET", &run_route(&crash, ""), json!(null), 200)
+            );
+        }
     }
     child.kill().unwrap();
     child.wait().unwrap();
     reached.unwrap();
-    drop(api);
+    drop(setup_api);
     api = Api::new(config(&dir));
     let unknown = invoke(&api, "GET", &run_route(&crash, ""), json!(null), 200);
     assert_eq!(unknown["state"], "unknown", "{unknown}");

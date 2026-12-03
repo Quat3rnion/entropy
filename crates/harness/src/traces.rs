@@ -10,6 +10,12 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
+#[cfg(not(target_os = "android"))]
+#[path = "storage/traces.rs"]
+mod adapter;
+#[cfg(not(target_os = "android"))]
+use adapter::SurrealStorage;
+
 const DETAIL_LIMIT: usize = 4096;
 const REDACTED: &str = "[redacted]";
 
@@ -47,66 +53,17 @@ pub struct TraceSession {
     pub metadata: Value,
 }
 
-#[derive(Debug)]
-pub struct TraceStore {
-    conn: Mutex<Connection>,
+crate::store_facade::store_facade! {
+TraceStore(TraceStorage, SqliteTraceStore) -> String;
+    [in_memory open_in_memory;]
+    pub fn start(&self, agent: &str, goal: &str) -> Result<TraceSession, String>;
+    pub(crate) fn finish_with_events(&self, session_id: &str, outcome: TraceOutcome, events: &[TraceEvent]) -> Result<(), String>;
+    pub fn get(&self, session_id: &str) -> Result<Option<TraceSession>, String>;
+    pub fn list(&self) -> Result<Vec<TraceSession>, String>;
+    fn write_event(&self, event: &TraceEvent, detail: &str, sensitive: bool) -> Result<(), String>;
 }
 
 impl TraceStore {
-    pub fn open(path: &Path) -> Result<Self, String> {
-        let conn = Connection::open(path).map_err(db_error)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=FULL;
-             PRAGMA foreign_keys=ON;
-             CREATE TABLE IF NOT EXISTS trace_sessions (
-                 id TEXT PRIMARY KEY, agent TEXT NOT NULL, goal TEXT NOT NULL,
-                 status TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT
-             );
-             CREATE TABLE IF NOT EXISTS trace_events (
-                 seq INTEGER PRIMARY KEY,
-                 session_id TEXT NOT NULL REFERENCES trace_sessions(id),
-                 payload TEXT NOT NULL, sensitive INTEGER NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS trace_events_by_session
-                 ON trace_events(session_id, seq);",
-        )
-        .map_err(db_error)?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
-    }
-
-    pub fn open_in_memory() -> Result<Self, String> {
-        Self::open(Path::new(":memory:"))
-    }
-
-    pub fn start(&self, agent: &str, goal: &str) -> Result<TraceSession, String> {
-        let session = TraceSession {
-            id: format!("trace-{}", Uuid::new_v4()),
-            agent: Self::redact(agent),
-            goal: Self::redact(goal),
-            status: TraceOutcome::Unknown,
-            started_at: Utc::now(),
-            finished_at: None,
-            events: Vec::new(),
-            metadata: metadata(None, None, None),
-        };
-        self.lock()?
-            .execute(
-                "INSERT INTO trace_sessions (id, agent, goal, status, started_at)
-                 VALUES (?1, ?2, ?3, 'Unknown', ?4)",
-                params![
-                    session.id,
-                    session.agent,
-                    session.goal,
-                    session.started_at.to_rfc3339()
-                ],
-            )
-            .map_err(db_error)?;
-        Ok(session)
-    }
-
     pub fn append(&self, event: &TraceEvent) -> Result<(), String> {
         self.write_event(event, &event.detail, false)
     }
@@ -121,67 +78,6 @@ impl TraceStore {
     /// Unknown is distinct from an interrupted session without a finish.
     pub fn finish(&self, session_id: &str, outcome: TraceOutcome) -> Result<(), String> {
         self.finish_with_events(session_id, outcome, &[])
-    }
-
-    pub(crate) fn finish_with_events(
-        &self,
-        session_id: &str,
-        outcome: TraceOutcome,
-        events: &[TraceEvent],
-    ) -> Result<(), String> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().map_err(db_error)?;
-        for event in events {
-            Self::insert_event(&tx, event, &event.detail, false)?;
-        }
-        let changed = tx
-            .execute(
-                "UPDATE trace_sessions SET status = ?2, finished_at = ?3
-                 WHERE id = ?1 AND finished_at IS NULL",
-                params![session_id, format!("{outcome:?}"), Utc::now().to_rfc3339()],
-            )
-            .map_err(db_error)?;
-        Self::require_open_session(changed)?;
-        tx.commit().map_err(db_error)
-    }
-
-    pub fn get(&self, session_id: &str) -> Result<Option<TraceSession>, String> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().map_err(db_error)?;
-        let mut session = tx
-            .query_row(
-                "SELECT id, agent, goal, status, started_at, finished_at
-                 FROM trace_sessions WHERE id = ?1",
-                [session_id],
-                read_session,
-            )
-            .optional()
-            .map_err(db_error)?;
-        if let Some(session) = &mut session {
-            read_events(&tx, session)?;
-        }
-        tx.commit().map_err(db_error)?;
-        Ok(session)
-    }
-
-    pub fn list(&self) -> Result<Vec<TraceSession>, String> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().map_err(db_error)?;
-        let mut sessions = {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT id, agent, goal, status, started_at, finished_at
-                     FROM trace_sessions ORDER BY rowid",
-                )
-                .map_err(db_error)?;
-            let rows = stmt.query_map([], read_session).map_err(db_error)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(db_error)?
-        };
-        for session in &mut sessions {
-            read_events(&tx, session)?;
-        }
-        tx.commit().map_err(db_error)?;
-        Ok(sessions)
     }
 
     /// Export one session header, then one event record per line.
@@ -322,6 +218,133 @@ impl TraceStore {
         out
     }
 
+    fn for_export(&self, session_id: &str) -> Result<TraceSession, String> {
+        self.get(session_id)?
+            .ok_or_else(|| "trace session does not exist".into())
+    }
+}
+
+#[derive(Debug)]
+struct SqliteTraceStore {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteTraceStore {
+    fn open(path: &Path) -> Result<Self, String> {
+        let conn = Connection::open(path).map_err(db_error)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=FULL;
+             PRAGMA foreign_keys=ON;
+             CREATE TABLE IF NOT EXISTS trace_sessions (
+                 id TEXT PRIMARY KEY, agent TEXT NOT NULL, goal TEXT NOT NULL,
+                 status TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT
+             );
+             CREATE TABLE IF NOT EXISTS trace_events (
+                 seq INTEGER PRIMARY KEY,
+                 session_id TEXT NOT NULL REFERENCES trace_sessions(id),
+                 payload TEXT NOT NULL, sensitive INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS trace_events_by_session
+                 ON trace_events(session_id, seq);",
+        )
+        .map_err(db_error)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn open_in_memory() -> Result<Self, String> {
+        Self::open(Path::new(":memory:"))
+    }
+
+    fn start(&self, agent: &str, goal: &str) -> Result<TraceSession, String> {
+        let session = TraceSession {
+            id: format!("trace-{}", Uuid::new_v4()),
+            agent: TraceStore::redact(agent),
+            goal: TraceStore::redact(goal),
+            status: TraceOutcome::Unknown,
+            started_at: Utc::now(),
+            finished_at: None,
+            events: Vec::new(),
+            metadata: metadata(None, None, None),
+        };
+        self.lock()?
+            .execute(
+                "INSERT INTO trace_sessions (id, agent, goal, status, started_at)
+                 VALUES (?1, ?2, ?3, 'Unknown', ?4)",
+                params![
+                    session.id,
+                    session.agent,
+                    session.goal,
+                    session.started_at.to_rfc3339()
+                ],
+            )
+            .map_err(db_error)?;
+        Ok(session)
+    }
+
+    fn finish_with_events(
+        &self,
+        session_id: &str,
+        outcome: TraceOutcome,
+        events: &[TraceEvent],
+    ) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(db_error)?;
+        for event in events {
+            Self::insert_event(&tx, event, &event.detail, false)?;
+        }
+        let changed = tx
+            .execute(
+                "UPDATE trace_sessions SET status = ?2, finished_at = ?3
+                 WHERE id = ?1 AND finished_at IS NULL",
+                params![session_id, format!("{outcome:?}"), Utc::now().to_rfc3339()],
+            )
+            .map_err(db_error)?;
+        Self::require_open_session(changed)?;
+        tx.commit().map_err(db_error)
+    }
+
+    fn get(&self, session_id: &str) -> Result<Option<TraceSession>, String> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(db_error)?;
+        let mut session = tx
+            .query_row(
+                "SELECT id, agent, goal, status, started_at, finished_at
+                 FROM trace_sessions WHERE id = ?1",
+                [session_id],
+                read_session,
+            )
+            .optional()
+            .map_err(db_error)?;
+        if let Some(session) = &mut session {
+            read_events(&tx, session)?;
+        }
+        tx.commit().map_err(db_error)?;
+        Ok(session)
+    }
+
+    fn list(&self) -> Result<Vec<TraceSession>, String> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(db_error)?;
+        let mut sessions = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, agent, goal, status, started_at, finished_at
+                     FROM trace_sessions ORDER BY rowid",
+                )
+                .map_err(db_error)?;
+            let rows = stmt.query_map([], read_session).map_err(db_error)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(db_error)?
+        };
+        for session in &mut sessions {
+            read_events(&tx, session)?;
+        }
+        tx.commit().map_err(db_error)?;
+        Ok(sessions)
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, String> {
         self.conn
             .lock()
@@ -339,20 +362,7 @@ impl TraceStore {
         detail: &str,
         sensitive: bool,
     ) -> Result<(), String> {
-        let detail = Self::redact(detail);
-        let mut end = detail.len().min(DETAIL_LIMIT);
-        while !detail.is_char_boundary(end) {
-            end -= 1;
-        }
-        let stored = TraceEvent {
-            detail: detail[..end].to_owned(),
-            agent: Self::redact(&event.agent),
-            kind: Self::redact(&event.kind),
-            attempt_id: Self::redact(&event.attempt_id),
-            revision: event.revision.as_deref().map(Self::redact),
-            session_id: event.session_id.clone(),
-            at: event.at,
-        };
+        let stored = sanitize(event, detail);
         let payload = serde_json::to_string(&stored).map_err(|e| e.to_string())?;
         let changed = conn
             .execute(
@@ -370,10 +380,22 @@ impl TraceStore {
         }
         Ok(())
     }
+}
 
-    fn for_export(&self, session_id: &str) -> Result<TraceSession, String> {
-        self.get(session_id)?
-            .ok_or_else(|| "trace session does not exist".into())
+fn sanitize(event: &TraceEvent, detail: &str) -> TraceEvent {
+    let detail = TraceStore::redact(detail);
+    let mut end = detail.len().min(DETAIL_LIMIT);
+    while !detail.is_char_boundary(end) {
+        end -= 1;
+    }
+    TraceEvent {
+        detail: detail[..end].to_owned(),
+        agent: TraceStore::redact(&event.agent),
+        kind: TraceStore::redact(&event.kind),
+        attempt_id: TraceStore::redact(&event.attempt_id),
+        revision: event.revision.as_deref().map(TraceStore::redact),
+        session_id: event.session_id.clone(),
+        at: event.at,
     }
 }
 
@@ -419,12 +441,24 @@ fn read_events(tx: &Transaction<'_>, session: &mut TraceSession) -> Result<(), S
         .prepare("SELECT payload, sensitive FROM trace_events WHERE session_id = ?1 ORDER BY seq")
         .map_err(db_error)?;
     let mut rows = stmt.query([&session.id]).map_err(db_error)?;
-    let mut input = None;
-    let mut output = None;
+    let mut events = Vec::new();
     while let Some(row) = rows.next().map_err(db_error)? {
         let payload: String = row.get(0).map_err(db_error)?;
         let event: TraceEvent = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
         let sensitive: bool = row.get(1).map_err(db_error)?;
+        events.push((event, sensitive));
+    }
+    materialize_events(session, events);
+    Ok(())
+}
+
+fn materialize_events(
+    session: &mut TraceSession,
+    events: impl IntoIterator<Item = (TraceEvent, bool)>,
+) {
+    let mut input = None;
+    let mut output = None;
+    for (event, sensitive) in events {
         if !sensitive {
             if let Ok(detail) = serde_json::from_str::<Value>(&event.detail) {
                 add_tokens(&mut input, detail["input_tokens"].as_u64());
@@ -437,7 +471,6 @@ fn read_events(tx: &Transaction<'_>, session: &mut TraceSession) -> Result<(), S
         .finished_at
         .map(|end| (end - session.started_at).num_milliseconds().max(0) as u64);
     session.metadata = metadata(latency, input, output);
-    Ok(())
 }
 
 fn add_tokens(total: &mut Option<u64>, count: Option<u64>) {

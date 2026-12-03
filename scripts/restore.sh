@@ -16,6 +16,11 @@ if [ ! -d "$SOURCE" ]; then
   exit 1
 fi
 
+if [ -e "$SOURCE/state/surreal-initialized" ] || [ -d "$SOURCE/state/surreal" ]; then
+  echo "This script restores SQLite installations only. See docs/install.md for SurrealDB restore." >&2
+  exit 1
+fi
+
 for command in sqlite3 python3 ss; do
   command -v "$command" >/dev/null || { echo "Restore requires the $command command." >&2; exit 1; }
 done

@@ -8,6 +8,12 @@ use std::ops::{Add, AddAssign};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
+#[cfg(not(target_os = "android"))]
+#[path = "storage/usage.rs"]
+mod adapter;
+#[cfg(not(target_os = "android"))]
+use adapter::SurrealStorage;
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageSample {
     pub input_tokens: u64,
@@ -96,14 +102,14 @@ impl UsageKind {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ToolCount {
     pub calls: u64,
     pub errors: u64,
 }
 
 /// Additional measurements kept separate from the legacy usage export.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageDetails {
     pub project_id: Option<String>,
     pub provider_id: Option<String>,
@@ -144,6 +150,7 @@ impl Default for UsageDetails {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 pub(crate) struct StatsRecord {
     pub usage: UsageRecord,
     pub details: UsageDetails,
@@ -203,13 +210,59 @@ pub struct ContextSnapshot {
     pub recorded_at: DateTime<Utc>,
 }
 
-#[derive(Debug)]
-pub struct UsageLedger {
-    conn: Mutex<Connection>,
+crate::store_facade::store_facade! {
+UsageLedger(UsageStorage, SqliteUsageLedger) -> String;
+    [in_memory open_in_memory;]
+    pub fn record_with_details(&self, record: &UsageRecord, details: &UsageDetails) -> Result<(), String>;
+    pub(crate) fn finish_request(&self, id: &str, sample: &UsageSample, metrics: crate::agent::InferenceMeasurements) -> Result<(), String>;
+    fn finish_tools(&self, attempt: &str, session: &str, phase: Option<crate::model_routing::RunPhase>, rows: &mut dyn Iterator<Item = (String, String, BTreeMap<String, ToolCount>)>) -> Result<(), String>;
+    pub(crate) fn backfill(&self, sessions: &crate::sessions::SessionRegistry, providers: &[crate::provider_config::ProviderConfig]) -> Result<(), String>;
+    pub(crate) fn stats_records(&self, project: Option<&str>, provider: Option<&str>, model: Option<&str>, kind: Option<&str>, phase: Option<crate::model_routing::RunPhase>, from: Option<DateTime<Utc>>, to: DateTime<Utc>, with_tools: bool) -> Result<Vec<StatsRecord>, String>;
+    /// Store the latest context snapshot for its scope, replacing the last.
+    pub fn record_context(&self, snapshot: &ContextSnapshot) -> Result<(), String>;
+    /// Latest snapshots for several ids of one scope; ids never measured are
+    /// absent from the result.
+    pub fn contexts(&self, scope: &str, ids: &[String]) -> Result<Vec<ContextSnapshot>, String>;
+    pub fn summary_for_session(&self, session_id: &str) -> Result<UsageSummary, String>;
+    pub fn summary_for_agent(&self, agent: &str) -> Result<UsageSummary, String>;
+    pub fn summary_all(&self) -> Result<UsageSummary, String>;
+    /// Export a JSON array of records, ordered by timestamp and then ID.
+    pub fn export_json(&self) -> Result<String, String>;
 }
 
 impl UsageLedger {
-    pub fn open(path: &Path) -> Result<Self, String> {
+    /// Insert a new record. Duplicate IDs and counters outside SQLite's signed
+    /// integer range return errors.
+    pub fn record(&self, record: &UsageRecord) -> Result<(), String> {
+        self.record_with_details(record, &UsageDetails::default())
+    }
+
+    pub(crate) fn finish_request_tools(
+        &self,
+        attempt: &str,
+        session: &str,
+        phase: Option<crate::model_routing::RunPhase>,
+        mut rows: impl Iterator<Item = (String, String, BTreeMap<String, ToolCount>)>,
+    ) -> Result<(), String> {
+        self.finish_tools(attempt, session, phase, &mut rows)
+    }
+
+    /// Latest snapshot for one scope, or None when nothing was measured.
+    pub fn context(&self, scope: &str, scope_id: &str) -> Result<Option<ContextSnapshot>, String> {
+        Ok(self
+            .contexts(scope, &[scope_id.to_string()])?
+            .into_iter()
+            .next())
+    }
+}
+
+#[derive(Debug)]
+struct SqliteUsageLedger {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteUsageLedger {
+    fn open(path: &Path) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(ledger_error)?;
         // Keep the pre-dispatch intent durable across power loss, but use
         // one WAL sync per steady-state commit instead of a rollback journal.
@@ -218,7 +271,7 @@ impl UsageLedger {
         Self::initialize(conn)
     }
 
-    pub fn open_in_memory() -> Result<Self, String> {
+    fn open_in_memory() -> Result<Self, String> {
         Self::initialize(Connection::open_in_memory().map_err(ledger_error)?)
     }
 
@@ -307,13 +360,7 @@ impl UsageLedger {
         self.conn.lock().map_err(ledger_error)
     }
 
-    /// Insert a new record. Duplicate IDs and counters outside SQLite's signed
-    /// integer range return errors.
-    pub fn record(&self, record: &UsageRecord) -> Result<(), String> {
-        self.record_with_details(record, &UsageDetails::default())
-    }
-
-    pub fn record_with_details(
+    fn record_with_details(
         &self,
         record: &UsageRecord,
         details: &UsageDetails,
@@ -382,7 +429,7 @@ impl UsageLedger {
         tx.commit().map_err(ledger_error)
     }
 
-    pub(crate) fn finish_request(
+    fn finish_request(
         &self,
         id: &str,
         sample: &UsageSample,
@@ -419,12 +466,12 @@ impl UsageLedger {
         Ok(())
     }
 
-    pub(crate) fn finish_request_tools(
+    fn finish_tools(
         &self,
         attempt: &str,
         session: &str,
         phase: Option<crate::model_routing::RunPhase>,
-        rows: impl Iterator<Item = (String, String, BTreeMap<String, ToolCount>)>,
+        rows: &mut dyn Iterator<Item = (String, String, BTreeMap<String, ToolCount>)>,
     ) -> Result<(), String> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(ledger_error)?;
@@ -468,54 +515,52 @@ impl UsageLedger {
         tx.commit().map_err(ledger_error)
     }
 
-    pub(crate) fn backfill(
+    fn backfill(
         &self,
-        sessions_db: &Path,
+        sessions: &crate::sessions::SessionRegistry,
         providers: &[crate::provider_config::ProviderConfig],
     ) -> Result<(), String> {
         let mut conn = self.lock()?;
-        conn.execute(
-            "ATTACH DATABASE ?1 AS usage_sessions",
-            [sessions_db.to_string_lossy().as_ref()],
-        )
-        .map_err(ledger_error)?;
-        let result = (|| -> rusqlite::Result<()> {
-            let tx = conn.transaction()?;
-            tx.execute_batch(
-                "UPDATE usage_records AS u
-                   SET project_id = COALESCE(u.project_id, NULLIF(s.project, '')),
-                       kind = CASE WHEN u.kind != 'other' THEN u.kind
-                                   WHEN c.card_id IS NOT NULL THEN 'card'
-                                   WHEN u.agent = 'orchestrator' OR s.agent = 'orchestrator' THEN 'chat'
-                                   ELSE u.kind END,
-                       card_id = COALESCE(u.card_id, c.card_id)
-                  FROM usage_sessions.sessions s LEFT JOIN usage_sessions.card_sessions c
-                       ON c.session_id = s.id
-                 WHERE u.session_id = s.id AND (u.project_id IS NULL OR u.kind = 'other');"
-            )?;
-            // Match a unique name and a literal prefix. Use the longest
-            // possible match when names themselves contain colons.
-            let mut names = BTreeMap::<&str, Vec<&str>>::new();
-            for provider in providers {
-                names.entry(&provider.name).or_default().push(&provider.id);
-            }
-            let mut names: Vec<_> = names.into_iter().collect();
-            names.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
-            for (name, ids) in names.into_iter().filter(|(_, ids)| ids.len() == 1) {
-                tx.execute(
-                    "UPDATE usage_records SET provider_id = ?1, model_id = substr(model, length(?2) + 1)
-                      WHERE provider_id IS NULL AND substr(model, 1, length(?2)) = ?2
-                        AND length(model) > length(?2)",
-                    params![ids[0], format!("{name}:")],
-                )?;
-            }
-            tx.commit()
-        })();
-        let detach = conn.execute("DETACH DATABASE usage_sessions", []);
-        result.and(detach.map(|_| ())).map_err(ledger_error)
+        let tx = conn.transaction().map_err(ledger_error)?;
+        let pending = {
+            let mut stmt = tx
+                .prepare("SELECT DISTINCT session_id FROM usage_records WHERE project_id IS NULL OR kind='other'")
+                .map_err(ledger_error)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(ledger_error)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(ledger_error)?
+        };
+        for id in pending {
+            let Some(session) = sessions.get(&id).map_err(ledger_error)? else {
+                continue;
+            };
+            tx.execute(
+                "UPDATE usage_records
+                    SET project_id = COALESCE(project_id, NULLIF(?2, '')),
+                        kind = CASE WHEN kind != 'other' THEN kind
+                                    WHEN ?3 IS NOT NULL THEN 'card'
+                                    WHEN agent = 'orchestrator' OR ?4 = 'orchestrator' THEN 'chat'
+                                    ELSE kind END,
+                        card_id = COALESCE(card_id, ?3)
+                  WHERE session_id = ?1 AND (project_id IS NULL OR kind = 'other')",
+                params![id, session.project, session.card_id, session.agent],
+            )
+            .map_err(ledger_error)?;
+        }
+        for (name, id) in backfill_provider_names(providers) {
+            tx.execute(
+                "UPDATE usage_records SET provider_id = ?1, model_id = substr(model, length(?2) + 1)
+                  WHERE provider_id IS NULL AND substr(model, 1, length(?2)) = ?2
+                    AND length(model) > length(?2)",
+                params![id, format!("{name}:")],
+            )
+            .map_err(ledger_error)?;
+        }
+        tx.commit().map_err(ledger_error)
     }
 
-    pub(crate) fn stats_records(
+    fn stats_records(
         &self,
         project: Option<&str>,
         provider: Option<&str>,
@@ -627,8 +672,7 @@ impl UsageLedger {
         Ok(records)
     }
 
-    /// Store the latest context snapshot for its scope, replacing the last.
-    pub fn record_context(&self, snapshot: &ContextSnapshot) -> Result<(), String> {
+    fn record_context(&self, snapshot: &ContextSnapshot) -> Result<(), String> {
         let json = serde_json::to_string(snapshot).map_err(ledger_error)?;
         self.lock()?
             .execute(
@@ -649,17 +693,7 @@ impl UsageLedger {
         Ok(())
     }
 
-    /// Latest snapshot for one scope, or None when nothing was measured.
-    pub fn context(&self, scope: &str, scope_id: &str) -> Result<Option<ContextSnapshot>, String> {
-        Ok(self
-            .contexts(scope, &[scope_id.to_string()])?
-            .into_iter()
-            .next())
-    }
-
-    /// Latest snapshots for several ids of one scope; ids never measured are
-    /// absent from the result.
-    pub fn contexts(&self, scope: &str, ids: &[String]) -> Result<Vec<ContextSnapshot>, String> {
+    fn contexts(&self, scope: &str, ids: &[String]) -> Result<Vec<ContextSnapshot>, String> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare("SELECT snapshot FROM context_snapshots WHERE scope = ?1 AND scope_id = ?2")
@@ -683,7 +717,7 @@ impl UsageLedger {
         Ok(out)
     }
 
-    pub fn summary_for_session(&self, session_id: &str) -> Result<UsageSummary, String> {
+    fn summary_for_session(&self, session_id: &str) -> Result<UsageSummary, String> {
         if session_id == "chat" {
             return self.summary("WHERE session_id = 'chat' OR session_id GLOB 'chat:*'", []);
         }
@@ -699,16 +733,15 @@ impl UsageLedger {
         )
     }
 
-    pub fn summary_for_agent(&self, agent: &str) -> Result<UsageSummary, String> {
+    fn summary_for_agent(&self, agent: &str) -> Result<UsageSummary, String> {
         self.summary("WHERE agent = ?1", [agent])
     }
 
-    pub fn summary_all(&self) -> Result<UsageSummary, String> {
+    fn summary_all(&self) -> Result<UsageSummary, String> {
         self.summary("", [])
     }
 
-    /// Export a JSON array of records, ordered by timestamp and then ID.
-    pub fn export_json(&self) -> Result<String, String> {
+    fn export_json(&self) -> Result<String, String> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
@@ -783,6 +816,23 @@ impl UsageLedger {
             estimated,
         })
     }
+}
+
+fn backfill_provider_names(
+    providers: &[crate::provider_config::ProviderConfig],
+) -> Vec<(&str, &str)> {
+    // Match a unique name and a literal prefix. Use the longest match when
+    // names themselves contain colons.
+    let mut names = BTreeMap::<&str, Vec<&str>>::new();
+    for provider in providers {
+        names.entry(&provider.name).or_default().push(&provider.id);
+    }
+    let mut names: Vec<_> = names
+        .into_iter()
+        .filter_map(|(name, ids)| (ids.len() == 1).then(|| (name, ids[0])))
+        .collect();
+    names.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+    names
 }
 
 fn read_record(row: &Row<'_>) -> rusqlite::Result<UsageRecord> {

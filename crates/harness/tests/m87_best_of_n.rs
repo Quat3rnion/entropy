@@ -403,16 +403,32 @@ fn a_crashed_worker_is_unknown_and_is_not_started_again() {
     f.configure_route();
     f.hold_requests(true);
     let started = f.request("POST", "best-of", f.input(), 202);
+    let dir = f.api.controller.dir.clone();
+    // SurrealDB permits one controller process. The mock provider and the
+    // repository fixture do not need the setup controller to remain open.
+    let setup_api = dir.join("sessions.db").is_file().then_some(f.api);
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "child_drain", "--ignored"])
-        .env("ENTROPY_M87_CHILD_DIR", &f.api.controller.dir)
+        .env("ENTROPY_M87_CHILD_DIR", &dir)
         .spawn()
         .unwrap();
-    assert_eq!(f.arrival(), "first");
+    assert_eq!(
+        f.arrivals
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(8))
+            .unwrap(),
+        "first"
+    );
     child.kill().unwrap();
     child.wait().unwrap();
-    f.hold_requests(false);
-    f.restart();
+    let (hold, changed) = &*f.hold;
+    *hold.lock().unwrap() = false;
+    changed.notify_all();
+    f.api = Api::new(Arc::new(
+        Controller::open_fixture(&dir, f.capacity).unwrap(),
+    ));
+    drop(setup_api);
     let state = f.request("GET", "best-of", Value::Null, 200);
     assert_eq!(state["attempts"][0]["status"], "unknown");
     assert_eq!(state["attempts"][1]["status"], "queued");

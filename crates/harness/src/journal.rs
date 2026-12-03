@@ -15,6 +15,12 @@ use std::path::Path;
 use std::sync::Mutex;
 use uuid::Uuid;
 
+#[cfg(not(target_os = "android"))]
+#[path = "storage/journal.rs"]
+mod adapter;
+#[cfg(not(target_os = "android"))]
+use adapter::SurrealStorage;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EffectState {
     Unknown,
@@ -98,25 +104,48 @@ impl fmt::Display for JournalError {
 
 impl std::error::Error for JournalError {}
 
+crate::store_facade::store_facade! {
 /// Durable journal. A fresh instance over the same file is a controller
 /// restart: all state needed to recover an in-flight attempt is in the file.
-#[derive(Debug)]
-pub struct Journal {
-    conn: Mutex<Connection>,
+Journal(JournalStorage, SqliteJournal) -> JournalError;
+    [in_memory open_in_memory;]
+    /// Write the intent first. The tool may run only after this returns.
+    pub fn begin_intent(&self, card_id: &str, attempt_id: &str, tool: &str, args: &str, revision_before: &str) -> Result<Intent, JournalError>;
+    /// Write the observed outcome after the tool replies.
+    pub fn finish_intent(&self, intent_id: &str, exit_status: i32, revision_after: &str, log_handle: &str) -> Result<Outcome, JournalError>;
+    /// Intents with no reply. These are exactly the cases a crash can leave.
+    pub fn unresolved(&self) -> Result<Vec<Intent>, JournalError>;
+    /// Reconcile an unknown outcome against observed evidence. If the file
+    /// revision moved or a log handle exists, the effect happened: record the
+    /// outcome and never retry. Otherwise mark it for retry.
+    pub fn reconcile(&self, intent: &Intent, observed_revision: &str, log_exists: bool) -> Result<RecoveryAction, JournalError>;
+    pub fn record_delta(&self, delta: &Delta) -> Result<(), JournalError>;
+    pub fn record_check(&self, check: &Check) -> Result<(), JournalError>;
+    pub fn ask(&self, card_id: &str, prompt: &str) -> Result<Question, JournalError>;
+    pub fn answer(&self, id: &str, answer: &str) -> Result<(), JournalError>;
+    /// Everything a restarted controller needs to continue one card.
+    pub fn recover(&self, card_id: &str) -> Result<RecoveryState, JournalError>;
 }
 
 impl Journal {
-    pub fn open_in_memory() -> Result<Self, JournalError> {
-        Self::open(Path::new(":memory:"))
-    }
-
     pub fn scratch(name: &str) -> std::path::PathBuf {
         let root = scratch_root();
         std::fs::create_dir_all(&root).ok();
         root.join(format!("journal-{name}-{}.db", Uuid::new_v4()))
     }
+}
 
-    pub fn open(path: &Path) -> Result<Self, JournalError> {
+#[derive(Debug)]
+struct SqliteJournal {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteJournal {
+    fn open_in_memory() -> Result<Self, JournalError> {
+        Self::open(Path::new(":memory:"))
+    }
+
+    fn open(path: &Path) -> Result<Self, JournalError> {
         let conn = Connection::open(path).map_err(|e| JournalError::Io(e.to_string()))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -154,8 +183,7 @@ impl Journal {
             .map_err(|e| JournalError::Io(format!("lock: {e}")))
     }
 
-    /// Write the intent first. The tool may run only after this returns.
-    pub fn begin_intent(
+    fn begin_intent(
         &self,
         card_id: &str,
         attempt_id: &str,
@@ -192,8 +220,7 @@ impl Journal {
         Ok(intent)
     }
 
-    /// Write the observed outcome after the tool replies.
-    pub fn finish_intent(
+    fn finish_intent(
         &self,
         intent_id: &str,
         exit_status: i32,
@@ -258,16 +285,12 @@ impl Journal {
             .map_err(|e| JournalError::Io(e.to_string()))
     }
 
-    /// Intents with no reply. These are exactly the cases a crash can leave.
-    pub fn unresolved(&self) -> Result<Vec<Intent>, JournalError> {
+    fn unresolved(&self) -> Result<Vec<Intent>, JournalError> {
         let conn = self.lock()?;
         Self::unresolved_in(&conn)
     }
 
-    /// Reconcile an unknown outcome against observed evidence. If the file
-    /// revision moved or a log handle exists, the effect happened: record the
-    /// outcome and never retry. Otherwise mark it for retry.
-    pub fn reconcile(
+    fn reconcile(
         &self,
         intent: &Intent,
         observed_revision: &str,
@@ -287,7 +310,7 @@ impl Journal {
         }
     }
 
-    pub fn record_delta(&self, delta: &Delta) -> Result<(), JournalError> {
+    fn record_delta(&self, delta: &Delta) -> Result<(), JournalError> {
         let conn = self.lock()?;
         let payload =
             serde_json::to_string(delta).map_err(|e| JournalError::Corrupt(e.to_string()))?;
@@ -299,7 +322,7 @@ impl Journal {
         Ok(())
     }
 
-    pub fn record_check(&self, check: &Check) -> Result<(), JournalError> {
+    fn record_check(&self, check: &Check) -> Result<(), JournalError> {
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO checks (card_id, name, passed, revision, recorded_at)
@@ -316,7 +339,7 @@ impl Journal {
         Ok(())
     }
 
-    pub fn ask(&self, card_id: &str, prompt: &str) -> Result<Question, JournalError> {
+    fn ask(&self, card_id: &str, prompt: &str) -> Result<Question, JournalError> {
         let conn = self.lock()?;
         let question = Question {
             id: format!("q-{}", Uuid::new_v4()),
@@ -340,7 +363,7 @@ impl Journal {
         Ok(question)
     }
 
-    pub fn answer(&self, id: &str, answer: &str) -> Result<(), JournalError> {
+    fn answer(&self, id: &str, answer: &str) -> Result<(), JournalError> {
         let conn = self.lock()?;
         conn.execute(
             "UPDATE questions SET answer = ?1, unread = 0 WHERE id = ?2",
@@ -350,8 +373,7 @@ impl Journal {
         Ok(())
     }
 
-    /// Everything a restarted controller needs to continue one card.
-    pub fn recover(&self, card_id: &str) -> Result<RecoveryState, JournalError> {
+    fn recover(&self, card_id: &str) -> Result<RecoveryState, JournalError> {
         let conn = self.lock()?;
         let mut patch = Vec::new();
         let mut stmt = conn

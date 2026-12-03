@@ -16,7 +16,8 @@ use std::{
 };
 
 struct Fixture {
-    api: Api,
+    api: Option<Api>,
+    state: PathBuf,
     repo: DisposableRepo,
     project: String,
     owner: String,
@@ -47,11 +48,16 @@ impl Fixture {
             .query_row("SELECT id FROM owner", [], |row| row.get(0))
             .unwrap();
         Self {
-            api: Api::new(Arc::new(controller)),
+            state: controller.dir.clone(),
+            api: Some(Api::new(Arc::new(controller))),
             repo,
             project,
             owner,
         }
+    }
+
+    fn api(&self) -> &Api {
+        self.api.as_ref().expect("fixture controller is closed")
     }
 
     fn collection(&self) -> String {
@@ -59,7 +65,7 @@ impl Fixture {
     }
 
     fn request(&self, method: &str, path: &str, value: Value, expected: u16) -> Value {
-        let (status, body) = self.api.handle(method, path, &value.to_string());
+        let (status, body) = self.api().handle(method, path, &value.to_string());
         assert_eq!(status, expected, "{method} {path}: {body}");
         serde_json::from_str(&body).unwrap()
     }
@@ -94,7 +100,7 @@ impl Fixture {
     }
 
     fn card(&self) -> String {
-        self.api
+        self.api()
             .controller
             .board
             .create_card(&self.project, "change", "edit", 3, &[])
@@ -116,7 +122,7 @@ impl Fixture {
                 project: Some(self.project.clone()),
                 ..Default::default()
             },
-            board: Some(self.api.controller.board.clone()),
+            board: Some(self.api().controller.board.clone()),
             journal: None,
         };
         let model = ScriptedModel::new(vec![
@@ -137,7 +143,7 @@ impl Fixture {
             &ctx,
             RunOptions {
                 interactions: Some(InteractionContext {
-                    controller: &self.api.controller,
+                    controller: &self.api().controller,
                     card_id: None,
                     session_id: None,
                 }),
@@ -147,7 +153,7 @@ impl Fixture {
         )
         .unwrap();
         let interaction = self
-            .api
+            .api()
             .controller
             .interactions
             .list(harness::interactions::Filter {
@@ -221,14 +227,15 @@ impl Drop for Fixture {
                 let _ = Command::new("docker").args(["volume", "rm", name]).output();
             }
         }
-        let _ = std::fs::remove_dir_all(&self.api.controller.dir);
+        drop(self.api.take());
+        let _ = std::fs::remove_dir_all(&self.state);
     }
 }
 
 #[test]
 fn environment_management_requires_operator_and_is_project_scoped() {
     let f = Fixture::new();
-    let auth = &f.api.controller.auth;
+    let auth = &f.api().controller.auth;
     auth.setup_owner("owner", "password").unwrap();
     let login = |name, role| {
         auth.set_password(name, role, "password").unwrap();
@@ -240,27 +247,27 @@ fn environment_management_requires_operator_and_is_project_scoped() {
     let collection = f.collection();
     let input = r#"{"name":"Test","image":"alpine:3.23"}"#;
     assert_eq!(
-        f.api
+        f.api()
             .handle_with_auth("POST", &collection, input, Some(&viewer))
             .0,
         403
     );
     let (status, body) = f
-        .api
+        .api()
         .handle_with_auth("POST", &collection, input, Some(&operator));
     assert_eq!(status, 201, "{body}");
     let row: Value = serde_json::from_str(&body).unwrap();
-    let other = f.api.controller.board.create_project("other").unwrap().id;
+    let other = f.api().controller.board.create_project("other").unwrap().id;
     let path = format!("/api/projects/{other}/environment");
     let selection = json!({"environment_id":row["id"]}).to_string();
     assert_eq!(
-        f.api
+        f.api()
             .handle_with_auth("PUT", &path, &selection, Some(&operator))
             .0,
         400
     );
     assert_eq!(
-        f.api
+        f.api()
             .handle_with_auth("GET", &collection, "", Some(&viewer))
             .0,
         200
@@ -329,11 +336,11 @@ fn setup_image_runs_the_shell_and_verifier() {
     assert!(!f.repo.root.join("marker").exists());
     let card = f.card();
     let command = r#"printf 'marker:%s:count:%s\n' "$(cat "$ENTROPY_ENV_HOME/marker")" "$(wc -l < "$NPM_CONFIG_CACHE/count")""#;
-    let result = run_card(&f.api.controller, &card, &policy(command, true)).unwrap();
+    let result = run_card(&f.api().controller, &card, &policy(command, true)).unwrap();
     assert_eq!(result.checks["regression"], "passed", "{result:?}");
     assert_eq!(result.checks["base"], "failed", "{result:?}");
     assert_eq!(result.checks["environment"]["id"], id);
-    let first = transcript(&f.api.controller, &card);
+    let first = transcript(&f.api().controller, &card);
     assert!(first.contains("marker:ready-one:count:1"), "{first}");
     let build = f.build();
     assert_eq!(build["state"], "ready");
@@ -354,8 +361,8 @@ fn setup_image_runs_the_shell_and_verifier() {
     let cached = format!(
         r#"set -e; test "$(cat "$CARGO_HOME/registry/check")" = registry; test "$(cat "$PIP_CACHE_DIR/check")" = wheel; touch "$CARGO_HOME/.package-cache"; {command}"#
     );
-    run_card(&f.api.controller, &card2, &policy(&cached, false)).unwrap();
-    let second = transcript(&f.api.controller, &card2);
+    run_card(&f.api().controller, &card2, &policy(&cached, false)).unwrap();
+    let second = transcript(&f.api().controller, &card2);
     assert!(second.contains("marker:ready-one:count:1"), "{second}");
     assert_eq!(f.build()["key"], build["key"]);
     let recorded = f.request(
@@ -374,9 +381,9 @@ fn setup_image_runs_the_shell_and_verifier() {
         json!({"environment_id":id}),
         200,
     );
-    run_card(&f.api.controller, &card3, &policy(command, false)).unwrap();
+    run_card(&f.api().controller, &card3, &policy(command, false)).unwrap();
     assert_ne!(f.build()["revision"], build["revision"]);
-    assert!(transcript(&f.api.controller, &card3).contains("marker:ready-updated:count:2"));
+    assert!(transcript(&f.api().controller, &card3).contains("marker:ready-updated:count:2"));
 }
 
 fn wait_running(f: &Fixture) -> String {
@@ -410,7 +417,7 @@ fn offline_runtime_is_non_root_limited_and_stop_removes_the_container() {
         touch /tmp/okay
         printf 'started\n' > /tmp/ready
         sleep 80 & wait"#;
-    let controller = f.api.controller.clone();
+    let controller = f.api().controller.clone();
     let child_card = card.clone();
     let join = std::thread::spawn(move || run_card(&controller, &child_card, &policy(cmd, false)));
     let name = wait_running(&f);
@@ -439,7 +446,7 @@ fn offline_runtime_is_non_root_limited_and_stop_removes_the_container() {
         std::thread::sleep(Duration::from_millis(40));
     }
     let session = f
-        .api
+        .api()
         .controller
         .sessions
         .card_sessions(&card)
@@ -470,7 +477,7 @@ fn stop_interrupts_the_verifier_before_worker_handoff() {
     );
     f.request("POST", &format!("{path}/rebuild"), json!({}), 200);
     let card = f.card();
-    let controller = f.api.controller.clone();
+    let controller = f.api().controller.clone();
     let card_id = card.clone();
     let join = std::thread::spawn(move || run_card(&controller, &card_id, &policy("true", true)));
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -489,7 +496,7 @@ fn stop_interrupts_the_verifier_before_worker_handoff() {
         std::thread::sleep(Duration::from_millis(60));
     }
     let session = f
-        .api
+        .api()
         .controller
         .sessions
         .card_sessions(&card)
@@ -497,7 +504,7 @@ fn stop_interrupts_the_verifier_before_worker_handoff() {
         .pop()
         .unwrap();
     let worker = f
-        .api
+        .api()
         .controller
         .lifecycle
         .run_for_card(&card)
@@ -513,7 +520,7 @@ fn stop_interrupts_the_verifier_before_worker_handoff() {
     let outcome = join.join().unwrap().unwrap();
     assert_eq!(outcome.checks["regression"], "not_run", "{outcome:?}");
     assert_eq!(
-        f.api
+        f.api()
             .controller
             .lifecycle
             .get(&worker.id)
@@ -542,8 +549,8 @@ fn stored_secrets_are_runtime_only_and_redacted() {
     let card = f.card();
     let command =
         r#"test ! -e /sys/class/net/eth0 && test -n "$TEST_SECRET" && printf '%s' "$TEST_SECRET""#;
-    run_card(&f.api.controller, &card, &policy(command, false)).unwrap();
-    let transcript = transcript(&f.api.controller, &card);
+    run_card(&f.api().controller, &card, &policy(command, false)).unwrap();
+    let transcript = transcript(&f.api().controller, &card);
     assert!(transcript.contains("[REDACTED]"), "{transcript}");
     assert!(!transcript.contains("m90-private-line-9fe72"));
     let build = f.build();
@@ -585,11 +592,14 @@ fn restart_reaps_containers_after_controller_dies() {
     if !docker_ready() {
         return;
     }
-    let f = Fixture::new();
+    let mut f = Fixture::new();
     let (_, path) = f.setup(json!({"name":"Crash","image":"alpine:3.23"}), json!({}));
     f.request("POST", &format!("{path}/rebuild"), json!({}), 200);
-    let state: PathBuf = f.api.controller.dir.clone();
+    let state = f.state.clone();
     let card = f.card();
+    if !state.join("sessions.db").is_file() {
+        drop(f.api.take());
+    }
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "orphan_worker"])
         .env("M90_ORPHAN_STATE", &state)
@@ -638,7 +648,7 @@ fn tracked_dockerfile_builds_only_when_network_policy_allows_it() {
     f.request("POST", &format!("{path}/rebuild"), json!({}), 200);
     let card = f.card();
     let command = r#"if grep -qx before /from-dockerfile; then echo dockerfile-copy-worked; fi"#;
-    run_card(&f.api.controller, &card, &policy(command, false)).unwrap();
-    let output = transcript(&f.api.controller, &card);
+    run_card(&f.api().controller, &card, &policy(command, false)).unwrap();
+    let output = transcript(&f.api().controller, &card);
     assert!(output.contains("dockerfile-copy-worked"), "{output}");
 }

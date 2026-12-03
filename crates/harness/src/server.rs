@@ -108,8 +108,11 @@ impl Api {
                 crate::recipes::progress(&self.controller, &card).map_or_else(|err| bad(&err), ok)
             }
             ("GET", ["api", "health"]) => {
-                let mut health =
-                    json!({"status":"ok","sandbox_warmup":self.controller.sandbox_warmup_status()});
+                let mut health = json!({
+                    "status": "ok",
+                    "sandbox_warmup": self.controller.sandbox_warmup_status(),
+                    "storage": self.controller.storage_health,
+                });
                 if self.controller.on_phone() {
                     health["platform"] = json!("android_local");
                 }

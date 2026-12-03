@@ -8,6 +8,11 @@ DEST="${1:-/arboretum/entropy-backup}"
 SCRIPTS="$(cd "$(dirname "$0")" && pwd)"
 PREFIX="${PREFIX:-/opt/entropy}"
 
+if [ -e "$STATE/surreal-initialized" ] || [ -d "$STATE/surreal" ]; then
+  echo "This script backs up SQLite installations only. See docs/install.md for SurrealDB backup." >&2
+  exit 1
+fi
+
 for command in sqlite3 python3; do
   command -v "$command" >/dev/null || { echo "Backup requires the $command command." >&2; exit 1; }
 done

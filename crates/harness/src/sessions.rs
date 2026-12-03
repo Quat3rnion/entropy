@@ -16,6 +16,12 @@ use std::sync::{
 };
 use uuid::Uuid;
 
+#[cfg(not(target_os = "android"))]
+#[path = "storage/sessions.rs"]
+mod adapter;
+#[cfg(not(target_os = "android"))]
+use adapter::SurrealStorage;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SessionStatus {
@@ -103,11 +109,221 @@ impl fmt::Display for SessionError {
 }
 impl std::error::Error for SessionError {}
 
+crate::store_facade::store_facade! {
+SessionRegistry(SessionStorage, SqliteSessionRegistry) -> SessionError;
+    [in_memory open_in_memory;
+    field child_cards: std::sync::OnceLock<Mutex<crate::delegation::ChildTranscripts>>;]
+    pub(crate) fn switch_profile(&self, id: &str, agent: &str, profile: &str) -> Result<(), SessionError>;
+    pub(crate) fn operator_evidence(&self, project: &str, profile: &str, id: &str) -> Result<Vec<(i64, String)>, String>;
+    fn create_session(&self, agent: &str, project: &str, goal: &str, parent: Option<(&str, &str, &str)>, card: Option<&str>, profile: &str) -> Result<(Session, Option<i64>), SessionError>;
+    pub fn get(&self, id: &str) -> Result<Option<Session>, SessionError>;
+    pub fn list(&self, project: Option<&str>) -> Result<Vec<Session>, SessionError>;
+    pub fn set_status(&self, id: &str, status: SessionStatus) -> Result<(), SessionError>;
+    pub(crate) fn fail_running(&self, id: &str) -> Result<(), SessionError>;
+    /// A new, explicit operator message can reopen a stopped root chat.
+    /// Neither cancelled tool calls nor child sessions are replayed.
+    pub(crate) fn resume_stopped(&self, id: &str) -> Result<(), SessionError>;
+    pub(crate) fn stop_with_injection(&self, id: &str, project: Option<&str>, injection: Option<&Injection>) -> Result<(), SessionError>;
+    pub(crate) fn cancellation(&self, id: &str) -> Arc<SessionSignals>;
+    pub fn append(&self, id: &str, role: &str, text: &str) -> Result<(), SessionError>;
+    pub(crate) fn record_verification(&self, id: &str, payload: &serde_json::Value) -> Result<(), SessionError>;
+    pub(crate) fn verification(&self, id: &str) -> Result<Option<serde_json::Value>, SessionError>;
+    pub(crate) fn finish_subagent(&self, parent: &str, index: i64, text: &str, child: &Session, thinking: &str, instructions: Option<&crate::instructions::Instructions>, failed: bool) -> Result<(), SessionError>;
+    pub(crate) fn instructions(&self, id: &str) -> Result<Option<crate::instructions::Instructions>, String>;
+    pub(crate) fn save_instructions(&self, id: &str, instructions: &crate::instructions::Instructions) -> Result<(), String>;
+    /// Keep a user's attachment references adjacent to their text even if
+    /// other turns or tools are writing to the same transcript.
+    pub(crate) fn append_chat_user(&self, id: &str, text: &str, ids: &[&str]) -> Result<i64, SessionError>;
+    pub(crate) fn rewind(&self, session: &str) -> Result<Option<(String, Option<i64>, String)>, SessionError>;
+    pub(crate) fn mark_reverted(&self, session: &str, id: &str, boundary: Option<i64>, plan: &str) -> Result<(), SessionError>;
+    pub(crate) fn mark_redone(&self, session: &str, id: &str) -> Result<(), SessionError>;
+    /// Record that `session_id` is a run of `card_id`.
+    pub fn link_card(&self, card_id: &str, session_id: &str) -> Result<(), SessionError>;
+    pub(crate) fn card_for_session(&self, session_id: &str) -> Result<Option<String>, SessionError>;
+    /// Run sessions of a card, newest first.
+    pub fn card_sessions(&self, card_id: &str) -> Result<Vec<String>, SessionError>;
+    pub(crate) fn put_child_card(&self, parent: &str, child: &crate::board::Card, text: &str) -> Result<(), SessionError>;
+    pub(crate) fn link_delegation_chat(&self, parent: &str, session: &str, children: &[serde_json::Value]) -> Result<(), SessionError>;
+    pub(crate) fn last_assistant(&self, id: &str) -> Result<Option<String>, SessionError>;
+    fn delegation_parents(&self, id: &str) -> Result<Vec<String>, SessionError>;
+    /// Read recorded entries without materializing delegated-card updates.
+    pub(crate) fn recorded_transcript(&self, id: &str) -> Result<Vec<TranscriptEntry>, SessionError>;
+    #[cfg(target_os = "linux")]
+    pub(crate) fn recent_shell_commands(&self, id: &str, terminal: &str) -> Result<Vec<String>, SessionError>;
+    /// Queue an injection. The caller receives a stable ID and can check its
+    /// delivery state; a replayed ID never creates a second injection.
+    pub fn inject(&self, session_id: &str, kind: InjectionKind, text: &str) -> Result<Injection, SessionError>;
+    /// Insert once across sessions and restarts, without interrupting a turn.
+    pub(crate) fn queue_forge_event(&self, card: &str, event: &str, running: bool, text: &str) -> Result<bool, SessionError>;
+    pub fn injections(&self, session_id: &str) -> Result<Vec<Injection>, SessionError>;
+    /// Edit, move before another pending entry (or to the end), or cancel.
+    /// All changes are serialized with delivery.
+    pub(crate) fn update_queue(&self, session_id: &str, id: &str, text: Option<&str>, before: Option<Option<&str>>, cancel: bool) -> Result<(), SessionError>;
+    pub(crate) fn deliver_injection(&self, session_id: &str, kind: Option<InjectionKind>, transcript: bool, close_if_empty: bool) -> Result<Option<Injection>, SessionError>;
+    /// Search goals and transcript text in one project. Results carry the
+    /// session id so the operator can open the exact context.
+    pub fn search(&self, project: &str, needle: &str) -> Result<Vec<Session>, SessionError>;
+}
+
+impl SessionRegistry {
+    pub fn create(&self, agent: &str, project: &str, goal: &str) -> Result<Session, SessionError> {
+        self.create_profile(agent, project, goal, crate::profiles::GENERAL)
+    }
+
+    pub(crate) fn create_profile(
+        &self,
+        agent: &str,
+        project: &str,
+        goal: &str,
+        profile: &str,
+    ) -> Result<Session, SessionError> {
+        self.create_session(agent, project, goal, None, None, profile)
+            .map(|(session, _)| session)
+    }
+
+    pub(crate) fn create_card_profile(
+        &self,
+        agent: &str,
+        card: &crate::board::Card,
+    ) -> Result<Session, SessionError> {
+        self.create_session(
+            agent,
+            &card.project_id,
+            &card.title,
+            None,
+            Some(&card.id),
+            &card.owner_profile,
+        )
+        .map(|(session, _)| session)
+    }
+
+    pub(crate) fn create_child(
+        &self,
+        agent: &str,
+        parent: &Session,
+        goal: &str,
+        card: Option<&str>,
+        call_id: &str,
+        description: &str,
+    ) -> Result<(Session, i64), SessionError> {
+        let (session, index) = self.create_session(
+            agent,
+            &parent.project,
+            goal,
+            Some((&parent.id, call_id, description)),
+            card,
+            &parent.profile_id,
+        )?;
+        Ok((session, index.expect("child has parent transcript entry")))
+    }
+
+    /// Stop this session and its active descendants in one transaction.
+    pub(crate) fn stop(&self, id: &str, project: Option<&str>) -> Result<(), SessionError> {
+        self.stop_with_injection(id, project, None)
+    }
+
+    /// Start recording the current chat turn when its first durable tool runs.
+    pub(crate) fn ensure_chat(
+        &self,
+        parent: &std::sync::Mutex<Option<Session>>,
+        agent: &str,
+        project: &str,
+        input: &str,
+        attachments: &[&str],
+        profile: &str,
+    ) -> Result<Session, SessionError> {
+        let mut slot = parent
+            .lock()
+            .map_err(|_| SessionError::Io("parent session unavailable".into()))?;
+        if let Some(session) = slot.as_ref() {
+            return Ok(session.clone());
+        }
+        let session = self.create_profile(agent, project, input, profile)?;
+        self.append_chat_user(&session.id, input, attachments)?;
+        *slot = Some(session.clone());
+        Ok(session)
+    }
+
+    /// Whether a session is a card run.
+    pub fn is_card_run(&self, session_id: &str) -> Result<bool, SessionError> {
+        self.card_for_session(session_id).map(|card| card.is_some())
+    }
+
+    pub(crate) fn bind_child_cards(
+        &self,
+        board: Arc<crate::board::Board>,
+        usage: Arc<crate::usage::UsageLedger>,
+    ) {
+        let _ = self
+            .child_cards
+            .set(Mutex::new(crate::delegation::ChildTranscripts {
+                board,
+                usage,
+            }));
+    }
+
+    pub(crate) fn sync_child_cards(&self, parent: &str) -> Result<(), SessionError> {
+        if let Some(cards) = self.child_cards.get() {
+            cards
+                .lock()
+                .map_err(|err| SessionError::Io(err.to_string()))?
+                .sync(self, parent)
+                .map_err(SessionError::Io)?;
+        }
+        Ok(())
+    }
+
+    pub fn transcript(&self, id: &str) -> Result<Vec<TranscriptEntry>, SessionError> {
+        if self.child_cards.get().is_some() {
+            if let Some(card) = self.card_for_session(id)? {
+                self.sync_child_cards(&card)?;
+            }
+            let parents = self.delegation_parents(id)?;
+            for parent in parents {
+                self.sync_child_cards(&parent)?;
+            }
+        }
+        self.recorded_transcript(id)
+    }
+
+    pub fn take_injection(&self, session_id: &str) -> Result<Option<Injection>, SessionError> {
+        self.deliver_injection(session_id, None, false, false)
+    }
+
+    /// An unknown turn is resolved only by an explicit operator decision.
+    pub fn reconcile(&self, session_id: &str, status: SessionStatus) -> Result<(), SessionError> {
+        if matches!(
+            status,
+            SessionStatus::Running | SessionStatus::Waiting | SessionStatus::Unknown
+        ) {
+            return Err(SessionError::Io(
+                "reconciliation must choose completed, failed or stopped".to_string(),
+            ));
+        }
+        let current = self
+            .get(session_id)?
+            .ok_or_else(|| SessionError::NotFound(session_id.to_string()))?;
+        if current.status != SessionStatus::Unknown {
+            return Err(SessionError::Io(format!(
+                "session {} is {:?}, not unknown",
+                session_id, current.status
+            )));
+        }
+        self.set_status(session_id, status)
+    }
+
+    pub fn is_stopped(&self, session_id: &str) -> bool {
+        self.get(session_id)
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.status == SessionStatus::Stopped)
+    }
+}
+
 #[derive(Debug)]
-pub struct SessionRegistry {
+struct SqliteSessionRegistry {
     conn: Mutex<Connection>,
     cancels: Mutex<HashMap<String, Weak<SessionSignals>>>,
-    child_cards: std::sync::OnceLock<Mutex<crate::delegation::ChildTranscripts>>,
 }
 
 #[derive(Debug, Default)]
@@ -117,12 +333,12 @@ pub(crate) struct SessionSignals {
     pub generation: AtomicU64,
 }
 
-impl SessionRegistry {
-    pub fn open_in_memory() -> Result<Self, SessionError> {
+impl SqliteSessionRegistry {
+    fn open_in_memory() -> Result<Self, SessionError> {
         Self::open(Path::new(":memory:"))
     }
 
-    pub fn open(path: &Path) -> Result<Self, SessionError> {
+    fn open(path: &Path) -> Result<Self, SessionError> {
         let conn = Connection::open(path).map_err(|e| SessionError::Io(e.to_string()))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -244,7 +460,6 @@ impl SessionRegistry {
         Ok(Self {
             conn: Mutex::new(conn),
             cancels: Mutex::new(HashMap::new()),
-            child_cards: std::sync::OnceLock::new(),
         })
     }
 
@@ -280,43 +495,7 @@ impl SessionRegistry {
         })
     }
 
-    pub fn create(&self, agent: &str, project: &str, goal: &str) -> Result<Session, SessionError> {
-        self.create_profile(agent, project, goal, crate::profiles::GENERAL)
-    }
-
-    pub(crate) fn create_profile(
-        &self,
-        agent: &str,
-        project: &str,
-        goal: &str,
-        profile: &str,
-    ) -> Result<Session, SessionError> {
-        self.create_session(agent, project, goal, None, None, profile)
-            .map(|(session, _)| session)
-    }
-
-    pub(crate) fn create_card_profile(
-        &self,
-        agent: &str,
-        card: &crate::board::Card,
-    ) -> Result<Session, SessionError> {
-        self.create_session(
-            agent,
-            &card.project_id,
-            &card.title,
-            None,
-            Some(&card.id),
-            &card.owner_profile,
-        )
-        .map(|(session, _)| session)
-    }
-
-    pub(crate) fn switch_profile(
-        &self,
-        id: &str,
-        agent: &str,
-        profile: &str,
-    ) -> Result<(), SessionError> {
+    fn switch_profile(&self, id: &str, agent: &str, profile: &str) -> Result<(), SessionError> {
         let mut conn = self.lock()?;
         let tx = conn
             .transaction()
@@ -347,7 +526,7 @@ impl SessionRegistry {
         tx.commit().map_err(|e| SessionError::Io(e.to_string()))
     }
 
-    pub(crate) fn operator_evidence(
+    fn operator_evidence(
         &self,
         project: &str,
         profile: &str,
@@ -389,26 +568,6 @@ impl SessionRegistry {
             .map_err(error)?;
         rows.reverse();
         Ok(rows)
-    }
-
-    pub(crate) fn create_child(
-        &self,
-        agent: &str,
-        parent: &Session,
-        goal: &str,
-        card: Option<&str>,
-        call_id: &str,
-        description: &str,
-    ) -> Result<(Session, i64), SessionError> {
-        let (session, index) = self.create_session(
-            agent,
-            &parent.project,
-            goal,
-            Some((&parent.id, call_id, description)),
-            card,
-            &parent.profile_id,
-        )?;
-        Ok((session, index.expect("child has parent transcript entry")))
     }
 
     fn create_session(
@@ -499,7 +658,7 @@ impl SessionRegistry {
         Ok((session, index))
     }
 
-    pub fn get(&self, id: &str) -> Result<Option<Session>, SessionError> {
+    fn get(&self, id: &str) -> Result<Option<Session>, SessionError> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
@@ -515,7 +674,7 @@ impl SessionRegistry {
         Ok(found)
     }
 
-    pub fn list(&self, project: Option<&str>) -> Result<Vec<Session>, SessionError> {
+    fn list(&self, project: Option<&str>) -> Result<Vec<Session>, SessionError> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
@@ -537,9 +696,9 @@ impl SessionRegistry {
         Ok(out)
     }
 
-    pub fn set_status(&self, id: &str, status: SessionStatus) -> Result<(), SessionError> {
+    fn set_status(&self, id: &str, status: SessionStatus) -> Result<(), SessionError> {
         if status == SessionStatus::Stopped {
-            return self.stop(id, None);
+            return self.stop_with_injection(id, None, None);
         }
         let conn = self.lock()?;
         let label = match status {
@@ -570,7 +729,7 @@ impl SessionRegistry {
         Ok(())
     }
 
-    pub(crate) fn fail_running(&self, id: &str) -> Result<(), SessionError> {
+    fn fail_running(&self, id: &str) -> Result<(), SessionError> {
         self.lock()?.execute(
             "UPDATE sessions SET status = 'failed', updated_at = ?2 WHERE id = ?1 AND status = 'running'",
             params![id, Utc::now().to_rfc3339()],
@@ -578,9 +737,7 @@ impl SessionRegistry {
         Ok(())
     }
 
-    /// A new, explicit operator message can reopen a stopped root chat.
-    /// Neither cancelled tool calls nor child sessions are replayed.
-    pub(crate) fn resume_stopped(&self, id: &str) -> Result<(), SessionError> {
+    fn resume_stopped(&self, id: &str) -> Result<(), SessionError> {
         let conn = self.lock()?;
         let changed = conn
             .execute(
@@ -599,12 +756,7 @@ impl SessionRegistry {
         Ok(())
     }
 
-    /// Stop this session and its active descendants in one transaction.
-    pub(crate) fn stop(&self, id: &str, project: Option<&str>) -> Result<(), SessionError> {
-        self.stop_with_injection(id, project, None)
-    }
-
-    pub(crate) fn stop_with_injection(
+    fn stop_with_injection(
         &self,
         id: &str,
         project: Option<&str>,
@@ -658,7 +810,7 @@ impl SessionRegistry {
         Ok(())
     }
 
-    pub(crate) fn cancellation(&self, id: &str) -> Arc<SessionSignals> {
+    fn cancellation(&self, id: &str) -> Arc<SessionSignals> {
         // Match stop's lock order to avoid losing a Stop between the durable
         // state read and token registration.
         self.lock()
@@ -692,7 +844,7 @@ impl SessionRegistry {
             })
     }
 
-    pub fn append(&self, id: &str, role: &str, text: &str) -> Result<(), SessionError> {
+    fn append(&self, id: &str, role: &str, text: &str) -> Result<(), SessionError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(Self::injection_error)?;
         let now = Utc::now().to_rfc3339();
@@ -709,7 +861,7 @@ impl SessionRegistry {
         tx.commit().map_err(Self::injection_error)
     }
 
-    pub(crate) fn record_verification(
+    fn record_verification(
         &self,
         id: &str,
         payload: &serde_json::Value,
@@ -724,7 +876,7 @@ impl SessionRegistry {
         Ok(())
     }
 
-    pub(crate) fn verification(&self, id: &str) -> Result<Option<serde_json::Value>, SessionError> {
+    fn verification(&self, id: &str) -> Result<Option<serde_json::Value>, SessionError> {
         let raw: Option<String> = self
             .lock()?
             .query_row(
@@ -738,29 +890,7 @@ impl SessionRegistry {
             .transpose()
     }
 
-    /// Start recording the current chat turn when its first durable tool runs.
-    pub(crate) fn ensure_chat(
-        &self,
-        parent: &std::sync::Mutex<Option<Session>>,
-        agent: &str,
-        project: &str,
-        input: &str,
-        attachments: &[&str],
-        profile: &str,
-    ) -> Result<Session, SessionError> {
-        let mut slot = parent
-            .lock()
-            .map_err(|_| SessionError::Io("parent session unavailable".into()))?;
-        if let Some(session) = slot.as_ref() {
-            return Ok(session.clone());
-        }
-        let session = self.create_profile(agent, project, input, profile)?;
-        self.append_chat_user(&session.id, input, attachments)?;
-        *slot = Some(session.clone());
-        Ok(session)
-    }
-
-    pub(crate) fn finish_subagent(
+    fn finish_subagent(
         &self,
         parent: &str,
         index: i64,
@@ -809,10 +939,7 @@ impl SessionRegistry {
         tx.commit().map_err(Self::injection_error)
     }
 
-    pub(crate) fn instructions(
-        &self,
-        id: &str,
-    ) -> Result<Option<crate::instructions::Instructions>, String> {
+    fn instructions(&self, id: &str) -> Result<Option<crate::instructions::Instructions>, String> {
         let conn = self.lock().map_err(|error| error.to_string())?;
         let payload: Option<String> = conn
             .query_row(
@@ -828,7 +955,7 @@ impl SessionRegistry {
             .map_err(|error| error.to_string())
     }
 
-    pub(crate) fn save_instructions(
+    fn save_instructions(
         &self,
         id: &str,
         instructions: &crate::instructions::Instructions,
@@ -852,14 +979,7 @@ impl SessionRegistry {
         Ok(())
     }
 
-    /// Keep a user's attachment references adjacent to their text even if
-    /// other turns or tools are writing to the same transcript.
-    pub(crate) fn append_chat_user(
-        &self,
-        id: &str,
-        text: &str,
-        ids: &[&str],
-    ) -> Result<i64, SessionError> {
+    fn append_chat_user(&self, id: &str, text: &str, ids: &[&str]) -> Result<i64, SessionError> {
         let mut conn = self.lock()?;
         (|| -> rusqlite::Result<i64> {
             let tx = conn.transaction()?;
@@ -880,10 +1000,7 @@ impl SessionRegistry {
         })().map_err(|err| SessionError::Io(format!("append: {err}")))
     }
 
-    pub(crate) fn rewind(
-        &self,
-        session: &str,
-    ) -> Result<Option<(String, Option<i64>, String)>, SessionError> {
+    fn rewind(&self, session: &str) -> Result<Option<(String, Option<i64>, String)>, SessionError> {
         self.lock()?
             .query_row(
                 "SELECT id, boundary, plan FROM session_rewinds WHERE session_id=?1",
@@ -894,7 +1011,7 @@ impl SessionRegistry {
             .map_err(|e| SessionError::Io(e.to_string()))
     }
 
-    pub(crate) fn mark_reverted(
+    fn mark_reverted(
         &self,
         session: &str,
         id: &str,
@@ -917,7 +1034,7 @@ impl SessionRegistry {
         })().map_err(|e| SessionError::Io(e.to_string()))
     }
 
-    pub(crate) fn mark_redone(&self, session: &str, id: &str) -> Result<(), SessionError> {
+    fn mark_redone(&self, session: &str, id: &str) -> Result<(), SessionError> {
         let mut conn = self.lock()?;
         (|| -> rusqlite::Result<()> {
             let tx = conn.transaction()?;
@@ -938,8 +1055,7 @@ impl SessionRegistry {
         .map_err(|e| SessionError::Io(e.to_string()))
     }
 
-    /// Record that `session_id` is a run of `card_id`.
-    pub fn link_card(&self, card_id: &str, session_id: &str) -> Result<(), SessionError> {
+    fn link_card(&self, card_id: &str, session_id: &str) -> Result<(), SessionError> {
         self.lock()?
             .execute(
                 "INSERT OR IGNORE INTO card_sessions (card_id, session_id, created_at)
@@ -950,15 +1066,7 @@ impl SessionRegistry {
         Ok(())
     }
 
-    /// Whether a session is a card run.
-    pub fn is_card_run(&self, session_id: &str) -> Result<bool, SessionError> {
-        self.card_for_session(session_id).map(|card| card.is_some())
-    }
-
-    pub(crate) fn card_for_session(
-        &self,
-        session_id: &str,
-    ) -> Result<Option<String>, SessionError> {
+    fn card_for_session(&self, session_id: &str) -> Result<Option<String>, SessionError> {
         self.lock()?
             .query_row(
                 "SELECT card_id FROM card_sessions WHERE session_id = ?1",
@@ -969,8 +1077,7 @@ impl SessionRegistry {
             .map_err(|e| SessionError::Io(e.to_string()))
     }
 
-    /// Run sessions of a card, newest first.
-    pub fn card_sessions(&self, card_id: &str) -> Result<Vec<String>, SessionError> {
+    fn card_sessions(&self, card_id: &str) -> Result<Vec<String>, SessionError> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
@@ -986,31 +1093,7 @@ impl SessionRegistry {
             .map_err(|e| SessionError::Io(e.to_string()))
     }
 
-    pub(crate) fn bind_child_cards(
-        &self,
-        board: Arc<crate::board::Board>,
-        usage: Arc<crate::usage::UsageLedger>,
-    ) {
-        let _ = self
-            .child_cards
-            .set(Mutex::new(crate::delegation::ChildTranscripts {
-                board,
-                usage,
-            }));
-    }
-
-    pub(crate) fn sync_child_cards(&self, parent: &str) -> Result<(), SessionError> {
-        if let Some(cards) = self.child_cards.get() {
-            cards
-                .lock()
-                .map_err(|err| SessionError::Io(err.to_string()))?
-                .sync(self, parent)
-                .map_err(SessionError::Io)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn put_child_card(
+    fn put_child_card(
         &self,
         parent: &str,
         child: &crate::board::Card,
@@ -1067,7 +1150,7 @@ impl SessionRegistry {
         tx.commit().map_err(err)
     }
 
-    pub(crate) fn link_delegation_chat(
+    fn link_delegation_chat(
         &self,
         parent: &str,
         session: &str,
@@ -1100,7 +1183,7 @@ impl SessionRegistry {
         tx.commit().map_err(err)
     }
 
-    pub(crate) fn last_assistant(&self, id: &str) -> Result<Option<String>, SessionError> {
+    fn last_assistant(&self, id: &str) -> Result<Option<String>, SessionError> {
         self.lock()?
             .query_row(
                 "SELECT text FROM transcript WHERE session_id = ?1 AND role = 'assistant'
@@ -1112,32 +1195,19 @@ impl SessionRegistry {
             .map_err(|err| SessionError::Io(err.to_string()))
     }
 
-    pub fn transcript(&self, id: &str) -> Result<Vec<TranscriptEntry>, SessionError> {
-        if self.child_cards.get().is_some() {
-            if let Some(card) = self.card_for_session(id)? {
-                self.sync_child_cards(&card)?;
-            }
-            let parents = {
-                let conn = self.lock()?;
-                let err = |e: rusqlite::Error| SessionError::Io(e.to_string());
-                let mut stmt = conn.prepare("SELECT DISTINCT parent_id FROM delegation_chat_entries WHERE session_id=?1").map_err(err)?;
-                let rows = stmt
-                    .query_map([id], |row| row.get::<_, String>(0))
-                    .map_err(err)?;
-                rows.collect::<Result<Vec<_>, _>>().map_err(err)?
-            };
-            for parent in parents {
-                self.sync_child_cards(&parent)?;
-            }
-        }
-        self.recorded_transcript(id)
+    fn delegation_parents(&self, id: &str) -> Result<Vec<String>, SessionError> {
+        let conn = self.lock()?;
+        let err = |e: rusqlite::Error| SessionError::Io(e.to_string());
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT parent_id FROM delegation_chat_entries WHERE session_id=?1")
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([id], |row| row.get::<_, String>(0))
+            .map_err(err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(err)
     }
 
-    /// Read recorded entries without materializing delegated-card updates.
-    pub(crate) fn recorded_transcript(
-        &self,
-        id: &str,
-    ) -> Result<Vec<TranscriptEntry>, SessionError> {
+    fn recorded_transcript(&self, id: &str) -> Result<Vec<TranscriptEntry>, SessionError> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
@@ -1165,11 +1235,7 @@ impl SessionRegistry {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn recent_shell_commands(
-        &self,
-        id: &str,
-        terminal: &str,
-    ) -> Result<Vec<String>, SessionError> {
+    fn recent_shell_commands(&self, id: &str, terminal: &str) -> Result<Vec<String>, SessionError> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
@@ -1201,9 +1267,7 @@ impl SessionRegistry {
         Ok(commands)
     }
 
-    /// Queue an injection. The caller receives a stable ID and can check its
-    /// delivery state; a replayed ID never creates a second injection.
-    pub fn inject(
+    fn inject(
         &self,
         session_id: &str,
         kind: InjectionKind,
@@ -1264,8 +1328,7 @@ impl SessionRegistry {
         Ok(injection)
     }
 
-    /// Insert once across sessions and restarts, without interrupting a turn.
-    pub(crate) fn queue_forge_event(
+    fn queue_forge_event(
         &self,
         card: &str,
         event: &str,
@@ -1298,7 +1361,7 @@ impl SessionRegistry {
         Ok(added > 0)
     }
 
-    pub fn injections(&self, session_id: &str) -> Result<Vec<Injection>, SessionError> {
+    fn injections(&self, session_id: &str) -> Result<Vec<Injection>, SessionError> {
         let conn = self.lock()?;
         Self::read_injections(&conn, session_id)
     }
@@ -1368,9 +1431,7 @@ impl SessionRegistry {
         }
     }
 
-    /// Edit, move before another pending entry (or to the end), or cancel.
-    /// All changes are serialized with delivery.
-    pub(crate) fn update_queue(
+    fn update_queue(
         &self,
         session_id: &str,
         id: &str,
@@ -1432,11 +1493,7 @@ impl SessionRegistry {
         tx.commit().map_err(Self::injection_error)
     }
 
-    pub fn take_injection(&self, session_id: &str) -> Result<Option<Injection>, SessionError> {
-        self.deliver_injection(session_id, None, false, false)
-    }
-
-    pub(crate) fn deliver_injection(
+    fn deliver_injection(
         &self,
         session_id: &str,
         kind: Option<InjectionKind>,
@@ -1517,31 +1574,7 @@ impl SessionRegistry {
         }))
     }
 
-    /// An unknown turn is resolved only by an explicit operator decision.
-    pub fn reconcile(&self, session_id: &str, status: SessionStatus) -> Result<(), SessionError> {
-        if matches!(
-            status,
-            SessionStatus::Running | SessionStatus::Waiting | SessionStatus::Unknown
-        ) {
-            return Err(SessionError::Io(
-                "reconciliation must choose completed, failed or stopped".to_string(),
-            ));
-        }
-        let current = self
-            .get(session_id)?
-            .ok_or_else(|| SessionError::NotFound(session_id.to_string()))?;
-        if current.status != SessionStatus::Unknown {
-            return Err(SessionError::Io(format!(
-                "session {} is {:?}, not unknown",
-                session_id, current.status
-            )));
-        }
-        self.set_status(session_id, status)
-    }
-
-    /// Search goals and transcript text in one project. Results carry the
-    /// session id so the operator can open the exact context.
-    pub fn search(&self, project: &str, needle: &str) -> Result<Vec<Session>, SessionError> {
+    fn search(&self, project: &str, needle: &str) -> Result<Vec<Session>, SessionError> {
         let conn = self.lock()?;
         let pattern = format!("%{needle}%");
         let mut stmt = conn
@@ -1559,12 +1592,5 @@ impl SessionRegistry {
             .map_err(|e| SessionError::Io(e.to_string()))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| SessionError::Io(e.to_string()))
-    }
-
-    pub fn is_stopped(&self, session_id: &str) -> bool {
-        self.get(session_id)
-            .ok()
-            .flatten()
-            .is_some_and(|s| s.status == SessionStatus::Stopped)
     }
 }

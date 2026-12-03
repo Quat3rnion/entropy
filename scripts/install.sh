@@ -7,6 +7,28 @@ STATE="${ENTROPY_STATE_DIR:-/var/lib/entropy}"
 USER="${ENTROPY_USER:-entropy}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
+BACKEND=
+case "${1:-}" in
+  --store-backend)
+    if [ "$#" -ne 2 ]; then
+      echo "Usage: $0 [--store-backend sqlite|surreal-embedded|surreal-external]" >&2
+      exit 2
+    fi
+    BACKEND="$2"
+    case "$BACKEND" in
+      sqlite|surreal-embedded|surreal-external) ;;
+      *) echo "Invalid storage backend: $BACKEND" >&2; exit 2 ;;
+    esac
+    ;;
+  "")
+    if [ "$#" -ne 0 ]; then
+      echo "Usage: $0 [--store-backend sqlite|surreal-embedded|surreal-external]" >&2
+      exit 2
+    fi
+    ;;
+  *) echo "Usage: $0 [--store-backend sqlite|surreal-embedded|surreal-external]" >&2; exit 2 ;;
+esac
+
 cd "$ROOT"
 if [ -x "$ROOT/bin/entropy-server" ] && [ -x "$ROOT/bin/entropy" ]; then
   SERVER="$ROOT/bin/entropy-server"
@@ -17,6 +39,19 @@ else
   SERVER="${CARGO_TARGET_DIR:-target}/release/entropy-server"
   CLI="${CARGO_TARGET_DIR:-target}/release/entropy-cli"
 fi
+
+case "$BACKEND" in
+  surreal-external)
+    ENTROPY_STATE_DIR="$STATE" "$SERVER" store-configure "$BACKEND" \
+      "${ENTROPY_SURREAL_URL:?Set ENTROPY_SURREAL_URL}" \
+      "${ENTROPY_SURREAL_NAMESPACE:?Set ENTROPY_SURREAL_NAMESPACE}" \
+      "${ENTROPY_SURREAL_DATABASE:?Set ENTROPY_SURREAL_DATABASE}" \
+      "${ENTROPY_SURREAL_DECLARED_SYNC:-}"
+    ;;
+  *) if [ -n "$BACKEND" ]; then
+       ENTROPY_STATE_DIR="$STATE" "$SERVER" store-configure "$BACKEND"
+     fi ;;
+esac
 
 echo "installing to $PREFIX"
 install -d "$PREFIX/bin" "$PREFIX/web" "$STATE"

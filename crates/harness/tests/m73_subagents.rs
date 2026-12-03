@@ -552,7 +552,11 @@ fn stop_interrupts_a_child_waiting_for_the_provider() {
         let handle = scope.spawn(|| f.collect("stop fixture"));
         entered.recv_timeout(Duration::from_secs(10)).unwrap();
         #[cfg(target_os = "linux")]
-        syncs::watch(&f.controller.dir);
+        let sqlite = f.controller.dir.join("sessions.db").is_file();
+        #[cfg(target_os = "linux")]
+        if sqlite {
+            syncs::watch(&f.controller.dir);
+        }
         let stopped_at = Instant::now();
         assert_eq!(
             f.api
@@ -572,7 +576,7 @@ fn stop_interrupts_a_child_waiting_for_the_provider() {
         );
         release.send(()).unwrap();
         #[cfg(target_os = "linux")]
-        {
+        if sqlite {
             let syncs::Counts {
                 terminals,
                 traces,

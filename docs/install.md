@@ -2,7 +2,7 @@
 
 Entropy runs the controller service, the operator CLI, and the web panel
 on one host. To build from source, use Rust 1.97 or newer, Git, Node.js
-and npm. The Linux runtime needs Git and uses embedded SQLite.
+and npm. The Linux runtime needs Git and uses embedded SQLite by default.
 
 ## Build and install
 
@@ -31,6 +31,65 @@ any project workspaces.
 To install a tagged Linux tarball, extract it and run
 `bash scripts/install.sh` from the extracted directory. The script uses
 the supplied binaries and does not build them again.
+
+### Select the storage backend
+
+For a **new** installation, use `--store-backend surreal-embedded` to store
+high-volume data in SurrealKV on the controller host. No SurrealDB server is
+necessary. The store is in `surreal/` in the state directory and syncs each
+commit to disk.
+
+To use an external SurrealDB 4.0.2 server with SurrealKV, start it with
+`SURREAL_DATASTORE_SYNC=every` and a persistent volume. The example
+`compose.surreal.yaml` binds the server to loopback. Set the bootstrap
+password privately before you run `docker compose -f compose.surreal.yaml up -d`.
+Create a dedicated namespace and database. Create a user with the `OWNER` role
+on that database, not on the server or namespace. For example, in the
+SurrealDB SQL console as the bootstrap user:
+
+```sql
+DEFINE NAMESPACE entropy;
+USE NS entropy;
+DEFINE DATABASE controller;
+USE DB controller;
+DEFINE USER entropy_controller ON DATABASE PASSWORD '<database password>' ROLES OWNER;
+```
+
+Protect both passwords. Do not use the same password for the bootstrap and
+controller users.
+
+```sh
+ENTROPY_SURREAL_URL=ws://127.0.0.1:8000 \
+ENTROPY_SURREAL_NAMESPACE=entropy \
+ENTROPY_SURREAL_DATABASE=controller \
+ENTROPY_SURREAL_DECLARED_SYNC=every \
+  ./scripts/install.sh --store-backend surreal-external
+```
+
+Before you start the controller, run `entropy-server surreal-credentials
+DB_USER` as the controller service user with `ENTROPY_STATE_DIR` set. Supply
+the password on standard input from a private source, not as an argument.
+The controller encrypts both values in its local secret store. Use `wss`
+for a remote host. The controller maps `http` and `https` base URLs to `ws`
+and `wss`. It does not accept credentials in the URL.
+
+The installer writes `storage.toml`. With no file, `ENTROPY_STORE_BACKEND`
+can select `sqlite` or `surreal-embedded` before first start. A controller
+that already has data cannot switch backends or change its database
+location. There is no migration tool. A controller refuses to start if it
+cannot open the selected database. Only one controller process may write to
+a SurrealDB installation.
+
+SurrealDB stores usage and tool counts, traces, sessions and transcripts,
+journal records and effects, interactions, memory and the memory graph, and
+notifications. The board and board events, along with providers, routes,
+permissions, auth, settings and pricing overrides, stay in SQLite.
+Android local mode uses SQLite only.
+
+`GET /api/health` reports `storage.backend` and `storage.durability`.
+External SurrealDB does not report its disk sync mode to clients.
+`declared_sync` is optional and shows only the value you supply (`every`,
+`never` or `interval`). It does not verify the server setting.
 
 ## Run the controller in a container
 
@@ -141,6 +200,15 @@ tools. Tool egress is configured independently from inference routing.
   and restarting. State files are not rewritten by a binary rollback.
 
 ### Back up the state
+
+The following scripts apply to SQLite-only installations. For an embedded
+SurrealKV backup, stop the controller and take a complete private copy of
+the state directory, including `surreal/`. For external SurrealDB, stop the
+controller and take both a complete copy of its state directory and a
+consistent server backup that includes the dedicated database and its user.
+Restore the matching copies together before you start the controller. Do
+not roll a SurrealDB installation back to a release that only knows SQLite.
+Deleting a memory row does not erase copies in snapshots or backups.
 
 Install the `sqlite3` command and Python 3.9 or later. Run
 `./scripts/backup.sh [destination]` on the controller host. The default

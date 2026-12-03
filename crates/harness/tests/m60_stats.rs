@@ -68,10 +68,21 @@ impl Drop for MockServer {
     }
 }
 
-struct State(PathBuf);
+#[cfg(not(target_os = "android"))]
+#[path = "support/surreal.rs"]
+mod surreal;
+
+struct State(
+    PathBuf,
+    #[cfg(not(target_os = "android"))] Option<surreal::Fixture>,
+);
 
 impl State {
     fn new() -> Self {
+        Self::with_external(true)
+    }
+
+    fn with_external(external: bool) -> Self {
         let path = std::env::temp_dir().join(format!("m60-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(
@@ -89,7 +100,17 @@ impl State {
             .to_string(),
         )
         .unwrap();
-        Self(path)
+        #[cfg(not(target_os = "android"))]
+        let fixture = external
+            .then(|| surreal::Fixture::for_stats(&path))
+            .flatten();
+        #[cfg(target_os = "android")]
+        let _ = external;
+        Self(
+            path,
+            #[cfg(not(target_os = "android"))]
+            fixture,
+        )
     }
 
     fn api(&self) -> Api {
@@ -99,6 +120,8 @@ impl State {
 
 impl Drop for State {
     fn drop(&mut self) {
+        #[cfg(not(target_os = "android"))]
+        drop(self.1.take());
         std::fs::remove_dir_all(&self.0).unwrap();
     }
 }
@@ -175,7 +198,7 @@ fn pricing_maps_host_and_operator_override_but_not_local() {
 
 #[test]
 fn stats_migrates_legacy_rows_and_filters_zero_filled_buckets() {
-    let state = State::new();
+    let state = State::with_external(false);
     let project;
     let session;
     {
@@ -463,15 +486,28 @@ fn card_run_records_card_project_and_session() {
     assert_eq!(stats["totals"]["requests"], 1);
     assert_eq!(stats["totals"]["sessions"], 1);
     assert_eq!(stats["totals"]["cards"], 1);
-    let db = rusqlite::Connection::open(state.0.join("usage.db")).unwrap();
-    let card_id: String = db
-        .query_row(
-            "SELECT card_id FROM usage_records WHERE kind='card'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(card_id, card.id);
+    if state.0.join("usage.db").exists() {
+        let db = rusqlite::Connection::open(state.0.join("usage.db")).unwrap();
+        let card_id: String = db
+            .query_row(
+                "SELECT card_id FROM usage_records WHERE kind='card'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(card_id, card.id);
+    } else {
+        let sessions = api.controller.sessions.card_sessions(&card.id).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            api.controller
+                .usage
+                .summary_for_session(&sessions[0])
+                .unwrap()
+                .records,
+            1
+        );
+    }
 }
 
 #[test]
