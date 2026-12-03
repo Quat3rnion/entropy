@@ -105,6 +105,80 @@ fn bounded_hop(
     deadline: Instant,
     cancellation: Option<&Cancellation>,
 ) -> Result<Hop, String> {
+    let url = url.clone();
+    let token = cancellation.map(Cancellation::for_operation);
+    bounded_read(deadline, cancellation, move || {
+        read_hop(url, destinations, deadline, token.as_ref())
+    })
+}
+
+/// Shared by the plugin SDK. DNS and transport stay behind the same
+/// destination guard, deadline, and bound on in-flight worker threads.
+pub(crate) fn plugin_get(
+    raw: &str,
+    headers: Vec<(String, String)>,
+    deadline: Instant,
+    cancellation: Option<&Cancellation>,
+    private_authority: Option<String>,
+) -> Result<(u16, String), String> {
+    let url = checked_url(raw)?;
+    if headers.len() > 16
+        || headers.iter().any(|(key, value)| {
+            key.len() > 128
+                || value.len() > 8192
+                || [
+                    "host",
+                    "connection",
+                    "upgrade",
+                    "proxy-authorization",
+                    "transfer-encoding",
+                    "content-length",
+                ]
+                .iter()
+                .any(|forbidden| key.eq_ignore_ascii_case(forbidden))
+        })
+    {
+        return Err("invalid plugin HTTP headers".into());
+    }
+    let token = cancellation.map(Cancellation::for_operation);
+    let destinations = Destinations {
+        allowlist: private_authority.into_iter().collect(),
+        ..Default::default()
+    };
+    bounded_read(deadline, cancellation, move || {
+        let client = destinations.async_client(&url, time_left(deadline)?)?;
+        Cancellation::block_on(token.as_ref(), async {
+            let mut request = client.get(url).timeout(time_left(deadline)?);
+            for (name, value) in &headers {
+                request = request.header(name.as_str(), value.as_str());
+            }
+            let mut response = request
+                .send()
+                .await
+                .map_err(|_| "plugin HTTP request failed")?;
+            let status = response.status().as_u16();
+            let mut bytes = Vec::new();
+            while bytes.len() < 256 * 1024 {
+                let Some(chunk) = response
+                    .chunk()
+                    .await
+                    .map_err(|_| "plugin HTTP response failed")?
+                else {
+                    break;
+                };
+                let take = chunk.len().min(256 * 1024 - bytes.len());
+                bytes.extend_from_slice(&chunk[..take]);
+            }
+            Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+        })
+    })
+}
+
+fn bounded_read<T: Send + 'static>(
+    deadline: Instant,
+    cancellation: Option<&Cancellation>,
+    read: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
     // OS DNS can outlast the HTTP timeout. Do not keep the caller waiting,
     // or allow an unlimited number of stuck resolver threads.
     time_left(deadline)?;
@@ -120,12 +194,10 @@ fn bounded_hop(
     }
     let active = ActiveHop;
     let (send, recv) = mpsc::sync_channel(1);
-    let url = url.clone();
-    let token = cancellation.map(Cancellation::for_operation);
     std::thread::Builder::new()
         .name("entropy-web-fetch".into())
         .spawn(move || {
-            let result = read_hop(url, destinations, deadline, token.as_ref());
+            let result = read();
             drop(active);
             let _ = send.send(result);
         })

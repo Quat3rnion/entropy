@@ -1,0 +1,10 @@
+{
+  "id": "session-demo",
+  "name": "Session demo",
+  "version": "1.0.0",
+  "runtime": "ts-wasm",
+  "entry": "example/wasm.ts",
+  "capabilities": ["hooks:observe", "hooks:control", "tools", "storage", "http:fetch", "ui:panels"],
+  "settings": [{"key": "note", "label": "Note", "kind": "text", "default": "set by the operator"}],
+  "panels": [{"id": "session", "kind": "view", "title": "Last session", "path": "example/panel.html"}]
+}

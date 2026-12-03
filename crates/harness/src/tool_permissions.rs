@@ -724,6 +724,20 @@ pub(crate) struct CallPolicy<'a> {
     pub ceilings: &'a [PermissionSet],
 }
 
+pub(crate) fn plugin_http_allowed(ctx: &crate::tools::ToolContext<'_>) -> bool {
+    let mut settings = match (&ctx.board, ctx.services.project.as_deref()) {
+        (Some(board), Some(project)) => match board.project_settings(project) {
+            Ok(settings) => settings,
+            Err(_) => return false,
+        },
+        _ => Default::default(),
+    };
+    if let Some(profile) = &ctx.services.profile {
+        profile.restrict_sandbox(&mut settings);
+    }
+    !settings.network_forbidden()
+}
+
 impl CallPolicy<'_> {
     pub(crate) fn planning_tool(name: &str) -> bool {
         matches!(
@@ -865,6 +879,23 @@ impl CallPolicy<'_> {
         let denied = || format!("tool {tool} is denied for agent {}", self.agent);
         if check.denied {
             return Err(denied());
+        }
+        if let Some(store) = &self.ctx.services.plugins {
+            let event = crate::plugin_api::envelope(
+                "permission_evaluate",
+                serde_json::json!({
+                    "project_id": self.scope.project, "session_id": self.scope.session,
+                    "agent": self.agent, "tool": tool, "arguments": args,
+                }),
+            );
+            // An evaluation hook may only narrow CallPolicy's outcome. No
+            // network request is made while an approval is still undecided.
+            if let Some(reason) = store
+                .emit_with_http("permission_evaluate", &event, true, false)
+                .blocked
+            {
+                return Err(format!("tool {tool} blocked by plugin: {reason}"));
+            }
         }
         let remembered = |check: &ToolCheck| {
             if check.ask.is_empty() {

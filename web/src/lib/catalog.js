@@ -15,7 +15,7 @@ export const mcpConsent = t => (t?.kind === 'url'
   : t?.kind === 'command'
     ? 'I trust this server. Connecting runs a process on the controller host: the program shown above will be started with the arguments shown.'
     : 'I trust this server. Connecting starts a process or contacts a network endpoint, as its configuration says.');
-export const PLUGIN_WHAT = 'A plugin is sandboxed Lua code that reacts to events. It can do only what you grant it, one capability at a time. It cannot open files, start processes or reach the network.';
+export const PLUGIN_WHAT = 'Plugins can run sandboxed Lua, WebAssembly, or a separate process. They can use only what you grant them through the SDK. WebAssembly is the default for packages; a separate process needs a higher trust level.';
 export const SKILLS_SH_NOTE = 'skills.sh is third-party content. The index is built from its public sitemap. Nothing you find here is trusted or enabled automatically: Import only creates an untrusted proposal in your Installed list.';
 export const MCP_SOURCES = [
   {id: 'mcp-registry', label: 'Official MCP Registry', badge: 'structured, recommended', note: 'The official registry lists packages and remote endpoints in a structured way. Import turns the first remote or package into a record; it never guesses a command for a package type it does not know.'},
@@ -145,7 +145,9 @@ export const CAPABILITIES = [
   {id: 'hooks:control', label: 'Control events', plain: 'Lets the plugin block or change a tool call, a model request or a permission decision before it happens. A faulty or hostile plugin could stop agents from working, or change what they do.', risk: 'can block or rewrite agent actions'},
   {id: 'storage', label: 'Store data', plain: 'Lets the plugin keep small values between events, in a private area that only this plugin reads and writes. Deleting the plugin deletes the data.', risk: 'writes to the controller database, in its own area'},
   {id: 'tools', label: 'Offer tools', plain: 'Lets the plugin propose new tools. A proposal is only a record; the controller decides whether to expose it, and the plugin does not run it itself.', risk: 'proposes tools for agents'},
-  {id: 'commands', label: 'Offer commands', plain: 'Lets the plugin propose new slash commands. A proposal is only a record; the controller decides whether to expose it.', risk: 'proposes commands for operators'}
+  {id: 'commands', label: 'Offer commands', plain: 'Lets the plugin register commands for controller calls.', risk: 'adds commands for operators'},
+  {id: 'http:fetch', label: 'Fetch HTTP', plain: 'Lets the controller make bounded GET requests to public destinations for this plugin.', risk: 'a plugin can send data to a public destination'},
+  {id: 'ui:panels', label: 'Show UI panels', plain: 'Lets the plugin display views and cards in isolated browser frames.', risk: 'shows plugin content and gives it the approved panel SDK access'}
 ];
 export const capLabel = id => CAPABILITIES.find(c => c.id === id)?.label ?? id;
 export const PLUGIN_EVENTS = {
@@ -174,7 +176,7 @@ export function pluginStatus(p) {
   return {label: 'proposed: not trusted, not running', tone: 'unknown'};
 }
 export const grantedCaps = p => (p?.trusted ? (p.manifest?.capabilities ?? []) : []);
-export const requestedCaps = p => (p?.manifest?.capabilities ?? []);
+export const requestedCaps = p => (p?.requested_capabilities ?? p?.manifest?.capabilities ?? []);
 export const grantProblem = (caps, trusted) => (!trusted ? 'Tick the box that says you trust this plugin.' : !caps.length ? 'Grant at least one capability. With none, the plugin stays proposed.' : '');
 export const receiptTone = r => (r?.ok ? 'ok' : 'bad');
 export const receiptSummary = list => { const l = Array.isArray(list) ? list : []; return {n: l.length, ok: l.filter(r => r.ok).length, failed: l.filter(r => !r.ok).length}; };

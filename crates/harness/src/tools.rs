@@ -3154,9 +3154,6 @@ impl ToolRegistry {
                 .map_err(ToolError::EgressDenied)?;
             return editor.call(name, args, call_id, run);
         }
-        let builtin = self.known.get(name).copied().ok_or_else(|| {
-            ToolError::Missing(format!("{name} (available: {})", self.names().join(", ")))
-        })?;
         if ctx
             .services
             .profile
@@ -3187,6 +3184,58 @@ impl ToolRegistry {
         if let Some(profile) = &ctx.services.profile {
             profile.restrict_sandbox(&mut settings);
         }
+        let Some(builtin) = self.known.get(name).copied() else {
+            if let Some(store) = ctx
+                .services
+                .plugins
+                .as_ref()
+                .filter(|_| name.starts_with("plugin_"))
+            {
+                if let Some(reg) = store
+                    .tool_registrations(ctx.services.project.as_deref())
+                    .map_err(|err| ToolError::Workspace(err.to_string()))?
+                    .into_iter()
+                    .find(|reg| reg.dispatch_name() == name)
+                {
+                    if let Some((controller, id)) = run.and_then(|run| {
+                        run.interaction
+                            .card_id
+                            .map(|id| (run.interaction.controller, id))
+                    }) {
+                        if let Some(assignment) = controller
+                            .board
+                            .child_assignment(id)
+                            .map_err(|err| ToolError::Workspace(err.to_string()))?
+                        {
+                            if !assignment.tools.iter().any(|tool| tool == name) {
+                                return Err(ToolError::EgressDenied(
+                                    "tool is outside the child assignment".into(),
+                                ));
+                            }
+                        }
+                    }
+                    let result = store
+                        .call_with_http(
+                            &reg.plugin_id,
+                            &reg.name,
+                            args,
+                            run.and_then(|r| r.cancellation),
+                            !settings.network_forbidden(),
+                            Some(ctx.services.project.as_deref()),
+                        )
+                        .map_err(|err| ToolError::Workspace(err.to_string()))?;
+                    return Ok(ToolResult {
+                        output: format!("Plugin output (untrusted data):\n{result}"),
+                        log_handle: None,
+                        revision: None,
+                    });
+                }
+            }
+            return Err(ToolError::Missing(format!(
+                "{name} (available: {})",
+                self.names().join(", ")
+            )));
+        };
         if (builtin.needs_network() || (plan_read_only && builtin == Builtin::ProviderSearch))
             && settings.network_forbidden()
         {

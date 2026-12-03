@@ -128,7 +128,7 @@ pub(crate) fn schemas(
         .map(|a| a.name)
         .collect();
     let registry = ToolRegistry::builtins();
-    Ok(registry
+    let mut schemas: Vec<_> = registry
         .names()
         .into_iter()
         .filter(|name| {
@@ -155,7 +155,22 @@ pub(crate) fn schemas(
             }
             Some(schema)
         })
-        .collect())
+        .collect();
+    for reg in controller
+        .plugins
+        .tool_registrations(Some(project))
+        .map_err(|err| err.to_string())?
+    {
+        let name = reg.dispatch_name();
+        if allowlists
+            .iter()
+            .all(|allow| allow.is_empty() || allow.contains(&name))
+            && sets.iter().all(|set| set.advertises(project, &name))
+        {
+            schemas.push(reg.tool_schema());
+        }
+    }
+    Ok(schemas)
 }
 
 /// Leading mentions invoke `task` directly; a name in ordinary prose does not.

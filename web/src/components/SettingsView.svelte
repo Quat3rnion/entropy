@@ -1,6 +1,7 @@
 <script>
   import InfoNote from './InfoNote.svelte';
   import ThemeSettings from './ThemeSettings.svelte';
+  import PluginsView from './PluginsView.svelte';
   import {onMount} from 'svelte';
   import AccessPanel from './AccessPanel.svelte';
   import RoleNeed from './RoleNeed.svelte';
@@ -30,9 +31,9 @@
 
   import {PUBLISH_POLICIES} from '../lib/review.js';
   import {fireworkAudio} from '../lib/fireworkAudio.js';
-  // Every group says whose setting it is. Skills, MCP servers and Plugins are pages of their own in the main navigation, not settings.
+  // Every group says whose setting it is.
   const GROUPS = [
-    ['Controller', 'Global', 'These settings belong to the controller and apply to every project.', [['health', 'Health'], ['security', 'Security'], ['auth', 'Access'], ['notifications', 'Notifications'], ['usage', 'Usage'], ['runtime', 'Runtime'], ['lsp', 'Language servers']]],
+    ['Controller', 'Global', 'These settings belong to the controller and apply to every project.', [['health', 'Health'], ['security', 'Security'], ['auth', 'Access'], ['notifications', 'Notifications'], ['usage', 'Usage'], ['runtime', 'Runtime'], ['lsp', 'Language servers'], ['plugins', 'Plugins']]],
     ['Models and agents', 'Global and project', 'Providers and tool permissions are global. Agents are global, and a project can override one by name.', [['providers', 'Providers'], ['agents', 'Agents'], ['permissions', 'Tool permissions']]],
     ['Project', 'Project', 'These settings belong to the open project.', [['location', 'Project location'], ['project', 'Publication policy'], ['forge-activity', 'Forge activity'], ['environments', 'Environments'], ['spending', 'Spending limits'], ['profiles', 'Profiles'], ['schedules', 'Schedules']]],
     ['This browser', 'Browser only', 'These live in this browser or this tab. The controller does not keep them.', [['display', 'Display'], ['receipts', "This tab's action log"]]]
@@ -160,6 +161,9 @@
 
     {:else if ui.cc === 'lsp'}
       <LspPanel />
+
+    {:else if ui.cc === 'plugins'}
+      <PluginsView packageFirst={true} />
 
     {:else if ui.cc === 'receipts'}
       <section class="panel" aria-labelledby="r-h">

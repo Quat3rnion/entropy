@@ -180,6 +180,42 @@ fn base_command(bwrap: &Path, host_network: bool) -> Command {
     command
 }
 
+/// An extension gets no checkout, credentials, home or host network.
+/// Callers add only the input and output mounts needed for that operation.
+pub(crate) fn plugin_command() -> Result<Command, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let (path, status) = detect();
+        if !status.available {
+            return Err(status.reason.unwrap_or_else(|| "bwrap unavailable".into()));
+        }
+        let mut command = base_command(&path, false);
+        for dir in ["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache"] {
+            command.args(["--ro-bind-try", dir, dir]);
+        }
+        command.args([
+            "--dev",
+            "/dev",
+            "--size",
+            "33554432",
+            "--tmpfs",
+            "/tmp",
+            "--setenv",
+            "PATH",
+            "/usr/bin:/bin",
+            "--setenv",
+            "HOME",
+            "/tmp",
+            "--setenv",
+            "TMPDIR",
+            "/tmp",
+        ]);
+        Ok(command)
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err("plugin process isolation requires Linux and bwrap".into())
+}
+
 #[cfg(target_os = "linux")]
 fn detect() -> (PathBuf, Runtime) {
     use std::sync::{Mutex, OnceLock};

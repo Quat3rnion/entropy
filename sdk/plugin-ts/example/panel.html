@@ -1,0 +1,7 @@
+<p id="session">Reading the last session...</p>
+<script>
+  window.entropyPanel.call('storage.get', {key: 'session'}).then(
+    value => document.querySelector('#session').textContent = value ?? 'No session recorded.',
+    error => document.querySelector('#session').textContent = error.message
+  );
+</script>

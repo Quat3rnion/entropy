@@ -2977,12 +2977,19 @@ impl Controller {
         if !profile.specialist() {
             skills.push("orchestrator".to_string());
         }
-        let tools = ToolRegistry::builtins()
+        let mut tools = ToolRegistry::builtins()
             .names()
             .into_iter()
             .filter(|name| *name != "task")
             .map(str::to_string)
             .collect::<Vec<_>>();
+        tools.extend(
+            self.plugins
+                .tool_registrations(Some(project_id))
+                .map_err(|err| err.to_string())?
+                .iter()
+                .map(crate::plugin_api::PluginRegistration::dispatch_name),
+        );
         let custom = if profile.specialist() {
             None
         } else {
@@ -3113,9 +3120,18 @@ impl Controller {
                     "project_id": project_id, "session_id": session_id, "input": input
                 }),
             );
+            let hook_http = self
+                .board
+                .project_settings(project_id)
+                .is_ok_and(|mut settings| {
+                    profile.restrict_sandbox(&mut settings);
+                    !settings.network_forbidden() && !settings.plan_mode
+                });
+            self.plugins
+                .emit_with_http("model_request", &request_event, false, hook_http);
             if let Some(reason) = self
                 .plugins
-                .emit("model_request", &request_event, true)
+                .emit_with_http("model_request", &request_event, true, hook_http)
                 .blocked
             {
                 if let Some(id) = session_id {
@@ -3235,7 +3251,7 @@ impl Controller {
                                     response.context = turn.context;
                                     response.tool_calls.extend(turn.tools_used);
                                     response.model = turn.model.clone();
-                                    self.plugins.emit(
+                                    self.plugins.emit_with_http(
                                         "model_response",
                                         &crate::plugin_api::envelope(
                                             "model_response",
@@ -3246,6 +3262,7 @@ impl Controller {
                                             }),
                                         ),
                                         false,
+                                        hook_http,
                                     );
                                 }
                                 Err(err) => {

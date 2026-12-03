@@ -1,0 +1,58 @@
+M96 — Plugin SDK and runtimes
+Worktree: /arboretum/entropy-wt/plugins, lane/plugins, based on e5326dc.
+
+Runtime toolchain
+- Wasmtime and wasmtime-wasi 51.0.0; workspace Rust minimum raised from 1.90
+  to 1.97. Verified on rustc 1.99.1 with wasm32-wasip2 installed.
+- wit-bindgen 0.64.0. Bun 1.4.5, Node 26.13.1 and local jco 1.43.0
+  (ENTROPY_PLUGIN_JCO=/arboretum/entropy-m96-jco/node_modules/.bin/jco).
+- jco/StarlingMonkey componentization with --disable all produced the WIT
+  setup/handle exports and imported only the Entropy SDK in a smoke check.
+  The five-runtime matrix took about 194 seconds. The Wasm component cache
+  uses the artifact SHA-256, separate from each approval revision.
+- Rust tests used TMPDIR=/arboretum, CARGO_TARGET_DIR=/arboretum/entropy-wt-plugins-target,
+  CARGO_BUILD_JOBS=2, CARGO_PROFILE_TEST_DEBUG=0 and CARGO_PROFILE_DEV_DEBUG=0.
+  Heavy builds used build-gate.sh quiet. Runtime gates used a transient user
+  service with LimitNOFILE=65536.
+
+RED
+- cargo test -p harness --test m96_plugins failed at the package install
+  call: HTTP 404 rather than 201.
+- node --test test/plugins.test.js failed because the panel bridge module
+  did not exist.
+
+Rust
+- cargo test -p harness --test m96_plugins -- --include-ignored --test-threads=1:
+  8 passed. Linux bwrap process guests, Rust wasm32-wasip2, TS through Bun
+  and jco, and Lua ran the same hook/tool, config/meta/log, isolated storage,
+  ungranted and SSRF-blocked fetch, exhaustion, and recovery checks. Also
+  checked role enforcement, revision approval, CallPolicy, and the live
+  controller panel SDK route.
+- cargo test -p harness --test m31_plugins --test m36_web_search
+  --test m42_gap_fixes: 17 passed. The bundled SearXNG test still reaches its
+  configured private fixture; a normal plugin cannot.
+- cargo test --workspace --no-fail-fast: 606 passed, 8 ignored, 0 failed.
+  The m2_5_gate SIGABRT and stop-to-join issues were not observed.
+  M1.5, M2.5 and M7.4 generated evidence was restored.
+- After adding a limit on the WASI resource table, reran
+  cargo test -p harness --test m96_plugins rust_wasm_conformance --
+  --ignored --exact: 1 passed.
+- cargo fmt --all -- --check and git diff --check: passed.
+
+Web
+- npm test: 496 passed.
+- npm run build: passed, with existing Svelte and bundle-size warnings.
+- GREP='m796 ' SUITES=m796 SKIP_BUILD=1 test/browser/scratch.sh: 3 passed
+  (desktop and mobile package install, separate approval, receipts,
+  isolated frame bridge, and viewer refusal). Ports 18396 and 18397.
+  All browser writes intercepted by fixtures. The bridge replies over a
+  per-request port, not to a window that could have navigated. Dist restored.
+
+Integration
+- The package integration tests use local directories. No remote Git clone
+  or live external HTTP service was needed.
+- M95's OpenAPI generator lives on main, not this lane. The typed route
+  overlay is /arboretum/M96-openapi-overlay.patch. After integration, apply
+  it, regenerate with ENTROPY_UPDATE_OPENAPI=1 cargo test -p harness --test
+  m95_openapi, rerun without the flag, and run bun run generate in clients/ts.
+- Changes were left unstaged for the parent.

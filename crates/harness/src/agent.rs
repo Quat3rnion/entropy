@@ -21,24 +21,6 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::Mutex;
 
-/// Dispatch one plugin event. Observer failures never change control flow;
-/// a control hook may return a block reason, which the caller must honor.
-fn plugin_event(
-    plugins: Option<&crate::plugin_api::PluginStore>,
-    event: &str,
-    payload: Value,
-    control: bool,
-) -> Option<String> {
-    let store = plugins?;
-    let payload = crate::plugin_api::envelope(event, payload);
-    let outcome = store.emit(event, &payload, control);
-    if control {
-        outcome.blocked
-    } else {
-        None
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InferenceRoute {
     Scripted,
@@ -812,6 +794,26 @@ impl AgentLoop {
             crate::subagents::Cancellation::new(registry, id).with_deadline(options.deadline)
         });
         let interrupt = || cancellation.as_ref().and_then(|token| token.reason());
+        // Observer failures do not change control flow. Honor a control
+        // hook's block without giving it a way to override CallPolicy.
+        let plugin_event = |event: &str, mut payload: Value, control: bool| {
+            let store = options.plugins?;
+            payload["project_id"] = serde_json::json!(ctx.services.project);
+            let payload = crate::plugin_api::envelope(event, payload);
+            let http = !options.plan_read_only
+                && egress.policy == crate::tools::NetworkPolicy::Online
+                && crate::tool_permissions::plugin_http_allowed(ctx);
+            if control && crate::plugin_api::OBSERVER_EVENTS.contains(&event) {
+                store.emit_in_context(event, &payload, false, http, cancellation.as_ref());
+            }
+            let outcome =
+                store.emit_in_context(event, &payload, control, http, cancellation.as_ref());
+            if control {
+                outcome.blocked
+            } else {
+                None
+            }
+        };
         let tool_run = options
             .interactions
             .map(|interaction| crate::tools::ToolRun {
@@ -977,7 +979,6 @@ impl AgentLoop {
             }
         }
         plugin_event(
-            options.plugins,
             "session_start",
             serde_json::json!({
                 "session_id": session_id, "agent": agent_name, "card_id": ctx.card_id
@@ -986,7 +987,6 @@ impl AgentLoop {
         );
         let audit_goal = options.audit_goal.unwrap_or(goal);
         plugin_event(
-            options.plugins,
             "agent_start",
             serde_json::json!({
                 "session_id": session_id, "agent": agent_name, "goal": audit_goal
@@ -1491,19 +1491,16 @@ impl AgentLoop {
                         }
                         ModelResponse::Text(text) => {
                             plugin_event(
-                                options.plugins,
                                 "model_response",
                                 serde_json::json!({"agent": agent_name, "text": text}),
                                 false,
                             );
                             plugin_event(
-                                options.plugins,
                                 "agent_end",
                                 serde_json::json!({"agent": agent_name, "session_id": session_id}),
                                 false,
                             );
                             plugin_event(
-                                options.plugins,
                                 "session_end",
                                 serde_json::json!({"agent": agent_name, "session_id": session_id}),
                                 false,
@@ -1571,7 +1568,13 @@ impl AgentLoop {
                             // parallel is safe.
                             let parallel = !options.plan_read_only
                                 && calls.len() > 1
+                                && options
+                                    .plugins
+                                    .is_none_or(|store| !store.has_control_hooks())
                                 && calls.iter().all(|call| {
+                                    if call.name.starts_with("plugin_") {
+                                        return false;
+                                    }
                                     if options.checkpoint.is_some()
                                         && self
                                             .tools
@@ -1647,7 +1650,7 @@ impl AgentLoop {
                                                     Err(crate::tools::ToolError::Interrupted(reason))
                                                 } else if call.name == "task" || child_tool_run.is_some() {
                                                     if let Some(reason) = plugin_event(
-                                                        options.plugins, "tool_call",
+                                                        "tool_call",
                                                         serde_json::json!({"tool":call.name,"arguments":call.arguments,
                                                             "agent":ctx.owner,"card_id":ctx.card_id}),
                                                         true,
@@ -1875,7 +1878,6 @@ impl AgentLoop {
                                     )));
                                 }
                                 if let Some(reason) = plugin_event(
-                                    options.plugins,
                                     "tool_call",
                                     serde_json::json!({
                                         "tool": call.name, "arguments": call.arguments,
@@ -2190,7 +2192,6 @@ impl AgentLoop {
                                     count.errors += 1;
                                 }
                                 plugin_event(
-                                    options.plugins,
                                     "tool_result",
                                     serde_json::json!({
                                         "tool": call.name, "output": result.output,
