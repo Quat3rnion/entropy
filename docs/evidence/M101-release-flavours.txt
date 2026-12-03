@@ -1,0 +1,109 @@
+M101 - Release packages
+=======================
+
+Worktree: lane/release, based on 8489253. Artifact and command logs:
+/arboretum/entropy-release-out/. No GitLab pipeline, release, or live registry
+push was run from this worktree. `sha256sum -c SHA256SUMS` from the artifact
+directory verifies all five artifact files.
+
+Controller regression
+---------------------
+The baseline served GET /api/health (200) but GET / (404) even with
+ENTROPY_WEB_DIR and Accept: text/html. The new entropy-server panel test covers
+opt-in serving, cache headers, HEAD, document fallback, missing assets,
+traversal, symlinks, and unaltered API responses. It also checks bundled
+loopback origin restrictions and that the controller stops on parent EOF.
+`cargo test --locked -p entropy-server --test panel`: 3 passed. The same
+tests passed during the workspace run.
+
+Container
+---------
+`docker build -f Containerfile -t entropy-controller:release-test .` passed.
+`bash scripts/test-release-image.sh` passed under Docker 29.10.1 and
+`ENTROPY_CONTAINER_RUNTIME=podman bash scripts/test-release-image.sh`
+passed under rootless Podman 6.2.1. Both served the panel and /api/health
+on the same port as UID 10001 and retained a project after restart.
+No test container or volume was retained. The saved image archive
+is 88,939,966 bytes (Docker inspect: 354,182,986 bytes).
+Default Docker denies nested user namespaces; default rootless Podman
+reports /proc/sys/user/max_user_namespaces read-only. These are worker
+sandbox limitations, not failed health checks. See docs/install.md.
+With seccomp disabled for a disposable /usr/bin/true diagnostic, both
+engines still report the read-only namespace setting. Neither engine's
+production container settings were changed.
+
+AppImage
+--------
+`bash scripts/release-appimage.sh /arboretum/entropy-release-out` used
+Tauri's AppImage bundler and linuxdeploy to build entropy-linux-x86_64.AppImage
+(132,278,776 bytes). The image contains both executables and the built panel.
+`xvfb-run -a -s '-screen 0 1400x1000x24' dbus-run-session -- python3
+scripts/test-release-desktop.py /arboretum/entropy-release-out/entropy-linux-x86_64.AppImage`
+passed with extract-and-run. The first screen offered a choice. The bundled
+controller served the panel and health on loopback and stopped on
+window close. The missing Bubblewrap fixture showed the warning and left
+the panel available. Remote mode loaded its fixture URL without starting
+the bundled controller.
+`cargo test --locked -p harness --test m61_sandbox missing_bwrap_modes -- --exact`
+passed. A worker with best-effort isolation fails without Bubblewrap in
+bundled mode. The same project setting retains its existing fallback on
+a separate controller.
+
+Android
+-------
+`bash scripts/release-android.sh /arboretum/entropy-release-out debug`
+built entropy-android-debug.apk (48,396,510 bytes). Test tools: Temurin 21,
+Tauri CLI 2.13.0, SDK 36, Build Tools 36.0.0, NDK 29.0.14206865.
+`bash scripts/test-release-android.sh /arboretum/entropy-release-out/entropy-android-debug.apk`
+passed with ANDROID_SERIAL=emulator-5584 and a scratch controller. `aapt`:
+software.lumina.entropy, min SDK 24, target SDK 36, ARM64 and x86-64,
+INTERNET and POST_NOTIFICATIONS. `apksigner verify --print-certs` verified
+the Android Debug signer. `apkanalyzer manifest` confirmed the app ID,
+min SDK and permissions. The API 36 x86-64 KVM emulator loaded the seeded
+project via 10.0.2.2. Android posted the test notice through its native
+notification service. Release signing was not run locally.
+
+Flatpak
+-------
+`bash scripts/release-flatpak.sh /arboretum/entropy-release-out` built
+entropy-linux-x86_64.flatpak (15,908,640 bytes) offline with vendored Cargo
+sources and a prepared npm cache. The Flathub remote, GNOME Platform and
+SDK 50, SDK extensions and application were installed for the current user.
+`xvfb-run -a -s '-screen 0 1400x1000x24' dbus-run-session -- python3
+scripts/test-release-desktop.py --flatpak`
+passed: first-run choice, panel and health on an OS-assigned loopback
+port, controller exit on window close, and remote panel without a local
+controller. A scratch card auto-run was refused with "The Flatpak cannot
+start a worker sandbox. Connect to a remote controller for agent runs."
+The installed app requests network, IPC, display and DRI access; no home
+directory or host command bridge. The test explicitly selected the
+disposable Xvfb X11 socket.
+
+Linux tarball
+-------------
+`bash scripts/release-tarball.sh /arboretum/entropy-release-out` built
+entropy-linux-x86_64.tar.gz (33,027,148 bytes) with the CLI, controller,
+panel and install, backup and restore scripts. The tarball installed to an
+empty prefix with ENTROPY_SKIP_SYSTEM=1 and did not rebuild the binaries.
+The installed CLI printed its help, and the installed server returned the
+panel and /api/health on a scratch port.
+
+Local configuration checks
+--------------------------
+GitLab YAML, release-tag rules, job dependencies, and GitLab-only container
+registry scope were checked locally. The publish script passed a no-network
+fixture that checked the four upload paths and the release asset payload.
+Docker Compose configuration, desktop-file-validate, and offline AppStream
+validation passed (the latter reports an informational app-ID casing note).
+
+Workspace
+---------
+`cargo test --workspace --no-fail-fast --locked` in a transient user service
+with LimitNOFILE=65536 and both NO_PROXY spellings set for loopback:
+645 passed, 11 ignored, 1 failed. The supplied M2.5, M51 and M73
+stop-to-join cases passed.
+The sole failure, m98_messaging::fanout_redacts_secrets_and_deduplicates_after_restart,
+received an extra "Host health probe failed" notification (t_089243c6).
+No messaging changes were made. Restored M1.5-gate.md, M2.5-gate.txt and
+M7.4-gate.md after verification. `npm --prefix web test`: 512 passed.
+`cargo fmt --all -- --check` and `git diff --check`: passed.

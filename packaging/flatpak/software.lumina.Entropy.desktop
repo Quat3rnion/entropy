@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Entropy
+Comment=Operate an Entropy controller
+Exec=entropy-desktop
+Icon=software.lumina.Entropy
+Terminal=false
+Categories=Development;

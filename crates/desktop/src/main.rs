@@ -5,6 +5,9 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
+mod local;
+
+#[cfg(target_os = "linux")]
 fn main() {
     if let Err(error) = linux::run() {
         eprintln!("Entropy desktop: {error}");
@@ -14,13 +17,16 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use crate::local::Local;
     use entropy_client::{Auth, Client};
     use entropy_desktop::{Config, NotificationBackoff};
     use gtk::prelude::*;
     use std::{
         collections::HashSet,
         error::Error,
-        io,
+        fs, io,
+        os::unix::fs::DirBuilderExt,
+        path::Path,
         sync::{Arc, Mutex},
         time::{Duration, Instant},
     };
@@ -35,9 +41,9 @@ mod linux {
     use url::Url;
     use webkit2gtk::{
         gio, glib, CookieManagerExt, CookiePersistentStorage, NavigationPolicyDecision,
-        NavigationPolicyDecisionExt, NavigationType, PolicyDecisionExt, PolicyDecisionType,
-        SettingsExt, URIRequestExt, WebContext, WebContextExt, WebView, WebViewExt,
-        WebsiteDataManager,
+        NavigationPolicyDecisionExt, NavigationType, NetworkProxyMode, PolicyDecisionExt,
+        PolicyDecisionType, SettingsExt, URIRequestExt, WebContext, WebContextExt, WebView,
+        WebViewExt, WebsiteDataManager, WebsiteDataManagerExt,
     };
 
     struct Poll {
@@ -114,35 +120,75 @@ mod linux {
     }
 
     pub fn run() -> Result<(), Box<dyn Error>> {
+        let flatpak = Path::new("/.flatpak-info").is_file();
         let args = std::env::args().skip(1).collect::<Vec<_>>();
         let supplied = match args.as_slice() {
             [] => None,
-            [flag, value] if flag == "--controller" => Some(Config::parse(value)?),
-            _ => return Err(io::Error::other("Usage: entropy-desktop [--controller URL]").into()),
+            [flag] if flag == "--local" => Some(Choice::Local),
+            [flag, value] if flag == "--controller" => Some(Choice::Remote(Config::parse(value)?)),
+            _ => {
+                return Err(
+                    io::Error::other("Usage: entropy-desktop [--local | --controller URL]").into(),
+                )
+            }
         };
         tauri::Builder::default()
             .plugin(tauri_plugin_notification::init())
             .setup(move |app| {
                 let path = app.path().app_config_dir()?.join("controller-url");
-                let config = if let Some(config) = supplied {
-                    config.save(&path)?;
-                    config
+                let resources = app.path().resource_dir()?.join("controller");
+                let server = std::env::current_exe()?.with_file_name("entropy-server");
+                let bundled = server.is_file() && resources.join("web/index.html").is_file();
+                let choice = if let Some(choice) = supplied {
+                    Some(choice)
                 } else {
-                    Config::load(&path).map_err(|_| {
-                        io::Error::other("Start with --controller URL to set the panel address.")
-                    })?
+                    match fs::read_to_string(&path) {
+                        Ok(value) if value.trim() == "local" => Some(Choice::Local),
+                        Ok(value) => Some(Choice::Remote(Config::parse(&value)?)),
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => choose(bundled, flatpak),
+                        Err(err) => return Err(err.into()),
+                    }
+                };
+                let Some(choice) = choice else {
+                    app.handle().exit(0);
+                    return Ok(());
+                };
+                let (config, local, warning) = match choice {
+                    Choice::Remote(config) => {
+                        config.save(&path)?;
+                        (config, false, None)
+                    }
+                    Choice::Local if bundled => {
+                        let state = app.path().app_data_dir()?.join("controller");
+                        fs::DirBuilder::new().mode(0o700).recursive(true).create(&state)?;
+                        let (config, controller, warning) = Local::start(&server, &resources, &state)?;
+                        save_local(&path)?;
+                        app.manage(Mutex::new(Some(controller)));
+                        (config, true, warning)
+                    }
+                    Choice::Local => return Err(io::Error::other("This desktop build has no bundled controller. Start with --controller URL.").into()),
                 };
                 let config = Arc::new(config);
                 let window = WindowBuilder::new(app, "panel")
                     .title("Entropy")
                     .inner_size(1280.0, 800.0)
                     .build()?;
-                let data = config.private_storage(&app.path().app_data_dir()?.join("panel"))?;
-                let cache = config.private_storage(&app.path().app_cache_dir()?.join("panel"))?;
+                // A bundled launch opens a new ephemeral port. Give it a
+                // private WebKit profile that is never used for remote mode.
+                let (profile, profile_name) = if local {
+                    (Config::parse("http://127.0.0.1/")?, "local-panel")
+                } else {
+                    (Config::parse(config.url().as_str())?, "panel")
+                };
+                let data = profile.private_storage(&app.path().app_data_dir()?.join(profile_name))?;
+                let cache = profile.private_storage(&app.path().app_cache_dir()?.join(profile_name))?;
                 let website = WebsiteDataManager::builder()
                     .base_data_directory(data.to_string_lossy().as_ref())
                     .base_cache_directory(cache.to_string_lossy().as_ref())
                     .build();
+                if local {
+                    website.set_network_proxy_settings(NetworkProxyMode::NoProxy, None);
+                }
                 let context = WebContext::with_website_data_manager(&website);
                 if let Some(cookies) = context.cookie_manager() {
                     cookies.set_persistent_storage(
@@ -158,36 +204,51 @@ mod linux {
                         None::<&gio::AppLaunchContext>,
                     );
                 });
-                window.default_vbox()?.pack_start(&view, true, true, 0);
+                let content = window.default_vbox()?;
+                if let Some(warning) = warning {
+                    let banner = gtk::Label::new(Some(&warning));
+                    banner.set_line_wrap(true);
+                    content.pack_start(&banner, false, false, 8);
+                    banner.show();
+                }
+                content.pack_start(&view, true, true, 0);
                 view.show();
                 view.load_uri(config.url().as_str());
-                let hide = window.clone();
+                let (hide, handle) = (window.clone(), app.handle().clone());
                 window.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
-                        let _ = hide.hide();
+                        if local || flatpak {
+                            handle.exit(0);
+                        } else {
+                            let _ = hide.hide();
+                        }
                     }
                 });
-                let open = MenuItem::with_id(app, "open", "Open Entropy", true, None::<&str>)?;
-                let count =
-                    MenuItem::with_id(app, "unread", "Unread: unavailable", false, None::<&str>)?;
-                let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-                let menu = Menu::with_items(app, &[&open, &count, &quit])?;
-                let tray = TrayIconBuilder::with_id("entropy")
-                    .icon(icon(false))
-                    .menu(&menu)
-                    .tooltip("Entropy")
-                    .on_menu_event(|app, event| match event.id().as_ref() {
-                        "open" => {
-                            if let Some(window) = app.get_window("panel") {
-                                let _ = window.show();
-                                let _ = window.set_focus();
+                let tray = if flatpak {
+                    None
+                } else {
+                    let open = MenuItem::with_id(app, "open", "Open Entropy", true, None::<&str>)?;
+                    let count = MenuItem::with_id(app, "unread", "Unread: unavailable", false, None::<&str>)?;
+                    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+                    let menu = Menu::with_items(app, &[&open, &count, &quit])?;
+                    let tray = TrayIconBuilder::with_id("entropy")
+                        .icon(icon(false))
+                        .menu(&menu)
+                        .tooltip("Entropy")
+                        .on_menu_event(|app, event| match event.id().as_ref() {
+                            "open" => {
+                                if let Some(window) = app.get_window("panel") {
+                                    let _ = window.show();
+                                    let _ = window.set_focus();
+                                }
                             }
-                        }
-                        "quit" => app.exit(0),
-                        _ => {}
-                    })
-                    .build(app)?;
+                            "quit" => app.exit(0),
+                            _ => {}
+                        })
+                        .build(app)?;
+                    Some((count, tray))
+                };
                 if let Some(cookies) = context.cookie_manager() {
                     let mut api_url = config.url().clone();
                     {
@@ -216,8 +277,7 @@ mod linux {
                             }
                             state.running = true;
                         }
-                        let (app, config, count, tray) =
-                            (app.clone(), config.clone(), count.clone(), tray.clone());
+                        let (app, config, tray) = (app.clone(), config.clone(), tray.clone());
                         cookies.cookies(
                             api_url.as_str(),
                             None::<&gio::Cancellable>,
@@ -236,7 +296,12 @@ mod linux {
                                 tauri::async_runtime::spawn(async move {
                                     let auth =
                                         token.as_deref().map_or(Auth::None, Auth::SessionCookie);
-                                    let notices = match Client::new(config.url().as_str(), auth) {
+                                    let client = if local {
+                                        Client::loopback(config.url().as_str(), auth)
+                                    } else {
+                                        Client::new(config.url().as_str(), auth)
+                                    };
+                                    let notices = match client {
                                         Ok(client) => client.notifications().await.ok(),
                                         Err(_) => None,
                                     };
@@ -249,9 +314,11 @@ mod linux {
                                     }
                                     let Some(notices) = notices else {
                                         drop(state);
-                                        let _ = count.set_text("Unread: unavailable");
-                                        let _ = tray.set_icon(Some(icon(false)));
-                                        let _ = tray.set_title(None::<&str>);
+                                        if let Some((count, tray)) = tray {
+                                            let _ = count.set_text("Unread: unavailable");
+                                            let _ = tray.set_icon(Some(icon(false)));
+                                            let _ = tray.set_title(None::<&str>);
+                                        }
                                         return;
                                     };
                                     let unread =
@@ -267,18 +334,19 @@ mod linux {
                                         })
                                         .collect::<Vec<_>>();
                                     drop(state);
-                                    let _ = count.set_text(format!("Unread: {unread}"));
-                                    let _ = tray.set_title(Some(unread.to_string()));
-                                    let _ = tray
-                                        .set_tooltip(Some(format!("Entropy · {unread} unread")));
-                                    let _ = tray.set_icon(Some(icon(unread != 0)));
+                                    if let Some((count, tray)) = tray {
+                                        let _ = count.set_text(format!("Unread: {unread}"));
+                                        let _ = tray.set_title(Some(unread.to_string()));
+                                        let _ = tray.set_tooltip(Some(format!("Entropy · {unread} unread")));
+                                        let _ = tray.set_icon(Some(icon(unread != 0)));
+                                    }
                                     for notice in new {
-                                        let _ = app
-                                            .notification()
-                                            .builder()
-                                            .title(notice.title)
-                                            .body(notice.body)
-                                            .show();
+                                        if flatpak {
+                                            portal_notification(&notice);
+                                        } else {
+                                            let _ = app.notification().builder()
+                                                .title(notice.title).body(notice.body).show();
+                                        }
                                     }
                                 });
                             },
@@ -288,8 +356,101 @@ mod linux {
                 }
                 Ok(())
             })
-            .run(tauri::generate_context!())?;
+            .build(tauri::generate_context!())?
+            .run(|app, event| {
+                if matches!(event, tauri::RunEvent::Exit) {
+                    if let Some(local) = app.try_state::<Mutex<Option<Local>>>() {
+                        local.lock().expect("local controller lock").take();
+                    }
+                }
+            });
         Ok(())
+    }
+
+    enum Choice {
+        Local,
+        Remote(Config),
+    }
+
+    fn save_local(path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let staging = path.with_extension(format!("new.{}", std::process::id()));
+        fs::write(&staging, "local\n")?;
+        let result = fs::rename(&staging, path);
+        if result.is_err() {
+            let _ = fs::remove_file(staging);
+        }
+        result
+    }
+
+    fn portal_notification(notice: &entropy_client::Notification) {
+        let Ok(connection) = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)
+        else {
+            return;
+        };
+        let fields = glib::VariantDict::new(None);
+        fields.insert("title", notice.title.as_str());
+        fields.insert("body", notice.body.as_str());
+        let args = glib::Variant::tuple_from_iter([notice.id.to_variant(), fields.end()]);
+        let _ = connection.call_sync(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Notification",
+            "AddNotification",
+            Some(&args),
+            None,
+            gio::DBusCallFlags::NONE,
+            3000,
+            None::<&gio::Cancellable>,
+        );
+    }
+
+    fn choose(bundled: bool, flatpak: bool) -> Option<Choice> {
+        let dialog = gtk::Dialog::builder()
+            .title("Set up Entropy")
+            .modal(true)
+            .default_width(480)
+            .build();
+        let form = dialog.content_area();
+        form.set_spacing(8);
+        form.set_border_width(14);
+        let label = gtk::Label::new(Some("Connect to a controller URL"));
+        label.set_xalign(0.0);
+        let url = gtk::Entry::new();
+        url.set_placeholder_text(Some("https://entropy.example"));
+        url.set_activates_default(true);
+        let error = gtk::Label::new(None);
+        error.set_line_wrap(true);
+        form.pack_start(&label, false, false, 0);
+        form.pack_start(&url, false, false, 0);
+        if flatpak {
+            let note = gtk::Label::new(Some("Use a remote controller for agent runs. The Flatpak cannot start a worker sandbox."));
+            note.set_line_wrap(true);
+            note.set_xalign(0.0);
+            form.pack_start(&note, false, false, 0);
+        }
+        form.pack_start(&error, false, false, 0);
+        dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+        if bundled {
+            dialog.add_button("Use this computer", gtk::ResponseType::Accept);
+        }
+        dialog.add_button("Connect", gtk::ResponseType::Ok);
+        dialog.set_default_response(gtk::ResponseType::Ok);
+        dialog.show_all();
+        let choice = loop {
+            match dialog.run() {
+                gtk::ResponseType::Accept if bundled => break Some(Choice::Local),
+                gtk::ResponseType::Ok => match Config::parse(url.text().as_str()) {
+                    Ok(config) => break Some(Choice::Remote(config)),
+                    Err(err) => error.set_text(&err.to_string()),
+                },
+                _ => break None,
+            }
+        };
+        dialog.close();
+        choice
     }
 
     fn icon(unread: bool) -> Image<'static> {

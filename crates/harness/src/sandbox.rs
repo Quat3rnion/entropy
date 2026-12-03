@@ -142,6 +142,8 @@ fn unavailable(version: Option<String>, reason: String) -> Runtime {
 const WRITES: &str = "write-file,remove-dir,remove-file,make-char,make-dir,make-reg,make-sock,make-fifo,make-block,make-sym,refer,truncate,ioctl-dev";
 const RUSTUP_HOME: &str = "/tmp/rustup";
 const CARGO_HOME: &str = "/tmp/cargo";
+pub(crate) const FLATPAK_REFUSAL: &str =
+    "The Flatpak cannot start a worker sandbox. Connect to a remote controller for agent runs.";
 
 #[cfg(target_os = "linux")]
 fn landlock(command: &mut Command, paths: &[&Path]) {
@@ -221,6 +223,9 @@ fn detect() -> (PathBuf, Runtime) {
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<Option<(PathBuf, Runtime)>>> = OnceLock::new();
     let path = bwrap_path();
+    if Path::new("/.flatpak-info").is_file() {
+        return (path, unavailable(None, FLATPAK_REFUSAL.into()));
+    }
     let mut cached = CACHE
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -361,6 +366,9 @@ impl Sandbox {
     }
 
     fn fallback_reason(&self, reason: String) -> Result<String, String> {
+        if Path::new("/.flatpak-info").is_file() {
+            return Err(FLATPAK_REFUSAL.into());
+        }
         if self
             .state_dir
             .as_deref()
@@ -370,7 +378,11 @@ impl Sandbox {
         {
             return Err("Worker isolation is required while the controller holds SSH keys.".into());
         }
-        if self.mode() == Mode::Required || self.settings.network_forbidden() {
+        if self.mode() == Mode::Required
+            || self.settings.network_forbidden()
+            || (self.mode() != Mode::Off
+                && std::env::var("ENTROPY_LOCAL_APP").as_deref() == Ok("1"))
+        {
             return Err(format!("worker sandbox required: {reason}"));
         }
         Ok(reason)
@@ -480,6 +492,9 @@ impl Sandbox {
         target: &str,
         cancellation: Option<&crate::subagents::Cancellation>,
     ) -> Result<WorkerOutput, String> {
+        if Path::new("/.flatpak-info").is_file() {
+            return Err(FLATPAK_REFUSAL.into());
+        }
         let (root, protected) = self.mount_paths(root)?;
         if let Some(environment) = &self.environment {
             let mut settings = self.settings.clone();

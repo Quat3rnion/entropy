@@ -1624,6 +1624,7 @@ name = "entropy-server"
 version = "0.1.0"
 dependencies = [
  "harness",
+ "tiny_http",
 ]
 
 [[package]]
@@ -2275,6 +2276,7 @@ dependencies = [
  "mlua",
  "multer",
  "native-tls",
+ "percent-encoding",
  "regex-lite",
  "reqwest",
  "rusqlite",

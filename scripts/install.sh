@@ -7,15 +7,24 @@ STATE="${ENTROPY_STATE_DIR:-/var/lib/entropy}"
 USER="${ENTROPY_USER:-entropy}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
-echo "building release binaries"
 cd "$ROOT"
-TMPDIR="${TMPDIR:-/arboretum}" cargo build --release --workspace
+if [ -x "$ROOT/bin/entropy-server" ] && [ -x "$ROOT/bin/entropy" ]; then
+  SERVER="$ROOT/bin/entropy-server"
+  CLI="$ROOT/bin/entropy"
+else
+  echo "building release binaries"
+  TMPDIR="${TMPDIR:-/arboretum}" cargo build --locked --release -p entropy-server -p entropy-cli
+  SERVER="${CARGO_TARGET_DIR:-target}/release/entropy-server"
+  CLI="${CARGO_TARGET_DIR:-target}/release/entropy-cli"
+fi
 
 echo "installing to $PREFIX"
 install -d "$PREFIX/bin" "$PREFIX/web" "$STATE"
-install -m 0755 target/release/entropy-cli "$PREFIX/bin/entropy"
-install -m 0755 target/release/entropy-server "$PREFIX/bin/entropy-server"
-if ! git describe --always --dirty > "$PREFIX/VERSION" 2>/dev/null; then
+install -m 0755 "$CLI" "$PREFIX/bin/entropy"
+install -m 0755 "$SERVER" "$PREFIX/bin/entropy-server"
+if [ -s "$ROOT/VERSION" ]; then
+  install -m 0644 "$ROOT/VERSION" "$PREFIX/VERSION"
+elif ! git describe --always --dirty > "$PREFIX/VERSION" 2>/dev/null; then
   printf 'unknown\n' > "$PREFIX/VERSION"
 fi
 if [ -d "$ROOT/web/dist" ]; then

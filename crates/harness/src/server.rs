@@ -13,6 +13,7 @@ use tiny_http::{Header, Method, Response, StatusCode};
 
 mod hosts;
 mod messaging_gateway;
+mod panel;
 mod profiles;
 mod recipes;
 mod skills_hub;
@@ -22,6 +23,8 @@ mod transfers;
 pub struct Api {
     pub controller: Arc<Controller>,
     require_auth: bool,
+    panel: Option<panel::Panel>,
+    local_origin: Option<std::net::SocketAddr>,
     editor_requests: crate::editor_chat::Requests,
     provider_sign_ins: Arc<crate::provider_oauth::Attempts>,
 }
@@ -34,9 +37,25 @@ impl Api {
         Self {
             controller,
             require_auth,
+            panel: None,
+            local_origin: None,
             editor_requests: Default::default(),
             provider_sign_ins: Default::default(),
         }
+    }
+
+    /// Enable the panel on the same listener as the API.
+    pub fn with_panel(mut self, root: &Path) -> std::io::Result<Self> {
+        self.panel = Some(panel::Panel::open(root)?);
+        Ok(self)
+    }
+
+    /// A bundled controller accepts only its own loopback origin. In
+    /// particular, a browser cannot reach setup through a rebinding hostname.
+    pub fn with_local_origin(mut self, address: std::net::SocketAddr) -> Self {
+        self.require_auth = true;
+        self.local_origin = Some(address);
+        self
     }
 
     /// Local mock transport for integration tests. The HTTP API cannot select
@@ -4539,6 +4558,30 @@ impl Api {
     fn respond(&self, mut request: tiny_http::Request) {
         let method = format!("{:?}", request.method()).to_uppercase();
         let path = request.url().to_string();
+        if let Some(address) = self.local_origin {
+            let host = address.to_string();
+            let origin = format!("http://{host}");
+            let headers = request.headers();
+            if !headers
+                .iter()
+                .any(|header| header.field.equiv("Host") && header.value.as_str() == host)
+                || headers.iter().any(|header| {
+                    (header.field.equiv("Origin") && header.value.as_str() != origin)
+                        || (header.field.equiv("Sec-Fetch-Site")
+                            && !matches!(header.value.as_str(), "same-origin" | "none"))
+                })
+            {
+                let _ = request.respond(Response::empty(403));
+                return;
+            }
+        }
+        if let Some(panel) = &self.panel {
+            let route = path.split('?').next().unwrap_or(&path);
+            if route.trim_matches('/').split('/').next() != Some("api") {
+                panel.respond(request, route);
+                return;
+            }
+        }
         let token = request
             .headers()
             .iter()

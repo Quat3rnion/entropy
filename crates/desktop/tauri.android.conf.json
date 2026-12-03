@@ -1,0 +1,7 @@
+{
+  "build": { "features": ["mobile"] },
+  "app": {
+    "windows": [{ "label": "shell", "url": "index.html", "javascriptDisabled": true }]
+  },
+  "bundle": { "android": { "minSdkVersion": 24 } }
+}

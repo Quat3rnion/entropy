@@ -1,4 +1,4 @@
 fn main() {
-    #[cfg(feature = "native")]
+    #[cfg(any(feature = "native", feature = "mobile"))]
     tauri_build::build();
 }

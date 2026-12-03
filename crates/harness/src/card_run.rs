@@ -629,6 +629,9 @@ fn run_card_stream(
     run: &CardRunPolicy,
     queued: Option<QueuedPhase>,
 ) -> Result<CardRunOutcome, String> {
+    if std::path::Path::new("/.flatpak-info").is_file() {
+        return Err(crate::sandbox::FLATPAK_REFUSAL.into());
+    }
     let stream = controller.card_streams.start(card_id);
     if queued.is_some() && stream.is_none() {
         let card = controller.board.card(card_id).map_err(|e| e.to_string())?;
