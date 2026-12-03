@@ -126,7 +126,7 @@ fn sitemap_locs(xml: &str) -> Vec<String> {
 }
 
 /// Minimal frontmatter reader for `name:` and `description:`.
-fn frontmatter_field(content: &str, field: &str) -> String {
+pub(crate) fn frontmatter_field(content: &str, field: &str) -> String {
     let trimmed = content.trim_start();
     if !trimmed.starts_with("---") {
         return String::new();

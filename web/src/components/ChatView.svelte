@@ -67,7 +67,7 @@
   const checkpoints = $derived(turnCheckpoints(snapshots));
   const key = $derived(`${ui.project}|${sid}`);
   const turns = $derived(ui.chat[key] ?? []);
-  const catalogLine = $derived(specialist ? `${scopedSkills?.length ?? 0} skills granted to ${activeProfile.name}.` : skills ? `${commands ? `${commands.length} commands` : 'Type / to load commands'}, ${skills.length} skills${tools && !toolErr ? ` and ${tools.length} tools` : ''} from the controller.` : '');
+  const catalogLine = $derived(specialist ? `${scopedSkills?.length ?? 0} skills granted to ${activeProfile.name}.` : scopedSkills ? `${commands ? `${commands.length} commands` : 'Type / to load commands'}, ${scopedSkills.length} skills${tools && !toolErr ? ` and ${tools.length} tools` : ''} from the controller.` : '');
   const modelOpts = $derived(chatModelOptions((routes ?? []).filter(r => !r.project_id || r.project_id === ui.project), providers));
   const modelSel = $derived(ui.chatModel[ui.project] ?? '');
   const disabledCount = $derived((providers ?? []).filter(p => !p.enabled).length);
@@ -85,8 +85,11 @@
   const activeProfile = $derived(profiles?.find(row => row.id === (profileId || 'general')));
   const specialist = $derived(Boolean(activeProfile && activeProfile.id !== 'general'));
   const profileDisabled = $derived(sending || streaming || ui.busy || !!parentOf || !!cardRun || !!need('POST', '/chat'));
-  const scopedSkills = $derived(specialist ? (skills ?? []).filter(skill => activeProfile.skill_ids.some(id => skillIds[skill.name]?.includes(id))) : skills);
-  let skillIds = $state({});
+  let skillRecords = $state([]);
+  const scopedSkills = $derived(skills && skillCatalog(skillRecords.filter(record => record.config?.hub
+    ? record.config.hub.grants.includes(profileId || 'general')
+    : !specialist || (record.trusted && record.status === 'enabled' && activeProfile.skill_ids.includes(record.id))))
+    .filter(skill => !specialist || skill.name !== 'orchestrator'));
   let answerSwitch = null;
   async function loadProfiles() {
     const project = ui.project;
@@ -183,12 +186,10 @@
       const [r, u] = await Promise.all([api(`/extensions?kind=skill&scope=project:${p}`), api('/extensions?kind=skill&scope=user')]);
       if (p === ui.project) {
         const records = chatSkillRecords(r, u);
-        const ids = {};
-        for (const skill of records) if (skill.trusted && skill.status === 'enabled') (ids[skill.name] ??= []).push(skill.id);
-        skillIds = ids;
+        skillRecords = records;
         skills = skillCatalog(records);
       }
-    } catch (e) { skillErr = e.message; skills = skillCatalog([]); skillIds = {}; }
+    } catch (e) { skillErr = e.message; skills = skillCatalog([]); skillRecords = []; }
     try { const r = await api('/tools'); if (p === ui.project) tools = toolNames(r); } catch (e) { toolErr = e.message; tools = []; }
   }
   // Reload the read-only catalog each time a slash draft begins.

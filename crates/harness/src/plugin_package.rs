@@ -202,7 +202,7 @@ pub(crate) fn install(
     store.propose(&manifest, &source, &json!({}), Some(package))
 }
 
-fn clone_package(url: &str, work: &Path) -> Result<PathBuf, PluginError> {
+pub(crate) fn validate_git_url(url: &str) -> Result<(), PluginError> {
     if url.len() > 2048 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(invalid("invalid Git URL"));
     }
@@ -239,6 +239,11 @@ fn clone_package(url: &str, work: &Path) -> Result<PathBuf, PluginError> {
             }
         }
     }
+    Ok(())
+}
+
+pub(crate) fn clone_package(url: &str, work: &Path) -> Result<PathBuf, PluginError> {
+    validate_git_url(url)?;
     let root = work.join("checkout");
     let mut command = Command::new("/usr/bin/git");
     command

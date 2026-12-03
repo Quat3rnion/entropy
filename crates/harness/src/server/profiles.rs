@@ -14,6 +14,56 @@ impl Api {
             return bad(&err.to_string());
         }
         let result: Result<(u16, Value), String> = (|| match (method, rest) {
+            ("GET", [id, "user-model"]) => {
+                let p = c.profiles.get(project, id)?;
+                let mut model = c.upkeep.model(&p)?;
+                model["jobs"] = json!(c
+                    .upkeep
+                    .jobs(project, Some(id))?
+                    .into_iter()
+                    .filter(|job| matches!(job.work, crate::user_model::Work::Extract { .. }))
+                    .collect::<Vec<_>>());
+                Ok((200, model))
+            }
+            ("PUT", [id, "user-model"]) => {
+                let p = c.active_profile(project, id)?;
+                let data: Value = serde_json::from_str(body).map_err(crate::user_model::error)?;
+                c.upkeep.set_auto_accept(
+                    &p,
+                    data["auto_accept"]
+                        .as_bool()
+                        .ok_or("Set auto_accept to true or false.")?,
+                )?;
+                Ok((200, c.upkeep.model(&p)?))
+            }
+            ("POST", [id, "user-model", "extract"]) => {
+                let p = c.active_profile(project, id)?;
+                let data: Value = serde_json::from_str(body).map_err(crate::user_model::error)?;
+                Ok((
+                    202,
+                    json!(c.queue_extraction(
+                        &p,
+                        data["session_id"].as_str().ok_or("Select a session.")?,
+                        data["provider_id"].as_str()
+                    )?),
+                ))
+            }
+            ("PUT", [id, "user-model", "facts", fact]) => {
+                let p = c.active_profile(project, id)?;
+                Ok((
+                    200,
+                    c.upkeep.edit(
+                        &p,
+                        fact,
+                        serde_json::from_str(body).map_err(crate::user_model::error)?,
+                    )?,
+                ))
+            }
+            ("DELETE", [id, "user-model", "facts", fact]) => {
+                let p = c.profiles.get(project, id)?;
+                c.upkeep.delete(&p, fact)?;
+                Ok((200, json!({"deleted":fact})))
+            }
             ("GET", []) => {
                 let profiles = c.profiles.list(project)?;
                 let schedules = c.schedules.list(Some(project))?;
@@ -25,6 +75,7 @@ impl Api {
                     "agents": c.agents.list_for_project(project)?,
                     "orchestrator": c.agents.global()?.name,
                     "skills": c.active_skills(project).iter()
+                        .filter(|s| !crate::skills_hub::is_managed(s))
                         .map(|s| json!({"id":s.id,"name":s.name})).collect::<Vec<_>>(),
                     "secret_refs": c.secrets.named_refs(project)?,
                 }),

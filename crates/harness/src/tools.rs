@@ -2281,11 +2281,9 @@ fn call_skills_list(ctx: &ToolContext) -> Result<ToolResult, ToolError> {
         .map_err(ToolError::Workspace)?;
     let summary: Vec<Value> = records
         .into_iter()
-        .filter(|record| {
-            ctx.services
-                .profile
-                .as_deref()
-                .is_none_or(|profile| profile.can_use_skill(record))
+        .filter(|record| match ctx.services.profile.as_deref() {
+            Some(profile) => profile.can_use_skill(record),
+            None => !crate::skills_hub::is_managed(record),
         })
         .map(|record| {
             json!({
@@ -2323,11 +2321,23 @@ fn call_skill_view(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolEr
     } else {
         find_skill(manager, name, &scope)?
     };
+    if crate::skills_hub::is_managed(&record)
+        && ctx
+            .services
+            .profile
+            .as_deref()
+            .is_none_or(|p| !crate::skills_hub::permits_content(p, &record))
+    {
+        return Err(ToolError::Workspace(
+            "That skill is not granted to the active profile.".into(),
+        ));
+    }
     Ok(ToolResult {
         output: json!({
             "id": record.id, "name": record.name, "scope": record.scope,
             "status": record.status, "trusted": record.trusted,
             "instructions": record.config["instructions"],
+            "version": record.config["hub"]["version"],
             "files": record.config["files"]
         })
         .to_string(),

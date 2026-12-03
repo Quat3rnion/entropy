@@ -120,6 +120,9 @@ impl ExtensionManager {
         if name.trim().is_empty() || source.trim().is_empty() {
             return Err("Extension name and source are required.".into());
         }
+        if kind == ExtensionKind::Skill && config.get("hub").is_some() {
+            return Err("Use Skills Hub to install a pinned skill.".into());
+        }
         if matches!(&scope, ExtensionScope::Project(id) if id.trim().is_empty()) {
             return Err("Extension project ID is required.".into());
         }
@@ -159,6 +162,7 @@ impl ExtensionManager {
     /// Record an operator's approval without executing or connecting to the source.
     pub fn install(&self, id: &str, trusted: bool, note: &str) -> Result<ExtensionRecord, String> {
         self.update(id, |record| {
+            not_hub(record)?;
             if record.trusted && record.installed_at.is_some() {
                 return Ok(());
             }
@@ -177,6 +181,10 @@ impl ExtensionManager {
     /// skill_manage tool; it never changes trust or enabled status.
     pub fn set_config(&self, id: &str, config: Value) -> Result<ExtensionRecord, String> {
         self.update(id, |record| {
+            not_hub(record)?;
+            if config.get("hub").is_some() {
+                return Err("Use Skills Hub to change a pinned skill.".into());
+            }
             record.config = config;
             check_config(record).map_err(|error| error.to_string())?;
             Ok(())
@@ -185,6 +193,7 @@ impl ExtensionManager {
 
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<ExtensionRecord, String> {
         self.update(id, |record| {
+            not_hub(record)?;
             if !record.trusted || record.installed_at.is_none() {
                 return Err("Install the extension before changing whether it is enabled.".into());
             }
@@ -198,14 +207,7 @@ impl ExtensionManager {
     }
 
     pub fn remove(&self, id: &str) -> Result<(), String> {
-        let changed = self
-            .conn()
-            .execute("DELETE FROM extension_catalog WHERE id = ?1", [id])
-            .map_err(storage_error)?;
-        if changed == 0 {
-            return Err(not_found());
-        }
-        Ok(())
+        self.remove_checked(id, not_hub)
     }
 
     /// Check configuration shape. This does not execute code or connect to a server.
@@ -256,7 +258,7 @@ impl ExtensionManager {
             .collect()
     }
 
-    fn update(
+    pub(crate) fn update(
         &self,
         id: &str,
         change: impl FnOnce(&mut ExtensionRecord) -> Result<(), String>,
@@ -274,6 +276,62 @@ impl ExtensionManager {
         tx.commit().map_err(storage_error)?;
         Ok(record)
     }
+
+    pub(crate) fn remove_checked(
+        &self,
+        id: &str,
+        check: impl FnOnce(&ExtensionRecord) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let conn = self.conn();
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
+        check(&load(&tx, id)?)?;
+        tx.execute("DELETE FROM extension_catalog WHERE id=?1", [id])
+            .map_err(storage_error)?;
+        tx.commit().map_err(storage_error)
+    }
+
+    pub(crate) fn install_hub(
+        &self,
+        project: &str,
+        name: &str,
+        source: &str,
+        config: Value,
+    ) -> Result<ExtensionRecord, String> {
+        let record = ExtensionRecord {
+            id: Uuid::new_v4().to_string(),
+            kind: ExtensionKind::Skill,
+            name: name.into(),
+            source: source.into(),
+            scope: ExtensionScope::Project(project.into()),
+            status: ExtensionStatus::Enabled,
+            trusted: true,
+            config,
+            note: "Reviewed in Skills Hub.".into(),
+            installed_at: Some(Utc::now()),
+        };
+        check_config(&record).map_err(str::to_owned)?;
+        self.conn()
+            .execute(
+                "INSERT INTO extension_catalog (id,kind,name,scope,record) VALUES (?,?,?,?,?)",
+                params![
+                    record.id,
+                    record.kind.key(),
+                    name,
+                    record.scope.key(),
+                    encode(&record)?
+                ],
+            )
+            .map_err(storage_error)?;
+        Ok(record)
+    }
+}
+
+fn not_hub(record: &ExtensionRecord) -> Result<(), String> {
+    if crate::skills_hub::is_managed(record) {
+        return Err("Use Skills Hub to change a pinned skill.".into());
+    }
+    Ok(())
 }
 
 fn check_config(record: &ExtensionRecord) -> Result<(), &'static str> {

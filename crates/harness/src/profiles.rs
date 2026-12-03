@@ -253,6 +253,14 @@ impl Profile {
     }
 
     pub(crate) fn can_use_skill(&self, record: &crate::extension_catalog::ExtensionRecord) -> bool {
+        if crate::skills_hub::is_managed(record) {
+            return record.trusted
+                && record.status == crate::extension_catalog::ExtensionStatus::Enabled
+                && matches!(&record.scope, crate::extension_catalog::ExtensionScope::Project(id) if id == &self.project_id)
+                && record.config["hub"]["grants"]
+                    .as_array()
+                    .is_some_and(|grants| grants.iter().any(|id| id == &self.id));
+        }
         !self.specialist()
             || (self.config.skill_ids.contains(&record.id)
                 && record.trusted
@@ -494,7 +502,9 @@ impl Controller {
         let request = crate::orchestrator::prepare(input, &names, &[]);
         for skill in skills
             .into_iter()
-            .filter(|record| request.skills.contains(&record.name))
+            .filter(|record| {
+                !crate::skills_hub::is_managed(record) && request.skills.contains(&record.name)
+            })
             .take(2)
         {
             let body: String = skill.config["instructions"]
