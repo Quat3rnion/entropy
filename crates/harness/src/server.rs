@@ -19,6 +19,7 @@ mod transfers;
 pub struct Api {
     pub controller: Arc<Controller>,
     require_auth: bool,
+    editor_requests: crate::editor_chat::Requests,
 }
 
 impl Api {
@@ -29,6 +30,7 @@ impl Api {
         Self {
             controller,
             require_auth,
+            editor_requests: Default::default(),
         }
     }
 
@@ -55,6 +57,7 @@ impl Api {
                 crate::recipes::progress(&self.controller, &card).map_or_else(|err| bad(&err), ok)
             }
             ("GET", ["api", "health"]) => ok(json!({"status": "ok"})),
+            ("GET", ["api", "openapi.json"]) => (200, include_str!("server/openapi.json").into()),
             ("GET", ["api", "checkpoints", "stats"]) => match self.controller.checkpoints.stats() {
                 Ok(stats) => ok(json!(stats)),
                 Err(err) => bad(&err),
@@ -71,10 +74,8 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            (verb, ["api", "checkpoints", id, action])
-                if (verb == "GET" && *action == "diff")
-                    || (verb == "POST" && *action == "restore") =>
-            {
+            (verb @ "GET", ["api", "checkpoints", id, "diff"])
+            | (verb @ "POST", ["api", "checkpoints", id, "restore"]) => {
                 let checkpoint = match self.controller.checkpoints.get(id) {
                     Ok(Some(checkpoint)) => checkpoint,
                     Ok(None) => {
@@ -1079,7 +1080,10 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "projects", project_id, "forge", "github", items]) => {
+            (
+                "GET",
+                ["api", "projects", project_id, "forge", "github", items @ ("issues" | "pulls")],
+            ) => {
                 let kind = match *items {
                     "issues" => crate::forge_store::ForgeLinkKind::Issue,
                     "pulls" => crate::forge_store::ForgeLinkKind::MergeRequest,
@@ -1919,6 +1923,17 @@ impl Api {
                 ) {
                     Ok(response) => ok(json!(response)),
                     Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "chat", "editor", id]) => {
+                let reply = match serde_json::from_str(body) {
+                    Ok(reply) => reply,
+                    Err(_) => return bad("invalid editor result"),
+                };
+                if self.editor_requests.answer(id, reply) {
+                    ok(json!({"accepted":true}))
+                } else {
+                    not_found("editor request not pending or result is too large")
                 }
             }
             ("PUT", ["api", "sessions", id, "profile"]) => {
@@ -2767,7 +2782,10 @@ impl Api {
                 Ok(None) => not_found(trace_id),
                 Err(err) => bad(&err),
             },
-            ("GET", ["api", "traces", trace_id, "export", format]) => {
+            (
+                "GET",
+                ["api", "traces", trace_id, "export", format @ ("jsonl" | "markdown" | "md")],
+            ) => {
                 let exported = match *format {
                     "jsonl" => self.controller.traces.export_jsonl(trace_id),
                     "markdown" | "md" => self.controller.traces.export_markdown(trace_id),
@@ -3520,7 +3538,10 @@ impl Api {
             }
             // Keep the generic action last: the typed workflow routes above
             // must win for paths such as /api/cards/:id/specify.
-            ("POST", ["api", "cards", card_id, action]) => self.card_action(card_id, action),
+            (
+                "POST",
+                ["api", "cards", card_id, action @ ("ready" | "pause" | "cancel" | "resume" | "review" | "done")],
+            ) => self.card_action(card_id, action),
             _ => (404, json!({"error": "not found"}).to_string()),
         }
     }
@@ -3540,26 +3561,29 @@ impl Api {
         if let Some(answer) = self.handle_auth(method, route, body, token) {
             return answer;
         }
-        if method == "POST" && route == "/api/messages" {
-            return self.send_json_message(body, token);
-        }
         let parts: Vec<_> = route.trim_matches('/').split('/').collect();
-        if let ("POST", ["api", "goals", id, action]) = (method, parts.as_slice()) {
-            let principal =
-                token.and_then(|token| self.controller.auth.session(token).ok().flatten());
-            let author = principal
-                .as_ref()
-                .map(|principal| principal.name.as_str())
-                .unwrap_or("operator");
-            return match crate::goals::operator(&self.controller, id, action, body, author) {
-                Ok(value) => ok(value),
-                Err(err) => bad(&err),
-            };
+        match (method, parts.as_slice()) {
+            ("POST", ["api", "messages"]) => self.send_json_message(body, token),
+            (
+                "POST",
+                ["api", "goals", id, action @ ("run" | "note" | "pause" | "resume" | "complete" | "abandon")],
+            ) => {
+                let principal =
+                    token.and_then(|token| self.controller.auth.session(token).ok().flatten());
+                let author = principal
+                    .as_ref()
+                    .map(|principal| principal.name.as_str())
+                    .unwrap_or("operator");
+                match crate::goals::operator(&self.controller, id, action, body, author) {
+                    Ok(value) => ok(value),
+                    Err(err) => bad(&err),
+                }
+            }
+            (method, ["api", "cards", card, "review", action, rest @ ..]) => {
+                self.handle_review(method, card, action, rest, body, token)
+            }
+            _ => self.handle_inner(method, path, body),
         }
-        if let ["api", "cards", card, "review", action, rest @ ..] = parts.as_slice() {
-            return self.handle_review(method, card, action, rest, body, token);
-        }
-        self.handle_inner(method, path, body)
     }
 
     fn standalone_schedule(&self, id: &str) -> Result<(), String> {
@@ -4002,14 +4026,15 @@ impl Api {
         let auth = &self.controller.auth;
         let me = token.and_then(|token| auth.session(token).ok().flatten());
         let payload = || serde_json::from_str::<Value>(body).unwrap_or(json!({}));
-        let result = match (method, route) {
-            ("GET", "/api/auth/state") => ok(json!({
+        let parts: Vec<_> = route.split('/').skip(1).collect();
+        let result = match (method, parts.as_slice()) {
+            ("GET", ["api", "auth", "state"]) => ok(json!({
                 "required": self.auth_required(),
                 "env_forced": self.require_auth,
                 "has_users": auth.has_users().unwrap_or(false),
                 "principal": me,
             })),
-            ("POST", "/api/auth/setup") => {
+            ("POST", ["api", "auth", "setup"]) => {
                 let payload = payload();
                 match auth.setup_owner(
                     payload["name"].as_str().unwrap_or(""),
@@ -4023,13 +4048,13 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", "/api/auth/logout") => {
+            ("POST", ["api", "auth", "logout"]) => {
                 if let Some(token) = token {
                     let _ = auth.revoke(token);
                 }
                 ok(json!({"signed_out": true}))
             }
-            ("PUT", "/api/auth/settings") => {
+            ("PUT", ["api", "auth", "settings"]) => {
                 let required = payload()["required"].as_bool().unwrap_or(false);
                 if !required && self.require_auth {
                     return Some((
@@ -4048,12 +4073,12 @@ impl Api {
                     Err(err) => (409, json!({"error": err}).to_string()),
                 }
             }
-            ("GET", "/api/auth/users") => match auth.principals() {
+            ("GET", ["api", "auth", "users"]) => match auth.principals() {
                 Ok(users) => ok(json!(users)),
                 Err(err) => bad(&err),
             },
-            ("DELETE", path) if path.starts_with("/api/auth/users/") => {
-                let name = percent_decode(&path["/api/auth/users/".len()..]);
+            ("DELETE", ["api", "auth", "users", name]) => {
+                let name = percent_decode(name);
                 match auth.remove_principal(&name) {
                     Ok(true) => ok(json!({"removed": name})),
                     Ok(false) => not_found(&name),
@@ -4089,7 +4114,7 @@ impl Api {
                 return Err(err);
             }
         };
-        self.stream_chat_with(&payload, &attachments, emit)
+        self.stream_chat_with(&payload, &attachments, None, emit)
     }
 
     fn chat_attachments(&self, payload: &Value) -> Result<Vec<ChatAttachment>, String> {
@@ -4105,6 +4130,7 @@ impl Api {
         &self,
         payload: &Value,
         attachments: &[ChatAttachment],
+        editor: Option<crate::editor_chat::Capabilities>,
         emit: &mut dyn FnMut(&str),
     ) -> Result<(), String> {
         let frame = |event: &str, data: &Value| format!("event: {event}\ndata: {data}\n\n");
@@ -4145,7 +4171,11 @@ impl Api {
             let (kind, data) = event.wire();
             emit(&frame(kind, &data));
         };
-        let result = self.controller.chat_with(
+        let editor = editor.map(|caps| crate::editor_chat::Editor {
+            caps,
+            requests: &self.editor_requests,
+        });
+        let result = self.controller.chat_with_kind(
             payload["project_id"].as_str().unwrap_or(""),
             payload["session_id"]
                 .as_str()
@@ -4155,7 +4185,9 @@ impl Api {
             payload["route_key"].as_str(),
             attachments,
             Some(&mut forward),
+            crate::usage::UsageKind::Chat,
             payload["profile_id"].as_str(),
+            editor.as_ref(),
         );
         match result {
             Ok(mut response) => {
@@ -4331,49 +4363,49 @@ impl Api {
                 })
             });
         let route = path.split('?').next().unwrap_or(&path).to_string();
-        if method == "POST" && route == "/api/messages" {
+        let parts: Vec<_> = route.split('/').skip(1).collect();
+        let lane = http_lane(&method, &parts);
+        if matches!(lane, HttpLane::Message) {
             self.respond_to_message(request, token.as_deref());
             return;
         }
-        if method == "GET" {
-            if let Some(id) = route
-                .strip_prefix("/api/transfers/")
-                .and_then(|suffix| suffix.strip_suffix("/content"))
-                .filter(|id| !id.is_empty() && !id.contains('/'))
-            {
-                self.respond_with_transfer(request, &route, id, token.as_deref());
-                return;
-            }
+        if let HttpLane::Transfer(id) = lane {
+            self.respond_with_transfer(request, &route, id, token.as_deref());
+            return;
         }
         let mut body = String::new();
         let _ = request.as_reader().read_to_string(&mut body);
-        if method == "GET" {
-            if let Some(card) = route
-                .strip_prefix("/api/cards/")
-                .and_then(|path| path.strip_suffix("/run-stream"))
-                .filter(|id| !id.is_empty() && !id.contains('/'))
-            {
-                if let Err((status, text)) = self.authorize("GET", &route, token.as_deref()) {
-                    let _ = request.respond(json_response(status, text));
-                } else if let Some(stream) = self.controller.card_streams.active(card) {
-                    respond_sse(request, |emit| stream.watch(emit));
-                } else {
-                    let _ = request.respond(Response::empty(204));
-                }
-                return;
+        if let HttpLane::RunStream(card) = lane {
+            if let Err((status, text)) = self.authorize("GET", &route, token.as_deref()) {
+                let _ = request.respond(json_response(status, text));
+            } else if let Some(stream) = self.controller.card_streams.active(card) {
+                respond_sse(request, |emit| stream.watch(emit));
+            } else {
+                let _ = request.respond(Response::empty(204));
             }
+            return;
         }
-        if method == "POST" && route == "/api/chat/stream" {
+        if matches!(lane, HttpLane::ChatStream) {
             // Authorize exactly like any other route before streaming.
             if let Err((status, text)) = self.authorize("POST", &route, token.as_deref()) {
                 let _ = request.respond(json_response(status, text));
                 return;
             }
-            let (payload, attachments) = match serde_json::from_str::<Value>(&body)
+            let (payload, attachments, editor) = match serde_json::from_str::<Value>(&body)
                 .map_err(|err| err.to_string())
                 .and_then(|payload| {
+                    let editor = payload
+                        .get("editor")
+                        .map(|editor| {
+                            if payload["session_id"].as_str().is_none() {
+                                return Err("editor tools require a recorded session".to_string());
+                            }
+                            serde_json::from_value(editor.clone())
+                                .map_err(|_| "invalid editor capabilities".to_string())
+                        })
+                        .transpose()?;
                     self.chat_attachments(&payload)
-                        .map(|records| (payload, records))
+                        .map(|records| (payload, records, editor))
                 }) {
                 Ok(input) => input,
                 Err(err) => {
@@ -4384,7 +4416,7 @@ impl Api {
             };
             respond_sse(request, |emit| {
                 // Losing the browser does not stop the agent.
-                let _ = self.stream_chat_with(&payload, &attachments, &mut |frame| {
+                let _ = self.stream_chat_with(&payload, &attachments, editor, &mut |frame| {
                     emit(frame);
                 });
             });
@@ -4392,54 +4424,47 @@ impl Api {
         }
         // Browser screenshots are PNG files, served by id only after the
         // same sign-in and role check as every other read.
-        if method == "GET" {
-            if let Some(id) = route
-                .strip_prefix("/api/attachments/")
-                .and_then(|suffix| suffix.strip_suffix("/content"))
-                .filter(|id| !id.is_empty() && !id.contains('/'))
-            {
-                let response = match self.authorize("GET", &route, token.as_deref()) {
-                    Ok(()) => self.attachment_content(id),
-                    Err((status, text)) => json_response(status, text),
-                }
-                .with_header(http_header("X-Content-Type-Options", "nosniff"))
-                .with_header(http_header(
-                    "Content-Security-Policy",
-                    "default-src 'none'; sandbox",
-                ))
-                .with_header(http_header("Cache-Control", "private, max-age=3600"))
-                .with_header(http_header("Vary", "Cookie, Authorization"));
-                let _ = request.respond(response);
+        if let HttpLane::Attachment(id) = lane {
+            let response = match self.authorize("GET", &route, token.as_deref()) {
+                Ok(()) => self.attachment_content(id),
+                Err((status, text)) => json_response(status, text),
+            }
+            .with_header(http_header("X-Content-Type-Options", "nosniff"))
+            .with_header(http_header(
+                "Content-Security-Policy",
+                "default-src 'none'; sandbox",
+            ))
+            .with_header(http_header("Cache-Control", "private, max-age=3600"))
+            .with_header(http_header("Vary", "Cookie, Authorization"));
+            let _ = request.respond(response);
+            return;
+        }
+        if let HttpLane::Screenshot(id) = lane {
+            if let Err((status, text)) = self.authorize("GET", &route, token.as_deref()) {
+                let _ = request.respond(json_response(status, text));
                 return;
             }
-            if let Some(id) = route.strip_prefix("/api/screenshots/") {
-                if let Err((status, text)) = self.authorize("GET", &route, token.as_deref()) {
-                    let _ = request.respond(json_response(status, text));
-                    return;
-                }
-                match self.screenshot(id) {
-                    Some(png) => {
-                        let response = Response::from_data(png)
-                            .with_header(
-                                Header::from_bytes(&b"Content-Type"[..], &b"image/png"[..])
-                                    .unwrap(),
+            match self.screenshot(id) {
+                Some(png) => {
+                    let response = Response::from_data(png)
+                        .with_header(
+                            Header::from_bytes(&b"Content-Type"[..], &b"image/png"[..]).unwrap(),
+                        )
+                        .with_header(
+                            Header::from_bytes(
+                                &b"Cache-Control"[..],
+                                &b"private, max-age=3600"[..],
                             )
-                            .with_header(
-                                Header::from_bytes(
-                                    &b"Cache-Control"[..],
-                                    &b"private, max-age=3600"[..],
-                                )
-                                .unwrap(),
-                            );
-                        let _ = request.respond(response);
-                    }
-                    None => {
-                        let (status, text) = not_found(id);
-                        let _ = request.respond(json_response(status, text));
-                    }
+                            .unwrap(),
+                        );
+                    let _ = request.respond(response);
                 }
-                return;
+                None => {
+                    let (status, text) = not_found(id);
+                    let _ = request.respond(json_response(status, text));
+                }
             }
+            return;
         }
         let (status, text) = self.handle_with_auth(&method, &path, &body, token.as_deref());
         let mut response = json_response(status, text.clone());
@@ -4507,6 +4532,33 @@ impl Api {
             ));
         }
         response
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HttpLane<'a> {
+    Message,
+    Transfer(&'a str),
+    RunStream(&'a str),
+    ChatStream,
+    Attachment(&'a str),
+    Screenshot(&'a str),
+    Json,
+}
+
+fn http_lane<'a>(method: &str, parts: &[&'a str]) -> HttpLane<'a> {
+    match (method, parts) {
+        ("POST", ["api", "messages"]) => HttpLane::Message,
+        ("GET", ["api", "transfers", id, "content"]) if !id.is_empty() => HttpLane::Transfer(id),
+        ("GET", ["api", "cards", card, "run-stream"]) if !card.is_empty() => {
+            HttpLane::RunStream(card)
+        }
+        ("POST", ["api", "chat", "stream"]) => HttpLane::ChatStream,
+        ("GET", ["api", "attachments", id, "content"]) if !id.is_empty() => {
+            HttpLane::Attachment(id)
+        }
+        ("GET", ["api", "screenshots", id]) => HttpLane::Screenshot(id),
+        _ => HttpLane::Json,
     }
 }
 

@@ -421,6 +421,7 @@ impl Controller {
                     None,
                     UsageKind::Schedule,
                     Some(&profile.id),
+                    None,
                 );
                 let (ok, detail) = match response {
                     Ok(response) => match response.error {
@@ -565,6 +566,7 @@ impl Controller {
         first_task: Option<crate::agent::ToolCall>,
         task_parent: &std::sync::Mutex<Option<crate::sessions::Session>>,
         profile: &Arc<crate::profiles::Profile>,
+        editor: Option<&crate::editor_chat::Editor<'_>>,
     ) -> Result<ChatTurn, String> {
         let default_agent = self.profile_agent(profile)?;
         let selected_agent = match command.and_then(|(command, _)| command.agent.as_deref()) {
@@ -598,6 +600,20 @@ impl Controller {
             std::slice::from_ref(&agent.tool_allow),
             &[],
         )?;
+        if let Some(editor) = editor {
+            let permission = self.permissions.get(&agent.name)?;
+            schemas.extend(
+                crate::editor_chat::TOOLS
+                    .into_iter()
+                    .filter(|name| editor.supports(name))
+                    .filter(|name| {
+                        agent.tool_allow.is_empty()
+                            || agent.tool_allow.iter().any(|allowed| allowed == name)
+                    })
+                    .filter(|name| permission.advertises(project_id, name))
+                    .filter_map(crate::tools::schema),
+            );
+        }
         schemas.retain(|schema| {
             schema["name"].as_str().is_some_and(|name| {
                 profile.tool_available(name)
@@ -781,6 +797,8 @@ impl Controller {
                     audit_goal: Some(input),
                     system_extra: Some(system),
                     observer: Some(&observer),
+                    editor,
+                    editor_turn: message_index,
                     sessions: session_id.map(|_| self.sessions.as_ref()),
                     session_id,
                     initial_user_recorded: true,
@@ -2854,11 +2872,12 @@ impl Controller {
             sink,
             UsageKind::Chat,
             profile_id,
+            None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn chat_with_kind(
+    pub(crate) fn chat_with_kind(
         &self,
         project_id: &str,
         session_id: Option<&str>,
@@ -2869,6 +2888,7 @@ impl Controller {
         mut sink: Option<&mut dyn FnMut(chat_model::ChatEvent)>,
         kind: UsageKind,
         profile_id: Option<&str>,
+        editor: Option<&crate::editor_chat::Editor<'_>>,
     ) -> Result<orchestrator::ChatResponse, String> {
         let _session_lease = session_id
             .map(|id| self.checkpoints.session_lease(id))
@@ -3205,6 +3225,7 @@ impl Controller {
                                 first_task,
                                 &task_parent,
                                 &profile,
+                                editor,
                             );
                             match outcome {
                                 Ok(turn) => {
@@ -3450,6 +3471,8 @@ impl Controller {
                         forge_window: wait,
                         park_forge: false,
                         observer: None,
+                        editor: None,
+                        editor_turn: None,
                         cancellation: cancellation.as_ref(),
                         environment: None,
                         chat_session: None,

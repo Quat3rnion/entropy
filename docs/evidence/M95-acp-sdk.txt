@@ -1,0 +1,63 @@
+M95: Editor integration and controller client SDKs
+
+Scope
+- ACP v1 via agent-client-protocol 5.6.1. The CLI opens no controller state.
+- Controller records ACP sessions and runs the tools. CallPolicy authorizes
+  calls before any editor callback. Files use separate, capability-gated
+  editor tools. Ordinary read and edit still use the controller checkout.
+- OpenAPI 3.1 covers 366 operations on 313 paths. The test reads the router
+  arms, including subrouters and HTTP-only streams and downloads.
+- Rust HTTP client and generated TypeScript types with an SSE helper.
+
+RED
+- cargo test -p entropy-cli --test m95_acp: 1 failed, unrecognized subcommand 'acp'.
+- bun test (clients/ts): failed to import ../src/index before the client existed.
+- cargo test -p harness --test m95_openapi: failed with the router's operations
+  in the undocumented list before the OpenAPI document was generated.
+
+GREEN
+Rust commands used systemd-run --user --collect --wait --pipe
+-p LimitNOFILE=65536 and build-gate.sh quiet. The environment set
+TMPDIR=/arboretum, CARGO_TARGET_DIR=/arboretum/entropy-wt-acp-target,
+CARGO_BUILD_JOBS=2, CARGO_PROFILE_TEST_DEBUG=0 and CARGO_PROFILE_DEV_DEBUG=0.
+
+- cargo test -p harness --test m95_openapi: 2 passed (route comparison and
+  authenticated HTTP GET of the exact OpenAPI document).
+- cargo test -p entropy-cli --test m95_acp: 4 passed, 1 live test ignored.
+  The scripted client negotiated v1, created a session, received plan,
+  thinking, answer and tool state, approved a controller Ask, read an unsaved
+  editor buffer, wrote via the editor callback, and cancelled a running turn.
+  Plain HTTP chat did not advertise editor tools. The Rust client tested
+  bearer and cookie authentication, resource round-trips and chat streaming.
+- cargo test -p harness --test m81_steer_queue: 6 passed.
+- cargo fmt --all -- --check and git diff --check: passed.
+- cargo test -p entropy-cli --test m95_acp live_halogen_streams_through_stdio
+  -- --ignored --nocapture: 1 passed. Fresh scratch controller with the
+  unauthenticated OpenAI-compatible Halogen endpoint and model
+  halogen-v2-abliterated. Output: "Halogen ACP stream: READY".
+- bun run build && bun test (clients/ts): generation check and tsc passed;
+  3 tests passed. TypeScript is pinned to 5.9.3 because the OpenAPI generator
+  uses compiler APIs that are absent from TypeScript 7.0.2.
+- npm test (web): 494 passed.
+- npm run build (web): passed with the Vite warning for chunks over 500 kB.
+  Restored web/dist after the build.
+- cargo test --workspace --no-fail-fast: 604 passed, 1 failed, 5 ignored
+  across 137 targets (not counting nested subprocess output). The m51
+  timing check received its first delta in 1.584 s, above its 1.4 s limit.
+  The m88 before-first-delta sync test and m2_5_gate passed. Restored the
+  three generated gate evidence files after the suite.
+- Isolated retry of the m51 first-delta test in a regular service: failed
+  at 6.498 s. The subsequent same-service comparison ran
+  `cargo test -p harness --test m51_chat_stream
+  the_served_stream_arrives_incrementally_and_does_not_block_other_requests
+  -- --exact` three times per revision: lane/acp 3/3 passed, main e5326dc
+  3/3 passed. The checks do not show a repeatable ACP regression;
+  the initial timing failures remain in the record.
+
+Sources
+- https://agentclientprotocol.com/protocol/v1/overview
+- https://agentclientprotocol.com/protocol/v1/prompt-turn
+- https://agentclientprotocol.com/protocol/v1/tool-calls
+- https://agentclientprotocol.com/protocol/v1/file-system
+- https://agentclientprotocol.com/protocol/v1/security
+- https://zed.dev/docs/ai/external-agents#custom-agents

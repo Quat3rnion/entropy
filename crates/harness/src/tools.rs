@@ -162,6 +162,8 @@ pub(crate) struct ToolRun<'a> {
     pub forge_window: std::time::Duration,
     pub park_forge: bool,
     pub observer: Option<&'a (dyn Fn(crate::chat_model::ChatEvent) + Sync)>,
+    pub editor: Option<&'a crate::editor_chat::Editor<'a>>,
+    pub editor_turn: Option<i64>,
     pub cancellation: Option<&'a crate::subagents::Cancellation>,
     pub environment: Option<&'a crate::environments::Runtime>,
     pub chat_session: Option<&'a std::sync::Mutex<Option<crate::sessions::Session>>>,
@@ -3142,6 +3144,16 @@ impl ToolRegistry {
         redirect_policy: Option<&crate::web_fetch::RedirectPolicy<'_>>,
         call_id: &str,
     ) -> Result<ToolResult, ToolError> {
+        if crate::editor_chat::TOOLS.contains(&name) {
+            let (run, editor) = run
+                .and_then(|run| run.editor.map(|editor| (run, editor)))
+                .ok_or_else(|| {
+                    ToolError::EgressDenied("editor tools require an active editor chat".into())
+                })?;
+            crate::tool_permissions::CallPolicy::check_plan(run.plan_read_only, name, args)
+                .map_err(ToolError::EgressDenied)?;
+            return editor.call(name, args, call_id, run);
+        }
         let builtin = self.known.get(name).copied().ok_or_else(|| {
             ToolError::Missing(format!("{name} (available: {})", self.names().join(", ")))
         })?;
@@ -3401,6 +3413,21 @@ impl ToolRegistry {
 /// dispatcher still validates the arguments it reads.
 pub fn schema(name: &str) -> Option<Value> {
     let (description, properties, required) = match name {
+        "editor_read" => (
+            "Read text from an editor buffer (including unsaved changes), not from the controller checkout. Use read for the controller checkout.",
+            json!({"path":{"type":"string","description":"Path relative to the editor workspace folder"},"line":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1,"maximum":2000}}),
+            json!(["path"]),
+        ),
+        "editor_write" => (
+            "Replace the whole text of an editor buffer, not a file in the controller checkout. Use attributed_edit for the controller checkout.",
+            json!({"path":{"type":"string","description":"Path relative to the editor workspace folder"},"content":{"type":"string"}}),
+            json!(["path","content"]),
+        ),
+        "update_plan" => (
+            "Show or replace the list of planned steps in the editor. Use an empty list to clear the plan.",
+            json!({"entries":{"type":"array","maxItems":32,"items":{"type":"object","properties":{"content":{"type":"string"},"priority":{"type":"string","enum":["high","medium","low"]},"status":{"type":"string","enum":["pending","in_progress","completed"]}},"required":["content","priority","status"]}}}),
+            json!(["entries"]),
+        ),
         "task" => (
             "Run a named subagent in a fresh session and return its final answer.",
             json!({

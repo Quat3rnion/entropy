@@ -378,6 +378,10 @@ pub struct RunOptions<'a> {
     /// seconds for card runs unless the caller sets a policy.
     pub interaction_wait: Option<std::time::Duration>,
     pub interactions: Option<crate::tools::InteractionContext<'a>>,
+    #[doc(hidden)]
+    pub editor: Option<&'a crate::editor_chat::Editor<'a>>,
+    #[doc(hidden)]
+    pub editor_turn: Option<i64>,
     /// Context pressure bound in estimated tokens. When the conversation
     /// passes it, the loop compacts mechanically (soft compaction keeps the
     /// summary and the recent window) and continues. None disables in-loop
@@ -455,6 +459,8 @@ impl Default for RunOptions<'_> {
             approval_wait: None,
             interaction_wait: None,
             interactions: None,
+            editor: None,
+            editor_turn: None,
             context_budget: None,
             history: None,
             user_images: &[],
@@ -828,6 +834,8 @@ impl AgentLoop {
                     })
                 }),
                 observer: options.observer,
+                editor: options.editor.filter(|_| options.permissions.is_some()),
+                editor_turn: options.editor_turn,
                 cancellation: cancellation.as_ref(),
                 environment: options.environment,
                 chat_session: options.task_parent,
@@ -905,9 +913,11 @@ impl AgentLoop {
             .as_ref()
             .map_or(&[][..], |child| &child.ancestors);
         let allows = |name: &String| {
-            options
-                .delegated_tools
-                .is_none_or(|tools| tools.contains(name))
+            (!crate::editor_chat::TOOLS.contains(&name.as_str())
+                || options.editor.is_some_and(|editor| editor.supports(name)))
+                && options
+                    .delegated_tools
+                    .is_none_or(|tools| tools.contains(name))
                 && options.agent.is_none_or(|agent| {
                     agent.tool_allow.is_empty() || agent.tool_allow.contains(name)
                 })
@@ -1585,8 +1595,9 @@ impl AgentLoop {
                                             | "agent_message"
                                             | "provider_image_generate"
                                             | "provider_image_edit"
-                                    ) || (call.name == "managed_shell"
-                                        && call.arguments.get("secret_env").is_some())
+                                    ) || crate::editor_chat::TOOLS.contains(&call.name.as_str())
+                                        || (call.name == "managed_shell"
+                                            && call.arguments.get("secret_env").is_some())
                                     {
                                         return false;
                                     }
@@ -1605,6 +1616,16 @@ impl AgentLoop {
                                         })
                                 });
                             if parallel {
+                                if options.editor.is_some() {
+                                    for call in &calls {
+                                        notify(
+                                            options.observer,
+                                            crate::chat_model::ChatEvent::ToolProgress(
+                                                call.id.clone(),
+                                            ),
+                                        );
+                                    }
+                                }
                                 // Scoped threads borrow the real context, so
                                 // board, memory and other service tools work
                                 // in a parallel batch exactly as they do one
@@ -1996,6 +2017,12 @@ impl AgentLoop {
                                 }
                                 if cancelled() {
                                     return Ok(steps);
+                                }
+                                if options.editor.is_some() {
+                                    notify(
+                                        options.observer,
+                                        crate::chat_model::ChatEvent::ToolProgress(call.id.clone()),
+                                    );
                                 }
                                 emit_trace(
                                     options.traces,

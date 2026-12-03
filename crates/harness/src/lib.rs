@@ -30,6 +30,8 @@ pub mod delegation;
 pub mod discord;
 pub mod dispatch;
 pub mod dream;
+#[doc(hidden)]
+pub mod editor_chat;
 pub mod effect;
 #[doc(hidden)]
 pub mod environments;
