@@ -14,9 +14,20 @@ const COLUMNS: &str = "id, card_id, project_id, target, kind, enabled, next_seco
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ScheduleTarget {
-    Card { id: String },
-    Prompt { text: String },
-    Goal { id: String },
+    Card {
+        id: String,
+    },
+    Prompt {
+        text: String,
+    },
+    Goal {
+        id: String,
+    },
+    Recipe {
+        name: String,
+        parameters: std::collections::BTreeMap<String, serde_json::Value>,
+        fingerprint: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +137,28 @@ impl ScheduleStore {
     ) -> Result<Schedule, String> {
         let conn = self.lock()?;
         Self::insert_target(&conn, target, card_id, project_id, kind, from)
+    }
+
+    pub(crate) fn create_recipe(
+        &self,
+        project_id: &str,
+        name: &str,
+        parameters: std::collections::BTreeMap<String, serde_json::Value>,
+        fingerprint: String,
+        kind: ScheduleKind,
+        from: DateTime<Utc>,
+    ) -> Result<Schedule, String> {
+        self.create_target(
+            &ScheduleTarget::Recipe {
+                name: name.into(),
+                parameters,
+                fingerprint,
+            },
+            "",
+            project_id,
+            kind,
+            from,
+        )
     }
 
     pub(crate) fn insert_target(

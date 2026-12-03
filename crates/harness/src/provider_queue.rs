@@ -63,7 +63,7 @@ impl ProviderQueue {
         target_id: &str,
         project_id: &str,
     ) -> Result<QueuedItem, String> {
-        if kind != "schedule" && kind != "card" && kind != "card_phase" {
+        if kind != "schedule" && kind != "card" && kind != "card_phase" && kind != "recipe" {
             return Err(format!("unknown queue kind '{kind}'"));
         }
         let item = QueuedItem {

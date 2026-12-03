@@ -316,7 +316,15 @@ impl Controller {
         let now = chrono::Utc::now();
         let (target, ok, detail) = match &schedule.target {
             ScheduleTarget::Goal { id } => return crate::goals::run(self, &schedule, id, false),
+            ScheduleTarget::Recipe { .. } => return crate::recipes::fire(self, &schedule, false),
             ScheduleTarget::Card { id: card_id } => {
+                if self
+                    .board
+                    .card(card_id)
+                    .is_ok_and(|card| card.recipe.is_some())
+                {
+                    return Err("Use a recipe schedule to start a new run.".into());
+                }
                 let outcome = match self.board.ready(card_id) {
                     Ok(_) => match self.tick(&schedule.project_id) {
                         Ok(report) if report.reserved.contains(card_id) => {
@@ -419,6 +427,9 @@ impl Controller {
             match &schedule.target {
                 ScheduleTarget::Goal { id } => {
                     runs.push(crate::goals::run(self, &schedule, id, true)?)
+                }
+                ScheduleTarget::Recipe { .. } => {
+                    runs.push(crate::recipes::fire(self, &schedule, true)?)
                 }
                 _ => runs.push(self.run_schedule(&schedule.id)?),
             }
@@ -1201,6 +1212,14 @@ impl Controller {
         for project in self.board.projects().map_err(|e| e.to_string())? {
             let cards = self.board.cards(&project.id).map_err(|e| e.to_string())?;
             for card in cards.iter().filter(|card| card.status == CardStatus::Ready) {
+                if card.recipe.is_some() {
+                    outcomes.push(crate::card_run::run_card(
+                        self,
+                        &card.id,
+                        &Default::default(),
+                    )?);
+                    continue;
+                }
                 if self
                     .board
                     .best_of_active(&card.id)
@@ -1353,6 +1372,23 @@ impl Controller {
                         "ran"
                     };
                     report[key] = json!(report[key].as_u64().unwrap_or(0) + 1);
+                    continue;
+                }
+                if let Some(item) = self
+                    .queue
+                    .head(&provider_id)?
+                    .filter(|item| item.kind == "recipe")
+                {
+                    let running = item
+                        .target_id
+                        .split('/')
+                        .next()
+                        .and_then(|card| self.card_streams.active(card))
+                        .is_some();
+                    if running {
+                        break;
+                    }
+                    self.queue.remove(&item.id)?;
                     continue;
                 }
                 // Probe for capacity, then release it: the run takes its own
@@ -2764,6 +2800,29 @@ impl Controller {
             None
         };
         let task_parent = std::sync::Mutex::new(parent);
+        if let Ok(crate::slash_commands::SlashCommand::Recipe(args)) =
+            crate::slash_commands::parse(input.trim_start())
+        {
+            if kind != UsageKind::Chat {
+                return Err("Use an operator-managed recipe schedule for recipes.".into());
+            }
+            let card = crate::recipes::from_chat(self, project_id, &args)?;
+            let outcome = crate::card_run::run_card(self, &card.id, &Default::default())?;
+            let mut response = orchestrator::prepare("", &[], &[]);
+            response.commands.push("/recipe".into());
+            response.text = format!("Recipe card {}: {}.", card.id, outcome.status);
+            response.error = outcome.error;
+            if let Some(id) = session_id {
+                response.session_id = Some(id.into());
+                self.sessions
+                    .append(id, "user", input)
+                    .map_err(|e| e.to_string())?;
+                self.sessions
+                    .append(id, "assistant", &response.text)
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(response);
+        }
         let mut skills: Vec<String> = self
             .extensions
             .list(

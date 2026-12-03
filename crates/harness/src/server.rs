@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tiny_http::{Header, Method, Response, StatusCode};
 
+mod recipes;
 mod transfers;
 
 pub struct Api {
@@ -34,6 +35,16 @@ impl Api {
         let route = path.split('?').next().unwrap_or(path);
         let parts: Vec<&str> = route.trim_matches('/').split('/').collect();
         match (method, parts.as_slice()) {
+            (method, ["api", "projects", project, "recipes", rest @ ..]) => {
+                self.handle_recipes(method, project, rest, body)
+            }
+            ("GET", ["api", "cards", card, "recipe"]) => {
+                let card = match self.controller.board.card(card) {
+                    Ok(card) if card.recipe.is_some() => card,
+                    _ => return not_found("This card is not a recipe run."),
+                };
+                crate::recipes::progress(&self.controller, &card).map_or_else(|err| bad(&err), ok)
+            }
             ("GET", ["api", "health"]) => ok(json!({"status": "ok"})),
             ("GET", ["api", "checkpoints", "stats"]) => match self.controller.checkpoints.stats() {
                 Ok(stats) => ok(json!(stats)),
@@ -413,7 +424,11 @@ impl Api {
                 match self.controller.schedules.list(project.as_deref()) {
                     Ok(mut schedules) => {
                         schedules.retain(|s| {
-                            !matches!(s.target, crate::scheduler::ScheduleTarget::Goal { .. })
+                            !matches!(
+                                s.target,
+                                crate::scheduler::ScheduleTarget::Goal { .. }
+                                    | crate::scheduler::ScheduleTarget::Recipe { .. }
+                            )
                         });
                         ok(json!(schedules))
                     }
@@ -427,6 +442,9 @@ impl Api {
                 };
                 if payload["target"]["type"] == "goal" {
                     return bad("Manage heartbeat schedules in Goals.");
+                }
+                if payload["target"]["type"] == "recipe" {
+                    return bad("Manage recipe schedules in Recipes.");
                 }
                 let kind = if payload["kind"]["type"].as_str() == Some("daily") {
                     crate::scheduler::ScheduleKind::Daily {
@@ -3374,6 +3392,9 @@ impl Api {
             Some(crate::scheduler::ScheduleTarget::Goal { .. }) => {
                 Err("Manage heartbeat schedules in Goals.".into())
             }
+            Some(crate::scheduler::ScheduleTarget::Recipe { .. }) => {
+                Err("Manage recipe schedules in Recipes.".into())
+            }
             _ => Ok(()),
         }
     }
@@ -3429,7 +3450,10 @@ impl Api {
                 eprintln!("Could not record plan decision in card {card}'s transcript: {err}");
             }
         }
-        if action == "edit" || (action == "approve" && input.run == Some(false)) {
+        if action == "edit"
+            || (action == "approve" && input.run == Some(false))
+            || (action == "reject" && plan.recipe_gate().is_some())
+        {
             return ok(json!(plan));
         }
         match self.controller.auto_run_card(card, 3) {
@@ -4347,6 +4371,12 @@ fn minimum_role(method: &str, route: &str) -> crate::auth::Role {
     let segments: Vec<&str> = route.trim_matches('/').split('/').collect();
     let area = segments.get(1).copied().unwrap_or("");
     if area == "checkpoints" {
+        return Role::Operator;
+    }
+    if method == "GET"
+        && area == "projects"
+        && segments.get(3..5) == Some(&["recipes", "references"])
+    {
         return Role::Operator;
     }
     if area == "auth" {

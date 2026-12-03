@@ -56,9 +56,9 @@
 </script>
 
 <section class="item-card" aria-labelledby="card-plan-heading" data-card-plan>
-  <h3 id="card-plan-heading" tabindex="-1" bind:this={heading}>Plan</h3>
+  <h3 id="card-plan-heading" tabindex="-1" bind:this={heading}>{plan.recipe_gate ? 'Recipe approval' : 'Plan'}</h3>
   {#if waiting}
-    <p class="note info slim" role="status">The card waits for plan approval. No changes can run yet.</p>
+    <p class="note info slim" role="status">{plan.recipe_gate ? 'The recipe waits for approval before it continues.' : 'The card waits for plan approval. No changes can run yet.'}</p>
   {:else if plan.state === 'approved'}
     <p class="hint">Approved plan, revision {plan.revision}.</p>
     {#if plan.approval_comment}<p class="pre-wrap wrap-any">{redactText(plan.approval_comment)}</p>{/if}
@@ -102,10 +102,10 @@
     </label>
     {#if approveProblem}<p class="hint bad-t" data-problem>{approveProblem}</p>{/if}
     <div class="cluster">
-      <button class="btn small" disabled={ui.busy || busy || !!role} onclick={edit}>Edit plan</button>
+      {#if !plan.recipe_gate}<button class="btn small" disabled={ui.busy || busy || !!role} onclick={edit}>Edit plan</button>{/if}
       <button class="btn small primary" disabled={ui.busy || busy || !!role || !!approveProblem} onclick={() => send('approve')}>Approve and run</button>
-      <button class="btn small" disabled={ui.busy || busy || !!role || !!approveProblem} onclick={() => send('approve', false)}>Approve plan only</button>
-      <ConfirmButton small label="Reject plan" confirmLabel="Confirm rejection" disabled={ui.busy || busy || !!role || !!rejectProblem} onconfirm={() => send('reject')} />
+      <button class="btn small" disabled={ui.busy || busy || !!role || !!approveProblem} onclick={() => send('approve', false)}>{plan.recipe_gate ? 'Approve only' : 'Approve plan only'}</button>
+      <ConfirmButton small label={plan.recipe_gate ? 'Reject and cancel recipe' : 'Reject plan'} confirmLabel="Confirm rejection" disabled={ui.busy || busy || !!role || !!rejectProblem} onconfirm={() => send('reject')} />
       <RoleNeed need={role} what="changing the plan" />
     </div>
   {/if}

@@ -92,6 +92,7 @@ impl AssignmentRecord {
             priority: parent.priority,
             dependencies: vec![],
             plan: None,
+            recipe: None,
             created_at: chrono::Utc::now(),
         }
     }

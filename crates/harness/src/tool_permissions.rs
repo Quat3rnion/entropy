@@ -302,6 +302,30 @@ impl PermissionSet {
             })
     }
 
+    /// A recipe-level permission applies to every resource. Accept it only
+    /// when it is no wider than any possible applicable project decision.
+    pub(crate) fn accepts_ceiling(
+        &self,
+        project: &str,
+        tool: &str,
+        ceiling: ToolPermission,
+    ) -> bool {
+        fn rank(permission: ToolPermission) -> u8 {
+            match permission {
+                ToolPermission::Deny => 0,
+                ToolPermission::Ask => 1,
+                ToolPermission::Allow => 2,
+            }
+        }
+        let required = rank(ceiling);
+        rank(self.evaluate_resource(Some(project), tool, &PermissionResource::default(), None))
+            >= required
+            && !self.rules.iter().any(|rule| {
+                matches!(rule, ToolRule::Ordered(r) if r.matches_tool(Some(project), tool)
+                    && !r.resource.is_empty() && rank(r.permission) < required)
+            })
+    }
+
     pub(crate) fn has_command_matcher(&self, project: Option<&str>, tool: &str) -> bool {
         self.rules.iter().any(|rule| {
             matches!(rule, ToolRule::Ordered(r)

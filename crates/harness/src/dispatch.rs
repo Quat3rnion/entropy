@@ -54,6 +54,11 @@ impl Dispatcher {
         let mut decisions = Vec::new();
 
         for card in &cards {
+            // Recipes have their own controller runner. The generic
+            // dispatcher must not hand the pinned workflow to a worker as prose.
+            if card.recipe.is_some() {
+                continue;
+            }
             if !matches!(card.status, CardStatus::Ready | CardStatus::Todo) {
                 decisions.push(Decision::Waiting {
                     card_id: card.id.clone(),

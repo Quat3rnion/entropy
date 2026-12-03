@@ -37,3 +37,17 @@ _Avoid_: downloads, drop folder
 **Transferred file**:
 A file attached to an agent message. The controller stores it once by content and delivers it to each recipient's inbox.
 _Avoid_: upload, attachment (attachment means a file the operator adds to chat)
+
+## Recipes
+
+**Recipe**:
+A named, versioned TOML workflow. It defines the inputs, agent, permitted
+tools, prompts, checks, and optional approval gates for repeatable work.
+
+**Recipe run**:
+One execution of a recipe on a card. It keeps the parameter values, version,
+and exact content hash of the recipe and its sub-recipes.
+
+**Recipe check**:
+A command that supplies an exit code and output as evidence. If the command
+did not run, its state is `not_run`.

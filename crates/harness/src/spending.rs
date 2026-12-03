@@ -163,6 +163,14 @@ impl Snapshot {
     ) -> Result<Vec<Check>, String> {
         let mut checks = Vec::new();
         if let Some(card) = card {
+            if let Some(limit) = c.board.recipe_limit(card).map_err(error)? {
+                checks.push(Check {
+                    key: format!("recipe:{card}:{limit}"),
+                    label: "Recipe budget",
+                    limit,
+                    spend: self.card(card),
+                });
+            }
             for id in chain(&self.parents, card).skip(usize::from(!include_card)) {
                 if let Some(limit) = c.board.card_spending(id).map_err(error)?.limit_usd {
                     checks.push(Check {
@@ -544,6 +552,9 @@ fn configured(
         return Ok(true);
     }
     if let Some(card) = card {
+        if c.board.recipe_limit(card).map_err(error)?.is_some() {
+            return Ok(true);
+        }
         let parents = c.board.spending_parents(project).map_err(error)?;
         let goals = crate::goals::list(&c.schedules, project)?;
         for id in chain(&parents, card) {
@@ -621,7 +632,7 @@ pub(crate) fn permit(
     now: DateTime<Utc>,
 ) -> Result<(), AgentError> {
     if let Some(reason) = assess(c, project, card, session, now).map_err(AgentError::Tool)? {
-        if let Some(card) = card {
+        if let Some(card) = card.filter(|_| !reason.starts_with("Recipe budget ")) {
             if c.board
                 .take_spending_grant(card)
                 .map_err(error)

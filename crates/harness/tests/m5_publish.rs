@@ -35,6 +35,7 @@ fn card() -> Card {
         dependencies: vec![],
         created_at: Utc::now(),
         plan: None,
+        recipe: None,
     }
 }
 

@@ -1785,3 +1785,7 @@ button.badge.pj-chip:hover { border-color: var(--line-strong); }
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+/* M7.91 Recipe schedules and run evidence */
+[data-recipes] .plain.stack, [data-recipe-run] .plain.stack { grid-template-columns: minmax(0, 1fr); }
+[data-recipes] .panel, [data-recipe-run] { min-width: 0; }

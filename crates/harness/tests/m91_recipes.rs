@@ -1,0 +1,428 @@
+use harness::{controller::Controller, fixture::DisposableRepo, server::Api};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tiny_http::{Response, Server};
+
+const RECIPE: &str = r#"
+name = "example"
+version = 1
+description = "Run a fixture"
+agent = "orchestrator"
+prompt = "Inspect {{item}}"
+[parameters.item]
+type = "string"
+"#;
+
+struct Fixture {
+    controller: Arc<Controller>,
+    project: String,
+    repo: DisposableRepo,
+}
+
+#[test]
+fn run_pins_definition_and_renders_typed_parameters() {
+    let f = Fixture::new();
+    let requests = f.provider();
+    f.write("example", RECIPE);
+    assert_eq!(
+        f.call(
+            "POST",
+            &f.recipes("/example/run"),
+            json!({"parameters":{"item":42}})
+        )
+        .0,
+        400
+    );
+    let (status, body) = f.call(
+        "POST",
+        &f.recipes("/example/run"),
+        json!({"parameters":{"item":"the report"}, "start":false}),
+    );
+    assert_eq!(status, 201, "{body}");
+    let card = body["card"]["id"].as_str().unwrap();
+    assert_eq!(body["card"]["recipe"]["version"], 1);
+    assert_eq!(body["card"]["recipe"]["parameters"]["item"], "the report");
+    assert_eq!(body["card"]["recipe"]["hash"].as_str().unwrap().len(), 64);
+    f.write(
+        "example",
+        &RECIPE
+            .replace("version = 1", "version = 2")
+            .replace("Inspect", "Ignore"),
+    );
+    let (status, body) = f.call("POST", &format!("/api/cards/{card}/auto-run"), json!({}));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "review", "{body}");
+    assert_eq!(body["checks"]["checks"]["state"], "not_run");
+    assert!(requests
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .unwrap()
+        .contains("Inspect the report"));
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let controller = Arc::new(Controller::open(&Controller::scratch("m91"), 1).unwrap());
+        let project = controller.board.create_project("m91").unwrap().id;
+        let repo = DisposableRepo::new("m91-repo");
+        harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
+            .unwrap();
+        Self {
+            controller,
+            project,
+            repo,
+        }
+    }
+
+    fn call(&self, method: &str, path: &str, payload: Value) -> (u16, Value) {
+        self.auth(method, path, payload, None)
+    }
+
+    fn auth(&self, method: &str, path: &str, payload: Value, token: Option<&str>) -> (u16, Value) {
+        let (status, body) = Api::new(self.controller.clone()).handle_with_auth(
+            method,
+            path,
+            &payload.to_string(),
+            token,
+        );
+        (status, serde_json::from_str(&body).unwrap())
+    }
+
+    fn recipes(&self, path: &str) -> String {
+        format!("/api/projects/{}/recipes{path}", self.project)
+    }
+
+    fn write(&self, name: &str, source: &str) {
+        let dir = self.repo.root.join(".entropy/recipes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{name}.toml")), source).unwrap();
+    }
+
+    fn provider(&self) -> std::sync::mpsc::Receiver<String> {
+        use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
+        let server = Server::http("127.0.0.1:0").unwrap();
+        self.controller
+            .providers
+            .create_with_protocol(
+                "fixture",
+                ProviderKind::Local,
+                "fixture",
+                Some(&format!("http://{}", server.server_addr())),
+                AuthSource::None,
+                ProviderProtocol::OpenAI,
+            )
+            .unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(mut req) = server.recv() {
+                let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+                let prompt = body["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|m| m["role"] == "user")
+                    .unwrap()["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                if send.send(prompt.clone()).is_err() {
+                    break;
+                }
+                let response = format!("Output for {}", prompt.lines().next().unwrap());
+                req.respond(Response::from_string(
+                    json!({"choices":[{"message":{"content":response}}]}).to_string(),
+                ))
+                .unwrap();
+            }
+        });
+        receive
+    }
+
+    fn allow_shell(&self) {
+        use harness::tool_permissions::{PermissionSet, ToolPermission};
+        self.controller
+            .permissions
+            .set("orchestrator", &PermissionSet::new(ToolPermission::Allow))
+            .unwrap();
+        let (status, body) = self.call(
+            "PATCH",
+            &format!("/api/projects/{}/settings", self.project),
+            json!({"sandbox":{"mode":"off"}}),
+        );
+        assert_eq!(status, 200, "{body}");
+    }
+}
+
+#[test]
+fn validate_recipe_schema_and_reject_widening() {
+    let f = Fixture::new();
+    let path = f.recipes("/validate");
+    let (status, body) = f.call("POST", &path, json!({"source":RECIPE}));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["recipe"]["name"], "example");
+    let bad = RECIPE.replace("type = \"string\"", "type = \"integer\"");
+    assert_eq!(f.call("POST", &path, json!({"source":bad})).0, 400);
+    let wider = RECIPE.replace(
+        "[parameters.item]",
+        "tools = ['managed_shell']\n[permissions]\nmanaged_shell = 'allow'\n[parameters.item]",
+    );
+    f.controller
+        .permissions
+        .set(
+            "orchestrator",
+            &harness::tool_permissions::PermissionSet::new(
+                harness::tool_permissions::ToolPermission::Ask,
+            ),
+        )
+        .unwrap();
+    let (status, body) = f.call("POST", &path, json!({"source":wider}));
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("widen"), "{body}");
+}
+
+#[test]
+fn sequence_and_parallel_branches_receive_outputs_and_join_before_the_next_step() {
+    let f = Fixture::new();
+    let requests = f.provider();
+    let child = |name: &str| {
+        RECIPE
+            .replace("example", name)
+            .replace("Inspect", &format!("Child {name}:"))
+    };
+    for name in ["first", "left", "right"] {
+        f.write(name, &child(name));
+    }
+    let source = format!(
+        r#"{RECIPE}
+[[steps]]
+id = "seq"
+recipe = "first"
+parameters = {{item = "{{{{item}}}}"}}
+
+[[steps]]
+id = "group"
+parallel = [
+  {{id = "one", recipe = "left", parameters = {{item = "{{{{item}}}}"}}}},
+  {{id = "two", recipe = "right", parameters = {{item = "{{{{item}}}}"}}}},
+]
+
+[[steps]]
+id = "join"
+prompt = "Join {{{{item}}}}"
+"#
+    );
+    f.write("example", &source);
+    let (status, body) = f.call(
+        "POST",
+        &f.recipes("/example/run"),
+        json!({"parameters":{"item":"test"}}),
+    );
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["outcome"]["status"], "review", "{body}");
+    let turns: Vec<_> = requests.try_iter().collect();
+    assert_eq!(turns.len(), 5, "{turns:?}");
+    assert!(turns[1].contains("Output for Inspect test"));
+    for parallel in &turns[2..=3] {
+        assert!(parallel.contains("Output for Child first: test"));
+        assert!(
+            !parallel.contains("Output for Child left")
+                && !parallel.contains("Output for Child right")
+        );
+    }
+    assert!(turns[4].contains("Output for Child left: test"));
+    assert!(turns[4].contains("Output for Child right: test"));
+}
+
+#[test]
+fn gates_wait_for_current_operator_approval_and_checks_keep_exit_and_missing_evidence() {
+    let f = Fixture::new();
+    let requests = f.provider();
+    f.allow_shell();
+    f.write(
+        "example",
+        &(RECIPE.replace(
+            "[parameters.item]",
+            r#"
+tools = ["managed_shell"]
+[checks]
+report = "printf 'fixture check\\n'"
+missing = ""
+[parameters.item]"#,
+        ) + r#"
+[[steps]]
+id = "second"
+prompt = "Continue with {{item}}"
+approval = true
+"#),
+    );
+    let (status, run) = f.call(
+        "POST",
+        &f.recipes("/example/run"),
+        json!({"parameters":{"item":"test"}}),
+    );
+    assert_eq!(status, 201, "{run}");
+    assert_eq!(run["card"]["status"], "plan_ready", "{run}");
+    assert_eq!(requests.try_iter().count(), 1);
+    let id = run["card"]["id"].as_str().unwrap();
+    let path = format!("/api/cards/{id}/plan/approve");
+    let revision = run["card"]["plan"]["revision"].as_u64().unwrap();
+    assert_eq!(f.call("POST", &path, json!({"revision":revision+1})).0, 409);
+    assert_eq!(requests.try_iter().count(), 0);
+    let (status, run) = f.call("POST", &path, json!({"revision":revision}));
+    assert_eq!(status, 200, "{run}");
+    assert_eq!(run["status"], "review", "{run}");
+    let turn = requests.try_recv().unwrap();
+    assert!(turn.contains("Continue with test") && turn.contains("Output for Inspect test"));
+    assert_eq!(requests.try_iter().count(), 0);
+    assert_eq!(run["checks"]["check:report"]["state"], "passed");
+    assert_eq!(run["checks"]["check:report"]["exit_code"], 0);
+    assert_eq!(
+        run["checks"]["check:report"]["output"]
+            .as_str()
+            .unwrap()
+            .trim(),
+        "fixture check"
+    );
+    assert_eq!(run["checks"]["check:missing"]["state"], "not_run");
+}
+
+#[test]
+fn chat_and_schedule_start_new_cards_and_edited_schedules_refuse_to_run() {
+    let f = Fixture::new();
+    let requests = f.provider();
+    f.write("example", RECIPE);
+    let response = f
+        .controller
+        .chat(
+            &f.project,
+            None,
+            r#"/recipe example {"item":"chat"}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(response.error.is_none(), "{response:?}");
+    assert!(response.text.contains("review"), "{response:?}");
+    assert!(requests.try_recv().unwrap().contains("Inspect chat"));
+    let (status, schedule) = f.call(
+        "POST",
+        &f.recipes("/example/schedule"),
+        json!({
+            "parameters":{"item":"schedule"}, "kind":{"type":"interval","seconds":1}
+        }),
+    );
+    assert_eq!(status, 201, "{schedule}");
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let reports = f.controller.run_due_schedules().unwrap();
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].ok, "{reports:?}");
+    assert!(requests.try_recv().unwrap().contains("Inspect schedule"));
+    assert_eq!(f.controller.board.cards(&f.project).unwrap().len(), 2);
+    f.write("example", &RECIPE.replace("version = 1", "version = 2"));
+    let id = schedule["id"].as_str().unwrap();
+    let (status, report) = f.call(
+        "POST",
+        &f.recipes(&format!("/schedules/{id}/run")),
+        json!({}),
+    );
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report["ok"], false);
+    assert!(report["detail"].as_str().unwrap().contains("changed"));
+    assert_eq!(requests.try_iter().count(), 0);
+}
+
+#[test]
+fn pinned_budget_pauses_without_a_model_call_or_resume_grant() {
+    let f = Fixture::new();
+    let requests = f.provider();
+    f.write("example", &format!("{RECIPE}\n[budget]\nlimit_usd = 0.0\n"));
+    let (status, run) = f.call(
+        "POST",
+        &f.recipes("/example/run"),
+        json!({"parameters":{"item":"test"}}),
+    );
+    assert_eq!(status, 201, "{run}");
+    assert_eq!(run["card"]["status"], "blocked", "{run}");
+    assert_eq!(run["outcome"]["status"], "spending_paused", "{run}");
+    assert_eq!(requests.try_iter().count(), 0);
+    let id = run["card"]["id"].as_str().unwrap();
+    assert_eq!(
+        f.call(
+            "POST",
+            &format!("/api/cards/{id}/spending/resume"),
+            json!({})
+        )
+        .0,
+        400
+    );
+}
+
+#[test]
+fn viewers_cannot_create_edit_schedule_or_run_a_recipe() {
+    use harness::auth::Role;
+    let f = Fixture::new();
+    let auth = &f.controller.auth;
+    auth.setup_owner("owner", "test owner password").unwrap();
+    for (name, role) in [("viewer", Role::Viewer), ("operator", Role::Operator)] {
+        auth.set_password(name, role, "test password").unwrap();
+    }
+    auth.set_required(true).unwrap();
+    let viewer = auth
+        .authenticate("viewer", "test password")
+        .unwrap()
+        .unwrap()
+        .token;
+    let operator = auth
+        .authenticate("operator", "test password")
+        .unwrap()
+        .unwrap()
+        .token;
+    for (method, suffix) in [
+        ("POST", ""),
+        ("PUT", "/example"),
+        ("POST", "/example/run"),
+        ("POST", "/example/schedule"),
+    ] {
+        assert_eq!(
+            f.auth(method, &f.recipes(suffix), json!({}), Some(&viewer))
+                .0,
+            403
+        );
+    }
+    let (status, saved) = f.auth(
+        "POST",
+        &f.recipes(""),
+        json!({"source":RECIPE}),
+        Some(&operator),
+    );
+    assert_eq!(status, 201, "{saved}");
+    assert_eq!(
+        f.auth(
+            "PUT",
+            &f.recipes("/example"),
+            json!({"source":RECIPE}),
+            Some(&operator)
+        )
+        .0,
+        400
+    );
+    let updated = RECIPE.replace("version = 1", "version = 2");
+    assert_eq!(
+        f.auth(
+            "PUT",
+            &f.recipes("/example"),
+            json!({"source":updated}),
+            Some(&operator)
+        )
+        .0,
+        200
+    );
+    let (status, detail) = f.auth("GET", &f.recipes("/example"), json!({}), Some(&viewer));
+    assert_eq!(status, 200);
+    assert_eq!(detail["recipe"]["version"], 2);
+    assert_ne!(saved["hash"], detail["hash"]);
+    assert_eq!(
+        f.auth("GET", &f.recipes("/references"), json!({}), Some(&viewer))
+            .0,
+        403
+    );
+}
