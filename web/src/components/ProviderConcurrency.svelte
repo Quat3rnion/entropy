@@ -6,6 +6,8 @@
   import RoleNeed from './RoleNeed.svelte';
   const roleNeed = $derived(need('POST', '/concurrency'));
   import {put, enc} from '../lib/api.js';
+  import ErrorDetails from './ErrorDetails.svelte';
+  import {plainError} from '../lib/management.js';
   import {capOf, capProblem, capPayload, capText, capSummary, counterText} from '../lib/concurrency.js';
   let {provider, caps = null, capsErr = '', capsLoading = false, onreload} = $props();
   const uid = Math.random().toString(36).slice(2, 7);
@@ -27,8 +29,8 @@
 <fieldset class="field caps conc" data-conc={provider.id}>
   <legend>Concurrency <InfoNote topic="the concurrency cap" data-conc-about>The cap bounds the chat and scheduled-prompt requests that the controller sends to this provider at the same time. Automatic card runs do not check the cap. At the cap, chat fails fast with "Model busy", and a scheduled prompt is queued; the sweep, once a minute, runs queued work when a slot is free. 0 pauses chat and scheduled prompts for this provider. An empty field means no limit.</InfoNote></legend>
   <p class="note warn slim" role="note" data-conc-warn><b>A low cap makes chat answer "Model busy"</b> while other chat or scheduled requests to this provider run.</p>
-  {#if capsErr && absent}<p class="note warn slim" role="status" data-conc-absent>This controller does not offer concurrency caps (GET /api/concurrency returned 404).</p>
-  {:else if capsErr}<div class="note bad" role="alert" data-conc-read-error><p>The concurrency caps could not be read: {capsErr}</p><button type="button" class="btn small" disabled={capsLoading} onclick={() => onreload?.()}>Retry</button></div>
+  {#if capsErr && absent}<div class="note warn slim" role="status" data-conc-absent><p>This controller does not offer concurrency caps.</p><ErrorDetails detail={plainError(capsErr).detail} /></div>
+  {:else if capsErr}{@const pe = plainError(capsErr)}<div class="note bad" role="alert" data-conc-read-error><p>Could not read the concurrency caps. {pe.text}</p><div class="cluster"><button type="button" class="btn small" disabled={capsLoading} onclick={() => onreload?.()}>Retry</button><ErrorDetails detail={pe.detail} /></div></div>
   {:else if caps === null}<p class="hint xs" aria-live="polite">Reading the cap...</p>
   {:else}
     <form class="conc-form" onsubmit={e => { e.preventDefault(); save(); }}>

@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {envNameProblem, credentialPathProblem, endpointProblem, providerPayload, authInfo, authRef, providerTestVerdict, testOutcome, isLiveTest, modelList, scopeKey, scopeLabel, splitExtensions, statusInfo, trustInfo, installProblem, extensionPayload, extensionFormProblem, listQuery, looksLikeSecret} from '../src/lib/management.js';
+import {plainError, envNameProblem, credentialPathProblem, endpointProblem, providerPayload, authInfo, authRef, providerTestVerdict, testOutcome, isLiveTest, modelList, scopeKey, scopeLabel, splitExtensions, statusInfo, trustInfo, installProblem, extensionPayload, extensionFormProblem, listQuery, looksLikeSecret} from '../src/lib/management.js';
 
 test('credential references refuse secret values and accept names and paths', () => {
   assert.equal(envNameProblem('MY_PROVIDER_KEY'), '');
@@ -85,8 +85,16 @@ test('presets: options show kind, base URL, verified flag and sign-in; defaults 
 });
 
 test('a live provider test shows the HTTP status, ok or failure, the controller error and the models; an old answer stays a configuration check', () => {
-  const ok = testOutcome({id: 'p', ok: true, status: 200, auth: {status: 'present'}, models: ['a', 'b'], error: null}, true); assert.equal(ok.live, true); assert.equal(ok.tone, 'ok'); assert.equal(ok.status, 200); assert.deepEqual(ok.models, ['a', 'b']); assert.match(ok.text, /HTTP 200: the request worked/);
-  const bad = testOutcome({ok: false, status: 401, auth: {status: 'present'}, models: [], error: 'unauthorized'}, true); assert.equal(bad.tone, 'bad'); assert.match(bad.text, /HTTP 401: the request failed/); assert.equal(bad.error, 'unauthorized');
+  const ok = testOutcome({id: 'p', ok: true, status: 200, auth: {status: 'present'}, models: ['a', 'b'], error: null}, true); assert.equal(ok.live, true); assert.equal(ok.tone, 'ok'); assert.equal(ok.status, 200); assert.deepEqual(ok.models, ['a', 'b']); assert.equal(ok.text, 'The endpoint answered and the request worked.'); assert.doesNotMatch(ok.text, /HTTP|\d{3}/);
+  const bad = testOutcome({ok: false, status: 401, auth: {status: 'present'}, models: [], error: 'unauthorized'}, true); assert.equal(bad.tone, 'bad'); assert.equal(bad.text, 'The endpoint answered, but the request failed.'); assert.equal(bad.status, 401); assert.equal(bad.error, 'unauthorized');
   const none = testOutcome({ok: false, status: 0, auth: {status: 'not_required'}, models: [], error: 'no credential available from X'}, true); assert.equal(none.tone, 'bad'); assert.match(none.text, /No request was sent/); assert.equal(testOutcome({ok: false, status: 0, auth: {status: 'present'}, models: []}, false).tone, 'warn');
   const old = testOutcome({ok: true, auth: {status: 'present'}}, true); assert.equal(old.live, false); assert.match(old.text, /configuration check/); assert.equal(isLiveTest({status: '200'}), false); assert.deepEqual(modelList({models: ['x', 3, null]}), ['x']); assert.deepEqual(modelList(null), []);
+});
+
+test('plainError: an API error becomes a plain sentence; the path and the HTTP status go to the detail (M7.40)', () => {
+  assert.deepEqual(plainError(new Error('/providers/p1/auth: credential store is busy (503)')), {text: 'credential store is busy', detail: '/providers/p1/auth answered HTTP 503', status: 503});
+  assert.deepEqual(plainError('/concurrency: not found (404)'), {text: 'not found', detail: '/concurrency answered HTTP 404', status: 404});
+  assert.deepEqual(plainError('/x: a (b) c: d (400)'), {text: 'a (b) c: d', detail: '/x answered HTTP 400', status: 400});
+  assert.deepEqual(plainError(new TypeError('Failed to fetch')), {text: 'Failed to fetch', detail: '', status: 0});
+  assert.deepEqual(plainError(''), {text: '', detail: '', status: 0});
 });

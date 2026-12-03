@@ -108,8 +108,9 @@ export function testOutcome(r, enabled) {
   const a = authInfo(r.auth), models = modelList(r), error = typeof r.error === 'string' ? r.error : '';
   if (enabled === false && r.status === 0) return {live: true, tone: 'warn', text: `The provider is disabled, so no request was sent. Credential: ${a.label}.`, status: 0, error, models};
   if (r.status === 0) return {live: true, tone: 'bad', text: `No request was sent${error ? '' : ' (no reason given)'}. Credential: ${a.label}.`, status: 0, error, models};
-  if (r.ok) return {live: true, tone: 'ok', text: `The endpoint answered HTTP ${r.status}: the request worked.`, status: r.status, error, models};
-  return {live: true, tone: 'bad', text: `The endpoint answered HTTP ${r.status}: the request failed.`, status: r.status, error, models};
+  // The HTTP status is detail for the Details disclosure, not part of the sentence.
+  if (r.ok) return {live: true, tone: 'ok', text: 'The endpoint answered and the request worked.', status: r.status, error, models};
+  return {live: true, tone: 'bad', text: 'The endpoint answered, but the request failed.', status: r.status, error, models};
 }
 
 // ---- Extensions ----
@@ -172,4 +173,14 @@ export function listQuery(kind, scope, project) {
   const q = [`kind=${kind === 'mcp' ? 'mcp' : 'skill'}`];
   if (scope === 'user') q.push('scope=user'); else if (scope === 'project' && project) q.push(`scope=project:${project}`);
   return '/extensions?' + q.join('&');
+}
+
+// api() throws "PATH: MESSAGE (STATUS)". For an operator the message is the sentence; the path and the status go to a Details disclosure.
+// Text in another shape (a network failure, a timeout) is kept as it is, with no detail.
+export function plainError(error) {
+  const raw = String(error?.message ?? error ?? '').trim();
+  const m = /^(\/[^\s:]*): ([\s\S]*?) \((\d{3})\)$/.exec(raw);
+  if (!m) return {text: raw, detail: '', status: 0};
+  const text = m[2].trim();
+  return {text, detail: `${m[1]} answered HTTP ${m[3]}`, status: Number(m[3])};
 }

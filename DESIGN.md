@@ -615,6 +615,33 @@ hidden tab, or in the browser battery (`lib.cjs` sets `fireworkSounds` to false;
 - A saved value that is not in the list shows through `fallback`.
 - With no options, the control is disabled and the reason is shown.
 
+**Rule picker (M7.40).** A tool rule or a tool allowlist is never a plain
+text field. Use `RulePicker.svelte`:
+`<RulePicker label="Tool pattern" bind:value={r.tool} mode="glob" />`, or
+`<RulePicker label="Tool allowlist" multiple bind:values={list} mode="exact" />`.
+- It is an editable combobox. The list holds the names that the controller
+  reports, grouped by source: `source="tools"` (`GET /api/tools`),
+  `"mcp-servers"` and `"mcp-tools"` (`GET /api/mcp`; `serverPattern` narrows
+  the tools). Each source is read once per page load; Retry reads it again
+  for every picker.
+- Typed text stays a valid value, because a pattern can name tools that are
+  not listed yet. The entry "Use pattern …" (or "Use name …" for exact
+  names) commits it and says what it matches now. A pattern field lists the
+  typed entry first; a name field lists known names first.
+- The line under the field says what the value matches, with the same rules
+  as the controller (`lib/toolcatalog.js` ports `wildcard` and the legacy
+  prefix rule from `tool_permissions.rs`). No match says "Matches nothing
+  yet"; a missing list says that it cannot show matches. Pass `summaryId`
+  and `bind:summary` to render this line in a grid row yourself.
+- Modes: `glob` (ordered rules), `literal` (rules saved from an approval,
+  read-only), `legacy` (trailing `*` prefix), `exact` (allowlists, probe),
+  `host` (ASCII case-insensitive).
+
+**Error details (M7.40).** An operator sentence has no HTTP status, API path
+or cipher name. `plainError()` in `lib/management.js` splits an `api()` error
+into the controller message and a detail; show the detail with
+`<ErrorDetails detail={...} />` (a "Details" disclosure).
+
 **Two-step confirm.** `ConfirmButton` (`label`, `confirmLabel`, `onconfirm`,
 `small`, `danger`). The first click arms it, and it disarms after 5s or on
 blur. Use it for every destructive action. Use a `Dialog` when the operator

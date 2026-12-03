@@ -5,7 +5,8 @@
   import {api, post, put, enc} from '../lib/api.js';
   import {need, ui} from '../lib/store.svelte.js';
   import {rank} from '../lib/auth.js';
-  import {presetFlow, presetOptions} from '../lib/management.js';
+  import {presetFlow, presetOptions, plainError} from '../lib/management.js';
+  import ErrorDetails from './ErrorDetails.svelte';
 
   let {providers = [], auth = {}, onChanged, onKey} = $props();
   let open = $state(false), presets = $state(null), settings = $state(null);
@@ -152,7 +153,7 @@
       </ul>
     {/if}
     {#if denied}<p class="hint">Sign in to Entropy as an operator to manage provider sign-in. If panel sign-in is off, turn it on in Control Center, Access.</p>{/if}
-    {#if error}<div class="note bad" role="alert">{error}{#if !presets} <button class="btn small" onclick={load}>Retry</button>{/if}</div>{/if}
+    {#if error}{@const pe = plainError(error)}<div class="note bad" role="alert"><p>{pe.text}</p><div class="cluster">{#if !presets}<button class="btn small" onclick={load}>Retry</button>{/if}<ErrorDetails detail={pe.detail} /></div></div>{/if}
     {#if notice}<p class="note" role="status">{notice}</p>{/if}
     {#if open}
       <div class="form narrow" id="provider-oauth-form">

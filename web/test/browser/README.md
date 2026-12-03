@@ -286,3 +286,13 @@ checks the canvas (fixed, `--z-celebrate`, pointer-events none, the viewport siz
 already done at load, two cards in one read (one show, four bursts, "2 cards done"), reduced motion (toast only), a hidden tab (no show),
 the setting off and Control Center → Display by keyboard (kept across a reload), Firehouse Night, and 360px. A page-side
 `MutationObserver` counts the shows (`window.__fw`).
+
+## Rule pickers and Providers copy (M7.40)
+
+`suites/m740.cjs` covers `RulePicker.svelte` and the Providers notes. `GET /api/tools`, `GET /api/mcp`, the permissions, agents,
+profiles and providers routes are mocked with `page.route`, so the pass writes nothing. It checks the tool pattern picker on Tool
+permissions (grouped list, type to filter, "Use pattern" with its matches, keyboard choice, saved rules sent back unchanged), the MCP
+server and MCP tool name fields, the probe, a missing (404) and a failed tool list with Retry, the agent tool allowlist (chips, names
+that are not listed, Backspace, the exact saved list), the profile tool rule rows with the JSON switch, and the Providers page: no
+HTTP status, API path or cipher name in visible text, the warnings kept, and the detail in Details disclosures. `M740_BEFORE=1
+GREP='m740 providers: visible'` saves only the full-page Providers screenshot (used for the before image).

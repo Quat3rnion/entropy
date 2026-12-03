@@ -4,6 +4,7 @@
   import InfoNote from './InfoNote.svelte';
   import {onMount} from 'svelte';
   import Combo from './Combo.svelte';
+  import RulePicker from './RulePicker.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import ModelRoutes from './ModelRoutes.svelte';
   import AgentModelField from './AgentModelField.svelte';
@@ -17,12 +18,14 @@
   import {projectOptions} from '../lib/format.js';
   import {agentGroups, agentPayload, agentToForm, agentProblem, promptProblem, toolsOf} from '../lib/orchestrator.js';
 
-  let orch = $state(null), orchErr = $state(''), o = $state({name: '', soul_md: '', system_prompt: '', model: '', tools: ''});
+  let orch = $state(null), orchErr = $state(''), o = $state({name: '', soul_md: '', system_prompt: '', model: '', tools: []});
   let globals = $state(null), globalErr = $state(''), pid = $state(ui.project), proj = $state(null), projErr = $state('');
-  let ed = $state(null), a = $state({name: '', soul_md: '', system_prompt: '', model: '', tools: ''});
+  let ed = $state(null), a = $state({name: '', soul_md: '', system_prompt: '', model: '', tools: []});
   let phaseProfile = $state(null), planner = $state(null), editor = $state(null), phaseError = $state('');
   const phaseDirty = $derived(phaseKey(planner) !== phaseKey(phaseProfile?.planner_model) || phaseKey(editor) !== phaseKey(phaseProfile?.editor_model));
-  const blank = () => ({name: '', soul_md: '', system_prompt: '', model: '', tools: ''});
+  let oPending = $state([]), aPending = $state([]);
+  const withPending = f => ({...f, tools: [...f.tools, ...aPending]});
+  const blank = () => ({name: '', soul_md: '', system_prompt: '', model: '', tools: []});
   const rows = $derived(projectRows().rows);
   const groups = $derived(agentGroups(globals, proj));
   const globalNames = $derived(new Set((globals ?? []).map(g => g.name)));
@@ -33,7 +36,7 @@
   const model = d => d.model || 'caller decides';
 
   async function loadOrch() {
-    try { orch = await api('/agents/global'); orchErr = ''; o = {name: orch.name, soul_md: orch.soul_md, system_prompt: orch.system_prompt, model: orch.model, tools: orch.tool_allow.join(', ')}; }
+    try { orch = await api('/agents/global'); orchErr = ''; o = {name: orch.name, soul_md: orch.soul_md, system_prompt: orch.system_prompt, model: orch.model, tools: [...(orch.tool_allow ?? [])]}; }
     catch (e) { orchErr = e.message; }
   }
   async function loadGlobals() { try { globals = await api('/agents/definitions/global'); globalErr = ''; } catch (e) { globalErr = e.message; } }
@@ -52,7 +55,7 @@
   const open = (scope, d) => { phaseProfile = null; ed = {scope, name: d?.name ?? ''}; a = d ? agentToForm(d) : blank(); };
   const close = () => { ed = null; a = blank(); };
 
-  const saveOrch = () => submit(async () => { await put('/agents/global', {name: o.name.trim() || 'orchestrator', soul_md: o.soul_md, system_prompt: o.system_prompt, model: o.model.trim(), tool_allow: toolsOf(o.tools), scope: 'global'}); await loadOrch(); refreshAgents(); }, 'Orchestrator saved.', 'orchestrator');
+  const saveOrch = () => submit(async () => { await put('/agents/global', {name: o.name.trim() || 'orchestrator', soul_md: o.soul_md, system_prompt: o.system_prompt, model: o.model.trim(), tool_allow: toolsOf([...o.tools, ...oPending]), scope: 'global'}); await loadOrch(); refreshAgents(); }, 'Orchestrator saved.', 'orchestrator');
 
   // A name the controller cannot address in a URL is not removed, and it still answers "deleted". Read the list again to be sure.
   async function removeChecked(name, scope) {
@@ -62,13 +65,13 @@
   }
   const save = () => { const nm = a.name.trim(); return submit(async () => {
     const scope = ed.scope, editing = ed.name;
-    if (scope === 'project') { await post(`/projects/${enc(pid)}/agents`, agentPayload(a, {project: pid})); }
-    else if (!editing) { await post('/agents/definitions/global', agentPayload(a, 'global')); }
+    if (scope === 'project') { await post(`/projects/${enc(pid)}/agents`, agentPayload(withPending(a), {project: pid})); }
+    else if (!editing) { await post('/agents/definitions/global', agentPayload(withPending(a), 'global')); }
     else {
       // The controller refuses to overwrite a registered global agent, so an edit removes it and registers it again. The old definition is put back if that fails.
       const old = (globals ?? []).find(x => x.name === editing);
       await removeChecked(editing, 'global');
-      try { await post('/agents/definitions/global', agentPayload(a, 'global')); }
+      try { await post('/agents/definitions/global', agentPayload(withPending(a), 'global')); }
       catch (e) { if (old) await post('/agents/definitions/global', old).catch(() => {}); throw e; }
     }
     close(); await reloadAll(); return scope;
@@ -131,7 +134,7 @@
           <div class="split"><label class="field"><span>Name</span><input bind:value={o.name}></label><AgentModelField label="Orchestrator model" bind:value={o.model} {providers} error={provErr} onretry={loadProviders} /></div>
           <label class="field"><span>SOUL.md</span><textarea rows="4" bind:value={o.soul_md}></textarea></label>
           <label class="field"><span>System prompt</span><textarea rows="4" bind:value={o.system_prompt}></textarea></label>
-          <label class="field"><span>Tool allowlist (comma-separated)</span><input bind:value={o.tools}></label>
+          <RulePicker label="Tool allowlist" multiple bind:values={o.tools} bind:pending={oPending} mode="exact" placeholder="Search tools, or type a name" />
           <div><button class="btn primary" disabled={ui.busy || !!adminNeed}>Save orchestrator</button></div>
         </form>
       {/if}
@@ -200,7 +203,7 @@
         <AgentModelField label="Agent model" bind:value={a.model} {providers} error={provErr} onretry={loadProviders} />
         <label class="field"><span>SOUL.md</span><textarea rows="4" bind:value={a.soul_md}></textarea></label>
         <label class="field"><span>System prompt (required)</span><textarea rows="4" bind:value={a.system_prompt} required></textarea></label>
-        <label class="field"><span>Tool allowlist (comma-separated)</span><input bind:value={a.tools}></label>
+        <RulePicker label="Tool allowlist" multiple bind:values={a.tools} bind:pending={aPending} mode="exact" placeholder="Search tools, or type a name" />
         {#if ed.scope === 'global' && ed.name}<p class="hint">The controller does not overwrite a registered global agent, so saving removes it and registers it again. The old definition is put back if that fails.</p>{/if}
         <div class="cluster"><button class="btn primary" disabled={ui.busy || !!formProblem || nameClash || projClash || !!adminNeed}>{ed.name ? 'Save changes' : 'Create agent'}</button><button type="button" class="btn" onclick={close}>Cancel</button></div>
         {#if formProblem && (a.name || ed.name)}<p class="hint" class:bad-t={a.name && !ed.name && /Use letters/.test(formProblem)}>Not ready: {formProblem}</p>{/if}

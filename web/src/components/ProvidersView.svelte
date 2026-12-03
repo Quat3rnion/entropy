@@ -2,6 +2,7 @@
   // Providers in Control Center. A key typed here is sent once to the controller, which encrypts it (AES-256-GCM) and never returns it; this page
   // then shows only that a credential is present. An environment variable NAME or a credential file PATH can be stored instead.
   import InfoNote from './InfoNote.svelte';
+  import ErrorDetails from './ErrorDetails.svelte';
   import {onMount} from 'svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import Combo from './Combo.svelte';
@@ -16,7 +17,7 @@
   import {api, post, put, del, enc} from '../lib/api.js';
   import {redactText, shortId} from '../lib/format.js';
   import {presetProtocol, protocolLabel, protocolOf, PROTOCOLS} from '../lib/routing.js';
-  import {envNameProblem, credentialPathProblem, endpointProblem, keyProblem, providerPayload, keepAuth, authRef, authInfo, testOutcome, modelList, presetOptions, presetDefaults, presetFlow, presetIsOAuth} from '../lib/management.js';
+  import {envNameProblem, credentialPathProblem, endpointProblem, keyProblem, providerPayload, keepAuth, authRef, authInfo, testOutcome, modelList, presetOptions, presetDefaults, presetFlow, presetIsOAuth, plainError} from '../lib/management.js';
 
   let list = $state(null), err = $state(''), auth = $state({}), tests = $state({}), refreshes = $state({}), manualModel = $state(false), editing = $state(''), shown = $state(false);
   let presets = $state(null), presetErr = $state(''), presetId = $state('');
@@ -116,14 +117,15 @@
 </script>
 
 <div class="stack">
-  <p class="hint"><b>Secrets stay on the controller host.</b> A key is sent once and never shown again.<InfoNote topic="provider credentials and tests"><b>Secrets stay on the controller host.</b> A key you type here is sent once, encrypted by the controller and never shown again: afterwards this page shows only that a credential is present. You can also store the <i>name</i> of an environment variable or the <i>path</i> of a credential file on the controller host. <b>Test</b> sends a real authenticated request to the endpoint and shows the HTTP status, whether it worked, the controller's error and the models it listed. The credential is never shown. A controller older than live tests answers with a configuration check only, and the result says so.</InfoNote></p>
+  <p class="hint"><b>Secrets stay on the controller host.</b> A key is sent once and never shown again.<InfoNote topic="provider credentials and tests"><b>Secrets stay on the controller host.</b> The controller encrypts a key that you type here (AES-256-GCM). This page shows only that a key is present. You can also store the <i>name</i> of an environment variable or the <i>path</i> of a credential file on the controller host. <b>Test</b> sends a real request with the credential to the endpoint. The result tells if the request worked, gives the reason when it failed, and lists the models that the endpoint sent. Open Details to see the HTTP status. An older controller does only a configuration check, and the result says so.</InfoNote></p>
 
   <section class="panel" aria-labelledby="pv-h">
     <header><h2 id="pv-h">Providers {#if list}<span class="count">{list.length}</span>{/if}</h2>
       <div class="cluster"><button class="btn small" onclick={load}>Refresh</button>
         <button class="btn small primary" disabled={!!adminNeed} aria-expanded={shown} aria-controls="pv-form" onclick={() => { if (shown && !editing) reset(); else { editing = ''; f = blank(); presetId = ''; shown = true; } }}>{shown && !editing ? 'Close form' : 'Add provider'}</button><RoleNeed need={adminNeed} what="Add provider" /></div></header>
     <div class="body">
-      {#if err}<p class="note bad" role="alert">{missing ? 'This controller has no provider endpoint (HTTP 404). It may be older than the management endpoints. ' : 'Providers could not be read. '}{err}</p>
+      {#if err && missing}<div class="note warn" role="status" data-providers-absent><p>This controller cannot manage providers. Update the controller to add and test providers here.</p><ErrorDetails detail={plainError(err).detail} /></div>
+      {:else if err}{@const pe = plainError(err)}<div class="note bad" role="alert" data-providers-error><p>Could not read the providers. {pe.text}</p><div class="cluster"><button type="button" class="btn small" onclick={load}>Retry</button><ErrorDetails detail={pe.detail} /></div></div>
       {:else if !list}<p class="hint">Loading providers...</p>
       {:else if !list.length}<div class="empty left"><h3>No providers</h3><p>Add one to record which model endpoint the controller may use and how it authenticates.</p></div>
       {:else}
@@ -145,7 +147,7 @@
                 <dt>Credential</dt><dd><code class="wrap-any" data-ref>{authRef(p.auth)}</code>{#if p.auth?.type === 'env' || p.auth?.type === 'file'} <span class="faint">on the controller host</span>{/if}</dd>
                 <dt>Id</dt><dd><code class="faint">{shortId(p.id)}</code></dd>
               </dl>
-              {#if a?.error}<p class="hint err">{a.error}</p>{/if}
+              {#if a?.error}{@const pe = plainError(a.error)}<div class="hint err" data-auth-error><span>Could not check the credential. {pe.text}</span> <ErrorDetails detail={pe.detail} /></div>{/if}
               <div class="cluster" style="margin-top:var(--s-2)">
                 <button class="btn small" disabled={ui.busy} onclick={() => edit(p)} aria-label="Edit provider {p.name}">Edit</button>
                 <button class="btn small" disabled={ui.busy} onclick={() => toggle(p)} aria-label="{p.enabled ? 'Disable' : 'Enable'} provider {p.name}">{p.enabled ? 'Disable' : 'Enable'}</button>
@@ -153,18 +155,20 @@
                 <button class="btn small" disabled={refreshes[p.id]?.loading} onclick={() => refreshModels(p)} aria-label="Refresh the models of {p.name}" title="Asks the endpoint which models it offers">{refreshes[p.id]?.loading ? 'Refreshing...' : 'Refresh models'}</button>
                 <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(p)} />
               </div>
-              {#if t?.error}<p class="note bad" role="alert">Test failed: {t.error}</p>
+              {#if t?.error}{@const pe = plainError(t.error)}<div class="note bad" role="alert" data-test-failed><p>Test failed. {pe.text}</p><ErrorDetails detail={pe.detail} /></div>
               {:else if t?.result}{@const v = testOutcome(t.result, p.enabled)}
                 <div class="note {v.tone === 'ok' ? 'ok' : v.tone === 'bad' ? 'bad' : 'warn'}" role="status" data-test={p.id} data-live={v.live ? 'yes' : 'no'}>
-                  {#if v.live}<p><b>Live request:</b> <span data-test-status>{v.status ? `HTTP ${v.status}` : 'no HTTP response'}</span>, <span data-test-ok>{t.result.ok ? 'ok' : 'failed'}</span>. {v.text}</p>
-                    {#if v.error}<p data-test-error><b>Controller error:</b> {redactText(v.error)}</p>{/if}
+                  {#if v.live}<p><b>Live request:</b> {v.text}</p>
+                    {#if v.error}<p data-test-error><b>Reason:</b> {redactText(v.error)}</p>{/if}
                     <p data-test-models>{v.models.length ? `${v.models.length} ${v.models.length === 1 ? 'model' : 'models'} discovered.` : 'No models were listed.'}</p>
-                    {#if v.models.length}<details class="disclosure inline"><summary>Show the models</summary><ul class="plain mem-models" aria-label="Models found by the test">{#each v.models.slice(0, 80) as m (m)}<li><code>{m}</code></li>{/each}</ul>{#if v.models.length > 80}<p class="hint xs">{v.models.length - 80} more not listed.</p>{/if}</details>{/if}
+                    <div class="cluster">{#if v.models.length}<details class="disclosure inline"><summary>Show the models</summary><ul class="plain mem-models" aria-label="Models found by the test">{#each v.models.slice(0, 80) as m (m)}<li><code>{m}</code></li>{/each}</ul>{#if v.models.length > 80}<p class="hint xs">{v.models.length - 80} more not listed.</p>{/if}</details>{/if}
+                      <details class="disclosure inline err-detail" data-test-details><summary>Details</summary><code><span data-test-status>{v.status ? `HTTP ${v.status}` : 'no HTTP response'}</span>, <span data-test-ok>{t.result.ok ? 'ok' : 'failed'}</span></code></details></div>
                   {:else}<p><b>Configuration check:</b> {v.text}</p>{/if}
                 </div>{/if}
-              {#if refreshes[p.id]?.error}<p class="note bad" role="alert" data-refresh-error>Refreshing the models failed: {refreshes[p.id].error}</p>
+              {#if refreshes[p.id]?.error}{@const pe = plainError(refreshes[p.id].error)}<div class="note bad" role="alert" data-refresh-error><p>Could not refresh the models. {pe.text}</p><ErrorDetails detail={pe.detail} /></div>
               {:else if refreshes[p.id]?.result}{@const r = refreshes[p.id].result}
-                <p class="note {r.ok ? 'ok' : 'bad'}" role="status" data-refresh={p.id}><b>Model refresh:</b> {r.status ? `HTTP ${r.status}` : 'no HTTP response'}, {r.ok ? 'ok' : 'failed'}. {modelList(r).length} {modelList(r).length === 1 ? 'model' : 'models'} found.{#if r.error} <span data-refresh-controller-error>{redactText(r.error)}</span>{/if}</p>{/if}
+                <div class="note {r.ok ? 'ok' : 'bad'}" role="status" data-refresh={p.id}><p><b>Model refresh {r.ok ? 'worked' : 'failed'}.</b> {modelList(r).length} {modelList(r).length === 1 ? 'model' : 'models'} found.{#if r.error}{' '}<span data-refresh-controller-error>{redactText(r.error)}</span>{/if}</p>
+                  <ErrorDetails detail={r.status ? `The endpoint answered HTTP ${r.status}.` : 'The endpoint sent no answer.'} /></div>{/if}
               {#if refreshes[p.id]?.restored}<p class="note warn slim" role="status" data-caps-restored>The refresh replaced the model list and dropped the capability markings ({refreshes[p.id].restored.join(', ')}). They were put back.</p>
               {:else if refreshes[p.id]?.lost}<p class="note bad" role="alert" data-caps-lost>The refresh dropped the capability markings ({refreshes[p.id].lost.join(', ')}) and putting them back failed: {refreshes[p.id].restoreErr}. Mark them again below.</p>{/if}
               {#if hasCapabilities(p)}<ProviderCapabilities provider={p} auth={a?.status ?? null} onsaved={load} />{/if}
@@ -187,7 +191,7 @@
         {#if !editing}
           <Combo label="Start from a preset (optional)" bind:value={presetId} options={presetOptions(presets)} clearable loading={presets === null && !presetErr} error={presetErr}
             empty="The controller lists no presets." placeholder="Search presets by name, protocol or URL" onchange={choose}
-            hint="Presets are inert catalog entries. Choosing one only fills this form; nothing is saved or contacted." />
+            hint="A preset only fills in this form. Nothing is saved and no endpoint is contacted." />
           {#if preset}
             <dl class="kv small-kv" data-preset={preset.id}>
               <dt>Protocol</dt><dd><code>{preset.kind}</code> <span class="faint">The provider is saved with protocol <b data-preset-protocol>{presetProtocol(preset)}</b> ({protocolLabel(presetProtocol(preset))}).</span></dd>
@@ -233,7 +237,7 @@
         {#if f.auth === 'inline'}
           <label class="field"><span>API key (sent once, stored encrypted, never shown again)</span>
             <input type="password" bind:value={f.apiKey} autocomplete="new-password" spellcheck="false" aria-invalid={f.apiKey && problems.ref ? 'true' : undefined} aria-describedby="pr-{uid}"></label>
-          <p class="hint" id="pr-{uid}" class:bad-t={f.apiKey && problems.ref}>{(f.apiKey && problems.ref) || (stored ? 'The stored key cannot be changed in place. The controller replaces it by creating the provider again, so its id changes.' : 'The controller encrypts the key with AES-256-GCM. This page never receives it back.')}</p>
+          <p class="hint" id="pr-{uid}" class:bad-t={f.apiKey && problems.ref}>{(f.apiKey && problems.ref) || (stored ? 'You cannot change a stored key in place. The controller makes the provider again with the new key, so its id changes.' : 'The controller stores the key encrypted. This page cannot read it back.')}</p>
         {:else if f.auth === 'keep'}
           <p class="hint" data-kept>{signing ? 'Use Provider sign-in to change the account or sign out.' : 'A key is stored encrypted on the controller. It cannot be shown or read back. Choose Replace key to change it.'}</p>
         {:else if f.auth === 'env'}

@@ -1794,3 +1794,18 @@ button.badge.pj-chip:hover { border-color: var(--line-strong); }
 [data-forge-activity], .kanban { position: relative; }
 [data-forge-activity] .item-card { min-width: 0; }
 .forge-activity-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* M7.40 Rule and allowlist pickers (RulePicker.svelte) */
+.rp-list li.rp-group { display: block; padding: var(--s-2) var(--s-3) var(--s-1); cursor: default; font-size: var(--fs-xs); font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+.rp-list li.rp-group:not(:first-child) { margin-top: var(--s-1); border-top: 1px solid var(--line-soft); }
+.rp-list li.rp-custom { border-left: 3px solid var(--accent); }
+.rp-list li.rp-custom .o-l { font-family: var(--font-mono); }
+.rp-list .o-s { white-space: normal; overflow-wrap: anywhere; }
+.rpick .combo-box input[readonly] { padding-right: var(--s-3); }
+.chip-sel[data-unknown] { border-color: var(--warn-line); background: var(--warn-bg); }
+.chip-sel .rp-unknown { font-size: var(--fs-xs); color: var(--warn); }
+[data-profile-rules] > .seg { justify-self: start; }
+/* M7.40 Error details on demand (ErrorDetails.svelte): the API path and HTTP status stay out of the sentence. */
+details.err-detail > summary { font-size: var(--fs-xs); color: var(--text-2); }
+details.err-detail > code { display: block; margin-top: var(--s-1); font-size: var(--fs-xs); }
+[data-auth-error] { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s-2); }
