@@ -13,6 +13,8 @@ serde.workspace = true
 entropy-client = { path = "../client" }
 agent-client-protocol = { version = "5.6.1", features = ["stdio"] }
 tokio = { version = "1.54.1", features = ["rt", "time", "sync", "macros"] }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "unstable-rendered-line-info"] }
+crossterm = "0.29.0"
 
 [dev-dependencies]
 tiny_http.workspace = true

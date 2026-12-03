@@ -8,6 +8,7 @@ use serde_json::Value;
 #[derive(Debug)]
 pub enum ChatEvent {
     Started,
+    SessionStarted { session_id: String },
     Ended,
     Thinking(String),
     Delta(String),
@@ -29,7 +30,16 @@ impl ChatEvent {
             serde_json::from_slice(data).map_err(|_| Error::Wire("malformed chat event"))
         }
         Ok(match event.as_str() {
-            "session_started" => Self::Started,
+            "session_started" => {
+                #[derive(serde::Deserialize)]
+                struct Started {
+                    session_id: Option<String>,
+                }
+                match parse::<Started>(data)?.session_id {
+                    Some(session_id) => Self::SessionStarted { session_id },
+                    None => Self::Started,
+                }
+            }
             "session_ended" => Self::Ended,
             "thinking" => Self::Thinking(parse(data)?),
             "delta" => Self::Delta(parse(data)?),

@@ -1,4 +1,30 @@
 {
+  "TrajectoryFilters": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "project": {"type": ["string", "null"]},
+      "profile": {"type": ["string", "null"]},
+      "from": {"type": ["string", "null"], "format": "date"},
+      "to": {"type": ["string", "null"], "format": "date"},
+      "outcome": {"type": ["string", "null"], "enum": ["running", "waiting", "stopped", "completed", "failed", "unknown", null]},
+      "agent": {"type": ["string", "null"]},
+      "model": {"type": ["string", "null"]},
+      "dry_run": {"type": "boolean", "default": false},
+      "include_user_model": {"type": "boolean", "default": false}
+    }
+  },
+  "TrajectorySummary": {
+    "type": "object",
+    "required": ["dry_run", "trajectories", "card_trajectories", "steps", "redactions"],
+    "properties": {
+      "dry_run": {"const": true},
+      "trajectories": {"type": "integer", "minimum": 0},
+      "card_trajectories": {"type": "integer", "minimum": 0},
+      "steps": {"type": "integer", "minimum": 0},
+      "redactions": {"type": "integer", "minimum": 0}
+    }
+  },
   "Error": {"type":"object","required":["error"],"properties":{"error":{"type":"string"},"required":{"type":"string"},"role":{"type":"string"}}},
   "Health": {"type":"object","required":["status"],"properties":{"status":{"const":"ok"}}},
   "ProviderSignInStart": {"type":"object","required":["preset"],"properties":{"preset":{"type":"string"},"name":{"type":"string"},"model":{"type":"string","description":"Required for new providers."},"resource":{"type":"string","description":"Azure OpenAI resource name for Entra."},"project":{"type":"string","description":"Google Cloud project ID for Vertex AI."},"provider_id":{"type":"string","description":"An existing sign-in to reconnect."},"callback_uri":{"type":"string","format":"uri","description":"OpenRouter controller callback URL (HTTPS or loopback HTTP)."}}},

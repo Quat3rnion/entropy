@@ -1,0 +1,11 @@
+{
+  "productName": "Entropy",
+  "version": "0.1.0",
+  "identifier": "software.lumina.entropy",
+  "build": { "frontendDist": "empty" },
+  "app": {
+    "windows": [],
+    "security": { "capabilities": [], "csp": "default-src 'none'" }
+  },
+  "bundle": { "active": false }
+}

@@ -5166,6 +5166,59 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/export/trajectories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * POST export/trajectories
+         * @description Sign-in and the operator role are required. Exports one redacted trajectory per session with a transcript. Linked card runs carry a card ID and recorded verification. Date filters apply to the UTC session creation date and include both endpoints. A dry run returns counts only.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["TrajectoryFilters"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["TrajectorySummary"];
+                        "application/x-ndjson": string;
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/extensions": {
         parameters: {
             query?: never;
@@ -18737,6 +18790,30 @@ export interface components {
             name: string;
             output: string;
             truncated: boolean;
+        };
+        TrajectoryFilters: {
+            agent?: string | null;
+            /** @default false */
+            dry_run: boolean;
+            /** Format: date */
+            from?: string | null;
+            /** @default false */
+            include_user_model: boolean;
+            model?: string | null;
+            /** @enum {string|null} */
+            outcome?: "running" | "waiting" | "stopped" | "completed" | "failed" | "unknown" | null;
+            profile?: string | null;
+            project?: string | null;
+            /** Format: date */
+            to?: string | null;
+        };
+        TrajectorySummary: {
+            card_trajectories: number;
+            /** @constant */
+            dry_run: true;
+            redactions: number;
+            steps: number;
+            trajectories: number;
         };
     };
     responses: never;

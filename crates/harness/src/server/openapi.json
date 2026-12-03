@@ -1402,6 +1402,104 @@
           "truncated"
         ],
         "type": "object"
+      },
+      "TrajectoryFilters": {
+        "additionalProperties": false,
+        "properties": {
+          "agent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dry_run": {
+            "default": false,
+            "type": "boolean"
+          },
+          "from": {
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "include_user_model": {
+            "default": false,
+            "type": "boolean"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "enum": [
+              "running",
+              "waiting",
+              "stopped",
+              "completed",
+              "failed",
+              "unknown",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "TrajectorySummary": {
+        "properties": {
+          "card_trajectories": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dry_run": {
+            "const": true
+          },
+          "redactions": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "steps": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "trajectories": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "dry_run",
+          "trajectories",
+          "card_trajectories",
+          "steps",
+          "redactions"
+        ],
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -5845,6 +5943,53 @@
         "summary": "GET effects/{key}",
         "tags": [
           "effects"
+        ]
+      }
+    },
+    "/api/export/trajectories": {
+      "post": {
+        "description": "Sign-in and the operator role are required. Exports one redacted trajectory per session with a transcript. Linked card runs carry a card ID and recorded verification. Date filters apply to the UTC session creation date and include both endpoints. A dry run returns counts only.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrajectoryFilters"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrajectorySummary"
+                }
+              },
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "POST export/trajectories",
+        "tags": [
+          "export"
         ]
       }
     },
