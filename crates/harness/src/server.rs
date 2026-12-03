@@ -168,6 +168,37 @@ impl Api {
                 Ok(rows) => ok(json!(rows)),
                 Err(err) => bad(&err),
             },
+            ("GET", ["api", "projects", project, "goals"]) => {
+                match crate::goals::project_view(&self.controller, project) {
+                    Ok(rows) => ok(rows),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "projects", project, "goals"]) => {
+                let input = match serde_json::from_str(body) {
+                    Ok(input) => input,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match crate::goals::create(&self.controller, project, input) {
+                    Ok(goal) => (201, goal.to_string()),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "goals", id]) => match crate::goals::detail(&self.controller, id) {
+                Ok(Some(goal)) => ok(goal),
+                Ok(None) => not_found("Goal not found."),
+                Err(err) => bad(&err),
+            },
+            ("PUT", ["api", "goals", id]) => {
+                let input = match serde_json::from_str(body) {
+                    Ok(input) => input,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match crate::goals::edit(&self.controller, id, input) {
+                    Ok(goal) => ok(goal),
+                    Err(err) => bad(&err),
+                }
+            }
             ("GET", ["api", "projects", project_id, "repo-map"]) => {
                 let board = &self.controller.board;
                 let project = match board.project(project_id) {
@@ -368,7 +399,12 @@ impl Api {
             ("GET", ["api", "schedules"]) => {
                 let project = query_param(path, "project");
                 match self.controller.schedules.list(project.as_deref()) {
-                    Ok(schedules) => ok(json!(schedules)),
+                    Ok(mut schedules) => {
+                        schedules.retain(|s| {
+                            !matches!(s.target, crate::scheduler::ScheduleTarget::Goal { .. })
+                        });
+                        ok(json!(schedules))
+                    }
                     Err(err) => bad(&err),
                 }
             }
@@ -377,6 +413,9 @@ impl Api {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
                 };
+                if payload["target"]["type"] == "goal" {
+                    return bad("Manage heartbeat schedules in Goals.");
+                }
                 let kind = if payload["kind"]["type"].as_str() == Some("daily") {
                     crate::scheduler::ScheduleKind::Daily {
                         time: payload["kind"]["time"].as_str().unwrap_or("").to_string(),
@@ -548,6 +587,9 @@ impl Api {
                 Err(err) => bad(&err),
             },
             ("POST", ["api", "schedules", id, "enable"]) => {
+                if let Err(err) = self.standalone_schedule(id) {
+                    return bad(&err);
+                }
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 match self
                     .controller
@@ -558,10 +600,15 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("DELETE", ["api", "schedules", id]) => match self.controller.schedules.delete(id) {
-                Ok(()) => ok(json!({"id": id, "deleted": true})),
-                Err(err) => bad(&err),
-            },
+            ("DELETE", ["api", "schedules", id]) => {
+                if let Err(err) = self.standalone_schedule(id) {
+                    return bad(&err);
+                }
+                match self.controller.schedules.delete(id) {
+                    Ok(()) => ok(json!({"id": id, "deleted": true})),
+                    Err(err) => bad(&err),
+                }
+            }
             ("POST", ["api", "otlp", "export"]) => {
                 let Some(exporter) = &self.controller.otlp else {
                     return bad("OTLP export is not configured");
@@ -3195,10 +3242,31 @@ impl Api {
             return self.send_json_message(body, token);
         }
         let parts: Vec<_> = route.trim_matches('/').split('/').collect();
+        if let ("POST", ["api", "goals", id, action]) = (method, parts.as_slice()) {
+            let principal =
+                token.and_then(|token| self.controller.auth.session(token).ok().flatten());
+            let author = principal
+                .as_ref()
+                .map(|principal| principal.name.as_str())
+                .unwrap_or("operator");
+            return match crate::goals::operator(&self.controller, id, action, body, author) {
+                Ok(value) => ok(value),
+                Err(err) => bad(&err),
+            };
+        }
         if let ["api", "cards", card, "review", action, rest @ ..] = parts.as_slice() {
             return self.handle_review(method, card, action, rest, body, token);
         }
         self.handle_inner(method, path, body)
+    }
+
+    fn standalone_schedule(&self, id: &str) -> Result<(), String> {
+        match self.controller.schedules.get(id)?.map(|s| s.target) {
+            Some(crate::scheduler::ScheduleTarget::Goal { .. }) => {
+                Err("Manage heartbeat schedules in Goals.".into())
+            }
+            _ => Ok(()),
+        }
     }
 
     fn change_card_plan(&self, card: &str, action: &str, body: &str) -> (u16, String) {

@@ -14,6 +14,7 @@
   import KanbanBoard from './KanbanBoard.svelte';
   import GraphView from './GraphView.svelte';
   import SectionManager from './SectionManager.svelte';
+  import Goals from './Goals.svelte';
   import {ui, need, cards, cardChoices, createCard, createTriage, selectCard, cardContextOf, cardSpendingOf} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
   const opNeed = $derived(need('POST', '/cards'));
@@ -112,4 +113,5 @@
       {#if ui.boardMode === 'kanban' && ui.board}<div class="board-foot"><SectionManager /></div>{/if}
     </div>
   </section>
+  {#key ui.project}<Goals project={ui.project} />{/key}
 {/if}

@@ -241,6 +241,7 @@ impl Controller {
             .bind_child_cards(controller.board.clone(), controller.usage.clone());
         controller.board.bind_child_sessions(&controller.sessions);
         controller.reconcile_orphan_sessions();
+        crate::goals::recover(&controller.schedules)?;
         controller.pricing.refresh_if_stale();
         Ok(controller)
     }
@@ -309,6 +310,7 @@ impl Controller {
             .ok_or_else(|| format!("no schedule {id}"))?;
         let now = chrono::Utc::now();
         let (target, ok, detail) = match &schedule.target {
+            ScheduleTarget::Goal { id } => return crate::goals::run(self, &schedule, id, false),
             ScheduleTarget::Card { id: card_id } => {
                 let outcome = match self.board.ready(card_id) {
                     Ok(_) => match self.tick(&schedule.project_id) {
@@ -409,7 +411,12 @@ impl Controller {
         let due = self.schedules.due(chrono::Utc::now())?;
         let mut runs = Vec::new();
         for schedule in due {
-            runs.push(self.run_schedule(&schedule.id)?);
+            match &schedule.target {
+                ScheduleTarget::Goal { id } => {
+                    runs.push(crate::goals::run(self, &schedule, id, true)?)
+                }
+                _ => runs.push(self.run_schedule(&schedule.id)?),
+            }
         }
         Ok(runs)
     }

@@ -16,6 +16,7 @@ const COLUMNS: &str = "id, card_id, project_id, target, kind, enabled, next_seco
 pub enum ScheduleTarget {
     Card { id: String },
     Prompt { text: String },
+    Goal { id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +69,7 @@ impl ScheduleStore {
             "ALTER TABLE schedules ADD COLUMN target TEXT NOT NULL DEFAULT ''",
             [],
         );
+        crate::goals::initialize(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -122,6 +124,18 @@ impl ScheduleStore {
         kind: ScheduleKind,
         from: DateTime<Utc>,
     ) -> Result<Schedule, String> {
+        let conn = self.lock()?;
+        Self::insert_target(&conn, target, card_id, project_id, kind, from)
+    }
+
+    pub(crate) fn insert_target(
+        conn: &Connection,
+        target: &ScheduleTarget,
+        card_id: &str,
+        project_id: &str,
+        kind: ScheduleKind,
+        from: DateTime<Utc>,
+    ) -> Result<Schedule, String> {
         let next_at = next_occurrence(&kind, from, 0)?;
         let kind_json = serde_json::to_string(&kind).map_err(|e| e.to_string())?;
         let target_json = serde_json::to_string(target).map_err(|e| e.to_string())?;
@@ -135,22 +149,21 @@ impl ScheduleStore {
             next_at,
             last_at: None,
         };
-        self.lock()?
-            .execute(
-                "INSERT INTO schedules
+        conn.execute(
+            "INSERT INTO schedules
                  (id, card_id, project_id, target, kind, enabled, next_seconds, next_nanos)
                  VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)",
-                params![
-                    schedule.id,
-                    card_id,
-                    project_id,
-                    target_json,
-                    kind_json,
-                    next_at.timestamp(),
-                    next_at.timestamp_subsec_nanos()
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+            params![
+                schedule.id,
+                card_id,
+                project_id,
+                target_json,
+                kind_json,
+                next_at.timestamp(),
+                next_at.timestamp_subsec_nanos()
+            ],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(schedule)
     }
 
@@ -164,11 +177,19 @@ impl ScheduleStore {
     }
 
     pub fn get(&self, id: &str) -> Result<Option<Schedule>, String> {
-        let rows = self.query(
+        let conn = self.lock()?;
+        Self::get_in(&conn, id)
+    }
+
+    pub(crate) fn get_in(conn: &Connection, id: &str) -> Result<Option<Schedule>, String> {
+        use rusqlite::OptionalExtension;
+        conn.query_row(
             &format!("SELECT {COLUMNS} FROM schedules WHERE id = ?1"),
-            params![id],
-        )?;
-        Ok(rows.into_iter().next())
+            [id],
+            read_schedule,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
     }
 
     pub fn due(&self, now: DateTime<Utc>) -> Result<Vec<Schedule>, String> {
@@ -184,6 +205,14 @@ impl ScheduleStore {
 
     pub fn mark_run(&self, id: &str, now: DateTime<Utc>) -> Result<Schedule, String> {
         let conn = self.lock()?;
+        Self::mark_run_in(&conn, id, now)
+    }
+
+    pub(crate) fn mark_run_in(
+        conn: &Connection,
+        id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Schedule, String> {
         let kind_json: String = conn
             .query_row("SELECT kind FROM schedules WHERE id = ?1", [id], |row| {
                 row.get(0)
@@ -210,13 +239,41 @@ impl ScheduleStore {
     }
 
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<Schedule, String> {
-        self.lock()?
-            .query_one(
-                &format!("UPDATE schedules SET enabled = ?2 WHERE id = ?1 RETURNING {COLUMNS}"),
-                params![id, enabled],
-                read_schedule,
-            )
-            .map_err(|e| e.to_string())
+        let conn = self.lock()?;
+        Self::set_enabled_in(&conn, id, enabled)
+    }
+
+    pub(crate) fn set_enabled_in(
+        conn: &Connection,
+        id: &str,
+        enabled: bool,
+    ) -> Result<Schedule, String> {
+        conn.query_one(
+            &format!("UPDATE schedules SET enabled = ?2 WHERE id = ?1 RETURNING {COLUMNS}"),
+            params![id, enabled],
+            read_schedule,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn set_kind_in(
+        conn: &Connection,
+        id: &str,
+        kind: &ScheduleKind,
+        now: DateTime<Utc>,
+    ) -> Result<(), String> {
+        let next = next_occurrence(kind, now, 1)?;
+        conn.execute(
+            "UPDATE schedules SET kind = ?2, next_seconds = ?3, next_nanos = ?4 WHERE id = ?1",
+            params![
+                id,
+                serde_json::to_string(kind).map_err(|e| e.to_string())?,
+                next.timestamp(),
+                next.timestamp_subsec_nanos()
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn delete(&self, id: &str) -> Result<(), String> {
@@ -236,7 +293,7 @@ impl ScheduleStore {
             .map_err(|e| e.to_string())
     }
 
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+    pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
         self.conn.lock().map_err(|e| format!("lock: {e}"))
     }
 }
