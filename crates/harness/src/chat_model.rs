@@ -104,6 +104,9 @@ pub enum ChatEvent {
         name: String,
         arguments: Value,
     },
+    ToolProgress(String),
+    Plan(Value),
+    EditorFile(Value),
     /// A tool returned (or was refused); `output` is what the model sees.
     ToolResult {
         id: String,
@@ -196,6 +199,9 @@ impl ChatEvent {
                     "id":id,"name":name,"arguments":arguments
                 }),
             ),
+            Self::ToolProgress(id) => ("tool_progress", json!({"id":id})),
+            Self::Plan(entries) => ("plan", entries),
+            Self::EditorFile(request) => ("editor_file", request),
             Self::ForgeWait { id, mut progress } => {
                 progress["id"] = json!(id);
                 ("forge_wait", progress)

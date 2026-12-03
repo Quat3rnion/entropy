@@ -437,6 +437,13 @@ impl ToolCheck {
             resources
         } else {
             match name {
+                "editor_read" | "editor_write" => {
+                    resource.path = Some(crate::editor_chat::relative_path(
+                        args["path"]
+                            .as_str()
+                            .ok_or("a relative editor path is required")?,
+                    )?);
+                }
                 "read" | "attributed_edit" | "diagnostics" | "provider_image_edit" => {
                     let field = if name == "provider_image_edit" {
                         "image_path"
@@ -722,6 +729,8 @@ impl CallPolicy<'_> {
         matches!(
             name,
             "read"
+                | "editor_read"
+                | "update_plan"
                 | "glob"
                 | "grep"
                 | "symbol_navigation"

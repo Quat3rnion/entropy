@@ -43,3 +43,4 @@ libc = "0.2.191"
 rustix.workspace = true
 
 [dev-dependencies]
+syn = { version = "3.0.10", features = ["full", "visit"] }

@@ -16,6 +16,8 @@ const BUG: &str = "pub fn add() -> i32 { 0 }\n";
 const FIX: &str = "pub fn add() -> i32 { 1 } // FIXED\n";
 const REGRESSION: &str = "grep -q FIXED app.rs";
 
+mod acp;
+
 #[derive(Parser)]
 #[command(name = "entropy", about = "Entropy harness operator CLI")]
 struct Cli {
@@ -25,6 +27,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Serve Agent Client Protocol over stdio using a running controller.
+    Acp {
+        /// JSON configuration file. Settings can also come from the environment.
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// Show the harness version.
     Version,
     /// List defined agents and the global orchestrator.
@@ -297,6 +305,12 @@ enum Cmd {
 fn main() {
     let cli = Cli::parse();
     match cli.command {
+        Cmd::Acp { config } => {
+            if let Err(error) = acp::run(config.as_deref()) {
+                eprintln!("ACP: {error}");
+                std::process::exit(1);
+            }
+        }
         Cmd::Version => println!("entropy {}", env!("CARGO_PKG_VERSION")),
         Cmd::Agents { dir } => {
             let controller = open(&dir, 1);
