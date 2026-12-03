@@ -88,6 +88,7 @@ pub struct Controller {
     pub pricing: Arc<crate::pricing::Pricing>,
     pub(crate) spend_gate: std::sync::Mutex<()>,
     pub messaging: Arc<Messaging>,
+    pub gateway: crate::messaging::gateway::Gateway,
     pub effects: Arc<EffectLedger>,
     pub lifecycle: Arc<Lifecycle>,
     pub knowledge: Arc<KnowledgeStore>,
@@ -158,6 +159,7 @@ impl Controller {
             pricing: crate::pricing::Pricing::open(dir)?,
             spend_gate: Default::default(),
             messaging: Arc::new(Messaging::open_with_transfers(dir)?),
+            gateway: crate::messaging::gateway::Gateway::open(dir)?,
             effects: Arc::new(
                 EffectLedger::open(&dir.join("effects.db")).map_err(|e| e.to_string())?,
             ),
@@ -2896,6 +2898,59 @@ impl Controller {
         provider_id: Option<&str>,
         route_key: Option<&str>,
         attachments: &[ChatAttachment],
+        sink: Option<&mut dyn FnMut(chat_model::ChatEvent)>,
+        kind: UsageKind,
+        profile_id: Option<&str>,
+        editor: Option<&crate::editor_chat::Editor<'_>>,
+    ) -> Result<orchestrator::ChatResponse, String> {
+        self.chat_turn(
+            project_id,
+            session_id,
+            input,
+            Some(input),
+            provider_id,
+            route_key,
+            attachments,
+            sink,
+            kind,
+            profile_id,
+            editor,
+        )
+    }
+
+    /// The platform text reaches the transcript and model, but not the
+    /// controller's native command, skill, task or inline tool parsers.
+    pub(crate) fn chat_platform_data(
+        &self,
+        project_id: &str,
+        session_id: &str,
+        quoted: &str,
+    ) -> Result<orchestrator::ChatResponse, String> {
+        self.chat_turn(
+            project_id,
+            Some(session_id),
+            quoted,
+            None,
+            None,
+            None,
+            &[],
+            None,
+            UsageKind::Chat,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn chat_turn(
+        &self,
+        project_id: &str,
+        session_id: Option<&str>,
+        input: &str,
+        native_input: Option<&str>,
+        provider_id: Option<&str>,
+        route_key: Option<&str>,
+        attachments: &[ChatAttachment],
         mut sink: Option<&mut dyn FnMut(chat_model::ChatEvent)>,
         kind: UsageKind,
         profile_id: Option<&str>,
@@ -2939,13 +2994,13 @@ impl Controller {
             )?,
         );
         let task_parent = std::sync::Mutex::new(parent);
-        if let Ok(crate::slash_commands::SlashCommand::Recipe(args)) =
-            crate::slash_commands::parse(input.trim_start())
-        {
+        let slash =
+            native_input.and_then(|text| crate::slash_commands::parse(text.trim_start()).ok());
+        if let Some(crate::slash_commands::SlashCommand::Recipe(args)) = &slash {
             if kind != UsageKind::Chat || profile.specialist() {
                 return Err("Use an operator-managed recipe schedule for recipes.".into());
             }
-            let card = crate::recipes::from_chat(self, project_id, &args)?;
+            let card = crate::recipes::from_chat(self, project_id, args)?;
             let outcome = crate::card_run::run_card(self, &card.id, &Default::default())?;
             let mut response = orchestrator::prepare("", &[], &[]);
             response.commands.push("/recipe".into());
@@ -3002,32 +3057,34 @@ impl Controller {
                 .iter()
                 .map(crate::plugin_api::PluginRegistration::dispatch_name),
         );
-        let custom = if profile.specialist() {
-            None
-        } else {
-            custom_commands::invocation(self, project_id, input)?
+        let custom = match native_input {
+            Some(text) if !profile.specialist() => {
+                custom_commands::invocation(self, project_id, text)?
+            }
+            _ => None,
         };
         let command = custom.as_ref().map(|(file, args)| (file, *args));
-        let first_task = (!profile.specialist())
-            .then(|| crate::subagents::mention(self, project_id, input))
-            .flatten();
+        let first_task = native_input
+            .filter(|_| !profile.specialist())
+            .and_then(|text| crate::subagents::mention(self, project_id, text));
         let mut response = orchestrator::prepare(
             if command.is_some() || first_task.is_some() {
                 ""
             } else {
-                input
+                native_input.unwrap_or("")
             },
             &skills,
             if profile.specialist() { &[] } else { &tools },
         );
-        let is_command = command.is_none() && input.trim_start().starts_with('/');
+        let is_command = command.is_none()
+            && native_input.is_some_and(|text| text.trim_start().starts_with('/'));
         if is_command && profile.specialist() {
             return Err("Switch to General to use slash commands.".into());
         }
-        if let Ok(
+        if let Some(
             rewind @ (crate::slash_commands::SlashCommand::Undo
             | crate::slash_commands::SlashCommand::Redo),
-        ) = crate::slash_commands::parse(input.trim_start())
+        ) = slash
         {
             drop(_session_lease);
             let redo = rewind == crate::slash_commands::SlashCommand::Redo;

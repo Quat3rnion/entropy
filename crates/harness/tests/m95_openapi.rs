@@ -387,6 +387,20 @@ fn document(routes: &Routes) -> Value {
                 "/api/projects/{project}/skills-hub/sources"
                 | "/api/projects/{project}/skills-hub/catalogue/{entry}/install",
             ) => ("201", "", "*"),
+            ("get", "/api/messaging") => ("200", "MessagingStatus", ""),
+            ("put", "/api/messaging/{platform}") => {
+                ("200", "MessagingConnection", "MessagingConnect")
+            }
+            ("delete", "/api/messaging/{platform}") => ("200", "MessagingConnection", ""),
+            ("post", "/api/messaging/{platform}/pair") => {
+                ("200", "MessagingPairCode", "MessagingPairRequest")
+            }
+            ("put", "/api/messaging/{platform}/users/{user}") => {
+                ("200", "MessagingPeer", "MessagingUserSettings")
+            }
+            ("post", "/api/messaging/{platform}/test") => {
+                ("200", "MessagingQueued", "MessagingTest")
+            }
             _ => (
                 "2XX",
                 "",
@@ -443,6 +457,9 @@ fn document(routes: &Routes) -> Value {
         }
         if path.contains("/user-model") || path.contains("/skills-hub") {
             operation["description"] = json!("Requires the operator role when sign-in is enabled.");
+        }
+        if path.starts_with("/api/messaging") {
+            operation["description"] = json!("Requires the operator role when sign-in is enabled. Platform credentials can only be stored on the controller host.");
         }
         if path.ends_with("/run-stream") {
             operation["responses"]["204"] = json!({"description":"No active run."});

@@ -177,3 +177,41 @@ Plan mode (M83). In Control Center, open Publication policy to set the project d
 Spending limits (M84). Operators set project limits in Control Center → Spending limits and card limits in the inspector's Overview tab. A blank amount means no limit. The daily project limit uses UTC. Project spend includes chat and card model calls. Card spend includes delegated children and subagents. The board warns at 80%; the controller pauses a card before the next model call when the limit is reached. Raise the limit or select Resume once to allow one more request. The UI asks for confirmation if a paused delegated child had unsaved edits that cannot carry over to a new attempt. If some model calls cannot be priced, the context meter shows the known lower bound and the count of unpriced calls. By default, unpriced calls warn but do not block. Evidence: `docs/evidence/M84-spend-limits.txt`.
 
 Forge activity (M92). In a card's **Links** tab, select a forge item from the project. In **Activity**, read events for each linked issue or change, open them on the forge, or mark them read. The board shows the unread count. **Control Center → Forge activity** sets the polling interval and the optional people allowlist for the open project. Only operators can save these settings. Events from people outside the list stay visible and notify the operator, but do not guide a run or return a card to Ready. Evidence: `docs/evidence/M92-forge-feed.txt`.
+
+### Messaging (M98)
+
+In **Control Center → Messaging**, select a platform and a project. Use the
+same state directory and secret key as the server when you provision a
+value on the controller host:
+
+```sh
+ENTROPY_STATE_DIR=/var/lib/entropy entropy-server messaging-secret telegram token < private-file
+```
+
+Do not put a credential in a command argument or in the panel. The panel
+lists the required fields. Discord needs a bot token and direct messages.
+Telegram needs a bot token and a bot without a webhook. Slack needs a bot
+token (`im:history`, `chat:write`), an app token (`connections:write`),
+Socket Mode, the `message.im` event and interactivity. Matrix needs a bot
+access token and HTTPS homeserver origin. Invite the bot to an invite-only,
+unencrypted two-member room with history visible to joined members only.
+Email needs an address for a dedicated
+mailbox, an IMAP hostname and password (TLS on port 993), and an SMTP
+hostname and password (TLS on port 465). Both services use the mailbox
+address as the user name.
+
+Connect the platform, create a pairing code, and send its command from the
+account to pair. Then allow the account in the panel and select its
+notification types. Viewers can receive notifications. Operators can also
+chat with Entropy and, if enabled, decide questions and tool approvals.
+An `@Profile` at the start of an operator message asks for confirmation
+before switching the chat. The gateway does not send secret requests.
+Email requires the private key from the panel on each inbound email and
+does not reply to a sender it cannot verify.
+
+**Send test message** queues a message; it does not confirm that the
+recipient received it. The controller retries a known temporary refusal
+and waits after a platform rate limit. It does not retry when the platform
+might already have accepted a send. Disconnecting removes the platform's
+pairings and queued messages. Connect again and pair the accounts again.
+Disconnect before you change the bot account or mailbox.

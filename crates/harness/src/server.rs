@@ -12,6 +12,7 @@ use std::sync::Arc;
 use tiny_http::{Header, Method, Response, StatusCode};
 
 mod hosts;
+mod messaging_gateway;
 mod profiles;
 mod recipes;
 mod skills_hub;
@@ -50,6 +51,14 @@ impl Api {
         let route = path.split('?').next().unwrap_or(path);
         let parts: Vec<&str> = route.trim_matches('/').split('/').collect();
         match (method, parts.as_slice()) {
+            ("GET", ["api", "messaging"]) => self.messaging_status(),
+            ("PUT", ["api", "messaging", platform]) => self.messaging_connect(platform, body),
+            ("DELETE", ["api", "messaging", platform]) => self.messaging_disconnect(platform),
+            ("POST", ["api", "messaging", platform, "pair"]) => self.messaging_pair(platform, body),
+            ("PUT", ["api", "messaging", platform, "users", user]) => {
+                self.messaging_user(platform, user, body)
+            }
+            ("POST", ["api", "messaging", platform, "test"]) => self.messaging_test(platform, body),
             ("GET", ["api", "projects", project, "runbooks"]) => {
                 crate::recipes::runbook_catalog(&self.controller, project)
                     .map_or_else(|err| bad(&err), ok)
@@ -4448,6 +4457,7 @@ impl Api {
         if let Some(address) = server.server_addr().to_ip() {
             self.controller.browser.set_controller_address(address);
         }
+        self.controller.start_messaging();
         let sweeper = Arc::clone(self);
         let queue = Arc::clone(&self.controller);
         std::thread::spawn(move || loop {
@@ -4657,6 +4667,7 @@ impl Api {
         let mut response = json_response(status, text.clone());
         if route.trim_matches('/') == "api/providers/oauth/callback"
             || route.starts_with("/api/providers/oauth/")
+            || route.trim_matches('/').starts_with("api/messaging")
         {
             response = response
                 .with_header(http_header("Cache-Control", "no-store"))
@@ -4839,6 +4850,9 @@ fn minimum_role(method: &str, route: &str) -> crate::auth::Role {
         && (segments.get(3) == Some(&"skills-hub")
             || (segments.get(3) == Some(&"profiles") && segments.get(5) == Some(&"user-model")))
     {
+        return Role::Operator;
+    }
+    if area == "messaging" {
         return Role::Operator;
     }
     if area == "providers"

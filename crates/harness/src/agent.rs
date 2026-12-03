@@ -1232,6 +1232,8 @@ impl AgentLoop {
                                     .map_err(|e| AgentError::Tool(e.to_string()))?;
                                 return Ok(steps);
                             }
+                            // Queued forge quotes reach the model as data. Do
+                            // not route them through the chat intent parsers.
                             messages.push(ModelMessage::User(injection.text.clone()));
                             if let Some(scope) =
                                 checkpoint.as_mut().filter(|scope| scope.card.is_none())

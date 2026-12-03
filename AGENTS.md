@@ -31,6 +31,7 @@
 - The server serves only `/api`; a separate proxy serves `web/dist` when hosting the board locally. The controller needs `ENTROPY_STATE_DIR`, `ENTROPY_LISTEN` and `ENTROPY_CAPACITY`.
 - Agent shells run with `SCHED_IDLE` and the idle I/O class, and child processes inherit both, so every fsync waits behind all other host I/O. Timing tests (m51, m60) are slow or fail for this reason alone. To measure latency, run the command as a transient service: `systemd-run --user --collect --wait --pipe -p LimitNOFILE=65536 <cmd>`. A `--scope` still inherits the idle classes. Without `LimitNOFILE` a user unit gets 1024 open files, and the controller and m58 run out of SQLite handles. Start the long-running live host as user units, not from a shell: `systemd-run --user --unit=entropy-live --collect -p WorkingDirectory=$PWD -p LimitNOFILE=65536 -E ENTROPY_STATE_DIR=... -E ENTROPY_LISTEN=... -E ENTROPY_CAPACITY=... $PWD/target/release/entropy-server`, and do the same for the proxy (`entropy-live-proxy`). Restart with `systemctl --user restart entropy-live`.
 - Latest crate versions are required. Check `cargo search <crate> --limit 1` before adding a dependency; workspace pins are already current.
+- For tests with loopback fixtures, set `NO_PROXY=127.0.0.1,localhost` and `no_proxy=127.0.0.1,localhost` inside the transient `systemd-run` user service.
 
 ## Product rules that affect implementation
 

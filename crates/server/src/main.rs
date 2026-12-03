@@ -2,6 +2,7 @@
 
 use harness::controller::Controller;
 use harness::server::Api;
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -14,6 +15,36 @@ fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(2);
     let dir = PathBuf::from(&state);
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("messaging-secret")) {
+        let result = (|| {
+            let [_, platform, field] = args.as_slice() else {
+                return Err(
+                    "Usage: entropy-server messaging-secret PLATFORM FIELD < private-file"
+                        .to_string(),
+                );
+            };
+            let mut value = String::new();
+            io::stdin()
+                .take(32_771)
+                .read_to_string(&mut value)
+                .map_err(|_| "Cannot read the private value.")?;
+            harness::messaging::gateway::save_credential(
+                &dir,
+                platform.parse()?,
+                field,
+                value.trim_end_matches(['\r', '\n']),
+            )
+        })();
+        match result {
+            Ok(()) => println!("Messaging value stored."),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let controller = Controller::open(&dir, capacity)
         .unwrap_or_else(|err| panic!("cannot open controller state {state}: {err}"));
     let api = Arc::new(Api::new(Arc::new(controller)));

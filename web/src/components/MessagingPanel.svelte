@@ -1,0 +1,178 @@
+<script>
+  import {onMount} from 'svelte';
+  import Combo from './Combo.svelte';
+  import ConfirmButton from './ConfirmButton.svelte';
+  import InfoNote from './InfoNote.svelte';
+  import RoleNeed from './RoleNeed.svelte';
+  import Tabs from './Tabs.svelte';
+  import {api, del, enc, post, put} from '../lib/api.js';
+  import {need, projectRows, submit, ui} from '../lib/store.svelte.js';
+  import {redactText} from '../lib/format.js';
+  import {PLATFORMS, PREFERENCES, STATES, pairCommand, userOptions, userSettings} from '../lib/messagingGateway.js';
+
+  let rows = $state(null), error = $state(''), absent = $state(false), serial = 0, reading = false;
+  let tab = $state(''), project = $state(''), role = $state('viewer'), recipient = $state('');
+  let drafts = $state({}), pair = $state(null), actionError = $state(null);
+  const restriction = $derived(need('GET', '/messaging'));
+  const active = $derived(rows?.find(row => row.platform === tab));
+  const path = $derived(`/messaging/${enc(tab)}`);
+  const projects = $derived.by(() => {
+    const list = projectRows();
+    return list.source === 'controller' ? list.rows.map(row => ({value: row.id, label: redactText(row.name)})) : [];
+  });
+  const disabled = $derived(!!restriction || ui.busy);
+  const targets = $derived(userOptions(active?.paired_users ?? []).map(option => ({...option, label: redactText(option.label)})));
+
+  onMount(() => {
+    if (!restriction) load();
+    const timer = setInterval(() => { if (!restriction && !ui.busy && !reading) load(); }, 5000);
+    return () => { serial++; clearInterval(timer); };
+  });
+  function select(value) {
+    tab = value; pair = null; actionError = null; recipient = ''; role = 'viewer';
+    project = rows?.find(row => row.platform === value)?.config?.project_id ?? '';
+  }
+  async function load() {
+    const token = ++serial;
+    reading = true;
+    try {
+      const snapshot = await api('/messaging');
+      if (token !== serial) return;
+      rows = snapshot.platforms;
+      error = ''; absent = false;
+      if (!rows.some(row => row.platform === tab)) select(rows[0]?.platform ?? '');
+    } catch (e) {
+      if (token === serial) { error = e.message; absent = e.status === 404; }
+    } finally {
+      if (token === serial) reading = false;
+    }
+  }
+  async function write(fn, message, target = 'platform', refresh = true) {
+    const platform = tab;
+    actionError = null;
+    const ok = await submit(fn, message, PLATFORMS[platform]);
+    if (tab !== platform) return;
+    if (!ok) actionError = {target, text: ui.failure};
+    else if (refresh) await load();
+  }
+  function edit(user, change) {
+    drafts[user.id] = {...(drafts[user.id] ?? userSettings(user)), ...change};
+  }
+  async function saveUser(user) {
+    const settings = drafts[user.id];
+    await write(async () => { await put(`${path}/users/${enc(user.id)}`, settings); delete drafts[user.id]; },
+      'Paired user settings saved.', user.id);
+  }
+</script>
+
+<section class="panel" aria-labelledby="messaging-title" data-messaging>
+  <header><span class="cluster"><h2 id="messaging-title">Messaging</h2>
+    <InfoNote topic="messaging">A platform connects to one project. Messages and answers come from private, paired accounts on the allowlist.</InfoNote>
+  </span>{#if !restriction}<button class="btn small" disabled={ui.busy} onclick={load}>Refresh</button>{/if}</header>
+  <div class="body stack">
+    {#if restriction}
+      <p class="note info" role="status">Messaging needs the {restriction} role.<RoleNeed need={restriction} what="Manage messaging" /></p>
+    {:else if error}
+      <p class="note {absent ? 'warn' : 'bad'}" role={absent ? 'status' : 'alert'}>{absent ? 'This controller does not have a messaging gateway.' : error}</p>
+      <button class="btn small" onclick={load}>Retry</button>
+    {:else if !rows}
+      <p class="hint" role="status">Loading messaging settings.</p>
+    {:else if !rows.length}
+      <div class="empty left"><h3>No platforms available</h3><p>The controller did not return any messaging platforms.</p></div>
+    {:else if active}
+      <div class="toolbar">
+        <Tabs tabs={rows.map(row => ({id: row.platform, label: PLATFORMS[row.platform] ?? row.platform}))}
+          value={tab} onchange={select} label="Messaging platforms" idPrefix="messaging" />
+      </div>
+      <div class="stack" role="tabpanel" id="messaging-panel" aria-labelledby={`messaging-${tab}`}>
+        <div class="between">
+          <h3>{PLATFORMS[tab]}</h3>
+          <span class="badge" data-tone={active.state === 'connected' ? 'ok' : active.state === 'disconnected' ? 'unknown' : 'warn'}
+            data-platform-status><span class="shape" aria-hidden="true"></span>{STATES[active.state] ?? 'Unknown'}</span>
+        </div>
+        {#if active.retry_at}
+          <p class="note warn slim" role="status">The platform limited delivery. Queued messages will retry after {new Date(active.retry_at * 1000).toLocaleTimeString()}.</p>
+        {/if}
+        {#if active.failed_deliveries > 0}
+          <p class="note warn slim" role="status">Failed or unconfirmed deliveries: {active.failed_deliveries}. The controller does not retry an unconfirmed send.</p>
+        {/if}
+        {#if active.credentials.some(field => !field.stored)}
+          <div class="note warn" role="status">
+            <p>Store the required values on the controller host. Do not paste credentials into the panel.</p>
+            <ul class="plain stack tight">
+              {#each active.credentials.filter(field => !field.stored) as field (field.name)}
+                <li class="wrap-any"><code>entropy-server messaging-secret {tab} {field.name}</code> reads this value from standard input.</li>
+              {/each}
+            </ul>
+          </div>
+        {/if}
+        {#if !active.config || active.state === 'reconnect_required'}
+          <div class="cluster">
+            <Combo label="Messaging project" bind:value={project} options={projects} placeholder="Search projects"
+              loading={ui.projects === null && !ui.projectsError} error={ui.projectsError} empty="Create a project first." />
+            <button class="btn primary" disabled={disabled || !projects.some(row => row.value === project) || active.credentials.some(field => !field.stored)}
+              onclick={() => write(() => put(path, {project_id: project}), 'Connection requested.')}>Connect</button>
+          </div>
+        {:else}
+          <div class="cluster">
+            <p class="hint wrap-any">Project: {projects.find(row => row.value === active.config.project_id)?.label ?? 'Unavailable'}</p>
+            <ConfirmButton label="Disconnect" confirmLabel="Confirm disconnect" danger
+              disabled={disabled} onconfirm={() => write(async () => { await del(path); pair = null; }, 'Platform disconnected. Pair again when you reconnect.')} />
+          </div>
+          <div class="cluster">
+            <label class="field"><span>Role for new account</span><select bind:value={role} disabled={disabled}><option value="viewer">Viewer</option><option value="operator">Operator</option></select></label>
+            <button class="btn" disabled={disabled} onclick={() => write(async () => {
+              const platform = tab;
+              const result = await post(`${path}/pair`, {role});
+              if (tab === platform) pair = result;
+            }, 'Pairing code created.', 'platform', false)}>Create pairing code</button>
+          </div>
+          {#if pair}
+            <div class="note warn wrap-any" role="status" data-pair-code>
+              <p>{tab === 'email' ? 'Send this command on the first line of an email to the bot, from the address you want to pair.' : 'Send this command from the account you want to pair in a private conversation with the bot.'} The code expires in 10 minutes.</p>
+              <p><code>{pairCommand(pair)}</code></p>
+              {#if pair.mail_proof}<p>Keep the email key private. Start each new email to the bot with <code>/key {pair.mail_proof}</code> on its own line. The panel does not show the key again.</p>{/if}
+              <button class="btn small" onclick={() => { pair = null; }}>Hide command</button>
+            </div>
+          {/if}
+        {/if}
+        {#if actionError?.target === 'platform'}<p class="note bad" role="alert" data-row-error>{actionError.text}</p>{/if}
+        <h3>Paired users</h3>
+        {#if !active.paired_users.length}
+          <div class="empty left"><h3>No paired users</h3><p>Connect the platform and create a pairing code.</p></div>
+        {:else}
+          <ul class="plain stack tight">
+            {#each active.paired_users as user (user.id)}
+              {@const settings = drafts[user.id] ?? user}
+              <li class="item-card" data-messaging-user>
+                <div class="between"><b class="wrap-any">{redactText(user.user)}</b><span class="badge plain">{user.allowed ? 'Allowed' : 'Not allowed'}</span></div>
+                <div class="cluster">
+                  <label class="check"><input type="checkbox" checked={settings.allowed} disabled={disabled}
+                    onchange={e => edit(user, {allowed: e.currentTarget.checked})} /> Allow this account</label>
+                  <label class="field"><span>Account role</span><select value={settings.role} disabled={disabled}
+                    onchange={e => edit(user, {role: e.currentTarget.value})}><option value="viewer">Viewer</option><option value="operator">Operator</option></select></label>
+                </div>
+                <fieldset class="field"><legend>Notifications</legend>
+                  {#each Object.entries(PREFERENCES) as [key, label] (key)}
+                    <label class="check"><input type="checkbox" checked={!!settings.preferences[key]} disabled={disabled || (['requests', 'chat'].includes(key) && settings.role !== 'operator')}
+                      onchange={e => edit(user, {preferences: {...settings.preferences, [key]: e.currentTarget.checked}})} /> {label}</label>
+                  {/each}
+                </fieldset>
+                <button class="btn small" disabled={disabled || !drafts[user.id]} onclick={() => saveUser(user)}>Save user settings</button>
+                {#if actionError?.target === user.id}<p class="note bad" role="alert" data-row-error>{actionError.text}</p>{/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+        {#if active.config}
+          <div class="cluster">
+            <Combo label="Test message recipient" bind:value={recipient} options={targets} placeholder="Search allowed users" empty="Allow a paired user first." />
+            <button class="btn" disabled={disabled || !targets.some(row => row.value === recipient)}
+              onclick={() => write(() => post(`${path}/test`, {user: recipient}), 'Test message queued.', 'test', false)}>Send test message</button>
+          </div>
+          {#if actionError?.target === 'test'}<p class="note bad" role="alert" data-row-error>{actionError.text}</p>{/if}
+        {/if}
+      </div>
+    {/if}
+  </div>
+</section>

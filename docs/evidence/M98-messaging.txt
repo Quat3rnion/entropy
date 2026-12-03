@@ -1,0 +1,105 @@
+M98 — Messaging gateway
+======================
+
+Lane: lane/messaging, based on 4244fb2.
+
+Controller
+----------
+Discord Gateway and REST, Telegram long polling, Slack Socket Mode and
+Web API, IMAP polling and SMTP, and Matrix sync use one adapter contract.
+The controller scopes each connection to a project, pairs private
+accounts with expiring one-time codes, and checks both the allowlist and
+the role. Email requires a second, private proof for later messages:
+the From address is not authentication. No reply is sent to an email
+sender the gateway cannot verify.
+
+The controller quotes inbound chat text. A leading @Profile requests a
+confirmation before it switches the chat. Questions and one-use tool
+approvals resolve in their existing stores. Secret requests and render
+pages stay on the panel.
+
+The outbox stores the intent before sending. Known temporary refusals
+retry with back-off. An unknown or interrupted send stays unconfirmed:
+replaying it could deliver the message twice. Disconnect removes the
+platform's connection, pairings and outbox records.
+
+The operator provisions credentials on the host through standard input.
+The API and panel show presence only. Control Center → Messaging shows
+connection status, paired users, role, allowlist settings, notification
+preferences and test delivery.
+
+Checks
+------
+RED: cargo test -p harness --test m98_messaging — status 404 instead of
+200 on GET /api/messaging before the route was implemented.
+GREEN: cargo test -p harness --test m98_messaging — 12 passed, 0 failed.
+The suite uses a mock adapter, loopback HTTP fakes for Telegram, Discord
+REST and Matrix, a Slack Socket Mode wire fake, and a mock mailbox and
+loopback SMTP sink. It tests pairing, an unpaired reply, role and allowlist
+checks, profile confirmation, notifications, one-use interaction and
+approval answers, redaction, restart deduplication and back-off.
+
+An initial fixture run did not reach its loopback model servers. The
+workspace gate below passed with NO_PROXY and no_proxy set to
+127.0.0.1,localhost. One focused Cargo rerun still hit the same loopback
+error. Ran the final compiled m98_messaging, m95_openapi and
+m58_interactions binaries in a regular user service with HTTP(S)_PROXY
+and ALL_PROXY unset (both letter cases): 12/12, 2/2 and 14/14.
+
+cargo test --workspace --no-fail-fast — 631 passed, 0 failed, 9 ignored.
+Ran with build-gate.sh quiet in a regular systemd user service with
+LimitNOFILE=65536, the loopback exceptions above and CARGO_BUILD_JOBS=2.
+The known chat-stream and M2.5 timing cases passed on this run. Restored
+the generated M1.5, M2.5 and M7.4 evidence after the workspace run.
+
+ENTROPY_UPDATE_OPENAPI=1 cargo test -p harness --test m95_openapi — 2/2;
+the subsequent workspace run checks the recorded schema without the flag.
+clients/ts: bun install && bun run generate && bun test — 3/3; removed
+node_modules after generation.
+
+cargo fmt --all -- --check and git diff --check — passed.
+web: npm test — 497 passed, 0 failed.
+web: npm run build — passed (existing Vite and Svelte warnings).
+web: SUITES=m798 GREP='m798 ' bash test/browser/scratch.sh — 4 passed
+on desktop and mobile, 0 failed, writes blocked outside test mocks.
+Screenshots: /arboretum/m98-shots/m798-messaging-{desktop,mobile}.png.
+Restored web/dist after browser verification.
+
+Untrusted chat input
+--------------------
+RED: the gateway regression quoted `@board_inspect {}` but still
+recorded a tool result and one native chat action. The same message
+included a slash command and a skill reference.
+GREEN: gateway turns now omit input to the native command, mention,
+skill and inline tool parsers. They keep the quoted text in the model
+and transcript. The M92 regression sends those markers through a real
+card turn's queue and checks they stay quoted data, with no native tool,
+profile switch or approval request.
+Focused tests after the fix: m52 6/6, m58 14/14, m92 8/8, m94 7 passed
+and 1 ignored, m95 2/2, m98 12/12.
+Final check: reran the m98, m92 and m95 binaries in a regular user
+service (22 passed, 0 failed); cargo fmt --all -- --check passed.
+
+Live Discord and Telegram
+-------------------------
+Used a separate controller on loopback :18440. Provisioned the two
+tokens through the controller secret-store command on standard input.
+The credentials did not pass through HTTP, logs or the panel.
+Discord application and bot identity, Discord Gateway and Telegram
+getMe returned successfully. Both connections reported Connected.
+Each one-time pairing produced one operator account, initially
+blocked by the allowlist. The operator confirmed both pairs before
+enabling them. The two live APIs accepted a test notification and
+two approval buttons in each private conversation, using one shared
+read-only board_inspect approval.
+Telegram resolved the approval; the controller recorded one approved,
+consumed request and one acknowledgement to Telegram. The final
+outbox recorded three refusal replies to Discord for later presses
+on the resolved approval. No later press changed the decision.
+
+Not run live: operator visual confirmation; Discord as the first
+responder to a new approval; unpaired refusal (no second account).
+The m98 mock adapter covers the unpaired refusal.
+Stopped the live service and removed the scratch controller state,
+including its secret store. Removed the lane build target. No live
+credential is in this evidence.
