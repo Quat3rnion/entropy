@@ -3,7 +3,7 @@
 
 mod heartbeat;
 
-pub(crate) use heartbeat::run;
+pub(crate) use heartbeat::{run, tool_schema as heartbeat_tool_schema};
 
 use crate::board::BoardError;
 use crate::controller::Controller;

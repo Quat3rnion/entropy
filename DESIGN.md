@@ -619,11 +619,10 @@ hidden tab, or in the browser battery (`lib.cjs` sets `fireworkSounds` to false;
 text field. Use `RulePicker.svelte`:
 `<RulePicker label="Tool pattern" bind:value={r.tool} mode="glob" />`, or
 `<RulePicker label="Tool allowlist" multiple bind:values={list} mode="exact" />`.
-- It is an editable combobox. The list holds the names that the controller
-  reports, grouped by source: `source="tools"` (`GET /api/tools`),
-  `"mcp-servers"` and `"mcp-tools"` (`GET /api/mcp`; `serverPattern` narrows
-  the tools). Each source is read once per page load; Retry reads it again
-  for every picker.
+- It is an editable combobox. It reads `GET /api/tools/catalogue` once per
+  project and profile and groups tool names by source. `"mcp-servers"` and
+  `"mcp-tools"` show the resources of the `mcp` tool. `serverPattern` limits
+  the tools to the matching servers. Retry reads the list for that scope again.
 - Typed text stays a valid value, because a pattern can name tools that are
   not listed yet. The entry "Use pattern …" (or "Use name …" for exact
   names) commits it and says what it matches now. A pattern field lists the

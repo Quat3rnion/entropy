@@ -1,6 +1,5 @@
 // M7.40: searchable rule pickers (RulePicker.svelte) for tool permissions, MCP resource fields, profile tool rules and agent tool
-// allowlists, and plain operator copy on the Providers page. Every controller answer is MOCKED with page.route (GET /api/tools,
-// GET /api/mcp, permissions, agents, profiles, providers), so the read-only pass writes nothing.
+// allowlists, and plain operator copy on the Providers page. Catalogue, permissions, agents, profiles and providers are mocked.
 // M740_BEFORE=1 runs only the Providers screenshot test and skips its assertions, to record the page before the copy change.
 const {suite, assert} = require('../lib.cjs');
 const {json} = require('./_shared.cjs');
@@ -13,15 +12,21 @@ const TOOLS = [
   {name: 'managed_shell', description: 'Run a command in the sandbox.'}, {name: 'mcp', description: 'Call a read-only MCP tool.'},
   {name: 'tests', description: 'Run the test command.'}, {name: 'web_fetch', description: 'Fetch a web page.'}
 ];
-const MCP = [
-  {id: 'e1', kind: 'mcp', name: 'docs-a', source: 'path:/x', scope: 'user', status: 'enabled', trusted: true, note: '', installed_at: 't', config: {tools: [{name: 'lookup_item'}, {name: 'status'}], access: {lookup_item: 'read_only'}}},
-  {id: 'e2', kind: 'mcp', name: 'docs-b', source: 'path:/y', scope: 'user', status: 'enabled', trusted: true, note: '', installed_at: 't', config: {tools: [{name: 'search_docs'}]}},
-  {id: 'e3', kind: 'mcp', name: 'github', source: 'path:/z', scope: 'user', status: 'installed', trusted: false, note: '', installed_at: null, config: {}}
+const EXT = [
+  {name: 'lookup_item', source: {kind:'mcp', id:'e1', label:'docs-a'}},
+  {name: 'search_docs', source: {kind:'mcp', id:'e2', label:'docs-b'}},
+  {name: 'plugin_4_demo_check', source: {kind:'plugin', id:'demo', label:'Demo', runtime:'lua'}},
+  {name: 'provider_web_search', source: {kind:'capability', id:'p1', label:'Search provider'}},
 ];
-function catalog(t, {tools = TOOLS, toolsStatus = 200, mcp = MCP, mcpStatus = 200} = {}) {
-  const st = {toolGets: 0, mcpGets: 0, toolsStatus};
-  t.page.route(/\/api\/tools$/, r => { st.toolGets++; return st.toolsStatus === 200 ? json(r, tools) : json(r, {error: st.toolsStatus === 404 ? 'not found' : 'tool registry is locked'}, st.toolsStatus); });
-  t.page.route(/\/api\/mcp$/, r => { st.mcpGets++; return mcpStatus === 200 ? json(r, mcp) : json(r, {error: 'not found'}, mcpStatus); });
+function catalog(t, {toolsStatus = 200} = {}) {
+  const st = {toolGets: 0, toolsStatus, scopes: []};
+  t.page.route(/\/api\/tools\/catalogue(?:\?|$)/, r => {
+    const params = Object.fromEntries(new URL(r.request().url()).searchParams);
+    st.scopes.push(params);
+    st.toolGets++;
+    const tools = params.profile === 'prof-build' ? TOOLS.filter(x => ['read', 'grep'].includes(x.name)) : TOOLS;
+    return st.toolsStatus === 200 ? json(r, [...tools.map(x => ({...x, source:{kind:'builtin'}})), ...(!params.profile ? EXT : [])]) : json(r, {error: st.toolsStatus === 404 ? 'not found' : 'tool registry is locked'}, st.toolsStatus);
+  });
   return st;
 }
 const panel = H.panel;
@@ -39,12 +44,14 @@ module.exports = suite('m740', [
     assert.deepEqual(await panel(t).getByRole('combobox', {name: /Tool pattern/}).evaluateAll(es => es.map(e => e.value)), ['read', 'mcp__github__*']);
     const m0 = panel(t).locator('#rm-0'), m1 = panel(t).locator('#rm-1');
     await t.page.waitForFunction(() => /known tool/.test(document.querySelector('#rm-0')?.textContent ?? ''));
-    assert.equal((await m0.innerText()).trim(), 'A known tool.'); assert.equal((await m1.innerText()).trim(), 'Matches nothing yet among the 8 known tools.');
+    assert.equal((await m0.innerText()).trim(), 'A known tool.'); assert.equal((await m1.innerText()).trim(), 'Matches nothing yet among the 10 known tools.');
+    assert.deepEqual(cat.scopes, [{project:t.data.projectId}]);
     assert.equal(await rowPicker(t, 1).getAttribute('aria-describedby'), await m1.getAttribute('id'), 'the matches line is not the description of the field');
     assert.equal(cat.toolGets, 1, 'each picker read the catalogue again');
     // Add a rule and type a pattern: the list shows "Use pattern" first and only the tools it matches, grouped by source.
     await panel(t).getByRole('button', {name: 'Add rule'}).click(); const p2 = rowPicker(t, 2); await p2.scrollIntoViewIfNeeded(); await p2.click(); await list(t).waitFor();
     assert.ok((await list(t).locator('.rp-group').allInnerTexts()).some(g => /Built-in tools/i.test(g)), 'no source group');
+    assert.deepEqual(await list(t).locator('.rp-group').evaluateAll(es => es.map(e => e.textContent.trim())), ['Built-in tools', 'Plugin: Demo', 'Provider capabilities']);
     assert.equal(await p2.getAttribute('aria-expanded'), 'true');
     await p2.pressSequentially('re*'); await t.page.waitForTimeout(100);
     const opts = await optionTexts(t); assert.deepEqual(opts, ['Use pattern "re*"', 'read', 'render', 'repo_map']);
@@ -62,7 +69,7 @@ module.exports = suite('m740', [
     assert.deepEqual(st.calls.at(-1).body, {default: 'deny', order: 'last_match', rules: [...rules, {tool: 'tests', permission: 'allow'}]});
     await H.noOverflow(t);
   }},
-  {name: 'm740 permissions: MCP server and MCP tool name fields list servers and tools from GET /api/mcp; tool names follow the server pattern; the probe takes a known tool', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+  {name: 'm740 permissions: MCP server and tool name fields share the catalogue; names follow the server pattern', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     if (BEFORE) return;
     catalog(t); H.fakePerm(t, {sets: {reviewer: {default: 'deny', order: 'last_match', rules: [{tool: 'mcp', server: 'docs-?', permission: 'allow'}]}}});
     await H.cc(t, 'Tool permissions'); await H.pick(t, 'Agent', /reviewer/); const row = panel(t).locator('.rule').first(); await row.waitFor();
@@ -70,7 +77,7 @@ module.exports = suite('m740', [
     const server = row.getByRole('combobox', {name: 'MCP server'}); assert.equal(await server.inputValue(), 'docs-?');
     assert.match(await row.locator('[data-rule-picker=mcp-servers] [data-matches]').innerText(), /Matches 2 known MCP servers: docs-a, docs-b\./);
     const name = row.getByRole('combobox', {name: 'MCP tool name'}); await name.scrollIntoViewIfNeeded(); await name.click(); await list(t).waitFor();
-    assert.deepEqual(await optionTexts(t), ['lookup_item', 'status', 'search_docs']);
+    assert.deepEqual(await optionTexts(t), ['lookup_item', 'search_docs']);
     const groups = await list(t).locator('.rp-group').evaluateAll(es => es.map(e => e.textContent.trim())); assert.deepEqual(groups, ['MCP server docs-a', 'MCP server docs-b']);
     await t.page.keyboard.press('Escape'); await server.fill('docs-b'); await name.click(); await list(t).waitFor(); assert.deepEqual(await optionTexts(t), ['search_docs']); await t.page.keyboard.press('Enter'); assert.equal(await name.inputValue(), 'search_docs');
     const probe = panel(t).getByRole('combobox', {name: 'Tool name', exact: true}); await probe.scrollIntoViewIfNeeded(); await probe.pressSequentially('mc'); await list(t).waitFor(); assert.equal((await optionTexts(t))[0], 'mcp'); await t.page.keyboard.press('Enter');
@@ -115,7 +122,7 @@ module.exports = suite('m740', [
   }},
   {name: 'm740 profiles: tool rules are rows with the same picker; other matchers are kept; JSON and rows switch without loss; Save sends the rules unchanged plus the new one', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     if (BEFORE) return;
-    catalog(t); const project = t.data.projectId, path = `/api/projects/${project}/profiles`, calls = [];
+    const cat = catalog(t); const project = t.data.projectId, path = `/api/projects/${project}/profiles`, calls = [];
     const rules = [{tool: 'read', path: 'src/**', permission: 'allow'}, {pattern: 'grep*', permission: 'ask'}];
     const base = {archived: false, description: '', avatar: '', agent: null, skill_ids: [], secret_refs: [], schedules: []};
     const rows = [{...base, id: 'general', name: 'general', permissions: {default: 'deny', rules: [], order: 'last_match'}}, {...base, id: 'prof-build', name: 'Build', permissions: {default: 'deny', rules, order: 'last_match'}}];
@@ -126,20 +133,21 @@ module.exports = suite('m740', [
     await t.page.locator('[data-profile=prof-build]').getByRole('button', {name: 'Edit'}).click(); const ed = t.page.locator('[data-profile-rules]'); await ed.waitFor();
     assert.deepEqual(await ed.locator('[role=combobox]').evaluateAll(es => es.map(e => e.value)), ['read', 'grep*']);
     await t.page.waitForFunction(() => /known tool/.test(document.querySelector('[data-profile-rule="0"] [data-matches]')?.textContent ?? ''));
+    assert.deepEqual(cat.scopes, [{project, profile:'prof-build'}]);
     assert.match(await ed.locator('[data-profile-rule="0"] [data-matches]').innerText(), /A known tool\. Also matches on: path src\/\*\*\./);
     assert.match(await ed.locator('[data-profile-rule="1"] [data-matches]').innerText(), /Matches 1 known tool: grep\./);
     await t.page.getByRole('button', {name: 'Save profile'}).click(); await t.page.waitForFunction(() => !document.querySelector('[data-profile-rules]'));
     assert.deepEqual(calls.at(-1).permissions.rules, rules, 'an untouched profile did not round-trip');
     await t.page.locator('[data-profile=prof-build]').getByRole('button', {name: 'Edit'}).click(); await ed.waitFor();
-    await ed.getByRole('button', {name: 'Add rule'}).click(); const p = ed.locator('[data-profile-rule="2"]').getByRole('combobox', {name: /Tool pattern/}); await p.scrollIntoViewIfNeeded(); await p.click(); await p.pressSequentially('web*'); await list(t).waitFor();
-    assert.deepEqual(await optionTexts(t), ['Use pattern "web*"', 'web_fetch']); await t.page.keyboard.press('Enter');
+    await ed.getByRole('button', {name: 'Add rule'}).click(); const p = ed.locator('[data-profile-rule="2"]').getByRole('combobox', {name: /Tool pattern/}); await p.scrollIntoViewIfNeeded(); await p.click(); await p.pressSequentially('gr*'); await list(t).waitFor();
+    assert.deepEqual(await optionTexts(t), ['Use pattern "gr*"', 'grep']); await t.page.keyboard.press('Enter');
     await ed.locator('[data-profile-rule="2"]').getByLabel('Permission').selectOption('deny');
-    await ed.getByRole('button', {name: 'JSON'}).click(); const text = JSON.parse(await ed.getByLabel('Tool rules (JSON array)').inputValue()); assert.deepEqual(text, [...rules, {tool: 'web*', permission: 'deny'}]);
+    await ed.getByRole('button', {name: 'JSON'}).click(); const text = JSON.parse(await ed.getByLabel('Tool rules (JSON array)').inputValue()); assert.deepEqual(text, [...rules, {tool: 'gr*', permission: 'deny'}]);
     await ed.getByLabel('Tool rules (JSON array)').fill('[oops'); await ed.getByRole('button', {name: 'Rows'}).click(); assert.match(await ed.innerText(), /Enter valid JSON for the tool rules\. The rows were not changed\./);
     await ed.getByLabel('Tool rules (JSON array)').fill(JSON.stringify(text)); await ed.getByRole('button', {name: 'Rows'}).click(); await ed.locator('[data-profile-rule="2"]').waitFor();
     await t.shot(`m740-profile-rules-${t.vpName}.png`);
     await t.page.getByRole('button', {name: 'Save profile'}).click(); await t.page.waitForFunction(() => !document.querySelector('[data-profile-rules]'));
-    assert.deepEqual(calls.at(-1).permissions.rules, [...rules, {tool: 'web*', permission: 'deny'}]);
+    assert.deepEqual(calls.at(-1).permissions.rules, [...rules, {tool: 'gr*', permission: 'deny'}]);
     await H.noOverflow(t);
   }},
   {name: 'm740 providers: visible notes are plain words for an operator (no HTTP codes, API paths or cipher names); warnings stay; status codes and errors are in Details', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {

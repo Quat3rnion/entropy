@@ -1,16 +1,14 @@
 <script module>
-  // One read per source and page load, shared by every picker on the page. Retry clears the cached answer.
+  // One read per scope and page load, shared by the tool and MCP fields.
   import {api} from '../lib/api.js';
   const cache = new Map();
-  const PATHS = {tools: '/tools', 'mcp-servers': '/mcp', 'mcp-tools': '/mcp'};
-  function read(source) {
-    const path = PATHS[source];
+  function read(path) {
     if (!cache.has(path)) cache.set(path, api(path).catch(e => { cache.delete(path); throw e; }));
     return cache.get(path);
   }
-  // Retry in one picker reads the list again for every picker of that source.
+  // Retry in one picker reads the list again for every picker in that scope.
   const listeners = new Set();
-  function reread(source) { cache.delete(PATHS[source]); listeners.forEach(fn => fn(PATHS[source])); }
+  function reread(path) { cache.delete(path); listeners.forEach(fn => fn(path)); }
 </script>
 
 <script>
@@ -19,30 +17,50 @@
   // "Use pattern ...", keeps it and says what it matches now. The matching mirrors the controller (lib/toolcatalog.js).
   // With `multiple`, Enter adds the active entry as a chip (an allowlist); typed text without Enter is reported through `pending` and the page saves it too.
   import {untrack} from 'svelte';
-  import {builtinOptions, mcpServerOptions, mcpToolOptions, matchSummary, pickerMatches, customEntry, splitNames} from '../lib/toolcatalog.js';
+  import {catalogueOptions, matchSummary, pickerMatches, customEntry, splitNames} from '../lib/toolcatalog.js';
+  import {ui} from '../lib/store.svelte.js';
 
   function portal(node) {
     (node.closest('dialog[data-variant="best-of"]') ?? document.body).appendChild(node);
     return {destroy() { node.remove(); }};
   }
   let {
-    label, note = '', value = $bindable(), values = $bindable([]), multiple = false, source = 'tools', mode = 'glob', serverPattern = '',
+    label, note = '', value = $bindable(), values = $bindable([]), multiple = false, source = 'tools', mode = 'glob', serverPattern = '', project = '', profile = '',
     placeholder = '', readonly = false, disabled = false, invalid = false, summaryId = '', summary = $bindable(), pending = $bindable([]), quiet = false, class: cls = '', onchange
   } = $props();
   const uid = 'rp-' + Math.random().toString(36).slice(2, 8);
   const NOUN = {tools: 'known tools', 'mcp-servers': 'known MCP servers', 'mcp-tools': 'known MCP tools'};
   const noun = $derived(NOUN[source] ?? 'known tools');
+  const path = $derived.by(() => {
+    const scope = project || ui.project;
+    const params = new URLSearchParams();
+    if (scope) params.set('project', scope);
+    if (scope && profile) params.set('profile', profile);
+    return '/tools/catalogue' + (params.size ? `?${params}` : '');
+  });
   let data = $state(null), loadErr = $state(null), open = $state(false), q = $state(''), active = $state(0), root = $state(), listEl = $state(), pos = $state(''), input = $state();
 
-  async function load() {
+  async function load(request, current) {
     loadErr = null;
-    try { data = await read(source); } catch (e) { loadErr = e; data = null; }
+    data = null;
+    try { const rows = await read(request); if (current()) data = rows; }
+    catch (e) { if (current()) loadErr = e; }
   }
-  $effect(() => { source; load(); });
-  $effect(() => { const fn = path => { if (path === PATHS[source]) load(); }; listeners.add(fn); return () => listeners.delete(fn); });
-  const retry = () => reread(source);
+  $effect(() => {
+    const request = path;
+    let generation = 0;
+    const fn = key => {
+      if (key !== request) return;
+      const readId = ++generation;
+      load(request, () => readId === generation);
+    };
+    fn(request);
+    listeners.add(fn);
+    return () => { generation++; listeners.delete(fn); };
+  });
+  const retry = () => reread(path);
 
-  const options = $derived(source === 'tools' ? builtinOptions(data) : source === 'mcp-servers' ? mcpServerOptions(data) : mcpToolOptions(data, serverPattern));
+  const options = $derived(catalogueOptions(data, source, serverPattern, mode));
   const names = $derived(options.map(o => o.value));
   const text = $derived(multiple ? q : (value ?? ''));
   const custom = $derived(customEntry(text, names, mode, noun));

@@ -11,6 +11,8 @@
 
 use crate::provider_config::{ProviderConfig, ProviderProtocol, ProviderStore};
 use crate::provider_oauth::inference as oauth;
+use crate::spending::RunSpend;
+use crate::tools::ToolError;
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -34,6 +36,20 @@ pub enum Capability {
 }
 
 impl Capability {
+    pub(crate) const ALL: [Self; 3] = [Self::Search, Self::ImageGenerate, Self::ImageEdit];
+
+    pub(crate) fn supported_by(self, protocol: ProviderProtocol) -> bool {
+        match self {
+            Self::Search => protocol == ProviderProtocol::Gemini,
+            Self::ImageGenerate | Self::ImageEdit => {
+                matches!(
+                    protocol,
+                    ProviderProtocol::Gemini | ProviderProtocol::OpenAI
+                )
+            }
+        }
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             Self::Search => "web_search",
@@ -416,7 +432,21 @@ pub fn provider_search(
     preferred: Option<&str>,
     query: &str,
 ) -> Result<Value, String> {
-    provider_search_in(store, preferred, query, None)
+    provider_search_in(store, preferred, query, None, None).map_err(|err| err.to_string())
+}
+
+pub(crate) type Meter<'a> = Option<(&'a RunSpend<'a>, &'a str)>;
+
+fn dispatch(
+    meter: Meter<'_>,
+    provider: &ProviderConfig,
+    capability: Capability,
+    run: impl FnOnce() -> Result<Value, String>,
+) -> Result<Value, ToolError> {
+    match meter {
+        Some((spend, call_id)) => spend.capability(provider, capability, call_id, run),
+        None => run().map_err(ToolError::Workspace),
+    }
 }
 
 pub(crate) fn provider_search_in(
@@ -424,18 +454,22 @@ pub(crate) fn provider_search_in(
     preferred: Option<&str>,
     query: &str,
     destinations: Option<&crate::browser_proxy::Destinations>,
-) -> Result<Value, String> {
+    meter: Meter<'_>,
+) -> Result<Value, ToolError> {
     if query.trim().is_empty() {
-        return Err("query is required".to_string());
+        return Err(ToolError::BadArguments("query is required".into()));
     }
-    let provider = pick_provider(store, Capability::Search, preferred)?;
-    let secret = resolve_secret(store, &provider)?;
+    let provider =
+        pick_provider(store, Capability::Search, preferred).map_err(ToolError::Workspace)?;
+    let secret = resolve_secret(store, &provider).map_err(ToolError::Workspace)?;
     match provider.protocol {
-        ProviderProtocol::Gemini => gemini_search(&provider, &secret, query, destinations),
-        _ => Err(format!(
+        ProviderProtocol::Gemini => dispatch(meter, &provider, Capability::Search, || {
+            gemini_search(&provider, &secret, query, destinations)
+        }),
+        _ => Err(ToolError::Workspace(format!(
             "{} does not support native web search; use the web-search plugin (SearXNG, Brave, Tavily) instead",
             provider.name
-        )),
+        ))),
     }
 }
 
@@ -445,18 +479,32 @@ pub fn provider_image_generate(
     preferred: Option<&str>,
     prompt: &str,
 ) -> Result<Value, String> {
+    provider_image_generate_in(store, preferred, prompt, None).map_err(|err| err.to_string())
+}
+
+pub(crate) fn provider_image_generate_in(
+    store: &ProviderStore,
+    preferred: Option<&str>,
+    prompt: &str,
+    meter: Meter<'_>,
+) -> Result<Value, ToolError> {
     if prompt.trim().is_empty() {
-        return Err("prompt is required".to_string());
+        return Err(ToolError::BadArguments("prompt is required".into()));
     }
-    let provider = pick_provider(store, Capability::ImageGenerate, preferred)?;
-    let secret = resolve_secret(store, &provider)?;
+    let provider =
+        pick_provider(store, Capability::ImageGenerate, preferred).map_err(ToolError::Workspace)?;
+    let secret = resolve_secret(store, &provider).map_err(ToolError::Workspace)?;
     match provider.protocol {
-        ProviderProtocol::Gemini => gemini_image(&provider, &secret, prompt, None),
-        ProviderProtocol::OpenAI => openai_image_generate(&provider, &secret, prompt),
-        _ => Err(format!(
+        ProviderProtocol::Gemini => dispatch(meter, &provider, Capability::ImageGenerate, || {
+            gemini_image(&provider, &secret, prompt, None)
+        }),
+        ProviderProtocol::OpenAI => dispatch(meter, &provider, Capability::ImageGenerate, || {
+            openai_image_generate(&provider, &secret, prompt)
+        }),
+        _ => Err(ToolError::Workspace(format!(
             "{} does not support image generation",
             provider.name
-        )),
+        ))),
     }
 }
 
@@ -468,22 +516,40 @@ pub fn provider_image_edit(
     image_mime: &str,
     image_base64: &str,
 ) -> Result<Value, String> {
+    provider_image_edit_in(store, preferred, prompt, image_mime, image_base64, None)
+        .map_err(|err| err.to_string())
+}
+
+pub(crate) fn provider_image_edit_in(
+    store: &ProviderStore,
+    preferred: Option<&str>,
+    prompt: &str,
+    image_mime: &str,
+    image_base64: &str,
+    meter: Meter<'_>,
+) -> Result<Value, ToolError> {
     if prompt.trim().is_empty() {
-        return Err("prompt is required".to_string());
+        return Err(ToolError::BadArguments("prompt is required".into()));
     }
     if !matches!(image_mime, "image/png" | "image/jpeg" | "image/webp") {
-        return Err(format!("unsupported image type {image_mime}"));
+        return Err(ToolError::BadArguments(format!(
+            "unsupported image type {image_mime}"
+        )));
     }
-    let provider = pick_provider(store, Capability::ImageEdit, preferred)?;
-    let secret = resolve_secret(store, &provider)?;
+    let provider =
+        pick_provider(store, Capability::ImageEdit, preferred).map_err(ToolError::Workspace)?;
+    let secret = resolve_secret(store, &provider).map_err(ToolError::Workspace)?;
     match provider.protocol {
-        ProviderProtocol::Gemini => {
+        ProviderProtocol::Gemini => dispatch(meter, &provider, Capability::ImageEdit, || {
             gemini_image(&provider, &secret, prompt, Some((image_mime, image_base64)))
-        }
-        ProviderProtocol::OpenAI => {
+        }),
+        ProviderProtocol::OpenAI => dispatch(meter, &provider, Capability::ImageEdit, || {
             openai_image_edit(&provider, &secret, prompt, image_mime, image_base64)
-        }
-        _ => Err(format!("{} does not support image editing", provider.name)),
+        }),
+        _ => Err(ToolError::Workspace(format!(
+            "{} does not support image editing",
+            provider.name
+        ))),
     }
 }
 

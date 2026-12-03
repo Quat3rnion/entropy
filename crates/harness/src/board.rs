@@ -2118,6 +2118,15 @@ impl Board {
         attempt_id: &str,
         reason: Option<(BlockKind, &str)>,
     ) -> Result<bool, BoardError> {
+        self.release_attempt_with_checkout(attempt_id, reason, None)
+    }
+
+    fn release_attempt_with_checkout(
+        &self,
+        attempt_id: &str,
+        reason: Option<(BlockKind, &str)>,
+        checkout: Option<&crate::delegation::PausedCheckout>,
+    ) -> Result<bool, BoardError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(board_io)?;
         let payload: Option<String> = tx
@@ -2151,6 +2160,9 @@ impl Board {
                 from: card.status,
                 to: CardStatus::Ready,
             });
+        }
+        if let Some(checkout) = checkout {
+            delegation::save_paused_checkout(&tx, &card.id, checkout)?;
         }
         Self::event(&tx, &card.id, "attempt.released", attempt_id)?;
         if let Some((kind, reason)) = reason {

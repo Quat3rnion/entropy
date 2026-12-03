@@ -32,6 +32,12 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn restore_attribution(&self, deltas: &[Delta]) -> Result<(), ClaimError> {
+        let restored = AttributionLog::from_retained_checkout(&self.root, deltas)?;
+        *self.log.lock().map_err(|e| ClaimError::Io(e.to_string()))? = restored;
+        Ok(())
+    }
+
     /// Mark a file as a protected human edit. Reconstruction preserves these
     /// files but ignores other unattributed dirty changes.
     pub fn protect(&self, path: &str) {

@@ -1,0 +1,87 @@
+M104 - Provider capability spend, delegated checkout, tool catalogue, and TUI
+
+Implementation
+- Native provider search (including web_lookup), image generation, and image
+  editing share the card and project spending checks. Each call reserves a
+  stable usage key before dispatch. A waiting or failed call stays unpriced.
+  The controller does not dispatch a call again if its key already exists.
+- A completed capability call has one unit: a search or an image. The
+  capability price keys are capability:web_search, capability:image_generate,
+  and capability:image_edit. The price catalogue can supply cost.per_call.
+  An admin can set per_call in Prices or explicitly mark the capability free.
+  A token rate does not make a capability free. Stats and spending views use
+  the same tariff. Stats lists provider capability calls separately from
+  models, but includes them in total and provider spend. Catalogue capability
+  prices do not increase the known model count. Search through a separately
+  configured plugin is not a native provider capability.
+- The board saves the assigned child's worktree reference and attribution
+  with the spending block. The next attempt checks the saved file revisions
+  and resumes in the same worktree, even after a controller restart. The
+  worktree closes after handoff. It stays separate from the parent checkout.
+  Best-of-N siblings still discard unsealed edits on release.
+  The two-step warning remains. Follow-up: t_42a69ebc.
+- GET /api/tools/catalogue lists built-in, MCP, plugin, and provider
+  capability sources. It uses the selected project and profile. MCP names
+  remain resources of mcp, not dispatch names. RulePicker uses this endpoint.
+- The Rust client reads card or session spend. Both TUI skins show the known
+  amount and the number of unpriced calls, even in the narrow status line.
+  A missing spend endpoint does not add a status segment.
+
+RED
+- M84: the native search sent an HTTP request with no usage intent. The card
+  had zero unpriced calls instead of one. The child checkout test also failed
+  because M84 reported edit loss after reopening the controller.
+- M104 catalogue: plugin installation and approval worked; the catalogue
+  request returned HTTP 404 instead of a scoped tool list.
+- CLI: the saved session opened but the expected spend segment was absent.
+- Web: the scoped catalogue helper was absent. The price lookup also used
+  token units for a per-call override.
+
+Verification
+- Rust tests ran through build-gate.sh quiet in a regular user service.
+  Environment: TMPDIR=/arboretum, CARGO_TARGET_DIR=/arboretum/entropy-wt-usage-target,
+  CARGO_BUILD_JOBS=2, CARGO_PROFILE_TEST_DEBUG=0, CARGO_PROFILE_DEV_DEBUG=0,
+  LimitNOFILE=65536, and both NO_PROXY and no_proxy set to 127.0.0.1,localhost.
+- cargo test -p harness --test m40_provider_caps --test m60_stats
+  --test m82_delegate --test m84_spend_limits --test m87_best_of_n
+  --test m95_openapi --test m104_tool_catalogue --no-fail-fast
+- Focused Rust: m40 (4), m60 (6), m82 (6), m84 (11), m87 (4, 1 ignored),
+  m95 (2), and m104 (1) passed. cargo test -p entropy-cli: 14 passed,
+  4 ignored. These tests use loopback providers and the controller API.
+- OpenAPI: ENTROPY_UPDATE_OPENAPI=1 cargo test -p harness --test m95_openapi.
+  TypeScript client: bun install && bun run generate, then bun test (3 passed).
+- cargo fmt --all -- --check and git diff --check passed.
+- cargo test --workspace --no-fail-fast: 656 passed, 2 failed, 13 ignored
+  in the initial workspace run. m51 first delta was buffered (1.596 s),
+  a known timing failure tracked in the reliability lane. m60 found
+  capability tariffs counted as models. This was corrected by separating
+  capability prices and usage from the model count and model rows.
+  Restored generated M1.5, M2.5, and M7.4 gate evidence.
+- Final cargo test -p harness --test m84_spend_limits --no-fail-fast:
+  11 passed, including separation of model and capability usage and repeat
+  provider calls that reuse a tool call ID.
+- Final cargo test -p harness --test m60_stats --test m95_openapi
+  --no-fail-fast: 8 passed, including the corrected model count. Only the
+  known m51 failure remains from the workspace run; m51 was not rerun.
+- npm test: 512 passed. npm run build: passed, with existing warnings.
+- Mocked browser command (web/): TMPDIR=/arboretum SKIP_BUILD=1
+  SUITES=m733,m740,m784,m787,m796 CONTROLLER_PORT=18404 WEB_PORT=18405
+  SCRATCH_DIR=/arboretum/entropy-m104-browser SHOT_DIR=/arboretum/entropy-m104-shots
+  REPORT=/arboretum/entropy-m104-browser.json
+  ENTROPY_BIN=/home/quaternion/Projects/Entropy/target/release/entropy-server
+  bash test/browser/scratch.sh
+  45 passed, 0 failed: m733 (17), m740 (13), m784 (8), m787 (4), and m796 (3).
+  No browser fixture write reached the controller.
+  Report: /arboretum/entropy-m104-browser.json.
+  Screenshots: /arboretum/entropy-m104-shots/.
+
+Boundary
+- A provider request in flight is not a hard cap on the provider's charge.
+  When a response is lost, its usage stays unpriced.
+- The child's retained worktree is local to the controller. If it is
+  missing or its attributed files changed outside the run, resume blocks
+  rather than silently starting with a clean checkout.
+- The older M84 browser fixture still checks the confirmation shown when
+  an earlier controller reports lost child edits.
+- Removed the build target and restored generated web dist. The worktree
+  changes are unstaged.

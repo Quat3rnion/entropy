@@ -319,6 +319,7 @@ fn document(routes: &Routes) -> Value {
             .collect();
         for name in match (verb.as_str(), path.as_str()) {
             ("get", "/api/sessions" | "/api/tools") => &["project"][..],
+            ("get", "/api/tools/catalogue") => &["project", "profile"][..],
             ("get", "/api/interactions") => &["project", "card", "session", "state"][..],
             ("get", "/api/board") => &["project"][..],
             ("get", "/api/providers/oauth/callback") => &["state", "code", "error"][..],
@@ -329,10 +330,15 @@ fn document(routes: &Routes) -> Value {
         let (status, output, input) = match (verb.as_str(), path.as_str()) {
             ("get", "/api/health") => ("200", "Health", ""),
             ("get", "/api/projects") => ("200", "Project[]", ""),
+            ("get", "/api/tools/catalogue") => ("200", "CatalogueTool[]", ""),
             ("post", "/api/projects") => ("201", "Project", "NewProject"),
             ("get", "/api/projects/{project}/cards") => ("200", "Card[]", ""),
             ("post", "/api/projects/{project}/cards") => ("201", "Card", "NewCard"),
             ("get", "/api/cards/{card}") => ("200", "Card", ""),
+            ("get", "/api/cards/{id}/spending" | "/api/sessions/{id}/spending") => {
+                ("200", "SpendingView", "")
+            }
+            ("put", "/api/pricing/overrides") => ("200", "PriceOverride", "PriceOverride"),
             ("get", "/api/sessions") => ("200", "Session[]", ""),
             ("get", "/api/sessions/{session}") => ("200", "Session", ""),
             ("post", "/api/sessions") => ("201", "Session", "NewSession"),
@@ -462,6 +468,9 @@ fn document(routes: &Routes) -> Value {
         }
         if path == "/api/providers/oauth/callback" {
             operation["description"] = json!("Consumes an unexpired, single-use state from an authenticated operator's sign-in attempt. A cross-site redirect does not need a session cookie.");
+        }
+        if path == "/api/tools/catalogue" {
+            operation["description"] = json!("Lists tool schemas and their sources. Select a project to include its plugins and MCP servers; select a profile within that project to apply profile restrictions. MCP names are resources of the mcp tool. The inventory does not authorize tool calls.");
         }
         if path.contains("/user-model") || path.contains("/skills-hub") {
             operation["description"] = json!("Requires the operator role when sign-in is enabled.");

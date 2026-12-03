@@ -75,7 +75,7 @@
   {:else if row}
     {#if project}
       <dl class="kv">
-        <dt>Recorded spend</dt><dd>{spendLabel(row.spend) || 'No recorded calls'}</dd>
+        <dt>Recorded spend: model calls, provider image and search</dt><dd>{spendLabel(row.spend) || 'No recorded calls'}</dd>
         <dt>Today (UTC)</dt><dd>{spendLabel(row.daily_spend) || 'No recorded calls'}</dd>
       </dl>
     {/if}
@@ -109,7 +109,7 @@
       {#if writeError}<p class="note bad slim" role="alert" data-row-error>{writeError}</p>{/if}
       <div class="cluster"><button class="btn primary" disabled={ui.busy || reviewing || !!role || !!problem || !dirty}>Save {project ? 'project limits' : 'card limit'}</button>
         <RoleNeed need={role} what="spending limits" />
-        <InfoNote topic="spending limits">Leave an amount blank for no limit. The controller warns at 80%. It checks recorded spend before each model call. Daily limits reset at midnight UTC.</InfoNote>
+        <InfoNote topic="spending limits">Limits cover model calls, provider image and search. The controller checks recorded spend before each of these calls. It warns at 80%. Leave an amount blank for no limit. Daily limits reset at midnight UTC.</InfoNote>
       </div>
     </form>
   {/if}

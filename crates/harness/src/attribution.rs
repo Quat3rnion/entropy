@@ -61,6 +61,29 @@ impl AttributionLog {
         Self::default()
     }
 
+    pub(crate) fn from_retained_checkout(
+        root: &Path,
+        deltas: &[Delta],
+    ) -> Result<Self, ClaimError> {
+        let final_versions: std::collections::BTreeMap<_, _> = deltas
+            .iter()
+            .map(|delta| (&delta.path, &delta.result_revision))
+            .collect();
+        for (path, expected) in final_versions {
+            let actual = file_revision(root, path)?;
+            if actual != *expected {
+                return Err(ClaimError::StaleBase {
+                    path: path.clone(),
+                    expected: expected.clone(),
+                    actual,
+                });
+            }
+        }
+        Ok(Self {
+            deltas: deltas.to_vec(),
+        })
+    }
+
     /// Record an edit. The file must still match the base version captured
     /// when the claim was made; otherwise the caller is working from a stale
     /// base and the edit is refused.

@@ -1,7 +1,4 @@
-// Tool catalogue for the rule and allowlist pickers (M7.40), and a mirror of the controller's matchers.
-// Sources, all read from the controller: GET /api/tools (built-in tools) and GET /api/mcp (MCP server records with the tools found by Connect).
-// The controller has no list of other tool names, so the pickers list only these and accept any typed pattern.
-import {mcpView, toolAccess} from './catalog.js';
+// Tool catalogue for the rule and allowlist pickers, and a mirror of the controller's matchers.
 
 // Exact port of `wildcard` in crates/harness/src/tool_permissions.rs: the pattern must match the whole value; `*` is zero or more
 // characters and crosses path separators; `?` is exactly one character. Characters are Unicode scalar values, as in Rust.
@@ -42,46 +39,35 @@ export const matchingNames = (pattern, names, mode = 'glob') => {
 
 const firstSentence = text => { const s = String(text ?? '').replace(/\s+/g, ' ').trim(); const m = /^(.+?[.!?])(\s|$)/.exec(s); const one = m ? m[1] : s; return one.length > 90 ? one.slice(0, 89) + '…' : one; };
 
-// GET /api/tools answers the built-in tool schemas: [{name, description, input_schema}]. A plain list of names is accepted too.
-export function builtinOptions(list) {
-  if (!Array.isArray(list)) return [];
-  const seen = new Set(), out = [];
-  for (const x of list) {
-    const name = typeof x === 'string' ? x : typeof x?.name === 'string' ? x.name : '';
-    if (!name || seen.has(name)) continue; seen.add(name);
-    out.push({value: name, label: name, sub: firstSentence(x?.description), group: 'Built-in tools', keywords: String(x?.description ?? '')});
-  }
-  return out.sort((a, b) => a.value.localeCompare(b.value));
-}
-
-// MCP servers as the `server` resource of the mcp tool: the record name is what an agent passes as `server`.
-export function mcpServerOptions(records) {
-  if (!Array.isArray(records)) return [];
-  const seen = new Set(), out = [];
-  for (const r of records) {
-    if (!r || typeof r.name !== 'string' || !r.name || seen.has(r.name)) continue; seen.add(r.name);
-    const v = mcpView(r), callable = v.tools.filter(t => toolAccess(v, t.name) === 'read_only').length;
-    const state = [r.status || 'status unknown', r.trusted ? 'trusted' : 'not trusted', v.tools.length ? `${callable} of ${v.tools.length} tools read-only` : 'tools not known yet'];
-    out.push({value: r.name, label: r.name, sub: state.join(' | '), group: 'MCP servers'});
-  }
-  return out.sort((a, b) => a.value.localeCompare(b.value));
-}
-
-// MCP tool names (the `name` resource), grouped by server. With a server pattern, only servers that it matches are listed.
-export function mcpToolOptions(records, serverPattern = '', mode = 'glob') {
+// Use dispatch names for tool patterns. MCP names are resources of the `mcp`
+// dispatch, so offer them only in the corresponding resource fields.
+export function catalogueOptions(records, field, serverPattern = '', mode = 'glob') {
   if (!Array.isArray(records)) return [];
   const m = matcher(mode), byName = new Map();
-  const servers = records.filter(r => r && typeof r.name === 'string' && r.name && (!serverPattern || m(serverPattern, r.name))).sort((a, b) => a.name.localeCompare(b.name));
-  for (const r of servers) {
-    const v = mcpView(r);
-    for (const t of v.tools) {
-      const access = toolAccess(v, t.name) === 'read_only' ? 'read-only' : 'blocked';
-      const hit = byName.get(t.name);
-      if (hit) { hit.servers.push(`${r.name} (${access})`); continue; }
-      byName.set(t.name, {value: t.name, label: t.name, group: `MCP server ${r.name}`, servers: [`${r.name} (${access})`], keywords: `${r.name} ${t.description}`});
+  for (const row of records) {
+    const name = row?.name, {kind, label} = row?.source ?? {};
+    if (typeof name !== 'string' || !name || (field === 'tools') === (kind === 'mcp')) continue;
+    if (kind === 'mcp' && (!label || (serverPattern && !m(serverPattern, label)))) continue;
+    const group = kind === 'builtin' ? 'Built-in tools'
+      : kind === 'plugin' ? `Plugin: ${label}`
+      : kind === 'capability' ? 'Provider capabilities'
+      : kind === 'mcp' ? field === 'mcp-servers' ? 'MCP servers' : `MCP server ${label}` : '';
+    if (!group) continue;
+    const value = field === 'mcp-servers' ? label : name;
+    const hit = byName.get(value);
+    if (hit) {
+      if (label) hit.labels.add(label);
+      if (field === 'mcp-servers') hit.tools.add(name);
+      continue;
     }
+    byName.set(value, {value, label: value, group, description: row.description, labels: new Set(label ? [label] : []), tools: new Set([name])});
   }
-  return [...byName.values()].map(({servers, ...o}) => ({...o, sub: servers.join(', ')}));
+  return [...byName.values()].map(({labels, description, tools, ...o}) => ({
+    ...o,
+    sub: field === 'mcp-servers' ? `${tools.size} read-only ${tools.size === 1 ? 'tool' : 'tools'}`
+      : [...(o.group === 'Built-in tools' ? [] : labels), firstSentence(description)].filter(Boolean).join(' · '),
+    keywords: String(description ?? ''),
+  })).sort((a, b) => a.group.localeCompare(b.group) || a.value.localeCompare(b.value));
 }
 
 // One line that says what a typed value matches among the known names. `noun` is plural ("known tools").

@@ -99,6 +99,24 @@ const waitQuery = async (t, st, fn, what) => { for (let i = 0; i < 40; i++) { if
 const tile = (t, k) => t.page.locator(`[data-tile=${k}]`);
 
 module.exports = suite('m733', [
+  {name: 'm733 provider capability spend appears separately from models', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const st = mock(t);
+    st.fx.by_capability = [
+      {provider_id:'openrouter', provider_name:'OpenRouter', capability:'image_generate', requests:4, errors:0, unpriced_requests:0, cost:0.25},
+      {provider_id:'halogen', provider_name:'Halogen', capability:'web_search', requests:1, errors:0, unpriced_requests:1, cost:null}
+    ];
+    await open(t); await ready(t);
+    const rows = t.page.locator('[data-stats-capabilities]');
+    assert.match(await rows.locator('tr[data-row="openrouter/image_generate"]').innerText(), /OpenRouter · Image generation[\s\S]*\$0\.25/);
+    const unknown = rows.locator('tr[data-row="halogen/web_search"]');
+    assert.match(await unknown.innerText(), /Halogen · Web search[\s\S]*unknown/);
+    assert.doesNotMatch(await t.page.locator('[data-stats-models]').innerText(), /Image generation|Web search/);
+    await unknown.getByRole('button', {name:'Set price'}).click();
+    await t.page.locator('[data-override-form] [data-price="per_call"]').fill('0.15');
+    await t.page.locator('[data-override-save]').click();
+    assert.deepEqual(st.puts.at(-1), {provider_id:'halogen', model_id:'capability:web_search', input:0, output:0, per_call:0.15});
+    await noOverflow(t);
+  }},
   {name: 'm733 filters: presets, kind, bucket, project, provider and model change the /api/stats query; the address keeps them across a reload', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = mock(t); await open(t); await ready(t);
     let q = last(st); assert.equal(q.get('project'), 'all', 'the default is all projects, not the open one'); assert.equal(q.get('range'), null);

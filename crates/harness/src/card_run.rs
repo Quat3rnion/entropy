@@ -940,19 +940,12 @@ fn run_card_inner(
         .filter(|path| path.is_dir())
         .ok_or_else(|| "the project has no enrolled directory".to_string())?;
 
-    // Worktree execution: provision the card's isolated worktree when the
-    // override asks for it.
-    let child_tree = assignment
-        .as_ref()
-        .filter(|_| !planning)
-        .map(|_| crate::execution::WorktreeGuard::detached(&directory))
-        .transpose()?;
+    let opens_child_checkout = assignment.is_some() && !planning;
     let directory = if let Some(run) = &sibling {
         run.directory.clone()
-    } else if let Some(tree) = &child_tree {
-        tree.root.clone()
     } else {
-        let wants_worktree = !planning && override_.as_ref().is_some_and(|o| o.worktree);
+        let wants_worktree =
+            !opens_child_checkout && !planning && override_.as_ref().is_some_and(|o| o.worktree);
         if wants_worktree {
             let record = controller.card_worktree(card_id)?;
             PathBuf::from(record["path"].as_str().unwrap_or_default().to_string())
@@ -1057,6 +1050,43 @@ fn run_card_inner(
             "The card owner profile changed before reservation. Start a new run.",
         );
     }
+    // Read the checkpoint only after reservation, so a concurrent run cannot
+    // take ownership while this attempt opens or restores the child's tree.
+    let (mut child_tree, paused_checkout) = if opens_child_checkout {
+        let checkpoint = controller
+            .board
+            .paused_child_checkout(card_id)
+            .map_err(|e| e.to_string());
+        match checkpoint {
+            Ok(Some(checkout))
+                if checkout.repo == directory && checkout.root.join(".git").is_file() =>
+            {
+                (None, Some(checkout))
+            }
+            Ok(Some(_)) => {
+                return before_model_failure(
+                    controller,
+                    &card,
+                    &worker,
+                    "The retained child checkout is missing or the project directory changed.",
+                )
+            }
+            Ok(None) => match crate::execution::WorktreeGuard::detached(&directory) {
+                Ok(tree) => (Some(tree), None),
+                Err(err) => return before_model_failure(controller, &card, &worker, &err),
+            },
+            Err(err) => return before_model_failure(controller, &card, &worker, &err),
+        }
+    } else {
+        (None, None)
+    };
+    let repo_directory = directory;
+    let directory = paused_checkout
+        .as_ref()
+        .map(|c| &c.root)
+        .or_else(|| child_tree.as_ref().map(|t| &t.root))
+        .unwrap_or(&repo_directory)
+        .clone();
     let active_plan = if planning {
         let draft = controller
             .board
@@ -1083,6 +1113,16 @@ fn run_card_inner(
         Err(err) => return before_model_failure(controller, &card, &worker, &err),
     };
     let mut ctx = tool_context(controller, &card, directory.clone());
+    if let Some(checkout) = &paused_checkout {
+        if let Err(err) = ctx.workspace.restore_attribution(&checkout.deltas) {
+            return before_model_failure(
+                controller,
+                &card,
+                &worker,
+                &format!("The retained child checkout changed: {err}"),
+            );
+        }
+    }
     ctx.services.memory = Some(memory);
     ctx.services.profile = Some(specialist.clone());
     ctx.owner.clone_from(&agent_name);
@@ -1758,25 +1798,31 @@ fn run_card_inner(
         }
     }
     if let Err(crate::agent::AgentError::SpendingPaused(reason)) = steps {
-        let unsaved_child_edits = child_tree.is_some() && !deltas.is_empty();
-        controller
+        let checkout = (opens_child_checkout && !deltas.is_empty()).then(|| {
+            crate::delegation::PausedCheckout {
+                repo: repo_directory.clone(),
+                root: directory.clone(),
+                deltas,
+            }
+        });
+        let released = controller
             .board
-            .release_for_spending(&worker.attempt_id, &reason, unsaved_child_edits)
+            .release_for_spending_with_checkout(&worker.attempt_id, &reason, checkout.as_ref())
             .map_err(|e| e.to_string())?;
+        if released && checkout.is_some() {
+            if let Some(tree) = child_tree.take() {
+                tree.retain();
+            }
+        }
         controller
             .lifecycle
             .terminal(&worker.id, crate::lifecycle::TerminalKind::Blocked)
             .map_err(|e| e.to_string())?;
         controller.interactions.mark_delivered(&answers)?;
-        let notice = if unsaved_child_edits {
-            format!("{reason} This child's unsaved edits will be discarded.")
-        } else {
-            reason.clone()
-        };
         let _ = controller.notifications.append(
             crate::notifications::NotificationKind::Blocked,
             "Spending limit paused this card",
-            &notice,
+            &reason,
             Some(card_id),
             Some(&session.id),
         );
@@ -1946,6 +1992,9 @@ fn run_card_inner(
             .board
             .finish_delegated_run(&worker.attempt_id, &detail, None, None, Some(&result))
             .map_err(|e| e.to_string())?;
+        if let Some(checkout) = paused_checkout {
+            crate::execution::WorktreeGuard::remove_detached(&repo_directory, &checkout.root);
+        }
         if let Err(error) = controller.resume_delegated_parent(&child.parent_id) {
             eprintln!("Could not resume parent {}: {error}", child.parent_id);
         }

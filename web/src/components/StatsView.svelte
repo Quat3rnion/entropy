@@ -12,6 +12,7 @@
   import {api} from '../lib/api.js';
   import {ui} from '../lib/store.svelte.js';
   import {relTime} from '../lib/format.js';
+  import {CAPABILITIES, marker} from '../lib/capabilities.js';
   import {PRESETS, KINDS, PHASES, BUCKETS, DEFAULT_FILTERS, filtersFromSearch, filtersToSearch, clearStatsSearch, statsQuery, rangeOf, defaultBucket, customProblem,
     fmtTokens, fmtUSD, fmtPct, fmtMs, fmtTps, fmtInt, costText, plural, sourceBadge, bucketLabel, zoneOf, localZone, pivotByModel, ratio, rowTokens} from '../lib/stats.js';
 
@@ -23,7 +24,7 @@
   let providers = $state(null), providersError = $state('');
   let usageMode = $state('tokens'), modelMetric = $state('cost'), heatMetric = $state('requests');
   let prefill = $state(null);
-  const sorts = $state({model: {key: 'costTotal', dir: 'desc'}, project: {key: 'requests', dir: 'desc'}, provider: {key: 'requests', dir: 'desc'}, kind: {key: 'requests', dir: 'desc'}, agent: {key: 'requests', dir: 'desc'}, tools: {key: 'calls', dir: 'desc'}});
+  const sorts = $state({model: {key: 'costTotal', dir: 'desc'}, project: {key: 'requests', dir: 'desc'}, provider: {key: 'requests', dir: 'desc'}, capability: {key: 'cost', dir: 'desc'}, kind: {key: 'requests', dir: 'desc'}, agent: {key: 'requests', dir: 'desc'}, tools: {key: 'calls', dir: 'desc'}});
   const seen = new Map(); let seenRev = $state(0);
 
   const cProblem = $derived(customProblem(cFrom, cTo));
@@ -104,13 +105,15 @@
   const rows = $derived({
     model: (data?.by_model ?? []).map(m => ({...m, tokens: rowTokens(m), costTotal: m.cost?.total ?? null})),
     project: data?.by_project ?? [], provider: data?.by_provider ?? [], kind: data?.by_kind ?? [], agent: data?.by_agent ?? [],
-    tools: (data?.tools ?? []).map(t => ({...t, rate: ratio(t.errors, t.calls)}))
+    tools: (data?.tools ?? []).map(t => ({...t, rate: ratio(t.errors, t.calls)})),
+    capability: (data?.by_capability ?? []).map(r => ({...r, label: CAPABILITIES.find(c => c.key === r.capability)?.label ?? r.capability})),
   });
   const C = (key, label, o = {}) => ({key, label, num: true, ...o});
   const COLS = {
     model: [{key: 'label', label: 'Provider · model', sort: r => `${r.provider_name} ${r.label || r.model_id}`, wrap: true}, C('requests', 'Requests'), C('input', 'In'), C('output', 'Out'), C('cache_read', 'Cache r'), C('cache_write', 'Cache w'), C('costTotal', 'Cost'), {key: 'price_source', label: 'Price', sort: r => sourceBadge(r.price_source).label}, C('avg_latency_ms', 'Latency'), C('avg_ttft_ms', 'TTFT'), C('output_tps', 'Tok/s')],
     project: [{key: 'name', label: 'Project', sort: r => r.name ?? (r.project_id ? r.project_id : 'Unassigned'), wrap: true}, C('requests', 'Requests'), C('tokens', 'Tokens'), C('cost', 'Cost'), C('cards', 'Cards'), C('sessions', 'Sessions')],
     provider: [{key: 'name', label: 'Provider', wrap: true}, C('requests', 'Requests'), C('tokens', 'Tokens'), C('cost', 'Cost'), C('priced_share', 'Priced')],
+    capability: [{key: 'label', label: 'Provider · capability', wrap: true}, C('requests', 'Calls'), C('errors', 'Errors'), C('unpriced_requests', 'Unpriced'), C('cost', 'Known cost')],
     kind: [{key: 'kind', label: 'Kind'}, C('requests', 'Requests'), C('tokens', 'Tokens'), C('cost', 'Cost')],
     agent: [{key: 'agent', label: 'Agent', wrap: true}, C('requests', 'Requests'), C('tokens', 'Tokens'), C('cost', 'Cost')],
     tools: [{key: 'tool', label: 'Tool', wrap: true}, C('calls', 'Calls'), C('errors', 'Errors'), C('rate', 'Error rate')]
@@ -173,7 +176,7 @@
         {#if emptyRange}<p class="note info" role="status" data-stats-empty>No requests were recorded in this range. Zero here means nothing recorded.</p>{/if}
         <dl class="st-tiles">
           <div class="st-tile" data-tile="cost">
-            <dt>Cost <InfoNote topic="how cost is counted" data-cost-note>Prices: <b>{data.pricing?.source || 'unknown source'}</b>{data.pricing?.fetched_at ? `, fetched ${data.pricing.fetched_at}` : ', never fetched'}{data.pricing?.models_known !== undefined ? `, ${fmtInt(data.pricing.models_known)} models known` : ''}.{#if data.pricing?.last_error} Last error: {data.pricing.last_error}.{/if} A request whose model has no price is unpriced: its cost is unknown. When some requests are unpriced, the cost shown is the known subtotal.</InfoNote></dt>
+            <dt>Cost <InfoNote topic="how cost is counted" data-cost-note>Prices: <b>{data.pricing?.source || 'unknown source'}</b>{data.pricing?.fetched_at ? `, fetched ${data.pricing.fetched_at}` : ', never fetched'}{data.pricing?.models_known !== undefined ? `, ${fmtInt(data.pricing.models_known)} models known` : ''}.{#if data.pricing?.last_error} Last error: {data.pricing.last_error}.{/if} Cost includes model calls, provider image and search. An unpriced request has an unknown cost. When some requests are unpriced, the cost shown is the known subtotal.</InfoNote></dt>
             <dd><span class="st-val" class:unk={cost?.total === null || cost?.total === undefined} data-value>{fmtUSD(cost?.total)}</span>
               {#if unpriced}<span class="st-sub" data-tone="warn" data-unpriced><span class="shape" aria-hidden="true">▲</span>{plural(unpriced, 'unpriced request')}{cost?.total !== null && cost?.total !== undefined ? ' not included' : ''}</span>{/if}
               <span class="st-sub">in {fmtUSD(cost?.input)} · out {fmtUSD(cost?.output)} · cache r {fmtUSD(cost?.cache_read)} · cache w {fmtUSD(cost?.cache_write)} · reasoning {fmtUSD(cost?.reasoning)}</span></dd></div>
@@ -248,6 +251,21 @@
       </div>
     </section>
 
+    {#if rows.capability.length}
+      <section class="panel" aria-labelledby="st-cap-h" data-stats-capabilities>
+        <header><h2 id="st-cap-h">By provider capability <span class="count">{rows.capability.length}</span></h2></header>
+        <div class="body flush">
+          <StatsTable id="capability" columns={COLS.capability} rows={rows.capability} bind:sort={sorts.capability} caption="Use by provider capability" rowKey={r => `${r.provider_id}/${r.capability}`}>
+            {#snippet cell(r, c)}
+              {#if c.key === 'label'}<span class="cell-title wrap-any">{r.provider_name} · {r.label}</span>
+                {#if r.cost === null && r.provider_id}<button class="btn small st-setprice" onclick={() => setPrice({...r, model_id: marker(r.capability)})}>Set price</button>{/if}
+              {:else if c.key === 'cost'}<span class:unk={r.cost === null}>{fmtUSD(r.cost)}</span>
+              {:else}{fmtInt(r[c.key])}{/if}
+            {/snippet}
+          </StatsTable>
+        </div>
+      </section>
+    {/if}
     <div class="grid-2 st-tables">
       {#each TABLES as [key, title, note] (key)}
         <section class="panel" aria-labelledby="st-t-{key}" data-stats-group={key}>
@@ -275,5 +293,5 @@
     </div>
   {/if}
 
-  <PricesPanel {providers} {providersError} byModel={rows.model} {prefill} onchanged={load} />
+  <PricesPanel {providers} {providersError} byModel={[...rows.model, ...rows.capability.map(r => ({...r, model_id: marker(r.capability)}))]} {prefill} onchanged={load} />
 </div>

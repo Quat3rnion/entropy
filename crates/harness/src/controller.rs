@@ -3608,8 +3608,24 @@ impl Controller {
                     };
                     let cancellation = session_id
                         .map(|id| crate::subagents::Cancellation::new(&self.sessions, id));
+                    let usage_session = attachment_scope(project_id, session_id);
+                    let spending = crate::spending::RunSpend {
+                        controller: self,
+                        project: project_id,
+                        card: None,
+                        session: &usage_session,
+                        attempt: &call_id,
+                        agent: &agent.name,
+                        call_budget: None,
+                        details: crate::usage::UsageDetails {
+                            project_id: Some(project_id.into()),
+                            kind,
+                            ..Default::default()
+                        },
+                    };
                     let run = crate::tools::ToolRun {
                         plan_read_only: false,
+                        spending: Some(&spending),
                         interaction: crate::tools::InteractionContext {
                             controller: self,
                             card_id: None,
@@ -3652,6 +3668,9 @@ impl Controller {
                                     | "delegate"
                                     | "repo_map"
                                     | "runbook"
+                                    | "provider_web_search"
+                                    | "provider_image_generate"
+                                    | "provider_image_edit"
                             )
                             .then_some(run),
                             None,

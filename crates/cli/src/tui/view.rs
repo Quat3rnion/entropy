@@ -119,24 +119,57 @@ impl App {
         } else {
             Tone::Text
         };
-        let segments = [
+        let mut segments = vec![
             ("Entropy", Tone::OnAccent, Tone::Accent),
             (project.as_ref(), Tone::Text, Tone::Raised),
             (session.as_ref(), Tone::Text, Tone::Surface),
             (status.as_ref(), tone, Tone::Raised),
-            (model, Tone::Text, Tone::Surface),
         ];
+        let spend = self
+            .inspector
+            .as_ref()
+            .map_or(self.chat.spend, |card| card.spend)
+            .map(|spend| {
+                let usd = spend.known_usd;
+                let price = if usd > 0.0 && usd < 0.000001 {
+                    format!("{usd:.2e}")
+                } else if usd > 0.0 && usd < 0.01 {
+                    format!("{usd:.6}").trim_end_matches('0').to_owned()
+                } else {
+                    format!("{usd:.2}")
+                };
+                format!("${price} ({} unpriced)", spend.unpriced_calls)
+            });
+        let mut spend_below = false;
+        if let Some(spend) = &spend {
+            segments.push((spend.as_str(), Tone::Text, Tone::Surface));
+            if d.segments(&segments, u16::MAX).width() > usize::from(area.width) {
+                segments.pop();
+                spend_below = true;
+            }
+        }
+        segments.push((
+            model,
+            Tone::Text,
+            if spend.is_some() && !spend_below {
+                Tone::Raised
+            } else {
+                Tone::Surface
+            },
+        ));
         let role = match &self.access.principal {
             Some(principal) => format!("{} ({:?})", d.inline(&principal.name), principal.role),
             None => "Sign-in off".into(),
         };
         let profile = d.inline(self.chat.profile.as_deref().unwrap_or("not reported"));
         let meta = format!(" Controller: {role}{}Profile: {profile}", d.dot());
+        let mut meta_line = Line::default();
+        if let Some(spend) = spend.as_deref().filter(|_| spend_below) {
+            meta_line = d.segments(&[(spend, Tone::Text, Tone::Surface)], area.width);
+        }
+        meta_line.spans.push(Span::styled(meta, p.ink(Tone::Muted)));
         frame.render_widget(
-            Paragraph::new(vec![
-                d.segments(&segments, area.width),
-                Line::styled(meta, p.ink(Tone::Muted)),
-            ]),
+            Paragraph::new(vec![d.segments(&segments, area.width), meta_line]),
             area,
         );
     }

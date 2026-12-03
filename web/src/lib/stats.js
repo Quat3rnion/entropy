@@ -66,6 +66,7 @@ export function lookupText(r) {
   const p = r.price;
   if (!p) return `No price known (${r.source || UNKNOWN}).`;
   if (p.free) return `${r.source || UNKNOWN} · free`;
+  if (isNum(p.per_call)) return `${r.source || UNKNOWN} · ${fmtPrice(p.per_call)} per call`;
   const extra = [isNum(p.cache_read) ? `cache read ${fmtPrice(p.cache_read)}` : '', isNum(p.cache_write) ? `cache write ${fmtPrice(p.cache_write)}` : '', isNum(p.reasoning) ? `reasoning ${fmtPrice(p.reasoning)}` : ''].filter(Boolean);
   const big = p.context_over_200k ? ` · above 200k context ${fmtPrice(p.context_over_200k.input)} / ${fmtPrice(p.context_over_200k.output)}` : '';
   return `${r.source || UNKNOWN} · ${fmtPrice(p.input)} / ${fmtPrice(p.output)} per 1M${extra.length ? ` · ${extra.join(', ')}` : ''}${big}`;
@@ -253,12 +254,13 @@ export const rowTokens = r => ['input', 'output', 'cache_read', 'cache_write'].r
 
 // ---- price overrides ----
 export const PRICE_FIELDS = [['input', 'Input'], ['output', 'Output'], ['cache_read', 'Cache read'], ['cache_write', 'Cache write'], ['reasoning', 'Reasoning']];
-export const emptyOverride = () => ({provider_id: '', model_id: '', input: '', output: '', cache_read: '', cache_write: '', reasoning: '', free: false});
-const priceOk = s => /^\d+(\.\d+)?$/.test(String(s).trim());
+export const emptyOverride = () => ({provider_id: '', model_id: '', input: '', output: '', cache_read: '', cache_write: '', reasoning: '', per_call: '', free: false});
+const priceOk = s => /^\d+(\.\d+)?$/.test(String(s).trim()) && Number.isFinite(Number(s));
 export function overrideProblem(f) {
   if (!f?.provider_id) return 'Choose a provider.';
   if (!f.model_id) return 'Choose a model.';
   if (f.free) return '';
+  if (f.model_id.startsWith('capability:')) return priceOk(f.per_call) ? '' : 'Enter a price of 0 or more in USD per call, or mark the operation free.';
   for (const [k, l] of PRICE_FIELDS) {
     const v = String(f[k] ?? '').trim();
     if ((k === 'input' || k === 'output') && !v) return `Enter the ${l.toLowerCase()} price, or mark the model free.`;
@@ -270,8 +272,9 @@ export function overrideProblem(f) {
 export function overrideBody(f) {
   const b = {provider_id: f.provider_id, model_id: f.model_id};
   if (f.free) return {...b, input: 0, output: 0, free: true};
+  if (f.model_id.startsWith('capability:')) return {...b, input: 0, output: 0, per_call: Number(f.per_call)};
   for (const [k] of PRICE_FIELDS) { const v = String(f[k] ?? '').trim(); if (v) b[k] = Number(v); }
   return b;
 }
 /** The form for an existing override row (numbers as text). */
-export const overrideForm = o => ({...emptyOverride(), ...Object.fromEntries(PRICE_FIELDS.map(([k]) => [k, isNum(o?.[k]) ? String(o[k]) : ''])), provider_id: o?.provider_id ?? '', model_id: o?.model_id ?? '', free: o?.free === true});
+export const overrideForm = o => ({...emptyOverride(), ...Object.fromEntries([...PRICE_FIELDS.map(([k]) => k), 'per_call'].map(k => [k, isNum(o?.[k]) ? String(o[k]) : ''])), provider_id: o?.provider_id ?? '', model_id: o?.model_id ?? '', free: o?.free === true});

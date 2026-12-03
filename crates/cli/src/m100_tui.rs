@@ -130,6 +130,10 @@ async fn keyboard_drives_board_chat_guidance_and_asks() {
                 "/api/projects/p/cards" => json!([card]),
                 "/api/cards/c" => card.clone(),
                 "/api/checks/c" => json!([]),
+                "/api/cards/c/spending" => json!({"spend":{"known_usd":0.75,"unpriced_calls":1}}),
+                "/api/sessions/s/spending" => {
+                    json!({"spend":{"known_usd":0.25,"unpriced_calls":0}})
+                }
                 "/api/chat/stream" => {
                     let mut body = String::new();
                     request.as_reader().read_to_string(&mut body).unwrap();
@@ -208,6 +212,7 @@ async fn keyboard_drives_board_chat_guidance_and_asks() {
     key(&mut app, KeyCode::Enter).await;
     assert!(screen(&app, &mut terminal).contains("Repair the test"));
     assert!(screen(&app, &mut terminal).contains("not_run"));
+    assert!(screen(&app, &mut terminal).contains("$0.75 (1 unpriced)"));
     key(&mut app, KeyCode::Esc).await;
     key(&mut app, KeyCode::Char('?')).await;
     assert!(screen(&app, &mut terminal).contains("Keyboard help"));
@@ -240,6 +245,7 @@ async fn keyboard_drives_board_chat_guidance_and_asks() {
     key(&mut app, KeyCode::F(4)).await;
     key(&mut app, KeyCode::F(4)).await;
     wait_for(&mut app, &mut terminal, "Stopped").await;
+    wait_for(&mut app, &mut terminal, "$0.25 (0 unpriced)").await;
     key(&mut app, KeyCode::Char('s')).await;
     assert!(screen(&app, &mut terminal).contains("Talk with Ada"));
     mock.join().unwrap();

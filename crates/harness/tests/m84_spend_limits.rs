@@ -104,6 +104,14 @@ impl Fixture {
             .unwrap();
     }
 
+    fn capability_auth(&self) -> AuthSource {
+        let path = self.dir.join("capability-key");
+        std::fs::write(&path, "fixture-key").unwrap();
+        AuthSource::File {
+            path: path.to_str().unwrap().into(),
+        }
+    }
+
     fn request(&self, method: &str, path: &str, body: Value, expected: u16) -> Value {
         let (status, text) = self.api.handle(method, path, &body.to_string());
         assert_eq!(status, expected, "{method} {path}: {text}");
@@ -341,6 +349,177 @@ fn in_flight_intent_is_unpriced_even_with_a_tariff() {
 }
 
 #[test]
+fn provider_capability_intent_is_visible_before_dispatch_and_unknown_cost_pauses() {
+    let mut f = Fixture::new();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let inference = f.provider(vec![call(
+        1,
+        "search",
+        "provider_web_search",
+        json!({"query":"fixture question"}),
+    )]);
+    f.prices();
+    let mut search = f
+        .api
+        .controller
+        .providers
+        .create_with_protocol(
+            "Search fixture",
+            ProviderKind::Local,
+            "fixture-search",
+            Some(&format!("http://{}", server.server_addr())),
+            f.capability_auth(),
+            ProviderProtocol::Gemini,
+        )
+        .unwrap();
+    search.models.push("capability:web_search".into());
+    f.api.controller.providers.upsert(&search).unwrap();
+    f.api
+        .controller
+        .permissions
+        .set("orchestrator", &PermissionSet::new(ToolPermission::Allow))
+        .unwrap();
+    f.request(
+        "PUT",
+        &f.project_route(),
+        json!({"limit_usd":100,"block_unpriced":true}),
+        200,
+    );
+    std::thread::scope(|scope| {
+        let run = scope.spawn(|| f.run());
+        let mut request = server
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .expect("search dispatch");
+        std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
+        let before = f.request("GET", &f.card_route(), Value::Null, 200);
+        request
+            .respond(tiny_http::Response::from_string(
+                r#"{"candidates":[{"content":{"parts":[{"text":"Fixture answer"}]}}]}"#,
+            ))
+            .unwrap();
+        assert_eq!(
+            before["spend"],
+            json!({"known_usd":1.0,"priced_calls":1,"unpriced_calls":1})
+        );
+        assert_eq!(run.join().unwrap(), "spending_paused");
+    });
+    assert_eq!(inference.load(Ordering::SeqCst), 1);
+    let after = f.request("GET", &f.card_route(), Value::Null, 200);
+    assert_eq!(
+        after["spend"],
+        json!({"known_usd":1.0,"priced_calls":1,"unpriced_calls":1})
+    );
+}
+
+#[test]
+fn image_generation_and_edit_price_one_unit_each_and_count_toward_limits() {
+    let mut f = Fixture::new();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let inference = f.provider(vec![
+        call(
+            1,
+            "generate",
+            "provider_image_generate",
+            json!({"prompt":"image"}),
+        ),
+        // Some compatible providers reuse the same call ID in each reply.
+        call(
+            1,
+            "generate",
+            "provider_image_generate",
+            json!({"prompt":"image"}),
+        ),
+        call(
+            1,
+            "edit",
+            "provider_image_edit",
+            json!({"prompt":"edit", "image_path":"fixture.png"}),
+        ),
+    ]);
+    f.prices();
+    std::fs::write(f._repo.root.join("fixture.png"), b"\x89PNG").unwrap();
+    let mut image = f
+        .api
+        .controller
+        .providers
+        .create_with_protocol(
+            "Image fixture",
+            ProviderKind::Local,
+            "fixture-image",
+            Some(&format!("http://{}", server.server_addr())),
+            f.capability_auth(),
+            ProviderProtocol::OpenAI,
+        )
+        .unwrap();
+    for (operation, amount) in [("image_generate", 0.25), ("image_edit", 0.5)] {
+        let model = format!("capability:{operation}");
+        image.models.push(model.clone());
+        f.request(
+            "PUT",
+            "/api/pricing/overrides",
+            json!({
+                "provider_id":image.id, "model_id":model, "input":0, "output":0, "per_call":amount
+            }),
+            200,
+        );
+    }
+    f.api.controller.providers.upsert(&image).unwrap();
+    f.api
+        .controller
+        .permissions
+        .set("orchestrator", &PermissionSet::new(ToolPermission::Allow))
+        .unwrap();
+    f.request("PUT", &f.card_route(), json!({"limit_usd":4}), 200);
+    std::thread::scope(|scope| {
+        let run = scope.spawn(|| f.run());
+        for path in [
+            "/images/generations",
+            "/images/generations",
+            "/images/edits",
+        ] {
+            let mut request = server
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .expect("image dispatch");
+            assert_eq!(request.url(), path);
+            std::io::copy(request.as_reader(), &mut std::io::sink()).unwrap();
+            request
+                .respond(tiny_http::Response::from_string(
+                    r#"{"data":[{"b64_json":"iVBORw=="}]}"#,
+                ))
+                .unwrap();
+        }
+        assert_eq!(run.join().unwrap(), "spending_paused");
+    });
+    assert_eq!(inference.load(Ordering::SeqCst), 3);
+    let after = f.request("GET", &f.card_route(), Value::Null, 200);
+    assert_eq!(
+        after["spend"],
+        json!({"known_usd":4.0,"priced_calls":6,"unpriced_calls":0})
+    );
+    let stats = f.request(
+        "GET",
+        &format!("/api/stats?project={}&range=all", f.project),
+        Value::Null,
+        200,
+    );
+    assert_eq!(stats["totals"]["cost"]["total"], 4.0, "{stats}");
+    assert_eq!(stats["totals"]["requests"], 6);
+    assert_eq!(stats["by_model"].as_array().unwrap().len(), 1);
+    let images = stats["by_capability"].as_array().unwrap();
+    assert_eq!(images.len(), 2);
+    assert!(
+        images
+            .iter()
+            .any(|row| row["capability"] == "image_generate"
+                && row["requests"] == 2
+                && row["cost"] == 0.5),
+        "{images:?}"
+    );
+}
+
+#[test]
 fn delegated_child_spend_rolls_up_and_child_limits_cannot_exceed_remaining() {
     let mut f = Fixture::new();
     let count = f.provider(vec![answer("child finished")]);
@@ -368,16 +547,19 @@ fn delegated_child_spend_rolls_up_and_child_limits_cannot_exceed_remaining() {
 }
 
 #[test]
-fn a_paused_delegated_child_reports_unpublished_edits_for_confirmation() {
+fn a_paused_delegated_child_resumes_its_unpublished_edits_after_restart() {
     let mut f = Fixture::new();
-    f.provider(vec![call(
-        1,
-        "edit",
-        "attributed_edit",
-        json!({
-            "path": "app.rs", "after": "changed by child\n"
-        }),
-    )]);
+    f.provider(vec![
+        call(
+            1,
+            "edit",
+            "attributed_edit",
+            json!({
+                "path": "app.rs", "after": "changed by child\n"
+            }),
+        ),
+        answer("Finished the original edit"),
+    ]);
     f.prices();
     f.agent("builder");
     let children = f.request("POST", &format!("/api/cards/{}/children", f.card), json!({
@@ -391,10 +573,23 @@ fn a_paused_delegated_child_reports_unpublished_edits_for_confirmation() {
     f.api.controller.routes.upsert(&route).unwrap();
     let outcome = run_card(&f.api.controller, child, &Default::default()).unwrap();
     assert_eq!(outcome.status, "spending_paused", "{outcome:?}");
+    let listed =
+        String::from_utf8(f._repo.git(&["worktree", "list", "--porcelain"]).stdout).unwrap();
+    let checkout = listed
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("worktree ")
+                .filter(|path| path.contains("/delegated-"))
+        })
+        .expect("retained detached worktree");
+    assert_eq!(
+        std::fs::read_to_string(std::path::Path::new(checkout).join("app.rs")).unwrap(),
+        "changed by child\n"
+    );
     f.api = Api::new(Arc::new(Controller::open_fixture(&f.dir, 1).unwrap()));
     assert_eq!(
         f.request("GET", &child_path, Value::Null, 200)["unsaved_child_edits"],
-        true
+        false
     );
     let board = f.request(
         "GET",
@@ -402,16 +597,28 @@ fn a_paused_delegated_child_reports_unpublished_edits_for_confirmation() {
         Value::Null,
         200,
     );
-    assert_eq!(board[child]["unsaved_child_edits"], true);
+    assert_eq!(board[child]["unsaved_child_edits"], false);
     assert_eq!(
         f.request("GET", &f.card_route(), Value::Null, 200)["paused_children_with_edits"],
-        1
+        0
     );
     assert_eq!(
         f.request("GET", &f.project_route(), Value::Null, 200)["paused_children_with_edits"],
-        1
+        0
     );
     assert_eq!(f.api.controller.budgets.usage(child).unwrap().calls, 1);
+    f.request("POST", &format!("{child_path}/resume"), json!({}), 200);
+    let outcome = run_card(&f.api.controller, child, &Default::default()).unwrap();
+    assert_eq!(outcome.status, "review", "{outcome:?}");
+    assert!(
+        !std::path::Path::new(checkout).exists(),
+        "checkout must close after its handoff"
+    );
+    assert_ne!(
+        f._repo.read("app.rs"),
+        "changed by child\n",
+        "child changed the parent checkout"
+    );
 }
 
 #[test]

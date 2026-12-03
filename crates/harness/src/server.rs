@@ -17,6 +17,7 @@ mod panel;
 mod profiles;
 mod recipes;
 mod skills_hub;
+mod tool_catalogue;
 mod trajectories;
 mod transfers;
 
@@ -1876,6 +1877,12 @@ impl Api {
                     }
                     Err(err) => bad(&err),
                 }
+            }
+            ("GET", ["api", "tools", "catalogue"]) => {
+                let project = query_param_text(path, "project");
+                let profile = query_param_text(path, "profile");
+                tool_catalogue::catalogue(&self.controller, project.as_deref(), profile.as_deref())
+                    .map_or_else(|err| bad(&err), ok)
             }
             ("GET", ["api", "tools"]) => {
                 let project = query_param(path, "project");

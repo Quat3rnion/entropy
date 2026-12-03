@@ -132,7 +132,7 @@ const TOOL: &str = "goal_update";
 const MAX_TURNS: usize = 8;
 const MAX_ACTIONS: usize = 20;
 
-fn tool_schema() -> Value {
+pub(crate) fn tool_schema() -> Value {
     json!({
         "name":TOOL,
         "description":"Update only this goal during its heartbeat. note: text. criterion: criterion ID, checked, evidence. create_card: title and body. move_card: card_id and status. Only the operator can close the goal.",

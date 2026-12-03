@@ -668,7 +668,74 @@ pub struct RunSpend<'a> {
     pub(crate) details: UsageDetails,
 }
 
+const CAPABILITY_REQUEST: &str = "capability-request-";
+
+pub(crate) fn is_capability_request(id: &str) -> bool {
+    id.starts_with(CAPABILITY_REQUEST)
+}
+
 impl RunSpend<'_> {
+    /// Capabilities share the USD limits, but do not consume a model-call
+    /// allowance. The stable key also fences duplicate or unknown effects:
+    /// if the intent already exists, the insert fails before any dispatch.
+    pub(crate) fn capability(
+        &self,
+        provider: &ProviderConfig,
+        capability: crate::provider_capabilities::Capability,
+        call_id: &str,
+        dispatch: impl FnOnce() -> Result<Value, String>,
+    ) -> Result<Value, crate::tools::ToolError> {
+        use crate::tools::ToolError;
+        let c = self.controller;
+        let id = format!(
+            "{CAPABILITY_REQUEST}{}",
+            crate::effect::effect_key(&[self.attempt, self.session, capability.key(), call_id,])
+        );
+        let model = format!("capability:{}", capability.key());
+        {
+            let _guard = c
+                .spend_gate
+                .lock()
+                .map_err(|e| ToolError::Workspace(e.to_string()))?;
+            permit(c, self.project, self.card, Some(self.session), Utc::now()).map_err(
+                |e| match e {
+                    AgentError::SpendingPaused(reason) => ToolError::SpendingPaused(reason),
+                    other => ToolError::Workspace(other.to_string()),
+                },
+            )?;
+            c.usage
+                .record_with_details(
+                    &UsageRecord {
+                        id: id.clone(),
+                        session_id: self.session.into(),
+                        attempt_id: self.attempt.into(),
+                        agent: self.agent.into(),
+                        model: format!("{}:{model}", provider.name),
+                        sample: UsageSample::default(),
+                        recorded_at: Utc::now(),
+                    },
+                    &UsageDetails {
+                        provider_id: Some(provider.id.clone()),
+                        model_id: Some(model),
+                        errors: 1,
+                        ..self.details.clone()
+                    },
+                )
+                .map_err(ToolError::Workspace)?;
+        }
+        let outcome = dispatch();
+        if outcome.is_ok() {
+            // Measure a completed unit, not the model's token use.
+            self.finish(
+                &id,
+                &UsageSample::default(),
+                InferenceMeasurements::default(),
+            )
+            .map_err(|e| ToolError::Workspace(e.to_string()))?;
+        }
+        outcome.map_err(ToolError::Workspace)
+    }
+
     pub(crate) fn admit(&self) -> Result<(), AgentError> {
         if let Some((ledger, card)) = self.call_budget {
             ledger.allow_model_call(card).map_err(AgentError::Tool)?;

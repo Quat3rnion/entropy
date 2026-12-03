@@ -154,6 +154,7 @@ pub struct InteractionContext<'a> {
 
 pub(crate) struct ToolRun<'a> {
     pub interaction: InteractionContext<'a>,
+    pub spending: Option<&'a crate::spending::RunSpend<'a>>,
     pub plan_read_only: bool,
     pub agent: &'a str,
     pub tool_allow: &'a [String],
@@ -665,6 +666,7 @@ impl Builtin {
         sandbox: &Sandbox,
         formatter: Option<&crate::formatters::Formatter<'_>>,
         redirect_policy: Option<&crate::web_fetch::RedirectPolicy<'_>>,
+        call_id: &str,
     ) -> Result<ToolResult, ToolError> {
         if matches!(
             self,
@@ -1410,21 +1412,19 @@ impl Builtin {
                                 .check_url(endpoint)
                                 .map_err(ToolError::Workspace)?;
                         }
-                        if let Ok(result) = crate::provider_capabilities::provider_search_in(
+                        let result = crate::provider_capabilities::provider_search_in(
                             store,
                             Some(&provider.id),
                             query,
                             Some(&destinations),
-                        ) {
-                            if result["error"].is_null() {
-                                return Ok(ToolResult {
-                                    output: crate::provider_capabilities::render_search_result(
-                                        &result,
-                                    ),
-                                    log_handle: None,
-                                    revision: None,
-                                });
-                            }
+                            run.and_then(|r| r.spending).map(|spend| (spend, call_id)),
+                        )?;
+                        if result["error"].is_null() {
+                            return Ok(ToolResult {
+                                output: crate::provider_capabilities::render_search_result(&result),
+                                log_handle: None,
+                                revision: None,
+                            });
                         }
                     }
                 }
@@ -1735,16 +1735,19 @@ impl Builtin {
                 args,
                 ctx,
                 crate::provider_capabilities::Capability::Search,
+                run.and_then(|r| r.spending).map(|spend| (spend, call_id)),
             ),
             Self::ProviderImageGenerate => call_provider_capability(
                 args,
                 ctx,
                 crate::provider_capabilities::Capability::ImageGenerate,
+                run.and_then(|r| r.spending).map(|spend| (spend, call_id)),
             ),
             Self::ProviderImageEdit => call_provider_capability(
                 args,
                 ctx,
                 crate::provider_capabilities::Capability::ImageEdit,
+                run.and_then(|r| r.spending).map(|spend| (spend, call_id)),
             ),
         }
     }
@@ -2759,6 +2762,7 @@ fn call_provider_capability(
     args: &Value,
     ctx: &ToolContext,
     capability: crate::provider_capabilities::Capability,
+    meter: crate::provider_capabilities::Meter<'_>,
 ) -> Result<ToolResult, ToolError> {
     let Some(store) = ctx.services.providers else {
         return Err(ToolError::Workspace(
@@ -2769,15 +2773,16 @@ fn call_provider_capability(
     let outcome = match capability {
         crate::provider_capabilities::Capability::Search => {
             let query = string_arg(args, "query")?;
-            let result = crate::provider_capabilities::provider_search(store, preferred, query)
-                .map_err(ToolError::Workspace)?;
+            let result = crate::provider_capabilities::provider_search_in(
+                store, preferred, query, None, meter,
+            )?;
             crate::provider_capabilities::render_search_result(&result)
         }
         crate::provider_capabilities::Capability::ImageGenerate => {
             let prompt = string_arg(args, "prompt")?;
-            let result =
-                crate::provider_capabilities::provider_image_generate(store, preferred, prompt)
-                    .map_err(ToolError::Workspace)?;
+            let result = crate::provider_capabilities::provider_image_generate_in(
+                store, preferred, prompt, meter,
+            )?;
             store_image_and_render(&result, ctx, prompt)?
         }
         crate::provider_capabilities::Capability::ImageEdit => {
@@ -2791,14 +2796,14 @@ fn call_provider_capability(
                 "webp" => "image/webp",
                 _ => "image/png",
             };
-            let result = crate::provider_capabilities::provider_image_edit(
+            let result = crate::provider_capabilities::provider_image_edit_in(
                 store,
                 preferred,
                 prompt,
                 mime,
                 &base64::engine::general_purpose::STANDARD.encode(&data),
-            )
-            .map_err(ToolError::Workspace)?;
+                meter,
+            )?;
             store_image_and_render(&result, ctx, prompt)?
         }
     };
@@ -3380,6 +3385,7 @@ impl ToolRegistry {
             &sandbox,
             formatter.as_ref(),
             redirect_policy,
+            call_id,
         );
         if let Some(formatter) = formatter.as_ref() {
             let mut notices = Vec::new();

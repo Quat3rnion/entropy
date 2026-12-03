@@ -74,6 +74,7 @@
 <div class="stack">
   <div class="view-head"><h2 style="font-size:var(--fs-lg)">Plugins</h2><InfoNote topic="plugins" data-view-note>Manage plugin packages and their grants.</InfoNote></div>
   <p class="hint">Install a package, then review its capabilities before you enable it.<InfoNote topic="what a plugin is" data-what>{PLUGIN_WHAT} See <code>docs/plugin-api.md</code> for the SDK and events. Plugins are not skills and not MCP servers.</InfoNote></p>
+  <p class="note warn slim" role="status">Plugin HTTP calls are not metered. Spending limits do not include their cost.</p>
 
   <section class="panel" aria-labelledby="pl-h">
     <header><h2 id="pl-h">Plugins {#if list}<span class="count" data-count>{list.length}</span>{/if}</h2>

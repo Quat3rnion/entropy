@@ -277,6 +277,78 @@ fn review_polish_panels_and_roles() {
 }
 
 #[tokio::test]
+async fn spend_segment_uses_card_or_session_scope_and_hides_when_unavailable() {
+    use tiny_http::{Response, Server};
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let client = Client::new(&format!("http://{}", server.server_addr()), Auth::None).unwrap();
+    let fixture = std::thread::spawn(move || {
+        for (path, status, body) in [
+            ("/api/sessions/s1/transcript", 200, "[]"),
+            (
+                "/api/sessions/s1/spending",
+                200,
+                r#"{"spend":{"known_usd":1.25,"unpriced_calls":2}}"#,
+            ),
+            ("/api/sessions/s2/transcript", 200, "[]"),
+            (
+                "/api/cards/c1/spending",
+                200,
+                r#"{"spend":{"known_usd":2.75,"unpriced_calls":1}}"#,
+            ),
+            ("/api/sessions/s3/transcript", 200, "[]"),
+            ("/api/sessions/s3/spending", 404, "{}"),
+        ] {
+            let request = server
+                .recv_timeout(Duration::from_secs(4))
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.url(), path);
+            request
+                .respond(Response::from_string(body).with_status_code(status))
+                .unwrap();
+        }
+    });
+    let mut app = fixture_app_for_spend(client);
+    for (index, expected) in [
+        (0, Some("$1.25 (2 unpriced)")),
+        (1, Some("$2.75 (1 unpriced)")),
+        (2, None),
+    ] {
+        app.row = index;
+        app.open_session().await;
+        for skin in SKINS {
+            app.display = display(&["--skin", skin, "--glyphs", "ascii"]);
+            for width in [48, 100] {
+                let shown = text(&draw(&app, width, 24));
+                if let Some(expected) = expected {
+                    assert!(shown.contains(expected), "{shown}");
+                } else {
+                    assert!(!shown.contains("unpriced"), "{shown}");
+                }
+            }
+        }
+    }
+    fixture.join().unwrap();
+}
+
+fn fixture_app_for_spend(client: Client) -> App {
+    let mut app = fixture(display(&[]));
+    app.client = client;
+    app.chat.live = false;
+    app.sessions = [("s1", None), ("s2", Some("c1")), ("s3", None)]
+        .into_iter()
+        .map(|(id, card_id)| {
+            serde_json::from_value(json!({
+                "id":id, "project":"p", "agent":"worker", "goal":id,
+                "profile_id":"general", "status":"completed", "card_id":card_id,
+            }))
+            .unwrap()
+        })
+        .collect();
+    app
+}
+
+#[tokio::test]
 async fn project_approval_only_sends_when_scope_is_advertised() {
     use std::io::Write as _;
     use tiny_http::{Response, Server};

@@ -80,7 +80,10 @@ impl State {
                 "input":2,"output":10,"cache_read":0.5,"cache_write":3,
                 "context_over_200k":{"input":4,"output":20},
                 "tiers":[{"input":3,"output":15,"tier":{"type":"context","size":100000}}]
-            },"limit":{"context":400000,"output":9000}}}},"vendor":{
+            },"limit":{"context":400000,"output":9000}},
+            "capability:image_generate":{"cost":{"input":0,"output":0,"per_call":0.25}},
+            "capability:image_edit":{"cost":{"input":0,"output":0}}
+            }},"vendor":{
                 "api":"https://api.vendor.example/v1","models":{"x":{"cost":{"input":7,"output":8}}}
             }})
             .to_string(),
@@ -146,6 +149,13 @@ fn pricing_maps_host_and_operator_override_but_not_local() {
     assert_eq!(price["price"]["tiers"][0]["tier"]["size"], 100000);
     assert_eq!(lookup("mapped", "x")["source"], "models.dev:vendor/x");
     assert_eq!(lookup("vendor", "x")["source"], "models.dev:vendor/x");
+    let image = lookup("p", "capability:image_generate");
+    assert_eq!(
+        image["source"],
+        "models.dev:openai/capability:image_generate"
+    );
+    assert_eq!(image["price"]["per_call"], 0.25);
+    assert_eq!(lookup("p", "capability:image_edit")["priced"], false);
     assert_eq!(lookup("local", "priced")["source"], "unknown");
     assert!(lookup("local", "priced")["price"].is_null());
     put("local", "http://192.168.1.1", json!("openai"));
