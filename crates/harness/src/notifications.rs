@@ -112,16 +112,20 @@ impl NotificationStore {
     }
 
     pub fn list(&self, unread_only: bool) -> Result<Vec<Notification>, String> {
+        self.read(unread_only, None)
+    }
+
+    pub(crate) fn since(&self, since: DateTime<Utc>) -> Result<Vec<Notification>, String> {
+        self.read(false, Some(since.to_rfc3339()))
+    }
+
+    fn read(&self, unread_only: bool, since: Option<String>) -> Result<Vec<Notification>, String> {
         let conn = self.lock()?;
-        let sql = if unread_only {
-            "SELECT id, at, kind, title, body, card_id, session_id, read FROM notifications
-             WHERE read = 0 ORDER BY at"
-        } else {
-            "SELECT id, at, kind, title, body, card_id, session_id, read FROM notifications ORDER BY at"
-        };
+        let sql = "SELECT id, at, kind, title, body, card_id, session_id, read FROM notifications
+                   WHERE (?1=0 OR read=0) AND (?2 IS NULL OR julianday(at)>=julianday(?2)) ORDER BY at";
         let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([], |row| {
+            .query_map(params![unread_only, since], |row| {
                 let at: String = row.get(1)?;
                 let kind: String = row.get(2)?;
                 let read: i64 = row.get(7)?;

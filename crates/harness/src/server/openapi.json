@@ -522,6 +522,264 @@
         ],
         "type": "object"
       },
+      "MessagingConnect": {
+        "additionalProperties": false,
+        "properties": {
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "type": "object"
+      },
+      "MessagingConnection": {
+        "properties": {
+          "connected": {
+            "description": "Whether there is a configuration, not a successful network connection.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "connected"
+        ],
+        "type": "object"
+      },
+      "MessagingPairCode": {
+        "properties": {
+          "code": {
+            "description": "One-time code to send from the user's private conversation.",
+            "type": "string"
+          },
+          "expires_at": {
+            "description": "Unix time in seconds.",
+            "type": "integer"
+          },
+          "mail_proof": {
+            "description": "Email only: a private key to prove ownership on subsequent messages. Only returned at issue time.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "MessagingPairRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "role": {
+            "enum": [
+              "viewer",
+              "operator"
+            ]
+          }
+        },
+        "required": [
+          "role"
+        ],
+        "type": "object"
+      },
+      "MessagingPeer": {
+        "properties": {
+          "allowed": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "platform": {
+            "enum": [
+              "discord",
+              "telegram",
+              "slack",
+              "email",
+              "matrix"
+            ]
+          },
+          "preferences": {
+            "$ref": "#/components/schemas/MessagingPreferences"
+          },
+          "role": {
+            "enum": [
+              "viewer",
+              "operator"
+            ]
+          },
+          "user": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "platform",
+          "user",
+          "role",
+          "allowed",
+          "preferences"
+        ],
+        "type": "object"
+      },
+      "MessagingPreferences": {
+        "additionalProperties": false,
+        "properties": {
+          "cards": {
+            "type": "boolean"
+          },
+          "chat": {
+            "type": "boolean"
+          },
+          "forge": {
+            "type": "boolean"
+          },
+          "hosts": {
+            "type": "boolean"
+          },
+          "requests": {
+            "type": "boolean"
+          },
+          "spending": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "MessagingQueued": {
+        "properties": {
+          "queued": {
+            "const": true
+          }
+        },
+        "required": [
+          "queued"
+        ],
+        "type": "object"
+      },
+      "MessagingStatus": {
+        "properties": {
+          "platforms": {
+            "items": {
+              "properties": {
+                "config": {
+                  "oneOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "$ref": "#/components/schemas/MessagingConnect"
+                    }
+                  ]
+                },
+                "credentials": {
+                  "items": {
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "stored": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "stored"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "failed_deliveries": {
+                  "type": "integer"
+                },
+                "paired_users": {
+                  "items": {
+                    "$ref": "#/components/schemas/MessagingPeer"
+                  },
+                  "type": "array"
+                },
+                "platform": {
+                  "enum": [
+                    "discord",
+                    "telegram",
+                    "slack",
+                    "email",
+                    "matrix"
+                  ]
+                },
+                "retry_at": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "state": {
+                  "enum": [
+                    "disconnected",
+                    "connecting",
+                    "connected",
+                    "credentials_missing",
+                    "reconnect_required",
+                    "unavailable"
+                  ]
+                }
+              },
+              "required": [
+                "platform",
+                "credentials",
+                "state",
+                "config",
+                "paired_users",
+                "failed_deliveries",
+                "retry_at"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "platforms"
+        ],
+        "type": "object"
+      },
+      "MessagingTest": {
+        "additionalProperties": false,
+        "properties": {
+          "user": {
+            "description": "ID of an allowed paired user.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user"
+        ],
+        "type": "object"
+      },
+      "MessagingUserSettings": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed": {
+            "type": "boolean"
+          },
+          "preferences": {
+            "$ref": "#/components/schemas/MessagingPreferences"
+          },
+          "role": {
+            "enum": [
+              "viewer",
+              "operator"
+            ]
+          }
+        },
+        "required": [
+          "role",
+          "allowed",
+          "preferences"
+        ],
+        "type": "object"
+      },
       "NewCard": {
         "properties": {
           "body": {
@@ -8749,6 +9007,289 @@
         "summary": "GET messages/threads",
         "tags": [
           "messages"
+        ]
+      }
+    },
+    "/api/messaging": {
+      "get": {
+        "description": "Requires the operator role when sign-in is enabled. Platform credentials can only be stored on the controller host.",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessagingStatus"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "GET messaging",
+        "tags": [
+          "messaging"
+        ]
+      }
+    },
+    "/api/messaging/{platform}": {
+      "delete": {
+        "description": "Requires the operator role when sign-in is enabled. Platform credentials can only be stored on the controller host.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "platform",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessagingConnection"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "DELETE messaging/{platform}",
+        "tags": [
+          "messaging"
+        ]
+      },
+      "put": {
+        "description": "Requires the operator role when sign-in is enabled. Platform credentials can only be stored on the controller host.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "platform",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MessagingConnect"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessagingConnection"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "PUT messaging/{platform}",
+        "tags": [
+          "messaging"
+        ]
+      }
+    },
+    "/api/messaging/{platform}/pair": {
+      "post": {
+        "description": "Requires the operator role when sign-in is enabled. Platform credentials can only be stored on the controller host.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "platform",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MessagingPairRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessagingPairCode"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "POST messaging/{platform}/pair",
+        "tags": [
+          "messaging"
+        ]
+      }
+    },
+    "/api/messaging/{platform}/test": {
+      "post": {
+        "description": "Requires the operator role when sign-in is enabled. Platform credentials can only be stored on the controller host.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "platform",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MessagingTest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessagingQueued"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "POST messaging/{platform}/test",
+        "tags": [
+          "messaging"
+        ]
+      }
+    },
+    "/api/messaging/{platform}/users/{user}": {
+      "put": {
+        "description": "Requires the operator role when sign-in is enabled. Platform credentials can only be stored on the controller host.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "platform",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "user",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MessagingUserSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessagingPeer"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "PUT messaging/{platform}/users/{user}",
+        "tags": [
+          "messaging"
         ]
       }
     },

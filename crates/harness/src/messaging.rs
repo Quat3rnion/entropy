@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub mod gateway;
 mod transfer;
 pub use transfer::{TransferSettings, TransferStats, TransferredFile};
 pub(crate) use transfer::{Upload, MAX_FILES};

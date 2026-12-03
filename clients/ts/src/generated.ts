@@ -9067,6 +9067,305 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/messaging": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * GET messaging
+         * @description Requires the operator role when sign-in is enabled. Platform credentials can only be stored on the controller host.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MessagingStatus"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/messaging/{platform}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * PUT messaging/{platform}
+         * @description Requires the operator role when sign-in is enabled. Platform credentials can only be stored on the controller host.
+         */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    platform: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["MessagingConnect"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MessagingConnection"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        /**
+         * DELETE messaging/{platform}
+         * @description Requires the operator role when sign-in is enabled. Platform credentials can only be stored on the controller host.
+         */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    platform: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MessagingConnection"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/messaging/{platform}/pair": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * POST messaging/{platform}/pair
+         * @description Requires the operator role when sign-in is enabled. Platform credentials can only be stored on the controller host.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    platform: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["MessagingPairRequest"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MessagingPairCode"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/messaging/{platform}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * POST messaging/{platform}/test
+         * @description Requires the operator role when sign-in is enabled. Platform credentials can only be stored on the controller host.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    platform: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["MessagingTest"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MessagingQueued"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/messaging/{platform}/users/{user}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * PUT messaging/{platform}/users/{user}
+         * @description Requires the operator role when sign-in is enabled. Platform credentials can only be stored on the controller host.
+         */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    platform: string;
+                    user: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["MessagingUserSettings"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MessagingPeer"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/model-routes": {
         parameters: {
             query?: never;
@@ -18190,6 +18489,73 @@ export interface components {
             payload: {
                 [key: string]: unknown;
             };
+        };
+        MessagingConnect: {
+            project_id: string;
+        };
+        MessagingConnection: {
+            /** @description Whether there is a configuration, not a successful network connection. */
+            connected: boolean;
+        };
+        MessagingPairCode: {
+            /** @description One-time code to send from the user's private conversation. */
+            code: string;
+            /** @description Unix time in seconds. */
+            expires_at: number;
+            /** @description Email only: a private key to prove ownership on subsequent messages. Only returned at issue time. */
+            mail_proof?: string;
+        };
+        MessagingPairRequest: {
+            /** @enum {unknown} */
+            role: "viewer" | "operator";
+        };
+        MessagingPeer: {
+            allowed: boolean;
+            id: string;
+            /** @enum {unknown} */
+            platform: "discord" | "telegram" | "slack" | "email" | "matrix";
+            preferences: components["schemas"]["MessagingPreferences"];
+            /** @enum {unknown} */
+            role: "viewer" | "operator";
+            user: string;
+        };
+        MessagingPreferences: {
+            cards?: boolean;
+            chat?: boolean;
+            forge?: boolean;
+            hosts?: boolean;
+            requests?: boolean;
+            spending?: boolean;
+        };
+        MessagingQueued: {
+            /** @constant */
+            queued: true;
+        };
+        MessagingStatus: {
+            platforms: {
+                config: null | components["schemas"]["MessagingConnect"];
+                credentials: {
+                    name: string;
+                    stored: boolean;
+                }[];
+                failed_deliveries: number;
+                paired_users: components["schemas"]["MessagingPeer"][];
+                /** @enum {unknown} */
+                platform: "discord" | "telegram" | "slack" | "email" | "matrix";
+                retry_at: number | null;
+                /** @enum {unknown} */
+                state: "disconnected" | "connecting" | "connected" | "credentials_missing" | "reconnect_required" | "unavailable";
+            }[];
+        };
+        MessagingTest: {
+            /** @description ID of an allowed paired user. */
+            user: string;
+        };
+        MessagingUserSettings: {
+            allowed: boolean;
+            preferences: components["schemas"]["MessagingPreferences"];
+            /** @enum {unknown} */
+            role: "viewer" | "operator";
         };
         NewCard: {
             body?: string;

@@ -8,6 +8,7 @@
   import SchedulesPanel from './SchedulesPanel.svelte';
   import ProfilesPanel from './ProfilesPanel.svelte';
   import NotificationsPanel from './NotificationsPanel.svelte';
+  import MessagingPanel from './MessagingPanel.svelte';
   import RuntimePanel from './RuntimePanel.svelte';
   import LspPanel from './LspPanel.svelte';
   import ProvidersView from './ProvidersView.svelte';
@@ -33,7 +34,7 @@
   import {fireworkAudio} from '../lib/fireworkAudio.js';
   // Every group says whose setting it is.
   const GROUPS = [
-    ['Controller', 'Global', 'These settings belong to the controller and apply to every project.', [['health', 'Health'], ['security', 'Security'], ['auth', 'Access'], ['notifications', 'Notifications'], ['usage', 'Usage'], ['runtime', 'Runtime'], ['lsp', 'Language servers'], ['plugins', 'Plugins']]],
+    ['Controller', 'Global', 'These settings belong to the controller and apply to every project.', [['health', 'Health'], ['security', 'Security'], ['auth', 'Access'], ['notifications', 'Notifications'], ['messaging', 'Messaging'], ['usage', 'Usage'], ['runtime', 'Runtime'], ['lsp', 'Language servers'], ['plugins', 'Plugins']]],
     ['Models and agents', 'Global and project', 'Providers and tool permissions are global. Agents are global, and a project can override one by name.', [['providers', 'Providers'], ['agents', 'Agents'], ['permissions', 'Tool permissions']]],
     ['Project', 'Project', 'These settings belong to the open project.', [['location', 'Project location'], ['project', 'Publication policy'], ['forge-activity', 'Forge activity'], ['environments', 'Environments'], ['spending', 'Spending limits'], ['profiles', 'Profiles'], ['schedules', 'Schedules']]],
     ['This browser', 'Browser only', 'These live in this browser or this tab. The controller does not keep them.', [['display', 'Display'], ['receipts', "This tab's action log"]]]
@@ -225,6 +226,8 @@
 
     {:else if ui.cc === 'environments'}
       <EnvironmentsPanel />
+    {:else if ui.cc === 'messaging'}
+      <MessagingPanel />
     {:else if ui.cc === 'agents'}
       <AgentsView />
 
