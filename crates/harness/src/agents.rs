@@ -27,6 +27,10 @@ pub struct AgentDefinition {
     pub system_prompt: String,
     /// Model selection.
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planner_model: Option<crate::model_routing::PhaseTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_model: Option<crate::model_routing::PhaseTarget>,
     /// Tool allowlist configuration. The caller enforces it.
     pub tool_allow: Vec<String>,
     /// Project or global scope.
@@ -119,6 +123,27 @@ impl AgentRegistry {
             "SELECT definition FROM scoped_agent_definitions ORDER BY name, project_id",
             [],
         )
+    }
+
+    /// Change only model phase selection. Preserve identity and permissions.
+    pub(crate) fn set_phase_models(
+        &self,
+        name: &str,
+        scope: &AgentScope,
+        planner: Option<crate::model_routing::PhaseTarget>,
+        editor: Option<crate::model_routing::PhaseTarget>,
+    ) -> Result<Option<AgentDefinition>, String> {
+        let conn = self.conn()?;
+        let project = scope_key(scope)?;
+        let saved = conn.query_row(
+            "UPDATE scoped_agent_definitions
+             SET definition = json_set(definition, '$.planner_model', json(?3), '$.editor_model', json(?4))
+             WHERE project_id=?1 AND name=?2 RETURNING definition",
+            params![project, name, serde_json::to_string(&planner).map_err(|e| e.to_string())?,
+                serde_json::to_string(&editor).map_err(|e| e.to_string())?],
+            |row| row.get::<_, String>(0),
+        ).optional().map_err(storage_error)?;
+        saved.as_deref().map(decode).transpose()
     }
 
     /// Register an inheritable global definition. Rejects a duplicate
@@ -240,6 +265,8 @@ impl AgentRegistry {
                                 completion. Ask the operator before taking actions that require approval."
                     .into(),
                 model: String::new(),
+                planner_model: None,
+                editor_model: None,
                 tool_allow: Vec::new(),
                 scope: AgentScope::Global,
             }))

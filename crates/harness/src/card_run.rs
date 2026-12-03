@@ -11,6 +11,8 @@ use crate::agent::{AgentLoop, ProjectPolicy, RunOptions};
 use crate::board::plan::{Draft, State as PlanState};
 use crate::board::{Card, CardStatus};
 use crate::chat_model::ChatEvent;
+use crate::model_routing::{ModelTarget, PhaseTarget, RunPhase};
+use crate::provider_queue::QueuedItem;
 use crate::tools::{ToolContext, ToolRegistry, ToolServices};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -191,6 +193,8 @@ pub struct CardRunPolicy {
     pub router_builder: Option<Box<dyn Fn() -> crate::agent::InferenceRouter + Send + Sync>>,
     /// The agent definition for the run (tool allowlist, prompts).
     pub agent: Option<crate::agents::AgentDefinition>,
+    /// Time a phase can wait in the live run before releasing the worker slot.
+    pub phase_queue_wait: Option<Duration>,
 }
 
 fn policy_for(
@@ -438,19 +442,196 @@ fn before_model_failure(
     })
 }
 
+/// Queue admission belongs to the live attempt. Never leave an item for the
+/// drainer to replay after a stopped or unknown attempt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PhaseHandoff {
+    pub queue_id: String,
+    pub session_id: String,
+    pub phase: RunPhase,
+    pub model: ModelTarget,
+    fallbacks: Vec<ModelTarget>,
+    draft: Option<Draft>,
+    editor_after_planner: Option<PhaseTarget>,
+    profile_fingerprint: Option<[u8; 32]>,
+}
+
+fn profile_fingerprint(
+    profile: Option<&crate::agents::AgentDefinition>,
+) -> Result<Option<[u8; 32]>, String> {
+    use sha2::{Digest, Sha256};
+    profile
+        .map(|profile| {
+            serde_json::to_vec(profile)
+                .map(|data| Sha256::digest(data).into())
+                .map_err(|err| err.to_string())
+        })
+        .transpose()
+}
+
+struct PhaseRequest<'a> {
+    role: RunPhase,
+    target: Option<&'a PhaseTarget>,
+    draft: Option<&'a Draft>,
+    editor_after_planner: Option<&'a PhaseTarget>,
+}
+
+impl<'a> PhaseRequest<'a> {
+    fn planner(target: Option<&'a PhaseTarget>, editor: Option<&'a PhaseTarget>) -> Self {
+        Self {
+            role: RunPhase::Planner,
+            target,
+            draft: None,
+            editor_after_planner: editor,
+        }
+    }
+
+    fn editor(target: Option<&'a PhaseTarget>, draft: Option<&'a Draft>) -> Self {
+        Self {
+            role: RunPhase::Editor,
+            target,
+            draft,
+            editor_after_planner: None,
+        }
+    }
+}
+
+enum PhaseError {
+    Agent(crate::agent::AgentError),
+    Park(Box<PhaseHandoff>),
+}
+
+impl From<crate::agent::AgentError> for PhaseError {
+    fn from(error: crate::agent::AgentError) -> Self {
+        Self::Agent(error)
+    }
+}
+
+impl From<String> for PhaseError {
+    fn from(error: String) -> Self {
+        Self::Agent(crate::agent::AgentError::Tool(error))
+    }
+}
+
+fn admit_phase(
+    controller: &crate::controller::Controller,
+    card: &Card,
+    worker: &crate::lifecycle::WorkerRun,
+    provider: &str,
+    cancellation: &crate::subagents::Cancellation,
+    budget_deadline: Option<std::time::Instant>,
+    wait: Duration,
+) -> Result<Result<crate::concurrency::OwnedPermit, QueuedItem>, String> {
+    let item = controller
+        .queue
+        .enqueue(provider, "card_phase", &card.id, &card.project_id)?;
+    struct Waiter<'a>(&'a crate::provider_queue::ProviderQueue, Option<&'a str>);
+    impl Drop for Waiter<'_> {
+        fn drop(&mut self) {
+            if let Some(id) = self.1 {
+                let _ = self.0.remove(id);
+            }
+        }
+    }
+    let mut waiter = Waiter(&controller.queue, Some(&item.id));
+    let started = std::time::Instant::now();
+    let mut heartbeat = started;
+    loop {
+        if cancellation.stopped() {
+            return Err("Session stopped by the operator.".into());
+        }
+        let now = std::time::Instant::now();
+        if budget_deadline.is_some_and(|deadline| now >= deadline) {
+            return Err("Card budget: duration limit reached".into());
+        }
+        if controller.queue.is_first(&item)? {
+            match controller
+                .gate
+                .acquire_owned(provider, Duration::from_millis(100))
+            {
+                Ok(permit) => return Ok(Ok(permit)),
+                Err(crate::concurrency::GateError::Busy { .. }) => {}
+                Err(err) => return Err(err.to_string()),
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if now.duration_since(started) >= wait {
+            waiter.1 = None;
+            drop(waiter);
+            return Ok(Err(item));
+        }
+        if now >= heartbeat {
+            controller
+                .lifecycle
+                .heartbeat(&worker.id, "waiting for model phase capacity", None)
+                .map_err(|err| err.to_string())?;
+            heartbeat = now + Duration::from_secs(2);
+        }
+    }
+}
+
 /// Run one card end to end through reservation, agent execution and verification.
 pub fn run_card(
     controller: &crate::controller::Controller,
     card_id: &str,
     run: &CardRunPolicy,
 ) -> Result<CardRunOutcome, String> {
+    run_card_stream(controller, card_id, run, None)
+}
+
+pub(crate) struct QueuedPhase {
+    pub intent: String,
+    pub handoff: PhaseHandoff,
+    pub permit: crate::concurrency::OwnedPermit,
+}
+
+fn waiting_for_model(card: &Card) -> CardRunOutcome {
+    CardRunOutcome {
+        card_id: card.id.clone(),
+        status: "waiting_on_model".into(),
+        card_state: CardStatus::Blocked,
+        steps: 0,
+        checks: json!({"regression":"not_run","base":"not_run"}),
+        error: None,
+        steps_summary: Vec::new(),
+        instructions: Vec::new(),
+    }
+}
+
+fn editor_goal(goal: &str, focus: &BTreeSet<String>, plan: &Draft) -> (String, BTreeSet<String>) {
+    (
+        format!("{goal}\n\nChange plan from the planner:\n{}", json!(plan)),
+        focus.iter().chain(&plan.files).cloned().collect(),
+    )
+}
+
+pub(crate) fn resume_phase(
+    controller: &crate::controller::Controller,
+    card_id: &str,
+    queued: QueuedPhase,
+) -> Result<CardRunOutcome, String> {
+    run_card_stream(controller, card_id, &Default::default(), Some(queued))
+}
+
+fn run_card_stream(
+    controller: &crate::controller::Controller,
+    card_id: &str,
+    run: &CardRunPolicy,
+    queued: Option<QueuedPhase>,
+) -> Result<CardRunOutcome, String> {
     let stream = controller.card_streams.start(card_id);
+    if queued.is_some() && stream.is_none() {
+        let card = controller.board.card(card_id).map_err(|e| e.to_string())?;
+        return Ok(waiting_for_model(&card));
+    }
     let result = run_card_inner(
         controller,
         card_id,
         run,
         stream.as_ref().map(|scope| &scope.stream),
         None,
+        queued,
     );
     if let Some(scope) = stream {
         match &result {
@@ -474,7 +655,7 @@ pub(crate) fn run_sibling(
     policy: &CardRunPolicy,
     sibling: SiblingRun,
 ) -> Result<CardRunOutcome, String> {
-    run_card_inner(controller, card_id, policy, None, Some(sibling))
+    run_card_inner(controller, card_id, policy, None, Some(sibling), None)
 }
 
 fn run_card_inner(
@@ -483,6 +664,7 @@ fn run_card_inner(
     run: &CardRunPolicy,
     stream: Option<&Arc<CardStream>>,
     sibling: Option<SiblingRun>,
+    mut queued: Option<QueuedPhase>,
 ) -> Result<CardRunOutcome, String> {
     let card = controller.board.card(card_id).map_err(|e| e.to_string())?;
     let comparing = sibling.is_some();
@@ -536,8 +718,17 @@ fn run_card_inner(
                 })
         })
         .transpose()?;
-    let agent = assigned_agent.as_ref().or(run.agent.as_ref());
+    let mut agent = assigned_agent.as_ref().or(run.agent.as_ref());
     if card.status == CardStatus::Blocked {
+        if queued.is_none()
+            && controller
+                .board
+                .model_phase_wait(card_id)
+                .map_err(|e| e.to_string())?
+                .is_some()
+        {
+            return Ok(waiting_for_model(&card));
+        }
         if controller
             .board
             .spending_block(card_id)
@@ -623,16 +814,63 @@ fn run_card_inner(
         .overrides
         .get(card_id)
         .map_err(|e| e.to_string())?;
-    let planning = !comparing
-        && card.plan.as_ref().map_or_else(
-            || {
-                override_
-                    .as_ref()
-                    .and_then(|row| row.plan_mode)
-                    .unwrap_or(settings.plan_mode)
-            },
-            |plan| plan.state != PlanState::Approved,
-        );
+    let worker_profile = if !comparing && agent.is_none() {
+        controller.agents.resolve("worker", &card.project_id)?
+    } else {
+        None
+    };
+    let profile = agent.or(worker_profile.as_ref());
+    let planner_target = override_
+        .as_ref()
+        .and_then(|row| row.planner_model.as_ref())
+        .or_else(|| profile.and_then(|agent| agent.planner_model.as_ref()));
+    let editor_target = override_
+        .as_ref()
+        .and_then(|row| row.editor_model.as_ref())
+        .or_else(|| profile.and_then(|agent| agent.editor_model.as_ref()));
+    let phases = (!comparing)
+        .then(|| planner_target.zip(editor_target))
+        .flatten();
+    let resumed = queued.as_ref().map(|queued| queued.handoff.clone());
+    if phases.is_some() || resumed.is_some() {
+        agent = profile;
+    }
+    if let Some(queued) = &queued {
+        if profile_fingerprint(agent)? != queued.handoff.profile_fingerprint {
+            let reason = "The agent profile changed while the model phase was queued. Review the profile before starting a new run.";
+            controller
+                .board
+                .cancel_model_phase(card_id, &queued.intent, reason)
+                .map_err(|err| err.to_string())?;
+            controller.queue.remove(&queued.handoff.queue_id)?;
+            controller
+                .sessions
+                .set_status(
+                    &queued.handoff.session_id,
+                    crate::sessions::SessionStatus::Failed,
+                )
+                .map_err(|err| err.to_string())?;
+            return Ok(CardRunOutcome {
+                status: "blocked".into(),
+                error: Some(reason.into()),
+                ..waiting_for_model(&card)
+            });
+        }
+    }
+    let planning = if let Some(resumed) = &resumed {
+        resumed.phase == RunPhase::Planner && resumed.editor_after_planner.is_none()
+    } else {
+        !comparing
+            && card.plan.as_ref().map_or_else(
+                || {
+                    override_
+                        .as_ref()
+                        .and_then(|row| row.plan_mode)
+                        .unwrap_or(settings.plan_mode)
+                },
+                |plan| plan.state != PlanState::Approved,
+            )
+    };
     let assembling = !planning
         && controller
             .board
@@ -677,6 +915,12 @@ fn run_card_inner(
     // A card already Ready (or triaged back and re-promoted) stays as is.
     let wait = if comparing {
         None
+    } else if let Some(queued) = &queued {
+        if !controller.reserve_model_phase(&card, &queued.intent)? {
+            return Ok(waiting_for_model(&card));
+        }
+        controller.queue.remove(&queued.handoff.queue_id)?;
+        None
     } else {
         let current = controller.board.card(card_id).map_err(|e| e.to_string())?;
         if current.status != CardStatus::Ready {
@@ -719,7 +963,7 @@ fn run_card_inner(
     let agent_name = agent
         .map(|agent| agent.name.clone())
         .unwrap_or_else(|| "worker".to_string());
-    let (worker, base, provider) = match sibling {
+    let (worker, base, mut provider) = match sibling {
         Some(run) => (run.worker, Some(run.base), Some(run.provider)),
         None => (
             controller
@@ -747,6 +991,7 @@ fn run_card_inner(
     } else {
         card.plan.clone()
     };
+    let automatic_plan = phases.is_some() && !planning && active_plan.is_none();
     let budget_started = std::time::Instant::now();
     let deadline = match assignment
         .as_ref()
@@ -778,14 +1023,40 @@ fn run_card_inner(
     // Each run gets a linked session. Capture the previous one before linking.
     #[cfg(target_os = "linux")]
     let previous_sessions = controller.sessions.card_sessions(card_id);
-    let session = controller
-        .sessions
-        .create(&agent_name, &card.project_id, &card.title)
-        .map_err(|error| error.to_string())?;
-    controller
-        .sessions
-        .link_card(&card.id, &session.id)
-        .map_err(|error| error.to_string())?;
+    let session = if let Some(queued) = &queued {
+        let id = &queued.handoff.session_id;
+        let Some(session) = controller.sessions.get(id).map_err(|err| err.to_string())? else {
+            return before_model_failure(
+                controller,
+                &card,
+                &worker,
+                "The parked phase session no longer exists.",
+            );
+        };
+        if session.status != crate::sessions::SessionStatus::Waiting {
+            return before_model_failure(
+                controller,
+                &card,
+                &worker,
+                "The parked phase session is not waiting.",
+            );
+        }
+        controller
+            .sessions
+            .set_status(id, crate::sessions::SessionStatus::Running)
+            .map_err(|err| err.to_string())?;
+        session
+    } else {
+        let session = controller
+            .sessions
+            .create(&agent_name, &card.project_id, &card.title)
+            .map_err(|err| err.to_string())?;
+        controller
+            .sessions
+            .link_card(&card.id, &session.id)
+            .map_err(|err| err.to_string())?;
+        session
+    };
     ctx.services.attachment_scope = Some((controller.attachments.clone(), session.id.clone()));
     let cancellation = crate::subagents::Cancellation::new(&controller.sessions, &session.id)
         .with_deadline(deadline);
@@ -801,121 +1072,174 @@ fn run_card_inner(
 
     // Without an injected router the run uses the configured provider, the
     // same model chat uses, and holds a concurrency permit for its duration.
-    let provider = match provider {
-        Some(routed) => Some((routed.provider, routed.remaining, Some(routed.permit))),
-        None => controller
-            .agent_provider(&card.project_id, &card.id, &agent_name)
-            .map(|(provider, remaining)| (provider, remaining, None)),
-    };
-    let loop_ = match &run.router_builder {
-        Some(builder) => AgentLoop::new(builder(), ToolRegistry::builtins()),
-        None => match provider {
-            Some((provider, remaining, permit))
-                if !policy.offline
-                    && (!comparing
-                        || !policy.local_only
-                        || provider.kind == crate::provider_config::ProviderKind::Local) =>
-            {
-                let permit = match permit
-                    .map_or_else(|| controller.gate.try_acquire_owned(&provider.id), Ok)
+    let mut model_loop = |phase: Option<&PhaseRequest<'_>>,
+                          read_only: bool|
+     -> Result<(AgentLoop, ProjectPolicy), PhaseError> {
+        let mut policy = policy;
+        let provider = if let Some(queued) = queued.take() {
+            let target = PhaseTarget::Direct {
+                provider_id: queued.handoff.model.provider_id,
+                model: queued.handoff.model.model,
+            };
+            Some((
+                controller
+                    .phase_targets(&card.project_id, &target, policy.local_only)
+                    .ok_or_else(|| {
+                        "The parked model phase no longer has a usable provider.".to_string()
+                    })?
+                    .0,
+                queued.handoff.fallbacks,
+                Some(queued.permit),
+            ))
+        } else if let Some(target) = phase
+            .and_then(|phase| phase.target)
+            .filter(|_| run.router_builder.is_none())
+        {
+            Some(
+                controller
+                    .phase_targets(&card.project_id, target, policy.local_only)
+                    .map(|(provider, remaining)| (provider, remaining, None))
+                    .ok_or_else(|| {
+                        "The selected model phase has no usable provider.".to_string()
+                    })?,
+            )
+        } else {
+            match provider.take() {
+                Some(routed) => Some((routed.provider, routed.remaining, Some(routed.permit))),
+                None => controller
+                    .agent_provider(&card.project_id, &card.id, &agent_name)
+                    .map(|(provider, remaining)| (provider, remaining, None)),
+            }
+        };
+        if phase.is_some() && policy.offline && run.router_builder.is_none() {
+            return Err("Model phases are not available with inference offline."
+                .to_string()
+                .into());
+        }
+        let loop_ = match &run.router_builder {
+            Some(builder) => AgentLoop::new(builder(), ToolRegistry::builtins()),
+            None => match provider {
+                Some((provider, remaining, permit))
+                    if !policy.offline
+                        && (!comparing
+                            || !policy.local_only
+                            || provider.kind == crate::provider_config::ProviderKind::Local) =>
                 {
-                    Ok(permit) => permit,
-                    Err(busy) => {
-                        let _ = controller.sessions.fail_running(&session.id);
-                        return before_model_failure(controller, &card, &worker, &busy.to_string());
-                    }
-                };
-                let secret = match controller.providers.resolve_secret(&provider.id) {
-                    Ok(secret) => secret,
-                    Err(error) => {
-                        let _ = controller.sessions.fail_running(&session.id);
-                        return before_model_failure(
+                    let permit = match permit {
+                        Some(permit) => permit,
+                        None if phase.is_some() => match admit_phase(
                             controller,
                             &card,
                             &worker,
-                            &error.to_string(),
-                        );
-                    }
-                };
-                let allow = agent.map_or(&[][..], |agent| std::slice::from_ref(&agent.tool_allow));
-                let mut schemas = match crate::subagents::schemas(
-                    controller,
-                    &card.project_id,
-                    &agent_name,
-                    allow,
-                    &[],
-                ) {
-                    Ok(schemas) => schemas,
-                    Err(error) => {
-                        let _ = controller.sessions.fail_running(&session.id);
-                        return before_model_failure(controller, &card, &worker, &error);
-                    }
-                };
-                if planning {
-                    schemas.retain(|schema| {
-                        schema["name"]
-                            .as_str()
-                            .is_some_and(crate::tool_permissions::CallPolicy::planning_tool)
-                    });
-                    for schema in &mut schemas {
-                        match schema["name"].as_str() {
-                            Some("board_inspect") => {
-                                schema["input_schema"] = json!({"type":"object","properties":{}});
+                            &provider.id,
+                            &cancellation,
+                            deadline,
+                            run.phase_queue_wait.unwrap_or(Duration::from_secs(45)),
+                        )? {
+                            Ok(permit) => permit,
+                            Err(item) => {
+                                let phase = phase.expect("queued model phase");
+                                return Err(PhaseError::Park(Box::new(PhaseHandoff {
+                                    queue_id: item.id,
+                                    session_id: session.id.clone(),
+                                    phase: phase.role,
+                                    model: ModelTarget {
+                                        provider_id: provider.id,
+                                        model: provider.model,
+                                    },
+                                    fallbacks: remaining,
+                                    draft: phase.draft.cloned(),
+                                    editor_after_planner: phase.editor_after_planner.cloned(),
+                                    profile_fingerprint: profile_fingerprint(agent)?,
+                                })));
                             }
-                            Some("diagnostics") => {
-                                schema["input_schema"]["required"] = json!(["path"]);
+                        },
+                        None => controller
+                            .gate
+                            .try_acquire_owned(&provider.id)
+                            .map_err(|e| e.to_string())?,
+                    };
+                    let secret = controller
+                        .providers
+                        .resolve_secret(&provider.id)
+                        .map_err(|e| e.to_string())?;
+                    let allow =
+                        agent.map_or(&[][..], |agent| std::slice::from_ref(&agent.tool_allow));
+                    let mut schemas = crate::subagents::schemas(
+                        controller,
+                        &card.project_id,
+                        &agent_name,
+                        allow,
+                        &[],
+                    )?;
+                    if read_only {
+                        schemas.retain(|schema| {
+                            schema["name"]
+                                .as_str()
+                                .is_some_and(crate::tool_permissions::CallPolicy::planning_tool)
+                        });
+                        for schema in &mut schemas {
+                            match schema["name"].as_str() {
+                                Some("board_inspect") => {
+                                    schema["input_schema"] =
+                                        json!({"type":"object","properties":{}});
+                                }
+                                Some("diagnostics") => {
+                                    schema["input_schema"]["required"] = json!(["path"]);
+                                }
+                                Some("ast") => {
+                                    schema["input_schema"]["properties"]["action"]["enum"] =
+                                        json!(["search"]);
+                                }
+                                _ => {}
                             }
-                            Some("ast") => {
-                                schema["input_schema"]["properties"]["action"]["enum"] =
-                                    json!(["search"]);
-                            }
-                            _ => {}
                         }
                     }
+                    if let Some(child) = &assignment {
+                        schemas.retain(|schema| {
+                            schema["name"]
+                                .as_str()
+                                .is_some_and(|name| child.tools.iter().any(|tool| tool == name))
+                        });
+                    }
+                    policy.inference = crate::chat_tools::ProviderAdapter::route_for(&provider);
+                    let mut adapter =
+                        crate::chat_tools::ProviderAdapter::new(provider, secret, schemas, None)
+                            .with_failover(
+                                permit,
+                                crate::chat_tools::Failover {
+                                    providers: controller.providers.clone(),
+                                    gate: controller.gate.clone(),
+                                    local_only: policy.local_only,
+                                },
+                                remaining,
+                            )
+                            .with_context_sink(crate::chat_tools::ContextSink {
+                                ledger: controller.usage.clone(),
+                                scope: "card".to_string(),
+                                scope_id: card.id.clone(),
+                            })
+                            .with_cancellation(cancellation.clone());
+                    if assignment.is_some() && phase.is_none() {
+                        adapter = adapter.without_transport_retries();
+                    }
+                    if let Some(stream) = stream.cloned() {
+                        adapter = adapter.with_observer(Arc::new(move |event| stream.event(event)));
+                    }
+                    AgentLoop::new(
+                        crate::agent::InferenceRouter::new(vec![Box::new(adapter)]),
+                        ToolRegistry::builtins(),
+                    )
                 }
-                if let Some(child) = &assignment {
-                    schemas.retain(|schema| {
-                        schema["name"]
-                            .as_str()
-                            .is_some_and(|name| child.tools.iter().any(|tool| tool == name))
-                    });
-                }
-                policy.inference = crate::chat_tools::ProviderAdapter::route_for(&provider);
-                let mut adapter =
-                    crate::chat_tools::ProviderAdapter::new(provider, secret, schemas, None)
-                        .with_failover(
-                            permit,
-                            crate::chat_tools::Failover {
-                                providers: controller.providers.clone(),
-                                gate: controller.gate.clone(),
-                                local_only: policy.local_only,
-                            },
-                            remaining,
-                        )
-                        .with_context_sink(crate::chat_tools::ContextSink {
-                            ledger: controller.usage.clone(),
-                            scope: "card".to_string(),
-                            scope_id: card.id.clone(),
-                        })
-                        .with_cancellation(cancellation.clone());
-                if assignment.is_some() {
-                    adapter = adapter.without_transport_retries();
-                }
-                if let Some(stream) = stream.cloned() {
-                    adapter = adapter.with_observer(Arc::new(move |event| stream.event(event)));
-                }
-                AgentLoop::new(
-                    crate::agent::InferenceRouter::new(vec![Box::new(adapter)]),
+                _ => AgentLoop::new(
+                    crate::agent::InferenceRouter::new(vec![Box::new(
+                        crate::agent::ScriptedModel::new(Vec::new()),
+                    )]),
                     ToolRegistry::builtins(),
-                )
-            }
-            _ => AgentLoop::new(
-                crate::agent::InferenceRouter::new(vec![Box::new(
-                    crate::agent::ScriptedModel::new(Vec::new()),
-                )]),
-                ToolRegistry::builtins(),
-            ),
-        },
+                ),
+            },
+        };
+        Ok((loop_, policy))
     };
     let answers =
         match controller
@@ -969,7 +1293,7 @@ fn run_card_inner(
     }
     #[cfg(target_os = "linux")]
     if let Some(ids) = previous_sessions.ok().filter(|_| !comparing) {
-        if let Some(previous) = ids.first() {
+        if let Some(previous) = ids.iter().find(|id| **id != session.id) {
             if let Ok(rows) = crate::terminal::summaries(
                 &controller.dir,
                 &card.project_id,
@@ -1016,10 +1340,10 @@ fn run_card_inner(
             focus_paths.extend(evidence.focus_paths);
         }
     }
-    let options = RunOptions {
+    let options = |read_only, phase, continue_run, focus_paths: &BTreeSet<String>| RunOptions {
         agent,
         repo_map: Some(crate::repo_map::Focus {
-            focus_paths: focus_paths.into_iter().take(64).collect(),
+            focus_paths: focus_paths.iter().take(64).cloned().collect(),
             mentions: format!(
                 "{} {}",
                 card.title,
@@ -1027,8 +1351,10 @@ fn run_card_inner(
             ),
             ..Default::default()
         }),
-        plan_read_only: planning,
-        tool_errors_to_model: planning,
+        plan_read_only: read_only,
+        tool_errors_to_model: read_only,
+        phase,
+        continue_run,
         providers: Some(controller.providers.as_ref()),
         permissions: Some(&controller.permissions),
         approval_wait: run.approval_wait,
@@ -1040,8 +1366,9 @@ fn run_card_inner(
         }),
         lifecycle: Some(&controller.lifecycle),
         run_id: Some(&worker.id),
+        card_attempt: phase.map(|_| worker.attempt_id.as_str()),
         route_key: Some(&card.id),
-        checkpoint: (!planning).then_some(crate::checkpoints::RunScope {
+        checkpoint: (!read_only).then_some(crate::checkpoints::RunScope {
             store: &controller.checkpoints,
             session: Some(&session.id),
             card: Some((card_id, &worker.attempt_id)),
@@ -1066,7 +1393,145 @@ fn run_card_inner(
     // a plain run() dropped them all.
     let mut instructions = crate::instructions::Instructions::new(Some(&directory), None);
     instructions.load_initial(&controller.dir, &project.instructions);
-    let steps = loop_.run_with_instructions(&goal, policy, &ctx, options, Some(&mut instructions));
+    let mut run_phase =
+        |goal: &str, phase: Option<PhaseRequest<'_>>, read_only, focus: &BTreeSet<String>| {
+            let (loop_, policy) = model_loop(phase.as_ref(), read_only)?;
+            loop_
+                .run_with_instructions(
+                    goal,
+                    policy,
+                    &ctx,
+                    options(
+                        read_only,
+                        phase.as_ref().map(|p| p.role),
+                        phase.is_some_and(|p| p.editor_after_planner.is_some()),
+                        focus,
+                    ),
+                    Some(&mut instructions),
+                )
+                .map_err(PhaseError::Agent)
+        };
+    let mut run_with_draft = |planner, editor: &PhaseTarget| {
+        run_phase(
+            &goal,
+            Some(PhaseRequest::planner(planner, Some(editor))),
+            true,
+            &focus_paths,
+        )
+        .and_then(|mut steps| {
+            // Start with the plan, not the planner's research transcript. The
+            // editor's adapter uses its own context window and token budget.
+            let plan = controller
+                .sessions
+                .last_assistant(&session.id)
+                .map_err(|e| crate::agent::AgentError::Tool(e.to_string()))?
+                .ok_or_else(|| {
+                    crate::agent::AgentError::Tool("The planner did not finish with a plan.".into())
+                })?;
+            if cancellation.stopped() {
+                return Err("Session stopped by the operator.".to_string().into());
+            }
+            let plan = Draft::parse(&plan).map_err(crate::agent::AgentError::Tool)?;
+            let (goal, focus) = editor_goal(&goal, &focus_paths, &plan);
+            steps.extend(run_phase(
+                &goal,
+                Some(PhaseRequest::editor(Some(editor), Some(&plan))),
+                false,
+                &focus,
+            )?);
+            Ok(steps)
+        })
+    };
+    let steps = match (resumed.as_ref(), phases) {
+        (Some(parked), _) if parked.phase == RunPhase::Planner => {
+            if let Some(editor) = &parked.editor_after_planner {
+                run_with_draft(None, editor)
+            } else {
+                run_phase(
+                    &goal,
+                    Some(PhaseRequest::planner(None, None)),
+                    true,
+                    &focus_paths,
+                )
+            }
+        }
+        (Some(parked), _) => {
+            if let Some(plan) = &parked.draft {
+                let (goal, focus) = editor_goal(&goal, &focus_paths, plan);
+                run_phase(
+                    &goal,
+                    Some(PhaseRequest::editor(None, Some(plan))),
+                    false,
+                    &focus,
+                )
+            } else {
+                run_phase(
+                    &goal,
+                    Some(PhaseRequest::editor(None, None)),
+                    false,
+                    &focus_paths,
+                )
+            }
+        }
+        (None, Some((planner, editor))) if automatic_plan => run_with_draft(Some(planner), editor),
+        (None, Some((planner, _))) if planning => run_phase(
+            &goal,
+            Some(PhaseRequest::planner(Some(planner), None)),
+            true,
+            &focus_paths,
+        ),
+        (None, Some((_, editor))) => run_phase(
+            &goal,
+            Some(PhaseRequest::editor(Some(editor), None)),
+            false,
+            &focus_paths,
+        ),
+        (None, None) => run_phase(&goal, None, planning, &focus_paths),
+    };
+    let steps = match steps {
+        Ok(steps) => Ok(steps),
+        Err(PhaseError::Agent(error)) => Err(error),
+        Err(PhaseError::Park(handoff)) => {
+            let intent = serde_json::to_string(&handoff).map_err(|err| err.to_string())?;
+            controller
+                .sessions
+                .set_status(&session.id, crate::sessions::SessionStatus::Waiting)
+                .map_err(|err| err.to_string())?;
+            controller
+                .lifecycle
+                .terminal(&worker.id, crate::lifecycle::TerminalKind::Completed)
+                .map_err(|err| err.to_string())?;
+            if !controller
+                .board
+                .release_for_model_phase(&worker.attempt_id, &intent)
+                .map_err(|err| err.to_string())?
+            {
+                controller.queue.remove(&handoff.queue_id)?;
+                return Err("The model phase no longer owns the card.".into());
+            }
+            if !controller.queue.contains(&handoff.queue_id)? {
+                // A concurrent queue cancellation may have removed the row
+                // between the last admission check and this durable handoff.
+                controller
+                    .board
+                    .cancel_model_phase(card_id, &intent, "The queued model phase was cancelled.")
+                    .map_err(|err| err.to_string())?;
+                controller
+                    .sessions
+                    .set_status(&session.id, crate::sessions::SessionStatus::Failed)
+                    .map_err(|err| err.to_string())?;
+            }
+            observer(ChatEvent::SessionEnded);
+            return Ok(waiting_for_model(&card));
+        }
+    };
+    // Errors before model dispatch do not pass through the agent's handoff.
+    if let Err(crate::agent::AgentError::Tool(_)) = &steps {
+        let _ = controller.sessions.fail_running(&session.id);
+        let _ = controller
+            .lifecycle
+            .terminal(&worker.id, crate::lifecycle::TerminalKind::Blocked);
+    }
     observer(ChatEvent::SessionEnded);
     #[cfg(target_os = "linux")]
     {

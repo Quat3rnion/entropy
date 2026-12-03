@@ -12,7 +12,7 @@
   import {api} from '../lib/api.js';
   import {ui} from '../lib/store.svelte.js';
   import {relTime} from '../lib/format.js';
-  import {PRESETS, KINDS, BUCKETS, DEFAULT_FILTERS, filtersFromSearch, filtersToSearch, clearStatsSearch, statsQuery, rangeOf, defaultBucket, customProblem,
+  import {PRESETS, KINDS, PHASES, BUCKETS, DEFAULT_FILTERS, filtersFromSearch, filtersToSearch, clearStatsSearch, statsQuery, rangeOf, defaultBucket, customProblem,
     fmtTokens, fmtUSD, fmtPct, fmtMs, fmtTps, fmtInt, costText, plural, sourceBadge, bucketLabel, zoneOf, localZone, pivotByModel, ratio, rowTokens} from '../lib/stats.js';
 
   const POLL_MS = 60000;
@@ -150,6 +150,9 @@
         <Combo label="Model" bind:value={filters.model} options={modelOpts} clearable empty={data ? 'No models in the statistics read so far.' : 'Models load with the statistics.'} placeholder="All models" fallback={filters.model} />
       </div>
       <div class="cluster st-segs">
+        <label class="field"><span>Phase</span><select value={filters.phase ?? 'all'} onchange={e => (filters.phase = e.currentTarget.value)}>
+          {#each PHASES as p (p)}<option value={p}>{p === 'all' ? 'All phases' : p === 'planner' ? 'Planner' : 'Editor'}</option>{/each}
+        </select></label>
         <div class="field"><span id="sf-kind">Kind</span><div class="seg" role="group" aria-labelledby="sf-kind" data-stats-kind>
           {#each KINDS as k (k)}<button type="button" aria-pressed={filters.kind === k} onclick={() => (filters.kind = k)}>{KIND_LABEL[k]}</button>{/each}</div></div>
         <div class="field"><span id="sf-bucket">Bucket <InfoNote topic="the bucket">Auto lets the controller choose: hours for two days or less, days up to 90 days, weeks beyond.</InfoNote></span><div class="seg" role="group" aria-labelledby="sf-bucket" data-stats-bucket>

@@ -7,9 +7,12 @@
   import ConfirmButton from './ConfirmButton.svelte';
   import ModelRoutes from './ModelRoutes.svelte';
   import AgentModelField from './AgentModelField.svelte';
+  import PhaseModelFields from './PhaseModelFields.svelte';
+  import {phaseKey, targetLabel} from '../lib/phaseModels.js';
   import {ui, submit, need, refreshAgents, projectRows, projectLabel} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
   const adminNeed = $derived(need('POST', '/agents'));
+  const phaseNeed = $derived(need('PATCH', '/agents/phase-models'));
   import {api, post, put, del, enc} from '../lib/api.js';
   import {projectOptions} from '../lib/format.js';
   import {agentGroups, agentPayload, agentToForm, agentProblem, promptProblem, toolsOf} from '../lib/orchestrator.js';
@@ -17,6 +20,8 @@
   let orch = $state(null), orchErr = $state(''), o = $state({name: '', soul_md: '', system_prompt: '', model: '', tools: ''});
   let globals = $state(null), globalErr = $state(''), pid = $state(ui.project), proj = $state(null), projErr = $state('');
   let ed = $state(null), a = $state({name: '', soul_md: '', system_prompt: '', model: '', tools: ''});
+  let phaseProfile = $state(null), planner = $state(null), editor = $state(null), phaseError = $state('');
+  const phaseDirty = $derived(phaseKey(planner) !== phaseKey(phaseProfile?.planner_model) || phaseKey(editor) !== phaseKey(phaseProfile?.editor_model));
   const blank = () => ({name: '', soul_md: '', system_prompt: '', model: '', tools: ''});
   const rows = $derived(projectRows().rows);
   const groups = $derived(agentGroups(globals, proj));
@@ -41,10 +46,10 @@
   async function loadProviders() { provErr = ''; providers = null; try { providers = await api('/providers'); } catch (e) { provErr = e.message; } }
   const reloadAll = async () => { await Promise.all([loadGlobals(), loadProject()]); refreshAgents(); };
   onMount(() => { loadOrch(); loadGlobals(); refreshAgents(); loadProviders(); });
-  $effect(() => { pid; ed = null; loadProject(); });
+  $effect(() => { pid; ed = null; phaseProfile = null; loadProject(); });
   $effect(() => { if (!pid && ui.project) pid = ui.project; });
 
-  const open = (scope, d) => { ed = {scope, name: d?.name ?? ''}; a = d ? agentToForm(d) : blank(); };
+  const open = (scope, d) => { phaseProfile = null; ed = {scope, name: d?.name ?? ''}; a = d ? agentToForm(d) : blank(); };
   const close = () => { ed = null; a = blank(); };
 
   const saveOrch = () => submit(async () => { await put('/agents/global', {name: o.name.trim() || 'orchestrator', soul_md: o.soul_md, system_prompt: o.system_prompt, model: o.model.trim(), tool_allow: toolsOf(o.tools), scope: 'global'}); await loadOrch(); refreshAgents(); }, 'Orchestrator saved.', 'orchestrator');
@@ -70,6 +75,22 @@
   }, s => `${s === 'global' ? 'Global' : 'Project'} agent ${nm} saved.`, nm); };
   const remove = (d, scope) => submit(async () => { await removeChecked(d.name, scope === 'global' ? 'global' : pid); if (ed?.name === d.name && ed.scope === (scope === 'global' ? 'global' : 'project')) close(); await reloadAll(); },
     scope === 'global' ? `Global agent ${d.name} removed.` : `Project agent ${d.name} removed.`, d.name);
+
+  function openPhase(d) {
+    close(); phaseProfile = d; phaseError = ''; planner = d.planner_model ?? null; editor = d.editor_model ?? null;
+  }
+  async function savePhase() {
+    if (!phaseDirty || phaseNeed || !phaseProfile) return;
+    const profile = phaseProfile;
+    phaseError = '';
+    const ok = await submit(async () => {
+      const {name, scope} = profile;
+      await api('/agents/phase-models', {method: 'PATCH', body: JSON.stringify({name, scope, planner_model: planner, editor_model: editor})});
+      if (phaseProfile === profile) phaseProfile = null;
+      await reloadAll();
+    }, 'Phase models saved.', profile.name);
+    if (!ok && phaseProfile === profile) phaseError = ui.failure;
+  }
 </script>
 
 {#snippet card(d, scope, kind)}
@@ -81,9 +102,14 @@
         {#if kind === 'inherited'}<span class="badge" data-tone="info"><span class="shape" aria-hidden="true"></span>inherited</span>{/if}
       </span></div>
     <p class="sub">model {model(d)} | tools {d.tool_allow.length}{d.tool_allow.length ? ': ' + d.tool_allow.join(', ') : ''}</p>
+    {#if d.planner_model || d.editor_model}
+      <p class="small wrap-any">Planner: {targetLabel(d.planner_model) || 'not set'} · Editor: {targetLabel(d.editor_model) || 'not set'}</p>
+    {/if}
     {#if kind !== 'inherited'}
       <div class="cluster" style="margin-top:var(--s-2)">
         <button class="btn small" disabled={ui.busy} onclick={() => open(scope, d)} aria-label="Edit {scope} agent {d.name}">Edit</button>
+        <button class="btn small" disabled={ui.busy || !!phaseNeed} onclick={() => openPhase(d)} aria-label="Set phase models for {scope} agent {d.name}">Phase models</button>
+        <RoleNeed need={phaseNeed} what="changing phase models" />
         <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(d, scope)} />
       </div>
       {#if kind === 'override'}<p class="hint">Deleting this override makes the global agent apply again in this project.</p>{/if}
@@ -149,6 +175,19 @@
     </div>
   </section>
 
+  {#if phaseProfile}
+    <section class="panel" aria-labelledby="agent-phase-h">
+      <header><h2 id="agent-phase-h">Phase models for {phaseProfile.name}</h2></header>
+      <form class="body form narrow" aria-label="Agent phase models" onsubmit={e => { e.preventDefault(); savePhase(); }}>
+        <PhaseModelFields bind:planner bind:editor project={phaseProfile.scope?.project} disabled={ui.busy || !!phaseNeed} />
+        {#if phaseError}<p class="note bad" role="alert" data-row-error>{phaseError}</p>{/if}
+        <div class="cluster">
+          <button class="btn primary" disabled={ui.busy || !!phaseNeed || !phaseDirty}>Save phase models</button>
+          <button type="button" class="btn" onclick={() => (phaseProfile = null)}>Cancel</button>
+        </div>
+      </form>
+    </section>
+  {/if}
   {#if ed}
     <section class="panel" id="ag-form" aria-labelledby="af-h">
       <header><h2 id="af-h">{ed.name ? 'Edit' : 'Add'} {ed.scope === 'global' ? 'global' : 'project'} agent{ed.scope === 'project' ? ` in ${projectLabel(pid)}` : ''}</h2></header>

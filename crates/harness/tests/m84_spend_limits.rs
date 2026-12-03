@@ -133,6 +133,8 @@ impl Fixture {
                 soul_md: String::new(),
                 system_prompt: "Review the fixture.".into(),
                 model: String::new(),
+                planner_model: None,
+                editor_model: None,
                 tool_allow: vec![],
                 scope: AgentScope::Project(self.project.clone()),
             })

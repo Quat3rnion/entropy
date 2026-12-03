@@ -3,7 +3,7 @@ use harness::model_routing::{ModelRoute, ModelTarget};
 use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
 use harness::server::Api;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Response, Server};
@@ -16,17 +16,38 @@ const TOOL: &str = r#"{"choices":[{"message":{"tool_calls":[{"id":"call","type":
 #[derive(Clone, Copy)]
 struct Reply(u16, &'static str, Option<&'static str>, bool);
 
-fn provider(
-    replies: Vec<Reply>,
-    observe: impl Fn() + Send + 'static,
-) -> (String, Arc<AtomicUsize>) {
+struct MockProvider {
+    calls: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+}
+
+impl MockProvider {
+    fn load(&self, order: Ordering) -> usize {
+        self.calls.load(order)
+    }
+}
+
+impl Drop for MockProvider {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+fn provider(replies: Vec<Reply>, observe: impl Fn() + Send + 'static) -> (String, MockProvider) {
     let server = Server::http("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", server.server_addr());
     let count = Arc::new(AtomicUsize::new(0));
     let seen = count.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let shutdown = stop.clone();
     std::thread::spawn(move || {
         let mut replies = replies.into_iter();
-        while let Ok(Some(mut request)) = server.recv_timeout(Duration::from_secs(8)) {
+        // A slow controller setup must not expire either listener before
+        // the first request, nor the fallback before the primary retries.
+        while !shutdown.load(Ordering::Acquire) {
+            let Ok(Some(mut request)) = server.recv_timeout(Duration::from_millis(100)) else {
+                continue;
+            };
             let mut input = String::new();
             request.as_reader().read_to_string(&mut input).unwrap();
             seen.fetch_add(1, Ordering::SeqCst);
@@ -46,7 +67,7 @@ fn provider(
             let _ = request.respond(response);
         }
     });
-    (endpoint, count)
+    (endpoint, MockProvider { calls: count, stop })
 }
 
 struct Fixture {
@@ -295,7 +316,7 @@ fn stream_cut_before_content_is_retried() {
         vec![Reply(200, EMPTY, None, true), Reply(200, DONE, None, true)],
         || {},
     );
-    let (b, _) = provider(vec![], || {});
+    let (b, _mock) = provider(vec![], || {});
     let sse = Fixture::new(&a, &b).chat();
     assert!(sse.contains("event: delta\ndata: \"done\""), "{sse}");
     assert_eq!(a_count.load(Ordering::SeqCst), 2);

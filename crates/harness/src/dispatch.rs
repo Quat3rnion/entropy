@@ -130,7 +130,7 @@ impl Dispatcher {
             } = decision
             {
                 if let Some(attempt) =
-                    self.claim_in(project_id, &card_id, &attempt_id, None, false)?
+                    self.claim_in(project_id, &card_id, &attempt_id, None, false, None)?
                 {
                     attempts.push(attempt);
                 }
@@ -151,7 +151,14 @@ impl Dispatcher {
         attempt_id: &str,
         lifecycle: &Lifecycle,
     ) -> Result<Option<Attempt>, BoardError> {
-        self.claim_in(project_id, card_id, attempt_id, Some(lifecycle), false)
+        self.claim_in(
+            project_id,
+            card_id,
+            attempt_id,
+            Some(lifecycle),
+            false,
+            None,
+        )
     }
 
     pub(crate) fn claim_best_of(
@@ -161,7 +168,25 @@ impl Dispatcher {
         attempt_id: &str,
         lifecycle: &Lifecycle,
     ) -> Result<Option<Attempt>, BoardError> {
-        self.claim_in(project_id, card_id, attempt_id, Some(lifecycle), true)
+        self.claim_in(project_id, card_id, attempt_id, Some(lifecycle), true, None)
+    }
+
+    pub(crate) fn claim_model_phase(
+        &self,
+        project_id: &str,
+        card_id: &str,
+        attempt_id: &str,
+        lifecycle: &Lifecycle,
+        handoff: &str,
+    ) -> Result<Option<Attempt>, BoardError> {
+        self.claim_in(
+            project_id,
+            card_id,
+            attempt_id,
+            Some(lifecycle),
+            false,
+            Some(handoff),
+        )
     }
 
     fn claim_in(
@@ -171,6 +196,7 @@ impl Dispatcher {
         attempt_id: &str,
         lifecycle: Option<&Lifecycle>,
         best_of: bool,
+        model_phase: Option<&str>,
     ) -> Result<Option<Attempt>, BoardError> {
         let db_error = |e: rusqlite::Error| BoardError::Io(format!("claim attempt: {e}"));
         let mut conn = self.board.conn_for_events()?;
@@ -192,7 +218,9 @@ impl Dispatcher {
         let payload: Option<String> = tx
             .query_row(
                 "SELECT payload FROM cards WHERE id = ?1 AND project_id = ?2
-                 AND (status = 'ready' OR (?3 AND status = 'running'))
+                 AND ((?5 IS NULL AND (status = 'ready' OR (?3 AND status = 'running')))
+                   OR (status='blocked' AND EXISTS(
+                     SELECT 1 FROM blocks WHERE card_id=?1 AND kind='waiting_on_model' AND reason=?5 AND active)))
                  AND NOT EXISTS (SELECT 1 FROM attempts WHERE id = ?4 OR (card_id = ?1
                                  AND NOT ?3 AND json_extract(payload, '$.finished_at') IS NULL))
                  AND NOT EXISTS (
@@ -200,7 +228,7 @@ impl Dispatcher {
                      WHERE deps.card_id = ?1 AND (parent.id IS NULL OR parent.project_id != ?2
                             OR parent.status NOT IN ('done', 'archived'))
                  )",
-                params![card_id, project_id, best_of, attempt_id],
+                params![card_id, project_id, best_of, attempt_id, model_phase],
                 |row| row.get(0),
             )
             .optional()
@@ -219,6 +247,12 @@ impl Dispatcher {
         };
         if best_of {
             batch::claimed(&tx, attempt_id, attempt.reserved_at)?;
+        }
+        if let Some(handoff) = model_phase {
+            tx.execute(
+                "UPDATE blocks SET active=0 WHERE card_id=?1 AND kind='waiting_on_model' AND reason=?2 AND active",
+                params![card_id, handoff],
+            ).map_err(db_error)?;
         }
         let attempt_payload =
             serde_json::to_string(&attempt).map_err(|e| BoardError::Corrupt(e.to_string()))?;

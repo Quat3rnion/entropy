@@ -25,6 +25,8 @@ impl Fixture {
                 soul_md: String::new(),
                 system_prompt: "Maintain the demo goal.".into(),
                 model: String::new(),
+                planner_model: None,
+                editor_model: None,
                 tool_allow: vec![],
                 scope: AgentScope::Project(project.clone()),
             })

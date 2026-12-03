@@ -1555,7 +1555,7 @@ impl Api {
                 Ok(report) => ok(report),
                 Err(err) => bad(&err),
             },
-            ("DELETE", ["api", "queue", id]) => match self.controller.queue.remove(id) {
+            ("DELETE", ["api", "queue", id]) => match self.controller.cancel_queue_item(id) {
                 Ok(removed) => ok(json!({"id": id, "removed": removed})),
                 Err(err) => bad(&err.to_string()),
             },
@@ -1775,6 +1775,9 @@ impl Api {
                     Ok(definition) => definition,
                     Err(err) => return bad(&err.to_string()),
                 };
+                if let Err(err) = self.controller.validate_agent_phase_targets(&definition) {
+                    return bad(&err);
+                }
                 match self.controller.agents.upsert_global(&definition) {
                     Ok(agent) => (201, serde_json::to_string(&agent).unwrap_or_default()),
                     Err(err) => bad(&err),
@@ -1793,6 +1796,9 @@ impl Api {
                         Err(err) => return bad(&err.to_string()),
                     };
                 definition.scope = crate::agents::AgentScope::Project(project_id.to_string());
+                if let Err(err) = self.controller.validate_agent_phase_targets(&definition) {
+                    return bad(&err);
+                }
                 match self.controller.agents.upsert(&definition) {
                     Ok(agent) => (201, serde_json::to_string(&agent).unwrap_or_default()),
                     Err(err) => bad(&err),
@@ -2419,11 +2425,48 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            ("PATCH", ["api", "agents", "phase-models"]) => {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Settings {
+                    name: String,
+                    scope: crate::agents::AgentScope,
+                    planner_model: Option<crate::model_routing::PhaseTarget>,
+                    editor_model: Option<crate::model_routing::PhaseTarget>,
+                }
+                let settings: Settings = match serde_json::from_str(body) {
+                    Ok(settings) => settings,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let project = match &settings.scope {
+                    crate::agents::AgentScope::Global => None,
+                    crate::agents::AgentScope::Project(id) => Some(id.as_str()),
+                };
+                if let Err(err) = self.controller.validate_phase_targets(
+                    project,
+                    settings.planner_model.iter().chain(&settings.editor_model),
+                ) {
+                    return bad(&err);
+                }
+                match self.controller.agents.set_phase_models(
+                    &settings.name,
+                    &settings.scope,
+                    settings.planner_model,
+                    settings.editor_model,
+                ) {
+                    Ok(Some(agent)) => ok(json!(agent)),
+                    Ok(None) => not_found("agent profile not found in this scope"),
+                    Err(err) => bad(&err),
+                }
+            }
             ("POST", ["api", "agents"]) => {
                 let definition: crate::agents::AgentDefinition = match serde_json::from_str(body) {
                     Ok(definition) => definition,
                     Err(err) => return bad(&err.to_string()),
                 };
+                if let Err(err) = self.controller.validate_agent_phase_targets(&definition) {
+                    return bad(&err);
+                }
                 match self.controller.agents.upsert(&definition) {
                     Ok(()) => (201, serde_json::to_string(&definition).unwrap_or_default()),
                     Err(err) => bad(&err),
@@ -2438,6 +2481,9 @@ impl Api {
                     Ok(definition) => definition,
                     Err(err) => return bad(&err.to_string()),
                 };
+                if let Err(err) = self.controller.validate_agent_phase_targets(&definition) {
+                    return bad(&err);
+                }
                 match self.controller.agents.set_global(&definition) {
                     Ok(()) => ok(json!(definition)),
                     Err(err) => bad(&err),
@@ -2931,6 +2977,46 @@ impl Api {
                         Ok(mode) => mode,
                         Err(_) => return bad("plan_mode must be true, false or null"),
                     };
+                let previous = match self.controller.overrides.get(card_id) {
+                    Ok(row) => row,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let target = |key: &str, saved| match payload.get(key) {
+                    Some(value) => serde_json::from_value::<
+                        Option<crate::model_routing::PhaseTarget>,
+                    >(value.clone()),
+                    None => Ok(saved),
+                };
+                let planner_model = match target(
+                    "planner_model",
+                    previous.as_ref().and_then(|row| row.planner_model.clone()),
+                ) {
+                    Ok(model) => model,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let editor_model = match target(
+                    "editor_model",
+                    previous.as_ref().and_then(|row| row.editor_model.clone()),
+                ) {
+                    Ok(model) => model,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                if payload.get("planner_model").is_some() || payload.get("editor_model").is_some() {
+                    let card = match self.controller.board.card(card_id) {
+                        Ok(card) => card,
+                        Err(err) => return bad(&err.to_string()),
+                    };
+                    if let Err(err) = self.controller.validate_phase_targets(
+                        Some(&card.project_id),
+                        payload
+                            .get("planner_model")
+                            .and(planner_model.as_ref())
+                            .into_iter()
+                            .chain(payload.get("editor_model").and(editor_model.as_ref())),
+                    ) {
+                        return bad(&err);
+                    }
+                }
                 let override_ = crate::overrides::ExecutionOverride {
                     card_id: card_id.to_string(),
                     model: payload["model"].as_str().map(str::to_string),
@@ -2956,6 +3042,8 @@ impl Api {
                     worktree: payload["worktree"].as_bool().unwrap_or(false),
                     auto_run: payload["auto_run"].as_bool().unwrap_or(false),
                     plan_mode,
+                    planner_model,
+                    editor_model,
                     auto_max_attempts: payload["auto_max_attempts"].as_u64().unwrap_or(3) as u32,
                     base_branch: payload["base_branch"].as_str().map(str::to_string),
                     revision: 0,
@@ -2967,6 +3055,8 @@ impl Api {
                         soul_md: String::new(),
                         system_prompt: String::new(),
                         model: String::new(),
+                        planner_model: None,
+                        editor_model: None,
                         tool_allow: Vec::new(),
                         scope: crate::agents::AgentScope::Global,
                     }
@@ -3778,6 +3868,13 @@ impl Api {
             view["publish"] = row.summary();
         }
         if card.status == crate::board::CardStatus::Blocked {
+            if let Ok(Some(intent)) = self.controller.board.model_phase_wait(&card.id) {
+                if let Ok(handoff) = serde_json::from_str::<crate::card_run::PhaseHandoff>(&intent)
+                {
+                    view["waiting_on_model"] =
+                        json!({"phase": handoff.phase, "model": handoff.model.model});
+                }
+            }
             match self.controller.board.active_forge_block(&card.id) {
                 Ok(Some((kind, data))) if kind == "waiting_on_forge" => {
                     if let Ok(wait) = serde_json::from_str::<crate::forge_wait::Parked>(&data) {
@@ -4150,6 +4247,9 @@ fn minimum_role(method: &str, route: &str) -> crate::auth::Role {
     }
     // Deciding an approval is operating work, not configuration.
     if area == "permissions" && segments.get(2) == Some(&"approvals") {
+        return Role::Operator;
+    }
+    if method == "PATCH" && segments.as_slice() == ["api", "agents", "phase-models"] {
         return Role::Operator;
     }
     if area == "projects" && segments.get(3) == Some(&"settings") {

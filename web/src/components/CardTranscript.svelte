@@ -24,6 +24,7 @@
   import {relTime, clock, redactText, shortId} from '../lib/format.js';
   import {rawSafe} from '../lib/git.js';
   import {transcriptItems, runChoices} from '../lib/toolfmt.js';
+  import {phaseLabel} from '../lib/phaseModels.js';
   let {card} = $props();
   const LONG = 8;
   let data = $state(undefined), err = $state(''), absent = $state(false), run = $state(''), sessions = $state(null), open = $state(false), forKey = '';
@@ -99,6 +100,9 @@
 {#if restore}<CheckpointRestore checkpoint={restore} onclose={() => (restore = null)} onredo={restore.session_id ? redo : undefined} />{/if}
 
 {#snippet msg(it, zen)}
+  {#if it.role === 'run_model'}
+    <span class="badge plain wrap" data-run-model={it.runModel?.phase}>{redactText(phaseLabel(it.runModel?.phase, it.runModel?.model))}</span>
+  {:else}
   <div class="ctr-msg" data-role={it.role}>
     {#if dense}<LineHead role={it.role} at={it.at} {zen} />{:else}
     <div class="between"><b class="xs" title={zen && it.at ? clock(it.at) : undefined}>{it.role}</b>{#if it.at}{#if zen}<time class="sr" datetime={it.at}>{clock(it.at)}</time>{:else}<time class="faint xs" datetime={it.at} title={clock(it.at)}>{relTime(it.at, ui.now)}</time>{/if}{/if}</div>{/if}
@@ -106,6 +110,7 @@
     {#if it.role === 'assistant_interrupted'}<span class="badge" data-tone="warn" data-interrupted>interrupted</span>{/if}
     {#if ['user', 'system', 'steer', 'queued'].includes(it.role)}{#if it.text}<p class="pre-wrap small">{redactText(it.text)}</p>{/if}{#if it.attachments?.length}<AttachmentList ids={it.attachments} />{/if}{:else if it.ref}<InteractionCard id={it.ref.id} where="card" />{:else}<AnswerText text={it.text} label="{it.role} message" compact />{/if}
   </div>
+  {/if}
 {/snippet}
 
 <details class="disclosure ctr" id="card-transcript" data-card-transcript bind:open>

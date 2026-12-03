@@ -896,6 +896,7 @@ export function transcriptItems(entries) {
     : e?.role === 'child_card' && parseChildCard(e.text) ? {i, at: e.at, role: 'child_card', child: parseChildCard(e.text)}
     : e?.role === 'subagent' && parseSubagentEntry(e.text) ? {i, at: e.at, role: 'subagent', sub: parseSubagentEntry(e.text)}
     : e?.role === 'interaction' && parseInteraction(e.text) ? {i, at: e.at, role: 'interaction', text: String(e.text ?? ''), ref: parseInteraction(e.text)}
+    : e?.role === 'run_model' ? {i, at: e.at, role: 'run_model', runModel: jsonOf(e.text)}
     : {i, at: e?.at, role: String(e?.role ?? ''), text: String(e?.text ?? ''), ...(e?.role === 'user' && e?.attachments?.length ? {attachments: e.attachments} : {})}));
   const {byCall, paired} = pairMessages(items, x => (x.role === 'tool' ? x.call : null), x => (x.role === 'message' ? x.msg : null));
   return items.flatMap((x, k) => (paired.has(k) ? [] : byCall.has(k) ? [{...x, call: {...x.call, messages: byCall.get(k)}}] : [x]));

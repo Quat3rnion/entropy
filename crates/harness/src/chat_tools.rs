@@ -1199,6 +1199,18 @@ impl ModelAdapter for ProviderAdapter {
         )
     }
 
+    fn phase_model(&self) -> Option<(String, Option<u64>, usize)> {
+        let active = self.active.lock().ok()?;
+        let provider = &active.provider;
+        let tool_tokens =
+            crate::compaction::estimate_tokens(&serde_json::to_string(&self.tools).ok()?);
+        Some((
+            provider.model.clone(),
+            provider.context_window(&provider.model),
+            tool_tokens,
+        ))
+    }
+
     fn infer(&self, messages: &[ModelMessage]) -> Result<ModelResponse, AgentError> {
         self.infer_with_spending(messages, None)
     }

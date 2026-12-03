@@ -238,7 +238,9 @@ export function agentGroups(globals, projectList) {
 }
 
 export const toolsOf = text => String(text ?? '').split(',').map(x => x.trim()).filter(Boolean);
-export const agentPayload = (f, scope) => ({name: f.name.trim(), soul_md: f.soul_md, system_prompt: f.system_prompt, model: f.model.trim(), tool_allow: toolsOf(f.tools), scope});
-export const agentToForm = d => ({name: d.name, soul_md: d.soul_md, system_prompt: d.system_prompt, model: d.model, tools: (d.tool_allow ?? []).join(', ')});
+export const agentPayload = (f, scope) => ({name: f.name.trim(), soul_md: f.soul_md, system_prompt: f.system_prompt, model: f.model.trim(), tool_allow: toolsOf(f.tools), scope,
+  ...(f.planner_model ? {planner_model: f.planner_model} : {}), ...(f.editor_model ? {editor_model: f.editor_model} : {})});
+export const agentToForm = d => ({name: d.name, soul_md: d.soul_md, system_prompt: d.system_prompt, model: d.model, tools: (d.tool_allow ?? []).join(', '),
+  ...(d.planner_model ? {planner_model: d.planner_model} : {}), ...(d.editor_model ? {editor_model: d.editor_model} : {})});
 export const promptProblem = f => (String(f.system_prompt ?? '').trim() ? '' : 'Enter a system prompt. The controller refuses an agent without one.');
 export const agentProblem = f => (!f.name.trim() ? 'Enter a name.' : !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(f.name.trim()) ? 'Use letters, digits, dots, dashes and underscores, starting with a letter or digit.' : promptProblem(f));

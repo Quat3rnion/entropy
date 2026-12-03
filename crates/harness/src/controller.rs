@@ -1057,6 +1057,17 @@ impl Controller {
             }
             let card_run = self.sessions.is_card_run(&session.id).unwrap_or(false);
             if card_run && session.status == crate::sessions::SessionStatus::Waiting {
+                let queued = session
+                    .card_id
+                    .as_deref()
+                    .and_then(|card| self.board.model_phase_wait(card).ok().flatten())
+                    .and_then(|intent| {
+                        serde_json::from_str::<crate::card_run::PhaseHandoff>(&intent).ok()
+                    })
+                    .is_some_and(|handoff| handoff.session_id == session.id);
+                if queued {
+                    continue;
+                }
                 let parked = self
                     .interactions
                     .list(crate::interactions::Filter {
@@ -1242,22 +1253,41 @@ impl Controller {
     /// dispatches. Items whose provider is still busy stay queued.
     pub fn drain_provider_queues(&self) -> Result<Value, String> {
         std::thread::scope(|workers| {
-            self.drain_provider_queues_in(|prepared| {
-                workers.spawn(move || crate::best_of::run(self, prepared));
-            })
+            self.drain_provider_queues_in(
+                |prepared| {
+                    workers.spawn(move || crate::best_of::run(self, prepared));
+                },
+                |card, queued| crate::card_run::resume_phase(self, card, queued).map(Some),
+            )
         })
     }
 
     pub(crate) fn spawn_queued_workers(self: &Arc<Self>) -> Result<Value, String> {
-        self.drain_provider_queues_in(|prepared| {
-            let c = Arc::clone(self);
-            std::thread::spawn(move || crate::best_of::run(&c, prepared));
-        })
+        self.drain_provider_queues_in(
+            |prepared| {
+                let c = Arc::clone(self);
+                std::thread::spawn(move || crate::best_of::run(&c, prepared));
+            },
+            |card, queued| {
+                let c = Arc::clone(self);
+                let card = card.to_owned();
+                std::thread::spawn(move || {
+                    if let Err(error) = crate::card_run::resume_phase(&c, &card, queued) {
+                        eprintln!("Could not resume queued model phase for card {card}: {error}");
+                    }
+                });
+                Ok(None)
+            },
+        )
     }
 
     fn drain_provider_queues_in(
         &self,
         mut launch: impl FnMut(crate::best_of::Prepared),
+        mut launch_phase: impl FnMut(
+            &str,
+            crate::card_run::QueuedPhase,
+        ) -> Result<Option<crate::card_run::CardRunOutcome>, String>,
     ) -> Result<Value, String> {
         let _drain = self.queue_drain.lock().map_err(|e| e.to_string())?;
         crate::best_of::enqueue(self)?;
@@ -1267,6 +1297,62 @@ impl Controller {
             // that defers again is re-queued at the back and must not be
             // picked up again in the same drain.
             for _ in 0..depth {
+                if let Some(item) = self
+                    .queue
+                    .head(&provider_id)?
+                    .filter(|item| item.kind == "card_phase")
+                {
+                    if self.card_streams.active(&item.target_id).is_some() {
+                        // A live waiter removes its own row or parks the card.
+                        break;
+                    }
+                    let Some((intent, handoff)) = self.queued_model_phase(&item)? else {
+                        self.queue.remove(&item.id)?;
+                        continue;
+                    };
+                    let session = self
+                        .sessions
+                        .get(&handoff.session_id)
+                        .map_err(|e| e.to_string())?;
+                    if session.is_none_or(|s| s.status != crate::sessions::SessionStatus::Waiting) {
+                        self.board
+                            .cancel_model_phase(
+                                &item.target_id,
+                                &intent,
+                                "The queued model phase was stopped.",
+                            )
+                            .map_err(|e| e.to_string())?;
+                        self.queue.remove(&item.id)?;
+                        continue;
+                    }
+                    let Ok(permit) = self.gate.try_acquire_owned(&provider_id) else {
+                        break;
+                    };
+                    let outcome = launch_phase(
+                        &item.target_id,
+                        crate::card_run::QueuedPhase {
+                            intent,
+                            handoff,
+                            permit,
+                        },
+                    )?;
+                    let Some(outcome) = outcome else {
+                        // The worker takes ownership of this head item.
+                        report["ran"] = json!(report["ran"].as_u64().unwrap_or(0) + 1);
+                        break;
+                    };
+                    if outcome.status == "waiting_on_model" {
+                        report["deferred"] = json!(report["deferred"].as_u64().unwrap_or(0) + 1);
+                        break;
+                    }
+                    let key = if outcome.status == "failed" {
+                        "failed"
+                    } else {
+                        "ran"
+                    };
+                    report[key] = json!(report[key].as_u64().unwrap_or(0) + 1);
+                    continue;
+                }
                 // Probe for capacity, then release it: the run takes its own
                 // permit. Holding this one made every run at a cap of 1 defer
                 // and re-queue forever.
@@ -1409,6 +1495,38 @@ impl Controller {
         else {
             return Ok(false);
         };
+        self.record_reservation(card, &attempt)?;
+        Ok(true)
+    }
+
+    pub(crate) fn reserve_model_phase(
+        &self,
+        card: &crate::board::Card,
+        handoff: &str,
+    ) -> Result<bool, String> {
+        let attempt = format!("attempt-{}", uuid::Uuid::new_v4());
+        let Some(attempt) = self
+            .dispatcher
+            .claim_model_phase(
+                &card.project_id,
+                &card.id,
+                &attempt,
+                &self.lifecycle,
+                handoff,
+            )
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(false);
+        };
+        self.record_reservation(&card.id, &attempt)?;
+        Ok(true)
+    }
+
+    fn record_reservation(
+        &self,
+        card: &str,
+        attempt: &crate::board::Attempt,
+    ) -> Result<(), String> {
         self.journal
             .begin_intent(card, &attempt.id, "run", "", "unchanged")
             .map_err(|e| e.to_string())?;
@@ -1429,7 +1547,52 @@ impl Controller {
                 &assignment.map_or_else(Budget::boundless, |child| child.budget),
             )
             .map_err(|e| e.to_string())?;
-        Ok(true)
+        Ok(())
+    }
+
+    fn queued_model_phase(
+        &self,
+        item: &crate::provider_queue::QueuedItem,
+    ) -> Result<Option<(String, crate::card_run::PhaseHandoff)>, String> {
+        let Some(intent) = self
+            .board
+            .model_phase_wait(&item.target_id)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        let handoff = serde_json::from_str::<crate::card_run::PhaseHandoff>(&intent)
+            .map_err(|e| e.to_string())?;
+        Ok(
+            (handoff.queue_id == item.id && handoff.model.provider_id == item.provider_id)
+                .then_some((intent, handoff)),
+        )
+    }
+
+    pub(crate) fn cancel_queue_item(&self, id: &str) -> Result<bool, String> {
+        for (provider, _) in self.queue.depths()? {
+            if let Some(item) = self
+                .queue
+                .items(&provider)?
+                .into_iter()
+                .find(|item| item.id == id && item.kind == "card_phase")
+            {
+                if let Some((intent, handoff)) = self.queued_model_phase(&item)? {
+                    self.board
+                        .cancel_model_phase(
+                            &item.target_id,
+                            &intent,
+                            "The queued model phase was cancelled.",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let _ = self
+                        .sessions
+                        .set_status(&handoff.session_id, crate::sessions::SessionStatus::Failed);
+                }
+                break;
+            }
+        }
+        self.queue.remove(id)
     }
 
     /// Ordered first-run checklist computed from real controller state. Each
@@ -2255,6 +2418,97 @@ impl Controller {
         agent: &str,
     ) -> Option<(ProviderConfig, Vec<ModelTarget>)> {
         self.routed_targets(project_id, &[card_id, agent, project_id])
+    }
+
+    pub(crate) fn phase_targets(
+        &self,
+        project: &str,
+        target: &crate::model_routing::PhaseTarget,
+        local_only: bool,
+    ) -> Option<(ProviderConfig, Vec<ModelTarget>)> {
+        use crate::model_routing::PhaseTarget;
+        let (primary, fallbacks) = match target {
+            PhaseTarget::Route { route } => {
+                let route = self.routes.get(route).ok().flatten()?;
+                if route.project_id.as_deref().is_some_and(|id| id != project) {
+                    return None;
+                }
+                (route.primary, route.fallbacks)
+            }
+            PhaseTarget::Direct { provider_id, model } => (
+                ModelTarget {
+                    provider_id: provider_id.clone(),
+                    model: model.clone(),
+                },
+                Vec::new(),
+            ),
+        };
+        let mut targets = std::iter::once(primary).chain(fallbacks);
+        let provider = targets.find_map(|target| {
+            let mut provider = self.chat_provider(project, Some(&target.provider_id), None)?;
+            if local_only && provider.kind != crate::provider_config::ProviderKind::Local
+                || provider.endpoint.as_deref().is_none_or(str::is_empty)
+            {
+                return None;
+            }
+            provider.model = target.model;
+            Some(provider)
+        })?;
+        Some((provider, targets.collect()))
+    }
+
+    pub(crate) fn validate_phase_targets<'a>(
+        &self,
+        project: Option<&str>,
+        targets: impl IntoIterator<Item = &'a crate::model_routing::PhaseTarget>,
+    ) -> Result<(), String> {
+        use crate::model_routing::PhaseTarget;
+        for target in targets {
+            match target {
+                PhaseTarget::Route { route } => {
+                    let row = self
+                        .routes
+                        .get(route)
+                        .map_err(|e| e.to_string())?
+                        .ok_or("The selected model route does not exist.")?;
+                    if row
+                        .project_id
+                        .as_deref()
+                        .is_some_and(|scope| Some(scope) != project)
+                    {
+                        return Err("The selected model route is outside this scope.".into());
+                    }
+                }
+                PhaseTarget::Direct { provider_id, model } => {
+                    if model.trim().is_empty() || model.starts_with("capability:") {
+                        return Err("Select a model for the phase.".into());
+                    }
+                    let provider = self
+                        .providers
+                        .get(provider_id)
+                        .map_err(|e| e.to_string())?
+                        .ok_or("The selected model provider does not exist.")?;
+                    if provider.model != *model && !provider.models.contains(model) {
+                        return Err("The selected provider does not list this model.".into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_agent_phase_targets(
+        &self,
+        agent: &crate::agents::AgentDefinition,
+    ) -> Result<(), String> {
+        let project = match &agent.scope {
+            crate::agents::AgentScope::Global => None,
+            crate::agents::AgentScope::Project(id) => Some(id.as_str()),
+        };
+        self.validate_phase_targets(
+            project,
+            agent.planner_model.iter().chain(&agent.editor_model),
+        )
     }
 
     /// First usable route target among `keys`, in order; otherwise the first

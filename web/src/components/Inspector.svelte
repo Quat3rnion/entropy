@@ -31,6 +31,7 @@
   import ContextMeter from './ContextMeter.svelte';
   import SpendMark from './SpendMark.svelte';
   import SpendingForm from './SpendingForm.svelte';
+  import {phaseLabel} from '../lib/phaseModels.js';
   import {shortId, relTime, clock, redactText, runPresence, stallOf} from '../lib/format.js';
 
   // Quick transitions only. Typed operations (specify, block, unblock, changes, complete, archive, contract) are in the Workflow tab.
@@ -101,11 +102,14 @@
         {:else if ui.stalled === null && presence.state === 'orphan'}<p class="note warn" role="status" data-orphan-card><b>No worker reports on this card.</b> The controller reserved {#if presence.attempt}attempt <code>{shortId(presence.attempt.id)}</code> {relTime(presence.attempt.reserved_at, ui.now)}{:else}an attempt{/if}, but no open run exists, so nothing works on it. It still takes a capacity slot. {ui.stalledAbsent ? 'This controller has no stalled-card endpoint, so it cannot release the card; pause or cancel it to free the slot.' : 'The stalled-card list could not be read.'}</p>
         {:else if presence.state === 'unknown'}<p class="hint xs" data-orphan-card="unknown">The run list is not loaded, so it is unknown whether a worker reports on this card.</p>{/if}
         <ForgeWaitBadge wait={card.waiting_on_forge} reason={card.forge_block_reason} explain />
+        {#if card.waiting_on_model}
+          <p class="note warn" role="status" data-model-wait>{redactText(phaseLabel(card.waiting_on_model.phase, card.waiting_on_model.model))} is waiting for provider capacity. The run continues when a slot is available.</p>
+        {/if}
         {#if card.publish && ui.tab !== 'publish'}<button class="btn small" onclick={() => (ui.tab = 'publish')}>{publicationLabel(card.publish)}</button>{/if}
         <CardInteractions {card} />
         {#if card.plan}{#key card.id}<CardPlan {card} onrunning={markLaunching} />{/key}{/if}
         {#key card.id}<CardBestOf {card} onactive={value => bestOfActive = value} />{/key}
-        {#if !bestOfActive && !NO_AUTORUN.has(card.status)}<CardAutoRun {card} onrunning={markLaunching} />{/if}
+        {#if !bestOfActive && !card.waiting_on_model && !NO_AUTORUN.has(card.status)}<CardAutoRun {card} onrunning={markLaunching} />{/if}
       {:else}<h2 id="insp-title">{d ? 'Card unavailable' : 'Loading card...'}</h2>{/if}
       {#if d?.errors?.length}<p class="note bad" role="alert">{d.errors.join(' | ')}</p>{/if}
       </div>

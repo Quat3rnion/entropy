@@ -246,7 +246,7 @@ fn priced_rows(
         .collect();
     let rows = c
         .usage
-        .stats_records(Some(project), None, None, None, None, now, false)?;
+        .stats_records(Some(project), None, None, None, None, None, now, false)?;
     let mut prices = BTreeMap::new();
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -738,6 +738,6 @@ impl RunSpend<'_> {
     ) -> Result<(), String> {
         self.controller
             .usage
-            .finish_request_tools(self.attempt, session, rows)
+            .finish_request_tools(self.attempt, session, self.details.phase, rows)
     }
 }

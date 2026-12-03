@@ -79,6 +79,12 @@ pub enum ChatEvent {
         message_index: Option<i64>,
     },
     SessionEnded,
+    RunModel {
+        phase: crate::model_routing::RunPhase,
+        model: String,
+        window: Option<u64>,
+        estimated_input: usize,
+    },
     InjectionDelivered {
         injection: crate::sessions::Injection,
         interrupted: bool,
@@ -159,6 +165,15 @@ impl ChatEvent {
                 json!({"session_id":session_id,"message_index":message_index}),
             ),
             Self::SessionEnded => ("session_ended", Value::Null),
+            Self::RunModel {
+                phase,
+                model,
+                window,
+                estimated_input,
+            } => (
+                "run_model",
+                json!({"phase": phase, "model": model, "window": window, "estimated_input": estimated_input}),
+            ),
             Self::InjectionDelivered {
                 injection,
                 interrupted,

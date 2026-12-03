@@ -22,6 +22,7 @@
   import ZenWork from './ZenWork.svelte';
   import {isMessagingLine} from '../lib/messages.js';
   import {asksIn} from '../lib/subagents.js';
+  import {phaseLabel} from '../lib/phaseModels.js';
 
   let {card} = $props();
   let live = $state(null), session = $state(''), status = $state('connecting'), error = $state(''), gap = $state(false);
@@ -101,7 +102,9 @@
 </script>
 
 {#snippet part(owner, p, i)}
-  {#if p.kind === 'thinking'}
+  {#if p.kind === 'run_model'}
+    <span class="badge plain wrap" data-run-model={p.phase}>{redactText(phaseLabel(p.phase, p.model))}</span>
+  {:else if p.kind === 'thinking'}
     <details class="think" data-thinking open={p.endedAt === null}><summary class="think-t">{thinkLabel(p)}</summary><p class="think-b pre-wrap wrap-any">{redactText(p.text)}</p></details>
   {:else if p.kind === 'text'}
     <AnswerText text={p.text} label="Assistant message" compact copy />

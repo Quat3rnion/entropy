@@ -5,6 +5,7 @@ import {makeTurn} from './orchestrator.js';
 import {usageOf} from './subagents.js';
 import {messageOf, liveCallFor, resultIds, parseChildCard} from './messages.js';
 import {deliveredRole} from './steering.js';
+import {phaseLabel} from './phaseModels.js';
 
 const allMessages = parts => (parts ?? []).flatMap(p => (p.kind === 'message' ? [p] : p.kind === 'tool' && p.messages ? p.messages : []));
 
@@ -53,7 +54,14 @@ export const isErrorOutput = s => /^\s*error:/i.test(String(s ?? ''));
 export function applyEvent(turn, name, data, now = 0) {
   const parts = turn.parts, last = parts.at(-1);
   if (name.startsWith('subagent_') || ((name === 'tool_call' || name === 'tool_result') && isTaskEvent(turn, data))) return applySubagent(turn, name, data, now);
-  if (name === 'injection_delivered') {
+  if (name === 'run_model' && phaseLabel(data?.phase, data?.model)) {
+    closeThinking(turn, now);
+    if (Number.isFinite(data.estimated_input)) {
+      turn.context = {tokens: data.estimated_input, window: data.window, model: data.model, estimated: true, live: true};
+    } else if (turn.runModel?.phase !== data.phase || turn.runModel?.model !== data.model) turn.context = null;
+    turn.runModel = data;
+    parts.push({kind: 'run_model', phase: data.phase, model: data.model, window: data.window});
+  } else if (name === 'injection_delivered') {
     const injection = data?.injection;
     if (injection?.id && !parts.some(p => p.kind === 'guidance' && p.id === injection.id)) {
       closeThinking(turn, now);
@@ -83,7 +91,7 @@ export function applyEvent(turn, name, data, now = 0) {
     parts.push({kind: 'approval', id: str(d.id), name: str(d.name) || 'tool', requestId: str(d.request_id), args: d.arguments ?? {}, resources: Array.isArray(d.resources) ? d.resources : [], options: Array.isArray(d.remember_options) ? d.remember_options : [], decision: '', error: '', orphan: false});
   } else if (name === 'context') {
     // M7.27: one per model request; the latest is current. The meter reads it; nothing is added to the parts.
-    if (data && typeof data === 'object') turn.context = {...(turn.context ?? {}), ...data, live: true};
+    if (data && typeof data === 'object') turn.context = {...(turn.context ?? {}), ...data, ...(turn.runModel ? {model: turn.runModel.model} : {}), live: true};
   } else if (name === 'interaction') {
     // M7.31: an operator interaction (question, render, secret). It stays visible in Zen, like an approval.
     closeThinking(turn, now); const d = data ?? {};

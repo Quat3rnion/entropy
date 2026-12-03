@@ -1,0 +1,116 @@
+M89 - Planner and editor models
+
+An operator can select a scoped route or a model from a provider's catalog
+for each phase. A card choice overrides the matching agent profile choice.
+With fewer than two effective choices, the existing run path applies.
+An ordinary automatic run starts the editor after the read-only planner.
+In plan mode, the operator still approves the stored plan before editing.
+Best-of attempts keep their explicitly selected candidate models.
+
+Each phase uses provider gates and the provider queue. A phase can wait in
+the live run for up to 45 seconds. If the wait expires, the controller
+stores the handoff, releases the worker, and leaves the queue item in
+place. On admission, it claims a new worker reservation and reuses the
+session. An editor continues with the stored plan; it does not repeat
+planning. Only a phase that did not start can resume from the queue.
+
+The editor receives the structured plan, not the planner's tool history.
+It uses its own context window and rejects an input that does not fit
+the estimated budget after compaction. Both phases share the card's spending
+limit. The live run and transcript identify the model and phase; Stats
+supports a phase filter and returns phase totals.
+
+Verification
+- RED: cargo test -p harness --test m89_planner_editor reached the mock
+  provider and used worker-model instead of planner-model.
+  Log: /arboretum/m89-red.log.
+- RED: node --test test/phaseModels.test.js failed because the phase
+  model helper did not exist.
+- Focused Rust: cargo test -p harness --test m89_planner_editor
+  --test m83_plan_mode --test m84_spend_limits --no-fail-fast
+  -- --test-threads=1: M89 8 passed, M83 6 passed, M84 9 passed.
+  Log: /arboretum/m89-focus6.log. The threaded M84 run before this
+  isolated check had intermittent fixture request failures.
+- cargo fmt --all -- --check and git diff --check passed.
+- cargo build -p entropy-server passed. cargo test --workspace
+  --no-fail-fast: 552 passed, 3 ignored, 10 failed. The final M89
+  (8), M83 (6) and M84 (9) suites passed in that run. The failures
+  were in M69 and M73. M51 and M2.5 passed, as did M38, M58,
+  M59, M60 and the M61 redirect test. Full output:
+  /arboretum/m89-workspace-final.log.
+- M69 first failing assertions in the workspace run:
+  - retries_after_a_tool_then_switches_releases_gate_and_tracks_both_models
+    (line 154): SendError while delivering test state.
+  - bad_request_fails_fast_without_retry_or_switch (line 247):
+    got a model_switched event after a request error instead of a 400.
+  - stream_cut_before_content_is_retried (line 300): expected the
+    successful streamed delta, got a provider connection error.
+  - busy_disabled_and_uncredentialed_targets_are_skipped (line 343):
+    primary request count was 0, expected 3.
+  - recovered_turn_counts_failed_requests_even_when_the_answer_succeeds
+    (line 263): expected a successful answer, got a provider request error.
+  - retry_after_is_honoured_on_429 (line 235): expected a successful
+    answer, got a provider request error.
+  - partial_content_is_never_retried (line 285): expected a partial
+    delta, got a provider request error and a model switch.
+  - card_run_records_the_model_switch_in_its_linked_session (line 364):
+    primary request count was 0, expected 3.
+- M73 failed while waiting for child cancellation: a child approval
+  waited to expiry and a child waiting for a provider timed out.
+- Quiet isolated serial rerun of M69 and M73 passed 8 + 8:
+  cargo test -p harness --test m69_failover --test m73_subagents
+  --no-fail-fast -- --test-threads=1. Log: /arboretum/m89-reruns.log.
+- The same isolated command passed 8 + 8 in a regular service via
+  systemd-run --user --collect --wait --pipe -p LimitNOFILE=65536,
+  under build-gate.sh quiet. The failures did not reproduce there.
+  Log: /arboretum/m89-regular-reruns.log.
+- At default parallelism in the regular service, the initial lane matrix
+  gave M69 5/8, 8/8, 8/8 and M73 8/8 in all three runs. Main 20e6f7a
+  passed M69 and M73 three times each. Before the fixture and startup
+  fixes, the combined checkout failed M69 in run 1 (6/8) and M73 in run 5
+  (6/8). Logs: /arboretum/m89-parallel-{lane,main,combined}.log.
+- A traced M69 failure spent 6.43s in Controller::open. Unused mocks
+  expired after 8.00s; the fallback attempted to connect after 9.44s
+  to 10.65s and got an immediate connection error. No phase FIFO was
+  entered. The mock now lives until its owning test ends.
+- The same open and sync probes on both revisions saw 32 SQLite database
+  files. Median open times for eight parallel fixtures were 1.742s and
+  1.652s combined, versus 1.799s and 1.476s main. Override sync counts
+  were 96 versus 80; queue sync counts were 48 in both, usage 80 in both.
+  The combined build added two fresh override schema commits per
+  controller. It now creates the full schema in one statement and batches
+  legacy migrations. The usage phase column is also in the initial schema.
+  Instrumented main itself reproduced M69 (6/8 in one run).
+  Logs: /arboretum/m89-trace-combined.log and m89-trace-sync.log.
+- The M73 approval succeeded even with >9s total chat time. The fixture
+  now clocks only action on the approval and checks the tool result.
+  The stop fixture holds the provider response until join and retains
+  the 2s stop-to-join limit. Combined trace: stop ack 0.399s, transport
+  return 0.452s, usage finalized 1.004s, joined 4.023s. Main trace:
+  ack 1.003s, transport return 1.052s, usage finalized 1.609s, joined
+  7.034s. The combined trace records post-cancel syncs on traces,
+  sessions and terminals. The terminal journals come from
+  subagents::run_child calling terminal::end_run, which creates a
+  database even when the child made no terminal. Follow-up: t_c29f8b6c.
+  Logs: /arboretum/m89-m73-{sync,main-sync}.log.
+- After the schema and fixture fixes, the combined checkout on 20e6f7a
+  preserved M88's WAL and synchronous=FULL and passed five regular
+  service runs at default parallelism: M69 40/40 and M73 40/40.
+  Log: /arboretum/m89-parallel-combined-fixed.log.
+- Final lane: cargo test --workspace --no-fail-fast under the quiet gate
+  in a regular service with LimitNOFILE=65536 passed: 564 passed,
+  3 ignored, 0 failed. M89 passed 9/9, including the new concurrent
+  controller isolation test. Log: /arboretum/m89-workspace-service.log.
+- npm test: 483 passed. Log: /arboretum/m89-npm-final.log.
+- npm run build passed with existing warnings and the Vite chunk-size
+  notice. Log: /arboretum/m89-build-final.log.
+- SUITES=m789 GREP='m789 ' bash test/browser/scratch.sh with
+  CONTROLLER_PORT=18189, WEB_PORT=18190 and the rebuilt scratch server:
+  5 passed. The suite checks card and profile settings, viewer access,
+  desktop and mobile layout, and live and recorded phase labels and
+  context. Screenshots: /arboretum/m89-shots/m789-card-models-*.png.
+  Log: /arboretum/m89-browser-rebuilt.log.
+
+Heavy Rust commands used build-gate.sh quiet with TMPDIR=/arboretum,
+CARGO_TARGET_DIR=/arboretum/entropy-wt-planner-target, CARGO_BUILD_JOBS=2,
+CARGO_PROFILE_TEST_DEBUG=0 and CARGO_PROFILE_DEV_DEBUG=0.

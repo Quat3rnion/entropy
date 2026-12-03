@@ -11,6 +11,8 @@ fn definition(name: &str, scope: AgentScope) -> AgentDefinition {
         soul_md: format!("# {name}\nKeep work within your role."),
         system_prompt: format!("Follow the {name} instructions."),
         model: format!("local/{name}"),
+        planner_model: None,
+        editor_model: None,
         tool_allow: vec!["read".into(), "board".into()],
         scope,
     }

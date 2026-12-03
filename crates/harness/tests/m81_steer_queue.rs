@@ -294,6 +294,8 @@ fn card_watch_streams_nested_events_and_routes_messages_to_each_session() {
             soul_md: "".into(),
             system_prompt: "Read the fixture.".into(),
             model: "reader".into(),
+            planner_model: None,
+            editor_model: None,
             tool_allow: vec![],
             scope: AgentScope::Project(f.project.clone()),
         })
