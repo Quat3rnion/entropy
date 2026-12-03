@@ -62,9 +62,9 @@
             <button type="button" class="btn small" onclick={() => (editing = '')}>Discard edit</button>
           </div>
         {:else}
-          <div class="between"><span class="badge plain">Pending {index + 1}</span><p class="grow pre-wrap wrap-any small">{redactText(row.text)}</p></div>
+          <div class="between"><span class="badge plain">{row.source === 'forge_event' ? 'Forge event' : `Pending ${index + 1}`}</span><p class="grow pre-wrap wrap-any small">{redactText(row.text)}</p></div>
           <div class="cluster row-acts">
-            <button type="button" class="btn small" disabled={busy || !!restricted} onclick={() => { editing = row.id; draft = row.text; }}>Edit</button>
+            {#if row.source !== 'forge_event'}<button type="button" class="btn small" disabled={busy || !!restricted} onclick={() => { editing = row.id; draft = row.text; }}>Edit</button>{/if}
             <button type="button" class="btn small" disabled={busy || !!restricted || index === 0} aria-label="Move queued message {index + 1} up" onclick={() => move(row.id, -1)}>Up</button>
             <button type="button" class="btn small" disabled={busy || !!restricted || index === queue.length - 1} aria-label="Move queued message {index + 1} down" onclick={() => move(row.id, 1)}>Down</button>
             <ConfirmButton small label="Cancel message" confirmLabel="Confirm cancel" disabled={busy || !!restricted} onconfirm={() => update(row.id, null)} />

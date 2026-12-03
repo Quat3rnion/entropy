@@ -151,6 +151,39 @@ impl NotificationStore {
             .map_err(|e| e.to_string())
     }
 
+    pub(crate) fn has_forge_event(&self, event: &str) -> Result<bool, String> {
+        self.lock()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM notifications WHERE id=?1)",
+                [format!("forge-{event}")],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn forge_event(
+        &self,
+        event: &str,
+        card: &str,
+        title: &str,
+        quote: &str,
+    ) -> Result<(), String> {
+        self.lock()?
+            .execute(
+                "INSERT OR IGNORE INTO notifications (id,at,kind,title,body,card_id,read)
+             VALUES (?1,?2,'info',?3,?4,?5,0)",
+                params![
+                    format!("forge-{event}"),
+                    Utc::now().to_rfc3339(),
+                    title,
+                    quote,
+                    card
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn mark_read(&self, id: &str) -> Result<(), String> {
         let conn = self.lock()?;
         conn.execute(

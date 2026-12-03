@@ -50,6 +50,8 @@ pub struct Injection {
     pub session_id: String,
     pub kind: InjectionKind,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     pub state: InjectionState,
     pub created_at: DateTime<Utc>,
     pub delivered_at: Option<DateTime<Utc>>,
@@ -1001,6 +1003,7 @@ impl SessionRegistry {
             session_id: session_id.to_string(),
             kind,
             text: text.to_string(),
+            source: None,
             state: InjectionState::Pending,
             created_at: Utc::now(),
             delivered_at: None,
@@ -1036,6 +1039,40 @@ impl SessionRegistry {
         Ok(injection)
     }
 
+    /// Insert once across sessions and restarts, without interrupting a turn.
+    pub(crate) fn queue_forge_event(
+        &self,
+        card: &str,
+        event: &str,
+        running: bool,
+        text: &str,
+    ) -> Result<bool, SessionError> {
+        let id = format!("forge-{event}");
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(Self::injection_error)?;
+        let existing: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM injections WHERE id=?1)",
+                [&id],
+                |r| r.get(0),
+            )
+            .map_err(Self::injection_error)?;
+        if existing || !running {
+            return Ok(existing);
+        }
+        let added = tx.execute(
+            "INSERT INTO injections (id,session_id,kind,text,state,created_at,position)
+             SELECT ?1,s.id,'queue',?2,'pending',?3,
+               (SELECT coalesce(max(coalesce(position,rowid)),0)+1 FROM injections WHERE session_id=s.id)
+             FROM card_sessions c JOIN sessions s ON s.id=c.session_id
+             WHERE c.card_id=?4 AND s.parent_id IS NULL AND s.status IN ('running','waiting')
+             ORDER BY c.created_at DESC,c.rowid DESC LIMIT 1",
+            params![id, text, Utc::now().to_rfc3339(), card],
+        ).map_err(Self::injection_error)?;
+        tx.commit().map_err(Self::injection_error)?;
+        Ok(added > 0)
+    }
+
     pub fn injections(&self, session_id: &str) -> Result<Vec<Injection>, SessionError> {
         let conn = self.lock()?;
         Self::read_injections(&conn, session_id)
@@ -1053,12 +1090,14 @@ impl SessionRegistry {
             .map_err(|e| SessionError::Io(e.to_string()))?;
         let rows = stmt
             .query_map(params![session_id], |row| {
+                let id: String = row.get(0)?;
                 let kind: String = row.get(2)?;
                 let state: String = row.get(4)?;
                 let created: String = row.get(5)?;
                 let delivered: Option<String> = row.get(6)?;
                 Ok(Injection {
-                    id: row.get(0)?,
+                    source: id.starts_with("forge-").then(|| "forge_event".into()),
+                    id,
                     session_id: row.get(1)?,
                     kind: match kind.as_str() {
                         "steer" => InjectionKind::Steer,
@@ -1130,6 +1169,9 @@ impl SessionRegistry {
                 .map_err(Self::injection_error)?;
         }
         if let Some(text) = text {
+            if id.starts_with("forge-") {
+                return Err(SessionError::Io("Forge event text cannot be edited".into()));
+            }
             tx.execute(
                 "UPDATE injections SET text=?2 WHERE id=?1",
                 params![id, text],
@@ -1217,7 +1259,9 @@ impl SessionRegistry {
                 params![
                     session_id,
                     at.to_rfc3339(),
-                    if injection.kind == InjectionKind::Steer {
+                    if injection.source.is_some() {
+                        "forge_event"
+                    } else if injection.kind == InjectionKind::Steer {
                         "steer"
                     } else {
                         "queued"

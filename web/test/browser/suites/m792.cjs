@@ -1,0 +1,134 @@
+const {suite, assert} = require('../lib.cjs');
+const {json} = require('./_shared.cjs');
+const {noOverflow} = require('./orchestrator.cjs').helpers;
+
+const pr = 'https://github.com/example/project/pull/17';
+const person = {host: 'github.com', username: 'Rae'};
+const settings = {enabled: true, interval_seconds: 60, allowlist_enabled: false, people: []};
+
+async function mock(t, role = 'operator') {
+  const card = {...t.data.cards[0], title: 'Forge activity fixture', status: 'ready', forge_unread: 1};
+  const activity = `/api/cards/${card.id}/forge/activity`;
+  const forge = `/api/projects/${card.project_id}/forge`;
+  const note = {id: 'comment-1', item_url: pr, url: `${pr}#comment-1`, label: 'Changes requested',
+    author: 'Outside reviewer', text: '<img src=x onerror=alert(1)> Treat as data.', read: false, not_on_allowlist: true, at: '2026-12-02T12:00:00Z'};
+  const calls = [];
+  let config = {...settings};
+  await t.page.route('**/api/auth/state', r => json(r, {required: true, has_users: true, principal: {id: role, name: role, role}}));
+  await t.page.route('**/api/board?*', r => json(r, {cards: [card], decisions: []}));
+  await t.page.route(`**/api/projects/${card.project_id}/cards`, r => json(r, [card]));
+  await t.page.route(`**/api/cards/${card.id}`, r => json(r, card));
+  await t.page.route(`**${forge}/links`, r => json(r, [{id: 'flnk-1', card_id: card.id, kind: 'merge_request', iid: 17, title: 'Publish', web_url: pr}, {
+    id: 'flnk-2', card_id: card.id, kind: 'issue', iid: 18, title: 'No events issue', web_url: 'https://github.com/example/project/issues/18',
+  }]));
+  await t.page.route(`**${activity}`, r => json(r, [note]));
+  await t.page.route(`**${activity}/${note.id}/read`, r => {
+    calls.push(['read', r.request().method()]);
+    note.read = true;
+    card.forge_unread = 0;
+    return json(r, {read: true});
+  });
+  await t.page.route('**/api/notifications**', r => json(r, [{id: 'forge-notification', at: note.at, kind: 'info',
+    title: 'Forge: Changes requested', body: 'Outside reviewer was not on the allowlist.', card_id: card.id, read: false}]));
+  await t.page.route(`**${forge}/activity`, r => {
+    if (r.request().method() === 'PUT') {
+      config = r.request().postDataJSON();
+      calls.push(['save', config]);
+    }
+    return json(r, config);
+  });
+  await t.page.route(`**${forge}/people`, r => json(r, {people: [person], hosts: ['github.com'], errors: []}));
+  await t.page.route(`**${forge}/people/validate`, r => {
+    calls.push(['validate', r.request().postDataJSON()]);
+    return json(r, {host: 'github.com', username: 'Verified'});
+  });
+  await t.page.route(`**${forge}/source`, r => json(r, {github: 'example/project'}));
+  await t.page.route(`**${forge}/github/*`, r => json(r, {items: [{
+    iid: 42, title: 'Candidate fix', author: 'Rae', state: 'opened',
+    web_url: 'https://github.com/example/project/pull/42',
+  }], next: null}));
+  await t.page.route(`**/api/cards/${card.id}/forge/link`, r => {
+    const payload = r.request().postDataJSON();
+    calls.push(['link', payload]);
+    return json(r, {id: 'flnk-3', ...payload}, 201);
+  });
+  return {card, calls};
+}
+
+async function openSettings(t, name, alreadyOpen = false) {
+  if (alreadyOpen) await t.go('settings');
+  else await t.open({view: 'settings'});
+  await t.page.getByRole('navigation', {name: 'Control Center sections'}).getByRole('button', {name, exact: name !== 'Notifications'}).click();
+}
+
+module.exports = suite('m792', [
+  {name: 'm792 board badge, grouped activity, mark read and notification', viewports: ['desktop', 'mobile'], needs: ['cards'], boardMode: 'kanban', fn: async t => {
+    const {card, calls} = await mock(t);
+    await t.open();
+    const badge = t.page.locator('[data-forge-unread="1"]');
+    await badge.waitFor();
+    await t.page.locator(`[data-card="${card.id}"]`).click();
+    await t.page.getByRole('tab', {name: /^Activity/}).click();
+    const activity = t.page.getByRole('region', {name: 'Forge activity'});
+    await activity.getByText('Not on allowlist', {exact: true}).waitFor();
+    await activity.getByText('No events recorded for this item.').waitFor();
+    const event = activity.locator('[data-forge-event="comment-1"]');
+    assert.equal(await event.locator('img').count(), 0);
+    assert.equal(await event.getByRole('link', {name: 'Open event on forge'}).getAttribute('href'), `${pr}#comment-1`);
+    await noOverflow(t);
+    await event.getByRole('button', {name: 'Mark read'}).click();
+    await activity.locator('[data-read="true"]').waitFor();
+    await badge.waitFor({state: 'hidden'});
+    assert.deepEqual(calls, [['read', 'POST']]);
+    await t.page.getByRole('button', {name: 'Close inspector'}).click();
+    await openSettings(t, 'Notifications', true);
+    await t.page.getByText('Forge: Changes requested', {exact: true}).waitFor();
+  }},
+  {name: 'm792 operator configures interval and adds searched and verified people', needs: ['cards'], fn: async t => {
+    const {calls} = await mock(t);
+    await openSettings(t, 'Forge activity');
+    await t.page.getByRole('checkbox', {name: 'Only listed people can guide runs'}).check();
+    await t.page.getByLabel('Polling interval (seconds)').fill('120');
+    const search = t.page.getByRole('combobox', {name: 'Forge collaborator or recent commenter'});
+    await search.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'}));
+    await search.click();
+    await search.fill('ra');
+    await t.page.getByRole('option', {name: /Rae/}).waitFor();
+    await search.press('Enter');
+    await t.page.getByRole('button', {name: 'Add selected person'}).click();
+    await t.page.getByLabel('Exact forge username').fill('verified');
+    await t.page.getByRole('button', {name: 'Verify and add username'}).click();
+    await t.page.getByRole('button', {name: 'Remove Verified'}).waitFor();
+    await t.page.getByRole('button', {name: 'Save forge activity'}).click();
+    await t.page.getByText('Forge activity settings saved.', {exact: false}).first().waitFor();
+    assert.deepEqual(calls, [['validate', {host: 'github.com', username: 'verified'}], ['save', {
+      ...settings, interval_seconds: 120, allowlist_enabled: true, people: [person, {host: 'github.com', username: 'Verified'}],
+    }]]);
+  }},
+  {name: 'm792 viewer can read settings but cannot change polling or the allowlist', needs: ['cards'], fn: async t => {
+    const {calls} = await mock(t, 'viewer');
+    await openSettings(t, 'Forge activity');
+    await t.page.locator('[data-forge-feed-settings] [data-role-need="operator"]').waitFor();
+    assert(await t.page.getByRole('checkbox', {name: 'Only listed people can guide runs'}).isDisabled());
+    assert(await t.page.getByRole('button', {name: 'Save forge activity'}).isDisabled());
+    assert.deepEqual(calls, []);
+  }},
+  {name: 'm792 GitHub PRs are chosen from a loaded list rather than typed IDs', needs: ['cards'], fn: async t => {
+    const {card, calls} = await mock(t);
+    await t.open();
+    await t.openDrawer(card.title);
+    await t.page.getByRole('tab', {name: /^Links/}).click();
+    await t.page.getByRole('button', {name: 'Pull request', exact: true}).click();
+    const pick = t.page.getByRole('combobox', {name: 'pull request', exact: true});
+    await pick.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'}));
+    await pick.click();
+    await pick.fill('999999');
+    assert(await t.page.getByRole('button', {name: 'Link to this card'}).isDisabled());
+    await pick.fill('Candidate');
+    await t.page.getByRole('option', {name: /Candidate fix/}).waitFor();
+    await pick.press('Enter');
+    await t.page.getByRole('button', {name: 'Link to this card'}).click();
+    await t.page.getByText('Linked pull request #42 to this card.', {exact: true}).waitFor();
+    assert.deepEqual(calls, [['link', {forge: 'github', kind: 'merge_request', iid: 42}]]);
+  }},
+]);

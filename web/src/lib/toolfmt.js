@@ -860,7 +860,7 @@ export function chatHistory(entries) {
   // M7.32: an "attachments" entry ({"ids": [...]}) right after a user entry becomes that message's attachments.
   for (const e of foldAttachments(entries)) {
     const role = String(e?.role ?? ''), text = String(e?.text ?? '');
-    if (['user', 'steer', 'queued'].includes(role)) turn = e?.index;
+    if (['user', 'steer', 'queued', 'forge_event'].includes(role)) turn = e?.index;
     const flags = {...(turn !== undefined ? {turn} : {}), ...(e?.reverted ? {reverted: true, redoable: !!e.redoable} : {})};
     // M773: a "subagent" entry is a block among the tool calls. The controller records no task row for a task that started a child, so a
     // recorded task row is a refused task and stays as it is.
@@ -878,7 +878,7 @@ export function chatHistory(entries) {
     if (pending.length) { out.push({role: 'tool', at: pendingAt, text: '', tools: pairCalls(pending), echo: false, ...pendingFlags}); pending = []; }
     // M7.31: an interaction entry is JSON {id, kind, title}; the page reads the row by id for its payload and outcome.
     const ref = role === 'interaction' ? parseInteraction(text) : null;
-    out.push({role, at: e?.at, text, tools: [], echo: false, ...flags, ...(ref ? {ref} : {}), ...(['steer', 'queued'].includes(role) ? {delivered: true} : {}), ...(role === 'user' && e?.attachments?.length ? {attachments: e.attachments} : {})}); lastUser = role === 'user' ? text : null;
+    out.push({role, at: e?.at, text, tools: [], echo: false, ...flags, ...(ref ? {ref} : {}), ...(['steer', 'queued', 'forge_event'].includes(role) ? {delivered: true} : {}), ...(role === 'user' && e?.attachments?.length ? {attachments: e.attachments} : {})}); lastUser = role === 'user' ? text : null;
   }
   if (pending.length) out.push({role: 'tool', at: pendingAt, text: '', tools: pairCalls(pending), echo: false, ...pendingFlags});
   return out;

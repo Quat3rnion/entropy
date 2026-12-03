@@ -106,9 +106,9 @@
   <div class="ctr-msg" data-role={it.role}>
     {#if dense}<LineHead role={it.role} at={it.at} {zen} />{:else}
     <div class="between"><b class="xs" title={zen && it.at ? clock(it.at) : undefined}>{it.role}</b>{#if it.at}{#if zen}<time class="sr" datetime={it.at}>{clock(it.at)}</time>{:else}<time class="faint xs" datetime={it.at} title={clock(it.at)}>{relTime(it.at, ui.now)}</time>{/if}{/if}</div>{/if}
-    {#if ['steer', 'queued'].includes(it.role)}<span class="badge plain" data-delivered>delivered</span>{/if}
+    {#if ['steer', 'queued', 'forge_event'].includes(it.role)}<span class="badge plain" data-delivered>delivered</span>{/if}
     {#if it.role === 'assistant_interrupted'}<span class="badge" data-tone="warn" data-interrupted>interrupted</span>{/if}
-    {#if ['user', 'system', 'steer', 'queued'].includes(it.role)}{#if it.text}<p class="pre-wrap small">{redactText(it.text)}</p>{/if}{#if it.attachments?.length}<AttachmentList ids={it.attachments} />{/if}{:else if it.ref}<InteractionCard id={it.ref.id} where="card" />{:else}<AnswerText text={it.text} label="{it.role} message" compact />{/if}
+    {#if ['user', 'system', 'steer', 'queued', 'forge_event'].includes(it.role)}{#if it.text}<p class="pre-wrap small">{redactText(it.text)}</p>{/if}{#if it.attachments?.length}<AttachmentList ids={it.attachments} />{/if}{:else if it.ref}<InteractionCard id={it.ref.id} where="card" />{:else}<AnswerText text={it.text} label="{it.role} message" compact />{/if}
   </div>
   {/if}
 {/snippet}

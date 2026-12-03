@@ -960,6 +960,16 @@ impl Api {
                 ) else {
                     return bad("kind must be issue or merge_request");
                 };
+                if payload["forge"] == "github" {
+                    return match self.controller.link_github_feed_item(
+                        card_id,
+                        kind,
+                        payload["iid"].as_u64().unwrap_or(0),
+                    ) {
+                        Ok(link) => (201, json!(link).to_string()),
+                        Err(err) => bad(&err),
+                    };
+                }
                 match self.controller.forge_link(
                     card_id,
                     kind,
@@ -990,6 +1000,75 @@ impl Api {
             ("GET", ["api", "cards", card_id, "forge"]) => {
                 match self.controller.forge_links_for_card(card_id) {
                     Ok(links) => ok(json!(links)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "cards", card_id, "forge", "activity"]) => {
+                match crate::forge_feed::activity_for_card(
+                    &self.controller.board,
+                    &self.controller.forge,
+                    card_id,
+                ) {
+                    Ok(events) => ok(json!(events)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "cards", card_id, "forge", "activity", event, "read"]) => {
+                match self.controller.forge.mark_feed_read(card_id, event) {
+                    Ok(true) => ok(json!({"read": true})),
+                    Ok(false) => not_found("No such forge event on this card"),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "projects", project_id, "forge", "activity"]) => {
+                match self.controller.feed_settings(project_id) {
+                    Ok(settings) => ok(json!(settings)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "projects", project_id, "forge", "source"]) => {
+                match self.controller.forge_feed_source(project_id) {
+                    Ok(source) => ok(source),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "projects", project_id, "forge", "github", items]) => {
+                let kind = match *items {
+                    "issues" => crate::forge_store::ForgeLinkKind::Issue,
+                    "pulls" => crate::forge_store::ForgeLinkKind::MergeRequest,
+                    _ => return not_found("Unknown GitHub item list"),
+                };
+                let page = query_param(path, "page")
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(1);
+                match self.controller.github_feed_items(project_id, kind, page) {
+                    Ok(items) => ok(items),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("PUT", ["api", "projects", project_id, "forge", "activity"]) => {
+                let Ok(settings) = serde_json::from_str(body) else {
+                    return bad("Expected forge activity settings");
+                };
+                match self.controller.save_feed_settings(project_id, &settings) {
+                    Ok(settings) => ok(json!(settings)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("GET", ["api", "projects", project_id, "forge", "people"]) => {
+                match self.controller.feed_people(project_id) {
+                    Ok(people) => ok(people),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("POST", ["api", "projects", project_id, "forge", "people", "validate"]) => {
+                let value: Value = serde_json::from_str(body).unwrap_or_default();
+                match self.controller.feed_validate_user(
+                    project_id,
+                    value["host"].as_str().unwrap_or(""),
+                    value["username"].as_str().unwrap_or(""),
+                ) {
+                    Ok(person) => ok(json!(person)),
                     Err(err) => bad(&err),
                 }
             }
@@ -3995,6 +4074,7 @@ impl Api {
     }
 
     fn card_with_forge_wait(&self, card: &crate::board::Card) -> Value {
+        let forge_unread = self.controller.forge.feed_unread(&card.id).ok();
         let mut view = json!(card);
         if let Ok(Some(assignment)) = self.controller.board.child_assignment(&card.id) {
             view["parent_id"] = json!(assignment.parent_id);
@@ -4022,6 +4102,9 @@ impl Api {
                 _ => {}
             }
         }
+        if let Some(count) = forge_unread.filter(|count| *count > 0) {
+            view["forge_unread"] = json!(count);
+        }
         view
     }
 
@@ -4042,6 +4125,13 @@ impl Api {
         std::thread::spawn(move || loop {
             if let Err(err) = publisher.sweep_publications(chrono::Utc::now()) {
                 eprintln!("publish sweep failed: {err}");
+            }
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        });
+        let feed = Arc::clone(&self.controller);
+        std::thread::spawn(move || loop {
+            if let Err(err) = feed.sweep_forge_feed(chrono::Utc::now()) {
+                eprintln!("forge activity sweep failed: {err}");
             }
             std::thread::sleep(std::time::Duration::from_secs(5));
         });

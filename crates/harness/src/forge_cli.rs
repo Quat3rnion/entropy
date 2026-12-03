@@ -181,7 +181,7 @@ fn run_output(
         };
         let text = stdout.join().unwrap()?;
         let stderr = stderr.join().unwrap()?;
-        if let Some(delay) = rate_limit(&stderr).or_else(|| rate_limit(&text)) {
+        if let Some(delay) = rate_limit(&text).or_else(|| rate_limit(&stderr)) {
             // Only inspect stdout for HTTP headers or errors, not log output.
             if !status.success() || stderr.to_ascii_lowercase().contains("rate limit") {
                 return Err(CliForgeError::RateLimited(delay));
@@ -244,6 +244,7 @@ fn rate_limit(text: &str) -> Option<Duration> {
     if ![
         "rate limit",
         "http 429",
+        " 429 ",
         "too many requests",
         "retry-after:",
     ]
@@ -474,6 +475,41 @@ pub struct GhCli {
 }
 
 impl GhCli {
+    pub(crate) fn feed_page(&self, path: &str) -> Result<(Value, Option<String>), ForgeError> {
+        let args = [
+            "api",
+            "--include",
+            "--hostname",
+            self.host.as_deref().unwrap_or("github.com"),
+            path,
+        ];
+        let output = run("gh", &args, call_timeout()).map_err(read_error)?;
+        let (head, body) = output
+            .split_once("\r\n\r\n")
+            .or_else(|| output.split_once("\n\n"))
+            .ok_or_else(|| ForgeError::Read("GitHub response headers unavailable".into()))?;
+        let next = head
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(header, _)| header.eq_ignore_ascii_case("link"))
+            .flat_map(|(_, value)| value.split(','))
+            .find_map(|link| {
+                let (url, relation) = link.trim().split_once(">;")?;
+                if relation.trim() != "rel=\"next\"" {
+                    return None;
+                }
+                let url = reqwest::Url::parse(url.strip_prefix('<')?).ok()?;
+                // Only take query parameters from the pagination link. Keep
+                // the locally chosen credential host and API route.
+                Some(url.query()?.to_owned())
+            });
+        Ok((json_value(body)?, next))
+    }
+
+    pub(crate) fn feed_api(&self, path: &str) -> Result<Value, ForgeError> {
+        self.feed_page(path).map(|(value, _)| value)
+    }
+
     fn call(&self, args: &[&str]) -> Result<Value, CliForgeError> {
         let mut argv: Vec<&str> = Vec::new();
         let host_owned;

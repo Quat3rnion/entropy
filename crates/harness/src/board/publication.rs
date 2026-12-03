@@ -40,6 +40,44 @@ pub(super) fn require_idle(db: &Connection, card: &str) -> Result<(), BoardError
     Ok(())
 }
 
+/// Stop only a matching publication that is waiting for a human. The merge
+/// reservation and this decision race in the same database transaction.
+pub(super) fn prepare_forge_rework(
+    db: &Connection,
+    card: &Card,
+    event: &crate::forge_feed::Activity,
+) -> Result<bool, BoardError> {
+    let Some(mut row) = read(db, &card.id)? else {
+        return Ok(true);
+    };
+    let own_link = row
+        .forge_link(card, Utc::now())
+        .is_some_and(|link| event.item_url.eq_ignore_ascii_case(&link.web_url));
+    if own_link
+        && row.failure_context.is_some()
+        && event.kind == crate::forge_feed::EventKind::CheckFailed
+        && row.latest.as_ref().is_some_and(|status| {
+            status.checks.iter().any(|check| {
+                check.status.failed() && check.url.as_deref() == Some(event.url.as_str())
+            })
+        })
+    {
+        // M80 has already put this check's evidence in the next goal.
+        return Ok(false);
+    }
+    if !row.state.active() {
+        return Ok(row.state != State::Closed);
+    }
+    if !own_link || !matches!(row.state, State::DraftOpen | State::WaitingForReview) {
+        return Ok(false);
+    }
+    row.state = State::Abandoned;
+    row.reason = Some("Rework requested on the forge.".into());
+    Board::event(db, &card.id, row.state.event(), &row.summary().to_string())?;
+    write(db, card, &row)?;
+    Ok(true)
+}
+
 pub(super) fn enqueue(
     db: &Connection,
     card: &Card,
@@ -78,6 +116,42 @@ fn current_attempt(db: &Connection, card: &str, attempt: &str) -> Result<bool, B
 }
 
 impl Board {
+    pub(crate) fn published_forge_links(
+        &self,
+    ) -> Result<Vec<crate::forge_store::ForgeLink>, BoardError> {
+        let db = self.lock()?;
+        let mut stmt = db
+            .prepare(
+                "SELECT p.card,p.payload,
+               (SELECT at FROM events WHERE card_id=p.card AND kind='publish.pr_open'
+                AND json_extract(detail,'$.attempt_id')=p.attempt ORDER BY rowid LIMIT 1)
+             FROM card_publications p WHERE json_extract(p.payload,'$.number') IS NOT NULL",
+            )
+            .map_err(board_io)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(board_io)?;
+        let mut links = Vec::new();
+        for row in rows {
+            let (id, payload, at) = row.map_err(board_io)?;
+            let card = Self::card_in(&db, &id)?;
+            let row = decode(&payload)?;
+            if let Some(link) = row.forge_link(
+                &card,
+                at.and_then(|at| at.parse().ok()).unwrap_or_else(Utc::now),
+            ) {
+                links.push(link);
+            }
+        }
+        Ok(links)
+    }
+
     pub(crate) fn publication(&self, card: &str) -> Result<Option<Publication>, BoardError> {
         let db = self.lock()?;
         let card = Self::card_in(&db, card)?;
@@ -113,6 +187,7 @@ impl Board {
         let mut card = Self::card_in(&tx, id)?;
         let prev = publication_in(&tx, &card)?.ok_or_else(|| BoardError::NotFound(id.into()))?;
         if prev.attempt != row.attempt
+            || (prev.state == State::Abandoned && row.state != State::Abandoned)
             || !current_attempt(&tx, id, &row.attempt)?
             || !matches!(
                 card.status,
