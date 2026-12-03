@@ -26,7 +26,8 @@ fn running_card(controller: &Controller) -> (String, String) {
 
 #[test]
 fn a_running_card_without_a_worker_is_stalled_and_release_frees_the_slot() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m50-stall"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m50-stall"), 1).unwrap());
     let (project, card) = running_card(&controller);
 
     // Within the timeout nothing is stalled.
@@ -61,7 +62,8 @@ fn a_running_card_without_a_worker_is_stalled_and_release_frees_the_slot() {
 
 #[test]
 fn stalled_and_release_routes() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m50-api"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m50-api"), 1).unwrap());
     let (project, card) = running_card(&controller);
     let api = Api::new(controller);
 

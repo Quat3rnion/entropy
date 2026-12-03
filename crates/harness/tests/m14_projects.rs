@@ -69,7 +69,8 @@ fn project_directory_and_remote_survive_reopen_and_api_reads() {
     }
     std::fs::remove_file(&db).ok();
 
-    let controller = Arc::new(Controller::open(&Controller::scratch("m14-api"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m14-api"), 1).unwrap());
     let api = Api::new(controller.clone());
     let (status, body) = api.handle("POST", "/api/projects", r#"{"name":"api demo"}"#);
     assert_eq!(status, 201);

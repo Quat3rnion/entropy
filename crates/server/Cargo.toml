@@ -8,3 +8,6 @@ rust-version.workspace = true
 [dependencies]
 harness.workspace = true
 tiny_http.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.4.6"

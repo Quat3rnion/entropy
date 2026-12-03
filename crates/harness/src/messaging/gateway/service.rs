@@ -84,11 +84,12 @@ impl Controller {
     }
 
     /// Exercise a production gateway cycle with a substitute transport.
+    /// Sample the delivery clock after collection and polling can enqueue rows.
     pub fn messaging_step(
         self: &Arc<Self>,
         platform: Platform,
         adapter: &mut dyn Adapter,
-        now: DateTime<Utc>,
+        now: impl FnOnce() -> DateTime<Utc>,
     ) -> Result<usize, String> {
         let conn = self
             .gateway
@@ -100,7 +101,7 @@ impl Controller {
         })
         .map_err(|e| e.to_string())?;
         self.gateway
-            .deliver(&conn.generation, adapter, now.timestamp())
+            .deliver(&conn.generation, adapter, now().timestamp())
     }
 
     pub(crate) fn start_messaging(self: &Arc<Self>) {

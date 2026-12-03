@@ -429,7 +429,8 @@ fn skill_manage_creates_proposes_patches_and_deletes() {
 
 #[test]
 fn dream_endpoints_expose_runs_and_restore() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m26-api"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m26-api"), 1).unwrap());
     let api = Api::new(controller.clone());
     controller
         .memory

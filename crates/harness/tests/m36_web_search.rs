@@ -247,7 +247,8 @@ fn hosted_providers_demand_a_key_from_the_environment() {
 #[test]
 fn the_plugin_gates_the_tool_and_the_controller_executes_the_search() {
     let (base, _seen) = serve_searxng();
-    let controller = Arc::new(Controller::open(&Controller::scratch("m36-plugin"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m36-plugin"), 1).unwrap());
     std::env::set_var("ENTROPY_M36_TOKEN", "correct-token");
     // Point the plugin at the mock SearXNG.
     controller
@@ -312,7 +313,8 @@ fn the_plugin_gates_the_tool_and_the_controller_executes_the_search() {
 
 #[test]
 fn readiness_api_and_schemas_include_the_new_surface() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m36-api"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m36-api"), 1).unwrap());
     let api = Api::new(controller);
     let (status, body) = api.handle("GET", "/api/tools", "");
     assert_eq!(status, 200, "{body}");

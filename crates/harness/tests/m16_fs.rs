@@ -56,7 +56,8 @@ fn project_browsing_is_contained_and_previews_are_redacted() {
 #[test]
 fn filesystem_endpoints_expose_the_explorer() {
     let (root, _board, _fixture_project) = fixture();
-    let controller = Arc::new(Controller::open(&Controller::scratch("m16-api"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m16-api"), 1).unwrap());
     let project = controller.board.create_project("api files").unwrap();
     let project_id = project.id;
     controller

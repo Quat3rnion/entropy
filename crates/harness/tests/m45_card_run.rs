@@ -8,6 +8,11 @@ use harness::fixture::DisposableRepo;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+#[cfg(target_os = "linux")]
+#[path = "support/syncs.rs"]
+#[allow(dead_code)]
+mod syncs;
+
 fn project_with_repo(controller: &Controller, repo: &DisposableRepo) -> String {
     let project = controller.board.create_project("demo").unwrap();
     harness::git_projects::locate(&controller.board, &project.id, repo.root.to_str().unwrap())
@@ -52,7 +57,8 @@ fn repo_fixture(label: &str, commits: usize) -> DisposableRepo {
 #[test]
 fn run_card_reserves_runs_verifies_and_lands_on_review() {
     let repo = repo_fixture("m45-run", 0);
-    let controller = Arc::new(Controller::open(&Controller::scratch("m45-run"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m45-run"), 1).unwrap());
     let project = project_with_repo(&controller, &repo);
     let card = controller
         .board
@@ -95,6 +101,38 @@ fn run_card_reserves_runs_verifies_and_lands_on_review() {
 
     // The card landed on Review with the deltas recorded; the operator
     // decides Done from there.
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finishing_a_card_without_terminal_activity_does_not_sync_terminals() {
+    let repo = repo_fixture("m45-no-terminal", 0);
+    let controller = controller_with(&repo);
+    let project = project_with_repo(&controller, &repo);
+    let card = controller
+        .board
+        .create_card(
+            &project,
+            "record an observation",
+            "describe the fixture",
+            3,
+            &[],
+        )
+        .unwrap();
+    let policy = CardRunPolicy {
+        router_builder: Some(Box::new(|| {
+            harness::agent::InferenceRouter::new(vec![Box::new(
+                harness::agent::ScriptedModel::new(vec![harness::agent::ModelResponse::Text(
+                    "The fixture exists.".into(),
+                )]),
+            )])
+        })),
+        ..CardRunPolicy::default()
+    };
+    syncs::watch(&controller.dir);
+    let outcome = run_card(&controller, &card.id, &policy).unwrap();
+    assert_eq!(outcome.status, "review", "{outcome:?}");
+    assert_eq!(syncs::counts().terminals, 0, "{outcome:?}");
 }
 
 #[test]
@@ -164,13 +202,14 @@ fn ctx_deltas(_controller: &Controller, _card: &str) -> usize {
 }
 
 fn controller_with(_repo: &DisposableRepo) -> Controller {
-    Controller::open(&Controller::scratch("m45-ctl"), 1).unwrap()
+    Controller::open_fixture(&Controller::scratch("m45-ctl"), 1).unwrap()
 }
 
 #[test]
 fn auto_run_route_reports_the_outcome() {
     let repo = repo_fixture("m45-api", 0);
-    let controller = Arc::new(Controller::open(&Controller::scratch("m45-api"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m45-api"), 1).unwrap());
     let project = controller.board.create_project("demo").unwrap();
     harness::git_projects::locate(&controller.board, &project.id, repo.root.to_str().unwrap())
         .unwrap();
@@ -197,7 +236,8 @@ fn auto_run_route_reports_the_outcome() {
 #[test]
 fn circuit_breaker_blocks_after_repeated_failures_and_notifies() {
     let repo = repo_fixture("m45-breaker", 0);
-    let controller = Arc::new(Controller::open(&Controller::scratch("m45-breaker"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m45-breaker"), 1).unwrap());
     let project = project_with_repo(&controller, &repo);
     let card = controller
         .board

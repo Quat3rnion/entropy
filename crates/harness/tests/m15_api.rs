@@ -12,7 +12,8 @@ fn value(body: &str) -> Value {
 
 #[test]
 fn typed_workflow_actions_are_reachable() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m15-api"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m15-api"), 1).unwrap());
     let api = Api::new(controller.clone());
     let project = controller.board.create_project("workflow").unwrap();
     let card = controller
@@ -54,7 +55,8 @@ fn typed_workflow_actions_are_reachable() {
 
 #[test]
 fn legacy_card_actions_still_work() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m15-legacy-api"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m15-legacy-api"), 1).unwrap());
     let api = Api::new(controller.clone());
     let project = controller.board.create_project("legacy").unwrap();
     let card = controller

@@ -22,7 +22,7 @@ impl TerminalFixture {
         let repo = DisposableRepo::new("terminal-checkout");
         let state = DisposableRepo::new("terminal-controller");
         let controller = Arc::new(
-            harness::controller::Controller::open(&state.path("state"), capacity).unwrap(),
+            harness::controller::Controller::open_fixture(&state.path("state"), capacity).unwrap(),
         );
         let project = controller.board.create_project("terminal tests").unwrap();
         let ctx = ToolContext {

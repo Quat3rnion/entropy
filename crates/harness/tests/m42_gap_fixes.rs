@@ -129,7 +129,7 @@ fn web_lookup_runs_a_grounded_search_when_a_gemini_provider_is_capable() {
 #[test]
 fn plugin_storage_and_call_routes_work() {
     let controller =
-        Arc::new(Controller::open(&Controller::scratch("m42-plugin-routes"), 1).unwrap());
+        Arc::new(Controller::open_fixture(&Controller::scratch("m42-plugin-routes"), 1).unwrap());
     let api = Api::new(controller.clone());
     // Install a plugin with a callable function.
     let manifest: PluginManifest = serde_json::from_value(json!({
@@ -200,7 +200,8 @@ fn plugin_storage_and_call_routes_work() {
 
 #[test]
 fn prune_history_removes_expired_rows_and_keeps_recent() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m42-prune"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m42-prune"), 1).unwrap());
     // A recent usage record survives; nothing exists to prune yet.
     let report = controller.prune_history(30).unwrap();
     assert_eq!(report["usage"], 0);
@@ -234,7 +235,7 @@ fn prune_history_removes_expired_rows_and_keeps_recent() {
 #[test]
 fn legacy_antigravity_credentials_stay_private_and_the_old_exchange_is_gone() {
     let controller =
-        Arc::new(Controller::open(&Controller::scratch("m42-antigravity"), 1).unwrap());
+        Arc::new(Controller::open_fixture(&Controller::scratch("m42-antigravity"), 1).unwrap());
     let api = Api::new(controller.clone());
     let (status, body) = api.handle(
         "POST",

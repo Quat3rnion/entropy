@@ -357,11 +357,20 @@
       },
       "Health": {
         "properties": {
+          "sandbox_warmup": {
+            "enum": [
+              "preparing",
+              "ready",
+              "failed"
+            ],
+            "type": "string"
+          },
           "status": {
             "const": "ok"
           }
         },
         "required": [
+          "sandbox_warmup",
           "status"
         ],
         "type": "object"

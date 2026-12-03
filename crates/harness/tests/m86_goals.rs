@@ -17,7 +17,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let c = Arc::new(Controller::open(&Controller::scratch("m86"), 1).unwrap());
+        let c = Arc::new(Controller::open_fixture(&Controller::scratch("m86"), 1).unwrap());
         let project = c.board.create_project("demo").unwrap().id;
         c.agents
             .upsert(&AgentDefinition {
@@ -158,7 +158,7 @@ fn missed_heartbeat_coalesces_and_a_replayed_slot_has_no_duplicate_effects() {
     let past = Utc::now() - TimeDelta::hours(6);
     c.schedules.mark_run(schedule, past).unwrap();
     // Reopen the same state to exercise the startup sweep after downtime.
-    let api = Api::new(Arc::new(Controller::open(&c.dir, 1).unwrap()));
+    let api = Api::new(Arc::new(Controller::open_fixture(&c.dir, 1).unwrap()));
     let runs = api.controller.run_due_schedules().unwrap();
     assert_eq!(runs.len(), 1);
     assert!(runs[0].ok, "{}", runs[0].detail);

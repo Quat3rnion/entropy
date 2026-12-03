@@ -7,7 +7,7 @@ const ROUTE: &str = "/api/export/trajectories";
 #[test]
 fn export_filters_redacts_and_requires_an_operator() {
     let root = Controller::scratch("m100-export");
-    let controller = Arc::new(Controller::open(&root, 1).unwrap());
+    let controller = Arc::new(Controller::open_fixture(&root, 1).unwrap());
     controller.auth.setup_owner("owner", "fixture").unwrap();
     controller
         .auth

@@ -39,7 +39,7 @@ const CALL_READ: &str = r#"{"choices":[{"message":{"role":"assistant","content":
 const ANSWER: &str = r#"{"choices":[{"message":{"role":"assistant","content":"The file says hello."}}],"usage":{"prompt_tokens":20,"completion_tokens":5}}"#;
 
 fn controller_with_project(label: &str, base: &str) -> (Arc<Controller>, String) {
-    let controller = Arc::new(Controller::open(&Controller::scratch(label), 1).unwrap());
+    let controller = Arc::new(Controller::open_fixture(&Controller::scratch(label), 1).unwrap());
     let repo = harness::fixture::DisposableRepo::new(label);
     std::fs::write(repo.root.join("notes.txt"), "hello from notes\n").unwrap();
     repo.git_ok(&["add", "."]);

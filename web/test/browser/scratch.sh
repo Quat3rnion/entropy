@@ -15,6 +15,8 @@ CPORT="${CONTROLLER_PORT:-18090}"; WPORT="${WEB_PORT:-18091}"
 [ -x "$BIN" ] || { echo "controller binary not found: $BIN (set ENTROPY_BIN)" >&2; exit 2; }
 case "$SCRATCH_DIR" in /tmp/*) echo "refusing to use /tmp" >&2; exit 2;; esac
 rm -rf "$SCRATCH_DIR"; mkdir -p "$SCRATCH_DIR/state" "$SCRATCH_DIR/tmp"
+# Use the same empty local pricing catalog as Controller::open_fixture.
+printf '%s\n' '{"fixture":{"models":{}}}' >"$SCRATCH_DIR/state/models-dev.json"
 # Fixture checkouts for the Files view and the path picker. The controller may browse only inside FS_ROOT.
 FS_ROOT="$SCRATCH_DIR/fs"; CHECKOUT="$FS_ROOT/checkout"
 mkdir -p "$CHECKOUT/src/lib" "$CHECKOUT/docs" "$CHECKOUT/empty" "$CHECKOUT/my dir" "$FS_ROOT/second-checkout" "$FS_ROOT/plain-folder/nested"
@@ -45,7 +47,8 @@ cd "$WEB"
 [ "${SKIP_BUILD:-0}" = 1 ] || npm run build >"$SCRATCH_DIR/build.log" 2>&1
 # GitLab calls go to a local fake (started by the forge WRITE test), never to the real forge. The token variable holds a scratch-only value.
 ENTROPY_GITLAB_API="${ENTROPY_GITLAB_API:-http://127.0.0.1:${GITLAB_MOCK_PORT:-18094}/api/v4}" ENTROPY_GITLAB_WEB="${ENTROPY_GITLAB_WEB:-http://127.0.0.1:${GITLAB_MOCK_PORT:-18094}}" ENTROPY_SCRATCH_GITLAB_TOKEN=scratch-secret-token GITLAB_TOKEN= \
-  TMPDIR="$SCRATCH_DIR/tmp" ENTROPY_STATE_DIR="$SCRATCH_DIR/state" ENTROPY_FS_ROOTS="$FS_ROOT" ENTROPY_LISTEN="127.0.0.1:$CPORT" ENTROPY_CAPACITY="${ENTROPY_CAPACITY:-12}" "$BIN" >"$SCRATCH_DIR/controller.log" 2>&1 & PIDS+=($!)
+  TMPDIR="$SCRATCH_DIR/tmp" ENTROPY_STATE_DIR="$SCRATCH_DIR/state" ENTROPY_FS_ROOTS="$FS_ROOT" ENTROPY_LISTEN="127.0.0.1:$CPORT" ENTROPY_CAPACITY="${ENTROPY_CAPACITY:-12}" \
+  ENTROPY_MODELS_DEV_URL="http://127.0.0.1:0" "$BIN" >"$SCRATCH_DIR/controller.log" 2>&1 & PIDS+=($!)
 ENTROPY_CONTROLLER="http://127.0.0.1:$CPORT" node node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port "$WPORT" --strictPort --bypass-lock >"$SCRATCH_DIR/preview.log" 2>&1 & PIDS+=($!)
 for _ in $(seq 1 120); do
   curl -fs "http://127.0.0.1:$WPORT/api/health" >/dev/null 2>&1 && break

@@ -61,7 +61,8 @@ fn run_pins_definition_and_renders_typed_parameters() {
 
 impl Fixture {
     fn new() -> Self {
-        let controller = Arc::new(Controller::open(&Controller::scratch("m91"), 1).unwrap());
+        let controller =
+            Arc::new(Controller::open_fixture(&Controller::scratch("m91"), 1).unwrap());
         let project = controller.board.create_project("m91").unwrap().id;
         let repo = DisposableRepo::new("m91-repo");
         harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())

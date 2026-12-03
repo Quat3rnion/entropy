@@ -81,7 +81,8 @@ struct Fixture {
 
 impl Fixture {
     fn new(a: &str, b: &str) -> Self {
-        let controller = Arc::new(Controller::open(&Controller::scratch("m69"), 1).unwrap());
+        let controller =
+            Arc::new(Controller::open_fixture(&Controller::scratch("m69"), 1).unwrap());
         let project = controller.board.create_project("m69").unwrap().id;
         let session = controller
             .sessions

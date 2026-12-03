@@ -11,7 +11,7 @@ fn call(api: &Api, method: &str, path: &str, data: Value) -> (u16, Value) {
 
 #[test]
 fn existing_projects_get_general_and_can_add_specialists() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m94"), 1).unwrap());
+    let controller = Arc::new(Controller::open_fixture(&Controller::scratch("m94"), 1).unwrap());
     let project = controller.board.create_project("Profiles").unwrap().id;
     let api = Api::new(controller);
     let path = format!("/api/projects/{project}/profiles");
@@ -28,7 +28,7 @@ fn existing_projects_get_general_and_can_add_specialists() {
 fn legacy_session_and_schedule_rows_migrate_to_general() {
     let root = Controller::scratch("m94-legacy");
     {
-        let legacy = Controller::open(&root, 1).unwrap();
+        let legacy = Controller::open_fixture(&root, 1).unwrap();
         let project = legacy.board.create_project("Legacy").unwrap();
         let s = legacy
             .sessions
@@ -57,7 +57,7 @@ fn legacy_session_and_schedule_rows_migrate_to_general() {
             ))
             .unwrap();
     }
-    let migrated = Controller::open(&root, 1).unwrap();
+    let migrated = Controller::open_fixture(&root, 1).unwrap();
     let session = migrated.sessions.list(None).unwrap().pop().unwrap();
     assert_eq!(session.profile_id, "general");
     assert_eq!(
@@ -112,7 +112,8 @@ impl Fixture {
         requests: mpsc::Receiver<(Value, Request)>,
     ) -> Self {
         use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
-        let controller = Arc::new(Controller::open(&Controller::scratch("m94"), 2).unwrap());
+        let controller =
+            Arc::new(Controller::open_fixture(&Controller::scratch("m94"), 2).unwrap());
         let project = controller.board.create_project("Profiles").unwrap().id;
         let provider = controller
             .providers

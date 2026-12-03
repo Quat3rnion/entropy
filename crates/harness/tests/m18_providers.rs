@@ -64,7 +64,7 @@ fn provider_store_never_persists_secret_values() {
 #[test]
 fn provider_api_never_returns_secret_values() {
     let controller =
-        Arc::new(Controller::open(&Controller::scratch("m18-provider-api"), 1).unwrap());
+        Arc::new(Controller::open_fixture(&Controller::scratch("m18-provider-api"), 1).unwrap());
     let api = Api::new(controller.clone());
     let (status, body) = api.handle(
         "POST",

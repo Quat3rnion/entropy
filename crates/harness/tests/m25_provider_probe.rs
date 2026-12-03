@@ -82,7 +82,7 @@ fn probe_uses_a_real_models_request_and_discovers_ids() {
 #[test]
 fn refresh_adopts_a_discovered_model_when_the_configured_one_is_stale() {
     let (base, _) = serve_models(MODELS, 200);
-    let controller = Controller::open(&Controller::scratch("m25-stale-model"), 1).unwrap();
+    let controller = Controller::open_fixture(&Controller::scratch("m25-stale-model"), 1).unwrap();
     let provider = controller
         .providers
         .create_with_protocol(
@@ -104,7 +104,7 @@ fn refresh_adopts_a_discovered_model_when_the_configured_one_is_stale() {
 #[test]
 fn model_refresh_preserves_capability_markers() {
     let (base, _) = serve_models(MODELS, 200);
-    let controller = Controller::open(&Controller::scratch("m25-markers"), 1).unwrap();
+    let controller = Controller::open_fixture(&Controller::scratch("m25-markers"), 1).unwrap();
     let provider = controller
         .providers
         .create_with_protocol(
@@ -181,7 +181,8 @@ fn probe_reports_http_failures_without_leaking_credentials() {
 #[test]
 fn provider_test_and_models_discovery_work_through_the_api() {
     let (base, seen) = serve_models(MODELS, 200);
-    let controller = Arc::new(Controller::open(&Controller::scratch("m25-probe"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m25-probe"), 1).unwrap());
     let api = Api::new(controller.clone());
     std::env::set_var("ENTROPY_M25_TOKEN", "token");
 

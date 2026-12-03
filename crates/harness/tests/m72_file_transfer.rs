@@ -18,7 +18,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = Controller::scratch("m72-file-transfer");
-        let controller = Arc::new(Controller::open(&dir.join("state"), 1).unwrap());
+        let controller = Arc::new(Controller::open_fixture(&dir.join("state"), 1).unwrap());
         let project = controller.board.create_project("alpha").unwrap().id;
         let work = dir.join("work");
         fs::create_dir(&work).unwrap();

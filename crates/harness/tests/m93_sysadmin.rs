@@ -167,7 +167,7 @@ fn local_ssh_runbooks_fence_changes_and_leave_card_evidence() {
         return;
     };
     let dir = target.dir.join("controller");
-    let config = |dir: &Path| Arc::new(Controller::open(dir, 2).unwrap());
+    let config = |dir: &Path| Arc::new(Controller::open_fixture(dir, 2).unwrap());
     let mut api = Api::new(config(&dir));
     let token = api
         .controller
@@ -596,7 +596,9 @@ fn apply_in_child_controller() {
     };
     let card = std::env::var("ENTROPY_M93_CHILD_CARD").unwrap();
     OPERATOR.replace(Some(std::env::var("ENTROPY_M93_CHILD_TOKEN").unwrap()));
-    let api = Api::new(Arc::new(Controller::open(Path::new(&state), 2).unwrap()));
+    let api = Api::new(Arc::new(
+        Controller::open_fixture(Path::new(&state), 2).unwrap(),
+    ));
     panic!(
         "Expected the fixture to stop this process during apply, got {}",
         invoke(
@@ -613,7 +615,7 @@ fn apply_in_child_controller() {
 fn host_routes_require_operator_authority() {
     use harness::auth::Role;
     let dir = Controller::scratch("m93-role");
-    let controller = Arc::new(Controller::open(&dir, 2).unwrap());
+    let controller = Arc::new(Controller::open_fixture(&dir, 2).unwrap());
     let anonymous = Api::new(controller.clone());
     assert_eq!(
         call(&anonymous, "POST", "/api/hosts", json!({}), None).0,

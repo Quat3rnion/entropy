@@ -96,7 +96,10 @@ impl Api {
                 };
                 crate::recipes::progress(&self.controller, &card).map_or_else(|err| bad(&err), ok)
             }
-            ("GET", ["api", "health"]) => ok(json!({"status": "ok"})),
+            ("GET", ["api", "health"]) => ok(json!({
+                "status": "ok",
+                "sandbox_warmup": self.controller.sandbox_warmup_status()
+            })),
             ("GET", ["api", "openapi.json"]) => (200, include_str!("server/openapi.json").into()),
             ("POST", ["api", "export", "trajectories"]) => match serde_json::from_str(body) {
                 Ok(filters) => match trajectories::export(&self.controller, filters) {
@@ -4492,6 +4495,9 @@ impl Api {
 
     /// Serve on a socket that has already been bound, including an OS-assigned port.
     pub fn serve_bound(self: &Arc<Self>, server: tiny_http::Server) -> Result<(), String> {
+        // The first agent run shares this warmup. Health never waits for it.
+        let warmup = self.controller.clone();
+        std::thread::spawn(move || warmup.prepare_worker_sandbox());
         if let Some(address) = server.server_addr().to_ip() {
             self.controller.browser.set_controller_address(address);
         }

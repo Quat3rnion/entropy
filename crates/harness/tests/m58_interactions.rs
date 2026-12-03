@@ -45,7 +45,7 @@ fn setup_with(
     configure: impl FnOnce(Controller) -> Controller,
 ) -> (Arc<Controller>, String, String) {
     let controller = Arc::new(configure(
-        Controller::open(&Controller::scratch("m58"), 1).unwrap(),
+        Controller::open_fixture(&Controller::scratch("m58"), 1).unwrap(),
     ));
     let project = controller.board.create_project("interactions").unwrap().id;
     controller
@@ -389,7 +389,8 @@ fn streaming_http_does_not_block_the_answer_request() {
 #[test]
 fn interaction_routes_require_operator_for_mutations() {
     use harness::auth::Role;
-    let controller = Arc::new(Controller::open(&Controller::scratch("m58-auth"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m58-auth"), 1).unwrap());
     for (name, role) in [
         ("owner", Role::Owner),
         ("viewer", Role::Viewer),
@@ -519,7 +520,7 @@ fn card_releases_attempt_and_resumes_with_operator_answer() {
     assert_eq!(controller.board.attempts(&card.id).unwrap().len(), reserved);
     let dir = controller.dir.clone();
     drop(controller);
-    let controller = Arc::new(Controller::open(&dir, 1).unwrap());
+    let controller = Arc::new(Controller::open_fixture(&dir, 1).unwrap());
     assert_eq!(
         controller.board.card(&card.id).unwrap().status,
         CardStatus::Blocked
@@ -589,7 +590,7 @@ fn browser_refuses_invalid_url_and_reports_missing_chromium() {
 fn offline_card_refuses_browser_egress() {
     use harness::agent::{InferenceRouter, ModelResponse, ScriptedModel, ToolCall};
     use harness::card_run::{run_card, CardRunPolicy};
-    let controller = Controller::open(&Controller::scratch("m58-offline"), 1).unwrap();
+    let controller = Controller::open_fixture(&Controller::scratch("m58-offline"), 1).unwrap();
     let project = controller.board.create_project("offline").unwrap();
     let repo = harness::fixture::DisposableRepo::new("m58-offline");
     harness::git_projects::locate(&controller.board, &project.id, repo.root.to_str().unwrap())
@@ -697,7 +698,8 @@ fn chromium_opens_reads_screenshots_and_closes() {
 #[test]
 fn screenshots_are_served_by_id_only() {
     let dir = harness::controller::Controller::scratch("m58-shot");
-    let controller = std::sync::Arc::new(harness::controller::Controller::open(&dir, 1).unwrap());
+    let controller =
+        std::sync::Arc::new(harness::controller::Controller::open_fixture(&dir, 1).unwrap());
     let id = format!("shot-{}", uuid::Uuid::new_v4());
     std::fs::create_dir_all(dir.join("screenshots")).unwrap();
     std::fs::write(

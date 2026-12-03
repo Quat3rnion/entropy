@@ -48,7 +48,7 @@ impl Fixture {
         );
         repo.git_ok(&["add", "Cargo.toml", "src/lib.rs"]);
         repo.git_ok(&["commit", "-qm", "fixture baseline"]);
-        let controller = Controller::open(&Controller::scratch("m79"), 1).unwrap();
+        let controller = Controller::open_fixture(&Controller::scratch("m79"), 1).unwrap();
         let project = controller.board.create_project("demo").unwrap().id;
         harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
             .unwrap();
@@ -365,7 +365,7 @@ fn roles_and_policy_control_review_and_durable_publication() {
         1
     );
     let reopened = Api::new(Arc::new(
-        Controller::open(&f.api.controller.dir, 1).unwrap(),
+        Controller::open_fixture(&f.api.controller.dir, 1).unwrap(),
     ));
     let (status, body) = reopened.handle_with_auth(
         "GET",

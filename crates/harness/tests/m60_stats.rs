@@ -5,6 +5,69 @@ use harness::server::Api;
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc};
 
+// The test, not elapsed time before a request, owns the listener. On any
+// exit wake the blocking receive and join before still-live work can escape.
+struct MockServer {
+    server: Arc<tiny_http::Server>,
+    worker: Option<std::thread::JoinHandle<usize>>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl MockServer {
+    fn new(
+        expected: usize,
+        mut respond: impl FnMut(usize, tiny_http::Request) + Send + 'static,
+    ) -> Self {
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let receiver = server.clone();
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let quit = stopped.clone();
+        let worker = std::thread::spawn(move || {
+            let mut count = 0;
+            while count < expected && !quit.load(std::sync::atomic::Ordering::Acquire) {
+                match receiver
+                    .recv_timeout(std::time::Duration::from_millis(100))
+                    .unwrap()
+                {
+                    Some(request) => {
+                        respond(count, request);
+                        count += 1;
+                    }
+                    None => continue,
+                }
+            }
+            count
+        });
+        Self {
+            server,
+            worker: Some(worker),
+            stopped,
+        }
+    }
+
+    fn endpoint(&self) -> String {
+        format!("http://{}", self.server.server_addr())
+    }
+
+    fn finish(mut self, expected: usize) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.server.unblock();
+        assert_eq!(self.worker.take().unwrap().join().unwrap(), expected);
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            self.stopped
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.server.unblock();
+            let _ = worker.join();
+        }
+    }
+}
+
 struct State(PathBuf);
 
 impl State {
@@ -27,7 +90,7 @@ impl State {
     }
 
     fn api(&self) -> Api {
-        Api::new(Arc::new(Controller::open(&self.0, 2).unwrap()))
+        Api::new(Arc::new(Controller::open_fixture(&self.0, 2).unwrap()))
     }
 }
 
@@ -209,16 +272,12 @@ fn stats_migrates_legacy_rows_and_filters_zero_filled_buckets() {
 fn pricing_mutations_require_admin_and_failed_refresh_preserves_cache() {
     use harness::auth::Role;
     let state = State::new();
-    let mut controller = Controller::open(&state.0, 2).unwrap();
-    let endpoint = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    let address = endpoint.server_addr();
-    let unavailable = std::thread::spawn(move || {
-        if let Ok(Some(request)) = endpoint.recv_timeout(std::time::Duration::from_secs(10)) {
-            let _ = request.respond(tiny_http::Response::empty(503));
-        }
+    let mut controller = Controller::open_fixture(&state.0, 2).unwrap();
+    let unavailable = MockServer::new(1, |_, request| {
+        request.respond(tiny_http::Response::empty(503)).unwrap();
     });
     controller.pricing =
-        harness::pricing::Pricing::open_with_url(&state.0, format!("http://{address}")).unwrap();
+        harness::pricing::Pricing::open_with_url(&state.0, unavailable.endpoint()).unwrap();
     let api = Api::new(Arc::new(controller));
     api.controller
         .auth
@@ -258,7 +317,7 @@ fn pricing_mutations_require_admin_and_failed_refresh_preserves_cache() {
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    unavailable.join().unwrap();
+    unavailable.finish(1);
     let status = api.controller.pricing.status();
     assert_eq!(status.models_known, 2);
     assert!(status.fetched_at.is_some());
@@ -271,40 +330,30 @@ fn pricing_mutations_require_admin_and_failed_refresh_preserves_cache() {
 #[test]
 fn chat_counts_streamed_reasoning_requests_errors_and_tools() {
     use harness::provider_config::{AuthSource, ProviderKind};
-    use tiny_http::{Header, Response, Server, StatusCode};
+    use tiny_http::{Header, Response, StatusCode};
     let state = State::new();
     let api = state.api();
-    let server = Server::http("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", server.server_addr());
-    let responder = std::thread::spawn(move || {
-        for n in 0..5 {
-            let mut req = server
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap()
+    let responder = MockServer::new(5, |n, mut req| {
+        std::io::copy(req.as_reader(), &mut std::io::sink()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        if n >= 2 {
+            req.respond(Response::from_string("temporary error").with_status_code(StatusCode(503)))
                 .unwrap();
-            std::io::copy(req.as_reader(), &mut std::io::sink()).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(25));
-            if n >= 2 {
-                req.respond(
-                    Response::from_string("temporary error").with_status_code(StatusCode(503)),
-                )
-                .unwrap();
-                continue;
-            }
-            let delta = if n == 0 {
-                json!({"tool_calls":[{"index":0,"id":"x","function":{"name":"does_not_exist","arguments":"{}"}}]})
-            } else {
-                json!({"reasoning_content":"reasoning","content":"finished"})
-            };
-            let first = json!({"choices":[{"delta":delta}]});
-            let usage = json!({"choices":[],"usage":{"prompt_tokens":12,"prompt_tokens_details":{"cached_tokens":3},"completion_tokens":5,"completion_tokens_details":{"reasoning_tokens":2}}});
-            let sse = format!("data: {first}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
-            req.respond(
-                Response::from_string(sse)
-                    .with_header(Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
-            )
-            .unwrap();
+            return;
         }
+        let delta = if n == 0 {
+            json!({"tool_calls":[{"index":0,"id":"x","function":{"name":"does_not_exist","arguments":"{}"}}]})
+        } else {
+            json!({"reasoning_content":"reasoning","content":"finished"})
+        };
+        let first = json!({"choices":[{"delta":delta}]});
+        let usage = json!({"choices":[],"usage":{"prompt_tokens":12,"prompt_tokens_details":{"cached_tokens":3},"completion_tokens":5,"completion_tokens_details":{"reasoning_tokens":2}}});
+        let sse = format!("data: {first}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+        req.respond(
+            Response::from_string(sse)
+                .with_header(Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
+        )
+        .unwrap();
     });
     let project = api.controller.board.create_project("Chat test").unwrap();
     let session = api
@@ -319,7 +368,7 @@ fn chat_counts_streamed_reasoning_requests_errors_and_tools() {
             "Mock",
             ProviderKind::Local,
             "priced",
-            Some(&base),
+            Some(&responder.endpoint()),
             AuthSource::None,
         )
         .unwrap();
@@ -336,7 +385,7 @@ fn chat_counts_streamed_reasoning_requests_errors_and_tools() {
     };
     assert_eq!(turn("Please answer").text, "finished");
     assert!(turn("Please try again").error.is_some());
-    responder.join().unwrap();
+    responder.finish(5);
     let stats = call(
         &api,
         "GET",
@@ -420,13 +469,7 @@ fn scheduled_prompt_prefers_reported_cost_over_override() {
     use harness::provider_config::{AuthSource, ProviderKind};
     let state = State::new();
     let api = state.api();
-    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", server.server_addr());
-    let responder = std::thread::spawn(move || {
-        let mut req = server
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
+    let responder = MockServer::new(1, |_, mut req| {
         std::io::copy(req.as_reader(), &mut std::io::sink()).unwrap();
         req.respond(tiny_http::Response::from_string(
             r#"{"choices":[{"message":{"content":"scheduled reply"}}],"usage":{"prompt_tokens":20,"completion_tokens":5,"cost":0.002}}"#,
@@ -444,7 +487,7 @@ fn scheduled_prompt_prefers_reported_cost_over_override() {
             "Mock",
             ProviderKind::Local,
             "priced",
-            Some(&base),
+            Some(&responder.endpoint()),
             AuthSource::None,
         )
         .unwrap();
@@ -469,7 +512,7 @@ fn scheduled_prompt_prefers_reported_cost_over_override() {
         .unwrap();
     let run = api.controller.run_schedule(&schedule.id).unwrap();
     assert!(run.ok, "{run:?}");
-    responder.join().unwrap();
+    responder.finish(1);
     let stats = call(&api, "GET", "/api/stats?kind=schedule", Value::Null, 200);
     assert_eq!(stats["totals"]["requests"], 1);
     assert_eq!(stats["totals"]["cost"]["total"].as_f64(), Some(0.002));

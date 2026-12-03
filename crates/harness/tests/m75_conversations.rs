@@ -41,7 +41,7 @@ fn chat(api: &Api, project: &str, session: &str) -> Vec<(String, Value)> {
 #[test]
 fn operator_and_viewer_can_list_project_threads_and_recipient_read_states() {
     let repo = DisposableRepo::new("m75-threads");
-    let controller = Arc::new(Controller::open(&repo.path("state"), 1).unwrap());
+    let controller = Arc::new(Controller::open_fixture(&repo.path("state"), 1).unwrap());
     let project = controller.board.create_project("Alpha").unwrap().id;
     let other_project = controller.board.create_project("Beta").unwrap().id;
     let alice = controller.messaging.worker(&project, "alice").unwrap();
@@ -183,7 +183,7 @@ fn operator_and_viewer_can_list_project_threads_and_recipient_read_states() {
 #[test]
 fn operator_can_reply_in_the_project_but_cannot_link_a_foreign_message() {
     let repo = DisposableRepo::new("m75-operator-reply");
-    let controller = Arc::new(Controller::open(&repo.path("state"), 1).unwrap());
+    let controller = Arc::new(Controller::open_fixture(&repo.path("state"), 1).unwrap());
     let project = controller.board.create_project("Alpha").unwrap().id;
     let other_project = controller.board.create_project("Beta").unwrap().id;
     let alice = controller.messaging.worker(&project, "alice").unwrap();
@@ -259,7 +259,7 @@ fn operator_can_reply_in_the_project_but_cannot_link_a_foreign_message() {
 #[test]
 fn a_delegated_child_is_recorded_once_in_its_parent_run_and_updates_in_place() {
     let repo = DisposableRepo::new("m75-child");
-    let controller = Arc::new(Controller::open(&repo.path("state"), 1).unwrap());
+    let controller = Arc::new(Controller::open_fixture(&repo.path("state"), 1).unwrap());
     let project = controller.board.create_project("Feature").unwrap().id;
     let parent = controller
         .board
@@ -375,7 +375,7 @@ fn agent_send_and_read_keep_matching_sse_and_transcript_entries_with_file_refere
     let repo = DisposableRepo::new("m75-turn");
     let work = repo.path("work");
     std::fs::create_dir(&work).unwrap();
-    let controller = Arc::new(Controller::open(&repo.path("state"), 1).unwrap());
+    let controller = Arc::new(Controller::open_fixture(&repo.path("state"), 1).unwrap());
     let project = controller.board.create_project("Conversations").unwrap().id;
     controller
         .board

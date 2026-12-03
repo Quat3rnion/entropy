@@ -25,7 +25,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = Controller::scratch("m84");
-        let controller = Controller::open(&dir, 1).unwrap();
+        let controller = Controller::open_fixture(&dir, 1).unwrap();
         let repo = DisposableRepo::new("m84");
         let project = controller.board.create_project("m84").unwrap().id;
         harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
@@ -234,7 +234,7 @@ fn warns_at_eighty_percent_finishes_tools_and_persists_pause_before_next_call() 
         .contains(&other.id));
     f.api.controller.board.pause(&other.id).unwrap();
 
-    f.api = Api::new(Arc::new(Controller::open(&f.dir, 1).unwrap()));
+    f.api = Api::new(Arc::new(Controller::open_fixture(&f.dir, 1).unwrap()));
     let paused = run_card(&f.api.controller, &f.card, &Default::default()).unwrap();
     assert_eq!(paused.status, "spending_paused");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -324,7 +324,7 @@ fn in_flight_intent_is_unpriced_even_with_a_tariff() {
             json!({"known_usd":0.0,"priced_calls":0,"unpriced_calls":1})
         );
         // A distinct controller connection sees the unfinished intent.
-        let second = Controller::open(&f.dir, 2).unwrap();
+        let second = Controller::open_fixture(&f.dir, 2).unwrap();
         let outcome = run_card(&second, &other.id, &Default::default()).unwrap();
         assert_eq!(outcome.status, "spending_paused", "{outcome:?}");
         // Simulate a lost response: a failed request without usage stays unpriced.
@@ -391,7 +391,7 @@ fn a_paused_delegated_child_reports_unpublished_edits_for_confirmation() {
     f.api.controller.routes.upsert(&route).unwrap();
     let outcome = run_card(&f.api.controller, child, &Default::default()).unwrap();
     assert_eq!(outcome.status, "spending_paused", "{outcome:?}");
-    f.api = Api::new(Arc::new(Controller::open(&f.dir, 1).unwrap()));
+    f.api = Api::new(Arc::new(Controller::open_fixture(&f.dir, 1).unwrap()));
     assert_eq!(
         f.request("GET", &child_path, Value::Null, 200)["unsaved_child_edits"],
         true

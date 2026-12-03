@@ -52,7 +52,7 @@ fn openapi_matches_controller_router() {
 fn controller_serves_the_openapi_document_over_http() {
     use harness::{controller::Controller, server::Api};
     use std::{sync::Arc, time::Duration};
-    let controller = Controller::open(&Controller::scratch("m95-openapi"), 1).unwrap();
+    let controller = Controller::open_fixture(&Controller::scratch("m95-openapi"), 1).unwrap();
     let owner = controller
         .auth
         .setup_owner("m95", "m95-openapi-fixture")

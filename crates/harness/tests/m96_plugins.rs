@@ -88,7 +88,7 @@ fn call(api: &Api, method: &str, path: &str, body: Value) -> (u16, Value) {
 #[test]
 fn a_package_update_invalidates_the_reviewed_revision() {
     let state = Package::new();
-    let api = Api::new(Arc::new(Controller::open(&state.0, 1).unwrap()));
+    let api = Api::new(Arc::new(Controller::open_fixture(&state.0, 1).unwrap()));
     let package = Package::lua();
     let install = || {
         call(
@@ -261,7 +261,7 @@ fn conformance(api: &Api, package: &Package, id: &str, primary: bool) {
 
 fn matrix(runtime: &str, entry: &str, setup: impl Fn(&Package)) {
     let state = Package::new();
-    let api = Api::new(Arc::new(Controller::open(&state.0, 1).unwrap()));
+    let api = Api::new(Arc::new(Controller::open_fixture(&state.0, 1).unwrap()));
     let package = Package::new();
     setup(&package);
     package.manifest("m96-one", runtime, entry);
@@ -286,7 +286,7 @@ fn registered_tools_require_call_policy_in_the_agent_loop() {
     use harness::workspace::Workspace;
 
     let state = Package::new();
-    let api = Api::new(Arc::new(Controller::open(&state.0, 1).unwrap()));
+    let api = Api::new(Arc::new(Controller::open_fixture(&state.0, 1).unwrap()));
     let pkg = Package::new();
     pkg.manifest("m96-tool", "lua", "demo.lua");
     pkg.write("demo.lua", LUA_DEMO);
@@ -370,7 +370,7 @@ fn registered_tools_require_call_policy_in_the_agent_loop() {
 fn proposal_review_requires_admin_when_roles_are_enforced() {
     use harness::auth::Role;
     let state = Package::new();
-    let api = Api::new(Arc::new(Controller::open(&state.0, 1).unwrap()));
+    let api = Api::new(Arc::new(Controller::open_fixture(&state.0, 1).unwrap()));
     let auth = &api.controller.auth;
     auth.setup_owner("owner", "owner-fixture").unwrap();
     auth.set_required(true).unwrap();
@@ -499,7 +499,7 @@ fn ts_wasm_conformance() {
 fn ts_process_conformance() {
     matrix("ts-process", "example/process.ts", ts_sources);
     let state = Package::new();
-    let api = Api::new(Arc::new(Controller::open(&state.0, 1).unwrap()));
+    let api = Api::new(Arc::new(Controller::open_fixture(&state.0, 1).unwrap()));
     let pkg = Package::new();
     ts_sources(&pkg);
     pkg.manifest("m96-panel", "ts-process", "example/process.ts");

@@ -76,6 +76,7 @@ pub struct ScheduleRun {
 }
 
 pub struct Controller {
+    sandbox_warmup: std::sync::OnceLock<bool>,
     pub board: Arc<Board>,
     pub dispatcher: Dispatcher,
     pub journal: Journal,
@@ -131,10 +132,47 @@ pub struct Controller {
     pub dir: PathBuf,
 }
 
+impl Drop for Controller {
+    fn drop(&mut self) {
+        self.pricing.shutdown();
+    }
+}
+
 impl Controller {
     /// Open a controller rooted at a directory. A fresh instance over the same
     /// directory is a controller restart.
     pub fn open(dir: &Path, capacity: usize) -> Result<Self, String> {
+        Self::open_inner(dir, capacity, false)
+    }
+
+    /// Integration-test fixture: preserve custom local catalogs but never
+    /// contact the public pricing service.
+    #[doc(hidden)]
+    pub fn open_fixture(dir: &Path, capacity: usize) -> Result<Self, String> {
+        Self::seed_fixture_catalog(dir)?;
+        Self::open_inner(dir, capacity, true)
+    }
+
+    /// Seed a local catalog before spawning a controller process in a test.
+    #[doc(hidden)]
+    pub fn seed_fixture_catalog(dir: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let path = dir.join("models-dev.json");
+        if !path.try_exists().map_err(|e| e.to_string())? {
+            let staging = dir.join(format!("fixture-catalog-{}", Uuid::new_v4()));
+            std::fs::write(&staging, br#"{"fixture":{"models":{}}}"#).map_err(|e| e.to_string())?;
+            let installed = std::fs::hard_link(&staging, path);
+            let _ = std::fs::remove_file(staging);
+            if let Err(err) = installed {
+                if err.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(err.to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn open_inner(dir: &Path, capacity: usize, fixture: bool) -> Result<Self, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let board = Arc::new(Board::open(&dir.join("board.db")).map_err(|e| e.to_string())?);
         let secrets = Arc::new(SecretStore::open(dir).map_err(|e| e.to_string())?);
@@ -144,6 +182,7 @@ impl Controller {
         let plugin_store = PluginStore::open(&dir.join("plugins.db")).map_err(|e| e.to_string())?;
         let _ = crate::web_search::bundled::ensure_registered(&plugin_store);
         let controller = Self {
+            sandbox_warmup: Default::default(),
             dispatcher: Dispatcher::new(board.clone(), capacity),
             card_streams: Default::default(),
             journal: Journal::open(&dir.join("journal.db")).map_err(|e| e.to_string())?,
@@ -156,7 +195,11 @@ impl Controller {
             ),
             traces: Arc::new(TraceStore::open(&dir.join("traces.db")).map_err(|e| e.to_string())?),
             usage: Arc::new(UsageLedger::open(&dir.join("usage.db")).map_err(|e| e.to_string())?),
-            pricing: crate::pricing::Pricing::open(dir)?,
+            pricing: if fixture {
+                crate::pricing::Pricing::open_offline(dir)?
+            } else {
+                crate::pricing::Pricing::open(dir)?
+            },
             spend_gate: Default::default(),
             messaging: Arc::new(Messaging::open_with_transfers(dir)?),
             gateway: crate::messaging::gateway::Gateway::open(dir)?,
@@ -263,6 +306,25 @@ impl Controller {
         crate::hosts::recover(&controller)?;
         controller.pricing.refresh_if_stale();
         Ok(controller)
+    }
+
+    pub(crate) fn prepare_worker_sandbox(&self) {
+        self.sandbox_warmup.get_or_init(|| {
+            let available = crate::sandbox::runtime().available;
+            #[cfg(target_os = "linux")]
+            if available {
+                let _ = crate::sandbox::Sandbox::default().overlay_available(&self.dir);
+            }
+            available
+        });
+    }
+
+    pub(crate) fn sandbox_warmup_status(&self) -> &'static str {
+        match self.sandbox_warmup.get() {
+            None => "preparing",
+            Some(true) => "ready",
+            Some(false) => "failed",
+        }
     }
 
     pub fn scratch(name: &str) -> PathBuf {

@@ -6,6 +6,109 @@ use harness::board::CardStatus;
 use harness::controller::Controller;
 
 #[test]
+fn fixture_refuses_outbound_pricing_refreshes() {
+    let dir = Controller::scratch("m2-5-offline");
+    let controller = Controller::open_fixture(&dir, 1).unwrap();
+    assert_eq!(controller.pricing.status().providers_known, 1);
+    assert!(controller.pricing.refresh().is_err());
+    drop(controller);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn integration_tests_open_offline_controller_fixtures() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    fn check(path: &std::path::Path, violations: &mut Vec<std::path::PathBuf>) {
+        if path.is_dir() {
+            for item in std::fs::read_dir(path).unwrap() {
+                check(&item.unwrap().path(), violations);
+            }
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            let production_open = ["Controller::", "open("].concat();
+            if std::fs::read_to_string(path)
+                .unwrap()
+                .contains(&production_open)
+            {
+                violations.push(path.to_owned());
+            }
+        }
+    }
+    let mut violations = Vec::new();
+    for entry in std::fs::read_dir(crates).unwrap() {
+        let tests = entry.unwrap().path().join("tests");
+        if tests.is_dir() {
+            check(&tests, &mut violations);
+        }
+    }
+    check(&crates.join("cli/src/m100_tui.rs"), &mut violations);
+    check(&crates.join("cli/src/tui/tests.rs"), &mut violations);
+    assert!(
+        violations.is_empty(),
+        "use Controller::open_fixture: {violations:?}"
+    );
+}
+
+#[test]
+fn dropping_controller_cancels_and_joins_a_slow_price_refresh() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = Controller::scratch("m2-5-refresh");
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", http.local_addr().unwrap());
+    let (accepted, wait_for_request) = mpsc::channel();
+    let responder = std::thread::spawn(move || {
+        let (socket, _) = http.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        loop {
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            line.clear();
+        }
+        accepted.send(()).unwrap();
+        line.clear();
+        reader.read_line(&mut line)
+    });
+    let mut controller = Controller::open_fixture(&dir, 1).unwrap();
+    let pricing = harness::pricing::Pricing::open_with_url(&dir, endpoint).unwrap();
+    controller.pricing = pricing.clone();
+    assert!(pricing.refresh().unwrap());
+    wait_for_request
+        .recv_timeout(Duration::from_secs(15))
+        .unwrap();
+
+    // Do not reply until the controller drop completes. On the old code
+    // drop returned without joining, so the refresh was still in flight.
+    let (dropped, wait) = mpsc::channel();
+    let dropper = std::thread::spawn(move || {
+        drop(controller);
+        dropped.send(()).unwrap();
+    });
+    let joined = wait.recv_timeout(Duration::from_secs(15));
+    let closed = responder.join().unwrap();
+    dropper.join().unwrap();
+    assert!(joined.is_ok(), "drop waited for the stalled HTTP response");
+    assert_eq!(closed.unwrap(), 0, "the refresh connection stayed open");
+    assert!(
+        pricing.refresh().is_err(),
+        "the refresh service can restart after shutdown"
+    );
+    assert_eq!(pricing.status().providers_known, 1);
+    drop(pricing);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn dispatch_and_recovery_gate() {
     let dir = Controller::scratch("m2-5");
     let project_id;
@@ -14,7 +117,12 @@ fn dispatch_and_recovery_gate() {
     let tie_new_id;
     let blocked_id;
     {
-        let controller = Controller::open(&dir, 1).unwrap();
+        let controller = Controller::open_fixture(&dir, 1).unwrap();
+        assert_eq!(
+            controller.pricing.status().providers_known,
+            1,
+            "the dispatch fixture must use its local catalog rather than start a download"
+        );
         let project = controller.board.create_project("gate").unwrap();
         project_id = project.id.clone();
         let high = controller
@@ -57,7 +165,8 @@ fn dispatch_and_recovery_gate() {
     }
 
     {
-        let restarted = Controller::open(&dir, 1).unwrap();
+        let restarted = Controller::open_fixture(&dir, 1).unwrap();
+        assert_eq!(restarted.pricing.status().providers_known, 1);
         let second = restarted.tick(&project_id).unwrap();
         println!(
             "TICK 2 after restart reserved={:?} waiting={:?}",

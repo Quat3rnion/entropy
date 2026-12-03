@@ -11,7 +11,8 @@ fn parsed(body: &str) -> Value {
 
 #[test]
 fn inline_credentials_presets_permissions_chat_and_agent_scopes() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m20-api"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m20-api"), 1).unwrap());
     let api = Api::new(controller.clone());
     let project = controller.board.create_project("chat").unwrap();
 

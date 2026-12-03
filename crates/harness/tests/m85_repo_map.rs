@@ -24,7 +24,8 @@ impl Fixture {
         static FIXTURES: Mutex<()> = Mutex::new(());
         let gate = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
         let repo = DisposableRepo::new("m85-api");
-        let controller = Arc::new(Controller::open(&Controller::scratch("m85-api"), 1).unwrap());
+        let controller =
+            Arc::new(Controller::open_fixture(&Controller::scratch("m85-api"), 1).unwrap());
         let project = controller.board.create_project("map").unwrap().id;
         harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
             .unwrap();

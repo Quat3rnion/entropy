@@ -14,7 +14,7 @@ fn fixture(label: &str) -> (Api, DisposableRepo, String, String) {
     fs::write(repo.root.join("notes.txt"), "original\n").unwrap();
     repo.git_ok(&["add", "."]);
     repo.git_ok(&["commit", "-qm", "notes"]);
-    let controller = Arc::new(Controller::open(&Controller::scratch(label), 1).unwrap());
+    let controller = Arc::new(Controller::open_fixture(&Controller::scratch(label), 1).unwrap());
     let project = controller.board.create_project("checkpoints").unwrap();
     harness::git_projects::locate(&controller.board, &project.id, repo.root.to_str().unwrap())
         .unwrap();

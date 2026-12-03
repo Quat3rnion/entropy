@@ -110,7 +110,8 @@ fn agent_loop_uses_the_resolved_fallback() {
 
 #[test]
 fn model_route_endpoints_work() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m22-api"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m22-api"), 1).unwrap());
     let api = Api::new(controller);
     let body = serde_json::to_string(&route()).unwrap();
     let (status, response) = api.handle("POST", "/api/model-routes", &body);

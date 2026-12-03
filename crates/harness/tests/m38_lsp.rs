@@ -65,7 +65,8 @@ fn has_type_error(output: &str) -> bool {
 
 #[test]
 fn settings_api_lists_servers_with_install_status_and_overrides() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m38-lsp-api"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m38-lsp-api"), 1).unwrap());
     let api = Api::new(controller.clone());
 
     let (status, body) = api.handle("GET", "/api/lsp", "");
@@ -175,7 +176,8 @@ fn lsp_diagnostics_report_real_errors_from_rust_analyzer() {
         "pub fn fine() -> i32 { 1 }\n",
     )
     .unwrap();
-    let controller = Arc::new(Controller::open(&Controller::scratch("m38-lsp-run"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m38-lsp-run"), 1).unwrap());
     let ctx = context(&repo, &controller);
     let registry = ToolRegistry::builtins();
 
@@ -222,7 +224,8 @@ fn unavailable_states_are_honest_not_fake_clean() {
         "const x: number = \"wrong\";\n",
     )
     .unwrap();
-    let controller = Arc::new(Controller::open(&Controller::scratch("m38-unavail"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m38-unavail"), 1).unwrap());
     // Force the TypeScript server to a path that does not exist.
     controller
         .lsp
@@ -335,7 +338,8 @@ fn the_agent_loop_sees_lsp_diagnostics_after_an_edit() {
         "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )
     .unwrap();
-    let controller = Arc::new(Controller::open(&Controller::scratch("m38-loop-ctl"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m38-loop-ctl"), 1).unwrap());
     let run = || {
         // Repeat the same edit and diagnostics sequence, not just the probe
         // on a file that a previous run already changed.

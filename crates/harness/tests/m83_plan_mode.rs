@@ -23,7 +23,8 @@ impl Fixture {
     fn new(plan_mode: bool) -> Self {
         let server = Server::http("127.0.0.1:0").unwrap();
         let repo = DisposableRepo::new("m83-repo");
-        let controller = Arc::new(Controller::open(&Controller::scratch("m83"), 1).unwrap());
+        let controller =
+            Arc::new(Controller::open_fixture(&Controller::scratch("m83"), 1).unwrap());
         let project = controller.board.create_project("m83").unwrap().id;
         harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
             .unwrap();

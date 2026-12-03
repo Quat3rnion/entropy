@@ -119,7 +119,8 @@ fn anthropic_stream_reports_thinking_blocks() {
 #[test]
 fn controller_chat_streams_and_returns_thinking() {
     let base = serve_stream(OPENAI_STREAM);
-    let controller = Arc::new(Controller::open(&Controller::scratch("m51-chat"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m51-chat"), 1).unwrap());
     let project = controller.board.create_project("demo").unwrap();
     controller
         .providers
@@ -147,7 +148,8 @@ fn controller_chat_streams_and_returns_thinking() {
 #[test]
 fn stream_route_emits_server_sent_events() {
     let base = serve_stream(OPENAI_STREAM);
-    let controller = Arc::new(Controller::open(&Controller::scratch("m51-route"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m51-route"), 1).unwrap());
     let project = controller.board.create_project("demo").unwrap();
     controller
         .providers
@@ -177,12 +179,13 @@ fn stream_route_emits_server_sent_events() {
     assert_eq!(response["thinking"], "Think hard.");
 }
 
-/// A provider that sends its first chunk, then waits, then finishes. Raw
+/// A provider that sends its first chunk, then waits for the test. Raw
 /// socket writes with explicit chunk framing, so the fixture itself does not
 /// buffer (tiny_http's own chunked encoder holds 8 KB).
-fn serve_slow_stream(pause: std::time::Duration) -> String {
+fn serve_slow_stream() -> (String, std::sync::mpsc::Sender<()>) {
     let server = Server::http("127.0.0.1:0").unwrap();
     let base = format!("http://{}", server.server_addr());
+    let (finish, wait) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         if let Ok(mut request) = server.recv() {
             let mut sink = String::new();
@@ -197,7 +200,10 @@ fn serve_slow_stream(pause: std::time::Duration) -> String {
                 chunk("data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n").as_bytes(),
             );
             let _ = writer.flush();
-            std::thread::sleep(pause);
+            // Bound failure cleanup, but never send the end before the test
+            // observes the first delta and an independent health response.
+            wait.recv_timeout(std::time::Duration::from_secs(15))
+                .unwrap();
             let _ = writer.write_all(
                 chunk(
                     "data: {\"choices\":[{\"delta\":{\"content\":\" last\"}}]}\n\ndata: [DONE]\n\n",
@@ -208,13 +214,14 @@ fn serve_slow_stream(pause: std::time::Duration) -> String {
             let _ = writer.flush();
         }
     });
-    base
+    (base, finish)
 }
 
 #[test]
 fn the_served_stream_arrives_incrementally_and_does_not_block_other_requests() {
-    let base = serve_slow_stream(std::time::Duration::from_millis(1500));
-    let controller = Arc::new(Controller::open(&Controller::scratch("m51-serve"), 1).unwrap());
+    let (base, finish) = serve_slow_stream();
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m51-serve"), 1).unwrap());
     let project = controller.board.create_project("demo").unwrap();
     controller
         .providers
@@ -232,8 +239,34 @@ fn the_served_stream_arrives_incrementally_and_does_not_block_other_requests() {
     let addr = server.server_addr();
     std::thread::spawn(move || api.serve_bound(server).unwrap());
 
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .unwrap();
+    let health_url = format!("http://{addr}/api/health");
+    // Measure a turn on a prepared host, not the one-time sandbox probe.
+    let ready_by = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let health: serde_json::Value = client
+            .get(&health_url)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        match health["sandbox_warmup"].as_str() {
+            Some("ready" | "failed") => break,
+            Some("preparing") => (),
+            _ => panic!("missing sandbox warmup status: {health}"),
+        }
+        assert!(
+            std::time::Instant::now() < ready_by,
+            "sandbox warmup did not settle"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     let started = std::time::Instant::now();
-    let client = reqwest::blocking::Client::new();
     let mut response = client
         .post(format!("http://{addr}/api/chat/stream"))
         .body(serde_json::json!({"project_id": project.id, "input": "hi"}).to_string())
@@ -243,7 +276,7 @@ fn the_served_stream_arrives_incrementally_and_does_not_block_other_requests() {
         response.headers()["content-type"].to_str().unwrap(),
         "text/event-stream"
     );
-    // The first delta arrives before the provider's pause ends.
+    // The first delta arrives while the provider is still waiting.
     let mut seen = String::new();
     let mut buffer = [0u8; 256];
     while !seen.contains("\"first\"") {
@@ -257,14 +290,128 @@ fn the_served_stream_arrives_incrementally_and_does_not_block_other_requests() {
         started.elapsed()
     );
     // While the stream is open, another request is answered.
-    let health = client
-        .get(format!("http://{addr}/api/health"))
-        .send()
-        .unwrap();
+    let health = client.get(health_url).send().unwrap();
     assert_eq!(health.status().as_u16(), 200);
+    finish.send(()).unwrap();
     let mut rest = String::new();
     response.read_to_string(&mut rest).unwrap();
     seen.push_str(&rest);
     assert!(seen.contains("event: done"), "{seen}");
     assert!(seen.contains("first last"), "{seen}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn health_answers_while_the_worker_sandbox_probe_is_pending() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const CHILD: &str = "M51_SANDBOX_PROBE_FIXTURE";
+    if let Some(state) = std::env::var_os(CHILD) {
+        let state = std::path::PathBuf::from(state);
+        let release = std::fs::File::create(state.join("release")).unwrap();
+        release.lock().unwrap();
+        let controller = Arc::new(Controller::open_fixture(&state, 1).unwrap());
+        let project = controller.board.create_project("cold sandbox").unwrap();
+        let provider = Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", provider.server_addr());
+        controller
+            .providers
+            .create_with_protocol(
+                "fixture",
+                ProviderKind::Local,
+                "fixture",
+                Some(&endpoint),
+                AuthSource::None,
+                ProviderProtocol::OpenAI,
+            )
+            .unwrap();
+        let api = Arc::new(harness::server::Api::new(controller));
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        std::thread::spawn(move || api.serve_bound(server).unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !state.join("probes").is_file() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sandbox probe did not start"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let health = || {
+            client
+                .get(format!("{base}/api/health"))
+                .send()
+                .expect("health waited for the sandbox probe")
+                .error_for_status()
+                .unwrap()
+                .json::<serde_json::Value>()
+                .unwrap()
+        };
+        assert_eq!(health()["sandbox_warmup"], "preparing");
+        let (headers, seen_headers) = std::sync::mpsc::channel();
+        let turn_url = format!("{base}/api/chat/stream");
+        let turn = std::thread::spawn(move || {
+            let response = reqwest::blocking::Client::new()
+                .post(turn_url)
+                .json(&serde_json::json!({"project_id": project.id, "input": "hi"}))
+                .send()
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            headers.send(()).unwrap();
+            response.text().unwrap()
+        });
+        seen_headers
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .unwrap();
+        assert!(
+            provider.try_recv().unwrap().is_none(),
+            "provider ran during sandbox warmup"
+        );
+        release.unlock().unwrap();
+        let request = provider
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .unwrap()
+            .expect("first turn did not proceed after warmup");
+        request
+            .respond(
+                Response::from_string(OPENAI_STREAM)
+                    .with_header(Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
+            )
+            .unwrap();
+        assert!(turn.join().unwrap().contains("\"Hello\""));
+        assert_eq!(health()["sandbox_warmup"], "failed");
+        assert_eq!(
+            std::fs::read_to_string(state.join("probes")).unwrap_or_default(),
+            "--version\n"
+        );
+        return;
+    }
+    let state = Controller::scratch("m51-probe");
+    std::fs::create_dir(&state).unwrap();
+    let shim = state.join("bwrap");
+    // The fixture reports unavailable after its first probe, with no sandbox
+    // privileges or dependence on the host's bubblewrap installation.
+    std::fs::write(
+        &shim,
+        "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"${0%/*}/probes\"\n/usr/bin/flock --timeout 15 \"${0%/*}/release\" -c 'exit 1'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "health_answers_while_the_worker_sandbox_probe_is_pending",
+            "--nocapture",
+        ])
+        .env(CHILD, &state)
+        .env("ENTROPY_BWRAP", shim)
+        .status()
+        .unwrap();
+    std::fs::remove_dir_all(state).unwrap();
+    assert!(result.success());
 }

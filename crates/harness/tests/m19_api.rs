@@ -11,7 +11,8 @@ fn parsed(body: &str) -> Value {
 
 #[test]
 fn auth_commands_compaction_boards_and_schedules_are_exposed() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m19-api"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m19-api"), 1).unwrap());
     let api = Api::new(controller.clone());
 
     let (status, body) = api.handle(

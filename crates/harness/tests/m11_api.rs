@@ -11,7 +11,8 @@ fn value(body: &str) -> Value {
 
 #[test]
 fn knowledge_notes_todos_plans_artifacts_and_review_api() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m11-api"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m11-api"), 1).unwrap());
     let api = Api::new(controller.clone());
 
     let note = json!({

@@ -242,7 +242,8 @@ fn gemini_image_generation_stores_the_result_in_the_workspace() {
 
 #[test]
 fn api_schemas_surface_the_capability_tools() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m40-api"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m40-api"), 1).unwrap());
     let api = Api::new(controller);
     let (status, body) = api.handle("GET", "/api/tools", "");
     assert_eq!(status, 200, "{body}");

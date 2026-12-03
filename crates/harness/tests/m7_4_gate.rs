@@ -13,7 +13,7 @@ fn discord_and_board_operator_gate() {
     let root = scratch_root();
     std::fs::create_dir_all(&root).unwrap();
     let dir = root.join(format!("m7-4-{}", Uuid::new_v4()));
-    let controller = Arc::new(harness::controller::Controller::open(&dir, 1).unwrap());
+    let controller = Arc::new(harness::controller::Controller::open_fixture(&dir, 1).unwrap());
     let project = controller.board.create_project("steer").unwrap();
     let feature = controller
         .board

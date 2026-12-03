@@ -91,7 +91,7 @@ fn mock_setup() -> (DisposableRepo, Controller, String, GitHub) {
         "https://github.com/owner/repo.git",
     ]);
     let project_root = repo.root.clone();
-    let controller = Controller::open(&Controller::scratch("m78-forge"), 1).unwrap();
+    let controller = Controller::open_fixture(&Controller::scratch("m78-forge"), 1).unwrap();
     let project = enroll(&controller, &project_root);
     let branch = controller
         .board
@@ -550,7 +550,7 @@ fn parked_card_releases_capacity_and_sweep_resolves_after_restart() {
             .contains(&other.id));
         let dir = controller.dir.clone();
         drop(controller);
-        let controller = Controller::open(&dir, 1)
+        let controller = Controller::open_fixture(&dir, 1)
             .unwrap()
             .with_forge_reader(Arc::new(mock.clone()));
         mock.set_status("12", status(state, check));
@@ -608,7 +608,7 @@ fn parked_card_releases_capacity_and_sweep_resolves_after_restart() {
 fn live_forge_tool() {
     let root = std::env::var("M78_LIVE_REPO").unwrap();
     let root = Path::new(&root);
-    let controller = Controller::open(&Controller::scratch("m78-live"), 1).unwrap();
+    let controller = Controller::open_fixture(&Controller::scratch("m78-live"), 1).unwrap();
     let project = enroll(&controller, root);
     let pr = std::env::var("M78_PR").unwrap().parse::<u64>().unwrap();
     let condition = std::env::var("M78_CONDITION").unwrap();

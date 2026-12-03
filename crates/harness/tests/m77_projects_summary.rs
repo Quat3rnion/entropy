@@ -53,7 +53,8 @@ fn row<'a>(rows: &'a [Value], id: &str) -> &'a Value {
 #[test]
 fn summary_counts_cards_sessions_and_repo_state_per_project() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let controller = Arc::new(Controller::open(&Controller::scratch("m77-summary"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m77-summary"), 1).unwrap());
     let api = Api::new(controller.clone());
 
     // Project A: a checkout, a running card, a ready card, a draft and a live session.
@@ -136,7 +137,8 @@ fn summary_counts_cards_sessions_and_repo_state_per_project() {
 fn summary_is_a_viewer_read() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("ENTROPY_REQUIRE_AUTH", "1");
-    let controller = Arc::new(Controller::open(&Controller::scratch("m77-role"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m77-role"), 1).unwrap());
     controller
         .auth
         .set_password("viewer", harness::auth::Role::Viewer, "viewer-secret")

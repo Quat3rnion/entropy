@@ -9,7 +9,7 @@ use std::{sync::Arc, time::Duration};
 use tiny_http::{Response, Server};
 
 fn controller(label: &str) -> Arc<Controller> {
-    Arc::new(Controller::open(&Controller::scratch(label), 1).unwrap())
+    Arc::new(Controller::open_fixture(&Controller::scratch(label), 1).unwrap())
 }
 
 fn http_api(controller: Arc<Controller>) -> String {
@@ -121,7 +121,7 @@ fn legacy_attachment_rows_default_to_upload() {
     )
     .unwrap();
     drop(db);
-    let api = Api::new(Arc::new(Controller::open(&dir, 1).unwrap()));
+    let api = Api::new(Arc::new(Controller::open_fixture(&dir, 1).unwrap()));
     let (status, body) = api.handle("GET", "/api/chat/attachments?session=ses", "");
     assert_eq!(status, 200, "{body}");
     let records: Value = serde_json::from_str(&body).unwrap();

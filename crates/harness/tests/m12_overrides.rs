@@ -77,7 +77,8 @@ fn overrides_pin_model_narrow_tools_and_reject_widening() {
 
 #[test]
 fn execution_override_is_exposed_through_the_api() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m12-api"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m12-api"), 1).unwrap());
     let api = Api::new(controller.clone());
     let (status, body) = api.handle("GET", "/api/cards/card-1/execution", "");
     assert_eq!(status, 200);

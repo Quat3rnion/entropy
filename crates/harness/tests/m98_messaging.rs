@@ -22,10 +22,14 @@ struct Mock {
     attempts: Vec<Delivery>,
     sent: Vec<Delivery>,
     failure: Option<Failure>,
+    polled: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Adapter for Mock {
     fn poll(&mut self, _: Option<&str>) -> Result<Poll, Failure> {
+        if let Some(polled) = &self.polled {
+            polled.store(true, std::sync::atomic::Ordering::Release);
+        }
         Ok(Poll {
             events: std::mem::take(&mut self.events),
             cursor: None,
@@ -40,6 +44,35 @@ impl Adapter for Mock {
         self.sent.push(m.clone());
         Ok(())
     }
+}
+
+#[test]
+fn gateway_samples_delivery_time_after_poll_and_enqueue() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let f = GatewayFixture::new();
+    let p = Platform::Telegram;
+    f.connect(p);
+    let polled = Arc::new(AtomicBool::new(false));
+    let mut mock = Mock {
+        polled: Some(polled.clone()),
+        ..Mock::default()
+    };
+    let code = f.issue(p, Role::Viewer);
+    mock.text("pair-for-clock", "1", &format!("pair {code}"));
+    // A clock sampled before poll is on the earlier side of a second
+    // boundary; the pairing reply queued during poll is not yet due there.
+    let now = || {
+        let time = Utc::now();
+        if polled.load(Ordering::Acquire) {
+            time
+        } else {
+            time - Elapsed::seconds(1)
+        }
+    };
+    assert_eq!(f.c.messaging_step(p, &mut mock, now).unwrap(), 1);
+    assert_eq!(mock.sent.len(), 1);
+    assert!(mock.sent[0].text.starts_with("Paired."));
 }
 
 impl Mock {
@@ -72,7 +105,7 @@ struct GatewayFixture {
 impl GatewayFixture {
     fn new() -> Self {
         let root = Controller::scratch("m98-gateway");
-        let c = Arc::new(Controller::open(&root, 2).unwrap());
+        let c = Arc::new(Controller::open_fixture(&root, 2).unwrap());
         let project = c.board.create_project("Gateway tests").unwrap().id;
         Self { root, c, project }
     }
@@ -102,7 +135,7 @@ impl GatewayFixture {
     }
     fn cycle(&self, p: Platform, mock: &mut impl Adapter) {
         for _ in 0..20 {
-            if self.c.messaging_step(p, mock, Utc::now()).unwrap() == 0 {
+            if self.c.messaging_step(p, mock, Utc::now).unwrap() == 0 {
                 break;
             }
         }
@@ -293,7 +326,7 @@ fn fanout_redacts_secrets_and_deduplicates_after_restart() {
         !String::from_utf8_lossy(&std::fs::read(f.root.join("secrets.db")).unwrap())
             .contains(TOKEN)
     );
-    f.c = Arc::new(Controller::open(&f.root, 2).unwrap());
+    f.c = Arc::new(Controller::open_fixture(&f.root, 2).unwrap());
     f.cycle(Platform::Telegram, &mut tg);
     f.cycle(Platform::Discord, &mut dc);
     assert_eq!(tg.sent.len(), 4);
@@ -320,15 +353,15 @@ fn retry_after_survives_restart_and_unknown_send_is_not_replayed() {
     enqueue(&f);
     mock.failure = Some(Failure::Retry(Duration::from_secs(35)));
     let now = Utc::now();
-    assert_eq!(f.c.messaging_step(p, &mut mock, now).unwrap(), 1);
-    f.c = Arc::new(Controller::open(&f.root, 2).unwrap());
+    assert_eq!(f.c.messaging_step(p, &mut mock, || now).unwrap(), 1);
+    f.c = Arc::new(Controller::open_fixture(&f.root, 2).unwrap());
     assert_eq!(
-        f.c.messaging_step(p, &mut mock, now + Elapsed::seconds(34))
+        f.c.messaging_step(p, &mut mock, || now + Elapsed::seconds(34))
             .unwrap(),
         0
     );
     assert_eq!(
-        f.c.messaging_step(p, &mut mock, now + Elapsed::seconds(35))
+        f.c.messaging_step(p, &mut mock, || now + Elapsed::seconds(35))
             .unwrap(),
         1
     );
@@ -336,13 +369,13 @@ fn retry_after_survives_restart_and_unknown_send_is_not_replayed() {
     enqueue(&f);
     mock.failure = Some(Failure::Unknown);
     assert_eq!(
-        f.c.messaging_step(p, &mut mock, now + Elapsed::seconds(40))
+        f.c.messaging_step(p, &mut mock, || now + Elapsed::seconds(40))
             .unwrap(),
         1
     );
-    f.c = Arc::new(Controller::open(&f.root, 2).unwrap());
+    f.c = Arc::new(Controller::open_fixture(&f.root, 2).unwrap());
     assert_eq!(
-        f.c.messaging_step(p, &mut mock, now + Elapsed::seconds(60))
+        f.c.messaging_step(p, &mut mock, || now + Elapsed::seconds(60))
             .unwrap(),
         0
     );
@@ -851,7 +884,7 @@ fn email_requires_proof_of_sender_and_smtp_sends_text_fallback() {
 #[test]
 fn gateway_reports_all_platforms_disconnected_before_configuration() {
     let root = Controller::scratch("m98-platforms");
-    let api = Api::new(Arc::new(Controller::open(&root, 1).unwrap()));
+    let api = Api::new(Arc::new(Controller::open_fixture(&root, 1).unwrap()));
     let body = request(&api, "GET", "/api/messaging", json!(null), 200);
     assert_eq!(
         body["platforms"]

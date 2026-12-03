@@ -66,7 +66,7 @@ fn project_context(
 #[test]
 fn settings_patch_preserves_omitted_fields_and_put_preserves_instructions() {
     let host = DisposableRepo::new("m61-combined-settings");
-    let controller = Arc::new(Controller::open(&host.path("state"), 1).unwrap());
+    let controller = Arc::new(Controller::open_fixture(&host.path("state"), 1).unwrap());
     let project = controller
         .board
         .create_project("combined settings")
@@ -131,7 +131,7 @@ fn settings_patch_preserves_omitted_fields_and_put_preserves_instructions() {
 fn managed_shell_cannot_reach_host_files_or_network() {
     let repo = DisposableRepo::new("m61-workspace");
     let host = DisposableRepo::new("m61-host");
-    let controller = Controller::open(&host.root.join("controller"), 1).unwrap();
+    let controller = Controller::open_fixture(&host.root.join("controller"), 1).unwrap();
     let state_canary = controller.dir.join("m61-canary");
     std::fs::write(&state_canary, "synthetic state canary").unwrap();
     let outside = host.root.join("outside");
@@ -237,7 +237,7 @@ fn isolated_worktree_git_reads_but_provisioning_runs_no_callbacks() {
 fn project_settings_control_host_network_and_offline_overrides_it() {
     let repo = DisposableRepo::new("m61-host-network");
     let host = DisposableRepo::new("m61-settings");
-    let controller = Arc::new(Controller::open(&host.root.join("state"), 1).unwrap());
+    let controller = Arc::new(Controller::open_fixture(&host.root.join("state"), 1).unwrap());
     let (project, ctx) = project_context(&repo, &controller);
     let api = Api::new(controller.clone());
     let (status, body) = api.handle("GET", "/api/sandbox", "");
@@ -301,7 +301,7 @@ fn missing_bwrap_modes() {
     }
     let host = DisposableRepo::new("m61-missing-host");
     let repo = DisposableRepo::new("m61-missing-repo");
-    let controller = Arc::new(Controller::open(&host.root.join("state"), 1).unwrap());
+    let controller = Arc::new(Controller::open_fixture(&host.root.join("state"), 1).unwrap());
     let (project, ctx) = project_context(&repo, &controller);
     let api = Api::new(controller);
     let err = shell(&ctx, "echo command-ran").unwrap_err();
@@ -389,7 +389,7 @@ fn scripted_shell(
 fn secret_env_reaches_only_the_named_worker_command() {
     let host = DisposableRepo::new("m61-secret-host");
     let repo = DisposableRepo::new("m61-secret-workspace");
-    let controller = Arc::new(Controller::open(&host.root.join("state"), 1).unwrap());
+    let controller = Arc::new(Controller::open_fixture(&host.root.join("state"), 1).unwrap());
     let (project, ctx) = project_context(&repo, &controller);
     let api = Api::new(controller);
     let model = ScriptedModel::new(vec![

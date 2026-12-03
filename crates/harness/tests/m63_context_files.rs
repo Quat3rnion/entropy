@@ -44,7 +44,7 @@ fn setup(
     repo: &DisposableRepo,
     provider: &str,
 ) -> (Arc<Controller>, String) {
-    let controller = Arc::new(Controller::open(state, 1).unwrap());
+    let controller = Arc::new(Controller::open_fixture(state, 1).unwrap());
     let project = controller.board.create_project("demo").unwrap();
     harness::git_projects::locate(&controller.board, &project.id, repo.root.to_str().unwrap())
         .unwrap();
@@ -298,7 +298,7 @@ fn card_instructions_and_verification_failure_reach_the_next_attempt_only_within
     let second = controller.auto_run_card(&card.id, 5).unwrap();
     assert_eq!(second.status, "failed", "{second:?}");
     drop(controller);
-    let controller = Controller::open(&state, 1).unwrap();
+    let controller = Controller::open_fixture(&state, 1).unwrap();
     let third = controller.auto_run_card(&card.id, 5).unwrap();
     assert_eq!(third.status, "failed", "{third:?}");
     let fourth = controller.auto_run_card(&card.id, 5).unwrap();
@@ -387,7 +387,7 @@ fn recorded_chat_reuses_its_own_guidance_after_reopening() {
     std::fs::remove_file(repo.path("sub/AGENTS.md")).unwrap();
     std::fs::remove_file(repo.path("AGENTS.md")).unwrap();
     repo.write("CLAUDE.md", "new session fallback");
-    let controller = Controller::open(&state, 1).unwrap();
+    let controller = Controller::open_fixture(&state, 1).unwrap();
     let mut events = Vec::new();
     let reply = controller
         .chat_streaming(

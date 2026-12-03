@@ -13,7 +13,7 @@ fn json(body: &str) -> Value {
 #[test]
 fn web_api_matches_cli_board_operations() {
     let dir = Controller::scratch("m7-api");
-    let controller = Arc::new(Controller::open(&dir, 2).unwrap());
+    let controller = Arc::new(Controller::open_fixture(&dir, 2).unwrap());
     let api = Api::new(controller.clone());
 
     let (status, body) = api.handle("GET", "/api/health", "");
@@ -69,7 +69,7 @@ fn web_api_matches_cli_board_operations() {
 #[test]
 fn missing_check_never_displays_as_passed() {
     let dir = Controller::scratch("m7-check");
-    let controller = Arc::new(Controller::open(&dir, 1).unwrap());
+    let controller = Arc::new(Controller::open_fixture(&dir, 1).unwrap());
     let api = Api::new(controller.clone());
     let project = controller.board.create_project("checks").unwrap();
     let card = controller

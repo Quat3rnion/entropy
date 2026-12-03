@@ -91,7 +91,7 @@ fn web_fetch_converts_content_and_pages_by_characters() {
         "/long" => reply(request, "text/plain", &"a".repeat(20_001)),
         _ => reply(request, "application/pdf", "abcde"),
     });
-    let controller = Controller::open(&Controller::scratch("m76-content"), 1).unwrap();
+    let controller = Controller::open_fixture(&Controller::scratch("m76-content"), 1).unwrap();
     let ctx = allow(&controller, vec![addr.clone()]);
     let call = |path, extra: Value| {
         let mut args = extra;
@@ -154,7 +154,7 @@ fn web_fetch_rechecks_destinations_and_host_permission_on_redirects() {
             )
             .unwrap();
     });
-    let controller = Controller::open(&Controller::scratch("m76-redirect"), 1).unwrap();
+    let controller = Controller::open_fixture(&Controller::scratch("m76-redirect"), 1).unwrap();
     let ctx = allow(&controller, vec![addr.clone(), "localhost:19099".into()]);
     let reg = ToolRegistry::builtins();
     for suffix in ["loopback", "private", "link-local"] {
@@ -231,7 +231,7 @@ fn web_fetch_refuses_oversized_response_and_times_out() {
             let _ = request.respond(Response::from_data(vec![b'x'; 5 * 1024 * 1024 + 1]));
         }
     });
-    let controller = Controller::open(&Controller::scratch("m76-bounded"), 1).unwrap();
+    let controller = Controller::open_fixture(&Controller::scratch("m76-bounded"), 1).unwrap();
     let ctx = allow(&controller, vec![addr.clone()]);
     let call = |path| {
         ToolRegistry::builtins()
@@ -275,7 +275,7 @@ fn mcp_images_are_stored_but_only_two_go_to_vision_and_none_to_records() {
             &json!({"jsonrpc":"2.0","id":value["id"],"result":result}).to_string(),
         );
     });
-    let controller = Controller::open(&Controller::scratch("m76-mcp"), 1).unwrap();
+    let controller = Controller::open_fixture(&Controller::scratch("m76-mcp"), 1).unwrap();
     let project = controller.board.create_project("MCP images").unwrap();
     let session = controller
         .sessions
@@ -401,7 +401,7 @@ fn mcp_images_are_stored_but_only_two_go_to_vision_and_none_to_records() {
 
 #[test]
 fn web_fetch_refuses_nonpublic_destinations_and_disabled_network() {
-    let controller = Controller::open(&Controller::scratch("m76-refuse"), 1).unwrap();
+    let controller = Controller::open_fixture(&Controller::scratch("m76-refuse"), 1).unwrap();
     let ctx = context(&controller);
     let registry = ToolRegistry::builtins();
     for host in [
@@ -472,7 +472,8 @@ fn web_fetch_refuses_nonpublic_destinations_and_disabled_network() {
 
 #[test]
 fn chat_tool_intent_respects_web_search_host_deny() {
-    let controller = Controller::open(&Controller::scratch("m76-direct-search"), 1).unwrap();
+    let controller =
+        Controller::open_fixture(&Controller::scratch("m76-direct-search"), 1).unwrap();
     let ctx = allow(&controller, vec![]);
     let project = ctx.services.project.as_deref().unwrap();
     let set: PermissionSet = serde_json::from_value(json!({
@@ -508,7 +509,7 @@ fn chat_tool_intent_respects_web_search_host_deny() {
 
 #[test]
 fn chat_tool_intent_respects_mcp_server_deny() {
-    let controller = Controller::open(&Controller::scratch("m76-direct-mcp"), 1).unwrap();
+    let controller = Controller::open_fixture(&Controller::scratch("m76-direct-mcp"), 1).unwrap();
     let ctx = allow(&controller, vec![]);
     let project = ctx.services.project.as_deref().unwrap();
     let set: PermissionSet = serde_json::from_value(json!({
@@ -536,7 +537,7 @@ fn chat_tool_intent_respects_mcp_server_deny() {
 #[test]
 fn chat_tool_intent_cannot_send_lookup_to_the_controller_listener() {
     let controller =
-        Arc::new(Controller::open(&Controller::scratch("m76-direct-lookup"), 1).unwrap());
+        Arc::new(Controller::open_fixture(&Controller::scratch("m76-direct-lookup"), 1).unwrap());
     let server = Server::http("127.0.0.1:0").unwrap();
     let addr = server.server_addr().to_string();
     let ctx = allow(&controller, vec![addr.clone()]);
@@ -611,7 +612,7 @@ fn chat_tool_intent_emits_resource_approval_before_network_request() {
         received.fetch_add(1, Ordering::Relaxed);
         reply(request, "text/plain", "approval checked");
     });
-    let controller = Controller::open(&Controller::scratch("m76-direct-ask"), 1)
+    let controller = Controller::open_fixture(&Controller::scratch("m76-direct-ask"), 1)
         .unwrap()
         .with_interaction_wait(Duration::from_secs(1));
     let ctx = allow(&controller, vec![addr.clone()]);

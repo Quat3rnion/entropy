@@ -38,7 +38,7 @@ impl Fixture {
         repo.write("answer.txt", "before\n");
         repo.git_ok(&["add", "answer.txt"]);
         repo.git_ok(&["commit", "-qm", "fixture"]);
-        let controller = Controller::open(&Controller::scratch("m90"), 1).unwrap();
+        let controller = Controller::open_fixture(&Controller::scratch("m90"), 1).unwrap();
         let project = controller.board.create_project("demo").unwrap().id;
         harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
             .unwrap();
@@ -575,7 +575,7 @@ fn orphan_worker() {
         std::env::var("M90_ORPHAN_STATE"),
         std::env::var("M90_ORPHAN_CARD"),
     ) {
-        let ctrl = Controller::open(Path::new(&state), 1).unwrap();
+        let ctrl = Controller::open_fixture(Path::new(&state), 1).unwrap();
         run_card(&ctrl, &card, &policy("sleep 90", false)).unwrap();
     }
 }
@@ -602,7 +602,7 @@ fn restart_reaps_containers_after_controller_dies() {
     assert!(f
         .objects(&["container", "ls", "-a", "--format", "{{.Names}}"])
         .contains(&name));
-    let _restart = Controller::open(&state, 1).unwrap();
+    let _restart = Controller::open_fixture(&state, 1).unwrap();
     assert!(f
         .objects(&["container", "ls", "-a", "--format", "{{.Names}}"])
         .is_empty());

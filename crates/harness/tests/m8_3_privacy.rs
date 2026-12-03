@@ -39,7 +39,8 @@ fn seeded_secret_never_reaches_an_operator_surface() {
 
 #[test]
 fn cancel_during_a_long_command_releases_capacity() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m8-3-cancel"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m8-3-cancel"), 1).unwrap());
     let project = controller.board.create_project("cancel").unwrap();
     let long = controller
         .board

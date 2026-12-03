@@ -19,7 +19,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let repo = DisposableRepo::new("m82");
-        let controller = Controller::open(&Controller::scratch("m82"), 1).unwrap();
+        let controller = Controller::open_fixture(&Controller::scratch("m82"), 1).unwrap();
         let project = controller.board.create_project("m82").unwrap().id;
         controller
             .board
