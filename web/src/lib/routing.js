@@ -5,18 +5,17 @@
 
 export const ROUTE_ORCHESTRATOR = 'orchestrator';
 
-// ---- protocol (providers carry "openai" or "anthropic") ----
-export const PROTOCOLS = ['openai', 'anthropic'];
+export const PROTOCOLS = ['openai', 'anthropic', 'gemini'];
 export const protocolLabel = p => (p === 'anthropic' ? 'Anthropic Messages' : p === 'openai' ? 'OpenAI-compatible' : p === 'gemini' ? 'Gemini (generateContent)' : 'unknown');
-// Derived from the preset: kind "openai" -> openai, kind "anthropic" -> anthropic, any other kind is sent as openai-compatible unless the endpoint names anthropic.
+// Known wire protocols map directly. Other presets use the compatible route when available.
 export function presetProtocol(preset) {
   if (!preset) return 'openai';
   if (preset.kind === 'anthropic') return 'anthropic';
   if (preset.kind === 'openai') return 'openai';
+  if (preset.kind === 'gemini') return 'gemini';
   return /anthropic/i.test(String(preset.base_url ?? '')) ? 'anthropic' : 'openai';
 }
 // A provider record from an older controller has no protocol: it behaves as openai.
-// Gemini is stored by the controller (Antigravity sign-in creates it); it must survive an edit, so it is reported as itself.
 export const protocolOf = p => (p?.protocol === 'anthropic' ? 'anthropic' : p?.protocol === 'gemini' ? 'gemini' : 'openai');
 
 // ---- options built from loaded data ----

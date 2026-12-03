@@ -6,6 +6,7 @@
 //! honestly instead of fabricating an answer.
 
 use crate::provider_config::{ProviderConfig, ProviderProtocol};
+use crate::provider_oauth::{inference as oauth, Vendor};
 use crate::traces::TraceStore;
 use crate::usage::UsageSample;
 use serde::{Deserialize, Serialize};
@@ -422,6 +423,25 @@ pub fn complete_streaming(
     messages: &[ChatMessage],
     sink: &mut dyn FnMut(ChatEvent),
 ) -> Result<Completion, ChatModelError> {
+    if provider.auth.oauth_preset().is_some() {
+        let mut history = vec![crate::agent::ModelMessage::System(system.into())];
+        history.extend(messages.iter().map(|message| {
+            if message.role == "assistant" {
+                crate::agent::ModelMessage::Assistant {
+                    text: message.content.clone(),
+                    tool_calls: vec![],
+                }
+            } else {
+                crate::agent::ModelMessage::User(message.content.clone())
+            }
+        }));
+        let turn = crate::chat_tools::converse(provider, secret, &history, &[], sink)?;
+        return Ok(Completion {
+            text: turn.text,
+            thinking: turn.thinking,
+            sample: turn.sample,
+        });
+    }
     let endpoint = provider
         .endpoint
         .as_deref()
@@ -479,7 +499,7 @@ fn stream_openai(
     let started = Instant::now();
     let mut request = streaming_client()?.post(join_url(endpoint, "chat/completions"));
     if let Some(secret) = secret {
-        request = request.bearer_auth(secret);
+        request = oauth::authenticate(request, provider, secret);
     }
     let response = request
         .json(&body)
@@ -541,7 +561,7 @@ fn stream_anthropic(
         .post(join_url(endpoint, "v1/messages"))
         .header("anthropic-version", "2023-06-01");
     if let Some(secret) = secret {
-        request = request.header("x-api-key", secret);
+        request = oauth::authenticate(request, provider, secret);
     }
     let response = request
         .json(&body)
@@ -652,8 +672,20 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
             error: Some("provider has no endpoint".to_string()),
         };
     };
+    let target = match oauth::vendor(provider) {
+        Some(Vendor::Codex) => join_url(endpoint, "models?client_version=0.99.0"),
+        Some(Vendor::Copilot) => join_url(endpoint, "models"),
+        Some(Vendor::Gemini | Vendor::Antigravity | Vendor::Vertex) => {
+            return ProviderProbe {
+                ok: false, status: 0, models: vec![], context_windows: Default::default(),
+                modalities: Default::default(), error: Some("This sign-in does not support model discovery. Use chat to test the selected model.".into()),
+            };
+        }
+        _ => join_url(endpoint, models_path(endpoint)),
+    };
     let client = match reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
     {
         Ok(client) => client,
@@ -668,16 +700,12 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
             }
         }
     };
-    let mut request = client.get(join_url(endpoint, models_path(endpoint)));
+    let mut request = client.get(target);
     if provider.protocol == ProviderProtocol::Anthropic {
         request = request.header("anthropic-version", "2023-06-01");
     }
     if let Some(secret) = secret {
-        request = match provider.protocol {
-            ProviderProtocol::OpenAI => request.bearer_auth(secret),
-            ProviderProtocol::Anthropic => request.header("x-api-key", secret),
-            ProviderProtocol::Gemini => request.header("x-goog-api-key", secret),
-        };
+        request = oauth::authenticate(request, provider, secret);
     }
     let response = match request.send() {
         Ok(response) => response,
@@ -716,6 +744,7 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
             error: Some(status_error(status, &raw, secret).to_string()),
         };
     }
+    let raw = oauth::safe_response(provider, &raw, secret);
     let parsed: Value = match serde_json::from_str(&raw) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -739,11 +768,14 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
     let mut modalities = std::collections::BTreeMap::new();
     for row in &rows {
         // Gemini lists "models/<id>" under "name".
-        let id = row["id"].as_str().or_else(|| {
-            row["name"]
-                .as_str()
-                .map(|n| n.trim_start_matches("models/"))
-        });
+        let id = row["id"]
+            .as_str()
+            .or_else(|| row["slug"].as_str())
+            .or_else(|| {
+                row["name"]
+                    .as_str()
+                    .map(|n| n.trim_start_matches("models/"))
+            });
         if let Some(id) = id {
             models.push(id.to_string());
             if let Some(window) = context_window_of(row) {
@@ -794,6 +826,9 @@ pub fn complete(
     system: &str,
     messages: &[ChatMessage],
 ) -> Result<Completion, ChatModelError> {
+    if provider.auth.oauth_preset().is_some() {
+        return complete_streaming(provider, secret, system, messages, &mut |_| {});
+    }
     let endpoint = provider
         .endpoint
         .as_deref()
@@ -841,7 +876,7 @@ fn complete_openai(
     let started = Instant::now();
     let mut request = client.post(join_url(endpoint, "chat/completions"));
     if let Some(secret) = secret {
-        request = request.bearer_auth(secret);
+        request = oauth::authenticate(request, provider, secret);
     }
     let response = request
         .json(&body)
@@ -915,7 +950,7 @@ fn complete_anthropic(
         .post(join_url(endpoint, "v1/messages"))
         .header("anthropic-version", "2023-06-01");
     if let Some(secret) = secret {
-        request = request.header("x-api-key", secret);
+        request = oauth::authenticate(request, provider, secret);
     }
     let response = request
         .json(&body)
@@ -987,15 +1022,16 @@ fn complete_gemini_chat(
         "systemInstruction": {"parts": [{"text": system}]},
         "generationConfig": {"maxOutputTokens": 2048},
     });
-    let url = format!("{endpoint}/v1beta/models/{model}:generateContent");
+    let (url, body) = oauth::gemini_request(provider, endpoint, model, body);
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|err| ChatModelError::Http(err.to_string()))?;
     let started = Instant::now();
-    let response = client
-        .post(url)
-        .header("x-goog-api-key", secret)
+    let mut request = client.post(url);
+    request = oauth::authenticate(request, provider, secret);
+    let response = request
         .json(&body)
         .send()
         .map_err(|err| ChatModelError::Http(err.to_string()))?;
@@ -1007,8 +1043,10 @@ fn complete_gemini_chat(
     if status < 200 || status >= 300 {
         return Err(status_error(status, &raw, Some(secret)));
     }
+    let raw = oauth::safe_response(provider, &raw, Some(secret));
     let parsed: Value =
         serde_json::from_str(&raw).map_err(|err| ChatModelError::Decode(err.to_string()))?;
+    let parsed = oauth::gemini_response(provider, &parsed);
     let text = parsed["candidates"][0]["content"]["parts"]
         .as_array()
         .and_then(|parts| {

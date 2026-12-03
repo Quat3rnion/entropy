@@ -232,9 +232,7 @@ fn prune_history_removes_expired_rows_and_keeps_recent() {
 }
 
 #[test]
-fn antigravity_exchange_can_create_the_provider_without_returning_the_secret() {
-    // The mock Google token endpoint is not available; this test asserts the
-    // shape of the no-provider response flag and the error path instead.
+fn legacy_antigravity_credentials_stay_private_and_the_old_exchange_is_gone() {
     let controller =
         Arc::new(Controller::open(&Controller::scratch("m42-antigravity"), 1).unwrap());
     let api = Api::new(controller.clone());
@@ -243,15 +241,10 @@ fn antigravity_exchange_can_create_the_provider_without_returning_the_secret() {
         "/api/providers/antigravity/exchange",
         &json!({"code": "", "state": ""}).to_string(),
     );
-    assert_eq!(status, 400, "{body}");
-    assert!(parsed(&body)["error"]
-        .as_str()
-        .unwrap()
-        .contains("required"));
+    assert_eq!(status, 404, "{body}");
 
     // A real exchange against Google cannot run in tests; the create path is
     // exercised through provider creation with an encrypted pair directly.
-    std::env::set_var("ENTROPY_M42_STATE", "x");
     let session_pair = "refresh-token|project-1";
     let secret = controller.secrets.encrypt(session_pair).unwrap();
     let provider = controller
@@ -278,7 +271,10 @@ fn antigravity_exchange_can_create_the_provider_without_returning_the_secret() {
     )
     .unwrap();
     assert!(!stored.contains("refresh-token"), "{stored}");
-    // The auth status is Present (the pair decrypts and refreshes).
+    let (_, public) = api.handle("GET", "/api/providers", "");
+    assert_eq!(parsed(&public)[0]["auth"], json!({"type":"antigravity"}));
+    assert!(!public.contains("refresh_pair") && !public.contains("ciphertext"));
+    // A legacy provider remains configured without re-entering the credential.
     assert!(matches!(
         controller.providers.auth_status(&provider.id),
         Ok(harness::provider_config::AuthStatus::Present)

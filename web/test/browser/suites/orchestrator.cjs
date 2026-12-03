@@ -188,18 +188,13 @@ const SUITE = suite('orchestrator', [
     await pick(t, 'Start from a preset (optional)', /Local server/); assert.equal(await form.getByRole('button', {name: 'Local'}).getAttribute('aria-pressed'), 'true'); assert.equal(await form.getByRole('button', {name: 'None'}).getAttribute('aria-pressed'), 'true'); assert.equal(await form.getByLabel('Name', {exact: true}).inputValue(), 'Anthropic', 'a typed or chosen name was overwritten');
     await noOverflow(t);
   }},
-  {name: 'presets: an unverified preset says so; a placeholder URL blocks Create until replaced; an OAuth preset shows a note and no sign-in control', allowResourceErrors: true, noWaitRows: true, fn: async t => {
+  {name: 'presets: an unverified preset says so; a placeholder URL blocks Create until replaced; OAuth links to provider sign-in', allowResourceErrors: true, noWaitRows: true, fn: async t => {
     fakeProviders(t, PV); await cc(t, 'Providers'); await t.page.getByRole('button', {name: 'Add provider'}).click(); const form = t.page.locator('#pv-form'), go = form.getByRole('button', {name: 'Create provider'});
     await pick(t, 'Start from a preset (optional)', /Maybe Cloud/); assert.match(await form.locator('[data-preset=maybe]').innerText(), /unverified/); await form.getByLabel('Model').fill('m'); await form.getByLabel(/API key/).fill(KEY); assert.ok(!(await go.isDisabled()));
     await pick(t, 'Start from a preset (optional)', /Azure/); assert.match(await form.innerText(), /placeholder in angle brackets/); assert.ok(await go.isDisabled(), 'Create enabled with a placeholder URL'); await form.getByLabel(/^Endpoint/).fill('https://acme.openai.azure.com/openai/v1'); assert.ok(!(await go.isDisabled()));
-    await pick(t, 'Start from a preset (optional)', /Gemini CLI/); const note = form.locator('.note.warn'); assert.match(await note.innerText(), /signs in with OAuth[\s\S]*cannot run an OAuth login/); assert.equal(await form.getByRole('button', {name: /sign in|log in|login|authorize|connect/i}).count(), 0);
-  }},
-  {name: 'presets: OAuth presets are listed as reference information only, with no sign-in button inside the list (Google sign-in is its own panel)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    fakeProviders(t, PV); await cc(t, 'Providers'); const sec = t.page.locator('section[aria-labelledby=po-h]');
-    await explanation(sec, 'About OAuth sign-in', /runs one OAuth sign-in today: Google \(Antigravity\), above[\s\S]*listed only/);
-    await sec.locator('summary').click(); await sec.locator('[data-oauth]').first().waitFor();
-    assert.deepEqual(await sec.locator('[data-oauth]').evaluateAll(es => es.map(e => e.dataset.oauth)), ['gemini-cli', 'codex']); assert.match(await sec.locator('[data-oauth=codex]').innerText(), /OAuth device code[\s\S]*Device[\s\S]*auth\.example\/d[\s\S]*openid/);
-    assert.equal(await sec.locator('[data-oauth]').getByRole('button').count(), 0, 'a control in the OAuth reference'); assert.equal(await sec.getByRole('link').count(), 0); await t.shot('or-oauth.png');
+    await pick(t, 'Start from a preset (optional)', /Gemini CLI/);
+    assert.equal(await form.getByRole('link', {name: 'Provider sign-in'}).getAttribute('href'), '#provider-sign-in');
+    assert.equal(await form.locator('[data-preset-protocol]').innerText(), 'gemini');
   }},
   {name: 'presets: a failed or missing preset catalog is shown and manual entry still works (404 and 500, mocked)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
     fakeProviders(t, PV, {presetStatus: 404}); await cc(t, 'Providers'); await t.page.getByRole('button', {name: 'Add provider'}).click(); const form = t.page.locator('#pv-form');

@@ -10,6 +10,7 @@
 //! credentials.
 
 use crate::provider_config::{ProviderConfig, ProviderProtocol, ProviderStore};
+use crate::provider_oauth::inference as oauth;
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 fn client() -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
         .timeout(TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent("entropy-harness provider-capabilities")
         .build()
         .map_err(|e| e.to_string())
@@ -120,23 +122,22 @@ fn gemini_search(
     } else {
         &provider.model
     };
-    let url = format!("{base}/v1beta/models/{model}:generateContent");
     let body = json!({
         "contents": [{"parts": [{"text": query}]}],
         "tools": [{"google_search": {}}],
     });
+    let (url, body) = oauth::gemini_request(provider, base, model, body);
     let client = match destinations {
         Some(policy) => policy.client(&url, TIMEOUT)?,
         None => client()?,
     };
-    let response = client
-        .post(&url)
-        .header("x-goog-api-key", secret)
+    let response = oauth::authenticate(client.post(&url), provider, secret)
         .json(&body)
         .send()
         .map_err(|e| e.to_string())?;
     let status = response.status().as_u16();
-    let text = response.text().map_err(|e| e.to_string())?;
+    let text = response.text().map_err(|e| e.without_url().to_string())?;
+    let text = oauth::safe_response(provider, &text, Some(secret));
     if !(200..300).contains(&status) {
         return Err(format!(
             "Gemini returned HTTP {status}: {}",
@@ -147,6 +148,7 @@ fn gemini_search(
         ));
     }
     let parsed: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let parsed = oauth::gemini_response(provider, &parsed);
     let answer = parsed["candidates"][0]["content"]["parts"]
         .as_array()
         .and_then(|parts| {
@@ -189,7 +191,6 @@ fn gemini_image(
     } else {
         &provider.model
     };
-    let url = format!("{base}/v1beta/models/{model}:generateContent");
     let mut parts = vec![json!({"text": prompt})];
     if let Some((mime, data)) = input_image {
         parts.push(json!({"inlineData": {"mimeType": mime, "data": data}}));
@@ -198,15 +199,14 @@ fn gemini_image(
         "contents": [{"parts": parts}],
         "generationConfig": {"responseModalities": ["IMAGE"]},
     });
-    let response = client()
-        .map_err(|e| e.to_string())?
-        .post(&url)
-        .header("x-goog-api-key", secret)
+    let (url, body) = oauth::gemini_request(provider, base, model, body);
+    let response = oauth::authenticate(client()?.post(&url), provider, secret)
         .json(&body)
         .send()
         .map_err(|e| e.to_string())?;
     let status = response.status().as_u16();
-    let text = response.text().map_err(|e| e.to_string())?;
+    let text = response.text().map_err(|e| e.without_url().to_string())?;
+    let text = oauth::safe_response(provider, &text, Some(secret));
     if !(200..300).contains(&status) {
         // Image edit errors can echo the base64 input. Never put it in tool history.
         if input_image.is_some() {
@@ -221,6 +221,7 @@ fn gemini_image(
         ));
     }
     let parsed: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let parsed = oauth::gemini_response(provider, &parsed);
     let image = parsed["candidates"][0]["content"]["parts"]
         .as_array()
         .and_then(|parts| {
@@ -268,15 +269,17 @@ fn openai_image_generate(
         &provider.model
     };
     let body = json!({"model": model, "prompt": prompt, "n": 1});
-    let response = client()
-        .map_err(|e| e.to_string())?
-        .post(format!("{}/images/generations", base.trim_end_matches('/')))
-        .bearer_auth(secret)
-        .json(&body)
-        .send()
-        .map_err(|e| e.to_string())?;
+    let response = oauth::authenticate(
+        client()?.post(format!("{}/images/generations", base.trim_end_matches('/'))),
+        provider,
+        secret,
+    )
+    .json(&body)
+    .send()
+    .map_err(|e| e.to_string())?;
     let status = response.status().as_u16();
-    let text = response.text().map_err(|e| e.to_string())?;
+    let text = response.text().map_err(|e| e.without_url().to_string())?;
+    let text = oauth::safe_response(provider, &text, Some(secret));
     if !(200..300).contains(&status) {
         return Err(format!(
             "image generation returned HTTP {status}: {}",
@@ -355,15 +358,17 @@ fn openai_image_edit(
         .text("model", model.to_string())
         .text("prompt", prompt.chars().take(4000).collect::<String>())
         .part("image", file_part);
-    let response = client()
-        .map_err(|e| e.to_string())?
-        .post(format!("{}/images/edits", base.trim_end_matches('/')))
-        .bearer_auth(secret)
-        .multipart(form)
-        .send()
-        .map_err(|e| e.to_string())?;
+    let response = oauth::authenticate(
+        client()?.post(format!("{}/images/edits", base.trim_end_matches('/'))),
+        provider,
+        secret,
+    )
+    .multipart(form)
+    .send()
+    .map_err(|e| e.to_string())?;
     let status = response.status().as_u16();
-    let text = response.text().map_err(|e| e.to_string())?;
+    let text = response.text().map_err(|e| e.without_url().to_string())?;
+    let text = oauth::safe_response(provider, &text, Some(secret));
     if !(200..300).contains(&status) {
         return Err(format!("image editing returned HTTP {status}"));
     }

@@ -1,16 +1,19 @@
 //! Provider configuration and authentication references.
 //!
-//! The store never holds a credential value. It records where the controller
-//! host should read one (environment variable or file) and reports only
-//! presence, so secrets cannot leak through the API, logs or traces.
+//! This store keeps credential references and encrypted records. OAuth
+//! credentials are never serialized as part of a provider configuration.
 
+use crate::provider_oauth::{
+    self as oauth, ClientRegistration, Error as OAuthError, RegisteredApp, Spec, Tokens, Transport,
+};
 use crate::secret_store::SecretStore;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Mutex, Weak};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +56,22 @@ pub enum AuthSource {
     Antigravity {
         refresh_pair: crate::secret_store::EncryptedSecret,
     },
+    #[serde(rename = "oauth")]
+    OAuth {
+        preset: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<String>,
+    },
+}
+
+impl AuthSource {
+    pub(crate) fn oauth_preset(&self) -> Option<&str> {
+        match self {
+            Self::OAuth { preset, .. } => Some(preset),
+            Self::Antigravity { .. } => Some("antigravity"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +129,8 @@ pub enum AuthStatus {
     Present,
     Missing { source: String },
     Invalid { source: String, reason: String },
+    SignedOut,
+    SignInExpired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +154,8 @@ impl std::error::Error for ProviderError {}
 pub struct ProviderStore {
     conn: Mutex<Connection>,
     secrets: Option<Arc<SecretStore>>,
+    pub(crate) oauth_transport: Transport,
+    oauth_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
 }
 
 impl ProviderStore {
@@ -144,10 +167,21 @@ impl ProviderStore {
         let conn = Connection::open(path).map_err(|e| ProviderError::Io(e.to_string()))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA foreign_keys=ON;
              CREATE TABLE IF NOT EXISTS providers (
                  id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL,
                  model TEXT NOT NULL, endpoint TEXT, auth TEXT NOT NULL,
                  enabled INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS oauth_apps (
+                 preset TEXT PRIMARY KEY, config TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS oauth_credentials (
+                 provider_id TEXT PRIMARY KEY REFERENCES providers(id) ON DELETE CASCADE,
+                 encrypted TEXT NOT NULL, expired INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS oauth_settings (
+                 name TEXT PRIMARY KEY, enabled INTEGER NOT NULL
              );",
         )
         .map_err(|e| ProviderError::Io(e.to_string()))?;
@@ -179,6 +213,8 @@ impl ProviderStore {
         Ok(Self {
             conn: Mutex::new(conn),
             secrets: None,
+            oauth_transport: Transport::default(),
+            oauth_locks: Mutex::default(),
         })
     }
 
@@ -214,6 +250,7 @@ impl ProviderStore {
             AuthSource::Inline { secret } if secret.algorithm == "AES-256-GCM" => {}
             AuthSource::Antigravity { refresh_pair } if refresh_pair.algorithm == "AES-256-GCM" => {
             }
+            AuthSource::OAuth { preset, .. } if Spec::get(preset).is_some() => {}
             _ => {
                 return Err(ProviderError::Invalid(
                     "invalid authentication reference".to_string(),
@@ -359,6 +396,22 @@ impl ProviderStore {
         Ok(())
     }
 
+    /// A probe only updates discovery data. It must not restore an older
+    /// authentication record if sign-out and discovery run at the same time.
+    pub(crate) fn save_model_discovery(
+        &self,
+        config: &ProviderConfig,
+    ) -> Result<(), ProviderError> {
+        let conn = self.lock()?;
+        let encode = |value: serde_json::Value| value.to_string();
+        conn.execute(
+            "UPDATE providers SET model=?2, models=?3, context_windows=?4, modalities=?5 WHERE id=?1",
+            params![config.id, config.model, encode(serde_json::json!(config.models)),
+                encode(serde_json::json!(config.context_windows)), encode(serde_json::json!(config.modalities))],
+        ).map_err(|err| ProviderError::Io(err.to_string()))?;
+        Ok(())
+    }
+
     /// Report only whether the referenced credential exists on this host.
     pub fn auth_status(&self, id: &str) -> Result<AuthStatus, ProviderError> {
         let provider = self
@@ -386,7 +439,21 @@ impl ProviderStore {
                 },
             },
             AuthSource::Inline { .. } => AuthStatus::Present,
-            AuthSource::Antigravity { .. } => AuthStatus::Present,
+            AuthSource::Antigravity { .. } | AuthSource::OAuth { .. } => {
+                let credential = self.oauth_row(id).map_err(oauth_error)?;
+                match credential {
+                    Some((_, true)) => AuthStatus::SignInExpired,
+                    None if matches!(provider.auth, AuthSource::OAuth { .. }) => {
+                        AuthStatus::SignedOut
+                    }
+                    _ if provider.auth.oauth_preset() == Some("claude")
+                        && !self.claude_oauth_allowed().map_err(oauth_error)? =>
+                    {
+                        AuthStatus::SignInExpired
+                    }
+                    _ => AuthStatus::Present,
+                }
+            }
         })
     }
 
@@ -412,19 +479,249 @@ impl ProviderStore {
                     .map(Some)
                     .map_err(|err| ProviderError::Io(err))
             }
-            AuthSource::Antigravity { refresh_pair } => {
-                let store = self.secrets.as_ref().ok_or_else(|| {
-                    ProviderError::Io("inline credential store is not configured".to_string())
-                })?;
-                let pair = store
-                    .decrypt(&refresh_pair)
-                    .map_err(|err| ProviderError::Io(err))?;
-                // The refresh pair is the credential: exchange it for a fresh
-                // access token on every use.
-                crate::antigravity::refresh(&pair)
-                    .map(|session| Some(session.access_token))
-                    .map_err(|err| ProviderError::Io(err.to_string()))
+            AuthSource::Antigravity { .. } | AuthSource::OAuth { .. } => {
+                self.oauth_access(&provider).map(Some).map_err(oauth_error)
             }
         }
     }
+
+    /// A single refresh or sign-out can act on this provider at a time. Do not
+    /// hold the SQLite connection or block another provider's refresh.
+    pub(crate) fn oauth_lock(&self, id: &str) -> Result<Arc<Mutex<()>>, OAuthError> {
+        let mut locks = self.oauth_locks.lock().map_err(|_| OAuthError::Storage)?;
+        if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
+            return Ok(lock);
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(id.into(), Arc::downgrade(&lock));
+        Ok(lock)
+    }
+
+    pub(crate) fn oauth_access(&self, expected: &ProviderConfig) -> Result<String, OAuthError> {
+        let id = &expected.id;
+        let lock = self.oauth_lock(id)?;
+        let _locked = lock.lock().map_err(|_| OAuthError::Storage)?;
+        let config = self
+            .get(id)
+            .map_err(|_| OAuthError::Storage)?
+            .ok_or(OAuthError::Missing)?;
+        if config.endpoint != expected.endpoint
+            || config.auth.oauth_preset() != expected.auth.oauth_preset()
+            || !oauth::endpoint_allowed(self, &config)
+        {
+            return Err(OAuthError::Input("Provider sign-in changed. Try again."));
+        }
+        let preset = config.auth.oauth_preset().ok_or(OAuthError::Missing)?;
+        if preset == "claude" && !self.claude_oauth_allowed()? {
+            return Err(OAuthError::Denied);
+        }
+        let prior = match self.oauth_row(id)? {
+            Some((_, true)) => return Err(OAuthError::Expired),
+            Some((encrypted, false)) => self.decode_oauth_tokens(&encrypted)?,
+            None => match &config.auth {
+                AuthSource::Antigravity { refresh_pair } => {
+                    let pair = self.open_oauth_secret(refresh_pair)?;
+                    Tokens {
+                        access: String::new(),
+                        refresh: Some(pair.split('|').next().unwrap_or_default().into()),
+                        expires_at: Some(0),
+                    }
+                }
+                _ => return Err(OAuthError::Input("Provider is signed out. Sign in again.")),
+            },
+        };
+        if !prior.should_refresh() {
+            return Ok(prior.access);
+        }
+        let spec = Spec::get(preset).ok_or(OAuthError::Protocol)?;
+        let refreshed = ClientRegistration::load(self, preset, spec)
+            .and_then(|registration| self.oauth_transport.refresh(spec, &registration, &prior));
+        match refreshed {
+            Ok(tokens) => {
+                self.write_oauth_row(id, &tokens, false)?;
+                Ok(tokens.access)
+            }
+            Err(_) => {
+                self.write_oauth_row(id, &prior, true)?;
+                Err(OAuthError::Expired)
+            }
+        }
+    }
+
+    pub(crate) fn seal_oauth_secret(
+        &self,
+        value: &str,
+    ) -> Result<crate::secret_store::EncryptedSecret, OAuthError> {
+        self.secrets
+            .as_ref()
+            .ok_or(OAuthError::Storage)?
+            .encrypt(value)
+            .map_err(|_| OAuthError::Storage)
+    }
+
+    pub(crate) fn open_oauth_secret(
+        &self,
+        value: &crate::secret_store::EncryptedSecret,
+    ) -> Result<String, OAuthError> {
+        self.secrets
+            .as_ref()
+            .ok_or(OAuthError::Storage)?
+            .decrypt(value)
+            .map_err(|_| OAuthError::Storage)
+    }
+
+    pub(crate) fn oauth_app(&self, preset: &str) -> Result<Option<RegisteredApp>, OAuthError> {
+        let raw: Option<String> = self
+            .lock()
+            .map_err(|_| OAuthError::Storage)?
+            .query_row(
+                "SELECT config FROM oauth_apps WHERE preset=?1",
+                [preset],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| OAuthError::Storage)?;
+        raw.map(|raw| serde_json::from_str(&raw).map_err(|_| OAuthError::Storage))
+            .transpose()
+    }
+
+    pub(crate) fn save_oauth_app(
+        &self,
+        preset: &str,
+        config: &RegisteredApp,
+    ) -> Result<(), OAuthError> {
+        let config = serde_json::to_string(config).map_err(|_| OAuthError::Storage)?;
+        self.lock().map_err(|_| OAuthError::Storage)?.execute(
+            "INSERT INTO oauth_apps (preset, config) VALUES (?1, ?2) ON CONFLICT(preset) DO UPDATE SET config=excluded.config",
+            params![preset, config],
+        ).map_err(|_| OAuthError::Storage)?;
+        Ok(())
+    }
+
+    pub(crate) fn claude_oauth_allowed(&self) -> Result<bool, OAuthError> {
+        Ok(self
+            .lock()
+            .map_err(|_| OAuthError::Storage)?
+            .query_row(
+                "SELECT enabled FROM oauth_settings WHERE name='allow_claude'",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()
+            .map_err(|_| OAuthError::Storage)?
+            .unwrap_or(false))
+    }
+
+    pub(crate) fn set_claude_oauth_allowed(&self, allowed: bool) -> Result<(), OAuthError> {
+        self.lock()
+            .map_err(|_| OAuthError::Storage)?
+            .execute(
+                "INSERT INTO oauth_settings (name, enabled) VALUES ('allow_claude', ?1)
+             ON CONFLICT(name) DO UPDATE SET enabled=excluded.enabled",
+                [allowed],
+            )
+            .map_err(|_| OAuthError::Storage)?;
+        Ok(())
+    }
+
+    fn oauth_row(&self, id: &str) -> Result<Option<(String, bool)>, OAuthError> {
+        self.lock()
+            .map_err(|_| OAuthError::Storage)?
+            .query_row(
+                "SELECT encrypted, expired FROM oauth_credentials WHERE provider_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| OAuthError::Storage)
+    }
+
+    fn decode_oauth_tokens(&self, encrypted: &str) -> Result<Tokens, OAuthError> {
+        let encrypted = serde_json::from_str(encrypted).map_err(|_| OAuthError::Storage)?;
+        serde_json::from_str(&self.open_oauth_secret(&encrypted)?).map_err(|_| OAuthError::Storage)
+    }
+
+    pub(crate) fn oauth_tokens(&self, id: &str) -> Result<Option<Tokens>, OAuthError> {
+        self.oauth_row(id)?
+            .map(|(row, _)| self.decode_oauth_tokens(&row))
+            .transpose()
+    }
+
+    fn encrypt_tokens(&self, tokens: &Tokens) -> Result<String, OAuthError> {
+        let raw = serde_json::to_string(tokens).map_err(|_| OAuthError::Storage)?;
+        let encrypted = self.seal_oauth_secret(&raw)?;
+        serde_json::to_string(&encrypted).map_err(|_| OAuthError::Storage)
+    }
+
+    fn write_oauth_row(&self, id: &str, tokens: &Tokens, expired: bool) -> Result<(), OAuthError> {
+        let encrypted = self.encrypt_tokens(tokens)?;
+        let conn = self.lock().map_err(|_| OAuthError::Storage)?;
+        save_oauth_row(&conn, id, &encrypted, expired)
+    }
+
+    pub(crate) fn install_oauth_tokens(
+        &self,
+        expected: &ProviderConfig,
+        endpoint: &str,
+        auth: AuthSource,
+        tokens: &Tokens,
+    ) -> Result<(), OAuthError> {
+        let id = &expected.id;
+        let lock = self.oauth_lock(id)?;
+        let _locked = lock.lock().map_err(|_| OAuthError::Storage)?;
+        let config = self
+            .get(id)
+            .map_err(|_| OAuthError::Storage)?
+            .ok_or(OAuthError::Missing)?;
+        if config.auth != expected.auth || config.endpoint != expected.endpoint {
+            return Err(OAuthError::Input(
+                "Provider settings changed. Start sign-in again.",
+            ));
+        }
+        let encrypted = self.encrypt_tokens(tokens)?;
+        let auth = serde_json::to_string(&auth).map_err(|_| OAuthError::Storage)?;
+        let mut conn = self.lock().map_err(|_| OAuthError::Storage)?;
+        let tx = conn.transaction().map_err(|_| OAuthError::Storage)?;
+        tx.execute(
+            "UPDATE providers SET auth=?2, endpoint=?3 WHERE id=?1",
+            params![id, auth, endpoint],
+        )
+        .map_err(|_| OAuthError::Storage)?;
+        save_oauth_row(&tx, id, &encrypted, false)?;
+        tx.commit().map_err(|_| OAuthError::Storage)
+    }
+
+    pub(crate) fn remove_legacy_antigravity(&self, id: &str) -> Result<(), OAuthError> {
+        self.lock().map_err(|_| OAuthError::Storage)?.execute(
+            "UPDATE providers SET auth='{\"type\":\"oauth\",\"preset\":\"gemini-cli\"}' WHERE id=?1", [id],
+        ).map_err(|_| OAuthError::Storage)?;
+        Ok(())
+    }
+
+    pub(crate) fn clear_oauth_tokens(&self, id: &str) -> Result<(), OAuthError> {
+        self.lock()
+            .map_err(|_| OAuthError::Storage)?
+            .execute("DELETE FROM oauth_credentials WHERE provider_id=?1", [id])
+            .map_err(|_| OAuthError::Storage)?;
+        Ok(())
+    }
+}
+
+fn save_oauth_row(
+    conn: &Connection,
+    id: &str,
+    encrypted: &str,
+    expired: bool,
+) -> Result<(), OAuthError> {
+    conn.execute(
+        "INSERT INTO oauth_credentials (provider_id, encrypted, expired) VALUES (?1, ?2, ?3)
+         ON CONFLICT(provider_id) DO UPDATE SET encrypted=excluded.encrypted, expired=excluded.expired",
+        params![id, encrypted, expired],
+    ).map_err(|_| OAuthError::Storage)?;
+    Ok(())
+}
+
+fn oauth_error(error: oauth::Error) -> ProviderError {
+    ProviderError::Io(error.to_string())
 }

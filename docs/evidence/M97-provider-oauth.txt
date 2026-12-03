@@ -1,0 +1,157 @@
+M97 - Provider sign-in
+Lane: lane/oauth, based on 9d05487. Sources checked on 2026-12-03.
+
+Preset | Flow | Support | Primary source
+-------|------|---------|---------------
+openai | API key | official | https://developers.openai.com/api/reference/overview
+deepseek | API key | official | https://api-docs.deepseek.com/
+kimi | API key | official | https://platform.kimi.ai/docs/get-your-api-key
+zai | API key | official | https://docs.z.ai/guides/develop/http/introduction
+zai-coding | API key | official | https://docs.z.ai/devpack/tool/others
+openrouter | Browser PKCE to API key, or API key | official | https://openrouter.ai/docs/guides/overview/auth/oauth
+xai | API key | official | https://docs.grok.com/developers/rest-api-reference/inference/responses
+mistral | API key | official | https://docs.mistral.ai/api/
+deepinfra | API key | official | https://docs.deepinfra.com/chat/overview
+nebius | API key | official | https://docs.tokenfactory.nebius.com/quickstart
+cerebras | API key | official | https://inference-docs.cerebras.ai/api-reference/chat-completions
+dashscope | API key | official | https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope
+dashscope-coding | API key | official | https://www.alibabacloud.com/help/en/model-studio/coding-plan
+azure | API key | official | https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/managed-identity?view=foundry-classic
+huggingface | API key | official | https://huggingface.co/docs/inference-providers/index
+local | No credential by default | local configuration | crates/harness/src/provider_presets.rs
+anthropic | API key | official | https://platform.claude.com/docs/en/api/overview
+kimi-messages | API key | official | https://platform.kimi.ai/docs/get-your-api-key
+deepseek-messages | API key | official | https://api-docs.deepseek.com/guides/anthropic_api/
+zai-messages | API key | official | https://docs.z.ai/devpack/tool/others
+zai-china-messages | API key | official | https://zcode.z.ai/en/docs/configuration
+minimax-messages | API key | official | https://platform.minimax.io/docs/api-reference/text-anthropic-api
+openrouter-messages | API key | official | https://openrouter.ai/docs/api/api-reference/anthropic-messages/create-a-message
+ark-messages | API key | official | https://www.volcengine.com/docs/82379/1928279
+gemini | API key | official | https://ai.google.dev/gemini-api/docs/api-key
+gemini-cli | PKCE, vendor paste code + Code Assist project | unofficial | [Gemini]
+bedrock-native | API key | official | https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html
+cohere | API key | official | https://docs.cohere.com/reference/chat
+codex | Device code + PKCE token exchange (ChatGPT subscription) | unofficial | [Codex]
+claude | PKCE, vendor paste code and state | unofficial, off by default | [Claude]
+hugging_face | Device code, registered app; API key alternative | official | https://huggingface.co/docs/hub/oauth
+entra | Device code, registered public client and tenant; API key alternative | official | https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-device-code
+google_vertex | Browser PKCE, registered app; API key alternative | official | [Google]
+github_copilot | Device code + GitHub-to-Copilot token exchange | unofficial | [Copilot]
+qwen_code | Device code | unofficial | [Qwen]
+kimi_code | Device code | unofficial | [Kimi]
+gemini_cli | Compatibility alias of gemini-cli | unofficial | [Gemini]
+
+OAuth details
+- Hugging Face discovery lists /oauth/device, /oauth/token, and refresh
+  grants (https://huggingface.co/.well-known/openid-configuration). Register
+  an app with inference-api access. Set its client ID; if confidential, set
+  its client secret. Use an Authorization Basic header for that registration.
+- Entra uses the app registration's public client ID, a tenant UUID, and
+  https://cognitiveservices.azure.com/.default offline_access. Enable public
+  client flows, and give the user access to the Azure OpenAI resource.
+  The app secret is not sent in the device grant.
+  https://learn.microsoft.com/en-us/rest/api/microsoft-foundry/azureopenai/chat
+- [Google] Google OIDC metadata gives the authorization, token and revoke
+  endpoints: https://accounts.google.com/.well-known/openid-configuration.
+  Register an OAuth app for the exact controller callback URI. The scope is
+  https://www.googleapis.com/auth/cloud-platform; the client ID and secret
+  belong to the operator's app. The provider needs a project ID and IAM access.
+  https://developers.google.com/identity/protocols/oauth2/web-server
+  https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/rest/v1/projects.locations.publishers.models/generateContent
+  https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/start/api-keys
+- OpenRouter /auth and /api/v1/auth/keys use S256 without a registered client
+  ID or scope. The callback returns a code, not the key. The controller adds
+  its state to callback_url. The exchanged key is not a management key.
+  Revocation requires a management key or the vendor dashboard:
+  https://openrouter.ai/docs/guides/overview/auth/management-api-keys
+- [Codex] openai/codex at 081295be9d4f8733980d003ed84ec17b47834d8b:
+  codex-rs/login/src/device_code_auth.rs gives /api/accounts/deviceauth/usercode,
+  /api/accounts/deviceauth/token, /codex/device and /deviceauth/callback.
+  codex-rs/login/src/auth/manager.rs gives client ID
+  app_EMoamEEZ73f0CkXaXp7hrann and /oauth/token; auth/revoke.rs gives JSON
+  revocation at /oauth/revoke. The device request sends no scope. Inference
+  uses Responses at chatgpt.com/backend-api/codex (codex-rs/codex-api).
+  https://github.com/openai/codex/tree/081295be9d4f8733980d003ed84ec17b47834d8b/codex-rs
+- [Claude] Verified the public client ID, authorization, token and paste
+  endpoints in the official Claude Code Linux x64 2.1.335 package, without
+  running it. Scopes for profile, inference, CLI sessions, MCP, and upload
+  are listed in provider_oauth/spec.rs; the installed package also contains
+  newer feature-specific scopes that this integration does not request.
+  https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.335.tgz
+  https://code.claude.com/docs/en/authentication
+  Anthropic prohibits third-party Claude.ai login and token storage. This
+  flow does not establish permission to use the service. The operator must
+  explicitly enable it after reading the warning, or use an Anthropic API key.
+  https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use
+- [Copilot] GitHub's copilot.vim v1.59.0 release language-server bundle
+  confirms Iv1.b507a08c87ecfe98, login/device/code,
+  login/oauth/access_token, and GET /copilot_internal/v2/token. The
+  adapter requests read:user (the bundle's minimal read-user scope) instead
+  of the bundle's broader repository and workflow device scopes; live
+  acceptance with that narrower scope is not verified. GitHub's app-token
+  deletion needs the vendor app secret; remove the grant in GitHub settings.
+  https://github.com/github/copilot.vim/blob/a12fd5672110c8aa7e3c8419e28c96943ca179be/copilot-language-server/dist/main.js
+  https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#device-flow
+  https://docs.github.com/en/rest/apps/oauth-applications#delete-an-app-token
+- [Qwen] Current membership sign-in is not the legacy chat.qwen.ai OAuth
+  grant. oauth-config.ts and oauth-client.ts give auth.qwen.ai, client ID
+  qwen-code-cli, scope model:invoke profile:read, /api/oauth/device/code,
+  /api/oauth/token and /api/oauth/revoke. The inference gateway is
+  api.qwen.ai/compatible-mode/v1 and does not follow redirects.
+  https://github.com/QwenLM/qwen-code/tree/a12e9edf05483d85b6d31a5f072623df2f144920/packages/harness/core/src/qwen/subscription
+- [Kimi] auth/oauth.py confirms auth.kimi.com/api/oauth/device_authorization,
+  /api/oauth/token, client ID 17e5f671-d194-4dfb-9706-5516cb48c098, no
+  scope and local logout. auth/platforms.py gives api.kimi.com/coding/v1.
+  https://github.com/MoonshotAI/kimi-cli/tree/9ab1286b8fe4e6bcd116949a27ce5e0ac3389c82/src/kimi_cli/auth
+- [Gemini] oauth2.ts confirms the public installed-app ID and secret,
+  cloud-platform/userinfo.email/userinfo.profile scopes, and
+  https://codeassist.google.com/authcode (paste the one-time code).
+  setup.ts and server.ts give loadCodeAssist, onboardUser and generateContent.
+  Token and revocation endpoints are in Google OIDC metadata.
+  https://github.com/google-gemini/gemini-cli/tree/d2d10b90a3213704c77c31b58cbb5669cfdadecd/packages/core/src/code_assist
+- Retired the unverified "chatgpt" alias in favour of Codex. Legacy
+  Antigravity is not a new sign-in choice. Existing encrypted refresh pairs
+  can be read; the old exchange no longer returns or accepts them on the
+  API. Sign in again with Gemini CLI to migrate the provider.
+  https://github.com/NoeFabris/opencode-antigravity-auth/blob/main/src/constants.ts
+
+Verification
+- RED: cargo test -p harness --test m97_provider_oauth returned HTTP
+  404 instead of 200 at the operator sign-in start route.
+- m97: 7 passed. The mock checks polling intervals and slow_down, denial,
+  expiration, PKCE state, verifier and replay, callback and paste, preset
+  wire contracts, Code Assist onboarding, role checks, refresh and revocation.
+  A mock model echoes the access token to verify that chat and the transcript
+  contain only the redaction. The fixture also checks public provider JSON and
+  persisted SQLite files for token disclosure.
+  OAuth inference buffers its response before it emits text or tool arguments,
+  so an echoed credential split across stream chunks cannot escape redaction.
+- Existing Rust provider, provider-loop, probing, chat, capability, preset
+  and legacy Antigravity suites passed. m95_openapi: 2 passed; the generated
+  TypeScript client was refreshed with bun run generate and bun test passed 3.
+- Rust build environment: TMPDIR=/arboretum,
+  CARGO_TARGET_DIR=/arboretum/entropy-wt-oauth-target, CARGO_BUILD_JOBS=2,
+  CARGO_PROFILE_TEST_DEBUG=0 and CARGO_PROFILE_DEV_DEBUG=0. Cargo ran through
+  build-gate.sh quiet and systemd-run --user --collect --wait --pipe
+  -p LimitNOFILE=65536. `cargo test --workspace --no-fail-fast` passed
+  twice: 619 passed, 9 ignored, 0 failed on each run. The known M51 timing
+  issue, M2.5 abort and stop-to-join issue did not fail either run.
+  Restored M1.5, M2.5, and M7.4 generated test evidence after the runs.
+- After the last provider-kind and endpoint guard changes:
+  `cargo test -p harness --test m97_provider_oauth --test m95_openapi
+  --test m42_gap_fixes --test m18_providers`: 16 passed. The workspace
+  and focused service logs contain none of the mock OAuth credentials.
+- `cargo fmt --all -- --check` and `git diff --check`: passed.
+- npm test: 494 passed. npm run build: passed (existing chunk size warning).
+- GREP='m797 ' SUITES=m797 test/browser/scratch.sh: 6 passed, desktop and
+  mobile (ports 18397/18398). Existing preset and legacy-provider browser
+  checks also passed (4 and 1 respectively).
+  Screenshots: /arboretum/entropy-oauth-shots/m797-device-desktop.png and
+  /arboretum/entropy-oauth-shots/m797-device-mobile.png.
+- The browser QR is generated locally by qrcode-generator 2.0.4. Install
+  dependencies from the updated web lockfile before building for integration.
+- Restored web/dist and removed the lane Cargo target and the TypeScript
+  client's generated node_modules directory. No task changes were staged.
+- Browser tests used only intercepted fixture requests. Rust tests send
+  OAuth requests only to loopback mock servers. No live account sign-in
+  or real credential was used. Live vendor acceptance remains unverified.

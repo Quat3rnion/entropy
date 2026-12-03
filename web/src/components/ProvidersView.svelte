@@ -6,7 +6,7 @@
   import ConfirmButton from './ConfirmButton.svelte';
   import Combo from './Combo.svelte';
   import ProviderCapabilities from './ProviderCapabilities.svelte';
-  import AntigravitySignIn from './AntigravitySignIn.svelte';
+  import ProviderSignIn from './ProviderSignIn.svelte';
   import ProviderConcurrency from './ProviderConcurrency.svelte';
   import QueuedWork from './QueuedWork.svelte';
   import {hasCapabilities, discoveredModels, markersLost, markedKeys, capabilityPayload} from '../lib/capabilities.js';
@@ -16,10 +16,10 @@
   import {api, post, put, del, enc} from '../lib/api.js';
   import {redactText, shortId} from '../lib/format.js';
   import {presetProtocol, protocolLabel, protocolOf, PROTOCOLS} from '../lib/routing.js';
-  import {envNameProblem, credentialPathProblem, endpointProblem, keyProblem, providerPayload, keepAuth, authRef, authInfo, providerTestVerdict, testOutcome, modelList, presetOptions, presetDefaults, presetFlow, presetIsOAuth} from '../lib/management.js';
+  import {envNameProblem, credentialPathProblem, endpointProblem, keyProblem, providerPayload, keepAuth, authRef, authInfo, testOutcome, modelList, presetOptions, presetDefaults, presetFlow, presetIsOAuth} from '../lib/management.js';
 
   let list = $state(null), err = $state(''), auth = $state({}), tests = $state({}), refreshes = $state({}), manualModel = $state(false), editing = $state(''), shown = $state(false);
-  let presets = $state(null), presetErr = $state(''), presetId = $state(''), oauth = $state(null), oauthErr = $state(''), oauthOpen = $state(false);
+  let presets = $state(null), presetErr = $state(''), presetId = $state('');
   const blank = () => ({name: '', kind: 'hosted', protocol: 'openai', model: '', endpoint: '', auth: 'inline', apiKey: '', envVar: '', filePath: ''});
   let f = $state(blank());
   const uid = Math.random().toString(36).slice(2, 7);
@@ -42,13 +42,8 @@
     if (presets || presetErr) return;
     try { presets = await api('/providers/presets'); } catch (e) { presetErr = e.message; }
   }
-  async function loadOauth() {
-    if (oauth) return;
-    try { oauth = await api('/providers/presets/oauth'); oauthErr = ''; } catch (e) { oauthErr = e.message; }
-  }
   onMount(() => { load(); loadCaps(); });
   $effect(() => { if (shown) loadPresets(); });
-  $effect(() => { if (oauthOpen) loadOauth(); });
 
   const current = $derived((list ?? []).find(p => p.id === editing));
   const preset = $derived((presets ?? []).find(p => p.id === presetId));
@@ -60,19 +55,23 @@
   });
   const invalid = $derived(Object.values(problems).find(Boolean) ?? '');
   const missing = $derived(err && /\(404\)/.test(err));
-  const stored = $derived(current?.auth?.type === 'inline' || current?.auth?.type === 'antigravity');
-  const google = $derived(current?.auth?.type === 'antigravity');
-  // A Gemini provider (made by the Google sign-in) keeps its protocol on edit; the create form offers only the two protocols POST accepts.
-  const protocols = $derived(f.protocol === 'gemini' ? [...PROTOCOLS, 'gemini'] : PROTOCOLS);
+  const signing = $derived(['oauth', 'antigravity'].includes(current?.auth?.type));
+  const stored = $derived(current?.auth?.type === 'inline' || signing);
 
   function choose(id) {
     presetId = id; const p = (presets ?? []).find(x => x.id === id); if (!p) return;
     const d = presetDefaults(p, f); f.name = d.name; f.kind = d.kind; f.endpoint = d.endpoint; f.auth = d.auth; f.protocol = presetProtocol(p);
   }
+  function useKey(p) {
+    editing = ''; shown = true; presetId = p.id;
+    f = {...blank(), name: p.name, endpoint: p.id === 'google_vertex' ? 'https://aiplatform.googleapis.com' : p.base_url,
+      protocol: presetProtocol(p)};
+    setTimeout(() => document.getElementById('pv-form')?.scrollIntoView(), 0);
+  }
   function edit(p) {
     editing = p.id; shown = true; presetId = '';
     manualModel = false;
-    f = {name: p.name, kind: p.kind, protocol: protocolOf(p), model: p.model, endpoint: p.endpoint ?? '', auth: p.auth?.type === 'inline' || p.auth?.type === 'antigravity' ? 'keep' : p.auth?.type ?? 'none', apiKey: '', envVar: p.auth?.var ?? '', filePath: p.auth?.path ?? ''};
+    f = {name: p.name, kind: p.kind, protocol: protocolOf(p), model: p.model, endpoint: p.endpoint ?? '', auth: ['inline', 'antigravity', 'oauth'].includes(p.auth?.type) ? 'keep' : p.auth?.type ?? 'none', apiKey: '', envVar: p.auth?.var ?? '', filePath: p.auth?.path ?? ''};
   }
   function reset() { editing = ''; f = blank(); presetId = ''; shown = false; }
 
@@ -106,12 +105,13 @@
       if (after && lost.length) { try { await put(`/providers/${enc(p.id)}`, capabilityPayload(after, markedKeys(p.models))); restored = lost; await load(); } catch (e) { restoreErr = e.message; } }
       refreshes[p.id] = {result: r, restored, lost: restoreErr ? lost : null, restoreErr};
     }
-    catch (e) { refreshes[p.id] = {error: e.message}; }
+    catch (e) { refreshes[p.id] = {error: e.message}; await loadAuth(p); }
   }
   async function test(p) {
     tests[p.id] = {loading: true};
-    try { tests[p.id] = {result: await post(`/providers/${enc(p.id)}/test`, {})}; await loadAuth(p); }
+    try { tests[p.id] = {result: await post(`/providers/${enc(p.id)}/test`, {})}; }
     catch (e) { tests[p.id] = {error: e.message}; }
+    finally { await loadAuth(p); }
   }
 </script>
 
@@ -178,7 +178,7 @@
 
   <QueuedWork providers={list} />
 
-  <AntigravitySignIn onCreated={load} />
+  <ProviderSignIn providers={list} {auth} onChanged={load} onKey={adminNeed ? undefined : useKey} />
 
   {#if shown}
     <section class="panel" id="pv-form" aria-labelledby="pf-h">
@@ -195,19 +195,19 @@
               <dt>Sign-in</dt><dd>{presetFlow(preset.auth)}</dd>
               <dt>Catalog status</dt><dd><span class="badge" data-tone={preset.verified ? 'ok' : 'warn'}><span class="shape" aria-hidden="true"></span>{preset.verified ? 'verified' : 'unverified'}</span> <span class="faint">Status from the catalog, not a live check.</span></dd>
             </dl>
-            {#if presetIsOAuth(preset.auth)}<p class="note warn" role="status">This preset signs in with OAuth. This page cannot run an OAuth login, so choose an API key or a credential reference if the provider offers one.</p>{/if}
+            {#if presetIsOAuth(preset.auth)}<p class="note warn" role="status">To connect this preset with OAuth, use <a href="#provider-sign-in">Provider sign-in</a>. Use this form only if the provider also accepts an API key or a credential reference.</p>{/if}
             {#if preset.base_url.includes('<')}<p class="hint">The base URL has a placeholder in angle brackets. Replace it with your own value.</p>{/if}
           {/if}
         {/if}
         <label class="field"><span>Name</span><input bind:value={f.name} required autocomplete="off" aria-invalid={f.name && problems.name ? 'true' : undefined}></label>
         <div class="field"><span id="pk-{uid}">Kind</span>
           <div class="seg" role="group" aria-labelledby="pk-{uid}">
-            <button type="button" aria-pressed={f.kind === 'hosted'} onclick={() => (f.kind = 'hosted')}>Hosted</button>
-            <button type="button" aria-pressed={f.kind === 'local'} onclick={() => (f.kind = 'local')}>Local</button></div></div>
+            <button type="button" disabled={signing} aria-pressed={f.kind === 'hosted'} onclick={() => (f.kind = 'hosted')}>Hosted</button>
+            <button type="button" disabled={signing} aria-pressed={f.kind === 'local'} onclick={() => (f.kind = 'local')}>Local</button></div></div>
         <div class="field"><span id="pp-{uid}">Protocol</span>
-          <div class="seg" role="group" aria-labelledby="pp-{uid}">
-            {#each protocols as pr (pr)}<button type="button" aria-pressed={f.protocol === pr} onclick={() => (f.protocol = pr)}>{protocolLabel(pr)}</button>{/each}</div></div>
-        <p class="hint xs">How the controller talks to the endpoint.<InfoNote topic="the protocol">How the controller talks to the endpoint. A preset sets it from its kind (an unlisted kind is OpenAI-compatible unless its address names anthropic). Change it here if the endpoint speaks the other protocol.</InfoNote></p>
+          <div class="seg scroll" role="group" aria-labelledby="pp-{uid}">
+            {#each PROTOCOLS as pr (pr)}<button type="button" disabled={signing} aria-pressed={f.protocol === pr} onclick={() => (f.protocol = pr)}>{protocolLabel(pr)}</button>{/each}</div></div>
+        <p class="hint xs">How the controller talks to the endpoint.<InfoNote topic="the protocol">A preset sets the protocol. For an API key or credential reference, select the protocol that the endpoint accepts.</InfoNote></p>
         {#if editing && discoveredModels(current?.models).length && !manualModel}
           <Combo label="Model (discovered from the endpoint)" bind:value={f.model} options={discoveredModels(current.models).map(m => ({value: m, label: m}))} fallback={f.model ? `${f.model} (set on this record, not in the discovered list)` : ''} empty="No models were discovered." placeholder="Search models" />
           <div class="cluster"><button type="button" class="btn small" onclick={() => (manualModel = true)}>Type a model name instead</button>
@@ -220,13 +220,13 @@
             {#if current && 'models' in current && !current.models.length}<span class="faint xs">No models discovered yet.</span>{/if}</div>{/if}
         {/if}
         <label class="field"><span>Endpoint {f.kind === 'hosted' ? '(required)' : '(optional)'}</span>
-          <input bind:value={f.endpoint} type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://host.example/v1" aria-invalid={f.endpoint && problems.endpoint ? 'true' : undefined} aria-describedby="pe-{uid}"></label>
+          <input bind:value={f.endpoint} readonly={signing} type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://host.example/v1" aria-invalid={f.endpoint && problems.endpoint ? 'true' : undefined} aria-describedby="pe-{uid}"></label>
         <p class="hint" id="pe-{uid}" class:bad-t={f.endpoint && problems.endpoint}>{(f.endpoint && problems.endpoint) || 'No user name, password or key in the address.'}</p>
 
         <div class="field"><span id="pa-{uid}">Credential</span>
           <div class="seg scroll" role="group" aria-labelledby="pa-{uid}">
-            {#if stored}<button type="button" aria-pressed={f.auth === 'keep'} onclick={() => (f.auth = 'keep')}>{google ? 'Keep Google sign-in' : 'Keep stored key'}</button>{/if}
-            {#if !google}<button type="button" aria-pressed={f.auth === 'inline'} onclick={() => (f.auth = 'inline')}>{stored ? 'Replace key' : 'API key'}</button>
+            {#if stored}<button type="button" aria-pressed={f.auth === 'keep'} onclick={() => (f.auth = 'keep')}>{signing ? 'Keep sign-in' : 'Keep stored key'}</button>{/if}
+            {#if !signing}<button type="button" aria-pressed={f.auth === 'inline'} onclick={() => (f.auth = 'inline')}>{stored ? 'Replace key' : 'API key'}</button>
             <button type="button" aria-pressed={f.auth === 'env'} onclick={() => (f.auth = 'env')}>Environment variable</button>
             <button type="button" aria-pressed={f.auth === 'file'} onclick={() => (f.auth = 'file')}>File</button>
             <button type="button" aria-pressed={f.auth === 'none'} onclick={() => (f.auth = 'none')}>None</button>{/if}</div></div>
@@ -235,7 +235,7 @@
             <input type="password" bind:value={f.apiKey} autocomplete="new-password" spellcheck="false" aria-invalid={f.apiKey && problems.ref ? 'true' : undefined} aria-describedby="pr-{uid}"></label>
           <p class="hint" id="pr-{uid}" class:bad-t={f.apiKey && problems.ref}>{(f.apiKey && problems.ref) || (stored ? 'The stored key cannot be changed in place. The controller replaces it by creating the provider again, so its id changes.' : 'The controller encrypts the key with AES-256-GCM. This page never receives it back.')}</p>
         {:else if f.auth === 'keep'}
-          <p class="hint" data-kept>{google ? 'The Google sign-in is stored encrypted on the controller and cannot be read back. To change the account, sign in with Google again: that creates a new provider.' : 'A key is stored encrypted on the controller. It cannot be shown or read back. Choose Replace key to change it.'}</p>
+          <p class="hint" data-kept>{signing ? 'Use Provider sign-in to change the account or sign out.' : 'A key is stored encrypted on the controller. It cannot be shown or read back. Choose Replace key to change it.'}</p>
         {:else if f.auth === 'env'}
           <label class="field"><span>Environment variable NAME on the controller host</span>
             <input bind:value={f.envVar} autocomplete="off" spellcheck="false" placeholder="MY_PROVIDER_KEY" aria-invalid={f.envVar && problems.ref ? 'true' : undefined} aria-describedby="pr-{uid}"></label>
@@ -253,33 +253,4 @@
     </section>
   {/if}
 
-  <section class="panel" aria-labelledby="po-h">
-    <header><h2 id="po-h">OAuth presets (reference only)</h2></header>
-    <div class="body">
-      <p class="hint">Only Google (Antigravity) can sign in here.<InfoNote topic="OAuth sign-in">Some catalog entries sign in with OAuth. The controller runs one OAuth sign-in today: Google (Antigravity), above. For the others it has no sign-in endpoint, so they are listed only so you can see what each one needs.</InfoNote></p>
-      <details class="disclosure" ontoggle={e => (oauthOpen = e.currentTarget.open)}>
-        <summary>Show the OAuth presets {#if oauth}<span class="count">{oauth.length}</span>{/if}</summary>
-        <div class="dbody">
-          {#if oauthErr}<p class="note bad" role="alert">OAuth presets could not be read. {oauthErr}</p>
-          {:else if !oauth}<p class="hint">Loading...</p>
-          {:else if !oauth.length}<p class="hint">The controller lists no OAuth presets.</p>
-          {:else}
-            <ul class="plain stack tight" aria-label="OAuth presets">
-              {#each oauth as o (o.id)}
-                {@const flow = o.auth?.oauth_device ?? o.auth?.oauth_pkce}
-                <li class="item-card" data-oauth={o.id}>
-                  <div class="between"><b>{o.name}</b><span class="badges"><span class="badge plain">{presetFlow(o.auth)}</span><span class="badge" data-tone={o.verified ? 'ok' : 'warn'}><span class="shape" aria-hidden="true"></span>{o.verified ? 'verified' : 'unverified'}</span></span></div>
-                  <dl class="kv small-kv"><dt>Protocol</dt><dd><code>{o.kind}</code></dd><dt>Base URL</dt><dd><code class="wrap-any">{o.base_url || 'custom'}</code></dd>
-                    {#if flow?.authorize}<dt>Authorize</dt><dd><code class="wrap-any">{flow.authorize}</code></dd>{/if}
-                    {#if flow?.device}<dt>Device</dt><dd><code class="wrap-any">{flow.device}</code></dd>{/if}
-                    {#if flow?.token}<dt>Token</dt><dd><code class="wrap-any">{flow.token}</code></dd>{/if}
-                    {#if flow?.scope}<dt>Scope</dt><dd><code class="wrap-any">{flow.scope}</code></dd>{/if}</dl>
-                </li>
-              {/each}
-            </ul>
-          {/if}
-        </div>
-      </details>
-    </div>
-  </section>
 </div>

@@ -20,6 +20,7 @@ pub struct Api {
     pub controller: Arc<Controller>,
     require_auth: bool,
     editor_requests: crate::editor_chat::Requests,
+    provider_sign_ins: Arc<crate::provider_oauth::Attempts>,
 }
 
 impl Api {
@@ -31,7 +32,16 @@ impl Api {
             controller,
             require_auth,
             editor_requests: Default::default(),
+            provider_sign_ins: Default::default(),
         }
+    }
+
+    /// Local mock transport for integration tests. The HTTP API cannot select
+    /// a token destination, and this constructor accepts only loopback HTTP.
+    #[doc(hidden)]
+    pub fn with_provider_oauth_mock(self, origin: &str) -> Self {
+        crate::provider_oauth::use_mock(&self.controller.providers, origin);
+        self
     }
 
     /// Handle one API call. Returns (status, JSON body).
@@ -1795,93 +1805,6 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "providers", "antigravity", "start"]) => {
-                let project_id = query_param(path, "project").unwrap_or_default();
-                let start = crate::antigravity::authorization_start(&project_id);
-                // The verifier is bound to the state parameter Google returns,
-                // so it does not need server-side storage.
-                ok(json!(start))
-            }
-            ("POST", ["api", "providers", "antigravity", "exchange"]) => {
-                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
-                let code = payload["code"].as_str().unwrap_or("");
-                let state = payload["state"].as_str().unwrap_or("");
-                if code.trim().is_empty() || state.trim().is_empty() {
-                    return bad("code and state are required");
-                }
-                match crate::antigravity::exchange_code(code, state) {
-                    Ok(session) => {
-                        // The refresh pair is a long-lived credential. When the
-                        // caller supplies provider details, create the provider
-                        // here with the encrypted pair and never return it;
-                        // otherwise return it once so a trusted local flow can
-                        // complete setup, clearly flagged as sensitive.
-                        let name = payload["name"].as_str().unwrap_or("");
-                        let endpoint = payload["endpoint"].as_str().unwrap_or("");
-                        let model = payload["model"].as_str().unwrap_or("gemini-2.5-flash");
-                        if !name.trim().is_empty() && !endpoint.trim().is_empty() {
-                            let secret =
-                                match self.controller.secrets.encrypt(&session.refresh_pair) {
-                                    Ok(secret) => secret,
-                                    Err(err) => return bad(&err),
-                                };
-                            match self.controller.providers.create_with_protocol(
-                                name,
-                                crate::provider_config::ProviderKind::Hosted,
-                                model,
-                                Some(endpoint),
-                                crate::provider_config::AuthSource::Antigravity {
-                                    refresh_pair: secret,
-                                },
-                                crate::provider_config::ProviderProtocol::Gemini,
-                            ) {
-                                Ok(provider) => ok(json!({
-                                    "created": true, "provider": provider,
-                                    "project_id": session.project_id, "email": session.email,
-                                })),
-                                Err(err) => bad(&err.to_string()),
-                            }
-                        } else {
-                            ok(json!({
-                                "refresh_pair": session.refresh_pair,
-                                "sensitive": "store this in a provider auth immediately; it grants Google access",
-                                "project_id": session.project_id,
-                                "email": session.email,
-                                "expires_at": session.expires_at,
-                            }))
-                        }
-                    }
-                    Err(err) => bad(&err.to_string()),
-                }
-            }
-            ("POST", ["api", "providers", id, "antigravity", "refresh"]) => {
-                let Some(secret) = self
-                    .controller
-                    .providers
-                    .get(id)
-                    .ok()
-                    .flatten()
-                    .map(|provider| provider.auth)
-                else {
-                    return not_found(id);
-                };
-                let crate::provider_config::AuthSource::Antigravity { refresh_pair } = secret
-                else {
-                    return bad("the provider is not an Antigravity provider");
-                };
-                let pair = match self.controller.secrets.decrypt(&refresh_pair) {
-                    Ok(pair) => pair,
-                    Err(err) => return bad(&err),
-                };
-                match crate::antigravity::refresh(&pair) {
-                    Ok(session) => ok(json!({
-                        "project_id": session.project_id,
-                        "expires_at": session.expires_at,
-                        "email_hint": if session.email.is_empty() { json!(Value::Null) } else { json!(session.email) },
-                    })),
-                    Err(err) => bad(&err.to_string()),
-                }
-            }
             ("GET", ["api", "providers", "presets"]) => {
                 ok(json!(crate::provider_presets::presets()))
             }
@@ -2066,7 +1989,10 @@ impl Api {
                 }
             }
             ("GET", ["api", "providers"]) => match self.controller.providers.list() {
-                Ok(providers) => ok(json!(providers)),
+                Ok(providers) => ok(json!(providers
+                    .iter()
+                    .map(provider_view)
+                    .collect::<Vec<_>>())),
                 Err(err) => bad(&err.to_string()),
             },
             ("POST", ["api", "providers"]) => {
@@ -2084,10 +2010,11 @@ impl Api {
                 } else {
                     crate::provider_config::ProviderKind::Hosted
                 };
-                let protocol = if payload["protocol"].as_str() == Some("anthropic") {
-                    crate::provider_config::ProviderProtocol::Anthropic
-                } else {
-                    crate::provider_config::ProviderProtocol::OpenAI
+                use crate::provider_config::ProviderProtocol;
+                let protocol = match payload["protocol"].as_str() {
+                    Some("anthropic") => ProviderProtocol::Anthropic,
+                    Some("gemini") => ProviderProtocol::Gemini,
+                    _ => ProviderProtocol::OpenAI,
                 };
                 match self.controller.providers.create_with_protocol(
                     payload["name"].as_str().unwrap_or(""),
@@ -2106,7 +2033,7 @@ impl Api {
                             .ok()
                             .flatten()
                             .unwrap_or(provider);
-                        (201, serde_json::to_string(&saved).unwrap_or_default())
+                        (201, provider_view(&saved).to_string())
                     }
                     Err(err) => bad(&err.to_string()),
                 }
@@ -2116,11 +2043,28 @@ impl Api {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
                 };
+                if !payload.is_object() {
+                    return bad("expected a provider object");
+                }
                 if payload["id"].is_null() {
                     payload["id"] = json!(id);
                 }
+                if payload["id"].as_str() != Some(id) {
+                    return bad("provider ID does not match the request path");
+                }
+                let lock = match self.controller.providers.oauth_lock(id) {
+                    Ok(lock) => lock,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let Ok(_locked) = lock.lock() else {
+                    return bad("Could not lock provider settings.");
+                };
                 // Older clients keep the discovered model metadata they omit.
-                if let Ok(Some(existing)) = self.controller.providers.get(id) {
+                let existing = match self.controller.providers.get(id) {
+                    Ok(existing) => existing,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                if let Some(existing) = existing.as_ref() {
                     if payload.get("context_windows").is_none() {
                         payload["context_windows"] = json!(existing.context_windows);
                     }
@@ -2131,20 +2075,57 @@ impl Api {
                         payload["models_dev_provider"] = json!(existing.models_dev_provider);
                     }
                 }
+                let requested_auth = payload["auth"]["type"].as_str().unwrap_or("");
+                if let Some(existing) = existing.filter(|p| p.auth.oauth_preset().is_some()) {
+                    if payload["endpoint"].as_str() != existing.endpoint.as_deref()
+                        || payload["protocol"] != json!(existing.protocol)
+                        || payload["kind"] != json!(existing.kind)
+                        || !matches!(requested_auth, "oauth" | "antigravity")
+                    {
+                        return bad(
+                            "OAuth provider kind, endpoint, protocol and sign-in type cannot change",
+                        );
+                    }
+                    // Preserve the controller-owned sign-in. Never accept a
+                    // credential or routing context resubmitted by a client.
+                    payload["auth"] = json!(existing.auth);
+                } else if matches!(requested_auth, "oauth" | "antigravity") {
+                    return bad("use provider sign-in to connect an OAuth provider");
+                }
                 let config: crate::provider_config::ProviderConfig =
                     match serde_json::from_value(payload) {
                         Ok(config) => config,
                         Err(err) => return bad(&err.to_string()),
                     };
                 match self.controller.providers.upsert(&config) {
-                    Ok(provider) => ok(json!(provider)),
+                    Ok(provider) => ok(provider_view(&provider)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("DELETE", ["api", "providers", id]) => match self.controller.providers.delete(id) {
-                Ok(()) => ok(json!({"id": id, "deleted": true})),
-                Err(err) => bad(&err.to_string()),
-            },
+            ("DELETE", ["api", "providers", id]) => {
+                let revocation = self
+                    .controller
+                    .providers
+                    .get(id)
+                    .ok()
+                    .flatten()
+                    .filter(|provider| provider.auth.oauth_preset().is_some())
+                    .and_then(|_| {
+                        self.provider_sign_ins
+                            .sign_out(&self.controller.providers, id)
+                            .ok()
+                    });
+                match self.controller.providers.delete(id) {
+                    Ok(()) => {
+                        let mut body = json!({"id": id, "deleted": true});
+                        if let Some(revocation) = revocation {
+                            body["sign_out"] = revocation;
+                        }
+                        ok(body)
+                    }
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
             ("GET", ["api", "providers", id, "auth"]) => {
                 match self.controller.providers.auth_status(id) {
                     Ok(status) => ok(json!(status)),
@@ -3622,14 +3603,97 @@ impl Api {
         token: Option<&str>,
     ) -> (u16, String) {
         let route = path.split('?').next().unwrap_or(path);
-        if let Err(refusal) = self.authorize(method, route, token) {
-            return refusal;
+        let parts: Vec<_> = route.trim_matches('/').split('/').collect();
+        let callback =
+            method == "GET" && parts.as_slice() == ["api", "providers", "oauth", "callback"];
+        if !callback {
+            if let Err(refusal) = self.authorize(method, route, token) {
+                return refusal;
+            }
         }
         if let Some(answer) = self.handle_auth(method, route, body, token) {
             return answer;
         }
-        let parts: Vec<_> = route.trim_matches('/').split('/').collect();
+        let oauth = &self.provider_sign_ins;
+        let providers = &self.controller.providers;
+        let caller = || self.provider_oauth_caller(token);
+        use crate::provider_oauth;
         match (method, parts.as_slice()) {
+            ("POST", ["api", "providers", "oauth", "start"]) => {
+                let caller = match caller() {
+                    Ok(c) => c,
+                    Err(refusal) => return refusal,
+                };
+                let Ok(input) = serde_json::from_str(body) else {
+                    return bad("Invalid provider sign-in request.");
+                };
+                oauth_result(oauth.start(providers.clone(), caller, input))
+            }
+            ("GET", ["api", "providers", "oauth", "callback"]) => {
+                // A cross-site redirect cannot carry the Strict panel cookie.
+                // The one-time state identifies an attempt initiated by a
+                // still-authorized operator, and its verifier never leaves us.
+                let query = path.split_once('?').map(|(_, query)| query).unwrap_or("");
+                let result = oauth.callback(providers, query);
+                match result {
+                    Ok(value) if value["status"] == "complete" => {
+                        ok(json!({"message":"Provider connected. You can close this tab."}))
+                    }
+                    Ok(_) => bad("Provider sign-in did not complete. Return to the panel."),
+                    Err(_) => bad("This sign-in callback is not valid or has expired."),
+                }
+            }
+            ("GET", ["api", "providers", "oauth", "attempts", id]) => {
+                let caller = match caller() {
+                    Ok(c) => c,
+                    Err(refusal) => return refusal,
+                };
+                oauth_result(oauth.status(id, &caller.principal))
+            }
+            ("POST", ["api", "providers", "oauth", "attempts", id, "paste"]) => {
+                let caller = match caller() {
+                    Ok(c) => c,
+                    Err(refusal) => return refusal,
+                };
+                let payload = parse_json(body);
+                oauth_result(oauth.paste(
+                    providers,
+                    id,
+                    &caller.principal,
+                    payload["redirect"].as_str().unwrap_or(""),
+                ))
+            }
+            ("GET", ["api", "providers", "oauth", "settings"]) => {
+                oauth_result(provider_oauth::settings(providers))
+            }
+            ("PUT", ["api", "providers", "oauth", "settings", "claude"]) => {
+                if let Err(refusal) = caller() {
+                    return refusal;
+                }
+                let Some(allowed) = parse_json(body)["enabled"].as_bool() else {
+                    return bad("Specify whether unofficial Claude sign-in is enabled.");
+                };
+                oauth_result(
+                    providers
+                        .set_claude_oauth_allowed(allowed)
+                        .map(|_| json!({"enabled":allowed})),
+                )
+            }
+            ("PUT", ["api", "providers", "oauth", "apps", preset]) => {
+                if let Err(refusal) = caller() {
+                    return refusal;
+                }
+                let Ok(input) = serde_json::from_str(body) else {
+                    return bad("Invalid OAuth app settings.");
+                };
+                oauth_result(provider_oauth::configure(providers, preset, input))
+            }
+            ("DELETE", ["api", "providers", id, "oauth"]) => {
+                if let Err(refusal) = caller() {
+                    return refusal;
+                }
+                oauth_result(oauth.sign_out(providers, id))
+            }
             ("POST", ["api", "messages"]) => self.send_json_message(body, token),
             (
                 "POST",
@@ -3651,6 +3715,36 @@ impl Api {
             }
             _ => self.handle_inner(method, path, body),
         }
+    }
+
+    fn provider_oauth_caller(
+        &self,
+        token: Option<&str>,
+    ) -> Result<crate::provider_oauth::Caller, (u16, String)> {
+        let refusal = || {
+            (
+                401,
+                json!({"error":"Sign in as an operator to manage provider sign-in."}).to_string(),
+            )
+        };
+        let token = token.ok_or_else(refusal)?;
+        let store = &self.controller.auth;
+        let principal = store
+            .session(token)
+            .map_err(|_| refusal())?
+            .ok_or_else(refusal)?;
+        if principal.role < crate::auth::Role::Operator {
+            let refusal = (
+                403,
+                json!({"error":"The operator role is required."}).to_string(),
+            );
+            return Err(refusal);
+        }
+        Ok(crate::provider_oauth::Caller {
+            principal: principal.id,
+            session: token.into(),
+            auth: store.clone(),
+        })
     }
 
     fn standalone_schedule(&self, id: &str) -> Result<(), String> {
@@ -4535,6 +4629,13 @@ impl Api {
         }
         let (status, text) = self.handle_with_auth(&method, &path, &body, token.as_deref());
         let mut response = json_response(status, text.clone());
+        if route.trim_matches('/') == "api/providers/oauth/callback"
+            || route.starts_with("/api/providers/oauth/")
+        {
+            response = response
+                .with_header(http_header("Cache-Control", "no-store"))
+                .with_header(http_header("Referrer-Policy", "no-referrer"));
+        }
         // The panel keeps its session in an HttpOnly cookie; the token in the
         // JSON body stays for CLI clients. SameSite=Strict blocks cross-site
         // requests from carrying it.
@@ -4708,6 +4809,13 @@ fn minimum_role(method: &str, route: &str) -> crate::auth::Role {
     if area == "checkpoints" {
         return Role::Operator;
     }
+    if area == "providers"
+        && ((segments.get(2) == Some(&"oauth") && segments.get(3) != Some(&"settings"))
+            || (method == "PUT" && segments.get(2..5) == Some(&["oauth", "settings", "claude"]))
+            || (method == "DELETE" && segments.get(3) == Some(&"oauth")))
+    {
+        return Role::Operator;
+    }
     if area == "plugins" && segments.get(3) == Some(&"storage") {
         return Role::Admin;
     }
@@ -4860,17 +4968,7 @@ fn parse_auth_source(
                 Ok(AuthSource::File { path })
             }
         }
-        "antigravity" => {
-            let store = secrets.ok_or_else(|| "the credential store is unavailable".to_string())?;
-            let pair = value["refresh_pair"].as_str().unwrap_or("");
-            if pair.trim().is_empty() {
-                return Err("antigravity requires refresh_pair from the OAuth callback".to_string());
-            }
-            let secret = store.encrypt(pair).map_err(|err| err.to_string())?;
-            Ok(AuthSource::Antigravity {
-                refresh_pair: secret,
-            })
-        }
+        "oauth" | "antigravity" => Err("use provider sign-in to connect an OAuth provider".into()),
         "inline" => {
             let store =
                 secrets.ok_or_else(|| "inline credential store is unavailable".to_string())?;
@@ -4882,6 +4980,25 @@ fn parse_auth_source(
             Ok(AuthSource::Inline { secret })
         }
         _ => Ok(AuthSource::None),
+    }
+}
+
+fn provider_view(provider: &crate::provider_config::ProviderConfig) -> Value {
+    let mut value = json!(provider);
+    if matches!(
+        provider.auth,
+        crate::provider_config::AuthSource::Antigravity { .. }
+    ) {
+        value["auth"] = json!({"type":"antigravity"});
+    }
+    value
+}
+
+fn oauth_result(result: Result<Value, crate::provider_oauth::Error>) -> (u16, String) {
+    match result {
+        Ok(value) => ok(value),
+        Err(crate::provider_oauth::Error::Missing) => not_found("Provider sign-in was not found."),
+        Err(error) => bad(&error.to_string()),
     }
 }
 

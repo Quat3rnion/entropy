@@ -58,14 +58,16 @@ fn roster_has_unique_ids_and_exact_verified_base_urls() {
     ];
     let all = presets();
     let ids: BTreeSet<_> = all.iter().map(|preset| preset.id).collect();
-    assert_eq!(all.len(), 38);
+    assert_eq!(all.len(), 37);
     assert_eq!(ids.len(), all.len(), "duplicate preset IDs");
     for (id, kind, url) in required {
         let preset = get(id).unwrap_or_else(|| panic!("missing preset: {id}"));
         assert!(preset.verified, "{id}");
         assert_eq!((preset.kind, preset.base_url), (kind, url), "{id}");
         match id {
-            "gemini-cli" => assert!(matches!(preset.auth, AuthFlow::OAuthPkce { .. })),
+            "gemini-cli" | "openrouter" => {
+                assert!(matches!(preset.auth, AuthFlow::OAuthPkce { .. }))
+            }
             "local" => assert_eq!(preset.auth, AuthFlow::Local),
             _ => {
                 let header = match id {
@@ -94,7 +96,7 @@ fn oauth_lists_the_device_and_pkce_presets() {
     assert_eq!(
         ids,
         BTreeSet::from([
-            "chatgpt",
+            "openrouter",
             "codex",
             "claude",
             "hugging_face",
@@ -118,17 +120,12 @@ fn oauth_lists_the_device_and_pkce_presets() {
                 scope,
             } => {
                 let (expected_device, expected_token) = match id {
-                    "chatgpt" => {
-                        assert!(!preset.verified);
-                        assert!(authorize.starts_with("https://api.openai.com/"));
-                        (
-                            "https://api.openai.com/oauth/device/code",
-                            "https://api.openai.com/api/accounts/oauth/token",
-                        )
-                    }
                     "codex" => {
-                        assert!(!preset.verified);
-                        assert!(preset.name.contains("private/legacy"));
+                        assert!(preset.verified);
+                        assert!(
+                            scope.is_empty(),
+                            "Codex device init sends only the client ID"
+                        );
                         assert_eq!(
                             authorize,
                             "https://auth.openai.com/api/accounts/deviceauth/token"
@@ -160,8 +157,8 @@ fn oauth_lists_the_device_and_pkce_presets() {
                         "https://github.com/login/oauth/access_token",
                     ),
                     "qwen_code" => (
-                        "https://chat.qwen.ai/api/v1/oauth2/device/code",
-                        "https://chat.qwen.ai/api/v1/oauth2/token",
+                        "https://auth.qwen.ai/api/oauth/device/code",
+                        "https://auth.qwen.ai/api/oauth/token",
                     ),
                     "kimi_code" => (
                         "https://auth.kimi.com/api/oauth/device_authorization",
@@ -181,9 +178,14 @@ fn oauth_lists_the_device_and_pkce_presets() {
                 scope,
             } => match id {
                 "claude" => {
-                    assert!(!preset.verified);
-                    assert_eq!(authorize, "https://claude.ai/oauth/authorize");
+                    assert!(preset.verified);
+                    assert_eq!(authorize, "https://claude.com/cai/oauth/authorize");
                     assert_eq!(token, "https://platform.claude.com/v1/oauth/token");
+                }
+                "openrouter" => {
+                    assert_eq!(authorize, "https://openrouter.ai/auth");
+                    assert_eq!(token, "https://openrouter.ai/api/v1/auth/keys");
+                    assert!(scope.is_empty());
                 }
                 "google_vertex" | "gemini_cli" | "gemini-cli" => {
                     assert_eq!(authorize, "https://accounts.google.com/o/oauth2/v2/auth");

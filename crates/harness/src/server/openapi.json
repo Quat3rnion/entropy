@@ -278,6 +278,17 @@
         ],
         "type": "object"
       },
+      "ClaudeSignInSwitch": {
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "type": "object"
+      },
       "Credentials": {
         "properties": {
           "name": {
@@ -825,6 +836,191 @@
           "id",
           "name",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "ProviderAppRegistration": {
+        "properties": {
+          "client_id": {
+            "type": "string"
+          },
+          "client_secret": {
+            "type": "string",
+            "writeOnly": true
+          },
+          "redirect_uri": {
+            "format": "uri",
+            "type": "string"
+          },
+          "tenant": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "ProviderAppSaved": {
+        "properties": {
+          "configured": {
+            "const": true
+          }
+        },
+        "required": [
+          "configured"
+        ],
+        "type": "object"
+      },
+      "ProviderSignIn": {
+        "properties": {
+          "authorize_url": {
+            "format": "uri",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "interval": {
+            "description": "Seconds between the controller's vendor poll requests.",
+            "type": "integer"
+          },
+          "message": {
+            "type": "string"
+          },
+          "method": {
+            "enum": [
+              "device",
+              "pkce"
+            ],
+            "type": "string"
+          },
+          "paste_code": {
+            "type": "boolean"
+          },
+          "provider_id": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "complete",
+              "expired",
+              "denied",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "user_code": {
+            "type": "string"
+          },
+          "verification_url": {
+            "format": "uri",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "status"
+        ],
+        "type": "object"
+      },
+      "ProviderSignInCallback": {
+        "properties": {
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "type": "object"
+      },
+      "ProviderSignInPaste": {
+        "properties": {
+          "redirect": {
+            "description": "Complete redirect URL or the one-time code from the vendor's paste page.",
+            "type": "string",
+            "writeOnly": true
+          }
+        },
+        "required": [
+          "redirect"
+        ],
+        "type": "object"
+      },
+      "ProviderSignInSettings": {
+        "properties": {
+          "allow_claude": {
+            "type": "boolean"
+          },
+          "apps": {
+            "additionalProperties": {
+              "type": "boolean"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "apps",
+          "allow_claude"
+        ],
+        "type": "object"
+      },
+      "ProviderSignInStart": {
+        "properties": {
+          "callback_uri": {
+            "description": "OpenRouter controller callback URL (HTTPS or loopback HTTP).",
+            "format": "uri",
+            "type": "string"
+          },
+          "model": {
+            "description": "Required for new providers.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "preset": {
+            "type": "string"
+          },
+          "project": {
+            "description": "Google Cloud project ID for Vertex AI.",
+            "type": "string"
+          },
+          "provider_id": {
+            "description": "An existing sign-in to reconnect.",
+            "type": "string"
+          },
+          "resource": {
+            "description": "Azure OpenAI resource name for Entra.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "preset"
+        ],
+        "type": "object"
+      },
+      "ProviderSignOut": {
+        "properties": {
+          "signed_out": {
+            "const": true
+          },
+          "vendor_revocation": {
+            "enum": [
+              "revoked",
+              "not_supported",
+              "not_signed_in",
+              "failed"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "signed_out",
+          "vendor_revocation"
         ],
         "type": "object"
       },
@@ -12568,22 +12764,36 @@
         ]
       }
     },
-    "/api/providers/antigravity/exchange": {
-      "post": {
-        "parameters": [],
+    "/api/providers/oauth/apps/{preset}": {
+      "put": {
+        "description": "Requires an authenticated operator. Credentials are never part of the response.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "preset",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
-              "schema": {}
+              "schema": {
+                "$ref": "#/components/schemas/ProviderAppRegistration"
+              }
             }
           },
-          "required": false
+          "required": true
         },
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderAppSaved"
+                }
               }
             },
             "description": "Successful controller response."
@@ -12599,20 +12809,40 @@
             "description": "Controller rejected the request."
           }
         },
-        "summary": "POST providers/antigravity/exchange",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "PUT providers/oauth/apps/{preset}",
         "tags": [
           "providers"
         ]
       }
     },
-    "/api/providers/antigravity/start": {
+    "/api/providers/oauth/attempts/{id}": {
       "get": {
-        "parameters": [],
+        "description": "Requires an authenticated operator. Credentials are never part of the response.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderSignIn"
+                }
               }
             },
             "description": "Successful controller response."
@@ -12628,7 +12858,260 @@
             "description": "Controller rejected the request."
           }
         },
-        "summary": "GET providers/antigravity/start",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "GET providers/oauth/attempts/{id}",
+        "tags": [
+          "providers"
+        ]
+      }
+    },
+    "/api/providers/oauth/attempts/{id}/paste": {
+      "post": {
+        "description": "Requires an authenticated operator. Credentials are never part of the response.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProviderSignInPaste"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderSignIn"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "POST providers/oauth/attempts/{id}/paste",
+        "tags": [
+          "providers"
+        ]
+      }
+    },
+    "/api/providers/oauth/callback": {
+      "get": {
+        "description": "Consumes an unexpired, single-use state from an authenticated operator's sign-in attempt. A cross-site redirect does not need a session cookie.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "state",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "code",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "error",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderSignInCallback"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "security": [],
+        "summary": "GET providers/oauth/callback",
+        "tags": [
+          "providers"
+        ]
+      }
+    },
+    "/api/providers/oauth/settings": {
+      "get": {
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderSignInSettings"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "GET providers/oauth/settings",
+        "tags": [
+          "providers"
+        ]
+      }
+    },
+    "/api/providers/oauth/settings/claude": {
+      "put": {
+        "description": "Requires an authenticated operator. Credentials are never part of the response.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClaudeSignInSwitch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaudeSignInSwitch"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "PUT providers/oauth/settings/claude",
+        "tags": [
+          "providers"
+        ]
+      }
+    },
+    "/api/providers/oauth/start": {
+      "post": {
+        "description": "Requires an authenticated operator. Credentials are never part of the response.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProviderSignInStart"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderSignIn"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "POST providers/oauth/start",
         "tags": [
           "providers"
         ]
@@ -12774,52 +13257,6 @@
         ]
       }
     },
-    "/api/providers/{id}/antigravity/refresh": {
-      "post": {
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {}
-            }
-          },
-          "required": false
-        },
-        "responses": {
-          "2XX": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful controller response."
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Controller rejected the request."
-          }
-        },
-        "summary": "POST providers/{id}/antigravity/refresh",
-        "tags": [
-          "providers"
-        ]
-      }
-    },
     "/api/providers/{id}/auth": {
       "get": {
         "parameters": [
@@ -12937,6 +13374,55 @@
           }
         },
         "summary": "POST providers/{id}/models/refresh",
+        "tags": [
+          "providers"
+        ]
+      }
+    },
+    "/api/providers/{id}/oauth": {
+      "delete": {
+        "description": "Requires an authenticated operator. Credentials are never part of the response.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderSignOut"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "DELETE providers/{id}/oauth",
         "tags": [
           "providers"
         ]

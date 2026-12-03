@@ -314,6 +314,7 @@ fn document(routes: &Routes) -> Value {
             ("get", "/api/sessions" | "/api/tools") => &["project"][..],
             ("get", "/api/interactions") => &["project", "card", "session", "state"][..],
             ("get", "/api/board") => &["project"][..],
+            ("get", "/api/providers/oauth/callback") => &["state", "code", "error"][..],
             _ => &[][..],
         } {
             params.push(json!({"name":name,"in":"query","schema":{"type":"string"}}));
@@ -355,6 +356,22 @@ fn document(routes: &Routes) -> Value {
             ("post", "/api/auth/login" | "/api/auth/setup") => {
                 ("200", "AuthSession", "Credentials")
             }
+            ("post", "/api/providers/oauth/start") => {
+                ("200", "ProviderSignIn", "ProviderSignInStart")
+            }
+            ("get", "/api/providers/oauth/callback") => ("200", "ProviderSignInCallback", ""),
+            ("get", "/api/providers/oauth/attempts/{id}") => ("200", "ProviderSignIn", ""),
+            ("post", "/api/providers/oauth/attempts/{id}/paste") => {
+                ("200", "ProviderSignIn", "ProviderSignInPaste")
+            }
+            ("get", "/api/providers/oauth/settings") => ("200", "ProviderSignInSettings", ""),
+            ("put", "/api/providers/oauth/settings/claude") => {
+                ("200", "ClaudeSignInSwitch", "ClaudeSignInSwitch")
+            }
+            ("put", "/api/providers/oauth/apps/{preset}") => {
+                ("200", "ProviderAppSaved", "ProviderAppRegistration")
+            }
+            ("delete", "/api/providers/{id}/oauth") => ("200", "ProviderSignOut", ""),
             _ => (
                 "2XX",
                 "",
@@ -380,6 +397,7 @@ fn document(routes: &Routes) -> Value {
                 | "/api/auth/setup"
                 | "/api/auth/session"
                 | "/api/auth/state"
+                | "/api/providers/oauth/callback"
         );
         let mut operation = json!({
             "summary":format!("{} {}", verb.to_uppercase(), path.trim_start_matches("/api/")),
@@ -395,6 +413,18 @@ fn document(routes: &Routes) -> Value {
         });
         if public {
             operation["security"] = json!([]);
+        }
+        if matches!(
+            output,
+            "ProviderSignIn" | "ClaudeSignInSwitch" | "ProviderAppSaved" | "ProviderSignOut"
+        ) {
+            operation["security"] = json!([{"bearerAuth":[]},{"sessionCookie":[]}]);
+            operation["description"] = json!(
+                "Requires an authenticated operator. Credentials are never part of the response."
+            );
+        }
+        if path == "/api/providers/oauth/callback" {
+            operation["description"] = json!("Consumes an unexpired, single-use state from an authenticated operator's sign-in attempt. A cross-site redirect does not need a session cookie.");
         }
         if path.ends_with("/run-stream") {
             operation["responses"]["204"] = json!({"description":"No active run."});

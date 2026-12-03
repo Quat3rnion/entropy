@@ -677,6 +677,12 @@ impl AgentLoop {
             let auth = store
                 .auth_status(id)
                 .map_err(|err| AgentError::Tool(err.to_string()))?;
+            if matches!(auth, AuthStatus::SignInExpired | AuthStatus::SignedOut) {
+                return Err(AgentError::Tool(format!(
+                    "Provider {}: sign in again.",
+                    provider.name
+                )));
+            }
             if provider.kind == ProviderKind::Hosted
                 && matches!(
                     auth,

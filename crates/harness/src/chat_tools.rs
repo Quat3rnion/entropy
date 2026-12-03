@@ -20,6 +20,7 @@ use crate::chat_model::{
 use crate::concurrency::{ConcurrencyGate, OwnedPermit};
 use crate::model_routing::ModelTarget;
 use crate::provider_config::{ProviderConfig, ProviderKind, ProviderProtocol, ProviderStore};
+use crate::provider_oauth::{inference as oauth, Vendor};
 use crate::usage::UsageSample;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -185,6 +186,7 @@ impl<'a> RequestIo<'a> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(900))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(transport_error)?;
         Ok(Self {
@@ -336,13 +338,48 @@ fn converse_with(
         .filter(|value| !value.trim().is_empty())
         .ok_or(ChatModelError::MissingEndpoint)?;
     let tools = normalized(tools);
-    match provider.protocol {
-        ProviderProtocol::OpenAI => openai(io, provider, endpoint, secret, messages, &tools, sink),
-        ProviderProtocol::Anthropic => {
-            anthropic(io, provider, endpoint, secret, messages, &tools, sink)
+    let run = |sink: &mut dyn FnMut(ChatEvent)| {
+        if oauth::vendor(provider) == Some(Vendor::Codex) {
+            return codex(io, provider, endpoint, secret, messages, &tools, sink);
         }
-        ProviderProtocol::Gemini => gemini(io, provider, endpoint, secret, messages, &tools, sink),
+        match provider.protocol {
+            ProviderProtocol::OpenAI => {
+                openai(io, provider, endpoint, secret, messages, &tools, sink)
+            }
+            ProviderProtocol::Anthropic => {
+                anthropic(io, provider, endpoint, secret, messages, &tools, sink)
+            }
+            ProviderProtocol::Gemini => {
+                gemini(io, provider, endpoint, secret, messages, &tools, sink)
+            }
+        }
+    };
+    let Some(secret) = secret.filter(|s| !s.is_empty() && provider.auth.oauth_preset().is_some())
+    else {
+        return run(sink);
+    };
+    // Hold OAuth response deltas until we can redact across chunk boundaries.
+    // Do not let a credential echoed by a vendor into a tool argument reach
+    // the agent or its transcript either.
+    let mut turn = run(&mut |_| {}).map_err(|err| match err {
+        ChatModelError::Decode(_) => ChatModelError::Decode("Invalid provider response.".into()),
+        other => other,
+    })?;
+    let scrub = |text: &mut String| *text = text.replace(secret, "[redacted]");
+    scrub(&mut turn.text);
+    scrub(&mut turn.thinking);
+    for call in &mut turn.tool_calls {
+        scrub(&mut call.id);
+        scrub(&mut call.name);
+        oauth::scrub_values(&mut call.arguments, secret);
     }
+    if !turn.thinking.is_empty() {
+        sink(ChatEvent::Thinking(turn.thinking.clone()));
+    }
+    if !turn.text.is_empty() {
+        sink(ChatEvent::Delta(turn.text.clone()));
+    }
+    Ok(turn)
 }
 
 // ---------------------------------------------------------------- OpenAI --
@@ -419,7 +456,7 @@ fn openai(
     let started = Instant::now();
     let mut request = io.client.post(join_url(endpoint, "chat/completions"));
     if let Some(secret) = secret {
-        request = request.bearer_auth(secret);
+        request = oauth::authenticate_async(request, provider, secret);
     }
     let response = io.run(|| request.json(&body).send())?;
     if !response.status().is_success() {
@@ -565,6 +602,124 @@ fn openai(
     })
 }
 
+fn codex(
+    io: &RequestIo<'_>,
+    provider: &ProviderConfig,
+    endpoint: &str,
+    secret: Option<&str>,
+    messages: &[ModelMessage],
+    tools: &[Value],
+    sink: &mut dyn FnMut(ChatEvent),
+) -> Result<Turn, ChatModelError> {
+    let mut input = Vec::new();
+    for message in messages {
+        match message {
+            ModelMessage::System(_) => {}
+            ModelMessage::User(text) => {
+                input.push(json!({"role":"user","content":[{"type":"input_text","text":text}]}))
+            }
+            ModelMessage::UserImages { text, images } => {
+                let mut parts = vec![json!({"type":"input_text","text":text})];
+                parts.extend(images.iter().map(|image| json!({
+                    "type":"input_image","image_url":format!("data:{};base64,{}", image.mime, image.data_base64)
+                })));
+                input.push(json!({"role":"user","content":parts}));
+            }
+            ModelMessage::Assistant { text, tool_calls } => {
+                if !text.is_empty() {
+                    input.push(
+                        json!({"role":"assistant","content":[{"type":"output_text","text":text}]}),
+                    );
+                }
+                input.extend(tool_calls.iter().map(|call| json!({
+                    "type":"function_call","call_id":call.id,"name":call.name,"arguments":call.arguments.to_string()
+                })));
+            }
+            ModelMessage::ToolResult { id, output } => input.push(json!({
+                "type":"function_call_output","call_id":id,"output":output,
+            })),
+        }
+    }
+    let tools: Vec<Value> = tools.iter().map(|tool| json!({
+        "type":"function","name":tool["name"],"description":tool["description"],"parameters":tool["input_schema"],
+    })).collect();
+    let body = json!({
+        "model":provider.model,"instructions":system_text(messages),"input":input,
+        "tools":tools,"tool_choice":"auto","parallel_tool_calls":true,"store":false,"stream":true,
+    });
+    let start = Instant::now();
+    let mut request = io.client.post(join_url(endpoint, "responses"));
+    if let Some(secret) = secret {
+        request = oauth::authenticate_async(request, provider, secret);
+    }
+    let response = io.run(|| request.json(&body).send())?;
+    if !response.status().is_success() {
+        return Err(request_status_error(io, response, secret, messages));
+    }
+    let first = FirstToken::new(start, &response);
+    let mut observe = |event| {
+        first.observe(&event);
+        sink(event);
+    };
+    let mut acc = Accumulator::new(&mut observe);
+    let mut calls = Vec::new();
+    let mut sample = UsageSample::default();
+    let mut complete = false;
+    let mut failed = false;
+    let end = io.sse(response, |_, data| {
+        let Ok(event) = serde_json::from_str::<Value>(data) else {
+            return;
+        };
+        match event["type"].as_str() {
+            Some("response.output_text.delta") => {
+                acc.content(event["delta"].as_str().unwrap_or_default())
+            }
+            Some("response.reasoning_summary_text.delta") => {
+                acc.reasoning(event["delta"].as_str().unwrap_or_default())
+            }
+            Some("response.output_item.done") => {
+                let item = &event["item"];
+                if item["type"] == "function_call" {
+                    first.mark();
+                    calls.push(ToolCall {
+                        id: item["call_id"].as_str().unwrap_or_default().into(),
+                        name: item["name"].as_str().unwrap_or_default().into(),
+                        arguments: parse_arguments(item["arguments"].as_str().unwrap_or_default()),
+                    });
+                }
+            }
+            Some("response.completed") => {
+                let usage = &event["response"]["usage"];
+                sample.input_tokens = usage["input_tokens"].as_u64().unwrap_or(0);
+                sample.output_tokens = usage["output_tokens"].as_u64().unwrap_or(0);
+                sample.cache_read_tokens = usage["input_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .unwrap_or(0);
+                complete = true;
+            }
+            Some("response.failed" | "response.incomplete" | "error") => failed = true,
+            _ => {}
+        }
+    });
+    io.capture_partial(&sample);
+    if failed {
+        return Err(ChatModelError::Http(
+            "Codex returned an error in the stream.".into(),
+        ));
+    }
+    check_stream(end, complete, first.elapsed.get().is_some())?;
+    sample.latency_ms = start.elapsed().as_millis().max(1) as u64;
+    let completion = acc.finish(sample);
+    Ok(Turn {
+        text: completion.text,
+        thinking: completion.thinking,
+        tool_calls: calls,
+        sample: completion.sample,
+        ttft_ms: first.elapsed.get(),
+        ..Default::default()
+    })
+}
+
 // ------------------------------------------------------------- Anthropic --
 
 fn anthropic_messages(messages: &[ModelMessage]) -> Vec<Value> {
@@ -642,7 +797,7 @@ fn anthropic(
         .post(join_url(endpoint, "v1/messages"))
         .header("anthropic-version", "2023-06-01");
     if let Some(secret) = secret {
-        request = request.header("x-api-key", secret);
+        request = oauth::authenticate_async(request, provider, secret);
     }
     let response = io.run(|| request.json(&body).send())?;
     if !response.status().is_success() {
@@ -873,19 +1028,19 @@ fn gemini(
             .collect::<Vec<_>>()}]);
     }
     let started = Instant::now();
-    let response = io.run(|| {
-        io.client
-            .post(format!("{endpoint}/v1beta/models/{model}:generateContent"))
-            .header("x-goog-api-key", secret.unwrap_or(""))
-            .json(&body)
-            .send()
-    })?;
+    let (url, body) = oauth::gemini_request(provider, endpoint, model, body);
+    let mut request = io.client.post(url);
+    if let Some(secret) = secret {
+        request = oauth::authenticate_async(request, provider, secret);
+    }
+    let response = io.run(|| request.json(&body).send())?;
     if !response.status().is_success() {
         return Err(request_status_error(io, response, secret, messages));
     }
     let raw = io.run(|| response.text())?;
     let parsed: Value =
         serde_json::from_str(&raw).map_err(|err| ChatModelError::Decode(err.to_string()))?;
+    let parsed = oauth::gemini_response(provider, &parsed);
     let mut acc = Accumulator::new(sink);
     let mut tool_calls = Vec::new();
     for part in parsed["candidates"][0]["content"]["parts"]
@@ -1285,6 +1440,16 @@ impl ModelAdapter for ProviderAdapter {
             .map_err(|err| AgentError::Tool(err.to_string()))?;
         let turn = loop {
             self.check_cancelled()?;
+            if active.provider.auth.oauth_preset().is_some() {
+                if let Some(failover) = &self.fallback {
+                    active.secret = Some(
+                        failover
+                            .providers
+                            .oauth_access(&active.provider)
+                            .map_err(|err| AgentError::Tool(err.to_string()))?,
+                    );
+                }
+            }
             let request_id = spending.map(|s| s.begin(&active.provider)).transpose()?;
             let record = |sample: &UsageSample, metrics: crate::agent::InferenceMeasurements| {
                 if let Some((spending, id)) = spending.zip(request_id.as_deref()) {
@@ -1417,9 +1582,12 @@ impl ModelAdapter for ProviderAdapter {
                                 {
                                     continue;
                                 }
-                                let Ok(secret) = failover.providers.resolve_secret(&provider.id)
-                                else {
-                                    continue;
+                                let secret = match failover.providers.resolve_secret(&provider.id) {
+                                    Ok(secret) => secret,
+                                    Err(err) if provider.auth.oauth_preset().is_some() => {
+                                        return Err(AgentError::Tool(err.to_string()))
+                                    }
+                                    Err(_) => continue,
                                 };
                                 if provider.auth != crate::provider_config::AuthSource::None
                                     && !secret
