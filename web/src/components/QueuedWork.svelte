@@ -10,6 +10,8 @@
   import RoleNeed from './RoleNeed.svelte';
   const roleNeed = $derived(need('POST', '/queue'));
   import {api, post, del, enc} from '../lib/api.js';
+  import ErrorDetails from './ErrorDetails.svelte';
+  import {plainError} from '../lib/management.js';
   import {relTime, clock} from '../lib/format.js';
   import {queueRows, drainText, cardProjects, queueItem, cardTitles, cancelText} from '../lib/queue.js';
   let {providers = null} = $props();
@@ -56,8 +58,8 @@
     <span class="cluster"><button class="btn small" disabled={loading} onclick={load} data-queue-refresh>{loading ? 'Refreshing...' : 'Refresh'}</button>
       <button class="btn small primary" disabled={ui.busy || !rows.length || !!err || !!roleNeed} onclick={drain} data-queue-drain>Drain queues</button><RoleNeed need={roleNeed} what="Drain queues" /></span></header>
   <div class="body">
-    {#if err && absent}<p class="note warn" role="status" data-queue-absent>This controller has no provider queue (GET /api/queue returned 404).</p>
-    {:else if err}<div class="note bad" role="alert" data-queue-error><p>The queue could not be read: {err}</p><button type="button" class="btn small" disabled={loading} onclick={load}>Retry</button></div>
+    {#if err && absent}<div class="note warn" role="status" data-queue-absent><p>This controller has no provider queue.</p><ErrorDetails detail={plainError(err).detail} /></div>
+    {:else if err}{@const pe = plainError(err)}<div class="note bad" role="alert" data-queue-error><p>Could not read the queue. {pe.text}</p><div class="cluster"><button type="button" class="btn small" disabled={loading} onclick={load}>Retry</button><ErrorDetails detail={pe.detail} /></div></div>
     {:else if depths === null}<p class="hint" aria-live="polite">Reading the queue...</p>
     {:else if !rows.length}<div class="empty left" data-queue-empty><h3>No queued work</h3><p>No scheduled prompt is waiting for a provider slot.</p></div>
     {:else}

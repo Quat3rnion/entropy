@@ -1,0 +1,230 @@
+// M7.40: searchable rule pickers (RulePicker.svelte) for tool permissions, MCP resource fields, profile tool rules and agent tool
+// allowlists, and plain operator copy on the Providers page. Every controller answer is MOCKED with page.route (GET /api/tools,
+// GET /api/mcp, permissions, agents, profiles, providers), so the read-only pass writes nothing.
+// M740_BEFORE=1 runs only the Providers screenshot test and skips its assertions, to record the page before the copy change.
+const {suite, assert} = require('../lib.cjs');
+const {json} = require('./_shared.cjs');
+const H = require('./orchestrator.cjs').helpers;
+const BEFORE = process.env.M740_BEFORE === '1';
+
+const TOOLS = [
+  {name: 'read', description: 'Read a file with line numbers. Bounded.'}, {name: 'render', description: 'Show a page to the operator.'},
+  {name: 'repo_map', description: 'Summarize the checkout.'}, {name: 'grep', description: 'Search file contents.'},
+  {name: 'managed_shell', description: 'Run a command in the sandbox.'}, {name: 'mcp', description: 'Call a read-only MCP tool.'},
+  {name: 'tests', description: 'Run the test command.'}, {name: 'web_fetch', description: 'Fetch a web page.'}
+];
+const MCP = [
+  {id: 'e1', kind: 'mcp', name: 'docs-a', source: 'path:/x', scope: 'user', status: 'enabled', trusted: true, note: '', installed_at: 't', config: {tools: [{name: 'lookup_item'}, {name: 'status'}], access: {lookup_item: 'read_only'}}},
+  {id: 'e2', kind: 'mcp', name: 'docs-b', source: 'path:/y', scope: 'user', status: 'enabled', trusted: true, note: '', installed_at: 't', config: {tools: [{name: 'search_docs'}]}},
+  {id: 'e3', kind: 'mcp', name: 'github', source: 'path:/z', scope: 'user', status: 'installed', trusted: false, note: '', installed_at: null, config: {}}
+];
+function catalog(t, {tools = TOOLS, toolsStatus = 200, mcp = MCP, mcpStatus = 200} = {}) {
+  const st = {toolGets: 0, mcpGets: 0, toolsStatus};
+  t.page.route(/\/api\/tools$/, r => { st.toolGets++; return st.toolsStatus === 200 ? json(r, tools) : json(r, {error: st.toolsStatus === 404 ? 'not found' : 'tool registry is locked'}, st.toolsStatus); });
+  t.page.route(/\/api\/mcp$/, r => { st.mcpGets++; return mcpStatus === 200 ? json(r, mcp) : json(r, {error: 'not found'}, mcpStatus); });
+  return st;
+}
+const panel = H.panel;
+const list = t => t.page.locator('ul.rp-list[role=listbox]');
+const optionTexts = async t => (await list(t).locator('[role=option]').allInnerTexts()).map(x => x.split('\n')[0].trim());
+const rowPicker = (t, i) => panel(t).locator('.rule').nth(i).getByRole('combobox', {name: /Tool pattern/});
+const visible = t => t.page.locator('#cc-panel').innerText();
+
+module.exports = suite('m740', [
+  {name: 'm740 permissions: the tool pattern picker lists the controller tools by source, filters as you type, offers "Use pattern" with live matches, and saved rules round-trip unchanged', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, skip: BEFORE, fn: async t => {
+    if (BEFORE) return;
+    const rules = [{tool: 'read', path: 'src/**', permission: 'allow'}, {tool: 'mcp__github__*', permission: 'deny'}];
+    const cat = catalog(t); const st = H.fakePerm(t, {sets: {reviewer: {default: 'deny', order: 'last_match', rules}}});
+    await H.cc(t, 'Tool permissions'); await H.pick(t, 'Agent', /reviewer/); await panel(t).locator('.rule').nth(1).waitFor();
+    assert.deepEqual(await panel(t).getByRole('combobox', {name: /Tool pattern/}).evaluateAll(es => es.map(e => e.value)), ['read', 'mcp__github__*']);
+    const m0 = panel(t).locator('#rm-0'), m1 = panel(t).locator('#rm-1');
+    await t.page.waitForFunction(() => /known tool/.test(document.querySelector('#rm-0')?.textContent ?? ''));
+    assert.equal((await m0.innerText()).trim(), 'A known tool.'); assert.equal((await m1.innerText()).trim(), 'Matches nothing yet among the 8 known tools.');
+    assert.equal(await rowPicker(t, 1).getAttribute('aria-describedby'), await m1.getAttribute('id'), 'the matches line is not the description of the field');
+    assert.equal(cat.toolGets, 1, 'each picker read the catalogue again');
+    // Add a rule and type a pattern: the list shows "Use pattern" first and only the tools it matches, grouped by source.
+    await panel(t).getByRole('button', {name: 'Add rule'}).click(); const p2 = rowPicker(t, 2); await p2.scrollIntoViewIfNeeded(); await p2.click(); await list(t).waitFor();
+    assert.ok((await list(t).locator('.rp-group').allInnerTexts()).some(g => /Built-in tools/i.test(g)), 'no source group');
+    assert.equal(await p2.getAttribute('aria-expanded'), 'true');
+    await p2.pressSequentially('re*'); await t.page.waitForTimeout(100);
+    const opts = await optionTexts(t); assert.deepEqual(opts, ['Use pattern "re*"', 'read', 'render', 'repo_map']);
+    assert.match(await list(t).locator('[data-custom]').innerText(), /Matches 3 known tools: read, render, repo_map\./);
+    assert.equal(await p2.getAttribute('aria-activedescendant'), await list(t).locator('[role=option]').first().getAttribute('id'));
+    await t.shot(`m740-perm-pattern-${t.vpName}.png`);
+    await t.page.keyboard.press('Enter'); await list(t).waitFor({state: 'detached'}); assert.equal(await p2.inputValue(), 're*');
+    assert.match(await panel(t).locator('#rm-2').innerText(), /Matches 3 known tools/);
+    // Plain text filters by name first and by description; a known tool is chosen with the keyboard.
+    await p2.fill(''); await p2.pressSequentially('file'); await list(t).waitFor(); assert.deepEqual((await optionTexts(t)).slice(0, 3), ['Use pattern "file"', 'grep', 'read']);
+    await t.page.keyboard.press('ArrowDown'); await t.page.keyboard.press('ArrowDown'); await t.page.keyboard.press('Enter'); assert.equal(await p2.inputValue(), 'read');
+    await p2.fill('tests'); await t.page.keyboard.press('Escape'); await list(t).waitFor({state: 'detached'}); assert.equal(await p2.inputValue(), 'tests', 'Escape lost the text');
+    await panel(t).locator('.rule').nth(2).getByLabel('Permission').selectOption('allow');
+    await panel(t).getByRole('button', {name: 'Save policy'}).click(); await t.page.locator('.note.ok', {hasText: 'Permissions saved for reviewer.'}).waitFor();
+    assert.deepEqual(st.calls.at(-1).body, {default: 'deny', order: 'last_match', rules: [...rules, {tool: 'tests', permission: 'allow'}]});
+    await H.noOverflow(t);
+  }},
+  {name: 'm740 permissions: MCP server and MCP tool name fields list servers and tools from GET /api/mcp; tool names follow the server pattern; the probe takes a known tool', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    if (BEFORE) return;
+    catalog(t); H.fakePerm(t, {sets: {reviewer: {default: 'deny', order: 'last_match', rules: [{tool: 'mcp', server: 'docs-?', permission: 'allow'}]}}});
+    await H.cc(t, 'Tool permissions'); await H.pick(t, 'Agent', /reviewer/); const row = panel(t).locator('.rule').first(); await row.waitFor();
+    assert.equal(await row.locator('details.rule-resource').getAttribute('open'), '', 'resource matchers are closed although set');
+    const server = row.getByRole('combobox', {name: 'MCP server'}); assert.equal(await server.inputValue(), 'docs-?');
+    assert.match(await row.locator('[data-rule-picker=mcp-servers] [data-matches]').innerText(), /Matches 2 known MCP servers: docs-a, docs-b\./);
+    const name = row.getByRole('combobox', {name: 'MCP tool name'}); await name.scrollIntoViewIfNeeded(); await name.click(); await list(t).waitFor();
+    assert.deepEqual(await optionTexts(t), ['lookup_item', 'status', 'search_docs']);
+    const groups = await list(t).locator('.rp-group').evaluateAll(es => es.map(e => e.textContent.trim())); assert.deepEqual(groups, ['MCP server docs-a', 'MCP server docs-b']);
+    await t.page.keyboard.press('Escape'); await server.fill('docs-b'); await name.click(); await list(t).waitFor(); assert.deepEqual(await optionTexts(t), ['search_docs']); await t.page.keyboard.press('Enter'); assert.equal(await name.inputValue(), 'search_docs');
+    const probe = panel(t).getByRole('combobox', {name: 'Tool name', exact: true}); await probe.scrollIntoViewIfNeeded(); await probe.pressSequentially('mc'); await list(t).waitFor(); assert.equal((await optionTexts(t))[0], 'mcp'); await t.page.keyboard.press('Enter');
+    assert.equal(await probe.inputValue(), 'mcp'); assert.match(await panel(t).locator('[data-verdict]').innerText(), /^deny: no rule matches/);
+    await t.shot('m740-perm-mcp.png');
+  }},
+  {name: 'm740 permissions: no tool list (404) or a failed read still takes a typed pattern and says why matches are missing; Retry reads again', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    if (BEFORE) return;
+    const cat = catalog(t, {toolsStatus: 404}); H.fakePerm(t, {sets: {reviewer: {default: 'deny', order: 'last_match', rules: [{tool: 'read*', permission: 'allow'}]}}});
+    await H.cc(t, 'Tool permissions'); await H.pick(t, 'Agent', /reviewer/); const row = panel(t).locator('.rule').first(); await row.waitFor();
+    await t.page.waitForFunction(() => /does not list/.test(document.querySelector('#rm-0')?.textContent ?? ''));
+    assert.equal((await panel(t).locator('#rm-0').innerText()).trim(), 'This controller does not list its tools. You can still type a pattern.');
+    assert.ok(!(await rowPicker(t, 0).isDisabled())); await rowPicker(t, 0).fill('grep*'); assert.equal(await rowPicker(t, 0).inputValue(), 'grep*');
+    // The catalogue is read once per page load; a new load reads it again. A failed read is an error with Retry.
+    cat.toolsStatus = 500; await t.page.reload(); await H.cc(t, 'Tool permissions'); await H.pick(t, 'Agent', /reviewer/); const row2 = panel(t).locator('.rule').first(); await row2.waitFor();
+    await t.page.waitForFunction(() => /Could not load/.test(document.querySelector('#rm-0')?.textContent ?? ''));
+    assert.match(await panel(t).locator('#rm-0').innerText(), /Could not load the tools list: .*tool registry is locked.*You can still type a pattern/);
+    cat.toolsStatus = 200; const before = cat.toolGets; await panel(t).locator('#rm-0').getByRole('button', {name: 'Retry'}).click();
+    await t.page.waitForFunction(() => /known tool/.test(document.querySelector('#rm-0')?.textContent ?? ''));
+    assert.equal(cat.toolGets, before + 1); assert.match(await panel(t).locator('#rm-0').innerText(), /Matches 0|Matches 1 known tool: read|Matches nothing yet/);
+    await H.noOverflow(t);
+  }},
+  {name: 'm740 agents: the tool allowlist uses the same picker; Enter adds the first match as a chip, a name the controller does not list is flagged, Backspace removes, typed names without Enter are saved too, Save sends the exact list', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    if (BEFORE) return;
+    catalog(t); const st = H.fakeAgents(t); st.orch = {...st.orch, tool_allow: ['read', 'goal_update']}; await t.page.route('**/api/providers', r => json(r, []));
+    await H.cc(t, 'Agents'); const form = t.page.getByRole('form', {name: 'Orchestrator'}); await form.waitFor();
+    const chips = form.getByRole('list', {name: 'Selected Tool allowlist'}); await chips.waitFor();
+    assert.deepEqual(await chips.locator('li > .truncate').allInnerTexts(), ['read', 'goal_update']); assert.deepEqual(await chips.locator('li[data-unknown] > .truncate').allInnerTexts(), ['goal_update']); assert.equal(await chips.locator('li[data-unknown] .rp-unknown').innerText(), 'not listed');
+    assert.match(await form.locator('[data-matches]').innerText(), /2 tools allowed\. Not a known tool: goal_update\. The controller compares exact names\./);
+    const box = form.getByRole('combobox', {name: 'Tool allowlist'}); await box.scrollIntoViewIfNeeded(); await box.click(); await box.pressSequentially('gre'); await list(t).waitFor();
+    assert.deepEqual(await optionTexts(t), ['grep', 'Use name "gre"'], 'a known match must come before the typed name in an allowlist');
+    await t.page.keyboard.press('Enter'); assert.equal(await box.inputValue(), ''); await box.pressSequentially('custom_tool'); await t.page.keyboard.press('Enter');
+    await box.pressSequentially('tests'); await t.page.keyboard.press('Enter');
+    await t.shot(`m740-allowlist-${t.vpName}.png`);
+    await t.page.keyboard.press('Escape'); await t.page.keyboard.press('Backspace'); assert.equal(await chips.locator('li').count(), 4);
+    // Text typed and left without Enter is said on the status line and Save sends it too; nothing moves when the field loses focus.
+    await box.pressSequentially('web_fetch, extra'); await t.page.keyboard.press('Escape'); assert.match(await form.locator('[data-matches]').innerText(), /"web_fetch, extra" is not a chip yet\. Save adds it/); await form.getByRole('button', {name: 'Save orchestrator'}).click(); await t.page.locator('.note.ok', {hasText: 'Orchestrator saved.'}).waitFor();
+    assert.deepEqual(st.calls.at(-1).body.tool_allow, ['read', 'goal_update', 'grep', 'custom_tool', 'web_fetch', 'extra']); assert.equal(await box.inputValue(), '', 'the saved names stay typed in the field'); assert.equal(await chips.locator('li').count(), 6);
+    await panel(t).getByRole('button', {name: 'Add global agent'}).click(); const f2 = t.page.getByRole('form', {name: 'Agent definition'}); await f2.getByRole('combobox', {name: 'Tool allowlist'}).waitFor();
+    assert.match(await f2.locator('[data-matches]').innerText(), /Empty list: the agent may use every tool that its tool permissions allow\./);
+    await H.noOverflow(t);
+  }},
+  {name: 'm740 profiles: tool rules are rows with the same picker; other matchers are kept; JSON and rows switch without loss; Save sends the rules unchanged plus the new one', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    if (BEFORE) return;
+    catalog(t); const project = t.data.projectId, path = `/api/projects/${project}/profiles`, calls = [];
+    const rules = [{tool: 'read', path: 'src/**', permission: 'allow'}, {pattern: 'grep*', permission: 'ask'}];
+    const base = {archived: false, description: '', avatar: '', agent: null, skill_ids: [], secret_refs: [], schedules: []};
+    const rows = [{...base, id: 'general', name: 'general', permissions: {default: 'deny', rules: [], order: 'last_match'}}, {...base, id: 'prof-build', name: 'Build', permissions: {default: 'deny', rules, order: 'last_match'}}];
+    await t.page.route(`**${path}`, r => json(r, {profiles: rows, schedules: []}));
+    await t.page.route(`**${path}/choices`, r => json(r, {agents: [], orchestrator: 'orchestrator', skills: [], secret_refs: []}));
+    await t.page.route(`**${path}/prof-build`, r => { const b = r.request().postDataJSON(); calls.push(b); Object.assign(rows[1], b); return json(r, rows[1]); });
+    await t.open({view: 'settings'}); await t.page.getByRole('navigation', {name: 'Control Center sections'}).getByRole('button', {name: 'Profiles', exact: true}).click();
+    await t.page.locator('[data-profile=prof-build]').getByRole('button', {name: 'Edit'}).click(); const ed = t.page.locator('[data-profile-rules]'); await ed.waitFor();
+    assert.deepEqual(await ed.locator('[role=combobox]').evaluateAll(es => es.map(e => e.value)), ['read', 'grep*']);
+    await t.page.waitForFunction(() => /known tool/.test(document.querySelector('[data-profile-rule="0"] [data-matches]')?.textContent ?? ''));
+    assert.match(await ed.locator('[data-profile-rule="0"] [data-matches]').innerText(), /A known tool\. Also matches on: path src\/\*\*\./);
+    assert.match(await ed.locator('[data-profile-rule="1"] [data-matches]').innerText(), /Matches 1 known tool: grep\./);
+    await t.page.getByRole('button', {name: 'Save profile'}).click(); await t.page.waitForFunction(() => !document.querySelector('[data-profile-rules]'));
+    assert.deepEqual(calls.at(-1).permissions.rules, rules, 'an untouched profile did not round-trip');
+    await t.page.locator('[data-profile=prof-build]').getByRole('button', {name: 'Edit'}).click(); await ed.waitFor();
+    await ed.getByRole('button', {name: 'Add rule'}).click(); const p = ed.locator('[data-profile-rule="2"]').getByRole('combobox', {name: /Tool pattern/}); await p.scrollIntoViewIfNeeded(); await p.click(); await p.pressSequentially('web*'); await list(t).waitFor();
+    assert.deepEqual(await optionTexts(t), ['Use pattern "web*"', 'web_fetch']); await t.page.keyboard.press('Enter');
+    await ed.locator('[data-profile-rule="2"]').getByLabel('Permission').selectOption('deny');
+    await ed.getByRole('button', {name: 'JSON'}).click(); const text = JSON.parse(await ed.getByLabel('Tool rules (JSON array)').inputValue()); assert.deepEqual(text, [...rules, {tool: 'web*', permission: 'deny'}]);
+    await ed.getByLabel('Tool rules (JSON array)').fill('[oops'); await ed.getByRole('button', {name: 'Rows'}).click(); assert.match(await ed.innerText(), /Enter valid JSON for the tool rules\. The rows were not changed\./);
+    await ed.getByLabel('Tool rules (JSON array)').fill(JSON.stringify(text)); await ed.getByRole('button', {name: 'Rows'}).click(); await ed.locator('[data-profile-rule="2"]').waitFor();
+    await t.shot(`m740-profile-rules-${t.vpName}.png`);
+    await t.page.getByRole('button', {name: 'Save profile'}).click(); await t.page.waitForFunction(() => !document.querySelector('[data-profile-rules]'));
+    assert.deepEqual(calls.at(-1).permissions.rules, [...rules, {tool: 'web*', permission: 'deny'}]);
+    await H.noOverflow(t);
+  }},
+  {name: 'm740 providers: visible notes are plain words for an operator (no HTTP codes, API paths or cipher names); warnings stay; status codes and errors are in Details', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const PVS = [
+      {id: 'prv-1111-aaaa', name: 'Hosted main', kind: 'hosted', model: 'big-1', endpoint: 'https://api.example/v1', auth: {type: 'inline', secret: H.BLOB}, enabled: true, models: ['big-1', 'big-2']},
+      {id: 'prv-2222-bbbb', name: 'Backup', kind: 'hosted', model: 'b-1', endpoint: 'https://backup.example/v1', auth: {type: 'env', var: 'BACKUP_KEY'}, enabled: true, models: []},
+      {id: 'prv-3333-cccc', name: 'Local llama', kind: 'local', model: 'llama', endpoint: null, auth: {type: 'none'}, enabled: true, models: []}
+    ];
+    t.page.route(/\/api\/providers$/, r => json(r, PVS));
+    t.page.route(/\/api\/providers\/[^/]+\/auth$/, r => { const id = r.request().url().split('/').slice(-2)[0]; return id === 'prv-3333-cccc' ? json(r, {error: 'credential store is busy'}, 503) : json(r, id === 'prv-2222-bbbb' ? {status: 'missing', source: 'env:BACKUP_KEY'} : {status: 'present'}); });
+    t.page.route(/\/api\/providers\/[^/]+\/test$/, r => { const id = r.request().url().split('/').slice(-2)[0]; return json(r, id === 'prv-1111-aaaa' ? {id, ok: true, status: 200, auth: {status: 'present'}, models: ['big-1', 'big-2'], error: null} : {id, ok: false, status: 401, auth: {status: 'present'}, models: [], error: 'the key was refused'}); });
+    t.page.route(/\/api\/providers\/[^/]+\/models\/refresh$/, r => json(r, {ok: false, status: 404, models: [], error: 'the endpoint does not list models'}));
+    t.page.route(/\/api\/concurrency$/, r => json(r, {error: 'not found'}, 404)); t.page.route(/\/api\/queue$/, r => json(r, {error: 'not found'}, 404));
+    t.page.route(/\/api\/providers\/presets(\/oauth)?$/, r => json(r, []));
+    await H.cc(t, 'Providers'); await t.page.locator('[data-provider]').nth(2).waitFor(); await t.page.waitForTimeout(400);
+    const card = id => t.page.locator(`[data-provider="${id}"]`);
+    await card('prv-1111-aaaa').getByRole('button', {name: /^Test provider/}).click(); await card('prv-1111-aaaa').locator('[data-test]').waitFor();
+    await card('prv-2222-bbbb').getByRole('button', {name: /^Test provider/}).click(); await card('prv-2222-bbbb').locator('[data-test]').waitFor();
+    await card('prv-2222-bbbb').getByRole('button', {name: /^Refresh the models/}).click(); await card('prv-2222-bbbb').locator('[data-refresh]').waitFor();
+    await H.addProvider(t, 'custom'); await t.page.waitForTimeout(250);
+    const full = async name => t.page.screenshot({path: require('path').join(process.env.SHOT_DIR ?? '/arboretum/entropy-pickers-shots', name), fullPage: true});
+    if (process.env.SHOT_DIR) await full(`m740-providers-${BEFORE ? 'before' : 'after'}-${t.vpName}.png`);
+    if (BEFORE) return;
+    const text = await visible(t);
+    for (const re of [/HTTP \d{3}/, /\(\d{3}\)/, /\/api\//, /\bGET \//, /AES|GCM|cipher/i, /returned 404/]) assert.doesNotMatch(text, re, `visible developer detail: ${re}`);
+    // Warnings that matter stay visible.
+    assert.match(text, /Secrets stay on the controller host/); assert.match(text, /A capability is a credential grant|A low cap makes chat answer "Model busy"/);
+    const ok = card('prv-1111-aaaa').locator('[data-test]'); assert.match(await ok.innerText(), /Live request: The endpoint answered and the request worked\./);
+    await ok.locator('[data-test-details] summary').click(); assert.equal((await ok.locator('[data-test-status]').innerText()).trim(), 'HTTP 200');
+    const bad = card('prv-2222-bbbb').locator('[data-test]'); assert.match(await bad.innerText(), /The endpoint answered, but the request failed\.[\s\S]*Reason: the key was refused/);
+    const rf = card('prv-2222-bbbb').locator('[data-refresh]'); assert.match(await rf.innerText(), /Model refresh failed\. 0 models found\. the endpoint does not list models/); assert.match(await rf.locator('details').textContent(), /HTTP 404/);
+    const ae = card('prv-3333-cccc').locator('[data-auth-error]'); assert.match(await ae.innerText(), /Could not check the credential\. credential store is busy/); assert.match(await ae.locator('details').textContent(), /\/providers\/prv-3333-cccc\/auth.*503/);
+    const absent = t.page.locator('[data-conc-absent]').first(); assert.equal(await absent.getAttribute('role'), 'status'); assert.match(await absent.innerText(), /This controller does not offer concurrency caps\./); assert.match(await absent.locator('details').textContent(), /\/concurrency.*404/);
+    assert.match(await t.page.locator('[data-queue-absent]').innerText(), /This controller has no provider queue\./);
+    assert.match(await t.page.locator('#pv-form').innerText(), /The controller stores the key encrypted\. This page cannot read it back\./);
+    await H.noOverflow(t);
+  }},
+  {name: 'm740 providers: a controller without provider management is a status note in plain words; a failed read is an alert with Retry and the details on demand', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    if (BEFORE) return;
+    let status = 404; t.page.route(/\/api\/providers$/, r => json(r, {error: status === 404 ? 'not found' : 'database is locked'}, status));
+    await H.cc(t, 'Providers'); const n = t.page.locator('[data-providers-absent]'); await n.waitFor(); assert.equal(await n.getAttribute('role'), 'status');
+    assert.match(await n.innerText(), /This controller cannot manage providers\./); assert.doesNotMatch(await n.innerText(), /404|\/api|\/providers/); assert.match(await n.locator('details').textContent(), /\/providers.*404/);
+    status = 500; await t.page.getByRole('button', {name: 'Refresh'}).first().click(); const e = t.page.locator('[data-providers-error]'); await e.waitFor(); assert.equal(await e.getAttribute('role'), 'alert');
+    assert.match(await e.innerText(), /Could not read the providers\. database is locked/); assert.equal(await e.getByRole('button', {name: 'Retry'}).count(), 1);
+    await e.locator('summary').click(); assert.match(await e.locator('details').innerText(), /\/providers answered HTTP 500/);
+  }},
+  {name: 'm740 providers layout: the page lists only configured providers with their status; Add provider opens a searchable catalog with sign-in method and badges and a custom endpoint; a sign-in preset opens the sign-in, a key preset the key form; keyboard and Escape', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    if (BEFORE) return;
+    const PRESETS = [
+      {id: 'openai', name: 'OpenAI', kind: 'openai', base_url: 'https://api.openai.com', auth: {api_key: {header: 'bearer'}}, verified: true},
+      {id: 'openrouter', name: 'OpenRouter', kind: 'openai', base_url: 'https://openrouter.ai/api/v1', auth: {oauth_pkce: {}}, verified: true, sign_in: {unofficial: false}},
+      {id: 'claude', name: 'Claude subscription', kind: 'anthropic', base_url: 'https://api.anthropic.com', auth: {oauth_pkce: {}}, verified: true, sign_in: {unofficial: true, paste_code: true}},
+      {id: 'local', name: 'Local server (custom URL)', kind: 'openai', base_url: '', auth: 'local', verified: true}
+    ];
+    let list = [];
+    t.page.route('**/api/auth/state', r => json(r, {required: true, has_users: true, principal: {id: 'admin', name: 'admin', role: 'admin'}}));
+    t.page.route(/\/api\/providers$/, r => json(r, list)); t.page.route(/\/api\/providers\/presets$/, r => json(r, PRESETS)); t.page.route(/\/api\/providers\/presets\/oauth$/, r => json(r, PRESETS.filter(p => p.sign_in)));
+    t.page.route(/\/api\/providers\/oauth\/settings$/, r => json(r, {apps: {}, allow_claude: false})); t.page.route(/\/api\/providers\/[^/]+\/auth$/, r => json(r, r.request().url().includes('prv-or') ? {status: 'present'} : {status: 'sign_in_expired'}));
+    t.page.route(/\/api\/(concurrency|queue)$/, r => json(r, {error: 'not found'}, 404));
+    await H.cc(t, 'Providers'); const empty = t.page.locator('[data-providers-empty]'); await empty.waitFor(); assert.match(await empty.innerText(), /No providers yet[\s\S]*Press Add provider/);
+    assert.equal(await t.page.locator('[data-provider-picker], #provider-sign-in, #pv-form').count(), 0, 'catalog or setup clutter on the main page');
+    if (process.env.SHOT_DIR) await t.page.screenshot({path: require('path').join(process.env.SHOT_DIR, `m740-providers-empty-${t.vpName}.png`), fullPage: true});
+    const add = t.page.getByRole('button', {name: 'Add provider', exact: true}); await add.click(); const pk = t.page.locator('[data-provider-picker]'); await pk.locator('[data-preset-pick=openai]').waitFor();
+    assert.equal(await add.getAttribute('aria-expanded'), 'true'); assert.ok(await pk.getByLabel('Search providers').evaluate(e => e === document.activeElement), 'focus did not move to the search');
+    const row = id => pk.locator(`[data-preset-pick="${id}"]`).innerText().then(x => x.replace(/\s+/g, ' '));
+    assert.match(await row('openai'), /API key official/); assert.match(await row('openrouter'), /Sign in official/); assert.match(await row('claude'), /Sign in unofficial/); assert.match(await row('local'), /Local server/); assert.doesNotMatch(await row('local'), /official/);
+    await t.shot(`m740-providers-picker-${t.vpName}.png`);
+    // Keyboard: type, ArrowDown to the first entry, Escape closes and returns focus.
+    await t.page.keyboard.type('claude'); assert.deepEqual(await pk.locator('[data-preset-pick]').evaluateAll(es => es.map(e => e.dataset.presetPick)), ['claude', 'custom']);
+    await t.page.keyboard.press('ArrowDown'); assert.equal(await t.page.evaluate(() => document.activeElement?.dataset.presetPick), 'claude');
+    await t.page.keyboard.press('Escape'); await pk.waitFor({state: 'detached'}); assert.ok(await add.evaluate(e => e === document.activeElement), 'focus did not return to Add provider');
+    // A sign-in preset opens the sign-in panel; a key preset opens the key form; only one setup is open.
+    await H.addProvider(t, 'openrouter'); const sp = t.page.locator('#provider-sign-in'); await sp.getByRole('heading', {name: 'Sign in to OpenRouter'}).waitFor(); assert.equal(await t.page.locator('#pv-form').count(), 0);
+    await t.shot(`m740-providers-signin-${t.vpName}.png`);
+    await H.addProvider(t, 'openai'); const form = t.page.locator('#pv-form'); await form.getByRole('heading', {name: 'Add OpenAI'}).waitFor(); assert.equal(await sp.count(), 0, 'two setup panels are open');
+    assert.equal(await form.getByLabel(/^Endpoint/).inputValue(), 'https://api.openai.com');
+    await H.addProvider(t, 'custom'); await form.getByRole('heading', {name: 'Add a custom endpoint'}).waitFor(); assert.equal(await form.getByLabel(/^Endpoint/).inputValue(), '');
+    // Configured providers show their status and every action, including sign-in actions for a signed-in provider.
+    list = [{id: 'prv-or', name: 'My OpenRouter', kind: 'hosted', model: 'r-1', endpoint: 'https://openrouter.ai/api/v1', auth: {type: 'oauth', preset: 'openrouter'}, enabled: true, models: []},
+      {id: 'prv-cl', name: 'Claude', kind: 'hosted', model: 'c-1', endpoint: 'https://api.anthropic.com', protocol: 'anthropic', auth: {type: 'oauth', preset: 'claude'}, enabled: false, models: []}];
+    await form.getByRole('button', {name: 'Cancel'}).click(); await t.page.getByRole('button', {name: 'Refresh', exact: true}).first().click();
+    const or = t.page.locator('[data-provider="prv-or"]'), cl = t.page.locator('[data-provider="prv-cl"]'); await or.waitFor();
+    await or.locator('[data-auth]', {hasText: 'signed in'}).waitFor(); await cl.locator('[data-auth]', {hasText: 'sign-in expired'}).waitFor(); assert.match(await cl.innerText(), /disabled/);
+    for (const name of ['Edit', 'Enable', 'Test', 'Refresh the models', 'Sign in to', 'Sign out', 'Delete']) assert.ok(await cl.getByRole('button', {name: new RegExp('^' + name)}).count() >= 1, `missing action ${name}`);
+    await t.page.locator('[data-provider]').nth(1).scrollIntoViewIfNeeded(); await H.noOverflow(t);
+    if (process.env.SHOT_DIR) await t.page.screenshot({path: require('path').join(process.env.SHOT_DIR, `m740-providers-configured-${t.vpName}.png`), fullPage: true});
+  }}
+]);

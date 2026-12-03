@@ -5,25 +5,45 @@
   import InfoNote from './InfoNote.svelte';
   import RoleNeed from './RoleNeed.svelte';
   import PhaseModelFields from './PhaseModelFields.svelte';
+  import RulePicker from './RulePicker.svelte';
   import {api, enc, post, put} from '../lib/api.js';
   import {ui, need, submit} from '../lib/store.svelte.js';
   import {profileNameProblem, profilesPath} from '../lib/profiles.js';
   import {targetLabel} from '../lib/phaseModels.js';
+  import {PERMISSIONS, PERMISSION_FIELDS, rulesProblem} from '../lib/orchestrator.js';
 
   let {project} = $props();
   const path = $derived(profilesPath(project));
   const required = $derived(need('POST', path));
   let data = $state(null), choices = $state(null), loadError = $state(null), writeError = $state('');
-  let draft = $state(null), editing = $state(''), cloning = $state(false), rules = $state('');
+  let draft = $state(null), editing = $state(''), cloning = $state(false), rules = $state(''), rows = $state([]), asJson = $state(false), jsonErr = $state(''), sums = $state([]);
   const agents = $derived([...new Set([choices?.orchestrator, ...(choices?.agents ?? []).map(row => row.name)].filter(Boolean))]
     .map(name => ({value: name, label: name})));
   const skillName = id => choices?.skills?.find(skill => skill.id === id)?.name ?? 'Unavailable skill';
   const nameProblem = $derived(draft ? profileNameProblem(draft.name) : '');
+  // Rules are edited as rows (tool pattern and permission) or as JSON. A row keeps every other field of its rule unchanged, so resource
+  // matchers and legacy patterns round-trip. JSON is the way to add resource matchers here.
+  const jsonProblem = text => { try { const v = JSON.parse(text); return Array.isArray(v) && v.every(r => r && typeof r === 'object' && !Array.isArray(r)) ? '' : 'Enter tool rules as a JSON array of objects.'; } catch { return 'Enter valid JSON for the tool rules.'; } };
   const permissionProblem = $derived.by(() => {
     if (!draft || cloning) return '';
-    try { return Array.isArray(JSON.parse(rules)) ? '' : 'Enter tool rules as a JSON array.'; }
-    catch { return 'Enter valid JSON for the tool rules.'; }
+    return asJson ? jsonProblem(rules) : rulesProblem(rows, draft.permissions.order);
   });
+  const extras = r => PERMISSION_FIELDS.filter(f => typeof r[f] === 'string' && r[f]).map(f => `${f} ${r[f]}`).concat(r.project ? ['one project'] : [], r.literal ? ['exact approval'] : []);
+  function showJson(on) {
+    jsonErr = '';
+    if (on) { rules = JSON.stringify($state.snapshot(rows), null, 2); asJson = true; return; }
+    const bad = jsonProblem(rules); if (bad) { jsonErr = `${bad} The rows were not changed.`; return; }
+    rows = JSON.parse(rules); asJson = false;
+  }
+  // Like the Tool permissions page: the first ordered rule turns a legacy set into last-match order without changing what wins.
+  function addRule() {
+    const legacy = draft.permissions.order === 'legacy' || (!draft.permissions.order && rows.length && rows.every(r => typeof r.tool !== 'string'));
+    const priority = r => r.pattern?.endsWith('*') ? Array.from(r.pattern).length : Infinity;
+    const prior = legacy ? [...rows].reverse().sort((x, y) => priority(x) - priority(y)) : rows;
+    if (legacy) draft.permissions.order = 'last_match';
+    rows = [...prior, {tool: '', permission: 'ask'}];
+  }
+  const currentRules = () => (asJson ? JSON.parse(rules) : $state.snapshot(rows));
 
   async function load() {
     loadError = null;
@@ -42,7 +62,7 @@
       skill_ids: [...(row?.skill_ids ?? [])], secret_refs: [...(row?.secret_refs ?? [])],
       permissions: {default: row?.permissions?.default ?? 'deny', order: row?.permissions?.order ?? 'last_match'}
     };
-    rules = JSON.stringify(row?.permissions?.rules ?? [], null, 2);
+    rows = structuredClone($state.snapshot(row?.permissions?.rules ?? [])); rules = JSON.stringify(rows, null, 2); asJson = false; jsonErr = ''; sums = [];
   }
   async function write(action, message, target) {
     writeError = '';
@@ -54,7 +74,7 @@
   async function save() {
     if (required || nameProblem || permissionProblem) return;
     const name = draft.name.trim();
-    const body = {...$state.snapshot(draft), name, agent: draft.agent || null, permissions: {...draft.permissions, rules: cloning ? [] : JSON.parse(rules)}};
+    const body = {...$state.snapshot(draft), name, agent: draft.agent || null, permissions: {...draft.permissions, rules: cloning ? [] : currentRules()}};
     if (await write(() => cloning ? post(`${path}/${enc(editing)}/clone`, {name}) :
       editing ? put(`${path}/${enc(editing)}`, body) : post(path, body), 'Profile saved.', name)) draft = null;
   }
@@ -127,7 +147,30 @@
         <label class="field"><span>Default tool permission <InfoNote topic="profile tool permissions">These rules can only restrict the existing project and agent policy. Commands require isolation and cannot use host networking.</InfoNote></span>
           <select bind:value={draft.permissions.default}><option value="deny">Deny</option><option value="ask">Ask</option><option value="allow">Allow</option></select>
         </label>
-        <label class="field"><span>Tool rules (JSON array)</span><textarea bind:value={rules} rows="3" spellcheck="false"></textarea></label>
+        <fieldset class="field" data-profile-rules><legend>Tool rules <InfoNote topic="profile tool rules">The last rule that matches wins. A pattern can use * for any characters and ? for one character. Rows edit the tool pattern and the permission; other matchers of a rule are kept. Use JSON to add path, command or host matchers.</InfoNote></legend>
+          <div class="seg" role="group" aria-label="Edit tool rules as">
+            <button type="button" aria-pressed={!asJson} onclick={() => asJson && showJson(false)}>Rows</button>
+            <button type="button" aria-pressed={asJson} onclick={() => !asJson && showJson(true)}>JSON</button></div>
+          {#if jsonErr}<p class="hint bad-t" role="alert">{jsonErr}</p>{/if}
+          {#if asJson}
+            <label class="field"><span>Tool rules (JSON array)</span><textarea bind:value={rules} rows="5" spellcheck="false"></textarea></label>
+          {:else}
+            {#if !rows.length}<p class="hint">No rules. Every tool gets the default.</p>{/if}
+            <ol class="plain rules" aria-label="Profile tool rules">
+              {#each rows as r, i (i)}
+                {@const legacy = typeof r.tool !== 'string'}
+                <li class="rule" data-profile-rule={i}>
+                  {#if legacy}<RulePicker class="grow" label="Tool pattern" note="(legacy)" bind:value={r.pattern} mode="legacy" summaryId="pm-{i}" bind:summary={sums[i]} />
+                  {:else}<RulePicker class="grow" label="Tool pattern" bind:value={r.tool} mode={r.literal ? 'literal' : 'glob'} readonly={r.literal} placeholder="read, read* or mcp" summaryId="pm-{i}" bind:summary={sums[i]} />{/if}
+                  <label class="field"><span>Permission</span><select bind:value={r.permission}>{#each PERMISSIONS as p (p)}<option value={p}>{p}</option>{/each}</select></label>
+                  <span class="cluster rule-acts"><button type="button" class="btn small" onclick={() => (rows = rows.filter((_, j) => j !== i))} aria-label="Remove rule {i + 1}">Remove</button></span>
+                  <p class="hint" id="pm-{i}" class:bad-t={sums[i]?.tone === 'bad'} data-matches>{sums[i]?.text ?? ''}{#if sums[i]?.retry}{' '}<button type="button" class="link" onclick={sums[i].retry}>Retry</button>{/if}{#if extras(r).length}{' '}Also matches on: {extras(r).join(', ')}.{/if}</p>
+                </li>
+              {/each}
+            </ol>
+            <div class="cluster"><button type="button" class="btn small" onclick={addRule}>Add rule</button></div>
+          {/if}
+        </fieldset>
         {#if permissionProblem}<p class="hint bad-t" data-problem>{permissionProblem}</p>{/if}
         <fieldset class="field"><legend>Trusted skills</legend>
           {#each choices?.skills ?? [] as skill (skill.id)}

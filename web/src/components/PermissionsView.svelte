@@ -4,6 +4,7 @@
   import InfoNote from './InfoNote.svelte';
   import {onMount} from 'svelte';
   import Combo from './Combo.svelte';
+  import RulePicker from './RulePicker.svelte';
   import ApprovalChoices from './ApprovalChoices.svelte';
   import {ui, submit, need, refreshAgents, projectLabel} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
@@ -17,7 +18,7 @@
 
   let agent = $state(''), saved = $state(null), setErr = $state(''), def = $state('deny'), rules = $state([]), loading = $state(false);
   let savedFlag = $state('unknown'), savedErr = $state(''), defSel = $state();
-  let pending = $state(null), pendErr = $state(''), decideErr = $state(''), filter = $state('all'), probe = $state('');
+  let pending = $state(null), pendErr = $state(''), decideErr = $state(''), filter = $state('all'), probe = $state(''), sums = $state([]);
   const choices = $derived(permissionAgents({orchestrator: ui.agentsGlobal?.name ?? 'orchestrator', agents: ui.agents ?? []}));
   const order = $derived(permissionOrder(rules, saved?.order));
   const draft = $derived({default: def, rules, order});
@@ -104,11 +105,9 @@
               {@const bad = legacy ? patternProblem(r.pattern) : ''}
               <li class="rule" data-rule={i}>
                 {#if legacy}
-                  <label class="field grow"><span>Tool pattern <small class="faint">(legacy)</small></span>
-                    <input bind:value={r.pattern} autocomplete="off" spellcheck="false" placeholder="read* or read_file" aria-invalid={r.pattern !== '' && bad ? 'true' : undefined}></label>
+                  <RulePicker class="grow" label="Tool pattern" note="(legacy)" bind:value={r.pattern} mode="legacy" placeholder="read* or read_file" invalid={r.pattern !== '' && !!bad} summaryId="rm-{i}" bind:summary={sums[i]} />
                 {:else}
-                  <label class="field grow"><span>Tool pattern</span>
-                    <input bind:value={r.tool} readonly={r.literal} autocomplete="off" spellcheck="false" placeholder="attributed_edit"></label>
+                  <RulePicker class="grow" label="Tool pattern" bind:value={r.tool} mode={r.literal ? 'literal' : 'glob'} readonly={r.literal} placeholder="read, read* or mcp" summaryId="rm-{i}" bind:summary={sums[i]} />
                 {/if}
                 <label class="field"><span>Permission</span>
                   <select bind:value={r.permission}>{#each PERMISSIONS as p (p)}<option value={p}>{p}</option>{/each}</select></label>
@@ -117,12 +116,15 @@
                   <button type="button" class="btn small ghost" disabled={i === rules.length - 1} onclick={() => move(i, 1)} aria-label="Move rule {i + 1} down">Down</button>
                   <button type="button" class="btn small" onclick={() => dropRule(i)} aria-label="Remove rule {i + 1}">Remove</button></span>
                 {#if r.pattern !== '' && bad}<p class="hint bad-t">{bad}</p>{/if}
+                <p class="hint" id="rm-{i}" class:bad-t={sums[i]?.tone === 'bad'} data-matches>{sums[i]?.text ?? ''}{#if sums[i]?.retry}{' '}<button type="button" class="link" onclick={sums[i].retry}>Retry</button>{/if}</p>
                 {#if !legacy}
                   <details class="rule-resource" open={PERMISSION_FIELDS.some(field => !!r[field])}>
                     <summary class="small">Resource matchers{r.literal ? ' (exact approval)' : ''}{r.project ? ` · ${projectLabel(r.project)}` : ''}</summary>
                     <div class="stack tight">
                       {#each PERMISSION_FIELDS.filter(field => !r.literal || r[field]) as field (field)}
-                        <label class="field"><span>{fieldNames[field]}</span><input bind:value={r[field]} readonly={r.literal} autocomplete="off" spellcheck="false" placeholder={examples[field]}></label>
+                        {#if field === 'server'}<RulePicker label={fieldNames[field]} bind:value={r[field]} source="mcp-servers" mode={r.literal ? 'literal' : 'glob'} readonly={r.literal} placeholder={examples[field]} />
+                        {:else if field === 'name'}<RulePicker label={fieldNames[field]} bind:value={r[field]} source="mcp-tools" serverPattern={r.server ?? ''} mode={r.literal ? 'literal' : 'glob'} readonly={r.literal} placeholder={examples[field]} />
+                        {:else}<label class="field"><span>{fieldNames[field]}</span><input bind:value={r[field]} readonly={r.literal} autocomplete="off" spellcheck="false" placeholder={examples[field]}></label>{/if}
                       {/each}
                       {#if r.tool === 'browser' || r.host}
                         <p class="hint">For Browser, a host rule applies to the URL passed to Open. It does not check redirect targets or later navigation. Those follow the project's browser allowlist.</p>
@@ -142,7 +144,7 @@
 
         <div class="item-card" data-preview>
           <h3 class="eyebrow">Check a tool and resource</h3>
-          <label class="field narrow"><span>Tool name</span><input bind:value={probe} autocomplete="off" spellcheck="false" placeholder="read_file"></label>
+          <RulePicker class="narrow" label="Tool name" bind:value={probe} mode="exact" quiet placeholder="read" />
           {#if probe.trim() && rules.some(r => r.tool)}
             <details><summary class="small">Normalized resource (optional)</summary>
               <p class="hint">Enter one path, command part, host, or other resource as the controller sees it.</p>

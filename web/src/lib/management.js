@@ -108,8 +108,9 @@ export function testOutcome(r, enabled) {
   const a = authInfo(r.auth), models = modelList(r), error = typeof r.error === 'string' ? r.error : '';
   if (enabled === false && r.status === 0) return {live: true, tone: 'warn', text: `The provider is disabled, so no request was sent. Credential: ${a.label}.`, status: 0, error, models};
   if (r.status === 0) return {live: true, tone: 'bad', text: `No request was sent${error ? '' : ' (no reason given)'}. Credential: ${a.label}.`, status: 0, error, models};
-  if (r.ok) return {live: true, tone: 'ok', text: `The endpoint answered HTTP ${r.status}: the request worked.`, status: r.status, error, models};
-  return {live: true, tone: 'bad', text: `The endpoint answered HTTP ${r.status}: the request failed.`, status: r.status, error, models};
+  // The HTTP status is detail for the Details disclosure, not part of the sentence.
+  if (r.ok) return {live: true, tone: 'ok', text: 'The endpoint answered and the request worked.', status: r.status, error, models};
+  return {live: true, tone: 'bad', text: 'The endpoint answered, but the request failed.', status: r.status, error, models};
 }
 
 // ---- Extensions ----
@@ -172,4 +173,40 @@ export function listQuery(kind, scope, project) {
   const q = [`kind=${kind === 'mcp' ? 'mcp' : 'skill'}`];
   if (scope === 'user') q.push('scope=user'); else if (scope === 'project' && project) q.push(`scope=project:${project}`);
   return '/extensions?' + q.join('&');
+}
+
+// api() throws "PATH: MESSAGE (STATUS)". For an operator the message is the sentence; the path and the status go to a Details disclosure.
+// Text in another shape (a network failure, a timeout) is kept as it is, with no detail.
+export function plainError(error) {
+  const raw = String(error?.message ?? error ?? '').trim();
+  const m = /^(\/[^\s:]*): ([\s\S]*?) \((\d{3})\)$/.exec(raw);
+  if (!m) return {text: raw, detail: '', status: 0};
+  const text = m[2].trim();
+  return {text, detail: `${m[1]} answered HTTP ${m[3]}`, status: Number(m[3])};
+}
+
+// ---- Add provider picker (M7.40) ----
+// One catalog entry as the picker shows it: how it connects and which badges it gets. `setup` says what choosing it opens:
+//   signin  the controller can run this OAuth sign-in (the preset has `sign_in`)
+//   oauth   an OAuth preset that this controller cannot sign in to: only a key or a credential reference is possible
+//   key     the provider form with the preset filled in (API key, service account or local server)
+// Official means the vendor's own API key or sign-in. A sign-in that borrows a vendor CLI client is unofficial. The catalog's
+// own `verified` flag is a separate badge, shown only when it is false.
+export function presetEntry(p) {
+  const oauth = presetIsOAuth(p?.auth), signIn = oauth && !!p?.sign_in, local = p?.auth === 'local';
+  const method = local ? 'Local server' : p?.auth === 'service_account' ? 'Service account' : p?.auth?.api_key ? 'API key' : signIn ? 'Sign in' : oauth ? 'OAuth sign-in' : 'Unknown';
+  const badges = [];
+  if (signIn && p.sign_in.unofficial) badges.push({text: 'unofficial', tone: 'warn'});
+  else if (!local && method !== 'Unknown' && (!oauth || signIn)) badges.push({text: 'official', tone: 'ok'});
+  if (oauth && !signIn) badges.push({text: 'no sign-in here', tone: 'unknown'});
+  if (p?.verified === false) badges.push({text: 'unverified', tone: 'warn'});
+  return {id: p?.id, name: p?.name ?? p?.id, kind: p?.kind ?? '', method, badges, setup: signIn ? 'signin' : oauth ? 'oauth' : 'key',
+    keywords: `${p?.id ?? ''} ${p?.name ?? ''} ${p?.kind ?? ''} ${p?.base_url ?? ''} ${method}`.toLowerCase()};
+}
+export function filterPresets(list, q) {
+  const entries = (Array.isArray(list) ? list : []).filter(p => p && typeof p.id === 'string').map(presetEntry);
+  const s = String(q ?? '').trim().toLowerCase();
+  if (!s) return entries;
+  const starts = entries.filter(e => e.name.toLowerCase().startsWith(s));
+  return [...starts, ...entries.filter(e => !starts.includes(e) && e.keywords.includes(s))];
 }

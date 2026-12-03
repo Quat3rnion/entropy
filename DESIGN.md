@@ -615,6 +615,48 @@ hidden tab, or in the browser battery (`lib.cjs` sets `fireworkSounds` to false;
 - A saved value that is not in the list shows through `fallback`.
 - With no options, the control is disabled and the reason is shown.
 
+**Rule picker (M7.40).** A tool rule or a tool allowlist is never a plain
+text field. Use `RulePicker.svelte`:
+`<RulePicker label="Tool pattern" bind:value={r.tool} mode="glob" />`, or
+`<RulePicker label="Tool allowlist" multiple bind:values={list} mode="exact" />`.
+- It is an editable combobox. The list holds the names that the controller
+  reports, grouped by source: `source="tools"` (`GET /api/tools`),
+  `"mcp-servers"` and `"mcp-tools"` (`GET /api/mcp`; `serverPattern` narrows
+  the tools). Each source is read once per page load; Retry reads it again
+  for every picker.
+- Typed text stays a valid value, because a pattern can name tools that are
+  not listed yet. The entry "Use pattern …" (or "Use name …" for exact
+  names) commits it and says what it matches now. A pattern field lists the
+  typed entry first; a name field lists known names first.
+- The line under the field says what the value matches, with the same rules
+  as the controller (`lib/toolcatalog.js` ports `wildcard` and the legacy
+  prefix rule from `tool_permissions.rs`). No match says "Matches nothing
+  yet"; a missing list says that it cannot show matches. Pass `summaryId`
+  and `bind:summary` to render this line in a grid row yourself.
+- Modes: `glob` (ordered rules), `literal` (rules saved from an approval,
+  read-only), `legacy` (trailing `*` prefix), `exact` (allowlists, probe),
+  `host` (ASCII case-insensitive).
+
+**Providers page (M7.40).** The page lists only configured providers: each
+card shows its status (enabled or disabled, signed in, key stored, sign-in
+expired, signed out, the last test) and all its actions (Edit, Enable or
+Disable, Test, Refresh models, Sign in again and Sign out for a signed-in
+provider, Delete, capabilities, concurrency). With none, an empty state says
+to press Add provider. Add provider opens `ProviderPicker.svelte`: a search
+field over the whole catalog (`GET /api/providers/presets`) with the method
+(API key, Sign in, Local server, Service account) and badges (`official`,
+`unofficial`, `unverified`, `no sign-in here`), plus Custom endpoint.
+`presetEntry()` in `lib/management.js` decides them. A preset with `sign_in`
+opens `ProviderSignIn` (`begin(id)`); any other entry opens the provider
+form with the preset filled in. Only one setup panel is open at a time.
+Arrow keys move through the list; Escape closes it and focus returns to Add
+provider.
+
+**Error details (M7.40).** An operator sentence has no HTTP status, API path
+or cipher name. `plainError()` in `lib/management.js` splits an `api()` error
+into the controller message and a detail; show the detail with
+`<ErrorDetails detail={...} />` (a "Details" disclosure).
+
 **Two-step confirm.** `ConfirmButton` (`label`, `confirmLabel`, `onconfirm`,
 `small`, `danger`). The first click arms it, and it disarms after 5s or on
 blur. Use it for every destructive action. Use a `Dialog` when the operator

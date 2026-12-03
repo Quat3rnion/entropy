@@ -1,6 +1,7 @@
 // Pure helpers for the Chat view, tool permissions and agent scopes (M7.9). No network, no DOM.
 import {shortId} from './format.js';
 import {toolSummary, summaryText, parseArgs} from './toolfmt.js';
+import {wildcard} from './toolcatalog.js';
 
 // ================= Chat =================
 export const MAX_TOOL_LINE = 1200;
@@ -171,10 +172,9 @@ export function rulesProblem(rules, order) {
   return '';
 }
 
-function permissionGlob(pattern, value) {
-  const parts = Array.from(pattern, c => c === '*' ? '[\\s\\S]*' : c === '?' ? '[\\s\\S]' : c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  return new RegExp(`^(?:${parts.join('')})(?![\\s\\S])`, 'u').test(value);
-}
+// The same matcher as the controller (lib/toolcatalog.js ports `wildcard` from tool_permissions.rs).
+const permissionGlob = wildcard;
+const asciiLower = s => s.replace(/[A-Z]/g, c => c.toLowerCase());
 
 // The preview accepts one already normalized resource.
 export function evaluatePermission(set, tool, resource = {}) {
@@ -185,7 +185,7 @@ export function evaluatePermission(set, tool, resource = {}) {
       if (!r[field]) return true;
       if (typeof resource[field] !== 'string' || !resource[field]) return false;
       let pattern = r[field], value = resource[field];
-      if (field === 'host' && !r.literal) { pattern = pattern.toLowerCase(); value = value.toLowerCase(); }
+      if (field === 'host' && !r.literal) { pattern = asciiLower(pattern); value = asciiLower(value); }
       return match(pattern, value) || (!r.literal && field === 'command' && pattern.endsWith(' *') && match(pattern.slice(0, -2), value));
     });
   };
@@ -237,10 +237,10 @@ export function agentGroups(globals, projectList) {
   };
 }
 
-export const toolsOf = text => String(text ?? '').split(',').map(x => x.trim()).filter(Boolean);
+export const toolsOf = text => (Array.isArray(text) ? text.map(x => String(x).trim()) : String(text ?? '').split(',').map(x => x.trim())).filter(Boolean);
 export const agentPayload = (f, scope) => ({name: f.name.trim(), soul_md: f.soul_md, system_prompt: f.system_prompt, model: f.model.trim(), tool_allow: toolsOf(f.tools), scope,
   ...(f.planner_model ? {planner_model: f.planner_model} : {}), ...(f.editor_model ? {editor_model: f.editor_model} : {})});
-export const agentToForm = d => ({name: d.name, soul_md: d.soul_md, system_prompt: d.system_prompt, model: d.model, tools: (d.tool_allow ?? []).join(', '),
+export const agentToForm = d => ({name: d.name, soul_md: d.soul_md, system_prompt: d.system_prompt, model: d.model, tools: [...(d.tool_allow ?? [])],
   ...(d.planner_model ? {planner_model: d.planner_model} : {}), ...(d.editor_model ? {editor_model: d.editor_model} : {})});
 export const promptProblem = f => (String(f.system_prompt ?? '').trim() ? '' : 'Enter a system prompt. The controller refuses an agent without one.');
 export const agentProblem = f => (!f.name.trim() ? 'Enter a name.' : !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(f.name.trim()) ? 'Use letters, digits, dots, dashes and underscores, starting with a letter or digit.' : promptProblem(f));

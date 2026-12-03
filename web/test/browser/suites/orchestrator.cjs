@@ -37,6 +37,15 @@ const startRecorded = async t => {
   return response.json();
 };
 const openCombo = async (t, name) => { const c = await reveal(t, name); await c.scrollIntoViewIfNeeded(); await t.page.waitForTimeout(200); await c.click(); await t.page.locator('ul[role=listbox]').waitFor(); await t.page.waitForTimeout(100); return c; };
+// M7.40: Add provider opens a picker over the preset catalog; an entry (or 'custom') opens its setup.
+const addProvider = async (t, id) => {
+  const picker = t.page.locator('[data-provider-picker]');
+  if (!(await picker.isVisible().catch(() => false))) {
+    const change = t.page.locator('[data-change-preset]');
+    if (await change.isVisible().catch(() => false)) await change.click(); else await t.page.getByRole('button', {name: 'Add provider', exact: true}).click();
+  }
+  await picker.locator(`[data-preset-pick="${id}"]`).click(); await t.page.locator('#pv-form, #provider-sign-in').first().waitFor();
+};
 const pick = async (t, combo, text) => { await openCombo(t, combo); await t.page.locator('ul[role=listbox]').getByRole('option', {name: text}).first().click(); await t.page.waitForTimeout(250); };
 
 // ================= fakes =================
@@ -178,32 +187,34 @@ const sugg = (t, name) => t.page.getByRole('listbox', {name});
 
 const SUITE = suite('orchestrator', [
   // ================= Providers: presets and inline keys =================
-  {name: 'presets: the picker lists the controller presets with protocol, base URL, verified flag and sign-in; choosing one fills the form and shows its details', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    fakeProviders(t, PV); await cc(t, 'Providers'); await t.page.getByRole('button', {name: 'Add provider'}).click(); const c = await openCombo(t, 'Start from a preset (optional)');
-    const opts = await t.page.locator('ul[role=listbox] > li[role=option]').allInnerTexts(); assert.equal(opts.length, PRESETS.length); const flat = opts.map(x => x.replace(/\s+/g, ' '));
-    assert.match(flat[0], /OpenAI openai \| https:\/\/api\.openai\.com \| verified \| API key \(bearer header\)/); assert.match(flat[3], /custom URL/); assert.match(flat.find(x => /Maybe/.test(x)), /unverified/); assert.match(flat.find(x => /Gemini CLI/.test(x)), /OAuth PKCE/);
-    await c.fill('anthro'); assert.equal(await t.page.locator('ul[role=listbox] > li[role=option]').count(), 1); await t.page.locator('ul[role=listbox]').getByRole('option', {name: /Anthropic/}).click(); const form = t.page.locator('#pv-form');
+  {name: 'presets: Add provider lists every catalog preset with its sign-in method and badges, filters as you type, and choosing one opens its filled form', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    fakeProviders(t, PV); await cc(t, 'Providers'); await t.page.getByRole('button', {name: 'Add provider', exact: true}).click(); const pk = t.page.locator('[data-provider-picker]'); await pk.locator('[data-preset-pick=openai]').waitFor();
+    assert.equal(await pk.locator('[data-preset-pick]').count(), PRESETS.length + 1, 'every preset and the custom endpoint');
+    const row = id => pk.locator(`[data-preset-pick="${id}"]`).innerText().then(x => x.replace(/\s+/g, ' '));
+    assert.match(await row('openai'), /OpenAI API key official openai protocol/); assert.match(await row('maybe'), /unverified/); assert.match(await row('gemini-cli'), /OAuth sign-in no sign-in here/); assert.match(await row('custom'), /Custom endpoint/);
+    await pk.getByLabel('Search providers').fill('anthro'); assert.deepEqual(await pk.locator('[data-preset-pick]').evaluateAll(es => es.map(e => e.dataset.presetPick)), ['anthropic', 'custom']);
+    await pk.locator('[data-preset-pick=anthropic]').click(); const form = t.page.locator('#pv-form'); await form.waitFor(); assert.equal(await pk.count(), 0, 'the picker stayed open');
     assert.equal(await form.getByLabel('Name', {exact: true}).inputValue(), 'Anthropic'); assert.equal(await form.getByLabel(/^Endpoint/).inputValue(), 'https://api.anthropic.com'); assert.equal(await form.getByRole('button', {name: 'Hosted'}).getAttribute('aria-pressed'), 'true'); assert.equal(await form.getByRole('button', {name: 'API key'}).getAttribute('aria-pressed'), 'true');
     const det = form.locator('[data-preset=anthropic]'); assert.match(await det.innerText(), /anthropic[\s\S]*https:\/\/api\.anthropic\.com[\s\S]*API key \(x-api-key header\)[\s\S]*verified[\s\S]*not a live check/); await t.shot(`or-preset-${t.vpName}.png`);
-    await pick(t, 'Start from a preset (optional)', /Local server/); assert.equal(await form.getByRole('button', {name: 'Local'}).getAttribute('aria-pressed'), 'true'); assert.equal(await form.getByRole('button', {name: 'None'}).getAttribute('aria-pressed'), 'true'); assert.equal(await form.getByLabel('Name', {exact: true}).inputValue(), 'Anthropic', 'a typed or chosen name was overwritten');
+    await addProvider(t, 'local'); assert.equal(await form.getByRole('button', {name: 'Local'}).getAttribute('aria-pressed'), 'true'); assert.equal(await form.getByRole('button', {name: 'None'}).getAttribute('aria-pressed'), 'true');
     await noOverflow(t);
   }},
-  {name: 'presets: an unverified preset says so; a placeholder URL blocks Create until replaced; OAuth links to provider sign-in', allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    fakeProviders(t, PV); await cc(t, 'Providers'); await t.page.getByRole('button', {name: 'Add provider'}).click(); const form = t.page.locator('#pv-form'), go = form.getByRole('button', {name: 'Create provider'});
-    await pick(t, 'Start from a preset (optional)', /Maybe Cloud/); assert.match(await form.locator('[data-preset=maybe]').innerText(), /unverified/); await form.getByLabel('Model').fill('m'); await form.getByLabel(/API key/).fill(KEY); assert.ok(!(await go.isDisabled()));
-    await pick(t, 'Start from a preset (optional)', /Azure/); assert.match(await form.innerText(), /placeholder in angle brackets/); assert.ok(await go.isDisabled(), 'Create enabled with a placeholder URL'); await form.getByLabel(/^Endpoint/).fill('https://acme.openai.azure.com/openai/v1'); assert.ok(!(await go.isDisabled()));
-    await pick(t, 'Start from a preset (optional)', /Gemini CLI/);
-    assert.equal(await form.getByRole('link', {name: 'Provider sign-in'}).getAttribute('href'), '#provider-sign-in');
+  {name: 'presets: an unverified preset says so; a placeholder URL blocks Create until replaced; an OAuth preset this controller cannot sign in to says so', allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    fakeProviders(t, PV); await cc(t, 'Providers'); const form = t.page.locator('#pv-form'), go = form.getByRole('button', {name: 'Create provider'});
+    await addProvider(t, 'maybe'); assert.match(await form.locator('[data-preset=maybe]').innerText(), /unverified/); await form.getByLabel('Model').fill('m'); await form.getByLabel(/API key/).fill(KEY); assert.ok(!(await go.isDisabled()));
+    await addProvider(t, 'azure'); assert.match(await form.innerText(), /placeholder in angle brackets/); await form.getByLabel('Model').fill('m'); await form.getByLabel(/API key/).fill(KEY); assert.ok(await go.isDisabled(), 'Create enabled with a placeholder URL'); await form.getByLabel(/^Endpoint/).fill('https://acme.openai.azure.com/openai/v1'); assert.ok(!(await go.isDisabled()));
+    await addProvider(t, 'gemini-cli'); assert.match(await form.innerText(), /cannot run the sign-in for this provider/);
     assert.equal(await form.locator('[data-preset-protocol]').innerText(), 'gemini');
   }},
-  {name: 'presets: a failed or missing preset catalog is shown and manual entry still works (404 and 500, mocked)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    fakeProviders(t, PV, {presetStatus: 404}); await cc(t, 'Providers'); await t.page.getByRole('button', {name: 'Add provider'}).click(); const form = t.page.locator('#pv-form');
-    await t.page.waitForTimeout(300); assert.match(await form.innerText(), /Could not load: .*not found \(404\)/); assert.ok(await t.combo('Start from a preset (optional)').isDisabled());
+  {name: 'presets: a failed or missing preset catalog is shown and a custom endpoint still works (404 and 500, mocked)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    fakeProviders(t, PV, {presetStatus: 404}); await cc(t, 'Providers'); await t.page.getByRole('button', {name: 'Add provider', exact: true}).click(); const pk = t.page.locator('[data-provider-picker]');
+    await pk.locator('[data-presets-absent]').waitFor(); assert.match(await pk.locator('[data-presets-absent]').innerText(), /no provider catalog/); assert.equal(await pk.locator('[data-preset-pick]').count(), 1);
+    await addProvider(t, 'custom'); const form = t.page.locator('#pv-form');
     await form.getByLabel('Name', {exact: true}).fill('Manual'); await form.getByLabel('Model').fill('m'); await form.getByLabel(/^Endpoint/).fill('https://m.example/v1'); await form.getByLabel(/API key/).fill(KEY); assert.ok(!(await form.getByRole('button', {name: 'Create provider'}).isDisabled()));
   }},
   {name: 'inline key: the key is typed in a password field, sent once as auth.inline, never displayed again; only presence is shown', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const st = fakeProviders(t, PV); await cc(t, 'Providers'); await t.page.getByRole('button', {name: 'Add provider'}).click(); const form = t.page.locator('#pv-form'), key = form.getByLabel(/^API key/);
-    assert.equal(await key.getAttribute('type'), 'password'); assert.equal(await key.getAttribute('autocomplete'), 'new-password'); await pick(t, 'Start from a preset (optional)', /OpenAI/); await form.getByLabel('Model').fill('gpt-x'); const go = form.getByRole('button', {name: 'Create provider'});
+    const st = fakeProviders(t, PV); await cc(t, 'Providers'); await addProvider(t, 'openai'); const form = t.page.locator('#pv-form'), key = form.getByLabel(/^API key/);
+    assert.equal(await key.getAttribute('type'), 'password'); assert.equal(await key.getAttribute('autocomplete'), 'new-password'); await form.getByLabel('Model').fill('gpt-x'); const go = form.getByRole('button', {name: 'Create provider'});
     assert.ok(await go.isDisabled()); await key.fill(' ' + KEY); assert.ok(await go.isDisabled(), 'a key with edge spaces was accepted'); await key.fill(KEY); assert.ok(!(await go.isDisabled())); await t.shot(`or-key-form-${t.vpName}.png`); await go.click(); await t.page.locator('.note.ok', {hasText: 'Provider created.'}).waitFor();
     const sent = st.calls.at(-1); assert.equal(sent.m, 'POST'); assert.equal(sent.path, '/providers'); assert.deepEqual(sent.body.auth, {type: 'inline', value: KEY}); assert.equal(sent.body.name, 'OpenAI');
     assert.equal(await t.page.locator('input[type=password]').count(), 0, 'the form stayed open with the key'); const dump = await t.page.evaluate(() => document.documentElement.outerHTML + JSON.stringify({...localStorage}) + [...document.querySelectorAll('input,textarea')].map(e => e.value).join('|'));
@@ -212,7 +223,7 @@ const SUITE = suite('orchestrator', [
     await t.go('settings'); await t.page.locator('.cc-nav').getByRole('button', {name: /action log/}).click(); assert.ok(!(await t.page.locator('#cc-panel').innerText()).includes(KEY), 'the key reached the receipts'); await noOverflow(t);
   }},
   {name: 'inline key: a refused create shows the controller error, does not echo the key and keeps nothing in the list (mocked 400)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const st = fakeProviders(t, PV, {failCreate: 'invalid provider: hosted providers require an endpoint'}); await cc(t, 'Providers'); await t.page.locator('[data-provider]').nth(1).waitFor(); await t.page.getByRole('button', {name: 'Add provider'}).click(); const form = t.page.locator('#pv-form');
+    const st = fakeProviders(t, PV, {failCreate: 'invalid provider: hosted providers require an endpoint'}); await cc(t, 'Providers'); await t.page.locator('[data-provider]').nth(1).waitFor(); await addProvider(t, 'custom'); const form = t.page.locator('#pv-form');
     await form.getByLabel('Name', {exact: true}).fill('X'); await form.getByLabel('Model').fill('m'); await form.getByLabel(/^Endpoint/).fill('https://x.example'); await form.getByLabel(/^API key/).fill(KEY); await form.getByRole('button', {name: 'Create provider'}).click();
     const bad = t.page.locator('.note.bad[role=alert]'); await bad.first().waitFor(); assert.match(await bad.first().innerText(), /hosted providers require an endpoint/); assert.ok(!(await t.page.locator('main').innerText()).includes(KEY)); assert.equal(await t.page.locator('[data-provider]').count(), 2); assert.equal(st.calls.length, 1);
   }},
@@ -234,7 +245,7 @@ const SUITE = suite('orchestrator', [
   }},
   {name: 'WRITE inline key on the real controller: created from a preset, presence reported, the key and the blob never shown, Test passes as a configuration check', writes: true, needs: ['m79'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const name = uniq('Scratch inline'), bodies = []; t.page.on('request', r => { if (r.method() !== 'GET' && /\/api\/providers/.test(r.url())) bodies.push(r.postData() ?? ''); });
-    await cc(t, 'Providers'); await t.page.getByRole('button', {name: 'Add provider'}).click(); const form = t.page.locator('#pv-form'); await pick(t, 'Start from a preset (optional)', /^OpenAI openai/);
+    await cc(t, 'Providers'); await addProvider(t, 'openai'); const form = t.page.locator('#pv-form');
     assert.equal(await form.getByLabel(/^Endpoint/).inputValue(), 'https://api.openai.com'); await form.getByLabel('Name', {exact: true}).fill(name); await form.getByLabel('Model').fill('scratch-model'); await form.getByLabel(/^API key/).fill(KEY); await form.getByRole('button', {name: 'Create provider'}).click();
     const item = t.page.locator('[data-provider]', {hasText: name}); await item.waitFor(); await item.locator('[data-auth][data-tone=ok]').waitFor(); assert.match(await item.locator('[data-ref]').innerText(), /never shown/);
     const rec = (await call('GET', '/providers')).body.find(p => p.name === name); assert.equal(rec.auth.type, 'inline'); assert.ok(!JSON.stringify(rec).includes(KEY), 'the controller returned the plaintext key'); assert.deepEqual((await call('GET', `/providers/${rec.id}/auth`)).body, {status: 'present'});
@@ -473,5 +484,5 @@ const SUITE = suite('orchestrator', [
     assert.equal((await call('GET', '/agents/definitions/global')).body.some(a => a.name === name), false);
   }}
 ]);
-SUITE.helpers = {reveal, modelPop, sessionPop, startRecorded, fakeAgents, fakeProviders, PV, PRESETS, defOrch, BLOB, fakeChat, fakePerm, SESS, SK, TOOLS, composer, conv, chatOpen, send, sugg, openCombo, pick, noOverflow, cc, panel, call, HELP};
+SUITE.helpers = {addProvider, reveal, modelPop, sessionPop, startRecorded, fakeAgents, fakeProviders, PV, PRESETS, defOrch, BLOB, fakeChat, fakePerm, SESS, SK, TOOLS, composer, conv, chatOpen, send, sugg, openCombo, pick, noOverflow, cc, panel, call, HELP};
 module.exports = SUITE;
