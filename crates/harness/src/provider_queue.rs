@@ -63,7 +63,7 @@ impl ProviderQueue {
         target_id: &str,
         project_id: &str,
     ) -> Result<QueuedItem, String> {
-        if kind != "schedule" && kind != "card" {
+        if kind != "schedule" && kind != "card" && kind != "card_phase" {
             return Err(format!("unknown queue kind '{kind}'"));
         }
         let item = QueuedItem {
@@ -76,6 +76,41 @@ impl ProviderQueue {
         };
         self.insert(&item)?;
         Ok(item)
+    }
+
+    pub(crate) fn is_first(&self, item: &QueuedItem) -> Result<bool, String> {
+        self.conn.lock().map_err(|e| e.to_string())?.query_row(
+            "SELECT id = (SELECT id FROM provider_queue WHERE provider_id=?1 ORDER BY enqueued_at, id LIMIT 1)
+             FROM provider_queue WHERE id=?2",
+            params![item.provider_id, item.id], |row| row.get::<_, bool>(0),
+        ).optional().map_err(|e| e.to_string())?
+            .ok_or_else(|| "The queued model phase was cancelled.".into())
+    }
+
+    pub(crate) fn contains(&self, id: &str) -> Result<bool, String> {
+        self.conn
+            .lock()
+            .map_err(|e| e.to_string())?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM provider_queue WHERE id=?1)",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn head(&self, provider_id: &str) -> Result<Option<QueuedItem>, String> {
+        self.conn
+            .lock()
+            .map_err(|e| e.to_string())?
+            .query_row(
+                "SELECT id, provider_id, kind, target_id, project_id, enqueued_at
+             FROM provider_queue WHERE provider_id=?1 ORDER BY enqueued_at, id LIMIT 1",
+                [provider_id],
+                read_item,
+            )
+            .optional()
+            .map_err(|e| e.to_string())
     }
 
     pub(crate) fn enqueue_best_of(
@@ -125,18 +160,10 @@ impl ProviderQueue {
             "DELETE FROM provider_queue WHERE id = (
                  SELECT id FROM provider_queue WHERE provider_id = ?1
                  ORDER BY enqueued_at, id LIMIT 1
-             ) RETURNING id, provider_id, kind, target_id, project_id, enqueued_at",
+             ) AND kind != 'card_phase'
+               RETURNING id, provider_id, kind, target_id, project_id, enqueued_at",
             params![provider_id],
-            |row| {
-                Ok(QueuedItem {
-                    id: row.get(0)?,
-                    provider_id: row.get(1)?,
-                    kind: row.get(2)?,
-                    target_id: row.get(3)?,
-                    project_id: row.get(4)?,
-                    enqueued_at: row.get(5)?,
-                })
-            },
+            read_item,
         )
         .optional()
         .map_err(|e| e.to_string())
@@ -179,16 +206,7 @@ impl ProviderQueue {
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![provider_id], |row| {
-                Ok(QueuedItem {
-                    id: row.get(0)?,
-                    provider_id: row.get(1)?,
-                    kind: row.get(2)?,
-                    target_id: row.get(3)?,
-                    project_id: row.get(4)?,
-                    enqueued_at: row.get(5)?,
-                })
-            })
+            .query_map(params![provider_id], read_item)
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())
@@ -202,6 +220,17 @@ impl ProviderQueue {
             .map_err(|e| e.to_string())?;
         Ok(changed > 0)
     }
+}
+
+fn read_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedItem> {
+    Ok(QueuedItem {
+        id: row.get(0)?,
+        provider_id: row.get(1)?,
+        kind: row.get(2)?,
+        target_id: row.get(3)?,
+        project_id: row.get(4)?,
+        enqueued_at: row.get(5)?,
+    })
 }
 
 /// JSON view for the API/UI.

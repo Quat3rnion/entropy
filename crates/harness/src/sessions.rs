@@ -1166,7 +1166,7 @@ impl SessionRegistry {
     }
 
     pub fn take_injection(&self, session_id: &str) -> Result<Option<Injection>, SessionError> {
-        self.deliver_injection(session_id, None, false)
+        self.deliver_injection(session_id, None, false, false)
     }
 
     pub(crate) fn deliver_injection(
@@ -1174,6 +1174,7 @@ impl SessionRegistry {
         session_id: &str,
         kind: Option<InjectionKind>,
         transcript: bool,
+        close_if_empty: bool,
     ) -> Result<Option<Injection>, SessionError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(Self::injection_error)?;
@@ -1194,7 +1195,7 @@ impl SessionRegistry {
                 }
             })
         else {
-            if kind.is_none() && transcript {
+            if close_if_empty {
                 // Close the acceptance window atomically with finding the queue empty.
                 tx.execute(
                     "UPDATE sessions SET status='completed', updated_at=?2 WHERE id=?1 AND status='running'",

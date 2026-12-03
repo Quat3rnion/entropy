@@ -38,6 +38,8 @@ export function autoRunView(o) {
       return {...base, tone: 'warn', role: 'status', title: 'Spending paused', text: 'The controller stopped before the next provider request. Raise the limit or use Resume once in the card inspector.'};
     case 'waiting_on_children':
       return {...base, tone: 'warn', role: 'status', title: 'Waiting for child cards', text: 'Run the child cards listed in the Overview. The controller assembles their deliverables after they finish.'};
+    case 'waiting_on_model':
+      return {...base, tone: 'warn', role: 'status', title: 'Waiting for provider capacity', text: 'The controller will continue the queued phase when a slot is available.'};
     case 'already_running':
       return {...base, tone: 'info', role: 'status', title: 'Already running', text: 'The card is already reserved by a run. Nothing new was started.'};
     default:

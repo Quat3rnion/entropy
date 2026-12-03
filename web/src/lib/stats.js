@@ -74,6 +74,7 @@ export function lookupText(r) {
 // ---- ranges and filters ----
 export const PRESETS = [['1h', '1h', 3600e3], ['24h', '24h', 86400e3], ['7d', '7d', 7 * 86400e3], ['30d', '30d', 30 * 86400e3], ['90d', '90d', 90 * 86400e3], ['all', 'All', null]];
 export const KINDS = ['all', 'chat', 'card', 'schedule'];
+export const PHASES = ['all', 'planner', 'editor'];
 export const BUCKETS = ['auto', 'hour', 'day', 'week'];
 export const DEFAULT_FILTERS = Object.freeze({range: '7d', from: '', to: '', project: 'all', kind: 'all', provider: '', model: '', bucket: 'auto'});
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
@@ -120,10 +121,11 @@ export function filtersFromSearch(search) {
   const sp = q.get('sproject'); if (sp) f.project = sp;
   const k = q.get('kind'); if (KINDS.includes(k)) f.kind = k;
   const b = q.get('bucket'); if (BUCKETS.includes(b)) f.bucket = b;
+  const phase = q.get('phase'); if (phase !== 'all' && PHASES.includes(phase)) f.phase = phase;
   f.provider = q.get('provider') ?? ''; f.model = q.get('model') ?? '';
   return f;
 }
-const STATS_KEYS = ['range', 'from', 'to', 'sproject', 'kind', 'provider', 'model', 'bucket'];
+const STATS_KEYS = ['range', 'from', 'to', 'sproject', 'kind', 'provider', 'model', 'bucket', 'phase'];
 /** Write the filters into a URLSearchParams, leaving other keys (view, project) alone. Defaults are left out. */
 export function filtersToSearch(f, params = new URLSearchParams()) {
   const q = new URLSearchParams(params);
@@ -134,6 +136,7 @@ export function filtersToSearch(f, params = new URLSearchParams()) {
   if (f.kind !== 'all') q.set('kind', f.kind);
   if (f.provider) q.set('provider', f.provider);
   if (f.model) q.set('model', f.model);
+  if (f.phase && f.phase !== 'all' && PHASES.includes(f.phase)) q.set('phase', f.phase);
   if (f.bucket !== 'auto') q.set('bucket', f.bucket);
   return q;
 }
@@ -148,6 +151,7 @@ export function statsQuery(f, now = Date.now()) {
   parts.push(`project=${e(f.project || 'all')}`);
   if (f.provider) parts.push(`provider=${e(f.provider)}`);
   if (f.model) parts.push(`model=${e(f.model)}`);
+  if (f.phase && f.phase !== 'all' && PHASES.includes(f.phase)) parts.push(`phase=${f.phase}`);
   if (f.kind && f.kind !== 'all') parts.push(`kind=${e(f.kind)}`);
   if (f.bucket && f.bucket !== 'auto') parts.push(`bucket=${e(f.bucket)}`);
   return '?' + parts.join('&');

@@ -99,6 +99,8 @@ impl Fixture {
                 soul_md: "reader instructions".into(),
                 system_prompt: "Answer only the fixture".into(),
                 model: "reader-route".into(),
+                planner_model: None,
+                editor_model: None,
                 tool_allow: vec![],
                 scope: AgentScope::Project(project.clone()),
             })
@@ -415,10 +417,11 @@ fn a_child_ask_is_a_scoped_parent_approval_and_stop_cancels_it() {
         });
         f.set_parent_rule("glob", ToolPermission::Ask);
         let mut frames = Vec::new();
-        let start = Instant::now();
+        let mut decision_latency = None;
         f.chat("approval fixture", &mut |raw| {
             let (type_, data) = frame(raw);
             if type_ == "subagent_event" && data["event"]["type"] == "approval" {
+                let at = Instant::now();
                 let request = &data["event"]["data"];
                 let id = request["request_id"].as_str().unwrap();
                 let pending = f.controller.permissions.pending(Some("reader")).unwrap();
@@ -448,6 +451,7 @@ fn a_child_ask_is_a_scoped_parent_approval_and_stop_cancels_it() {
                         200
                     );
                 }
+                decision_latency = Some(at.elapsed());
             }
             frames.push((type_.to_string(), data));
         });
@@ -463,9 +467,20 @@ fn a_child_ask_is_a_scoped_parent_approval_and_stop_cancels_it() {
             .unwrap()
             .is_empty());
         assert!(
-            start.elapsed() < Duration::from_secs(8),
-            "approval waited to expiry"
+            decision_latency.is_some_and(|elapsed| elapsed < Duration::from_secs(8)),
+            "handling the approval decision took {decision_latency:?}"
         );
+        if !stop {
+            assert!(
+                frames.iter().any(|(kind, data)| kind == "subagent_event"
+                    && data["event"]["type"] == "tool_result"
+                    && data["event"]["data"]["name"] == "glob"
+                    && data["event"]["data"]["output"]
+                        .as_str()
+                        .is_some_and(|out| !out.starts_with("error:"))),
+                "the approved tool did not run: {frames:?}"
+            );
+        }
     }
 }
 
@@ -509,10 +524,17 @@ fn leading_mention_routes_directly_and_keeps_utf8_result_under_eight_kib() {
 #[test]
 fn stop_interrupts_a_child_waiting_for_the_provider() {
     let (started, entered) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let held = std::sync::Mutex::new(held);
+    let replied = Arc::new(AtomicBool::new(false));
+    let response_started = replied.clone();
     let f = Fixture::new(move |body| {
         if body["model"] == "child" {
             started.send(()).unwrap();
-            std::thread::sleep(Duration::from_secs(6));
+            // Keep the provider response pending until after the client exits.
+            // A deadline only prevents a failed test from lingering.
+            let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(30));
+            response_started.store(true, Ordering::Release);
             return answer("late answer");
         }
         if last(&body)["role"] == "tool" {
@@ -521,10 +543,10 @@ fn stop_interrupts_a_child_waiting_for_the_provider() {
             tasks(&["wait for the provider"])
         }
     });
-    let duration = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let handle = scope.spawn(|| f.collect("stop fixture"));
         entered.recv_timeout(Duration::from_secs(10)).unwrap();
-        let at = Instant::now();
+        let stopped_at = Instant::now();
         assert_eq!(
             f.api
                 .handle(
@@ -536,6 +558,16 @@ fn stop_interrupts_a_child_waiting_for_the_provider() {
             200
         );
         let frames = handle.join().unwrap();
+        let stop_to_join = stopped_at.elapsed();
+        assert!(
+            !replied.load(Ordering::Acquire),
+            "Stop waited for the provider reply"
+        );
+        release.send(()).unwrap();
+        assert!(
+            stop_to_join < Duration::from_secs(2),
+            "Stop-to-join took {stop_to_join:?}"
+        );
         let finish = frames
             .iter()
             .find(|(kind, _)| kind == "subagent_finished")
@@ -559,9 +591,7 @@ fn stop_interrupts_a_child_waiting_for_the_provider() {
                 .any(|(_, data)| data.to_string().contains("late answer")),
             "{frames:?}"
         );
-        at.elapsed()
     });
-    assert!(duration < Duration::from_secs(2), "Stop took {duration:?}");
 }
 
 #[test]

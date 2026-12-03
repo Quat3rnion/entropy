@@ -338,6 +338,8 @@ fn project_and_provider_capacity_limit_simultaneous_siblings() {
                 soul_md: String::new(),
                 system_prompt: "Use the M87 second agent profile.".into(),
                 model: String::new(),
+                planner_model: None,
+                editor_model: None,
                 tool_allow: vec![],
                 scope: harness::agents::AgentScope::Project(f.project.clone()),
             })

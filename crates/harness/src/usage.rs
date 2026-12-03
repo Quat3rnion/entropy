@@ -108,6 +108,7 @@ pub struct UsageDetails {
     pub project_id: Option<String>,
     pub provider_id: Option<String>,
     pub model_id: Option<String>,
+    pub phase: Option<crate::model_routing::RunPhase>,
     pub kind: UsageKind,
     pub card_id: Option<String>,
     pub parent_session_id: Option<String>,
@@ -127,6 +128,7 @@ impl Default for UsageDetails {
             project_id: None,
             provider_id: None,
             model_id: None,
+            phase: None,
             kind: UsageKind::Other,
             card_id: None,
             parent_session_id: None,
@@ -234,7 +236,8 @@ impl UsageLedger {
                  cache_write_tokens INTEGER NOT NULL,
                  cost REAL,
                  latency_ms INTEGER NOT NULL,
-                 recorded_at TEXT NOT NULL
+                 recorded_at TEXT NOT NULL,
+                 phase TEXT
              );
              CREATE INDEX IF NOT EXISTS usage_records_session ON usage_records (session_id);
              CREATE INDEX IF NOT EXISTS usage_records_agent ON usage_records (agent);
@@ -262,6 +265,7 @@ impl UsageLedger {
             ("project_id", "TEXT"),
             ("provider_id", "TEXT"),
             ("model_id", "TEXT"),
+            ("phase", "TEXT"),
             ("kind", "TEXT NOT NULL DEFAULT 'other'"),
             ("card_id", "TEXT"),
             ("parent_session_id", "TEXT"),
@@ -328,9 +332,9 @@ impl UsageLedger {
                      id, session_id, attempt_id, agent, model, input_tokens, output_tokens,
                      cache_read_tokens, cache_write_tokens, cost, latency_ms, recorded_at,
                      project_id, provider_id, model_id, kind, card_id, reasoning_tokens,
-                     tool_calls, tool_errors, requests, errors, ttft_ms, parent_session_id, estimated
+                     tool_calls, tool_errors, requests, errors, ttft_ms, parent_session_id, estimated, phase
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                           ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+                           ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
             params![
                 record.id,
                 record.session_id,
@@ -359,6 +363,7 @@ impl UsageLedger {
                 details.ttft_ms.map(counter).transpose()?,
                 details.parent_session_id,
                 details.estimated,
+                details.phase.map(crate::model_routing::RunPhase::as_str),
             ],
         )
         .map_err(ledger_error)?;
@@ -418,13 +423,14 @@ impl UsageLedger {
         &self,
         attempt: &str,
         session: &str,
+        phase: Option<crate::model_routing::RunPhase>,
         rows: impl Iterator<Item = (String, String, BTreeMap<String, ToolCount>)>,
     ) -> Result<(), String> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(ledger_error)?;
         tx.execute(
-            "UPDATE usage_records SET session_id=?2 WHERE attempt_id=?1 AND session_id<>?2",
-            params![attempt, session],
+            "UPDATE usage_records SET session_id=?2 WHERE attempt_id=?1 AND session_id<>?2 AND phase IS ?3",
+            params![attempt, session, phase.map(crate::model_routing::RunPhase::as_str)],
         )
         .map_err(ledger_error)?;
         for (provider, model, tools) in rows {
@@ -432,9 +438,9 @@ impl UsageLedger {
                 continue;
             }
             let id = tx.query_row(
-                "SELECT id FROM usage_records WHERE attempt_id=?1 AND provider_id=?2 AND model_id=?3
+                "SELECT id FROM usage_records WHERE attempt_id=?1 AND provider_id=?2 AND model_id=?3 AND phase IS ?4
                  ORDER BY rowid DESC LIMIT 1",
-                params![attempt, provider, model], |r| r.get::<_, String>(0),
+                params![attempt, provider, model, phase.map(crate::model_routing::RunPhase::as_str)], |r| r.get::<_, String>(0),
             );
             let id = match id {
                 Ok(id) => id,
@@ -515,6 +521,7 @@ impl UsageLedger {
         provider: Option<&str>,
         model: Option<&str>,
         kind: Option<&str>,
+        phase: Option<crate::model_routing::RunPhase>,
         from: Option<DateTime<Utc>>,
         to: DateTime<Utc>,
         with_tools: bool,
@@ -525,12 +532,13 @@ impl UsageLedger {
                 "SELECT id, session_id, attempt_id, agent, model, input_tokens, output_tokens,
                     cache_read_tokens, cache_write_tokens, cost, latency_ms, recorded_at,
                     project_id, provider_id, model_id, kind, card_id, reasoning_tokens,
-                    tool_calls, tool_errors, requests, errors, ttft_ms, parent_session_id, estimated
+                    tool_calls, tool_errors, requests, errors, ttft_ms, parent_session_id, estimated, phase
              FROM usage_records
              WHERE (?1 IS NULL OR project_id = ?1) AND (?2 IS NULL OR provider_id = ?2)
                AND (?3 IS NULL OR COALESCE(model_id, model) = ?3)
                AND (?4 IS NULL OR kind = ?4)
                AND (?5 IS NULL OR recorded_at >= ?5) AND recorded_at < ?6
+               AND (?7 IS NULL OR phase = ?7)
              ORDER BY recorded_at, id",
             )
             .map_err(ledger_error)?;
@@ -544,7 +552,15 @@ impl UsageLedger {
             .to_string();
         let rows = stmt
             .query_map(
-                params![project, provider, model, kind, from_day, next_day],
+                params![
+                    project,
+                    provider,
+                    model,
+                    kind,
+                    from_day,
+                    next_day,
+                    phase.map(crate::model_routing::RunPhase::as_str)
+                ],
                 |row| {
                     Ok(StatsRecord {
                         usage: read_record(row)?,
@@ -552,6 +568,11 @@ impl UsageLedger {
                             project_id: row.get(12)?,
                             provider_id: row.get(13)?,
                             model_id: row.get(14)?,
+                            phase: match row.get::<_, Option<String>>(25)?.as_deref() {
+                                Some("planner") => Some(crate::model_routing::RunPhase::Planner),
+                                Some("editor") => Some(crate::model_routing::RunPhase::Editor),
+                                _ => None,
+                            },
                             kind: match row.get::<_, String>(15)?.as_str() {
                                 "chat" => UsageKind::Chat,
                                 "card" => UsageKind::Card,

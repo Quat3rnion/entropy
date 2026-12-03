@@ -3,6 +3,7 @@
 //! It cannot widen an allowlist or grant credentials the agent lacks.
 
 use crate::agents::AgentDefinition;
+use crate::model_routing::PhaseTarget;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -24,6 +25,10 @@ pub struct ExecutionOverride {
     /// None inherits the project plan mode.
     #[serde(default)]
     pub plan_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planner_model: Option<PhaseTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_model: Option<PhaseTarget>,
     /// Bound on consecutive failed automatic runs before the card is
     /// force-blocked by the circuit breaker. Default 3.
     pub auto_max_attempts: u32,
@@ -68,34 +73,54 @@ impl OverrideStore {
              CREATE TABLE IF NOT EXISTS execution_overrides (
                  card_id TEXT PRIMARY KEY, model TEXT, provider TEXT,
                  skills TEXT NOT NULL, tool_allow TEXT, credential_scope TEXT,
-                 revision INTEGER NOT NULL
+                 revision INTEGER NOT NULL,
+                 worktree INTEGER NOT NULL DEFAULT 0,
+                 base_branch TEXT,
+                 auto_run INTEGER NOT NULL DEFAULT 0,
+                 auto_max_attempts INTEGER NOT NULL DEFAULT 3,
+                 plan_mode INTEGER,
+                 planner_model TEXT,
+                 editor_model TEXT
              );",
         )
         .map_err(|e| OverrideError::Io(e.to_string()))?;
-        // Older stores predate worktree execution.
-        let _ = conn.execute(
-            "ALTER TABLE execution_overrides ADD COLUMN worktree INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE execution_overrides ADD COLUMN base_branch TEXT",
-            [],
-        );
-        // Older stores predate automatic runs.
-        let _ = conn.execute(
-            "ALTER TABLE execution_overrides ADD COLUMN auto_run INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE execution_overrides ADD COLUMN auto_max_attempts INTEGER NOT NULL DEFAULT 3",
-            [],
-        );
-        if !conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('execution_overrides') WHERE name = 'plan_mode')",
-            [], |row| row.get::<_, bool>(0),
-        ).map_err(|e| OverrideError::Io(e.to_string()))? {
-            conn.execute("ALTER TABLE execution_overrides ADD COLUMN plan_mode INTEGER", [])
+        let existing = {
+            let mut stmt = conn
+                .prepare("SELECT name FROM pragma_table_info('execution_overrides')")
                 .map_err(|e| OverrideError::Io(e.to_string()))?;
+            let names = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| OverrideError::Io(e.to_string()))?;
+            names
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| OverrideError::Io(e.to_string()))?
+        };
+        let columns = [
+            ("worktree", "INTEGER NOT NULL DEFAULT 0"),
+            ("base_branch", "TEXT"),
+            ("auto_run", "INTEGER NOT NULL DEFAULT 0"),
+            ("auto_max_attempts", "INTEGER NOT NULL DEFAULT 3"),
+            ("plan_mode", "INTEGER"),
+            ("planner_model", "TEXT"),
+            ("editor_model", "TEXT"),
+        ];
+        if columns
+            .iter()
+            .any(|(name, _)| !existing.iter().any(|column| column == name))
+        {
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| OverrideError::Io(e.to_string()))?;
+            for (name, definition) in columns {
+                if !existing.iter().any(|column| column == name) {
+                    tx.execute(
+                        &format!("ALTER TABLE execution_overrides ADD COLUMN {name} {definition}"),
+                        [],
+                    )
+                    .map_err(|e| OverrideError::Io(e.to_string()))?;
+                }
+            }
+            tx.commit().map_err(|e| OverrideError::Io(e.to_string()))?;
         }
         Ok(Self {
             conn: Mutex::new(conn),
@@ -181,14 +206,22 @@ impl OverrideStore {
             }
             None => None,
         };
+        let encode_target = |target: &Option<PhaseTarget>| {
+            target
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| OverrideError::Io(e.to_string()))
+        };
         conn.execute(
-            "INSERT INTO execution_overrides (card_id, model, provider, skills, tool_allow, credential_scope, worktree, base_branch, auto_run, auto_max_attempts, revision, plan_mode)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "INSERT INTO execution_overrides (card_id, model, provider, skills, tool_allow, credential_scope, worktree, base_branch, auto_run, auto_max_attempts, revision, plan_mode, planner_model, editor_model)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(card_id) DO UPDATE SET model=excluded.model, provider=excluded.provider,
                skills=excluded.skills, tool_allow=excluded.tool_allow,
                credential_scope=excluded.credential_scope, worktree=excluded.worktree,
                base_branch=excluded.base_branch, auto_run=excluded.auto_run,
-               auto_max_attempts=excluded.auto_max_attempts, revision=excluded.revision, plan_mode=excluded.plan_mode",
+               auto_max_attempts=excluded.auto_max_attempts, revision=excluded.revision, plan_mode=excluded.plan_mode,
+               planner_model=excluded.planner_model, editor_model=excluded.editor_model",
             params![
                 saved.card_id,
                 saved.model,
@@ -201,7 +234,9 @@ impl OverrideStore {
                 saved.auto_run as i64,
                 saved.auto_max_attempts as i64,
                 saved.revision as i64,
-                saved.plan_mode
+                saved.plan_mode,
+                encode_target(&saved.planner_model)?,
+                encode_target(&saved.editor_model)?,
             ],
         )
         .map_err(|e| OverrideError::Io(e.to_string()))?;
@@ -213,13 +248,19 @@ impl OverrideStore {
         card_id: &str,
     ) -> Result<Option<ExecutionOverride>, OverrideError> {
         conn.query_row(
-            "SELECT card_id, model, provider, skills, tool_allow, credential_scope, worktree, base_branch, auto_run, auto_max_attempts, revision, plan_mode
+            "SELECT card_id, model, provider, skills, tool_allow, credential_scope, worktree, base_branch, auto_run, auto_max_attempts, revision, plan_mode, planner_model, editor_model
              FROM execution_overrides WHERE card_id = ?1",
             params![card_id],
             |row| {
                 let skills: String = row.get(3)?;
                 let tools: Option<String> = row.get(4)?;
                 let revision: i64 = row.get(10)?;
+                let target = |index| {
+                    row.get::<_, Option<String>>(index)?
+                        .map(|text| serde_json::from_str::<PhaseTarget>(&text))
+                        .transpose()
+                        .map_err(|_| rusqlite::Error::InvalidQuery)
+                };
                 Ok(ExecutionOverride {
                     card_id: row.get(0)?,
                     model: row.get(1)?,
@@ -237,6 +278,8 @@ impl OverrideStore {
                     auto_max_attempts: row.get::<_, i64>(9)? as u32,
                     revision: revision as u64,
                     plan_mode: row.get(11)?,
+                    planner_model: target(12)?,
+                    editor_model: target(13)?,
                 })
             },
         )
@@ -262,6 +305,12 @@ impl OverrideStore {
         let mut effective = agent.clone();
         if let Some(model) = override_.model {
             effective.model = model;
+        }
+        if override_.planner_model.is_some() {
+            effective.planner_model = override_.planner_model;
+        }
+        if override_.editor_model.is_some() {
+            effective.editor_model = override_.editor_model;
         }
         if let Some(tools) = override_.tool_allow {
             effective.tool_allow = tools;

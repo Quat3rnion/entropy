@@ -15,6 +15,8 @@ fn agent() -> AgentDefinition {
         soul_md: "Careful coder.".to_string(),
         system_prompt: "Use tools.".to_string(),
         model: "default-model".to_string(),
+        planner_model: None,
+        editor_model: None,
         tool_allow: vec!["read".to_string(), "grep".to_string()],
         scope: AgentScope::Global,
     }
@@ -38,6 +40,8 @@ fn overrides_pin_model_narrow_tools_and_reject_widening() {
             worktree: false,
             auto_run: false,
             plan_mode: None,
+            planner_model: None,
+            editor_model: None,
             auto_max_attempts: 3,
             base_branch: None,
             revision: 0,
@@ -89,4 +93,29 @@ fn execution_override_is_exposed_through_the_api() {
     let parsed: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(parsed["revision"], 1);
     assert_eq!(parsed["model"], "pinned");
+}
+
+#[test]
+fn a_pre_worktree_override_keeps_its_values_through_phase_migration() {
+    let path = scratch_root().join(format!("m12-legacy-{}.db", Uuid::new_v4()));
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE execution_overrides (
+                card_id TEXT PRIMARY KEY, model TEXT, provider TEXT,
+                skills TEXT NOT NULL, tool_allow TEXT, credential_scope TEXT,
+                revision INTEGER NOT NULL
+             );
+             INSERT INTO execution_overrides VALUES ('card-legacy','old-model',NULL,'[]',NULL,NULL,4);",
+        ).unwrap();
+    }
+    let store = OverrideStore::open(&path).unwrap();
+    let row = store.get("card-legacy").unwrap().unwrap();
+    assert_eq!(row.model.as_deref(), Some("old-model"));
+    assert_eq!(row.revision, 4);
+    assert_eq!(row.auto_max_attempts, 3);
+    assert_eq!(row.planner_model, None);
+    assert_eq!(row.editor_model, None);
+    drop(store);
+    std::fs::remove_file(path).unwrap();
 }

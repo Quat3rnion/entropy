@@ -15,6 +15,30 @@ pub struct ModelTarget {
     pub model: String,
 }
 
+/// A scoped route or one explicit provider model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum PhaseTarget {
+    Route { route: String },
+    Direct { provider_id: String, model: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunPhase {
+    Planner,
+    Editor,
+}
+
+impl RunPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Planner => "planner",
+            Self::Editor => "editor",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelRoute {
     pub key: String,

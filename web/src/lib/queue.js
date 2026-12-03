@@ -39,7 +39,10 @@ export function queueItem(item, ctx = {}) {
     if (tgt?.type === 'prompt') { kindLabel = 'scheduled prompt'; name = `\u201c${excerpt(tgt.text) || 'empty prompt'}\u201d`; }
     else if (tgt?.type === 'card') { kindLabel = 'scheduled card'; name = cardName(tgt.id); ref = tgt.id; missing = !cards.has(tgt.id); }
     else { kindLabel = 'schedule'; missing = true; name = ctx.schedules === null || ctx.schedules === undefined ? 'A schedule (the schedule list is not loaded)' : s ? 'A schedule with no target' : 'A schedule that no longer exists'; }
-  } else if (kind === 'card') { name = cardName(id); missing = !cards.has(id); }
+  } else if (kind === 'card' || kind === 'card_phase') {
+    if (kind === 'card_phase') kindLabel = 'card phase';
+    name = cardName(id); missing = !cards.has(id);
+  }
   else { name = kind ? `A ${kind} item` : 'A queued item of unknown kind'; missing = true; }
   const pid = String(item?.project_id ?? '');
   return {id: item.id, kind, kindLabel, name, ref: short(ref), refFull: ref, missing, projectId: pid, project: pid ? (ctx.projectName?.(pid) || short(pid)) : 'no project', at: item?.enqueued_at ?? null};

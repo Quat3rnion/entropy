@@ -226,6 +226,9 @@ pub trait ModelAdapter: Send {
     fn context_budget(&self) -> Option<usize> {
         None
     }
+    fn phase_model(&self) -> Option<(String, Option<u64>, usize)> {
+        None
+    }
 }
 
 /// Deterministic model used by tests. Each call consumes one scripted reply.
@@ -361,6 +364,7 @@ pub struct RunOptions<'a> {
     pub effects: Option<&'a EffectLedger>,
     pub lifecycle: Option<&'a Lifecycle>,
     pub run_id: Option<&'a str>,
+    pub card_attempt: Option<&'a str>,
     pub providers: Option<&'a ProviderStore>,
     pub provider_id: Option<&'a str>,
     pub permissions: Option<&'a PermissionStore>,
@@ -400,6 +404,9 @@ pub struct RunOptions<'a> {
     pub tool_errors_to_model: bool,
     /// A planning turn cannot execute anything beyond read queries.
     pub plan_read_only: bool,
+    pub phase: Option<crate::model_routing::RunPhase>,
+    /// Keep the session and worker active after a successful intermediate phase.
+    pub continue_run: bool,
     pub checkpoint: Option<crate::checkpoints::RunScope<'a>>,
     #[doc(hidden)]
     pub subagent: Option<SubagentRun<'a>>,
@@ -436,6 +443,7 @@ impl Default for RunOptions<'_> {
             effects: None,
             lifecycle: None,
             run_id: None,
+            card_attempt: None,
             providers: None,
             provider_id: None,
             permissions: None,
@@ -454,6 +462,8 @@ impl Default for RunOptions<'_> {
             observer: None,
             tool_errors_to_model: false,
             plan_read_only: false,
+            phase: None,
+            continue_run: false,
             checkpoint: None,
             subagent: None,
             task_parent: None,
@@ -815,9 +825,11 @@ impl AgentLoop {
             .checkpoint
             .as_ref()
             .and_then(|scope| scope.card)
+            .map(|(_, attempt)| attempt)
+            .or(options.card_attempt)
             .map_or_else(
                 || format!("attempt-{}", uuid::Uuid::new_v4()),
-                |(_, attempt)| attempt.into(),
+                str::to_owned,
             );
         let session_id = options.session_id.map(str::to_string);
         let call_policy = options.permissions.map(|store| CallPolicy {
@@ -1013,6 +1025,7 @@ impl AgentLoop {
                 details: UsageDetails {
                     project_id: Some(project.into()),
                     kind: options.usage_kind,
+                    phase: options.phase,
                     card_id: scope.card_id.map(str::to_string),
                     parent_session_id: options
                         .subagent
@@ -1124,7 +1137,7 @@ impl AgentLoop {
                     }
                     if let Some((sessions, id)) = session_scope {
                         if sessions
-                            .deliver_injection(id, Some(InjectionKind::Stop), false)
+                            .deliver_injection(id, Some(InjectionKind::Stop), false, false)
                             .map_err(|e| AgentError::Tool(e.to_string()))?
                             .is_some()
                         {
@@ -1148,9 +1161,9 @@ impl AgentLoop {
                             }
                         }
                         let next = if turn_complete {
-                            sessions.deliver_injection(id, None, true)
+                            sessions.deliver_injection(id, None, true, !options.continue_run)
                         } else if steering {
-                            sessions.deliver_injection(id, Some(InjectionKind::Steer), true)
+                            sessions.deliver_injection(id, Some(InjectionKind::Steer), true, false)
                         } else {
                             Ok(None)
                         };
@@ -1212,7 +1225,21 @@ impl AgentLoop {
                     // the budget, compact mechanically before the next inference.
                     // The system prompt and the recent window survive; the elided
                     // middle is summarized so constraints and open work survive.
+                    let phase_model = options
+                        .phase
+                        .and_then(|phase| adapter.phase_model().map(|model| (phase, model)));
+                    let overhead = phase_model
+                        .as_ref()
+                        .map_or(0, |(_, (_, _, size))| *size + 8 * messages.len());
                     if let Some(budget) = adapter.context_budget().or(options.context_budget) {
+                        // The provider request allows up to 4096 output tokens.
+                        let budget = match phase_model.as_ref() {
+                            Some((_, (_, Some(window), _))) => {
+                                budget.min(window.saturating_sub(4096) as usize)
+                            }
+                            _ => budget,
+                        };
+                        let budget = budget.saturating_sub(overhead);
                         let mut tokens: usize =
                             messages.iter().map(crate::chat_tools::message_tokens).sum();
                         if tokens > budget {
@@ -1344,6 +1371,18 @@ impl AgentLoop {
                             messages = compacted;
                             tool_image_positions = remapped_positions;
                         }
+                        if phase_model.is_some()
+                            && messages
+                                .iter()
+                                .map(crate::chat_tools::message_tokens)
+                                .sum::<usize>()
+                                > budget
+                        {
+                            return Err(AgentError::Tool(
+                                "The phase input and tools do not fit the model context window."
+                                    .into(),
+                            ));
+                        }
                     }
 
                     let direct = first_task.is_some();
@@ -1357,6 +1396,24 @@ impl AgentLoop {
                             ledger.charge_model_call(card).map_err(AgentError::Tool)?;
                         }
                         requests += 1;
+                        if let Some((phase, (model, window, _))) = phase_model {
+                            let event = crate::chat_model::ChatEvent::RunModel {
+                                phase,
+                                model,
+                                window,
+                                estimated_input: messages
+                                    .iter()
+                                    .map(crate::chat_tools::message_tokens)
+                                    .sum::<usize>()
+                                    + overhead,
+                            };
+                            if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
+                                sessions
+                                    .append(id, "run_model", &event.clone().wire().1.to_string())
+                                    .map_err(|err| AgentError::Tool(err.to_string()))?;
+                            }
+                            notify(options.observer, event);
+                        }
                         let result = adapter
                             .infer_with_spending(&messages, spending.as_ref())
                             .inspect_err(|_| {
@@ -2248,7 +2305,8 @@ impl AgentLoop {
             TraceOutcome::Failed
         };
         if let Some((lifecycle, run_id)) = options.lifecycle.zip(options.run_id).filter(|_| {
-            !options.defer_terminal_handoff && !matches!(result, Err(AgentError::SpendingPaused(_)))
+            !(options.defer_terminal_handoff || options.continue_run && result.is_ok())
+                && !matches!(result, Err(AgentError::SpendingPaused(_)))
         }) {
             let kind = if result.is_err() {
                 TerminalKind::Blocked
@@ -2284,7 +2342,7 @@ impl AgentLoop {
             } else {
                 SessionStatus::Failed
             };
-            if !sessions.is_stopped(id) {
+            if !(sessions.is_stopped(id) || options.continue_run && result.is_ok()) {
                 let _ = sessions.set_status(id, status);
             }
         }
@@ -2366,6 +2424,7 @@ impl AgentLoop {
                                 .filter(|m| !m.is_empty())
                         }),
                         kind: options.usage_kind,
+                        phase: options.phase,
                         card_id: options
                             .interactions
                             .and_then(|scope| scope.card_id.map(str::to_string))

@@ -39,6 +39,8 @@ impl Fixture {
                 soul_md: String::new(),
                 system_prompt: "Build the assigned deliverable.".into(),
                 model: String::new(),
+                planner_model: None,
+                editor_model: None,
                 tool_allow: vec!["attributed_edit".into(), "read".into()],
                 scope: AgentScope::Project(project.clone()),
             })

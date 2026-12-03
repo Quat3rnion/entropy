@@ -176,6 +176,8 @@ fn planning_refuses_a_forged_delegate_call_without_creating_children() {
             soul_md: String::new(),
             system_prompt: "Work on the assigned card.".into(),
             model: String::new(),
+            planner_model: None,
+            editor_model: None,
             tool_allow: vec!["attributed_edit".into()],
             scope: AgentScope::Project(f.project.clone()),
         })

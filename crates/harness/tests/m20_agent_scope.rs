@@ -8,6 +8,8 @@ fn definition(name: &str, scope: AgentScope) -> AgentDefinition {
         soul_md: format!("# {name}"),
         system_prompt: format!("Follow the {name} instructions."),
         model: "local/test".into(),
+        planner_model: None,
+        editor_model: None,
         tool_allow: vec!["read".into()],
         scope,
     }

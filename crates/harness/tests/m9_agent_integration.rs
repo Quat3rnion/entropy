@@ -33,6 +33,8 @@ fn agent(name: &str, allow: &[&str]) -> AgentDefinition {
         soul_md: format!("{name} values careful evidence."),
         system_prompt: "Use tools, then finish with text.".to_string(),
         model: String::new(),
+        planner_model: None,
+        editor_model: None,
         tool_allow: allow.iter().map(|s| s.to_string()).collect(),
         scope: harness::agents::AgentScope::Global,
     }

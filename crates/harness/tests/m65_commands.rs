@@ -185,6 +185,8 @@ fn a_command_selects_agent_and_model_and_sends_only_the_expanded_user_turn() {
             soul_md: String::new(),
             system_prompt: "Reviewer-specific system instructions.".into(),
             model: String::new(),
+            planner_model: None,
+            editor_model: None,
             tool_allow: vec!["read".into()],
         })
         .unwrap();

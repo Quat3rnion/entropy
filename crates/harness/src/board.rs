@@ -123,6 +123,7 @@ pub enum BlockKind {
     Capability,
     Transient,
     WaitingOnForge,
+    WaitingOnModel,
     ForgeNeedsInput,
     WaitingOnChildren,
     SpendingLimit,
@@ -137,6 +138,7 @@ impl BlockKind {
             Self::Capability => "capability",
             Self::Transient => "transient",
             Self::WaitingOnForge => "waiting_on_forge",
+            Self::WaitingOnModel => "waiting_on_model",
             Self::ForgeNeedsInput => "forge_needs_input",
             Self::WaitingOnChildren => "waiting_on_children",
             Self::SpendingLimit => "spending_limit",
@@ -990,7 +992,9 @@ impl Board {
         }
         let source = if card.status == CardStatus::Blocked && to == CardStatus::Ready {
             Self::reject_spending_unblock(&tx, id)?;
-            Self::active_block_source(&tx, id)?
+            let source = Self::active_block_source(&tx, id)?;
+            Self::reject_queued_model(&tx, id)?;
+            source
         } else {
             None
         };
@@ -1175,6 +1179,7 @@ impl Board {
         let mut card = Self::card_in(&tx, id)?;
         publication::require_idle(&tx, id)?;
         Self::reject_spending_unblock(&tx, id)?;
+        Self::reject_queued_model(&tx, id)?;
         let source = Self::active_block_source(&tx, id)?;
         if !(card.status == CardStatus::Blocked
             || (card.status == CardStatus::Todo && source.is_some()))
@@ -1696,6 +1701,7 @@ impl Board {
                         "capability" => Ok(BlockKind::Capability),
                         "transient" => Ok(BlockKind::Transient),
                         "waiting_on_forge" => Ok(BlockKind::WaitingOnForge),
+                        "waiting_on_model" => Ok(BlockKind::WaitingOnModel),
                         "forge_needs_input" => Ok(BlockKind::ForgeNeedsInput),
                         "waiting_on_children" => Ok(BlockKind::WaitingOnChildren),
                         "spending_limit" => Ok(BlockKind::SpendingLimit),
@@ -1900,6 +1906,55 @@ impl Board {
         )
         .optional()
         .map_err(board_io)
+    }
+
+    pub(crate) fn release_for_model_phase(
+        &self,
+        attempt: &str,
+        handoff: &str,
+    ) -> Result<bool, BoardError> {
+        self.release_attempt_with_block(attempt, Some((BlockKind::WaitingOnModel, handoff)))
+    }
+
+    pub(crate) fn model_phase_wait(&self, card: &str) -> Result<Option<String>, BoardError> {
+        self.lock()?
+            .query_row(
+                "SELECT reason FROM blocks JOIN cards ON cards.id=blocks.card_id
+             WHERE card_id=?1 AND cards.status='blocked' AND kind='waiting_on_model' AND active",
+                [card],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(board_io)
+    }
+
+    fn reject_queued_model(conn: &Connection, card: &str) -> Result<(), BoardError> {
+        let waiting: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM blocks WHERE card_id=?1 AND kind='waiting_on_model' AND active)",
+            [card], |row| row.get(0),
+        ).map_err(board_io)?;
+        if waiting {
+            return Err(BoardError::Io(
+                "This card is waiting in its model provider queue.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cancel_model_phase(
+        &self,
+        card: &str,
+        handoff: &str,
+        reason: &str,
+    ) -> Result<(), BoardError> {
+        self.lock()?
+            .execute(
+                "UPDATE OR REPLACE blocks SET kind='needs_input', reason=?3
+             WHERE card_id=?1 AND kind='waiting_on_model' AND reason=?2 AND active",
+                params![card, handoff, reason],
+            )
+            .map_err(board_io)?;
+        Ok(())
     }
 
     pub(crate) fn update_forge_wait(

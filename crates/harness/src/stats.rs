@@ -393,6 +393,12 @@ pub(crate) fn report(
     let project = param("project").filter(|id| id != "all");
     let provider = param("provider");
     let model = param("model");
+    let phase = match param("phase").as_deref() {
+        Some("planner") => Some(crate::model_routing::RunPhase::Planner),
+        Some("editor") => Some(crate::model_routing::RunPhase::Editor),
+        None => None,
+        _ => return Err("phase must be planner or editor".into()),
+    };
     if [&project, &provider, &model]
         .into_iter()
         .any(|v| v.as_ref().is_some_and(|s| s.trim().is_empty()))
@@ -404,6 +410,7 @@ pub(crate) fn report(
         provider.as_deref(),
         model.as_deref(),
         kind.as_deref(),
+        phase,
         from,
         to,
         true,
@@ -456,6 +463,7 @@ fn aggregate(
     let mut provider_counts = BTreeMap::<_, Counts>::new();
     let mut project_counts = BTreeMap::<_, ProjectCounts>::new();
     let mut kinds = BTreeMap::<_, Counts>::new();
+    let mut phases = BTreeMap::<_, Counts>::new();
     let mut agents = BTreeMap::<_, Counts>::new();
     let mut tools = BTreeMap::<_, ToolCount>::new();
     let mut priced_rows = Vec::with_capacity(rows.len());
@@ -510,6 +518,12 @@ fn aggregate(
             agents.entry(u.agent.as_str()).or_default(),
         ] {
             group.add(row, input_tokens, &cost, savings);
+        }
+        if let Some(phase) = d.phase {
+            phases
+                .entry(phase.as_str())
+                .or_default()
+                .add(row, input_tokens, &cost, savings);
         }
         for (tool, count) in &d.tools {
             let entry = tools.entry(tool.as_str()).or_default();
@@ -598,6 +612,14 @@ fn aggregate(
             })
         })
         .collect();
+    let by_phase: Vec<_> = phases
+        .iter()
+        .map(|(&phase, g)| {
+            json!({
+                "phase":phase, "requests":g.requests, "tokens":g.tokens(), "cost":g.cost()
+            })
+        })
+        .collect();
     let tools: Vec<_> = tools
         .iter()
         .map(|(&tool, counts)| {
@@ -633,7 +655,7 @@ fn aggregate(
             "avg_latency_ms":total.avg_latency(),"avg_ttft_ms":total.avg_ttft(),"output_tps":total.tps()
         },
         "series":series,"series_by_model":series_by_model,"by_model":by_model,"by_provider":by_provider,
-        "by_project":by_project,"by_kind":by_kind,"by_agent":by_agent,"tools":tools,"heatmap":heatmap,
+        "by_project":by_project,"by_kind":by_kind,"by_agent":by_agent,"by_phase":by_phase,"tools":tools,"heatmap":heatmap,
         "pricing":{"source":"models.dev","fetched_at":status.fetched_at,"last_error":status.last_error,
                    "models_known":status.models_known}
     }))
