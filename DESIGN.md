@@ -659,6 +659,9 @@ must read what will change first.
   controller's role table. With sign-in off every action stays enabled. A 403
   that still arrives shows the controller text in the normal error note; a 401
   returns to the sign-in screen (`api()` reports it) and keeps the view.
+  Provider OAuth is an exception: it always requires an authenticated operator.
+  Show the vendor's verification link and user code, or the browser sign-in
+  link and a paste field. Access and refresh tokens stay on the controller.
 - **Capacity is not failure.** A request the controller refused because a
   limit is reached (a provider at its concurrency cap: "Model busy") is
   warning-toned (`.note.warn`, `data-tone="warn"`), apart from real failures,

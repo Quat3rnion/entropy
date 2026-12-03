@@ -1,6 +1,6 @@
-// M7.20: provider capabilities (the capability:<key> markers in a provider's models list), the Google (Antigravity) sign-in, the capability
+// M7.20: provider capabilities (the capability:<key> markers in a provider's models list), legacy sign-in reference editing, the capability
 // tools in Chat's @ list, the GitLab lists' Retry and the Language servers empty state. The controller is MOCKED with page.route: no test
-// reaches Google or a model endpoint, and the read-only pass writes nothing.
+// reaches a model endpoint, and the read-only pass writes nothing.
 const {suite, assert, BASE} = require('../lib.cjs');
 const {json} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
@@ -8,32 +8,22 @@ const H = require('./orchestrator.cjs').helpers;
 const noOverflow = async t => { const w = await t.page.evaluate(() => document.documentElement.scrollWidth); assert.ok(w <= t.vp.width, 'page overflows horizontally: ' + w); };
 const VP = ['desktop', 'tablet', 'mobile'];
 const BLOB = {algorithm: 'AES-256-GCM', nonce: 'bm9uY2U', ciphertext: 'Y2lwaGVy'};
-const LEAK = '1//0gLEAKEDrefreshTOKEN|rising-fact-p41fc';
 const cc = async (t, name) => { await t.open({view: 'settings'}); await t.page.locator('.cc-nav').getByRole('button', {name, exact: true}).click(); await t.page.waitForTimeout(300); };
 const card = (t, id) => t.page.locator(`[data-provider="${id}"]`);
 
 const GEM = {id: 'prv-gem-1', name: 'Gemini key', kind: 'hosted', model: 'gemini-2.5-flash', endpoint: 'https://generativelanguage.googleapis.com', protocol: 'gemini', auth: {type: 'inline', secret: BLOB}, models: ['gemini-2.5-flash', 'gemini-2.5-pro', 'capability:web_search'], enabled: true};
 const OAI = {id: 'prv-oai-1', name: 'Images', kind: 'hosted', model: 'gpt-image-1', endpoint: 'https://img.example/v1', protocol: 'openai', auth: {type: 'env', var: 'IMG_KEY'}, models: ['gpt-image-1'], enabled: true};
 const ANT = {id: 'prv-ant-1', name: 'Claude', kind: 'hosted', model: 'claude', endpoint: 'https://api.anthropic.com', protocol: 'anthropic', auth: {type: 'inline', secret: BLOB}, models: ['claude'], enabled: true};
-const AGP = {id: 'prv-ag-1', name: 'Antigravity (Google)', kind: 'hosted', model: 'gemini-2.5-flash', endpoint: 'https://cloudcode-pa.googleapis.com', protocol: 'gemini', auth: {type: 'antigravity', refresh_pair: BLOB}, models: [], enabled: true};
+const AGP = {id: 'prv-ag-1', name: 'Antigravity (Google)', kind: 'hosted', model: 'gemini-2.5-flash', endpoint: 'https://cloudcode-pa.googleapis.com', protocol: 'gemini', auth: {type: 'antigravity'}, models: [], enabled: true};
 
-// Behaves like c711d68: PUT replaces the record; refresh REPLACES models with what the endpoint lists (markers dropped); the Antigravity start
-// answers a Google URL; exchange with name+endpoint creates a Gemini provider and never returns the pair; without them it returns the pair.
-function fakeProv(t, seed, {exchange = 'create', exchangeFail = '', putFail = '', startUrl = null} = {}) {
-  const st = {list: seed.map(p => JSON.parse(JSON.stringify(p))), calls: [], exchange, exchangeFail, putFail, opened: []};
+// PUT replaces the record; a model refresh can drop capability markers.
+function fakeProv(t, seed, {putFail = ''} = {}) {
+  const st = {list: seed.map(p => JSON.parse(JSON.stringify(p))), calls: [], putFail};
   t.page.route(/\/api\/providers(\/.*)?(\?.*)?$/, async r => {
     const req = r.request(), m = req.method(), u = new URL(req.url()), parts = u.pathname.split('/').filter(Boolean).slice(2), body = req.postData() ? JSON.parse(req.postData()) : null;
     if (m !== 'GET') st.calls.push({m, path: u.pathname.replace('/api', ''), body});
     if (!parts.length) return json(r, st.list);
     if (parts[0] === 'presets') return json(r, []);
-    if (parts[0] === 'antigravity' && parts[1] === 'start') return json(r, {url: startUrl ?? `https://accounts.google.com/o/oauth2/v2/auth?client_id=x&state=eyJ2ZXJpZmllciI6InYifQ&project=${u.searchParams.get('project')}`, verifier: 'v', redirect_uri: 'http://localhost:51121/oauth-callback'});
-    if (parts[0] === 'antigravity' && parts[1] === 'exchange') {
-      if (st.exchangeFail) return json(r, {error: st.exchangeFail}, 400);
-      if (!body.code || !body.state) return json(r, {error: 'code and state are required'}, 400);
-      if (st.exchange === 'legacy') return json(r, {refresh_pair: LEAK, sensitive: 'store this in a provider auth immediately; it grants Google access', project_id: 'rising-fact-p41fc', email: 'op@example.com', expires_at: 1900000000});
-      const p = {id: 'prv-ag-new', name: body.name, kind: 'hosted', model: body.model, endpoint: body.endpoint, protocol: 'gemini', auth: {type: 'antigravity', refresh_pair: BLOB}, models: [], enabled: true}; st.list.push(p);
-      return json(r, {created: true, provider: p, project_id: 'rising-fact-p41fc', email: 'op@example.com'});
-    }
     const p = st.list.find(x => x.id === parts[0]);
     if (parts[1] === 'auth') return json(r, p.auth.type === 'env' ? {status: 'missing', source: 'env:' + p.auth.var} : {status: 'present'});
     if (parts[1] === 'models' && parts[2] === 'refresh') { p.models = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-3-pro']; return json(r, {id: p.id, ok: true, status: 200, models: p.models, error: null}); }
@@ -68,38 +58,14 @@ module.exports = suite('capabilities', [
     await g.getByRole('button', {name: /Refresh the models/}).click(); await g.locator('[data-caps-restored]').waitFor(); assert.match(await g.locator('[data-caps-restored]').innerText(), /dropped the capability markings \(web_search\)[\s\S]*put back/);
     const restore = st.calls.filter(c => c.m === 'PUT').at(-1); assert.deepEqual(restore.body.models, ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-3-pro', 'capability:web_search']); assert.ok(await g.locator('[data-cap="web_search"] input').isChecked());
   }},
-  {name: 'capabilities: editing a provider keeps its models and markers, a Gemini protocol and a Google sign-in; the edit form offers Keep Google sign-in only', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+  {name: 'capabilities: editing a provider keeps its models and markers, a Gemini protocol and a Google sign-in; the edit form offers Keep sign-in only', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeProv(t, [{...AGP, models: ['gemini-2.5-flash', 'capability:web_search']}]); await cc(t, 'Providers'); const a = card(t, AGP.id); await a.locator('[data-caps]').waitFor(); assert.match(await a.locator('[data-ref]').innerText(), /Google sign-in \(Antigravity\)/);
-    await a.getByRole('button', {name: /^Edit provider/}).click(); const f = t.page.locator('#pv-form'); await f.waitFor(); const cred = f.getByRole('group', {name: 'Credential'}); assert.deepEqual(await cred.getByRole('button').allInnerTexts(), ['Keep Google sign-in']);
+    await a.getByRole('button', {name: /^Edit provider/}).click(); const f = t.page.locator('#pv-form'); await f.waitFor(); const cred = f.getByRole('group', {name: 'Credential'}); assert.deepEqual(await cred.getByRole('button').allInnerTexts(), ['Keep sign-in']);
     assert.equal(await f.getByRole('group', {name: 'Protocol'}).locator('[aria-pressed=true]').innerText(), 'Gemini (generateContent)'); await f.getByLabel('Name').fill('Google renamed'); await f.getByRole('button', {name: 'Save changes'}).click(); await t.page.waitForTimeout(400);
-    const put = st.calls.find(c => c.m === 'PUT'); assert.deepEqual(put.body.auth, {type: 'antigravity', refresh_pair: BLOB}); assert.equal(put.body.protocol, 'gemini'); assert.deepEqual(put.body.models, ['gemini-2.5-flash', 'capability:web_search']); assert.equal(put.body.name, 'Google renamed');
+    const put = st.calls.find(c => c.m === 'PUT'); assert.deepEqual(put.body.auth, {type: 'antigravity'}); assert.equal(put.body.protocol, 'gemini'); assert.deepEqual(put.body.models, ['gemini-2.5-flash', 'capability:web_search']); assert.equal(put.body.name, 'Google renamed');
   }},
 
-  // ================= Antigravity sign-in =================
-  {name: 'antigravity: Open asks the controller for the Google URL and opens it in a new tab with a visible fallback link; pasting the callback address finds the code and state; Create sends {code, state, name, endpoint, model} and shows the account', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const st = fakeProv(t, [GEM]); await t.page.addInitScript(() => { window.__opened = []; window.open = (u, n, f) => { window.__opened.push([u, n, f]); return null; }; }); await cc(t, 'Providers'); const ag = t.page.locator('[data-antigravity]'); await ag.waitFor();
-    await ag.locator('[data-ag-start]').click(); await ag.locator('[data-ag-opened]').waitFor(); const opened = await t.page.evaluate(() => window.__opened); assert.equal(opened.length, 1); assert.match(opened[0][0], /^https:\/\/accounts\.google\.com\//); assert.equal(opened[0][1], '_blank'); assert.match(opened[0][2], /noopener/);
-    assert.match(opened[0][0], new RegExp('project=' + t.data.projectId)); const link = ag.locator('[data-ag-link]'); assert.equal(await link.getAttribute('rel'), 'noopener noreferrer'); assert.equal(await link.getAttribute('href'), opened[0][0]);
-    const go = ag.locator('[data-ag-exchange]'); assert.ok(await go.isDisabled()); await ag.locator('[data-ag-paste]').fill('http://localhost:51121/oauth-callback?code=4/0Ab'); assert.match(await ag.locator('[data-problem]').innerText(), /no code and state/);
-    await ag.locator('[data-ag-paste]').fill('http://localhost:51121/oauth-callback?state=eyJ2ZXJpZmllciI6InYifQ&code=4/0Ab-CODE&scope=email');
-    await ag.locator('[data-ag-parsed]').waitFor(); await go.click(); await ag.locator('[data-ag-created]').waitFor();
-    assert.deepEqual(st.calls.find(c => c.path.endsWith('/exchange')).body, {code: '4/0Ab-CODE', state: 'eyJ2ZXJpZmllciI6InYifQ', name: 'Antigravity (Google)', endpoint: 'https://cloudcode-pa.googleapis.com', model: 'gemini-2.5-flash'});
-    assert.match(await ag.locator('[data-ag-created]').innerText(), /Signed in[\s\S]*Antigravity \(Google\)[\s\S]*op@example\.com[\s\S]*rising-fact-p41fc/); assert.equal(await ag.locator('[data-ag-paste]').inputValue(), '', 'the one-time code stays in the field');
-    await card(t, 'prv-ag-new').locator('[data-caps]').waitFor(); assert.deepEqual(await card(t, 'prv-ag-new').locator('[data-cap]').evaluateAll(es => es.map(e => e.dataset.cap)), ['web_search', 'image_generate', 'image_edit']);
-    assert.ok(!(await t.page.locator('main').innerText()).includes('Y2lwaGVy')); await t.shot(`cap-antigravity-${t.vpName}.png`); await noOverflow(t);
-  }},
-  {name: 'antigravity: a legacy answer carrying the refresh pair is refused: it is never shown or kept, a warning says so, and no provider is claimed', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    fakeProv(t, [GEM], {exchange: 'legacy'}); await t.page.addInitScript(() => { window.open = () => null; }); await cc(t, 'Providers'); const ag = t.page.locator('[data-antigravity]');
-    await ag.locator('[data-ag-paste]').fill('code=abc&state=def'); await ag.locator('[data-ag-exchange]').click(); await ag.locator('[data-ag-leaked]').waitFor();
-    assert.match(await ag.locator('[data-ag-leaked]').innerText(), /sent a credential[\s\S]*discarded it without showing or storing it[\s\S]*No provider was created/); assert.equal(await ag.locator('[data-ag-created]').count(), 0);
-    const html = await t.page.content(); assert.ok(!html.includes('LEAKEDrefresh'), 'the refresh pair is in the page'); assert.ok(!(await t.page.evaluate(() => JSON.stringify(localStorage) + JSON.stringify(sessionStorage))).includes('LEAKED'));
-    const receipts = await t.page.evaluate(() => document.body.innerText); assert.ok(!receipts.includes('LEAKED')); await t.shot('cap-antigravity-legacy.png');
-  }},
-  {name: 'antigravity: a refused exchange shows the controller error; a start address that is not Google is not opened', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    fakeProv(t, [GEM], {exchangeFail: 'Google refused the code: invalid_grant', startUrl: 'https://evil.example/login'}); await t.page.addInitScript(() => { window.__opened = []; window.open = u => { window.__opened.push(u); return null; }; }); await cc(t, 'Providers'); const ag = t.page.locator('[data-antigravity]');
-    await ag.locator('[data-ag-start]').click(); await ag.locator('[data-ag-start-error]').waitFor(); assert.match(await ag.locator('[data-ag-start-error]').innerText(), /not a Google sign-in page/); assert.deepEqual(await t.page.evaluate(() => window.__opened), []);
-    await ag.locator('[data-ag-paste]').fill('code=abc&state=def'); await ag.locator('[data-ag-exchange]').click(); await ag.locator('[data-ag-error]').waitFor(); assert.match(await ag.locator('[data-ag-error]').innerText(), /invalid_grant \(400\)/);
-  }},
+  // Provider sign-in flows are covered by m797.
 
   // ================= Chat @ list =================
   {name: 'chat: the capability tools come from GET /api/tools records like every other tool and appear in the @ list; nothing is added that the controller did not send', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, fn: async t => {

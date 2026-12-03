@@ -19,6 +19,9 @@ export function minimumRole(method, path) {
   const m = String(method ?? 'GET').toUpperCase(), s = segments(path), area = s[0] ?? '';
   if (area === 'auth') return ['password', 'settings', 'users'].includes(s[1]) ? 'owner' : 'viewer';
   if (area === 'checkpoints') return 'operator';
+  if (area === 'providers' && ((s[1] === 'oauth' && s[2] !== 'settings')
+      || (m === 'PUT' && s[1] === 'oauth' && s[3] === 'claude')
+      || (m === 'DELETE' && s[2] === 'oauth'))) return 'operator';
   if (area === 'plugins' && s[2] === 'storage') return 'admin';
   if (area === 'hosts' && s[1] === 'keys') return 'operator';
   if (m === 'GET' && area === 'projects' && s[2] === 'recipes' && s[3] === 'references') return 'operator';

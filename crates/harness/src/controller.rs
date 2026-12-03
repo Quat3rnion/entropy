@@ -2489,7 +2489,7 @@ impl Controller {
                 if !probe.models.is_empty() && !probe.models.contains(&provider.model) {
                     provider.model = probe.models[0].clone();
                 }
-                let _ = self.providers.upsert(&provider);
+                let _ = self.providers.save_model_discovery(&provider);
             }
         }
         Ok(probe)
@@ -2527,7 +2527,9 @@ impl Controller {
                 .get(id)
                 .ok()
                 .flatten()
-                .filter(&usable)
+                .filter(|provider| {
+                    usable(provider) || (provider.enabled && provider.auth.oauth_preset().is_some())
+                })
                 .map(|provider| (provider, Vec::new()));
         }
         let mut keys: Vec<&str> = Vec::new();
@@ -2745,7 +2747,14 @@ impl Controller {
                     .get(&target.provider_id)
                     .ok()
                     .flatten()
-                    .filter(&usable)?;
+                    .filter(|provider| {
+                        usable(provider)
+                            || (provider.enabled
+                                && provider.auth.oauth_preset().is_some()
+                                && (!(policy.offline || policy.local_only)
+                                    || provider.kind
+                                        == crate::provider_config::ProviderKind::Local))
+                    })?;
                 provider.model = target.model;
                 Some(provider)
             })?;

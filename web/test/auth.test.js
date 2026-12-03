@@ -14,6 +14,9 @@ const TABLE = [
   ['PATCH', '/api/projects/p/settings', 'admin'], ['GET', '/api/cards/c1/review/comments', 'viewer'],
   ['POST', '/api/cards/c1/review/approve', 'operator'], ['PATCH', '/api/cards/c1/review/comments/a', 'operator'],
   ['POST', '/api/permissions/approvals/a1/approve', 'operator'], ['PUT', '/api/permissions/policy', 'admin'],
+  ['POST', '/api/providers/oauth/start', 'operator'], ['GET', '/api/providers/oauth/attempts/a', 'operator'],
+  ['POST', '/api/providers/oauth/attempts/a/paste', 'operator'], ['PUT', '/api/providers/oauth/apps/entra', 'operator'],
+  ['PUT', '/api/providers/oauth/settings/claude', 'operator'], ['DELETE', '/api/providers/p/oauth', 'operator'],
   ...ADMIN_AREAS.map(a => ['POST', `/api/${a}`, 'admin']), ['DELETE', '/api/providers/x', 'admin'], ['PUT', '/api/lsp/rust', 'admin'], ['PUT', '/api/model-routes/r', 'admin']
 ];
 

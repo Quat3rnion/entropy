@@ -6,7 +6,6 @@
 
 pub mod agent;
 pub mod agents;
-pub mod antigravity;
 pub mod assembler;
 pub mod attribution;
 pub mod auth;
@@ -76,6 +75,7 @@ pub mod pricing;
 pub mod profiles;
 pub mod provider_capabilities;
 pub mod provider_config;
+pub mod provider_oauth;
 pub mod provider_presets;
 pub mod provider_queue;
 pub mod publish;

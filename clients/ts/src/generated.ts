@@ -13467,7 +13467,111 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/providers/antigravity/exchange": {
+    "/api/providers/oauth/apps/{preset}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * PUT providers/oauth/apps/{preset}
+         * @description Requires an authenticated operator. Credentials are never part of the response.
+         */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    preset: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ProviderAppRegistration"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ProviderAppSaved"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/providers/oauth/attempts/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * GET providers/oauth/attempts/{id}
+         * @description Requires an authenticated operator. Credentials are never part of the response.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ProviderSignIn"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/providers/oauth/attempts/{id}/paste": {
         parameters: {
             query?: never;
             header?: never;
@@ -13476,27 +13580,32 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** POST providers/antigravity/exchange */
+        /**
+         * POST providers/oauth/attempts/{id}/paste
+         * @description Requires an authenticated operator. Credentials are never part of the response.
+         */
         post: {
             parameters: {
                 query?: never;
                 header?: never;
-                path?: never;
+                path: {
+                    id: string;
+                };
                 cookie?: never;
             };
-            requestBody?: {
+            requestBody: {
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["ProviderSignInPaste"];
                 };
             };
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["ProviderSignIn"];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -13516,17 +13625,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/providers/antigravity/start": {
+    "/api/providers/oauth/callback": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** GET providers/antigravity/start */
+        /**
+         * GET providers/oauth/callback
+         * @description Consumes an unexpired, single-use state from an authenticated operator's sign-in attempt. A cross-site redirect does not need a session cookie.
+         */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    state?: string;
+                    code?: string;
+                    error?: string;
+                };
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -13534,12 +13650,12 @@ export interface paths {
             requestBody?: never;
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["ProviderSignInCallback"];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -13555,6 +13671,155 @@ export interface paths {
         };
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/providers/oauth/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET providers/oauth/settings */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ProviderSignInSettings"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/providers/oauth/settings/claude": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * PUT providers/oauth/settings/claude
+         * @description Requires an authenticated operator. Credentials are never part of the response.
+         */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ClaudeSignInSwitch"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ClaudeSignInSwitch"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/providers/oauth/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * POST providers/oauth/start
+         * @description Requires an authenticated operator. Credentials are never part of the response.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ProviderSignInStart"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ProviderSignIn"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
         delete?: never;
         options?: never;
         head?: never;
@@ -13733,57 +13998,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/providers/{id}/antigravity/refresh": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** POST providers/{id}/antigravity/refresh */
-        post: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            responses: {
-                /** @description Successful controller response. */
-                "2XX": {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": unknown;
-                    };
-                };
-                /** @description Controller rejected the request. */
-                default: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Error"];
-                    };
-                };
-            };
-        };
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/providers/{id}/auth": {
         parameters: {
             query?: never;
@@ -13924,6 +14138,56 @@ export interface paths {
             };
         };
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/providers/{id}/oauth": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * DELETE providers/{id}/oauth
+         * @description Requires an authenticated operator. Credentials are never part of the response.
+         */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ProviderSignOut"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
         options?: never;
         head?: never;
         patch?: never;
@@ -17032,6 +17296,9 @@ export interface components {
             thinking?: string;
             tool_calls: string[];
         };
+        ClaudeSignInSwitch: {
+            enabled: boolean;
+        };
         Credentials: {
             name: string;
             /** Format: password */
@@ -17177,6 +17444,71 @@ export interface components {
             id: string;
             instructions?: string[];
             name: string;
+        };
+        ProviderAppRegistration: {
+            client_id: string;
+            client_secret?: string;
+            /** Format: uri */
+            redirect_uri?: string;
+            /** Format: uuid */
+            tenant?: string;
+        };
+        ProviderAppSaved: {
+            /** @constant */
+            configured: true;
+        };
+        ProviderSignIn: {
+            /** Format: uri */
+            authorize_url?: string;
+            id: string;
+            /** @description Seconds between the controller's vendor poll requests. */
+            interval?: number;
+            message?: string;
+            /** @enum {string} */
+            method?: "device" | "pkce";
+            paste_code?: boolean;
+            provider_id?: string;
+            /** @enum {string} */
+            status: "pending" | "complete" | "expired" | "denied" | "failed";
+            user_code?: string;
+            /** Format: uri */
+            verification_url?: string;
+        };
+        ProviderSignInCallback: {
+            message: string;
+        };
+        ProviderSignInPaste: {
+            /** @description Complete redirect URL or the one-time code from the vendor's paste page. */
+            redirect: string;
+        };
+        ProviderSignInSettings: {
+            allow_claude: boolean;
+            apps: {
+                [key: string]: boolean;
+            };
+        };
+        ProviderSignInStart: {
+            /**
+             * Format: uri
+             * @description OpenRouter controller callback URL (HTTPS or loopback HTTP).
+             */
+            callback_uri?: string;
+            /** @description Required for new providers. */
+            model?: string;
+            name?: string;
+            preset: string;
+            /** @description Google Cloud project ID for Vertex AI. */
+            project?: string;
+            /** @description An existing sign-in to reconnect. */
+            provider_id?: string;
+            /** @description Azure OpenAI resource name for Entra. */
+            resource?: string;
+        };
+        ProviderSignOut: {
+            /** @constant */
+            signed_out: true;
+            /** @enum {string} */
+            vendor_revocation: "revoked" | "not_supported" | "not_signed_in" | "failed";
         };
         Session: {
             agent: string;

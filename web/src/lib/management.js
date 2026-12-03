@@ -50,10 +50,10 @@ export function providerPayload(f) {
 }
 
 // An auth object that PUT may send: references and the encrypted blob the controller handed out. Never a plaintext value.
-// Antigravity (Google sign-in) holds an encrypted refresh pair; it goes back exactly as read, or the PUT would drop the sign-in.
-export const keepAuth = a => (a?.type === 'inline' && a.secret ? {type: 'inline', secret: a.secret} : a?.type === 'antigravity' && a.refresh_pair ? {type: 'antigravity', refresh_pair: a.refresh_pair} : a?.type === 'env' ? {type: 'env', var: a.var} : a?.type === 'file' ? {type: 'file', path: a.path} : {type: 'none'});
+// The controller keeps both OAuth and legacy Antigravity sign-ins by type.
+export const keepAuth = a => (a?.type === 'inline' && a.secret ? {type: 'inline', secret: a.secret} : a?.type === 'oauth' ? {type: 'oauth'} : a?.type === 'antigravity' ? {type: 'antigravity'} : a?.type === 'env' ? {type: 'env', var: a.var} : a?.type === 'file' ? {type: 'file', path: a.path} : {type: 'none'});
 
-export const authRef = auth => (!auth || auth.type === 'none' ? 'none' : auth.type === 'env' ? `env ${auth.var}` : auth.type === 'file' ? `file ${auth.path}` : auth.type === 'inline' ? 'key stored encrypted on the controller (never shown)' : auth.type === 'antigravity' ? 'Google sign-in (Antigravity), stored encrypted on the controller (never shown)' : 'unknown');
+export const authRef = auth => (!auth || auth.type === 'none' ? 'none' : auth.type === 'env' ? `env ${auth.var}` : auth.type === 'file' ? `file ${auth.path}` : auth.type === 'inline' ? 'key stored encrypted on the controller (never shown)' : auth.type === 'oauth' ? 'OAuth sign-in (tokens stay on the controller)' : auth.type === 'antigravity' ? 'Google sign-in (Antigravity), stored encrypted on the controller (never shown)' : 'unknown');
 
 export const keyProblem = text => {
   const s = String(text ?? '');
@@ -82,6 +82,8 @@ export function authInfo(s) {
     case 'not_required': return {label: 'no credential needed', tone: 'info'};
     case 'missing': return {label: `credential missing (${s.source ?? 'reference'})`, tone: 'bad'};
     case 'invalid': return {label: `credential invalid (${s.source ?? 'reference'}${s.reason ? ': ' + s.reason : ''})`, tone: 'bad'};
+    case 'sign_in_expired': return {label: 'sign-in expired', tone: 'warn'};
+    case 'signed_out': return {label: 'signed out', tone: 'warn'};
     default: return {label: 'not checked', tone: 'unknown'};
   }
 }

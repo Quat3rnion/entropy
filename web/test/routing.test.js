@@ -8,7 +8,7 @@ const P = [{id: 'prv-1', name: 'Main', model: 'big-1', enabled: true, protocol: 
 
 test('the protocol follows the preset kind; other kinds are openai-compatible unless the address names anthropic', () => {
   assert.equal(presetProtocol({kind: 'openai', base_url: 'https://api.openai.com'}), 'openai'); assert.equal(presetProtocol({kind: 'anthropic', base_url: ''}), 'anthropic');
-  assert.equal(presetProtocol({kind: 'gemini', base_url: 'https://g.example'}), 'openai'); assert.equal(presetProtocol({kind: 'cohere', base_url: 'https://proxy.example/anthropic'}), 'anthropic'); assert.equal(presetProtocol(null), 'openai');
+  assert.equal(presetProtocol({kind: 'gemini', base_url: 'https://g.example'}), 'gemini'); assert.equal(presetProtocol({kind: 'cohere', base_url: 'https://proxy.example/anthropic'}), 'anthropic'); assert.equal(presetProtocol(null), 'openai');
   assert.equal(protocolOf({}), 'openai'); assert.equal(protocolOf({protocol: 'anthropic'}), 'anthropic'); assert.equal(protocolOf({protocol: 'weird'}), 'openai');
 });
 test('a provider payload carries the protocol when the form has one and never a key field', () => {
