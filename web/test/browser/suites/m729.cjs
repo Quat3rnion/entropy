@@ -144,7 +144,7 @@ module.exports = suite('m729', [
       {at, role: 'tool', text: 'legacy plain output'}, {at, role: 'assistant', text: 'Done.'}];
     t.page.route(/\/api\/board\?/, r => json(r, {cards, decisions: []}));
     t.page.route(new RegExp(`/api/projects/${p}/cards(\\?.*)?$`), r => json(r, cards));
-    t.page.route(/\/api\/cards\/card-m729-ran(\/[a-z-]+)?$/, r => { const u = r.request().url(); return json(r, /\/(events|patch|attempts)$/.test(u) ? [] : u.endsWith('card-m729-ran') ? cards[0] : {}); });
+    t.page.route(/\/api\/cards\/card-m729-ran(\/[a-z-]+)?$/, r => { const u = r.request().url(); return json(r, /\/(events|patch|attempts)$/.test(u) ? [] : u.endsWith('card-m729-ran') ? cards[0] : u.endsWith('/best-of') ? null : {}); }); // a card with no best-of batch reads null, as the controller answers
     t.page.route(/\/api\/checks\/card-m729-ran$/, r => json(r, []));
     t.page.route(/\/api\/cards\/card-m729-ran\/transcript(\?.*)?$/, r => json(r, {session: S, runs: [S.id], entries}));
     await t.open({view: 'board'}); await t.openDrawer('Card in zen');

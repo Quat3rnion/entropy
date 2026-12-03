@@ -166,7 +166,7 @@ module.exports = suite('forge', [
     await s.getByRole('group', {name: 'Kind'}).getByRole('button', {name: 'Merge request'}).click(); await t.page.waitForTimeout(300); assert.ok(st.gets.some(g => g.startsWith('/forge/merge_requests') && g.includes('state=opened')));
   }},
   {name: 'card inspector: without a saved GitLab project the section says so and points to the GitLab page; no forge list is requested', viewports: ['desktop'], needs: ['project', 'cards'], allowResourceErrors: true, fn: async t => {
-    const st = fakeForge(t); await t.open(); await t.openDrawer(C(t).title); await t.page.locator('#insp-links').click(); await t.page.locator('[data-card-no-gitlab]').waitFor(); assert.match(await t.page.locator('[data-no-card-links]').innerText(), /No GitLab issue or merge request/);
+    const st = fakeForge(t); await t.open(); await t.openDrawer(C(t).title); await t.page.locator('#insp-links').click(); await t.page.locator('[data-card-no-gitlab]').waitFor(); assert.match(await t.page.locator('[data-no-card-links]').innerText(), /No forge items are linked to this card/); // forge-neutral since GitHub links (70d025f)
     assert.ok(!st.gets.some(g => /\/forge\/(issues|merge_requests)/.test(g))); await t.page.locator('[data-card-no-gitlab]').getByRole('button', {name: 'GitLab page'}).click(); await t.page.waitForTimeout(300); assert.ok(await t.page.locator('[data-gitlab]').isVisible());
   }},
   {name: 'board: a card with GitLab links shows a badge per link (issue #iid, merge request !iid) in kanban and list, from one project-wide link request, not one per card', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], allowResourceErrors: true, boardMode: 'kanban', fn: async t => {

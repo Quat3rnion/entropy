@@ -80,7 +80,7 @@ module.exports = suite('console', [
     // M773: agents whose names match are listed before the tools; step down to the first tool.
     const skip = await list.getByRole('option').evaluateAll(es => es.findIndex(e => e.dataset.sugKind === 'tool')); for (let i = 0; i < skip; i++) await t.page.keyboard.press('ArrowDown'); await t.page.keyboard.press('Enter');
     assert.equal(await box.inputValue(), 'run @read {}'); assert.equal(await box.evaluate(e => e.selectionStart), 11); assert.equal(st.calls.length, 0, 'accepting a suggestion sent the message'); await t.page.keyboard.type('"path":"/a"'); assert.equal(await box.inputValue(), 'run @read {"path":"/a"}');
-    await box.fill('@read {"path":"/a"}'); await t.page.keyboard.press('Enter'); await conv(t).locator('.msg[data-role=tool]').waitFor(); assert.deepEqual(st.calls.at(-1), {project_id: t.data.projectId, input: '@read {"path":"/a"}'});
+    await box.fill('@read {"path":"/a"}'); await t.page.keyboard.press('Enter'); await conv(t).locator('.msg[data-role=tool]').waitFor(); assert.deepEqual(st.calls.at(-1), H.chatBody(t, {input: '@read {"path":"/a"}'}));
   }},
   {name: '@tool: an @ inside a word is not a tool; Escape closes the list; a failed or missing tool catalog is said so', needs: ['project'], allowResourceErrors: true, fn: async t => {
     fakeChat(t, {toolsStatus: 404}); await chatOpen(t); assert.match(await t.page.locator('.composer').innerText(), /Tools could not be loaded, so they are not suggested: .*not found \(404\)/); await composer(t).fill('@'); assert.equal(await t.page.locator('[role=option][data-sug-kind=tool]').count(), 0); // Agents may still be listed.

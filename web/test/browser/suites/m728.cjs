@@ -123,7 +123,7 @@ module.exports = suite('m728', [
     t.page.route(/\/api\/cards\/card-m728-[a-z]+(\/[a-z-]+)?$/, r => {
       const u = r.request().url(), id = /card-m728-[a-z]+/.exec(u)[0];
       if (/\/(events|patch|attempts)$/.test(u)) return json(r, []);
-      return json(r, u.endsWith(id) ? cards.find(c => c.id === id) : {});
+      return json(r, u.endsWith(id) ? cards.find(c => c.id === id) : u.endsWith('/best-of') ? null : {}); // a card with no best-of batch reads null, as the controller answers
     });
     t.page.route(/\/api\/checks\/card-m728-[a-z]+$/, r => json(r, []));
     t.page.route(/\/api\/cards\/card-m728-[a-z]+\/transcript(\?.*)?$/, r => {

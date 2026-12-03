@@ -155,7 +155,7 @@ module.exports = suite('m775', [
     const cards = [{id: 'card-m775', project_id: p, title: 'Parent with messages', body: '', status: 'running', priority: 1, dependencies: [], created_at: A},
       {id: 'card-m775c', project_id: p, title: 'Child: run the tests', body: '', status: 'review', priority: 1, dependencies: [], created_at: A}];
     t.page.route(/\/api\/board\?/, r => json(r, {cards, decisions: []})); t.page.route(new RegExp(`/api/projects/${p}/cards(\\?.*)?$`), r => json(r, cards));
-    t.page.route(/\/api\/cards\/card-m775c?(\/[a-z-]+)?(\?.*)?$/, r => { const u = r.request().url(); if (/\/transcript/.test(u)) return /card-m775c\//.test(u) ? json(r, null) : json(r, {session: {id: 'ses-m775r', status: 'running', created_at: A}, runs: ['ses-m775r'], entries}); if (/\/(events|patch|attempts)$/.test(u)) return json(r, []); return json(r, cards.find(c => u.includes(c.id + '?') || u.endsWith(c.id)) ?? {}); });
+    t.page.route(/\/api\/cards\/card-m775c?(\/[a-z-]+)?(\?.*)?$/, r => { const u = r.request().url(); if (/\/transcript/.test(u)) return /card-m775c\//.test(u) ? json(r, null) : json(r, {session: {id: 'ses-m775r', status: 'running', created_at: A}, runs: ['ses-m775r'], entries}); if (/\/best-of$/.test(u)) return json(r, null); if (/\/(events|patch|attempts)$/.test(u)) return json(r, []); return json(r, cards.find(c => u.includes(c.id + '?') || u.endsWith(c.id)) ?? {}); });
     t.page.route(/\/api\/checks\/card-m775c?$/, r => json(r, []));
     const st = fakeMessages(t, {threads: [THREADS[0]], byThread: {40: T40}, rows: [ROW(SENT, {read_by: [{address: 'reader', read_at: at(4)}]})]});
     await t.open({view: 'board'}); await t.openDrawer('Parent with messages'); const tr = t.page.locator('[data-card-transcript]');

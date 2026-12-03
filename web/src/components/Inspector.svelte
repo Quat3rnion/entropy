@@ -215,6 +215,7 @@
             <dt>Evidence</dt>
             <dd>{#if !checks}unavailable{:else if !checks.length}<code class="state not_run">not_run</code>{:else if failed}<code class="state failed">failed</code> ({failed} of {checks.length}){:else if checks.some(c => c.state !== 'passed')}<code class="state not_run">not_run</code> ({checks.filter(c => c.state !== 'passed').length} of {checks.length} not passed){:else}<code class="state passed">passed</code> ({checks.length} recorded){/if}</dd>
           </dl>
+          <p class="hint">The controller enforces the policy.<InfoNote topic="publishing" data-publish-note>The controller enforces the publication policy and runs every publish step; this tab shows its state. Effect records (idempotency keys) cannot be looked up here: the controller has no endpoint that lists them, and the keys are opaque hashes. They are not typed in by hand.</InfoNote></p>
           <ContractPanel events={d.events} checks={d.checks} compact />
         {:else if ui.tab === 'conversations'}
           {#key card.id}<ConversationsView project={card.project_id} card={card.id} />{/key}

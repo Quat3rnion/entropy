@@ -63,9 +63,9 @@ module.exports = suite('workflow', [
     for (const s of ['triage', 'todo', 'archived']) if (present.includes(s)) assert.ok(await t.page.locator(`table.data tr.grp [data-status="${s}"]`).count() === 1, s + ' lane missing');
     await t.shot('wf-board-lanes.png');
   }},
-  {name: 'status filter has all eleven statuses with counts; All excludes archived until shown', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {
+  {name: 'status filter has all twelve statuses with counts; All excludes archived until shown', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {
     await t.open(); const g = t.page.getByRole('group', {name: 'Status filter'}); const names = (await g.getByRole('button').allInnerTexts()).map(x => x.replace(/\s+\d+$/, '').trim());
-    assert.deepEqual(names, ['All', 'triage', 'todo', 'draft', 'ready', 'running', 'paused', 'blocked', 'review', 'done', 'canceled', 'archived']);
+    assert.deepEqual(names, ['All', 'triage', 'todo', 'draft', 'ready', 'running', 'plan_ready', 'paused', 'blocked', 'review', 'done', 'canceled', 'archived']);
     const now = await fresh(t), archived = now.filter(c => c.status === 'archived').length, total = now.length;
     assert.equal(Number((await g.getByRole('button', {name: /^All/}).innerText()).replace(/\D/g, '')), total - archived);
     for (const s of ['triage', 'todo', 'archived']) assert.equal(Number((await g.getByRole('button', {name: new RegExp('^' + s)}).innerText()).replace(/\D/g, '')), now.filter(c => c.status === s).length, s + ' count');

@@ -164,7 +164,7 @@ module.exports = suite('m773', [
     const entries = [{at, role: 'user', text: 'Fix it.'}, {at, role: 'subagent', text: JSON.stringify(entry)}, {at, role: 'assistant', text: 'Stopped.'}];
     const cards = [{id: 'card-m773', project_id: p, title: 'Card with a subagent', body: '', status: 'review', priority: 1, dependencies: [], created_at: at}];
     t.page.route(/\/api\/board\?/, r => json(r, {cards, decisions: []})); t.page.route(new RegExp(`/api/projects/${p}/cards(\\?.*)?$`), r => json(r, cards));
-    t.page.route(/\/api\/cards\/card-m773(\/[a-z-]+)?(\?.*)?$/, r => { const u = r.request().url(); if (/\/transcript/.test(u)) return json(r, {session: {id: 'ses-m773r', status: 'stopped', created_at: at}, runs: ['ses-m773r'], entries}); if (/\/(events|patch|attempts)$/.test(u)) return json(r, []); return json(r, /card-m773$/.test(u) ? cards[0] : {}); });
+    t.page.route(/\/api\/cards\/card-m773(\/[a-z-]+)?(\?.*)?$/, r => { const u = r.request().url(); if (/\/transcript/.test(u)) return json(r, {session: {id: 'ses-m773r', status: 'stopped', created_at: at}, runs: ['ses-m773r'], entries}); if (/\/(events|patch|attempts)$/.test(u)) return json(r, []); if (/\/best-of$/.test(u)) return json(r, null); return json(r, /card-m773$/.test(u) ? cards[0] : {}); });
     t.page.route(/\/api\/checks\/card-m773$/, r => json(r, []));
     H.fakeChat(t, {sessions: [{...H.SESS('ses-m773k', 'Run the tests', 'stopped'), agent: 'tester', parent_id: 'ses-m773r'}, H.SESS('ses-m773r', 'card run', 'stopped')], transcript: {'ses-m773k': [{at, role: 'assistant', text: 'Running.'}], 'ses-m773r': entries}});
     t.page.route(/\/api\/sessions\/[^/]+\/injections$/, r => json(r, []));

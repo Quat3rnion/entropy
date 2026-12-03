@@ -134,7 +134,7 @@ module.exports = suite('m725', [
       if (r.request().method() === 'POST' && u.endsWith('/release')) { posts.push(u); card = {...card, status: 'ready'}; stalled = []; return json(r, card); }
       if (u.endsWith('/attempts')) return json(r, [{id: 'attempt-st', card_id: card.id, reserved_at: at, finished_at: card.status === 'running' ? null : at}]);
       if (/\/(events|patch)$/.test(u)) return json(r, []);
-      return json(r, u.endsWith('card-m725-st') ? card : {});
+      return json(r, u.endsWith('card-m725-st') ? card : u.endsWith('/best-of') ? null : {}); // a card with no best-of batch reads null, as the controller answers
     });
     t.page.route(/\/api\/checks\/card-m725-st$/, r => json(r, []));
     await t.open({view: 'board'}); await t.page.locator('tr', {hasText: 'Stalled seed card'}).locator('.cell-title').click();

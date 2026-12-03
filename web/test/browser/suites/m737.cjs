@@ -74,7 +74,9 @@ async function snapshot(t, name, html) {
   const file = path.join(FIX, `m737-comfy-${name}.html`);
   if (process.env.M737_RECORD === '1') { fs.mkdirSync(FIX, {recursive: true}); fs.writeFileSync(file, html.trim() + '\n'); return; }
   assert.ok(fs.existsSync(file), `no comfy snapshot ${file}; record it with M737_RECORD=1 against the reference build`);
-  const want = fs.readFileSync(file, 'utf8').trim(); html = html.trim();
+  // Attribute order carries no meaning (Svelte may emit spread and static attributes in another order), so each tag's attributes are sorted on both sides.
+  const sortAttrs = h => h.replace(/<([a-z][a-z0-9-]*)((?:\s+[^\s=>]+(?:="[^"]*")?)+)\s*(\/?)>/gi, (m, tag, attrs, slash) => `<${tag} ${attrs.trim().match(/[^\s=>]+(?:="[^"]*")?/g).sort().join(' ')}${slash}>`);
+  const want = sortAttrs(fs.readFileSync(file, 'utf8').trim()); html = sortAttrs(html.trim());
   if (html !== want) {
     let i = 0; while (i < html.length && html[i] === want[i]) i++;
     assert.fail(`Comfy markup changed (${name}) at ${i}:\n want …${want.slice(Math.max(0, i - 120), i + 160)}\n got  …${html.slice(Math.max(0, i - 120), i + 160)}`);
@@ -243,7 +245,7 @@ module.exports = suite('m737', [
       {at, role: 'tool', text: JSON.stringify({name: 'read', arguments: {path: 'web/login.svelte'}, output: '     1\t<form>\n'})}, {at, role: 'assistant', text: 'Done.'}];
     t.page.route(/\/api\/board\?/, r => json(r, {cards, decisions: []}));
     t.page.route(new RegExp(`/api/projects/${p}/cards(\\?.*)?$`), r => json(r, cards));
-    t.page.route(/\/api\/cards\/card-m737-ran(\/[a-z-]+)?$/, r => { const u = r.request().url(); return json(r, /\/(events|patch|attempts)$/.test(u) ? [] : u.endsWith('card-m737-ran') ? cards[0] : {}); });
+    t.page.route(/\/api\/cards\/card-m737-ran(\/[a-z-]+)?$/, r => { const u = r.request().url(); return json(r, /\/(events|patch|attempts)$/.test(u) ? [] : u.endsWith('card-m737-ran') ? cards[0] : u.endsWith('/best-of') ? null : {}); }); // a card with no best-of batch reads null, as the controller answers
     t.page.route(/\/api\/checks\/card-m737-ran$/, r => json(r, []));
     t.page.route(/\/api\/cards\/card-m737-ran\/transcript(\?.*)?$/, r => json(r, {session: S, runs: [S.id], entries}));
     await t.open({view: 'board'}); await t.openDrawer('Card in compact');
