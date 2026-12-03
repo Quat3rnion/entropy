@@ -1,0 +1,74 @@
+M90 — Reusable project environments
+
+Behavior
+
+- Control Center → Environments manages project-scoped definitions and shows setup
+  status, revision, output, image size, and last use. Writes require the operator
+  role. The project default and the card override use searchable selections.
+- A card attempt records its selected environment and image. Shell tools, tests,
+  formatters, and the verifier use the pinned image. Bubblewrap stays the default.
+- Setup builds and containers have durable intent before Docker creates them.
+  A setup failure or interrupted build needs an explicit rebuild. Restart removes
+  containers from this controller's recorded intents.
+- Commands run as non-root with no Docker socket, no privileged mode, no added
+  capabilities, an isolated network by default, a read-only root, and limits of
+  two CPUs, 2 GiB memory, and 256 processes. The checkout, tmpfs, and named caches
+  supply writable storage. Setup can write the image but not the checkout.
+- Setup never receives stored secrets. During execution the controller sends
+  resolved secrets over attach stdin, not as Docker configuration, image
+  metadata, or files. Docker logging is off, and the controller redacts values in
+  captured output. Use trusted images and code when granting secrets.
+
+Limits
+
+- The controller uses a local Docker daemon. Use an image with a POSIX shell,
+  base64, and timeout. Dockerfile builds use committed files and require network
+  permission because Docker's offline RUN flag does not prevent registry or
+  frontend fetches. Local base images can be prepared and run without network.
+- Streaming language servers and persistent terminal state are not available in
+  Docker environments. Use the default sandbox for those tools.
+
+Verification
+
+Rust commands ran in systemd-run --user --collect --wait --pipe
+-p LimitNOFILE=65536 with build-gate.sh quiet and:
+  TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-wt-envs-target
+  CARGO_BUILD_JOBS=2 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0
+  ENTROPY_REQUIRE_DOCKER=1
+
+RED: cargo test -p harness --test m90_environments
+     environment_management_requires_operator_and_is_project_scoped -- --nocapture
+  The baseline returned 404 for operator create; the test expected 201.
+
+GREEN: cargo test -p harness --test m90_environments -- --nocapture
+  8 passed, 0 failed, 0 ignored on Docker 29.10.1, with local alpine:3.23.
+  Covers image reuse, script changes, writable caches, managed shell, verifier,
+  offline and local-only policy, non-root, Docker socket absence, resource limits,
+  runtime-only secrets, role checks, Stop during shell and verification, restart
+  after a killed controller, and the repository Dockerfile path.
+
+Focused regression: cargo test -p harness --test m3_agent --test m3_4_verifier
+  --test m35_tooling --test m38_lsp --test m61_sandbox --test m79_review_loop
+  --test m81_steer_queue --test m90_environments -- --nocapture
+  m3_agent 4, m3_4_verifier 2, m35 8, m38 5, m61 9, m79 3, m81 6.
+  All passed. The additional Stop-in-verification assertion passed in the final
+  standalone m90 run above.
+
+cargo fmt --all -- --check: passed.
+
+Web: npm test passed 485 tests. npm run build passed (1.64 s). The browser ran
+against the scratch stack with SUITES=m790 GREP='m790 ' SKIP_BUILD=1:
+5 passed, 0 failed, 0 skipped. Management tested at desktop and mobile.
+Screenshots:
+  /arboretum/entropy-wt-envs-shots/m790-environments-desktop.png
+  /arboretum/entropy-wt-envs-shots/m790-environments-mobile.png
+
+Workspace: cargo test --workspace --no-fail-fast
+  Exit 0. 572 passed, 0 failed, 3 ignored (top-level test results).
+  The known M2.5 SIGABRT and Stop-to-join timing problems did not recur in
+  this service run. The final changes to test image cleanup and build labels
+  were checked by a second required-Docker m90 run: 8 passed, 0 failed.
+
+Cleanup: restored web/dist and the three generated Rust evidence files.
+Removed this lane's Docker test objects, including untagged image layers,
+and the scratch Cargo target directory. The existing Alpine image was kept.

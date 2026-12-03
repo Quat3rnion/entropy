@@ -428,6 +428,8 @@ pub struct RunOptions<'a> {
     pub deadline: Option<std::time::Instant>,
     #[doc(hidden)]
     pub defer_terminal_handoff: bool,
+    #[doc(hidden)]
+    pub environment: Option<&'a crate::environments::Runtime>,
 }
 
 impl Default for RunOptions<'_> {
@@ -475,6 +477,7 @@ impl Default for RunOptions<'_> {
             card_budget: None,
             deadline: None,
             defer_terminal_handoff: false,
+            environment: None,
         }
     }
 }
@@ -714,7 +717,11 @@ impl AgentLoop {
             .or_else(|| ctx.services.agent.clone())
             .unwrap_or_else(|| "worker".to_string());
         #[cfg(target_os = "linux")]
-        let mut terminal_brief = String::new();
+        let mut terminal_brief = if options.environment.is_some() {
+            "\n\nThis run uses a Docker environment. Commands start fresh; terminal state is not kept. The checkout is the working directory.\n".into()
+        } else {
+            String::new()
+        };
         #[cfg(target_os = "linux")]
         let inherited_workstation = options
             .subagent
@@ -722,7 +729,7 @@ impl AgentLoop {
             .and_then(|child| child.workstation);
         #[cfg(target_os = "linux")]
         let workstation = if let (false, Some(interactions), Some(project)) = (
-            options.plan_read_only,
+            options.plan_read_only || options.environment.is_some(),
             options.interactions,
             ctx.services.project.as_deref(),
         ) {
@@ -736,6 +743,7 @@ impl AgentLoop {
                     settings,
                     state_dir: Some(controller.dir.clone()),
                     read_only: false,
+                    environment: None,
                 };
                 let station = crate::workstation::Workstation::open(
                     &controller.dir,
@@ -814,6 +822,7 @@ impl AgentLoop {
                 }),
                 observer: options.observer,
                 cancellation: cancellation.as_ref(),
+                environment: options.environment,
                 chat_session: options.task_parent,
                 chat_input: options.audit_goal.unwrap_or(goal),
                 chat_attachments: options.task_attachments,
@@ -1076,6 +1085,7 @@ impl AgentLoop {
                                         settings,
                                         read_only: true,
                                         state_dir: ctx.services.state_dir.clone(),
+                                        environment: options.environment.cloned(),
                                     },
                                     focus.clone(),
                                     budget,

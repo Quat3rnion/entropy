@@ -91,6 +91,18 @@ impl SecretStore {
         self.decrypt(&serde_json::from_str(&encrypted).map_err(|e| e.to_string())?)
     }
 
+    pub(crate) fn named_refs(&self, project: &str) -> Result<Vec<String>, String> {
+        let db = self.named_connection()?;
+        let mut stmt = db
+            .prepare("SELECT name FROM secrets WHERE project=?1 ORDER BY name")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([project], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|e| e.to_string())
+    }
+
     pub fn encrypt(&self, plaintext: &str) -> Result<EncryptedSecret, String> {
         let nonce = Nonce::<Aes256Gcm>::try_generate()
             .map_err(|_| "Cannot generate a random secret nonce")?;

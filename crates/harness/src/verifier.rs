@@ -53,6 +53,10 @@ fn run(
     let script = format!("exec 2>&1\n{command}");
     match sandbox.run(dir, "sh", &["-c", &script], &[], None, ".verify-target") {
         Ok(out) => {
+            if let Some(reason) = out.interrupted {
+                notices.push(reason.into());
+                return (CheckOutcome::NotRun, reason.into());
+            }
             if let Some(reason) = out.unconfined {
                 notices.push(format!("unconfined: {reason}"));
             }

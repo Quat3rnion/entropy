@@ -17,6 +17,7 @@
   import Receipts from './Receipts.svelte';
   import ProjectLocation from './ProjectLocation.svelte';
   import ProjectPlanMode from './ProjectPlanMode.svelte';
+  import EnvironmentsPanel from './EnvironmentsPanel.svelte';
   import RepoMapSettings from './RepoMapSettings.svelte';
   import SpendingForm from './SpendingForm.svelte';
   import PathField from './PathField.svelte';
@@ -31,7 +32,7 @@
   const GROUPS = [
     ['Controller', 'Global', 'These settings belong to the controller and apply to every project.', [['health', 'Health'], ['security', 'Security'], ['auth', 'Access'], ['notifications', 'Notifications'], ['usage', 'Usage'], ['runtime', 'Runtime'], ['lsp', 'Language servers']]],
     ['Models and agents', 'Global and project', 'Providers and tool permissions are global. Agents are global, and a project can override one by name.', [['providers', 'Providers'], ['agents', 'Agents'], ['permissions', 'Tool permissions']]],
-    ['Project', 'Project', 'These settings belong to the open project.', [['location', 'Project location'], ['project', 'Publication policy'], ['spending', 'Spending limits'], ['schedules', 'Schedules']]],
+    ['Project', 'Project', 'These settings belong to the open project.', [['location', 'Project location'], ['project', 'Publication policy'], ['environments', 'Environments'], ['spending', 'Spending limits'], ['schedules', 'Schedules']]],
     ['This browser', 'Browser only', 'These live in this browser or this tab. The controller does not keep them.', [['display', 'Display'], ['receipts', "This tab's action log"]]]
   ];
   // Sections whose changes need the admin role while sign-in is on (lib/auth.js mirrors the controller's table).
@@ -209,6 +210,8 @@
       <ProjectPlanMode />
       <RepoMapSettings />
 
+    {:else if ui.cc === 'environments'}
+      <EnvironmentsPanel />
     {:else if ui.cc === 'agents'}
       <AgentsView />
 

@@ -162,6 +162,7 @@ pub(crate) struct ToolRun<'a> {
     pub park_forge: bool,
     pub observer: Option<&'a (dyn Fn(crate::chat_model::ChatEvent) + Sync)>,
     pub cancellation: Option<&'a crate::subagents::Cancellation>,
+    pub environment: Option<&'a crate::environments::Runtime>,
     pub chat_session: Option<&'a std::sync::Mutex<Option<crate::sessions::Session>>>,
     pub chat_input: &'a str,
     pub chat_attachments: &'a [&'a str],
@@ -1148,6 +1149,11 @@ impl Builtin {
                     .with_sandbox(sandbox.clone())
                     .with_cancellation(run.and_then(|run| run.cancellation))
                     .with_isolation(Isolation::Confined);
+                if let Some(environment) = &sandbox.environment {
+                    for (name, value) in environment.secret_env() {
+                        process = process.with_secret_env(name, value.clone());
+                    }
+                }
                 #[cfg(target_os = "linux")]
                 {
                     process = process.with_terminal(
@@ -1177,6 +1183,15 @@ impl Builtin {
                         if !is_env_name(env) || crate::sandbox::reserved_env(env) {
                             return Err(ToolError::BadArguments("invalid environment name".into()));
                         }
+                        if sandbox
+                            .environment
+                            .as_ref()
+                            .is_some_and(|environment| environment.secret_env().contains_key(env))
+                        {
+                            return Err(ToolError::BadArguments(
+                                "Cannot replace an environment secret.".into(),
+                            ));
+                        }
                         let name = name
                             .as_str()
                             .filter(|name| is_secret_name(name))
@@ -1192,17 +1207,15 @@ impl Builtin {
                         process = process.with_secret_env(env, value);
                     }
                 }
+                let duration = format!("{timeout_secs}s");
+                let mut timeout_args = Vec::from(if sandbox.environment.is_some() {
+                    ["-k", "1"].as_slice()
+                } else {
+                    ["--kill-after=1s"].as_slice()
+                });
+                timeout_args.extend([duration.as_str(), "sh", "-c", command]);
                 let outcome = process
-                    .run(
-                        "/usr/bin/timeout",
-                        &[
-                            "--kill-after=1s",
-                            &format!("{timeout_secs}s"),
-                            "sh",
-                            "-c",
-                            command,
-                        ],
-                    )
+                    .run(if sandbox.environment.is_some() { "timeout" } else { "/usr/bin/timeout" }, &timeout_args)
                     .map_err(|e| {
                         let reason = run.and_then(|run| run.cancellation).and_then(|token| token.reason());
                         match reason {
@@ -1260,6 +1273,11 @@ impl Builtin {
                 })
             }
             Self::Terminal => {
+                if sandbox.environment.is_some() {
+                    return Err(ToolError::Workspace(
+                        "Named terminal state is not available in Docker environments.".into(),
+                    ));
+                }
                 #[cfg(target_os = "linux")]
                 {
                     let (state, project, agent, session) = terminal_scope(ctx, run, sandbox)
@@ -1833,7 +1851,7 @@ impl QuestionInput {
     }
 }
 
-fn is_env_name(value: &str) -> bool {
+pub(crate) fn is_env_name(value: &str) -> bool {
     let mut bytes = value.bytes();
     bytes
         .next()
@@ -1842,7 +1860,7 @@ fn is_env_name(value: &str) -> bool {
         && value.len() <= 128
 }
 
-fn is_secret_name(value: &str) -> bool {
+pub(crate) fn is_secret_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value
@@ -3121,6 +3139,7 @@ impl ToolRegistry {
         let sandbox = Sandbox {
             settings,
             read_only: plan_read_only,
+            environment: run.and_then(|run| run.environment.cloned()),
             state_dir: run
                 .map(|run| run.interaction.controller.dir.clone())
                 .or_else(|| ctx.services.state_dir.clone()),

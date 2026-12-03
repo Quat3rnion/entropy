@@ -417,6 +417,7 @@ impl Tasks<'_> {
                         plugins: Some(&self.controller.plugins),
                         approval_wait: self.options.approval_wait,
                         interaction_wait: self.options.interaction_wait,
+                        environment: self.options.environment,
                         interactions: Some(InteractionContext {
                             controller: self.controller,
                             card_id: card,

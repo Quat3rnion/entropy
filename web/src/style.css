@@ -1774,3 +1774,14 @@ button.badge.pj-chip:hover { border-color: var(--line-strong); }
 }
 .best-of-grid > * { min-width: 0; }
 .best-of-grid > .item-card { margin-block-start: 0; }
+
+/* M7.90: environment form and setup log. */
+[data-environments] .item-card, .environment-field { min-width: 0; }
+.environment-field { display: grid; gap: var(--gap-in); }
+.environment-field > .btn { justify-self: start; }
+.environment-log {
+  max-height: 18rem;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
