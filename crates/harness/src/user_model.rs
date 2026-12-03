@@ -195,6 +195,26 @@ impl Upkeep {
         }))
     }
 
+    pub(crate) fn redaction_values(&self) -> Result<Vec<String>, String> {
+        let db = self.db()?;
+        let mut query = db
+            .prepare("SELECT text, evidence FROM operator_facts")
+            .map_err(error)?;
+        let mut values = Vec::new();
+        let mut rows = query.query([]).map_err(error)?;
+        while let Some(row) = rows.next().map_err(error)? {
+            values.push(row.get(0).map_err(error)?);
+            let evidence: String = row.get(1).map_err(error)?;
+            values.extend(
+                serde_json::from_str::<Vec<Evidence>>(&evidence)
+                    .map_err(error)?
+                    .into_iter()
+                    .map(|item| item.quote),
+            );
+        }
+        Ok(values)
+    }
+
     pub(crate) fn set_auto_accept(&self, p: &Profile, enabled: bool) -> Result<(), String> {
         self.db()?
             .execute(

@@ -453,7 +453,7 @@ async fn rust_sdk_round_trips_main_resources_and_chat_over_http() {
         .unwrap();
     assert!(matches!(
         stream.next().await.unwrap(),
-        Some(ChatEvent::Started)
+        Some(ChatEvent::Started | ChatEvent::SessionStarted { .. })
     ));
     loop {
         if let Some(ChatEvent::Done(value)) = stream.next().await.unwrap() {

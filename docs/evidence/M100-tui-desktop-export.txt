@@ -1,0 +1,63 @@
+M100: Terminal panel, desktop shell, and trajectory export
+Worktree: lane/tui from 3442d4f
+
+RED
+- `cargo test -p harness --test m100_export`: expected 401 for the
+  unauthenticated export; the missing route returned 404.
+- `cargo test -p entropy-cli --bin entropy-cli m100_tui`: the TestBackend
+  script could not import the missing TUI module.
+- `cargo test -p entropy-desktop --test config`: the desktop configuration
+  tests could not import the missing desktop library.
+
+Build environment
+- Rust target: /arboretum/entropy-wt-tui-target; TMPDIR=/arboretum.
+- Two build jobs; development and test debug information disabled.
+- Heavy Cargo steps use build-gate.sh quiet.
+- Timed checks and the workspace suite use a transient user service
+  with LimitNOFILE=65536 and loopback bypass in both proxy variables.
+- ratatui 0.30.2; crossterm 0.29.0; Tauri 2.13.0.
+- Host libraries found: WebKitGTK 4.1 (2.54.3), GTK 3 (3.24.52),
+  Ayatana AppIndicator (0.6.1).
+
+Desktop security checks
+- The WebKit default CSP applies to remote pages as an additive policy.
+  The view has no Tauri IPC bridge. Cross-origin navigation and popups
+  stay out of the view; only user-activated HTTP(S) links open externally.
+- Cookie lookup uses only the configured controller's notification URL.
+  The native client refuses redirects. The WebKit profile is separate for
+  each scheme, host, and port, and its storage directory has mode 0700.
+- Notification polls back off to 10, 20, 40, then 60 seconds on failures
+  and return to the 5-second interval after success.
+
+GREEN
+- `cargo test -p entropy-desktop --test config`: 4 passed. Includes
+  origin/CSP configuration, private cookie directories, and retry backoff.
+- `cargo test -p harness -p entropy-cli --test m100_export --bin entropy-cli`:
+  2 TUI tests and 1 export test passed. The live test is normally ignored.
+  The fixtures cover the board inspector, stream, context meter, queue,
+  steer, stop, approval, question, help, no-colour rendering and roles.
+  The export fixture verifies all six filters, planted secrets, token,
+  email, paths and operator facts, the dry run, verification and HTTP types.
+- `entropy-cli export trajectories --project demo --dry-run`: CLI smoke
+  passed against a loopback mock and wrote the returned JSON to stdout.
+- `ENTROPY_UPDATE_OPENAPI=1 cargo test -p harness --test m95_openapi`
+  followed by `cargo test -p harness --test m95_openapi`: 2 passed each.
+- TypeScript: `bun install --frozen-lockfile`, `bun run generate`,
+  `bun run generate --check`, and `bun test` (3 passed). Removed node_modules.
+- `cargo test -p entropy-cli --bin entropy-cli live_halogen_renders_a_streamed_reply -- --ignored --nocapture`:
+  1 passed. The scratch controller used `halogen-v2-abliterated` at
+  `http://192.168.50.177:8731/v1`; the TestBackend rendered
+  `Assistant: M100STREAM`.
+- `cargo test --workspace --no-fail-fast`: exit 0. Across 149 targets,
+  643 passed, 0 failed, and 11 ignored. The known m51, m2_5_gate, and
+  stop-to-join failures did not recur. Restored M1.5-gate.md,
+  M2.5-gate.txt, and M7.4-gate.md after the run.
+- `cargo fmt --all -- --check` and `git diff --check`: passed.
+- `cargo build -p entropy-desktop --features native`: passed on Linux.
+- `xvfb-run -a -f /arboretum/m100-xauth cargo test -p entropy-desktop --features native --bin entropy-desktop`:
+  1 passed. In a real WebKit view, the fixture loaded its own script and
+  sent its HttpOnly cookie only to the controller; the script could not
+  read the cookie, invoke Tauri IPC, or reach the foreign loopback origin
+  by fetch, popup, or navigation.
+- Removed the scratch Cargo target after verification. Left the worktree
+  changes unstaged.

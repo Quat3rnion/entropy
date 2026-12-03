@@ -16,6 +16,7 @@ mod messaging_gateway;
 mod profiles;
 mod recipes;
 mod skills_hub;
+mod trajectories;
 mod transfers;
 
 pub struct Api {
@@ -78,6 +79,17 @@ impl Api {
             }
             ("GET", ["api", "health"]) => ok(json!({"status": "ok"})),
             ("GET", ["api", "openapi.json"]) => (200, include_str!("server/openapi.json").into()),
+            ("POST", ["api", "export", "trajectories"]) => match serde_json::from_str(body) {
+                Ok(filters) => match trajectories::export(&self.controller, filters) {
+                    Ok(payload) => (200, payload),
+                    Err(trajectories::Error::Filter(error)) => bad(error),
+                    Err(trajectories::Error::Storage) => (
+                        500,
+                        json!({"error":"Could not read export data safely."}).to_string(),
+                    ),
+                },
+                Err(_) => bad("Invalid trajectory export filters."),
+            },
             ("GET", ["api", "checkpoints", "stats"]) => match self.controller.checkpoints.stats() {
                 Ok(stats) => ok(json!(stats)),
                 Err(err) => bad(&err),
@@ -4171,9 +4183,16 @@ impl Api {
         }
         if !self.auth_required() {
             let area = route.trim_matches('/').split('/').nth(1);
-            if matches!(area, Some("hosts" | "runbooks"))
+            if matches!(area, Some("hosts" | "runbooks" | "export"))
                 && minimum_role(method, route) >= crate::auth::Role::Operator
             {
+                if area == Some("export") {
+                    return Err((
+                        403,
+                        json!({"error":"Turn on sign-in before exporting training data."})
+                            .to_string(),
+                    ));
+                }
                 return Err((403, json!({"error":"Turn on sign-in in Control Center, Access, before managing hosts."}).to_string()));
             }
             return Ok(());
@@ -4664,6 +4683,23 @@ impl Api {
             return;
         }
         let (status, text) = self.handle_with_auth(&method, &path, &body, token.as_deref());
+        if route.trim_matches('/') == "api/export/trajectories" {
+            let dry_run = parse_json(&body)["dry_run"] == true;
+            let response = Response::from_string(text)
+                .with_status_code(StatusCode(status))
+                .with_header(http_header("Cache-Control", "no-store"))
+                .with_header(http_header("X-Content-Type-Options", "nosniff"))
+                .with_header(http_header(
+                    "Content-Type",
+                    if status == 200 && !dry_run {
+                        "application/x-ndjson"
+                    } else {
+                        "application/json"
+                    },
+                ));
+            let _ = request.respond(response);
+            return;
+        }
         let mut response = json_response(status, text.clone());
         if route.trim_matches('/') == "api/providers/oauth/callback"
             || route.starts_with("/api/providers/oauth/")
@@ -4843,7 +4879,7 @@ fn minimum_role(method: &str, route: &str) -> crate::auth::Role {
     if area == "hosts" && segments.get(2) == Some(&"keys") {
         return Role::Operator;
     }
-    if area == "checkpoints" {
+    if matches!(area, "checkpoints" | "export") {
         return Role::Operator;
     }
     if area == "projects"

@@ -2025,6 +2025,7 @@ fn run_card_inner(
     verified_outcome(
         controller,
         &card,
+        &session.id,
         evidence,
         &steps,
         &sandbox,
@@ -2049,6 +2050,7 @@ fn spending_paused(card_id: &str, reason: String, instructions: Vec<String>) -> 
 fn verified_outcome(
     controller: &crate::controller::Controller,
     card: &Card,
+    session_id: &str,
     mut evidence: RunEvidence,
     steps: &[crate::agent::Step],
     sandbox: &crate::sandbox::Sandbox,
@@ -2085,6 +2087,11 @@ fn verified_outcome(
         "environment": sandbox.environment.as_ref().map(|env| env.identity()),
         "sandbox_notices": verification.as_ref().ok().map(|(v, _, _)| &v.sandbox_notices),
     });
+    // Link verification to the exact run transcript, not the card's latest
+    // review candidate, which may belong to a later attempt.
+    if let Err(err) = controller.sessions.record_verification(session_id, &checks) {
+        eprintln!("Could not record verification for card {}: {err}", card.id);
+    }
 
     let patch = match verification {
         Ok((result, output, patch))
@@ -2276,6 +2283,7 @@ fn assemble_children(
     verified_outcome(
         controller,
         card,
+        &session.id,
         evidence,
         &[],
         &sandbox,

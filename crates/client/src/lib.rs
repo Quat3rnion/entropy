@@ -80,6 +80,7 @@ pub struct Session {
     pub goal: String,
     pub profile_id: String,
     pub status: SessionStatus,
+    pub card_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -92,6 +93,64 @@ pub enum SessionStatus {
     Failed,
     #[serde(other)]
     Unknown,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Access {
+    pub required: bool,
+    pub principal: Option<Principal>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Principal {
+    pub name: String,
+    pub role: Role,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Viewer,
+    Operator,
+    Admin,
+    Owner,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Check {
+    pub name: String,
+    pub passed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TranscriptEntry {
+    pub role: String,
+    pub text: String,
+    pub reverted: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PendingInteraction {
+    #[serde(flatten)]
+    pub request: InteractionRequest,
+    pub project_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Notification {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub read: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Guidance {
+    Steer,
+    Queue,
 }
 
 #[derive(Debug, Serialize)]
@@ -210,6 +269,19 @@ pub struct ChatResponse {
     pub model: Option<String>,
 }
 
+#[derive(Debug, Default, Serialize)]
+pub struct TrajectoryFilters {
+    pub project: Option<String>,
+    pub profile: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub outcome: Option<String>,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub dry_run: bool,
+    pub include_user_model: bool,
+}
+
 impl Client {
     pub fn new(url: &str, auth: Auth<'_>) -> Result<Self, Error> {
         let base = Url::parse(url).map_err(|_| Error::Configuration)?;
@@ -267,6 +339,9 @@ impl Client {
             }
         }
         let mut req = self.http.request(method, url);
+        if path != ["chat", "stream"] && path != ["export", "trajectories"] {
+            req = req.timeout(Duration::from_secs(15));
+        }
         if let Some(body) = body {
             req = req.json(body);
         }
@@ -301,6 +376,10 @@ impl Client {
         self.get(&["projects"]).await
     }
 
+    pub async fn access(&self) -> Result<Access, Error> {
+        self.get(&["auth", "state"]).await
+    }
+
     pub async fn new_project(&self, input: &NewProject<'_>) -> Result<Project, Error> {
         self.post(&["projects"], input).await
     }
@@ -313,6 +392,10 @@ impl Client {
         self.get(&["cards", id]).await
     }
 
+    pub async fn checks(&self, card: &str) -> Result<Vec<Check>, Error> {
+        self.get(&["checks", card]).await
+    }
+
     pub async fn new_card(&self, project: &str, input: &NewCard<'_>) -> Result<Card, Error> {
         self.post(&["projects", project, "cards"], input).await
     }
@@ -323,6 +406,28 @@ impl Client {
 
     pub async fn session(&self, id: &str) -> Result<Session, Error> {
         self.get(&["sessions", id]).await
+    }
+
+    pub async fn transcript(&self, id: &str) -> Result<Vec<TranscriptEntry>, Error> {
+        self.get(&["sessions", id, "transcript"]).await
+    }
+
+    pub async fn guide(&self, session: &str, kind: Guidance, text: &str) -> Result<(), Error> {
+        self.request(
+            Method::POST,
+            &["sessions", session, "inject"],
+            Some(&json!({"kind":kind,"text":text})),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn pending_interactions(&self) -> Result<Vec<PendingInteraction>, Error> {
+        self.get(&["interactions"]).await
+    }
+
+    pub async fn notifications(&self) -> Result<Vec<Notification>, Error> {
+        self.get(&["notifications"]).await
     }
 
     pub async fn new_session(&self, input: &NewSession<'_>) -> Result<Session, Error> {
@@ -373,5 +478,24 @@ impl Client {
             .request(Method::POST, &["chat", "stream"], Some(input))
             .await?;
         ChatStream::new(response)
+    }
+
+    pub async fn export_trajectories(
+        &self,
+        filters: &TrajectoryFilters,
+    ) -> Result<ResponseBody, Error> {
+        let response = self
+            .request(Method::POST, &["export", "trajectories"], Some(filters))
+            .await?;
+        Ok(ResponseBody(response))
+    }
+}
+
+/// Read an export in chunks without buffering the whole response in the client.
+pub struct ResponseBody(Response);
+
+impl ResponseBody {
+    pub async fn next(&mut self) -> Result<Option<impl AsRef<[u8]>>, Error> {
+        self.0.chunk().await.map_err(|_| Error::Transport)
     }
 }

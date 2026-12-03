@@ -144,6 +144,9 @@ impl SessionRegistry {
              CREATE TABLE IF NOT EXISTS session_instructions (
                  session_id TEXT PRIMARY KEY, payload TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS session_verifications (
+                 session_id TEXT PRIMARY KEY, payload TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS card_sessions (
                  card_id TEXT NOT NULL, session_id TEXT NOT NULL PRIMARY KEY,
                  created_at TEXT NOT NULL
@@ -703,6 +706,35 @@ impl SessionRegistry {
         Ok(())
     }
 
+    pub(crate) fn record_verification(
+        &self,
+        id: &str,
+        payload: &serde_json::Value,
+    ) -> Result<(), SessionError> {
+        self.lock()?
+            .execute(
+                "INSERT INTO session_verifications VALUES (?1, ?2)
+             ON CONFLICT(session_id) DO UPDATE SET payload=excluded.payload",
+                params![id, payload.to_string()],
+            )
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        Ok(())
+    }
+
+    pub(crate) fn verification(&self, id: &str) -> Result<Option<serde_json::Value>, SessionError> {
+        let raw: Option<String> = self
+            .lock()?
+            .query_row(
+                "SELECT payload FROM session_verifications WHERE session_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        raw.map(|value| serde_json::from_str(&value).map_err(|e| SessionError::Io(e.to_string())))
+            .transpose()
+    }
+
     /// Start recording the current chat turn when its first durable tool runs.
     pub(crate) fn ensure_chat(
         &self,
@@ -1063,6 +1095,14 @@ impl SessionRegistry {
                 self.sync_child_cards(&parent)?;
             }
         }
+        self.recorded_transcript(id)
+    }
+
+    /// Read recorded entries without materializing delegated-card updates.
+    pub(crate) fn recorded_transcript(
+        &self,
+        id: &str,
+    ) -> Result<Vec<TranscriptEntry>, SessionError> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(

@@ -91,6 +91,22 @@ impl SecretStore {
         self.decrypt(&serde_json::from_str(&encrypted).map_err(|e| e.to_string())?)
     }
 
+    /// Return a snapshot of values for server-side redaction only.
+    pub(crate) fn redaction_values(&self) -> Result<Vec<String>, String> {
+        let db = self.named_connection()?;
+        let mut stmt = db
+            .prepare("SELECT encrypted FROM secrets")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.map(|row| {
+            let encrypted = row.map_err(|e| e.to_string())?;
+            self.decrypt(&serde_json::from_str(&encrypted).map_err(|e| e.to_string())?)
+        })
+        .collect()
+    }
+
     pub(crate) fn resolve_for_profile(
         &self,
         project: &str,

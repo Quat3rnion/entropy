@@ -1,0 +1,123 @@
+use std::{
+    fs,
+    io::{self, Write},
+    path::Path,
+    time::Duration,
+};
+use url::Url;
+
+pub struct Config(Url);
+
+impl Config {
+    pub fn parse(value: &str) -> io::Result<Self> {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Use an HTTP(S) controller URL without credentials, query, or fragment.",
+            )
+        };
+        let url = Url::parse(value.trim()).map_err(|_| invalid())?;
+        // The normalized host is interpolated into a CSP source expression.
+        let host = match url.host() {
+            Some(url::Host::Domain(domain)) => domain
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')),
+            Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => true,
+            None => false,
+        };
+        if !matches!(url.scheme(), "http" | "https")
+            || !host
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(invalid());
+        }
+        Ok(Self(url))
+    }
+
+    pub fn load(path: &Path) -> io::Result<Self> {
+        Self::parse(&fs::read_to_string(path)?)
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let staging = path.with_extension(format!("new.{}", std::process::id()));
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&staging)?;
+        let result = file
+            .write_all(self.0.as_str().as_bytes())
+            .and_then(|_| fs::rename(&staging, path));
+        if result.is_err() {
+            let _ = fs::remove_file(staging);
+        }
+        result
+    }
+
+    pub fn url(&self) -> &Url {
+        &self.0
+    }
+
+    pub fn origin(&self) -> String {
+        self.0.origin().ascii_serialization()
+    }
+
+    pub fn allows(&self, target: &Url) -> bool {
+        matches!(target.scheme(), "http" | "https")
+            && target.origin() == self.0.origin()
+            && target.username().is_empty()
+            && target.password().is_none()
+    }
+
+    /// Browser cookies ignore the port. Keep separate native browser
+    /// profiles for each full origin, including its scheme and port.
+    #[cfg(unix)]
+    pub fn private_storage(&self, base: &Path) -> io::Result<std::path::PathBuf> {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let origin = Sha256::digest(self.origin());
+        let key = origin
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let path = base.join(key);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_dir() => {
+                return Err(io::Error::other("Invalid desktop storage directory."))
+            }
+            Ok(_) => fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&path)?;
+            }
+            Err(err) => return Err(err),
+        }
+        Ok(path)
+    }
+
+    /// This is the WebKit default policy, not a policy limited to local assets.
+    /// Style attributes are necessary for the panel's theme tokens.
+    pub fn csp(&self) -> String {
+        let origin = self.origin();
+        format!("default-src 'none'; script-src {origin}; style-src {origin} 'unsafe-inline'; \
+            img-src {origin}; font-src {origin}; connect-src {origin}; media-src {origin}; \
+            frame-src {origin}; worker-src 'none'; form-action {origin}; base-uri 'none'; object-src 'none'")
+    }
+}
+
+#[derive(Default)]
+pub struct NotificationBackoff(u32);
+
+impl NotificationBackoff {
+    pub fn after_result(&mut self, success: bool) -> Duration {
+        self.0 = if success { 0 } else { (self.0 + 1).min(4) };
+        Duration::from_secs((5 << self.0).min(60))
+    }
+}

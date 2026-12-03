@@ -17,6 +17,9 @@ const FIX: &str = "pub fn add() -> i32 { 1 } // FIXED\n";
 const REGRESSION: &str = "grep -q FIXED app.rs";
 
 mod acp;
+#[cfg(test)]
+mod m100_tui;
+mod tui;
 
 #[derive(Parser)]
 #[command(name = "entropy", about = "Entropy harness operator CLI")]
@@ -27,6 +30,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Open the terminal panel on a running controller.
+    Tui {
+        #[arg(long, value_enum, default_value_t = tui::Theme::Night)]
+        theme: tui::Theme,
+        #[arg(long)]
+        no_color: bool,
+        #[arg(long)]
+        ansi16: bool,
+    },
+    /// Export redacted training data from a running controller.
+    Export {
+        #[command(subcommand)]
+        kind: ExportKind,
+    },
     /// Serve Agent Client Protocol over stdio using a running controller.
     Acp {
         /// JSON configuration file. Settings can also come from the environment.
@@ -302,9 +319,119 @@ enum Cmd {
     },
 }
 
+#[derive(Subcommand)]
+enum ExportKind {
+    /// Write redacted trajectories as JSONL, or a dry-run count as JSON.
+    Trajectories {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        profile: Option<String>,
+        /// First session creation date (UTC, YYYY-MM-DD).
+        #[arg(long)]
+        from: Option<String>,
+        /// Last session creation date (UTC, YYYY-MM-DD).
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long, value_parser = ["running","waiting","stopped","completed","failed","unknown"])]
+        outcome: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        include_user_model: bool,
+    },
+}
+
+fn controller_client() -> Result<entropy_client::Client, entropy_client::Error> {
+    use entropy_client::{Auth, Client};
+    let url = std::env::var("ENTROPY_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
+    let token = std::env::var("ENTROPY_TOKEN")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let cookie = std::env::var("ENTROPY_SESSION_COOKIE")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let auth = if let Some(token) = &token {
+        Auth::Bearer(token)
+    } else if let Some(cookie) = &cookie {
+        Auth::SessionCookie(cookie)
+    } else {
+        Auth::None
+    };
+    Client::new(&url, auth)
+}
+
+fn run_client(task: impl std::future::Future<Output = Result<(), Box<dyn std::error::Error>>>) {
+    let result = (|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(task)
+    })();
+    if let Err(error) = result {
+        eprintln!("Entropy: {error}");
+        std::process::exit(1);
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     match cli.command {
+        Cmd::Tui {
+            theme,
+            no_color,
+            ansi16,
+        } => run_client(async move {
+            tui::run(
+                controller_client()?,
+                theme,
+                tui::ColorMode::detect(no_color, ansi16),
+            )
+            .await
+        }),
+        Cmd::Export {
+            kind:
+                ExportKind::Trajectories {
+                    project,
+                    profile,
+                    from,
+                    to,
+                    outcome,
+                    agent,
+                    model,
+                    dry_run,
+                    include_user_model,
+                },
+        } => run_client(async move {
+            use std::io::Write;
+            let client = controller_client()?;
+            let mut stream = client
+                .export_trajectories(&entropy_client::TrajectoryFilters {
+                    project,
+                    profile,
+                    from,
+                    to,
+                    outcome,
+                    agent,
+                    model,
+                    dry_run,
+                    include_user_model,
+                })
+                .await?;
+            let mut out = std::io::stdout().lock();
+            while let Some(chunk) = stream.next().await? {
+                out.write_all(chunk.as_ref())?;
+            }
+            if dry_run {
+                writeln!(out)?;
+            }
+            out.flush()?;
+            Ok(())
+        }),
         Cmd::Acp { config } => {
             if let Err(error) = acp::run(config.as_deref()) {
                 eprintln!("ACP: {error}");

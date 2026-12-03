@@ -1,0 +1,31 @@
+[package]
+name = "entropy-desktop"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+native = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-notification", "dep:webkit2gtk", "dep:gtk", "dep:entropy-client"]
+
+[[bin]]
+name = "entropy-desktop"
+path = "src/main.rs"
+required-features = ["native"]
+
+[dependencies]
+url.workspace = true
+sha2.workspace = true
+entropy-client = { path = "../client", optional = true }
+tauri = { version = "~2.13.0", features = ["tray-icon", "unstable"], optional = true }
+tauri-plugin-notification = { version = "2.8.1", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = { version = "3.1.0", features = ["v2_40"], optional = true }
+gtk = { version = "0.19.0", optional = true }
+
+[build-dependencies]
+tauri-build = { version = "2.8.0", optional = true }
+
+[dev-dependencies]
+tiny_http.workspace = true

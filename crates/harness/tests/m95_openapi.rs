@@ -341,6 +341,7 @@ fn document(routes: &Routes) -> Value {
             ("get", "/api/sessions/{session}/injections") => ("200", "Injection[]", ""),
             ("post", "/api/chat") => ("200", "ChatResponse", "ChatRequest"),
             ("post", "/api/chat/stream") => ("200", "#stream", "ChatRequest"),
+            ("post", "/api/export/trajectories") => ("200", "#ndjson", "TrajectoryFilters"),
             ("post", "/api/chat/editor/{id}") => ("200", "EditorAccepted", "EditorResult"),
             ("get", "/api/cards/{card}/run-stream") => ("200", "#stream", ""),
             ("get", "/api/attachments/{id}/content" | "/api/transfers/{id}/content") => {
@@ -415,6 +416,7 @@ fn document(routes: &Routes) -> Value {
         // that lack a precise wire model deliberately generate `unknown`.
         let media = match output {
             "#stream" => "text/event-stream",
+            "#ndjson" => "application/x-ndjson",
             "#binary" => "application/octet-stream",
             "#png" => "image/png",
             _ => "application/json",
@@ -442,6 +444,12 @@ fn document(routes: &Routes) -> Value {
         });
         if public {
             operation["security"] = json!([]);
+        }
+        if output == "#ndjson" {
+            operation["description"] = json!("Sign-in and the operator role are required. Exports one redacted trajectory per session with a transcript. Linked card runs carry a card ID and recorded verification. Date filters apply to the UTC session creation date and include both endpoints. A dry run returns counts only.");
+            operation["responses"]["200"]["content"]["application/json"] = json!({
+                "schema":reference("TrajectorySummary", &schemas)
+            });
         }
         if matches!(
             output,

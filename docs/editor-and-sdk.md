@@ -82,6 +82,48 @@ have concrete wire schemas, while other operations use generic JSON.
 A disconnect before a terminal chat event is an error, not a completed turn.
 To stop a controller turn, send Stop; dropping the stream does not stop it.
 
+## Use the terminal or desktop panel
+
+Run `entropy-cli tui` and press `?` for the keyboard guide. Set `ENTROPY_URL`
+to the panel address. If sign-in is on, set `ENTROPY_TOKEN` to a bearer token
+or `ENTROPY_SESSION_COOKIE` to the value of `entropy_session`. The controller
+checks the role. Viewers can read the board and session transcripts. Operators
+can send chat messages, guide a live turn, and respond to requests.
+Use `--theme day`, `--ansi16`, or `--no-color` to change the display.
+
+On Linux, build the desktop shell with
+`cargo build -p entropy-desktop --features native`. It needs GTK 3, WebKitGTK
+4.1 (WebKit 2.40 or later), and AppIndicator. Start `entropy-desktop
+--controller https://entropy.example` to save the address. Use the address of
+the panel, not an API-only server. Sign in in the desktop window. The shell
+uses the panel cookie to read notifications and shows the unread count in its
+tray menu. Its cookie store is private to the current user and separate for
+each controller origin. If the controller is not reachable, the shell tries
+again with a delay of up to one minute. Close the window to hide it; select
+Quit to stop the shell. The shell does not start a controller. It opens external
+links in the system browser instead of navigating the panel to another origin.
+
+## Export trajectories
+
+With sign-in on, use an Operator token or a higher role:
+
+```sh
+entropy-cli export trajectories --project PROJECT --from 2026-11-01 --dry-run
+entropy-cli export trajectories --project PROJECT --from 2026-11-01 > trajectories.jsonl
+```
+
+Use `--profile`, `--to`, `--outcome`, `--agent`, or `--model` to narrow the
+result. Both date bounds include the UTC session creation day. Each JSONL
+line has one session transcript, model and phase evidence, the session outcome,
+and verification. A card run keeps its card ID. An absent check is `not_run`.
+Dry run shows counts and does not return transcript data.
+
+The controller masks known stored credentials, credential patterns, email
+addresses, and paths outside the checkout. It omits marked operator-profile
+context and masks stored facts and evidence by default. `--include-user-model`
+disables that last filter. Redaction is best effort; review the file before
+you share it or use it for training.
+
 ### Change an HTTP route
 
 The router check reads the Rust match arms. It fails if the OpenAPI route list

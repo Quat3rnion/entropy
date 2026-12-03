@@ -331,7 +331,7 @@ impl Bridge {
                 Ok(None) => break Err(failed("chat did not return a result")),
             };
             match event {
-                ChatEvent::Started => started = true,
+                ChatEvent::Started | ChatEvent::SessionStarted { .. } => started = true,
                 // No new tool consent or file operations after Stop.
                 ChatEvent::Approval(_) | ChatEvent::Editor(_) if *cancel.borrow() => continue,
                 ChatEvent::Thinking(text) => {
