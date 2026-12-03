@@ -53,6 +53,8 @@ struct Recipe {
     #[serde(default)]
     steps: Vec<Step>,
     budget: Option<Budget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runbook: Option<crate::hosts::Runbook>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -320,6 +322,24 @@ fn parse(c: &Controller, project: &str, text: &str) -> Result<Recipe, String> {
             "Invalid recipe name, version, description, environment, budget, or list size".into(),
         );
     }
+    if let Some(runbook) = &recipe.runbook {
+        if recipe.agent != "orchestrator"
+            || !recipe.prompt.is_empty()
+            || !recipe.parameters.is_empty()
+            || recipe.planner_model.is_some()
+            || recipe.editor_model.is_some()
+            || !recipe.tools.is_empty()
+            || !recipe.permissions.is_empty()
+            || recipe.environment.is_some()
+            || !recipe.steps.is_empty()
+            || !recipe.checks.is_empty()
+            || recipe.budget.is_some()
+        {
+            return Err("A host runbook can only contain typed runbook steps.".into());
+        }
+        runbook.validate()?;
+        return Ok(recipe);
+    }
     for (name, parameter) in &recipe.parameters {
         if !name_ok(name)
             || (parameter.kind == Kind::Enum) == parameter.choices.is_empty()
@@ -497,11 +517,19 @@ impl<'a> Catalog<'a> {
     }
 
     fn load(&self, name: &str) -> Result<(Recipe, String, &'static str), String> {
-        let (root, path, origin) = self.files.get(name).ok_or("No recipe with that name")?;
-        let text = read_beneath(root, path, FILE_LIMIT, true)?;
+        let (text, origin) = match self.files.get(name) {
+            Some((root, path, origin)) => (read_beneath(root, path, FILE_LIMIT, true)?, *origin),
+            None => (
+                sample(name).ok_or("No recipe with that name")?.to_owned(),
+                "bundled",
+            ),
+        };
         let recipe = parse(self.c, self.project, &text)?;
         if recipe.name != name {
             return Err("Recipe name must match its file name".into());
+        }
+        if origin == "project" && recipe.runbook.is_some() {
+            return Err("Only controller-library or bundled recipes may run on a host.".into());
         }
         Ok((recipe, text, origin))
     }
@@ -528,6 +556,9 @@ impl<'a> Catalog<'a> {
             return Err(format!("Recipe cycle or graph limit reached at {name}"));
         }
         let (recipe, text, _) = self.load(name)?;
+        if recipe.runbook.is_some() {
+            return Err("Start host runbooks from the Hosts page or the runbook tool.".into());
+        }
         let parameters = bind(&recipe, input, &self.refs)?;
         let pin = RecipePin {
             name: name.into(),
@@ -660,18 +691,115 @@ fn render_value(parameters: &Values, name: &str) -> Result<String, String> {
 
 pub(crate) fn list(c: &Controller, project: &str) -> Result<Value, String> {
     let catalog = Catalog::new(c, project)?;
-    let recipes: Vec<_> = catalog
+    let names: BTreeSet<_> = catalog
         .files
-        .iter()
-        .map(|(name, (_, _, origin))| match catalog.load(name) {
-            Ok((recipe, text, _)) => json!({
+        .keys()
+        .map(String::as_str)
+        .chain(SAMPLES.iter().map(|(name, _)| *name))
+        .collect();
+    let recipes: Vec<_> = names.into_iter().map(|name| match catalog.load(name) {
+            Ok((recipe, text, origin)) => json!({
                 "name":name, "version":recipe.version, "description":recipe.description,
-                "hash":revision_of(text.as_bytes()), "origin":origin,
+                "hash":revision_of(text.as_bytes()), "origin":origin, "runbook":recipe.runbook.is_some(),
             }),
-            Err(error) => json!({"name":name, "origin":origin, "error":error}),
+            Err(error) => json!({"name":name, "origin":catalog.files.get(name).map(|f| f.2), "error":error}),
         })
         .collect();
     Ok(json!({"recipes": recipes}))
+}
+
+const SAMPLES: &[(&str, &str)] = &[
+    ("apt-upgrade", include_str!("hosts/sample/apt-upgrade.toml")),
+    (
+        "compose-update",
+        include_str!("hosts/sample/compose-update.toml"),
+    ),
+];
+
+fn sample(name: &str) -> Option<&'static str> {
+    SAMPLES
+        .iter()
+        .find_map(|(id, src)| (*id == name).then_some(*src))
+}
+
+/// Host authority is never resolved through the project checkout.
+pub(crate) fn runbook_pin(
+    c: &Controller,
+    project: &str,
+    name: &str,
+    host: Option<&str>,
+) -> Result<Snapshot, String> {
+    if !name_ok(name) {
+        return Err("Invalid runbook name.".into());
+    }
+    let folder = c.dir.join("recipes");
+    let path = PathBuf::from(format!("recipes/{name}.toml"));
+    let text = if folder.symlink_metadata().is_ok() && c.dir.join(&path).symlink_metadata().is_ok()
+    {
+        read_beneath(&c.dir, &path, FILE_LIMIT, true)?
+    } else {
+        sample(name)
+            .ok_or("No controller runbook with that name.")?
+            .to_owned()
+    };
+    let recipe = parse(c, project, &text)?;
+    if recipe.name != name || recipe.runbook.is_none() {
+        return Err("Select a typed controller runbook.".into());
+    }
+    let pin = RecipePin {
+        name: name.into(),
+        version: recipe.version,
+        hash: revision_of(text.as_bytes()),
+        parameters: host
+            .map(|host| BTreeMap::from([("host".into(), json!(host))]))
+            .unwrap_or_default(),
+    };
+    Ok(Snapshot {
+        pin: pin.clone(),
+        root: Node {
+            recipe,
+            pin,
+            children: BTreeMap::new(),
+        },
+        limit_usd: None,
+    })
+}
+
+impl Snapshot {
+    pub(crate) fn runbook(&self) -> Option<&crate::hosts::Runbook> {
+        self.root.recipe.runbook.as_ref()
+    }
+}
+
+pub(crate) fn runbook_catalog(c: &Controller, project: &str) -> Result<Value, String> {
+    c.board.project(project).map_err(error)?;
+    let mut names: BTreeSet<String> = SAMPLES.iter().map(|(name, _)| (*name).into()).collect();
+    let dir = c.dir.join("recipes");
+    if dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        for entry in fs::read_dir(dir).map_err(error)? {
+            let entry = entry.map_err(error)?;
+            if entry.file_type().map_err(error)?.is_file() {
+                if let Some(name) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|f| f.strip_suffix(".toml"))
+                    .filter(|n| name_ok(n))
+                {
+                    names.insert(name.into());
+                }
+            }
+        }
+    }
+    Ok(json!(names
+        .into_iter()
+        .filter_map(|name| {
+            let snap = runbook_pin(c, project, &name, None).ok()?;
+            Some(
+                json!({"name":name,"version":snap.pin.version,"hash":snap.pin.hash,
+            "description":snap.root.recipe.description}),
+            )
+        })
+        .collect::<Vec<_>>()))
 }
 
 pub(crate) fn detail(c: &Controller, project: &str, name: &str) -> Result<Value, String> {

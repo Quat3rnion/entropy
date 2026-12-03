@@ -10,6 +10,7 @@
   import ActivityView from './components/ActivityView.svelte';
   import ProjectsView from './components/ProjectsView.svelte';
   import RecipesView from './components/RecipesView.svelte';
+  import HostsView from './components/HostsView.svelte';
   import FilesView from './components/FilesView.svelte';
   import KnowledgeView from './components/KnowledgeView.svelte';
   import MemoryView from './components/MemoryView.svelte';
@@ -98,6 +99,7 @@
       {:else if ui.view === 'activity'}<ActivityView />
       {:else if ui.view === 'projects'}<ProjectsView />
       {:else if ui.view === 'recipes'}<RecipesView />
+      {:else if ui.view === 'hosts'}<HostsView />
       {:else if ui.view === 'files'}<FilesView />
       {:else if ui.view === 'git'}<GitView />
       {:else if ui.view === 'gitlab'}<GitLabView />

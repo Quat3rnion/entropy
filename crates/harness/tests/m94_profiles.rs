@@ -379,6 +379,7 @@ fn tools_enforce_project_permissions_skill_grants_and_secret_references() {
     assert!(system(&request).contains("VISIBLE-SKILL"), "{request}");
     assert!(!system(&request).contains("HIDDEN-SKILL"));
     assert!(!advertised(&request, "read"));
+    assert!(!advertised(&request, "runbook"));
     tool(reply, "force-read", "read", json!({"path":"sample.txt"}));
     let (status, result) = run.join().unwrap();
     assert_eq!(status, 200);
@@ -387,6 +388,18 @@ fn tools_enforce_project_permissions_skill_grants_and_secret_references() {
             .as_str()
             .unwrap_or("")
             .contains("read is denied"),
+        "{result}"
+    );
+    let run = f.chat("Try to reach a host", &p, None);
+    let (_, reply) = f.next();
+    tool(reply, "force-runbook", "runbook", json!({"action":"list"}));
+    let (status, result) = run.join().unwrap();
+    assert_eq!(status, 200);
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("runbook is denied"),
         "{result}"
     );
     let run = f.chat("Inspect the profile tool grants", &p, None);

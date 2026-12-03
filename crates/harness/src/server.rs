@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tiny_http::{Header, Method, Response, StatusCode};
 
+mod hosts;
 mod profiles;
 mod recipes;
 mod transfers;
@@ -36,6 +37,13 @@ impl Api {
         let route = path.split('?').next().unwrap_or(path);
         let parts: Vec<&str> = route.trim_matches('/').split('/').collect();
         match (method, parts.as_slice()) {
+            ("GET", ["api", "projects", project, "runbooks"]) => {
+                crate::recipes::runbook_catalog(&self.controller, project)
+                    .map_or_else(|err| bad(&err), ok)
+            }
+            (method, ["api", area @ ("hosts" | "runbooks"), rest @ ..]) => {
+                self.handle_hosts(method, area, rest, body)
+            }
             (method, ["api", "projects", project, "recipes", rest @ ..]) => {
                 self.handle_recipes(method, project, rest, body)
             }
@@ -432,6 +440,7 @@ impl Api {
                                 s.target,
                                 crate::scheduler::ScheduleTarget::Goal { .. }
                                     | crate::scheduler::ScheduleTarget::Recipe { .. }
+                                    | crate::scheduler::ScheduleTarget::HostProbe { .. }
                             )
                         });
                         ok(json!(schedules))
@@ -449,6 +458,9 @@ impl Api {
                 }
                 if payload["target"]["type"] == "recipe" {
                     return bad("Manage recipe schedules in Recipes.");
+                }
+                if payload["target"]["type"] == "host_probe" {
+                    return bad("Manage host probe schedules in Hosts.");
                 }
                 let kind = if payload["kind"]["type"].as_str() == Some("daily") {
                     crate::scheduler::ScheduleKind::Daily {
@@ -3558,6 +3570,9 @@ impl Api {
             Some(crate::scheduler::ScheduleTarget::Recipe { .. }) => {
                 Err("Manage recipe schedules in Recipes.".into())
             }
+            Some(crate::scheduler::ScheduleTarget::HostProbe { .. }) => {
+                Err("Manage host probe schedules in Hosts.".into())
+            }
             _ => Ok(()),
         }
     }
@@ -3918,7 +3933,9 @@ impl Api {
     /// Sign-in is on when the environment forces it or an owner switched it
     /// on from the panel.
     fn auth_required(&self) -> bool {
-        self.require_auth || self.controller.auth.required().unwrap_or(true)
+        self.require_auth
+            || self.controller.auth.required().unwrap_or(true)
+            || self.controller.hosts.enrolled().unwrap_or(true)
     }
 
     /// The session and role check every route shares, streamed or not.
@@ -3936,7 +3953,16 @@ impl Api {
                 | "/api/auth/state"
                 | "/api/auth/setup"
         );
-        if public || !self.auth_required() {
+        if public {
+            return Ok(());
+        }
+        if !self.auth_required() {
+            let area = route.trim_matches('/').split('/').nth(1);
+            if matches!(area, Some("hosts" | "runbooks"))
+                && minimum_role(method, route) >= crate::auth::Role::Operator
+            {
+                return Err((403, json!({"error":"Turn on sign-in in Control Center, Access, before managing hosts."}).to_string()));
+            }
             return Ok(());
         }
         let principal = match token {
@@ -4009,6 +4035,12 @@ impl Api {
                     return Some((
                         409,
                         json!({"error": "ENTROPY_REQUIRE_AUTH forces sign-in on"}).to_string(),
+                    ));
+                }
+                if !required && self.controller.hosts.enrolled().unwrap_or(true) {
+                    return Some((
+                        409,
+                        json!({"error":"Sign-in stays on while hosts are enrolled."}).to_string(),
                     ));
                 }
                 match auth.set_required(required) {
@@ -4551,6 +4583,9 @@ fn minimum_role(method: &str, route: &str) -> crate::auth::Role {
     use crate::auth::Role;
     let segments: Vec<&str> = route.trim_matches('/').split('/').collect();
     let area = segments.get(1).copied().unwrap_or("");
+    if area == "hosts" && segments.get(2) == Some(&"keys") {
+        return Role::Operator;
+    }
     if area == "checkpoints" {
         return Role::Operator;
     }

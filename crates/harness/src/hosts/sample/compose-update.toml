@@ -1,0 +1,20 @@
+name = "compose-update"
+version = 1
+description = "Update the web service of a Compose project in /srv/compose. The service needs a Docker health check."
+agent = "orchestrator"
+prompt = ""
+
+[runbook.dry_run]
+type = "compose_update"
+directory = "/srv/compose"
+service = "web"
+
+[runbook.apply]
+type = "compose_recreate"
+
+[[runbook.health]]
+type = "container"
+container = "compose-web-1"
+
+[runbook.rollback]
+type = "compose_restore"

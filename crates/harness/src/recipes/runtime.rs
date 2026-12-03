@@ -37,6 +37,9 @@ type Outcome<T> = Result<T, Stop>;
 
 pub(crate) fn progress(c: &Controller, card: &Card) -> Result<Value, String> {
     let snapshot = c.board.recipe_snapshot(&card.id).map_err(error)?;
+    if snapshot.runbook().is_some() {
+        return crate::hosts::progress(c, &card.id);
+    }
     let evidence = c.board.recipe_progress(&card.id).map_err(error)?;
     let mut rows = Vec::new();
     snapshot.root.describe("", &evidence, &mut rows);
@@ -94,6 +97,10 @@ pub(crate) fn run(
     stream: Option<&Arc<CardStream>>,
 ) -> Result<CardRunOutcome, String> {
     let mut card = c.board.card(id).map_err(error)?;
+    let snapshot = c.board.recipe_snapshot(id).map_err(error)?;
+    if snapshot.runbook().is_some() {
+        return Err("Use the Hosts page to advance this runbook.".into());
+    }
     if card.status == CardStatus::Blocked && c.board.spending_block(id).map_err(error)?.is_some() {
         crate::spending::refresh_pauses(c, &card.project_id)?;
         card = c.board.card(id).map_err(error)?;
@@ -111,7 +118,6 @@ pub(crate) fn run(
     if let Some(status) = status {
         return report(c, &card, status, None);
     }
-    let snapshot = c.board.recipe_snapshot(id).map_err(error)?;
     snapshot
         .root
         .revalidate(&Catalog::new(c, &card.project_id)?)?;

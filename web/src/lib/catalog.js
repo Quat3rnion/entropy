@@ -201,6 +201,10 @@ export const restoreResult = r => (r && typeof r === 'object' && typeof r.restor
 // ---------- readiness ----------
 export const VIEW_TARGETS = {'settings:providers': {view: 'settings', cc: 'providers', label: 'Control Center, Providers'}, 'settings:location': {view: 'settings', cc: 'location', label: 'Control Center, Project location'}, 'settings:agents': {view: 'settings', cc: 'agents', label: 'Control Center, Agents'}, 'settings:environments': {view: 'settings', cc: 'environments', label: 'Control Center, Environments'}, 'settings:profiles': {view: 'settings', cc: 'profiles', label: 'Control Center, Profiles'}, projects: {view: 'projects', label: 'the Projects page'}, skills: {view: 'skills', label: 'Skills'}, mcp: {view: 'mcp', label: 'MCP servers'}, plugins: {view: 'plugins', label: 'Plugins'}};
 export const readinessTarget = view => VIEW_TARGETS[view] ?? null;
+Object.assign(VIEW_TARGETS, {
+  'settings:access': {view: 'settings', cc: 'access', label: 'Control Center, Access'},
+  hosts: {view: 'hosts', label: 'Hosts'}, recipes: {view: 'recipes', label: 'Recipes'}, board: {view: 'board', label: 'Board'},
+});
 export function readinessView(r) {
   if (!r || typeof r !== 'object' || !Array.isArray(r.steps)) return {known: false, steps: [], ready: false, open: 0, done: 0};
   const steps = r.steps.map(s => ({id: String(s.id), title: String(s.title), done: !!s.done, detail: String(s.detail ?? ''), view: String(s.view ?? ''), optional: /optional/i.test(String(s.title))}));

@@ -232,6 +232,7 @@ pub enum Builtin {
     ProviderImageGenerate,
     ProviderImageEdit,
     Task,
+    Runbook,
 }
 
 impl Builtin {
@@ -276,6 +277,7 @@ impl Builtin {
             Self::ProviderImageGenerate => "provider_image_generate",
             Self::ProviderImageEdit => "provider_image_edit",
             Self::Task => "task",
+            Self::Runbook => "runbook",
         }
     }
 
@@ -320,6 +322,7 @@ impl Builtin {
             Self::ProviderImageGenerate,
             Self::ProviderImageEdit,
             Self::Task,
+            Self::Runbook,
         ]
     }
 
@@ -333,6 +336,7 @@ impl Builtin {
                 | Self::Browser
                 | Self::ForgeStatus
                 | Self::ForgeWait
+                | Self::Runbook
         )
     }
 
@@ -669,7 +673,7 @@ impl Builtin {
                 .map_err(ToolError::Workspace)?;
         }
         match self {
-            Self::ForgeStatus | Self::ForgeWait | Self::Delegate => {
+            Self::ForgeStatus | Self::ForgeWait | Self::Delegate | Self::Runbook => {
                 unreachable!("called through registry")
             }
             Self::Task => Err(ToolError::Workspace(
@@ -2543,7 +2547,9 @@ fn call_schedule(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolErro
                 s.profile_id == profile
                     && !matches!(
                         s.target,
-                        ScheduleTarget::Goal { .. } | ScheduleTarget::Recipe { .. }
+                        ScheduleTarget::Goal { .. }
+                            | ScheduleTarget::Recipe { .. }
+                            | ScheduleTarget::HostProbe { .. }
                     )
             });
             serde_json::to_string(&schedules).unwrap_or_default()
@@ -2562,9 +2568,12 @@ fn call_schedule(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolErro
                 serde_json::from_value(args.get("target").cloned().unwrap_or(Value::Null))
                     .map_err(|e| ToolError::BadArguments(e.to_string()))?;
             match &target {
-                ScheduleTarget::Goal { .. } | ScheduleTarget::Recipe { .. } => {
+                ScheduleTarget::Goal { .. }
+                | ScheduleTarget::Recipe { .. }
+                | ScheduleTarget::HostProbe { .. } => {
                     return Err(ToolError::BadArguments(
-                        "Only the operator can manage goal or recipe schedules.".into(),
+                        "Only the operator can manage goal, recipe, or host probe schedules."
+                            .into(),
                     ));
                 }
                 ScheduleTarget::Card { id } => {
@@ -2607,10 +2616,12 @@ fn call_schedule(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolErro
             }
             if matches!(
                 schedule.target,
-                ScheduleTarget::Goal { .. } | ScheduleTarget::Recipe { .. }
+                ScheduleTarget::Goal { .. }
+                    | ScheduleTarget::Recipe { .. }
+                    | ScheduleTarget::HostProbe { .. }
             ) {
                 return Err(ToolError::BadArguments(
-                    "Only the operator can manage goal or recipe schedules.".into(),
+                    "Only the operator can manage goal, recipe, or host probe schedules.".into(),
                 ));
             }
             match action {
@@ -3211,6 +3222,21 @@ impl ToolRegistry {
                 }
             }
         }
+        if builtin == Builtin::Runbook {
+            let run = run.ok_or_else(|| {
+                ToolError::EgressDenied("runbook requires the permission-checked tool loop".into())
+            })?;
+            let project = ctx.services.project.as_deref().ok_or_else(|| {
+                ToolError::EgressDenied("runbook requires a project scope".into())
+            })?;
+            let result = crate::hosts::agent(run.interaction.controller, args, project)
+                .map_err(ToolError::Workspace)?;
+            return Ok(ToolResult {
+                output: result.to_string(),
+                log_handle: None,
+                revision: None,
+            });
+        }
         if matches!(builtin, Builtin::ForgeStatus | Builtin::ForgeWait) {
             let run = run.ok_or_else(|| {
                 ToolError::EgressDenied(format!("{name} requires the permission-checked tool loop"))
@@ -3536,6 +3562,16 @@ pub fn schema(name: &str) -> Option<Value> {
             "List the current project's cards (id, status, priority, title), or read one card's status and priority when card_id is given.",
             json!({"card_id": {"type": "string", "description": "Card id; omit to list every card in the project"}}),
             json!([]),
+        ),
+        "runbook" => (
+            "List trusted hosts and their allowed runbooks in this project, start a read-only dry run, or read a runbook card's state. The operator alone can approve, apply or roll back. Never pass shell commands or SSH arguments.",
+            json!({
+                "action":{"type":"string","enum":["list","dry_run","read"]},
+                "host_id":{"type":"string","description":"Registered host ID from list (dry_run)"},
+                "recipe":{"type":"string","description":"Allowed recipe name from list (dry_run)"},
+                "card_id":{"type":"string","description":"Runbook card ID from the dry_run result (read)"}
+            }),
+            json!(["action"]),
         ),
         "delegate" => (
             "Split this card into durable child cards. In chat give a parent_id from board_inspect; in a card run omit it. Owners must be agent profiles. Only claim existing files the parent can edit. The controller waits for the children and assembles their deliverables.",

@@ -1,0 +1,64 @@
+#!/bin/sh
+set -eu
+name=${0##*/}
+printf '%s %s\n' "$name" "$*" >>/fixture/calls
+case "$name" in
+  sudo)
+    test "$1" = -n
+    shift
+    exec "$@"
+    ;;
+  apt-get)
+    case "$1" in
+      -s)
+        if grep -q updated /var/lib/dpkg/status && [ "${*#*fixture=1.0}" != "$*" ]; then
+          printf 'Inst fixture [2.0] (1.0 fixture [amd64])\nConf fixture (1.0 fixture [amd64])\n'
+        elif grep -q '^original\|^drift' /var/lib/dpkg/status; then
+          printf 'Inst fixture [1.0] (2.0 fixture [amd64])\nConf fixture (2.0 fixture [amd64])\n'
+        fi
+        ;;
+      -y)
+        case "$*" in
+          *fixture=1.0) printf 'original\n' >/var/lib/dpkg/status; echo restored ;;
+          *fixture=2.0)
+            if [ -f /fixture/pause ]; then
+              touch /fixture/applying
+              while [ -f /fixture/pause ]; do sleep 1; done
+            fi
+            printf 'updated\n' >/var/lib/dpkg/status
+            printenv | cut -d= -f1
+            printf '%s\n' '-----BEGIN OPENSSH PRIVATE KEY-----' 'fake-sensitive-key-block' '-----END OPENSSH PRIVATE KEY-----'
+            head -c 36000 /dev/zero | tr '\000' x
+            ;;
+          *) exit 9 ;;
+        esac
+        ;;
+      *) exit 9 ;;
+    esac
+    ;;
+  systemctl)
+    test "$*" = 'is-active -- ssh.service'
+    if [ -f /fixture/unhealthy ]; then echo failed; exit 3; fi
+    echo active
+    ;;
+  docker)
+    a=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    b=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    case "$*" in
+      *'config --hash web') echo "web $a" ;;
+      *'config --images web') echo 'example/web:latest' ;;
+      *'ps -q -- web') echo "$a" ;;
+      *'container inspect --format {{.Image}}'*)
+        if grep -q new /fixture/compose-current; then echo "sha256:$b"; else echo "sha256:$a"; fi ;;
+      *'image inspect'*"sha256:$a") echo "[\"example/web@sha256:$a\"]" ;;
+      *'image inspect'*) echo "[\"example/web@sha256:$b\"]" ;;
+      *'imagetools inspect'*) echo "\"sha256:$b\"" ;;
+      *'pull -- web') touch /fixture/pulled ;;
+      *'image tag'*) touch /fixture/restoring ;;
+      *'up -d'*) if [ -f /fixture/restoring ]; then echo old; else echo new; fi >/fixture/compose-current ;;
+      *'State.Health'*) if [ -f /fixture/unhealthy ]; then echo unhealthy; else echo healthy; fi ;;
+      *) exit 9 ;;
+    esac
+    ;;
+  *) exit 9 ;;
+esac

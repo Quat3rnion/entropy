@@ -1,0 +1,55 @@
+M93 / M793: SSH hosts, runbooks, and health probes
+
+Controller
+  The Hosts surface keeps an SSH key reference, not the private key.
+  Only authenticated operators can configure hosts or run a change.
+  An operator confirms an Ed25519 fingerprint before the controller logs in.
+  Dry runs execute typed read-only steps from the host's allowed recipes.
+  The apply gate checks the approval, dry-run age, and target fingerprint.
+  A failed post-apply probe offers rollback. Prepare and confirm are separate.
+  A lost SSH effect blocks the card as unknown and cannot be replayed.
+  The card keeps bounded, redacted SSH evidence. Scheduled probe failures
+  appear in Hosts and generate notifications.
+  After the M94 rebase, the schedule owner is General for host probes;
+  probes execute in the controller with no agent profile, model, memory,
+  or profile secret access. Runbook cards stay owned by General.
+  Specialists cannot use the runbook tool to reach the SSH runner.
+
+Checks
+  RED: cargo test -p harness --test m93_sysadmin -- --nocapture
+    host_routes_require_operator_authority: expected 200, got 404.
+  RED: node --test test/hosts.test.js
+    The Hosts helper module did not exist.
+
+  Rust commands used /home/quaternion/Projects/agent-resource-guarding/bin/build-gate.sh quiet,
+  systemd-run --user --collect --wait --pipe -p LimitNOFILE=65536,
+  TMPDIR=/arboretum, CARGO_TARGET_DIR=/arboretum/entropy-wt-sysadmin-target,
+  CARGO_BUILD_JOBS=2, CARGO_PROFILE_TEST_DEBUG=0, CARGO_PROFILE_DEV_DEBUG=0,
+  and ENTROPY_REQUIRE_DOCKER=1.
+  Final cargo test --workspace --no-fail-fast: 595 passed, 3 ignored,
+    no failures. The known m2_5_gate SIGABRT and stop-to-join issues did
+    not reproduce on this run. M90 / M91 / M93 passed 8 / 8 / 3 tests.
+  Final focused M93: 3 passed. This includes malicious arguments sent
+    through the permission-checked runbook tool, refused project-defined
+    host recipes, blocked key-file reads, and truncated output.
+
+  cargo fmt --all -- --check and git diff --check: passed.
+  TMPDIR=/arboretum npm test: 492 passed.
+  TMPDIR=/arboretum npm run build: passed with existing Svelte and chunk
+    size warnings.
+  SUITES=m793 GREP='m793 ' bash test/browser/scratch.sh
+    4 passed, no failures. A local scratch controller provided board seed
+    data. Playwright mocked all Hosts and runbook requests; real writes
+    were blocked. Desktop and mobile approval screenshots:
+    /arboretum/entropy-m793-shots/m793-plan-desktop.png
+    /arboretum/entropy-m793-shots/m793-plan-mobile.png
+
+Fixture boundary
+  The Rust integration test used an Alpine OpenSSH container bound to
+  loopback, a generated key under /arboretum, and fake APT and Docker CLI
+  commands. It killed a child controller after SSH entered a mutating
+  command. The reopened controller reported unknown, held the card blocked,
+  and did not send another mutation. No homelab host was contacted.
+  The optional Halogen live-model check was not run.
+  The build target directory was removed. No entropy-* Docker objects
+  remained. The generated web bundle and gate evidence were restored.

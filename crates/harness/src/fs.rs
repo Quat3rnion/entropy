@@ -49,6 +49,7 @@ impl std::error::Error for FsError {}
 #[derive(Debug, Clone)]
 pub struct FileExplorer {
     roots: Vec<PathBuf>,
+    hidden: Option<PathBuf>,
 }
 
 impl FileExplorer {
@@ -58,7 +59,13 @@ impl FileExplorer {
                 .into_iter()
                 .filter_map(|root| fs::canonicalize(root).ok())
                 .collect(),
+            hidden: None,
         }
+    }
+
+    pub(crate) fn hide(mut self, path: PathBuf) -> Self {
+        self.hidden = fs::canonicalize(path).ok();
+        self
     }
 
     /// Default picker roots: explicit configuration wins, otherwise the
@@ -85,7 +92,12 @@ impl FileExplorer {
             fs::canonicalize(root).map_err(|_| FsError::NotFound(root.display().to_string()))?;
         let canonical = fs::canonicalize(target)
             .map_err(|_| FsError::NotFound(target.display().to_string()))?;
-        if !canonical.starts_with(&canonical_root) {
+        if !canonical.starts_with(&canonical_root)
+            || self
+                .hidden
+                .as_ref()
+                .is_some_and(|hidden| canonical.starts_with(hidden))
+        {
             return Err(FsError::Escape(target.display().to_string()));
         }
         Ok(canonical)
@@ -118,13 +130,24 @@ impl FileExplorer {
         })
     }
 
-    fn list_dir(dir: &Path, display_of: impl Fn(&Path) -> String) -> Result<Vec<FsEntry>, FsError> {
+    fn list_dir(
+        &self,
+        dir: &Path,
+        display_of: impl Fn(&Path) -> String,
+    ) -> Result<Vec<FsEntry>, FsError> {
         let mut entries = Vec::new();
         let read = fs::read_dir(dir).map_err(|e| FsError::Io(e.to_string()))?;
         for item in read {
             let item = item.map_err(|e| FsError::Io(e.to_string()))?;
             let name = item.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') || name == "target" || name == "node_modules" {
+            if name.starts_with('.')
+                || name == "target"
+                || name == "node_modules"
+                || self
+                    .hidden
+                    .as_ref()
+                    .is_some_and(|hidden| item.path() == *hidden)
+            {
                 continue;
             }
             match Self::entry(&item.path(), display_of(&item.path())) {
@@ -147,7 +170,7 @@ impl FileExplorer {
             return Err(FsError::Escape(rel.to_string()));
         }
         let target = self.contained(root, &root.join(rel))?;
-        Self::list_dir(&target, |path| {
+        self.list_dir(&target, |path| {
             path.strip_prefix(root)
                 .unwrap_or(path)
                 .to_string_lossy()
@@ -165,7 +188,7 @@ impl FileExplorer {
             .cloned()
             .ok_or_else(|| FsError::Escape(absolute.to_string()))?;
         let target = self.contained(&root, &candidate)?;
-        Self::list_dir(&target, |path| path.to_string_lossy().to_string())
+        self.list_dir(&target, |path| path.to_string_lossy().to_string())
     }
 
     pub fn roots(&self) -> Vec<String> {

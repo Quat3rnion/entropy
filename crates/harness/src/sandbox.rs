@@ -325,6 +325,15 @@ impl Sandbox {
     }
 
     fn fallback_reason(&self, reason: String) -> Result<String, String> {
+        if self
+            .state_dir
+            .as_deref()
+            .is_some_and(crate::hosts::has_local_keys)
+            || std::env::var_os("ENTROPY_STATE_DIR")
+                .is_some_and(|dir| crate::hosts::has_local_keys(Path::new(&dir)))
+        {
+            return Err("Worker isolation is required while the controller holds SSH keys.".into());
+        }
         if self.mode() == Mode::Required || self.settings.network_forbidden() {
             return Err(format!("worker sandbox required: {reason}"));
         }
