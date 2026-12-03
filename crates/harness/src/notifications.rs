@@ -34,17 +34,37 @@ pub struct Notification {
     pub read: bool,
 }
 
-#[derive(Debug)]
-pub struct NotificationStore {
-    conn: Mutex<Connection>,
+crate::store_facade::store_facade! {
+NotificationStore(NotificationStorage, SqliteNotificationStore) -> String;
+    [in_memory open_in_memory;]
+    pub fn append(&self, kind: NotificationKind, title: &str, body: &str, card_id: Option<&str>, session_id: Option<&str>) -> Result<Notification, String>;
+    fn read(&self, unread_only: bool, since: Option<String>) -> Result<Vec<Notification>, String>;
+    pub(crate) fn has_forge_event(&self, event: &str) -> Result<bool, String>;
+    pub(crate) fn forge_event(&self, event: &str, card: &str, title: &str, quote: &str) -> Result<(), String>;
+    pub fn mark_read(&self, id: &str) -> Result<(), String>;
 }
 
 impl NotificationStore {
-    pub fn open_in_memory() -> Result<Self, String> {
+    pub fn list(&self, unread_only: bool) -> Result<Vec<Notification>, String> {
+        self.read(unread_only, None)
+    }
+
+    pub(crate) fn since(&self, since: DateTime<Utc>) -> Result<Vec<Notification>, String> {
+        self.read(false, Some(since.to_rfc3339()))
+    }
+}
+
+#[derive(Debug)]
+struct SqliteNotificationStore {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteNotificationStore {
+    fn open_in_memory() -> Result<Self, String> {
         Self::open(Path::new(":memory:"))
     }
 
-    pub fn open(path: &Path) -> Result<Self, String> {
+    fn open(path: &Path) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(|e| e.to_string())?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -64,7 +84,7 @@ impl NotificationStore {
         self.conn.lock().map_err(|e| format!("lock: {e}"))
     }
 
-    pub fn append(
+    fn append(
         &self,
         kind: NotificationKind,
         title: &str,
@@ -111,14 +131,6 @@ impl NotificationStore {
         Ok(notice)
     }
 
-    pub fn list(&self, unread_only: bool) -> Result<Vec<Notification>, String> {
-        self.read(unread_only, None)
-    }
-
-    pub(crate) fn since(&self, since: DateTime<Utc>) -> Result<Vec<Notification>, String> {
-        self.read(false, Some(since.to_rfc3339()))
-    }
-
     fn read(&self, unread_only: bool, since: Option<String>) -> Result<Vec<Notification>, String> {
         let conn = self.lock()?;
         let sql = "SELECT id, at, kind, title, body, card_id, session_id, read FROM notifications
@@ -155,7 +167,7 @@ impl NotificationStore {
             .map_err(|e| e.to_string())
     }
 
-    pub(crate) fn has_forge_event(&self, event: &str) -> Result<bool, String> {
+    fn has_forge_event(&self, event: &str) -> Result<bool, String> {
         self.lock()?
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM notifications WHERE id=?1)",
@@ -165,13 +177,7 @@ impl NotificationStore {
             .map_err(|e| e.to_string())
     }
 
-    pub(crate) fn forge_event(
-        &self,
-        event: &str,
-        card: &str,
-        title: &str,
-        quote: &str,
-    ) -> Result<(), String> {
+    fn forge_event(&self, event: &str, card: &str, title: &str, quote: &str) -> Result<(), String> {
         self.lock()?
             .execute(
                 "INSERT OR IGNORE INTO notifications (id,at,kind,title,body,card_id,read)
@@ -188,7 +194,7 @@ impl NotificationStore {
         Ok(())
     }
 
-    pub fn mark_read(&self, id: &str) -> Result<(), String> {
+    fn mark_read(&self, id: &str) -> Result<(), String> {
         let conn = self.lock()?;
         conn.execute(
             "UPDATE notifications SET read = 1 WHERE id = ?1",

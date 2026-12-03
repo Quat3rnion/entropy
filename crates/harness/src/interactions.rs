@@ -113,7 +113,22 @@ pub struct Filter<'a> {
     pub state: Option<State>,
 }
 
-pub struct InteractionStore {
+type PrepareAnswer<'a> = Box<dyn FnOnce(&Interaction) -> Result<Option<Value>, String> + 'a>;
+
+crate::store_facade::store_facade! {
+InteractionStore(InteractionStorage, SqliteInteractionStore) -> String;
+    []
+    pub(crate) fn create(&self, kind: Kind, project: &str, card: Option<&str>, session: Option<&str>, agent: &str, payload: Value) -> Result<Interaction, String>;
+    pub fn get(&self, id: &str) -> Result<Option<Interaction>, String>;
+    pub fn list(&self, filter: Filter<'_>) -> Result<Vec<Interaction>, String>;
+    fn resolve(&self, id: &str, state: State, summary: Option<&str>, prepare: PrepareAnswer<'_>) -> Result<Interaction, String>;
+    pub(crate) fn wait_in_run(&self, id: &str, timeout: Duration, cancel: Option<&crate::subagents::Cancellation>) -> Result<Interaction, String>;
+    pub(crate) fn deferred_answers(&self, project: &str, card: Option<&str>, session: Option<&str>) -> Result<Vec<Interaction>, String>;
+    pub(crate) fn mark_delivered(&self, items: &[Interaction]) -> Result<(), String>;
+}
+
+#[derive(Debug)]
+struct SqliteInteractionStore {
     conn: Mutex<Connection>,
     changed: Condvar,
 }
@@ -164,8 +179,8 @@ fn db_error(error: rusqlite::Error) -> String {
     error.to_string()
 }
 
-impl InteractionStore {
-    pub fn open(path: &Path) -> Result<Self, String> {
+impl SqliteInteractionStore {
+    fn open(path: &Path) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(db_error)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS interactions (
@@ -189,7 +204,7 @@ impl InteractionStore {
         self.conn.lock().map_err(|err| err.to_string())
     }
 
-    pub(crate) fn create(
+    fn create(
         &self,
         kind: Kind,
         project: &str,
@@ -240,11 +255,11 @@ impl InteractionStore {
         .map_err(db_error)
     }
 
-    pub fn get(&self, id: &str) -> Result<Option<Interaction>, String> {
+    fn get(&self, id: &str) -> Result<Option<Interaction>, String> {
         Self::get_in(&*self.lock()?, id)
     }
 
-    pub fn list(&self, filter: Filter<'_>) -> Result<Vec<Interaction>, String> {
+    fn list(&self, filter: Filter<'_>) -> Result<Vec<Interaction>, String> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(&format!(
@@ -268,52 +283,12 @@ impl InteractionStore {
         rows.collect::<rusqlite::Result<_>>().map_err(db_error)
     }
 
-    pub fn answer(
-        &self,
-        id: &str,
-        answer: Value,
-        summary: Option<&str>,
-    ) -> Result<Interaction, String> {
-        self.resolve(id, State::Answered, summary, |item| {
-            if item.kind == Kind::Secret {
-                return Err("use the private secret endpoint for this interaction".into());
-            }
-            if item.kind == Kind::Question {
-                validate_question_answer(&item.payload, &answer)?;
-            }
-            if answer.to_string().len() > 200_000 || summary.is_some_and(|text| text.len() > 2000) {
-                return Err("interaction answer or summary is too large".into());
-            }
-            Ok(Some(answer))
-        })
-    }
-
-    pub fn decline(&self, id: &str) -> Result<Interaction, String> {
-        self.resolve(id, State::Declined, None, |_| Ok(None))
-    }
-
-    pub(crate) fn secret(
-        &self,
-        id: &str,
-        value: &str,
-        secrets: &crate::secret_store::SecretStore,
-    ) -> Result<Interaction, String> {
-        self.resolve(id, State::Answered, None, |item| {
-            if item.kind != Kind::Secret {
-                return Err("the private secret endpoint requires a secret interaction".into());
-            }
-            let name = item.payload["save_as"].as_str().unwrap_or(&item.id);
-            secrets.save_named(&item.project_id, name, value)?;
-            Ok(Some(json!({"name": name})))
-        })
-    }
-
     fn resolve(
         &self,
         id: &str,
         state: State,
         summary: Option<&str>,
-        prepare: impl FnOnce(&Interaction) -> Result<Option<Value>, String>,
+        prepare: PrepareAnswer<'_>,
     ) -> Result<Interaction, String> {
         let mut conn = self.lock()?;
         let tx = conn
@@ -346,13 +321,7 @@ impl InteractionStore {
         Ok(item)
     }
 
-    /// Return the row on resolution or timeout. Defer a still-pending answer
-    /// before unlocking, so it cannot fall between this run and the next.
-    pub fn wait(&self, id: &str, timeout: Duration) -> Result<Interaction, String> {
-        self.wait_in_run(id, timeout, None)
-    }
-
-    pub(crate) fn wait_in_run(
+    fn wait_in_run(
         &self,
         id: &str,
         timeout: Duration,
@@ -393,7 +362,7 @@ impl InteractionStore {
         }
     }
 
-    pub(crate) fn deferred_answers(
+    fn deferred_answers(
         &self,
         project: &str,
         card: Option<&str>,
@@ -414,7 +383,7 @@ impl InteractionStore {
         rows.collect::<rusqlite::Result<_>>().map_err(db_error)
     }
 
-    pub(crate) fn mark_delivered(&self, items: &[Interaction]) -> Result<(), String> {
+    fn mark_delivered(&self, items: &[Interaction]) -> Result<(), String> {
         if items.is_empty() {
             return Ok(());
         }
@@ -425,6 +394,66 @@ impl InteractionStore {
                 .map_err(db_error)?;
         }
         tx.commit().map_err(db_error)
+    }
+}
+
+impl InteractionStore {
+    pub fn answer(
+        &self,
+        id: &str,
+        answer: Value,
+        summary: Option<&str>,
+    ) -> Result<Interaction, String> {
+        self.resolve(
+            id,
+            State::Answered,
+            summary,
+            Box::new(|item| {
+                if item.kind == Kind::Secret {
+                    return Err("use the private secret endpoint for this interaction".into());
+                }
+                if item.kind == Kind::Question {
+                    validate_question_answer(&item.payload, &answer)?;
+                }
+                if answer.to_string().len() > 200_000
+                    || summary.is_some_and(|text| text.len() > 2000)
+                {
+                    return Err("interaction answer or summary is too large".into());
+                }
+                Ok(Some(answer))
+            }),
+        )
+    }
+
+    pub fn decline(&self, id: &str) -> Result<Interaction, String> {
+        self.resolve(id, State::Declined, None, Box::new(|_| Ok(None)))
+    }
+
+    pub(crate) fn secret(
+        &self,
+        id: &str,
+        value: &str,
+        secrets: &crate::secret_store::SecretStore,
+    ) -> Result<Interaction, String> {
+        self.resolve(
+            id,
+            State::Answered,
+            None,
+            Box::new(|item| {
+                if item.kind != Kind::Secret {
+                    return Err("the private secret endpoint requires a secret interaction".into());
+                }
+                let name = item.payload["save_as"].as_str().unwrap_or(&item.id);
+                secrets.save_named(&item.project_id, name, value)?;
+                Ok(Some(json!({"name": name})))
+            }),
+        )
+    }
+
+    /// Return the row on resolution or timeout. Defer a still-pending answer
+    /// before unlocking, so it cannot fall between this run and the next.
+    pub fn wait(&self, id: &str, timeout: Duration) -> Result<Interaction, String> {
+        self.wait_in_run(id, timeout, None)
     }
 }
 

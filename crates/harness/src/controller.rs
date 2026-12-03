@@ -328,7 +328,7 @@ impl Controller {
             dir: dir.to_path_buf(),
         };
         controller.usage.backfill(
-            &dir.join("sessions.db"),
+            &controller.sessions,
             &controller.providers.list().map_err(|e| e.to_string())?,
         )?;
         controller

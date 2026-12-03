@@ -23,19 +23,40 @@ pub struct EffectRecord {
     pub completed_at: Option<DateTime<Utc>>,
 }
 
+crate::store_facade::store_facade! {
 /// Stores effect reservations and outcomes. A pending record does not
 /// authorize replay: check the downstream source of truth before retrying.
-#[derive(Debug)]
-pub struct EffectLedger {
-    conn: Mutex<Connection>,
+EffectLedger(EffectStorage, SqliteEffectLedger) -> String;
+    [in_memory open_in_memory;]
+    /// Reserve the key, or return the existing record without changing it.
+    pub fn begin(&self, key: &str, intent_id: &str) -> Result<EffectRecord, String>;
+    fn finish(&self, key: &str, result_ref: &str, status: &str) -> Result<EffectRecord, String>;
+    pub fn get(&self, key: &str) -> Result<Option<EffectRecord>, String>;
 }
 
 impl EffectLedger {
-    pub fn open(path: &Path) -> Result<Self, String> {
+    /// Record the downstream reference. Keep the first terminal outcome.
+    pub fn complete(&self, key: &str, result_ref: &str) -> Result<EffectRecord, String> {
+        self.finish(key, result_ref, "completed")
+    }
+
+    /// Record an effect already observed downstream without executing it.
+    pub fn reconcile(&self, key: &str, observed_ref: &str) -> Result<EffectRecord, String> {
+        self.finish(key, observed_ref, "reconciled")
+    }
+}
+
+#[derive(Debug)]
+struct SqliteEffectLedger {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteEffectLedger {
+    fn open(path: &Path) -> Result<Self, String> {
         Self::initialize(Connection::open(path).map_err(ledger_error)?)
     }
 
-    pub fn open_in_memory() -> Result<Self, String> {
+    fn open_in_memory() -> Result<Self, String> {
         Self::initialize(Connection::open_in_memory().map_err(ledger_error)?)
     }
 
@@ -65,8 +86,7 @@ impl EffectLedger {
         self.conn.lock().map_err(ledger_error)
     }
 
-    /// Reserve the key, or return the existing record without changing it.
-    pub fn begin(&self, key: &str, intent_id: &str) -> Result<EffectRecord, String> {
+    fn begin(&self, key: &str, intent_id: &str) -> Result<EffectRecord, String> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(ledger_error)?;
         tx.execute(
@@ -78,16 +98,6 @@ impl EffectLedger {
         let record = find_effect(&tx, key)?.ok_or_else(|| unknown_key(key))?;
         tx.commit().map_err(ledger_error)?;
         Ok(record)
-    }
-
-    /// Record the downstream reference. Keep the first terminal outcome.
-    pub fn complete(&self, key: &str, result_ref: &str) -> Result<EffectRecord, String> {
-        self.finish(key, result_ref, "completed")
-    }
-
-    /// Record an effect already observed downstream without executing it.
-    pub fn reconcile(&self, key: &str, observed_ref: &str) -> Result<EffectRecord, String> {
-        self.finish(key, observed_ref, "reconciled")
     }
 
     fn finish(&self, key: &str, result_ref: &str, status: &str) -> Result<EffectRecord, String> {
@@ -107,7 +117,7 @@ impl EffectLedger {
         Ok(record)
     }
 
-    pub fn get(&self, key: &str) -> Result<Option<EffectRecord>, String> {
+    fn get(&self, key: &str) -> Result<Option<EffectRecord>, String> {
         let conn = self.lock()?;
         find_effect(&conn, key)
     }

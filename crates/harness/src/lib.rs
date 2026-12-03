@@ -98,6 +98,7 @@ pub mod slash_commands;
 pub mod spending;
 mod stats;
 pub mod store;
+mod store_facade;
 #[doc(hidden)]
 pub mod subagents;
 #[cfg(target_os = "linux")]

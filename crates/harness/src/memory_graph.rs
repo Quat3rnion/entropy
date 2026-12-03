@@ -234,221 +234,28 @@ pub struct MemoryFilter {
     pub limit: usize,
 }
 
-#[derive(Debug)]
-pub struct MemoryGraphStore {
-    conn: Mutex<Connection>,
+crate::store_facade::store_facade! {
+MemoryGraphStore(MemoryGraphStorage, SqliteMemoryGraphStore) -> MemoryError;
+    [in_memory open_in_memory;]
+    /// Create or update an entry. Existing provenance counters and creation
+    /// time are preserved so a recall history is not rewritten by an edit.
+    pub fn upsert(&self, entry: &MemoryEntry) -> Result<MemoryEntry, MemoryError>;
+    pub fn get(&self, id: &str) -> Result<Option<MemoryEntry>, MemoryError>;
+    /// List entries matching a filter, newest first.
+    pub fn list(&self, filter: &MemoryFilter) -> Result<Vec<MemoryEntry>, MemoryError>;
+    pub fn touch(&self, id: &str) -> Result<(), MemoryError>;
+    pub fn delete(&self, id: &str) -> Result<(), MemoryError>;
+    /// Add or strengthen a typed link. Both endpoints must exist.
+    pub fn link(&self, link: &MemoryLink) -> Result<MemoryLink, MemoryError>;
+    pub fn unlink(&self, from: &str, to: &str, kind: LinkKind) -> Result<(), MemoryError>;
+    pub fn links(&self, id: &str, direction: LinkDirection) -> Result<Vec<MemoryLink>, MemoryError>;
+    fn read_links(&self) -> Result<Vec<MemoryLink>, MemoryError>;
+    pub fn record_dream(&self, run: &DreamRun) -> Result<(), MemoryError>;
+    pub fn dreams(&self, limit: usize) -> Result<Vec<DreamRun>, MemoryError>;
+    fn count_links(&self) -> Result<usize, MemoryError>;
 }
 
 impl MemoryGraphStore {
-    pub fn open_in_memory() -> Result<Self, MemoryError> {
-        Self::open(Path::new(":memory:"))
-    }
-
-    pub fn open(path: &Path) -> Result<Self, MemoryError> {
-        let conn = Connection::open(path).map_err(|e| MemoryError::Io(e.to_string()))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS memory_entries (
-                 id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope_kind TEXT NOT NULL,
-                 scope_id TEXT, status TEXT NOT NULL, title TEXT NOT NULL,
-                 salience REAL NOT NULL, updated_at TEXT NOT NULL, data TEXT NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS memory_entries_scope ON memory_entries (scope_kind, scope_id);
-             CREATE TABLE IF NOT EXISTS memory_links (
-                 from_id TEXT NOT NULL, to_id TEXT NOT NULL, kind TEXT NOT NULL,
-                 weight REAL NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL,
-                 PRIMARY KEY (from_id, to_id, kind)
-             );
-             CREATE INDEX IF NOT EXISTS memory_links_from ON memory_links (from_id);
-             CREATE INDEX IF NOT EXISTS memory_links_to ON memory_links (to_id);
-             CREATE TABLE IF NOT EXISTS dream_runs (
-                 id TEXT PRIMARY KEY, scope TEXT NOT NULL, phase TEXT NOT NULL,
-                 sources TEXT NOT NULL, created TEXT NOT NULL, proposals TEXT NOT NULL,
-                 preimages TEXT NOT NULL, applied INTEGER NOT NULL,
-                 summary TEXT NOT NULL, created_at TEXT NOT NULL
-             );",
-        )
-        .map_err(|e| MemoryError::Io(e.to_string()))?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
-    }
-
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, MemoryError> {
-        self.conn
-            .lock()
-            .map_err(|e| MemoryError::Io(format!("lock: {e}")))
-    }
-
-    fn validate(entry: &MemoryEntry) -> Result<(), MemoryError> {
-        let title = entry.title.trim();
-        if title.is_empty() || title.chars().count() > 60 {
-            return Err(MemoryError::Invalid(
-                "title must be 1 to 60 characters".to_string(),
-            ));
-        }
-        if title.chars().any(char::is_control) {
-            return Err(MemoryError::Invalid("title has control characters".into()));
-        }
-        if entry.body.trim().is_empty() || entry.body.chars().count() > 2000 {
-            return Err(MemoryError::Invalid(
-                "body must be 1 to 2000 characters".to_string(),
-            ));
-        }
-        if !(0.0..=1.0).contains(&entry.salience)
-            || !(0.0..=1.0).contains(&entry.confidence)
-            || !entry.salience.is_finite()
-            || !entry.confidence.is_finite()
-        {
-            return Err(MemoryError::Invalid(
-                "salience and confidence must be between 0 and 1".into(),
-            ));
-        }
-        if entry.tags.len() > 16
-            || entry
-                .tags
-                .iter()
-                .any(|tag| tag.trim().is_empty() || tag.chars().count() > 32)
-        {
-            return Err(MemoryError::Invalid("invalid tag".to_string()));
-        }
-        let (_, scope_id) = entry.scope.parts();
-        if scope_id.is_some_and(|id| id.trim().is_empty()) {
-            return Err(MemoryError::Invalid("scope id is required".to_string()));
-        }
-        if entry.source.chars().count() > 200
-            || entry.evidence.len() > 32
-            || entry
-                .evidence
-                .iter()
-                .any(|item| item.quote.chars().count() > 1000 || item.source.chars().count() > 200)
-        {
-            return Err(MemoryError::Invalid("provenance is too long".to_string()));
-        }
-        Ok(())
-    }
-
-    /// Create or update an entry. Existing provenance counters and creation
-    /// time are preserved so a recall history is not rewritten by an edit.
-    pub fn upsert(&self, entry: &MemoryEntry) -> Result<MemoryEntry, MemoryError> {
-        Self::validate(entry)?;
-        let mut stored = entry.clone();
-        stored.title = entry.title.trim().to_string();
-        if stored.id.trim().is_empty() {
-            stored.id = format!("mem-{}", Uuid::new_v4());
-        }
-        if let Some(old) = self.get(&stored.id)? {
-            stored.created_at = old.created_at;
-            stored.access_count = old.access_count;
-            stored.last_accessed = old.last_accessed;
-        }
-        stored.updated_at = Utc::now();
-        let (scope_kind, scope_id) = stored.scope.parts();
-        let data = serde_json::to_string(&stored).map_err(|e| MemoryError::Io(e.to_string()))?;
-        let status = match stored.status {
-            MemoryStatus::Active => "active",
-            MemoryStatus::Superseded => "superseded",
-            MemoryStatus::Retracted => "retracted",
-        };
-        let kind = serde_json::to_value(stored.kind)
-            .ok()
-            .and_then(|value| value.as_str().map(str::to_string))
-            .unwrap_or_else(|| "fact".to_string());
-        let conn = self.lock()?;
-        conn.execute(
-            "INSERT INTO memory_entries (id, kind, scope_kind, scope_id, status, title, salience, updated_at, data)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, scope_kind=excluded.scope_kind,
-               scope_id=excluded.scope_id, status=excluded.status, title=excluded.title,
-               salience=excluded.salience, updated_at=excluded.updated_at, data=excluded.data",
-            params![
-                stored.id,
-                kind,
-                scope_kind,
-                scope_id,
-                status,
-                stored.title,
-                stored.salience,
-                stored.updated_at.to_rfc3339(),
-                data
-            ],
-        )
-        .map_err(|e| MemoryError::Io(e.to_string()))?;
-        Ok(stored)
-    }
-
-    fn parse(row: &rusqlite::Row<'_>) -> Result<MemoryEntry, rusqlite::Error> {
-        let data: String = row.get(0)?;
-        serde_json::from_str(&data).map_err(|_| rusqlite::Error::InvalidQuery)
-    }
-
-    pub fn get(&self, id: &str) -> Result<Option<MemoryEntry>, MemoryError> {
-        let conn = self.lock()?;
-        conn.query_row(
-            "SELECT data FROM memory_entries WHERE id = ?1",
-            params![id],
-            Self::parse,
-        )
-        .optional()
-        .map_err(|e| MemoryError::Io(e.to_string()))
-    }
-
-    /// List entries matching a filter, newest first.
-    pub fn list(&self, filter: &MemoryFilter) -> Result<Vec<MemoryEntry>, MemoryError> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare("SELECT data FROM memory_entries ORDER BY updated_at DESC, id")
-            .map_err(|e| MemoryError::Io(e.to_string()))?;
-        let rows = stmt
-            .query_map([], Self::parse)
-            .map_err(|e| MemoryError::Io(e.to_string()))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let entry = row.map_err(|e| MemoryError::Io(e.to_string()))?;
-            if !filter.include_inactive && entry.status != MemoryStatus::Active {
-                continue;
-            }
-            if filter
-                .scope
-                .as_ref()
-                .is_some_and(|scope| !entry.scope.matches(scope))
-            {
-                continue;
-            }
-            if filter.kind.is_some_and(|kind| entry.kind != kind) {
-                continue;
-            }
-            if filter
-                .tag
-                .as_ref()
-                .is_some_and(|tag| !entry.tags.iter().any(|value| value == tag))
-            {
-                continue;
-            }
-            out.push(entry);
-            if filter.limit > 0 && out.len() >= filter.limit {
-                break;
-            }
-        }
-        Ok(out)
-    }
-
-    pub fn touch(&self, id: &str) -> Result<(), MemoryError> {
-        let Some(mut entry) = self.get(id)? else {
-            return Err(MemoryError::NotFound(id.to_string()));
-        };
-        entry.access_count = entry.access_count.saturating_add(1);
-        entry.last_accessed = Some(Utc::now());
-        let data = serde_json::to_string(&entry).map_err(|e| MemoryError::Io(e.to_string()))?;
-        let conn = self.lock()?;
-        conn.execute(
-            "UPDATE memory_entries SET data = ?2 WHERE id = ?1",
-            params![id, data],
-        )
-        .map_err(|e| MemoryError::Io(e.to_string()))?;
-        Ok(())
-    }
-
     pub fn retract(&self, id: &str) -> Result<(), MemoryError> {
         let Some(mut entry) = self.get(id)? else {
             return Err(MemoryError::NotFound(id.to_string()));
@@ -458,141 +265,14 @@ impl MemoryGraphStore {
         Ok(())
     }
 
-    pub fn delete(&self, id: &str) -> Result<(), MemoryError> {
-        let conn = self.lock()?;
-        conn.execute(
-            "DELETE FROM memory_links WHERE from_id = ?1 OR to_id = ?1",
-            params![id],
-        )
-        .map_err(|e| MemoryError::Io(e.to_string()))?;
-        conn.execute("DELETE FROM memory_entries WHERE id = ?1", params![id])
-            .map_err(|e| MemoryError::Io(e.to_string()))?;
-        Ok(())
-    }
-
-    fn parse_link(row: &rusqlite::Row<'_>) -> Result<MemoryLink, rusqlite::Error> {
-        let kind: String = row.get(2)?;
-        let kind = serde_json::from_value(serde_json::Value::String(kind))
-            .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let created: String = row.get(5)?;
-        Ok(MemoryLink {
-            from: row.get(0)?,
-            to: row.get(1)?,
-            kind,
-            weight: row.get(3)?,
-            note: row.get(4)?,
-            created_at: created.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
-        })
-    }
-
-    /// Add or strengthen a typed link. Both endpoints must exist.
-    pub fn link(&self, link: &MemoryLink) -> Result<MemoryLink, MemoryError> {
-        if link.from == link.to {
-            return Err(MemoryError::Invalid(
-                "cannot link an entry to itself".into(),
-            ));
-        }
-        if !(0.0..=1.0).contains(&link.weight) || !link.weight.is_finite() {
-            return Err(MemoryError::Invalid(
-                "link weight must be between 0 and 1".into(),
-            ));
-        }
-        if link.note.chars().count() > 500 {
-            return Err(MemoryError::Invalid("link note is too long".into()));
-        }
-        if self.get(&link.from)?.is_none() || self.get(&link.to)?.is_none() {
-            return Err(MemoryError::Invalid(
-                "both link endpoints must exist".to_string(),
-            ));
-        }
-        let mut stored = link.clone();
-        if stored.created_at.timestamp() == 0 {
-            stored.created_at = Utc::now();
-        }
-        let kind = serde_json::to_value(stored.kind)
-            .ok()
-            .and_then(|value| value.as_str().map(str::to_string))
-            .unwrap_or_else(|| "relates_to".to_string());
-        let conn = self.lock()?;
-        conn.execute(
-            "INSERT INTO memory_links (from_id, to_id, kind, weight, note, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(from_id, to_id, kind) DO UPDATE SET
-               weight=excluded.weight, note=excluded.note",
-            params![
-                stored.from,
-                stored.to,
-                kind,
-                stored.weight,
-                stored.note,
-                stored.created_at.to_rfc3339()
-            ],
-        )
-        .map_err(|e| MemoryError::Io(e.to_string()))?;
-        Ok(stored)
-    }
-
-    pub fn unlink(&self, from: &str, to: &str, kind: LinkKind) -> Result<(), MemoryError> {
-        let kind = serde_json::to_value(kind)
-            .ok()
-            .and_then(|value| value.as_str().map(str::to_string))
-            .unwrap_or_else(|| "relates_to".to_string());
-        let conn = self.lock()?;
-        conn.execute(
-            "DELETE FROM memory_links WHERE from_id = ?1 AND to_id = ?2 AND kind = ?3",
-            params![from, to, kind],
-        )
-        .map_err(|e| MemoryError::Io(e.to_string()))?;
-        Ok(())
-    }
-
-    pub fn links(
-        &self,
-        id: &str,
-        direction: LinkDirection,
-    ) -> Result<Vec<MemoryLink>, MemoryError> {
-        let (sql, param) = match direction {
-            LinkDirection::Outgoing => (
-                "SELECT from_id, to_id, kind, weight, note, created_at FROM memory_links WHERE from_id = ?1 ORDER BY weight DESC, to_id",
-                id,
-            ),
-            LinkDirection::Incoming => (
-                "SELECT from_id, to_id, kind, weight, note, created_at FROM memory_links WHERE to_id = ?1 ORDER BY weight DESC, from_id",
-                id,
-            ),
-            LinkDirection::Both => (
-                "SELECT from_id, to_id, kind, weight, note, created_at FROM memory_links WHERE from_id = ?1 OR to_id = ?1 ORDER BY weight DESC, from_id, to_id",
-                id,
-            ),
-        };
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare(sql)
-            .map_err(|e| MemoryError::Io(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![param], Self::parse_link)
-            .map_err(|e| MemoryError::Io(e.to_string()))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| MemoryError::Io(e.to_string()))
-    }
-
     pub fn graph(&self, filter: &MemoryFilter) -> Result<MemoryGraph, MemoryError> {
         let nodes = self.list(filter)?;
         let ids: HashSet<String> = nodes.iter().map(|entry| entry.id.clone()).collect();
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare("SELECT from_id, to_id, kind, weight, note, created_at FROM memory_links ORDER BY weight DESC")
-            .map_err(|e| MemoryError::Io(e.to_string()))?;
-        let rows = stmt
-            .query_map([], Self::parse_link)
-            .map_err(|e| MemoryError::Io(e.to_string()))?;
-        let mut edges = Vec::new();
-        for row in rows {
-            let link = row.map_err(|e| MemoryError::Io(e.to_string()))?;
-            if ids.contains(&link.from) && ids.contains(&link.to) {
-                edges.push(link);
-            }
-        }
+        let edges = self
+            .read_links()?
+            .into_iter()
+            .filter(|link| ids.contains(&link.from) && ids.contains(&link.to))
+            .collect();
         Ok(MemoryGraph { nodes, edges })
     }
 
@@ -708,17 +388,7 @@ impl MemoryGraphStore {
         // a database borrow across the traversal.
         let mut adjacency: std::collections::HashMap<String, Vec<MemoryLink>> =
             std::collections::HashMap::new();
-        let all_links = {
-            let conn = self.lock()?;
-            let mut stmt = conn
-                .prepare("SELECT from_id, to_id, kind, weight, note, created_at FROM memory_links ORDER BY weight DESC")
-                .map_err(|e| MemoryError::Io(e.to_string()))?;
-            let rows = stmt
-                .query_map([], Self::parse_link)
-                .map_err(|e| MemoryError::Io(e.to_string()))?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| MemoryError::Io(e.to_string()))?
-        };
+        let all_links = self.read_links()?;
         for link in all_links {
             if !link.kind.is_chain() {
                 continue;
@@ -845,7 +515,382 @@ impl MemoryGraphStore {
         })
     }
 
-    pub fn record_dream(&self, run: &DreamRun) -> Result<(), MemoryError> {
+    pub fn stats(&self) -> Result<MemoryStats, MemoryError> {
+        let entries = self.list(&MemoryFilter {
+            include_inactive: true,
+            limit: 0,
+            ..MemoryFilter::default()
+        })?;
+        let mut by_kind = std::collections::BTreeMap::new();
+        let mut by_scope = std::collections::BTreeMap::new();
+        let mut active = 0;
+        let mut retracted = 0;
+        let mut superseded = 0;
+        for entry in &entries {
+            match entry.status {
+                MemoryStatus::Active => active += 1,
+                MemoryStatus::Retracted => retracted += 1,
+                MemoryStatus::Superseded => superseded += 1,
+            }
+            let kind = serde_json::to_value(entry.kind)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default();
+            *by_kind.entry(kind).or_insert(0) += 1;
+            *by_scope
+                .entry(entry.scope.parts().0.to_string())
+                .or_insert(0) += 1;
+        }
+        Ok(MemoryStats {
+            total: entries.len(),
+            active,
+            retracted,
+            superseded,
+            links: self.count_links()?,
+            by_kind,
+            by_scope,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct SqliteMemoryGraphStore {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteMemoryGraphStore {
+    fn open_in_memory() -> Result<Self, MemoryError> {
+        Self::open(Path::new(":memory:"))
+    }
+
+    fn open(path: &Path) -> Result<Self, MemoryError> {
+        let conn = Connection::open(path).map_err(|e| MemoryError::Io(e.to_string()))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE IF NOT EXISTS memory_entries (
+                 id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope_kind TEXT NOT NULL,
+                 scope_id TEXT, status TEXT NOT NULL, title TEXT NOT NULL,
+                 salience REAL NOT NULL, updated_at TEXT NOT NULL, data TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS memory_entries_scope ON memory_entries (scope_kind, scope_id);
+             CREATE TABLE IF NOT EXISTS memory_links (
+                 from_id TEXT NOT NULL, to_id TEXT NOT NULL, kind TEXT NOT NULL,
+                 weight REAL NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL,
+                 PRIMARY KEY (from_id, to_id, kind)
+             );
+             CREATE INDEX IF NOT EXISTS memory_links_from ON memory_links (from_id);
+             CREATE INDEX IF NOT EXISTS memory_links_to ON memory_links (to_id);
+             CREATE TABLE IF NOT EXISTS dream_runs (
+                 id TEXT PRIMARY KEY, scope TEXT NOT NULL, phase TEXT NOT NULL,
+                 sources TEXT NOT NULL, created TEXT NOT NULL, proposals TEXT NOT NULL,
+                 preimages TEXT NOT NULL, applied INTEGER NOT NULL,
+                 summary TEXT NOT NULL, created_at TEXT NOT NULL
+             );",
+        )
+        .map_err(|e| MemoryError::Io(e.to_string()))?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, MemoryError> {
+        self.conn
+            .lock()
+            .map_err(|e| MemoryError::Io(format!("lock: {e}")))
+    }
+
+    fn validate(entry: &MemoryEntry) -> Result<(), MemoryError> {
+        let title = entry.title.trim();
+        if title.is_empty() || title.chars().count() > 60 {
+            return Err(MemoryError::Invalid(
+                "title must be 1 to 60 characters".to_string(),
+            ));
+        }
+        if title.chars().any(char::is_control) {
+            return Err(MemoryError::Invalid("title has control characters".into()));
+        }
+        if entry.body.trim().is_empty() || entry.body.chars().count() > 2000 {
+            return Err(MemoryError::Invalid(
+                "body must be 1 to 2000 characters".to_string(),
+            ));
+        }
+        if !(0.0..=1.0).contains(&entry.salience)
+            || !(0.0..=1.0).contains(&entry.confidence)
+            || !entry.salience.is_finite()
+            || !entry.confidence.is_finite()
+        {
+            return Err(MemoryError::Invalid(
+                "salience and confidence must be between 0 and 1".into(),
+            ));
+        }
+        if entry.tags.len() > 16
+            || entry
+                .tags
+                .iter()
+                .any(|tag| tag.trim().is_empty() || tag.chars().count() > 32)
+        {
+            return Err(MemoryError::Invalid("invalid tag".to_string()));
+        }
+        let (_, scope_id) = entry.scope.parts();
+        if scope_id.is_some_and(|id| id.trim().is_empty()) {
+            return Err(MemoryError::Invalid("scope id is required".to_string()));
+        }
+        if entry.source.chars().count() > 200
+            || entry.evidence.len() > 32
+            || entry
+                .evidence
+                .iter()
+                .any(|item| item.quote.chars().count() > 1000 || item.source.chars().count() > 200)
+        {
+            return Err(MemoryError::Invalid("provenance is too long".to_string()));
+        }
+        Ok(())
+    }
+
+    fn upsert(&self, entry: &MemoryEntry) -> Result<MemoryEntry, MemoryError> {
+        Self::validate(entry)?;
+        let mut stored = entry.clone();
+        stored.title = entry.title.trim().to_string();
+        if stored.id.trim().is_empty() {
+            stored.id = format!("mem-{}", Uuid::new_v4());
+        }
+        if let Some(old) = self.get(&stored.id)? {
+            stored.created_at = old.created_at;
+            stored.access_count = old.access_count;
+            stored.last_accessed = old.last_accessed;
+        }
+        stored.updated_at = Utc::now();
+        let (scope_kind, scope_id) = stored.scope.parts();
+        let data = serde_json::to_string(&stored).map_err(|e| MemoryError::Io(e.to_string()))?;
+        let status = match stored.status {
+            MemoryStatus::Active => "active",
+            MemoryStatus::Superseded => "superseded",
+            MemoryStatus::Retracted => "retracted",
+        };
+        let kind = serde_json::to_value(stored.kind)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_else(|| "fact".to_string());
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO memory_entries (id, kind, scope_kind, scope_id, status, title, salience, updated_at, data)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, scope_kind=excluded.scope_kind,
+               scope_id=excluded.scope_id, status=excluded.status, title=excluded.title,
+               salience=excluded.salience, updated_at=excluded.updated_at, data=excluded.data",
+            params![
+                stored.id,
+                kind,
+                scope_kind,
+                scope_id,
+                status,
+                stored.title,
+                stored.salience,
+                stored.updated_at.to_rfc3339(),
+                data
+            ],
+        )
+        .map_err(|e| MemoryError::Io(e.to_string()))?;
+        Ok(stored)
+    }
+
+    fn parse(row: &rusqlite::Row<'_>) -> Result<MemoryEntry, rusqlite::Error> {
+        let data: String = row.get(0)?;
+        serde_json::from_str(&data).map_err(|_| rusqlite::Error::InvalidQuery)
+    }
+
+    fn get(&self, id: &str) -> Result<Option<MemoryEntry>, MemoryError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT data FROM memory_entries WHERE id = ?1",
+            params![id],
+            Self::parse,
+        )
+        .optional()
+        .map_err(|e| MemoryError::Io(e.to_string()))
+    }
+
+    fn list(&self, filter: &MemoryFilter) -> Result<Vec<MemoryEntry>, MemoryError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT data FROM memory_entries ORDER BY updated_at DESC, id")
+            .map_err(|e| MemoryError::Io(e.to_string()))?;
+        let rows = stmt
+            .query_map([], Self::parse)
+            .map_err(|e| MemoryError::Io(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let entry = row.map_err(|e| MemoryError::Io(e.to_string()))?;
+            if !filter.include_inactive && entry.status != MemoryStatus::Active {
+                continue;
+            }
+            if filter
+                .scope
+                .as_ref()
+                .is_some_and(|scope| !entry.scope.matches(scope))
+            {
+                continue;
+            }
+            if filter.kind.is_some_and(|kind| entry.kind != kind) {
+                continue;
+            }
+            if filter
+                .tag
+                .as_ref()
+                .is_some_and(|tag| !entry.tags.iter().any(|value| value == tag))
+            {
+                continue;
+            }
+            out.push(entry);
+            if filter.limit > 0 && out.len() >= filter.limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    fn touch(&self, id: &str) -> Result<(), MemoryError> {
+        let Some(mut entry) = self.get(id)? else {
+            return Err(MemoryError::NotFound(id.to_string()));
+        };
+        entry.access_count = entry.access_count.saturating_add(1);
+        entry.last_accessed = Some(Utc::now());
+        let data = serde_json::to_string(&entry).map_err(|e| MemoryError::Io(e.to_string()))?;
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE memory_entries SET data = ?2 WHERE id = ?1",
+            params![id, data],
+        )
+        .map_err(|e| MemoryError::Io(e.to_string()))?;
+        Ok(())
+    }
+
+    fn delete(&self, id: &str) -> Result<(), MemoryError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM memory_links WHERE from_id = ?1 OR to_id = ?1",
+            params![id],
+        )
+        .map_err(|e| MemoryError::Io(e.to_string()))?;
+        conn.execute("DELETE FROM memory_entries WHERE id = ?1", params![id])
+            .map_err(|e| MemoryError::Io(e.to_string()))?;
+        Ok(())
+    }
+
+    fn parse_link(row: &rusqlite::Row<'_>) -> Result<MemoryLink, rusqlite::Error> {
+        let kind: String = row.get(2)?;
+        let kind = serde_json::from_value(serde_json::Value::String(kind))
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let created: String = row.get(5)?;
+        Ok(MemoryLink {
+            from: row.get(0)?,
+            to: row.get(1)?,
+            kind,
+            weight: row.get(3)?,
+            note: row.get(4)?,
+            created_at: created.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+        })
+    }
+
+    fn link(&self, link: &MemoryLink) -> Result<MemoryLink, MemoryError> {
+        if link.from == link.to {
+            return Err(MemoryError::Invalid(
+                "cannot link an entry to itself".into(),
+            ));
+        }
+        if !(0.0..=1.0).contains(&link.weight) || !link.weight.is_finite() {
+            return Err(MemoryError::Invalid(
+                "link weight must be between 0 and 1".into(),
+            ));
+        }
+        if link.note.chars().count() > 500 {
+            return Err(MemoryError::Invalid("link note is too long".into()));
+        }
+        if self.get(&link.from)?.is_none() || self.get(&link.to)?.is_none() {
+            return Err(MemoryError::Invalid(
+                "both link endpoints must exist".to_string(),
+            ));
+        }
+        let mut stored = link.clone();
+        if stored.created_at.timestamp() == 0 {
+            stored.created_at = Utc::now();
+        }
+        let kind = serde_json::to_value(stored.kind)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_else(|| "relates_to".to_string());
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO memory_links (from_id, to_id, kind, weight, note, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(from_id, to_id, kind) DO UPDATE SET
+               weight=excluded.weight, note=excluded.note",
+            params![
+                stored.from,
+                stored.to,
+                kind,
+                stored.weight,
+                stored.note,
+                stored.created_at.to_rfc3339()
+            ],
+        )
+        .map_err(|e| MemoryError::Io(e.to_string()))?;
+        Ok(stored)
+    }
+
+    fn unlink(&self, from: &str, to: &str, kind: LinkKind) -> Result<(), MemoryError> {
+        let kind = serde_json::to_value(kind)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_else(|| "relates_to".to_string());
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM memory_links WHERE from_id = ?1 AND to_id = ?2 AND kind = ?3",
+            params![from, to, kind],
+        )
+        .map_err(|e| MemoryError::Io(e.to_string()))?;
+        Ok(())
+    }
+
+    fn links(&self, id: &str, direction: LinkDirection) -> Result<Vec<MemoryLink>, MemoryError> {
+        let (sql, param) = match direction {
+            LinkDirection::Outgoing => (
+                "SELECT from_id, to_id, kind, weight, note, created_at FROM memory_links WHERE from_id = ?1 ORDER BY weight DESC, to_id",
+                id,
+            ),
+            LinkDirection::Incoming => (
+                "SELECT from_id, to_id, kind, weight, note, created_at FROM memory_links WHERE to_id = ?1 ORDER BY weight DESC, from_id",
+                id,
+            ),
+            LinkDirection::Both => (
+                "SELECT from_id, to_id, kind, weight, note, created_at FROM memory_links WHERE from_id = ?1 OR to_id = ?1 ORDER BY weight DESC, from_id, to_id",
+                id,
+            ),
+        };
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(sql)
+            .map_err(|e| MemoryError::Io(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![param], Self::parse_link)
+            .map_err(|e| MemoryError::Io(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| MemoryError::Io(e.to_string()))
+    }
+
+    fn read_links(&self) -> Result<Vec<MemoryLink>, MemoryError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT from_id, to_id, kind, weight, note, created_at FROM memory_links ORDER BY weight DESC")
+            .map_err(|e| MemoryError::Io(e.to_string()))?;
+        let rows = stmt
+            .query_map([], Self::parse_link)
+            .map_err(|e| MemoryError::Io(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| MemoryError::Io(e.to_string()))
+    }
+
+    fn record_dream(&self, run: &DreamRun) -> Result<(), MemoryError> {
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO dream_runs (id, scope, phase, sources, created, proposals, preimages, applied, summary, created_at)
@@ -867,7 +912,7 @@ impl MemoryGraphStore {
         Ok(())
     }
 
-    pub fn dreams(&self, limit: usize) -> Result<Vec<DreamRun>, MemoryError> {
+    fn dreams(&self, limit: usize) -> Result<Vec<DreamRun>, MemoryError> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare("SELECT id, scope, phase, sources, created, proposals, preimages, applied, summary, created_at FROM dream_runs ORDER BY created_at DESC")
@@ -910,45 +955,12 @@ impl MemoryGraphStore {
         Ok(out)
     }
 
-    pub fn stats(&self) -> Result<MemoryStats, MemoryError> {
-        let entries = self.list(&MemoryFilter {
-            include_inactive: true,
-            limit: 0,
-            ..MemoryFilter::default()
-        })?;
-        let mut by_kind = std::collections::BTreeMap::new();
-        let mut by_scope = std::collections::BTreeMap::new();
-        let mut active = 0;
-        let mut retracted = 0;
-        let mut superseded = 0;
-        for entry in &entries {
-            match entry.status {
-                MemoryStatus::Active => active += 1,
-                MemoryStatus::Retracted => retracted += 1,
-                MemoryStatus::Superseded => superseded += 1,
-            }
-            let kind = serde_json::to_value(entry.kind)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string))
-                .unwrap_or_default();
-            *by_kind.entry(kind).or_insert(0) += 1;
-            *by_scope
-                .entry(entry.scope.parts().0.to_string())
-                .or_insert(0) += 1;
-        }
-        let conn = self.lock()?;
-        let links: i64 = conn
-            .query_row("SELECT COUNT(*) FROM memory_links", [], |row| row.get(0))
-            .map_err(|e| MemoryError::Io(e.to_string()))?;
-        Ok(MemoryStats {
-            total: entries.len(),
-            active,
-            retracted,
-            superseded,
-            links: links as usize,
-            by_kind,
-            by_scope,
-        })
+    fn count_links(&self) -> Result<usize, MemoryError> {
+        self.lock()?
+            .query_row("SELECT COUNT(*) FROM memory_links", [], |row| {
+                row.get::<_, i64>(0).map(|count| count as usize)
+            })
+            .map_err(|e| MemoryError::Io(e.to_string()))
     }
 }
 
