@@ -2474,7 +2474,8 @@ fn call_schedule(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolErro
     };
     let output = match action {
         "list" => {
-            let schedules = store.list(project).map_err(ToolError::Workspace)?;
+            let mut schedules = store.list(project).map_err(ToolError::Workspace)?;
+            schedules.retain(|s| !matches!(s.target, ScheduleTarget::Goal { .. }));
             serde_json::to_string(&schedules).unwrap_or_default()
         }
         "create" => {
@@ -2491,6 +2492,11 @@ fn call_schedule(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolErro
                 serde_json::from_value(args.get("target").cloned().unwrap_or(Value::Null))
                     .map_err(|e| ToolError::BadArguments(e.to_string()))?;
             let created = match target {
+                ScheduleTarget::Goal { .. } => {
+                    return Err(ToolError::BadArguments(
+                        "Only the operator can manage goal schedules.".into(),
+                    ));
+                }
                 ScheduleTarget::Card { id } => store.create(&id, project, kind, Utc::now()),
                 ScheduleTarget::Prompt { text } => {
                     if text.trim().is_empty() {
@@ -2506,8 +2512,14 @@ fn call_schedule(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolErro
         }
         "run" | "enable" | "delete" => {
             let id = string_arg(args, "id")?;
-            if store.get(id).map_err(ToolError::Workspace)?.is_none() {
-                return Err(ToolError::Workspace(format!("no schedule '{id}'")));
+            let schedule = store
+                .get(id)
+                .map_err(ToolError::Workspace)?
+                .ok_or_else(|| ToolError::Workspace(format!("no schedule '{id}'")))?;
+            if matches!(schedule.target, ScheduleTarget::Goal { .. }) {
+                return Err(ToolError::BadArguments(
+                    "Only the operator can manage goal schedules.".into(),
+                ));
             }
             match action {
                 "run" => {

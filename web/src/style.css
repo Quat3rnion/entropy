@@ -1755,3 +1755,7 @@ button.badge.pj-chip:hover { border-color: var(--line-strong); }
 .card-live-run, .run-guidance {
   grid-template-columns: minmax(0, 1fr);
 }
+
+/* Standing goals (M86). */
+.goals-list { grid-template-columns: minmax(0, 1fr); }
+[data-goals] .goal-card-link { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }

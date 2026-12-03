@@ -691,6 +691,7 @@ impl Board {
         dependencies: &[&str],
     ) -> Result<Card, BoardError> {
         self.create_card_in_phase(
+            None,
             project_id,
             title,
             body,
@@ -707,11 +708,32 @@ impl Board {
         body: &str,
         priority: i32,
     ) -> Result<Card, BoardError> {
-        self.create_card_in_phase(project_id, title, body, priority, &[], CardStatus::Triage)
+        self.create_card_in_phase(
+            None,
+            project_id,
+            title,
+            body,
+            priority,
+            &[],
+            CardStatus::Triage,
+        )
     }
 
+    /// Same Draft creation path as operator cards, with a durable effect ID.
+    pub(crate) fn create_goal_card(
+        &self,
+        id: &str,
+        project_id: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<Card, BoardError> {
+        self.create_card_in_phase(Some(id), project_id, title, body, 0, &[], CardStatus::Draft)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn create_card_in_phase(
         &self,
+        id: Option<&str>,
         project_id: &str,
         title: &str,
         body: &str,
@@ -730,8 +752,25 @@ impl Board {
         if exists == 0 {
             return Err(BoardError::NotFound(project_id.to_string()));
         }
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        if let Some(id) = id {
+            match Self::card_in(&tx, id) {
+                Ok(card) if card.project_id == project_id => return Ok(card),
+                Err(BoardError::NotFound(_)) => {}
+                Ok(_) => {
+                    return Err(BoardError::Corrupt(
+                        "Goal card ID belongs to another project.".into(),
+                    ))
+                }
+                Err(err) => return Err(err),
+            }
+        }
         let card = Card {
-            id: format!("card-{}", Uuid::new_v4()),
+            id: id
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("card-{}", Uuid::new_v4())),
             project_id: project_id.to_string(),
             title: title.to_string(),
             body: body.to_string(),
@@ -741,9 +780,6 @@ impl Board {
             created_at: Utc::now(),
             plan: None,
         };
-        let tx = conn
-            .transaction()
-            .map_err(|e| BoardError::Io(e.to_string()))?;
         let payload =
             serde_json::to_string(&card).map_err(|e| BoardError::Corrupt(e.to_string()))?;
         tx.execute(
@@ -894,11 +930,30 @@ impl Board {
     }
 
     fn transition(&self, id: &str, to: CardStatus, kind: &str) -> Result<Card, BoardError> {
+        self.transition_checked(id, to, kind, false)
+    }
+
+    fn transition_checked(
+        &self,
+        id: &str,
+        to: CardStatus,
+        kind: &str,
+        require_idle: bool,
+    ) -> Result<Card, BoardError> {
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
         let mut card = Self::card_in(&tx, id)?;
+        if require_idle && card.status == CardStatus::Running {
+            return Err(BoardError::InvalidTransition {
+                from: card.status,
+                to,
+            });
+        }
+        if require_idle && card.status == to {
+            return Ok(card);
+        }
         publication::require_idle(&tx, id)?;
         let manual_rework = card.status == CardStatus::Todo
             && to == CardStatus::Ready
@@ -964,6 +1019,10 @@ impl Board {
     /// transition policy applies as for every other lifecycle operation.
     pub fn move_card_status(&self, id: &str, status: CardStatus) -> Result<Card, BoardError> {
         self.transition(id, status, "card.moved")
+    }
+
+    pub(crate) fn move_goal_card(&self, id: &str, status: CardStatus) -> Result<Card, BoardError> {
+        self.transition_checked(id, status, "card.moved", true)
     }
 
     pub fn block(&self, id: &str) -> Result<Card, BoardError> {

@@ -1,0 +1,77 @@
+M86 - Standing goals and heartbeats
+
+Implementation
+  The Board Goals section shows goal status, checklist progress, the last
+  heartbeat, the next scheduled time and action, linked cards, and spend.
+  Operators can create and edit goals, append notes, pause and resume the
+  schedule, run a heartbeat now, complete, or abandon. The owner and card
+  choices use the project's loaded lists.
+
+  The controller claims a heartbeat and advances its M30 schedule in one
+  transaction. One claim covers all missed slots. An interrupted heartbeat
+  is recorded as failed on restart. Unknown effects are not replayed.
+  Heartbeats use the owner's configured model and `goal_update` permission.
+  Only the owning heartbeat can move the cards it created for that goal.
+  The board creates those cards as ordinary Draft cards. M83 and M84
+  continue to apply. M84 measures spend from model requests for heartbeats
+  and the goal's linked cards, including descendant card usage. As in M84,
+  a limit applies to recorded spend, not a forecast of an in-flight request.
+
+Rust behavioral assertions (crates/harness/tests/m86_goals.rs)
+  missed_heartbeat_coalesces_and_a_replayed_slot_has_no_duplicate_effects
+    Create: POST expects 201 and returns a schedule ID.
+    Append note: GET shows exactly one note ("Checked CI.").
+    Update criterion: checked is true and the evidence is "CI passed."
+    Create/link: one board card and one goal link, both for "Review CI".
+    Replay: advancing the same past slot again makes no new provider
+    request and produces neither a duplicate note nor a duplicate card.
+    Coalesce on startup: a fresh controller sees a schedule six hours
+    behind, runs one heartbeat, and the next sweep sees no due schedule.
+    Close refusal: the model receives two exact refusal tool results, for
+    complete and abandon, and the goal remains active.
+    Plan mode: the goal-created Draft card enters plan_ready on its run.
+
+  linked_card_and_heartbeat_spend_share_one_limit
+    The agent cannot move an operator-linked Draft card. Two priced
+    heartbeat requests total $0.04; linked-card usage adds $0.06.
+    The $0.10 limit blocks the next heartbeat before any provider request.
+
+  exhausted_budget_pauses_heartbeat_and_only_operator_can_close
+    A zero goal limit blocks the first model request, shows "Goal limit",
+    and sends no provider request.
+    The viewer gets HTTP 403 on complete; the operator gets 200 and the
+    goal status changes to completed.
+
+Verification
+  Rust commands used TMPDIR=/arboretum, CARGO_BUILD_JOBS=2,
+  CARGO_TARGET_DIR=/arboretum/entropy-wt-goals-target and ran through
+  /home/quaternion/Projects/agent-resource-guarding/bin/build-gate.sh quiet.
+
+  RED: cargo test -p harness --test m86_goals
+    2 failed at POST /api/projects/:id/goals (404 instead of 201).
+  RED: node --test test/goals.test.js
+    Failed because src/lib/goals.js did not exist.
+  GREEN: cargo test -p harness --test m86_goals --test m30_schedules --test m84_spend_limits
+    M86: 3 passed. M30: 5 passed. M84: 9 passed.
+  cargo test --workspace --no-fail-fast (final source)
+    Exit 0: 550 passed, 0 failed, 2 ignored.
+  cargo build -p entropy-server
+    Passed.
+  cargo fmt --all -- --check
+    Passed.
+  npm test
+    476 passed, 0 failed.
+  npm run build
+    Passed.
+  Rebuilt-server browser gate, from web/:
+    TMPDIR=/arboretum ENTROPY_BIN=/arboretum/entropy-wt-goals-target/debug/entropy-server
+    CONTROLLER_PORT=18200 WEB_PORT=18201 SCRATCH_DIR=/arboretum/entropy-m86-browser-final
+    SHOT_DIR=/arboretum/entropy-m86-shots SUITES=m786 GREP='m786 ' SKIP_BUILD=1
+    /home/quaternion/Projects/agent-resource-guarding/bin/build-gate.sh quiet bash test/browser/scratch.sh
+    4 passed, 0 failed, 0 skipped. Goal and role responses were mocked.
+    Create, edit, pause, run now, checklist evidence, linked cards, spend,
+    and confirmation passed on desktop and mobile. Missing endpoint and
+    viewer role checks passed. Screenshots: m786-goal-{desktop,mobile}.png.
+
+  Restored web/dist and the three generated workspace evidence files.
+  Deleted the scratch Cargo target. All M86 changes remain unstaged.

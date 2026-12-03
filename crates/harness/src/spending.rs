@@ -49,6 +49,9 @@ struct Snapshot {
     daily: Spend,
     cards: BTreeMap<String, Spend>,
     parents: BTreeMap<String, String>,
+    goals: Vec<crate::goals::Goal>,
+    goal_spend: BTreeMap<String, Spend>,
+    card_goals: BTreeMap<String, Vec<String>>,
     now: DateTime<Utc>,
 }
 
@@ -70,12 +73,25 @@ impl Snapshot {
     fn read(c: &Controller, project: &str, now: DateTime<Utc>) -> Result<Self, String> {
         let limits = c.board.project_spending(project).map_err(error)?;
         let parents = c.board.spending_parents(project).map_err(error)?;
+        let goals = crate::goals::list(&c.schedules, project)?;
+        let mut card_goals: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for goal in &goals {
+            for id in goal.links.keys() {
+                card_goals
+                    .entry(id.clone())
+                    .or_default()
+                    .push(goal.id.clone());
+            }
+        }
         let mut snapshot = Self {
             limits,
             total: Spend::default(),
             daily: Spend::default(),
             cards: BTreeMap::new(),
             parents,
+            goals,
+            goal_spend: BTreeMap::new(),
+            card_goals,
             now,
         };
         for (row, cost) in priced_rows(c, project, now)? {
@@ -84,6 +100,7 @@ impl Snapshot {
             if row.usage.recorded_at.date_naive() == now.date_naive() {
                 snapshot.daily.add(cost, requests);
             }
+            let mut rollup = BTreeSet::new();
             if let Some(id) = &row.details.card_id {
                 for id in chain(&snapshot.parents, id) {
                     snapshot
@@ -91,7 +108,25 @@ impl Snapshot {
                         .entry(id.to_string())
                         .or_default()
                         .add(cost, requests);
+                    rollup.extend(
+                        snapshot
+                            .card_goals
+                            .get(id)
+                            .into_iter()
+                            .flatten()
+                            .map(String::as_str),
+                    );
                 }
+            }
+            if row.details.kind == crate::usage::UsageKind::Schedule {
+                rollup.extend(crate::goals::heartbeat_goal(&row.usage.session_id));
+            }
+            for goal in rollup {
+                snapshot
+                    .goal_spend
+                    .entry(goal.to_owned())
+                    .or_default()
+                    .add(cost, requests);
             }
         }
         Ok(snapshot)
@@ -106,6 +141,25 @@ impl Snapshot {
         c: &Controller,
         card: Option<&str>,
         include_card: bool,
+    ) -> Result<Vec<Check>, String> {
+        self.request_checks(c, card, include_card, None)
+    }
+
+    fn goal_check(&self, goal: &crate::goals::Goal) -> Option<Check> {
+        Some(Check {
+            key: format!("goal:{}:{}", goal.id, goal.limit_usd?),
+            label: "Goal limit",
+            limit: goal.limit_usd?,
+            spend: self.goal_spend.get(&goal.id).copied().unwrap_or_default(),
+        })
+    }
+
+    fn request_checks(
+        &self,
+        c: &Controller,
+        card: Option<&str>,
+        include_card: bool,
+        session: Option<&str>,
     ) -> Result<Vec<Check>, String> {
         let mut checks = Vec::new();
         if let Some(card) = card {
@@ -140,6 +194,25 @@ impl Snapshot {
                 spend: self.daily,
             });
         }
+        let mut goal_ids = BTreeSet::new();
+        if let Some(card) = card {
+            for id in chain(&self.parents, card) {
+                goal_ids.extend(
+                    self.card_goals
+                        .get(id)
+                        .into_iter()
+                        .flatten()
+                        .map(String::as_str),
+                );
+            }
+        }
+        goal_ids.extend(session.and_then(crate::goals::heartbeat_goal));
+        checks.extend(
+            self.goals
+                .iter()
+                .filter(|g| g.active() && goal_ids.contains(g.id.as_str()))
+                .filter_map(|g| self.goal_check(g)),
+        );
         Ok(checks)
     }
 
@@ -238,12 +311,33 @@ fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-fn valid(amount: Option<f64>) -> Result<(), String> {
+pub(crate) fn valid(amount: Option<f64>) -> Result<(), String> {
     if amount.is_some_and(|v| !v.is_finite() || v < 0.0) {
         Err("Enter a finite, nonnegative USD amount or leave the limit unset.".into())
     } else {
         Ok(())
     }
+}
+
+pub(crate) fn goal_views(c: &Controller, project: &str) -> Result<BTreeMap<String, Value>, String> {
+    let s = Snapshot::read(c, project, Utc::now())?;
+    Ok(s.goals
+        .iter()
+        .map(|g| {
+            let spend = s.goal_spend.get(&g.id).copied().unwrap_or_default();
+            let pause = if g.active() {
+                s.reason(&s.request_checks(
+                    c,
+                    None,
+                    true,
+                    Some(&format!("heartbeat:{}:view", g.id)),
+                )?)
+            } else {
+                None
+            };
+            Ok((g.id.clone(), json!({"spend":spend,"paused":pause})))
+        })
+        .collect::<Result<_, String>>()?)
 }
 
 pub(crate) fn project_view(c: &Controller, id: &str) -> Result<Value, String> {
@@ -367,19 +461,34 @@ pub(crate) fn refresh_pauses(c: &Controller, project: &str) -> Result<(), String
     Ok(())
 }
 
-fn configured(c: &Controller, project: &str, card: Option<&str>) -> Result<bool, String> {
+fn configured(
+    c: &Controller,
+    project: &str,
+    card: Option<&str>,
+    session: Option<&str>,
+) -> Result<bool, String> {
     let limits = c.board.project_spending(project).map_err(error)?;
     if limits.limit_usd.is_some() || limits.daily_limit_usd.is_some() {
         return Ok(true);
     }
+    if session.and_then(crate::goals::heartbeat_goal).is_some() {
+        return Ok(true);
+    }
     if let Some(card) = card {
         let parents = c.board.spending_parents(project).map_err(error)?;
+        let goals = crate::goals::list(&c.schedules, project)?;
         for id in chain(&parents, card) {
             if c.board
                 .card_spending(id)
                 .map_err(error)?
                 .limit_usd
                 .is_some()
+            {
+                return Ok(true);
+            }
+            if goals
+                .iter()
+                .any(|g| g.active() && g.limit_usd.is_some() && g.links.contains_key(id))
             {
                 return Ok(true);
             }
@@ -395,11 +504,11 @@ fn assess(
     session: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<Option<String>, String> {
-    if !configured(c, project, card)? {
+    if !configured(c, project, card, session)? {
         return Ok(None);
     }
     let s = Snapshot::read(c, project, now)?;
-    let checks = s.checks(c, card, true)?;
+    let checks = s.request_checks(c, card, true, session)?;
     for check in &checks {
         let details = [
             (
