@@ -9863,6 +9863,55 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/plugins/install": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST plugins/install */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["PluginInstall"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PluginRecord"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/plugins/receipts": {
         parameters: {
             query?: never;
@@ -10127,19 +10176,19 @@ export interface paths {
                 };
                 cookie?: never;
             };
-            requestBody?: {
+            requestBody: {
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["PluginEnable"];
                 };
             };
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["PluginRecord"];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -10282,6 +10331,57 @@ export interface paths {
             };
         };
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/plugins/{id}/ui": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST plugins/{id}/ui */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["PluginPanelCall"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PluginPanelResult"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
         delete?: never;
         options?: never;
         head?: never;
@@ -16203,7 +16303,9 @@ export interface paths {
         /** GET tools */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    project?: string;
+                };
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -17015,6 +17117,56 @@ export interface components {
             priority: "high" | "medium" | "low";
             /** @enum {string} */
             status: "pending" | "in_progress" | "completed";
+        };
+        PluginEnable: {
+            /** @description Required and true for process runtimes. */
+            allow_process?: boolean;
+            capabilities: string[];
+            /** @description Required for packages. Must match the proposal revision. */
+            revision?: string;
+            trusted: boolean;
+        };
+        PluginInstall: {
+            /** @description Absolute directory on the controller host. */
+            path: string;
+        } | {
+            /** @description HTTPS or SSH repository URL. */
+            git_url: string;
+        };
+        PluginPanelCall: {
+            /** @enum {unknown} */
+            method: "meta" | "config" | "log" | "storage.get" | "storage.set" | "storage.remove";
+            panel: string;
+            params?: {
+                [key: string]: unknown;
+            };
+            revision: string;
+        };
+        PluginPanelResult: {
+            result: unknown;
+        };
+        PluginRecord: {
+            artifact_sha256?: string;
+            enabled: boolean;
+            manifest: {
+                capabilities?: string[];
+                id: string;
+                name: string;
+                version: string;
+            };
+            panels?: {
+                html: string;
+                id: string;
+                /** @enum {unknown} */
+                kind: "view" | "card";
+                title: string;
+            }[];
+            requested_capabilities?: string[];
+            revision?: string;
+            /** @enum {unknown} */
+            runtime?: "lua" | "rust-wasm" | "ts-wasm" | "ts-process" | "rust-process";
+            status: string;
+            trusted: boolean;
         };
         Project: {
             /** Format: date-time */

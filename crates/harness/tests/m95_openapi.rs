@@ -311,7 +311,7 @@ fn document(routes: &Routes) -> Value {
             .map(|name| json!({"name":name,"in":"path","required":true,"schema":{"type":"string"}}))
             .collect();
         for name in match (verb.as_str(), path.as_str()) {
-            ("get", "/api/sessions") => &["project"][..],
+            ("get", "/api/sessions" | "/api/tools") => &["project"][..],
             ("get", "/api/interactions") => &["project", "card", "session", "state"][..],
             ("get", "/api/board") => &["project"][..],
             _ => &[][..],
@@ -349,6 +349,9 @@ fn document(routes: &Routes) -> Value {
                 ("200", "ApprovalDecision", "Approve")
             }
             ("post", "/api/permissions/approvals/{id}/deny") => ("200", "ApprovalDecision", ""),
+            ("post", "/api/plugins/install") => ("201", "PluginRecord", "PluginInstall"),
+            ("post", "/api/plugins/{id}/enable") => ("200", "PluginRecord", "PluginEnable"),
+            ("post", "/api/plugins/{id}/ui") => ("200", "PluginPanelResult", "PluginPanelCall"),
             ("post", "/api/auth/login" | "/api/auth/setup") => {
                 ("200", "AuthSession", "Credentials")
             }

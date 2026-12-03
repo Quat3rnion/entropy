@@ -594,6 +594,196 @@
         ],
         "type": "object"
       },
+      "PluginEnable": {
+        "properties": {
+          "allow_process": {
+            "description": "Required and true for process runtimes.",
+            "type": "boolean"
+          },
+          "capabilities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "description": "Required for packages. Must match the proposal revision.",
+            "type": "string"
+          },
+          "trusted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "trusted",
+          "capabilities"
+        ],
+        "type": "object"
+      },
+      "PluginInstall": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "description": "Absolute directory on the controller host.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "git_url": {
+                "description": "HTTPS or SSH repository URL.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "git_url"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "PluginPanelCall": {
+        "properties": {
+          "method": {
+            "enum": [
+              "meta",
+              "config",
+              "log",
+              "storage.get",
+              "storage.set",
+              "storage.remove"
+            ]
+          },
+          "panel": {
+            "type": "string"
+          },
+          "params": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "panel",
+          "method"
+        ],
+        "type": "object"
+      },
+      "PluginPanelResult": {
+        "properties": {
+          "result": {}
+        },
+        "required": [
+          "result"
+        ],
+        "type": "object"
+      },
+      "PluginRecord": {
+        "properties": {
+          "artifact_sha256": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "manifest": {
+            "properties": {
+              "capabilities": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "version"
+            ],
+            "type": "object"
+          },
+          "panels": {
+            "items": {
+              "properties": {
+                "html": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "enum": [
+                    "view",
+                    "card"
+                  ]
+                },
+                "title": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "title",
+                "kind",
+                "html"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "requested_capabilities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "runtime": {
+            "enum": [
+              "lua",
+              "rust-wasm",
+              "ts-wasm",
+              "ts-process",
+              "rust-process"
+            ]
+          },
+          "status": {
+            "type": "string"
+          },
+          "trusted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "manifest",
+          "enabled",
+          "trusted",
+          "status"
+        ],
+        "type": "object"
+      },
       "Project": {
         "properties": {
           "created_at": {
@@ -9031,6 +9221,47 @@
         ]
       }
     },
+    "/api/plugins/install": {
+      "post": {
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PluginInstall"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PluginRecord"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "POST plugins/install",
+        "tags": [
+          "plugins"
+        ]
+      }
+    },
     "/api/plugins/receipts": {
       "get": {
         "parameters": [],
@@ -9251,16 +9482,20 @@
         "requestBody": {
           "content": {
             "application/json": {
-              "schema": {}
+              "schema": {
+                "$ref": "#/components/schemas/PluginEnable"
+              }
             }
           },
-          "required": false
+          "required": true
         },
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/PluginRecord"
+                }
               }
             },
             "description": "Successful controller response."
@@ -9397,6 +9632,56 @@
           }
         },
         "summary": "PUT plugins/{id}/storage",
+        "tags": [
+          "plugins"
+        ]
+      }
+    },
+    "/api/plugins/{id}/ui": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PluginPanelCall"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PluginPanelResult"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "POST plugins/{id}/ui",
         "tags": [
           "plugins"
         ]
@@ -14604,7 +14889,15 @@
     },
     "/api/tools": {
       "get": {
-        "parameters": [],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "2XX": {
             "content": {
