@@ -74,7 +74,8 @@ fn project_with_repo(controller: &Controller, repo: &DisposableRepo) -> String {
 #[test]
 fn timeline_branches_stashes_and_file_history_read_real_state() {
     let repo = repo_with_history("m34-timeline", 3);
-    let controller = Arc::new(Controller::open(&Controller::scratch("m34-git"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m34-git"), 1).unwrap());
     let project = project_with_repo(&controller, &repo);
     let api = Api::new(controller);
 
@@ -238,7 +239,7 @@ fn timeline_branches_stashes_and_file_history_read_real_state() {
 #[test]
 fn card_worktrees_are_provisioned_and_removed() {
     let repo = repo_with_history("m34-worktree", 1);
-    let controller = Arc::new(Controller::open(&Controller::scratch("m34-wt"), 1).unwrap());
+    let controller = Arc::new(Controller::open_fixture(&Controller::scratch("m34-wt"), 1).unwrap());
     let project = project_with_repo(&controller, &repo);
     let card = controller
         .board
@@ -311,7 +312,8 @@ fn card_worktrees_are_provisioned_and_removed() {
 #[test]
 fn worktree_override_defaults_to_main_and_validates_the_branch() {
     let repo = repo_with_history("m34-override", 1);
-    let controller = Arc::new(Controller::open(&Controller::scratch("m34-ovr"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m34-ovr"), 1).unwrap());
     let project = project_with_repo(&controller, &repo);
     let card = controller
         .board

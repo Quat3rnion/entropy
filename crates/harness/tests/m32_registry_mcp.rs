@@ -78,7 +78,7 @@ fn skills_routes() -> Vec<(&'static str, String, &'static str)> {
 #[test]
 fn skills_sh_sitemap_is_indexed_previewed_and_imported_untrusted() {
     let (base, seen) = serve(skills_routes());
-    let mut controller = Controller::open(&Controller::scratch("m32-skills"), 1).unwrap();
+    let mut controller = Controller::open_fixture(&Controller::scratch("m32-skills"), 1).unwrap();
     controller.registry = Arc::new(RegistryIndex::open_in_memory(endpoints(&base)).unwrap());
     let controller = Arc::new(controller);
     let api = Api::new(controller.clone());
@@ -161,7 +161,8 @@ fn mcp_registry_is_indexed_and_imported_without_running_anything() {
     })
     .to_string();
     let (base, seen) = serve(vec![("/v0.1/servers", body, "application/json")]);
-    let mut controller = Controller::open(&Controller::scratch("m32-mcp-registry"), 1).unwrap();
+    let mut controller =
+        Controller::open_fixture(&Controller::scratch("m32-mcp-registry"), 1).unwrap();
     controller.registry = Arc::new(RegistryIndex::open_in_memory(endpoints(&base)).unwrap());
     let api = Api::new(Arc::new(controller));
 
@@ -273,7 +274,8 @@ for line in sys.stdin:
 #[test]
 fn stdio_mcp_requires_trust_then_connects_and_agents_call_only_read_only_tools() {
     let script = fake_mcp_script();
-    let controller = Arc::new(Controller::open(&Controller::scratch("m32-stdio"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m32-stdio"), 1).unwrap());
     let record = controller
         .extensions
         .add_catalog(
@@ -408,7 +410,8 @@ fn an_approved_skill_is_loaded_into_chat_only_when_named() {
             let _ = request.respond(Response::from_string(reply));
         }
     });
-    let controller = Arc::new(Controller::open(&Controller::scratch("m32-skill-chat"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m32-skill-chat"), 1).unwrap());
     let project = controller.board.create_project("demo").unwrap();
     let provider = controller
         .providers
@@ -480,7 +483,8 @@ fn an_approved_skill_is_loaded_into_chat_only_when_named() {
 
 #[test]
 fn readiness_slash_commands_and_permission_state_report_real_data() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m32-readiness"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m32-readiness"), 1).unwrap());
     let api = Api::new(controller.clone());
 
     let (status, body) = api.handle("GET", "/api/readiness", "");

@@ -480,15 +480,28 @@ fn emit_trace(
     revision: Option<String>,
 ) {
     if let (Some(store), Some(trace_id)) = (store, trace_id) {
-        let _ = store.append(&TraceEvent {
-            at: Utc::now(),
-            session_id: trace_id.clone(),
-            attempt_id: attempt_id.to_string(),
-            agent: agent.to_string(),
-            kind: kind.to_string(),
-            detail: TraceStore::redact(detail),
-            revision,
-        });
+        let _ = store.append(&trace_event(
+            trace_id, attempt_id, agent, kind, detail, revision,
+        ));
+    }
+}
+
+fn trace_event(
+    trace_id: &str,
+    attempt_id: &str,
+    agent: &str,
+    kind: &str,
+    detail: &str,
+    revision: Option<String>,
+) -> TraceEvent {
+    TraceEvent {
+        at: Utc::now(),
+        session_id: trace_id.to_owned(),
+        attempt_id: attempt_id.to_owned(),
+        agent: agent.to_owned(),
+        kind: kind.to_owned(),
+        detail: detail.to_owned(),
+        revision,
     }
 }
 
@@ -728,6 +741,9 @@ impl AgentLoop {
             ctx.services.project.as_deref(),
         ) {
             let controller = interactions.controller;
+            // Join the controller's warmup if the first run arrives while
+            // it is still probing. Only one caller runs the probe.
+            controller.prepare_worker_sandbox();
             let storage = (|| {
                 let mut settings = controller
                     .board
@@ -1077,6 +1093,19 @@ impl AgentLoop {
                     ..UsageDetails::default()
                 },
             });
+        let mut final_events = Vec::new();
+        let mut final_event = |kind, detail: &str| {
+            if let Some(id) = trace_id.as_deref() {
+                final_events.push(trace_event(
+                    id,
+                    &attempt_id,
+                    &agent_name,
+                    kind,
+                    detail,
+                    None,
+                ));
+            }
+        };
         let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let result: Result<Vec<Step>, AgentError> = (|| {
                 if let Some(extra) = options.system_extra {
@@ -2340,17 +2369,12 @@ impl AgentLoop {
                 if let (Some(sessions), Some(id)) = panic_session {
                     let _ = sessions.set_status(&id, SessionStatus::Unknown);
                 }
-                emit_trace(
-                    options.traces,
-                    &trace_id,
-                    &attempt_id,
-                    &agent_name,
+                final_event(
                     "run.panicked",
                     &panic
                         .downcast_ref::<String>()
                         .cloned()
                         .unwrap_or_else(|| "panic".to_string()),
-                    None,
                 );
                 Err(AgentError::Panicked(
                     panic
@@ -2371,15 +2395,7 @@ impl AgentLoop {
                 "latency_ms": sample.latency_ms
             })
             .to_string();
-            emit_trace(
-                options.traces,
-                &trace_id,
-                &attempt_id,
-                &agent_name,
-                "usage",
-                &detail,
-                None,
-            );
+            final_event("usage", &detail);
         }
         #[cfg(target_os = "linux")]
         let result = if let Some(workstation) = workstation
@@ -2395,15 +2411,7 @@ impl AgentLoop {
                 Err(err) => Some(format!("Workstation overlay not merged: {err}")),
             };
             if let Some(notice) = notice {
-                emit_trace(
-                    options.traces,
-                    &trace_id,
-                    &attempt_id,
-                    &agent_name,
-                    "workstation.merge",
-                    &notice,
-                    None,
-                );
+                final_event("workstation.merge", &notice);
                 if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
                     let _ = sessions.append(id, "system", &notice);
                 }
@@ -2449,7 +2457,7 @@ impl AgentLoop {
             let _ = lifecycle.terminal(run_id, kind);
         }
         if let (Some(store), Some(trace)) = (options.traces, &trace_session) {
-            let _ = store.finish(&trace.id, outcome);
+            let _ = store.finish_with_events(&trace.id, outcome, &final_events);
         }
         if let (Some(sessions), Some(id)) = (options.sessions, &session_id) {
             let panicked = matches!(result, Err(AgentError::Panicked(_)));

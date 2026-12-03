@@ -289,7 +289,8 @@ fn forge_api_endpoints_link_import_and_sync() {
     let mock = serve_mock();
     set_env("ENTROPY_M33_TOKEN", "correct-token");
     set_env("ENTROPY_GITLAB_API", &format!("{}/api/v4", mock.base));
-    let controller = Arc::new(Controller::open(&Controller::scratch("m33-api"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m33-api"), 1).unwrap());
     let api = Api::new(controller.clone());
     let project = controller.board.create_project("demo").unwrap();
 

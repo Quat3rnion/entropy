@@ -271,7 +271,8 @@ impl Tasks<'_> {
                 "agent":name, "description":description, "depth":depth,
             })),
         );
-        let (result, thinking) = self.run_child(&agent, &parent, &child, card, &call.id, prompt);
+        let (result, thinking, instructions) =
+            self.run_child(&agent, &parent, &child, card, &call.id, prompt);
         let cancellation = Cancellation::new(&self.controller.sessions, &child.id);
         let status = if cancellation.stopped() {
             "stopped"
@@ -280,15 +281,6 @@ impl Tasks<'_> {
         } else {
             "error"
         };
-        if status == "error" {
-            let _ = self.controller.sessions.fail_running(&child.id);
-        }
-        if !thinking.is_empty() {
-            let _ = self
-                .controller
-                .sessions
-                .append(&child.id, "thinking", &thinking);
-        }
         let error_message = result.as_ref().err().map(ToString::to_string);
         let message = match &result {
             Ok(text) if status == "done" => text,
@@ -317,7 +309,15 @@ impl Tasks<'_> {
         entry["description"] = json!(description);
         self.controller
             .sessions
-            .finish_subagent(&parent.id, transcript_index, &entry.to_string())
+            .finish_subagent(
+                &parent.id,
+                transcript_index,
+                &entry.to_string(),
+                &child,
+                &thinking,
+                instructions.as_ref(),
+                status == "error",
+            )
             .map_err(|e| err(e.to_string()))?;
         emit(self.observer, ChatEvent::SubagentFinished(data));
         let link = format!("\n\nfull transcript: session {}", child.id);
@@ -347,7 +347,11 @@ impl Tasks<'_> {
         card: Option<&str>,
         call_id: &str,
         prompt: &str,
-    ) -> (Result<String, AgentError>, String) {
+    ) -> (
+        Result<String, AgentError>,
+        String,
+        Option<crate::instructions::Instructions>,
+    ) {
         let run = || -> Result<_, String> {
             let (provider, remaining) = self
                 .controller
@@ -510,17 +514,14 @@ impl Tasks<'_> {
             })?;
             #[cfg(target_os = "linux")]
             let _ = crate::terminal::end_run(&self.controller.dir, &child.id);
-            let _ = self
-                .controller
-                .sessions
-                .save_instructions(&child.id, &instructions);
             let record = record.lock().map_err(|err| err.to_string())?;
             Ok((
                 result.map(|_| record.last_text.clone()),
                 record.thinking.clone(),
+                Some(instructions),
             ))
         };
-        run().unwrap_or_else(|err| (Err(AgentError::Tool(err)), String::new()))
+        run().unwrap_or_else(|err| (Err(AgentError::Tool(err)), String::new(), None))
     }
 }
 

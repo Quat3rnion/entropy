@@ -184,24 +184,65 @@ pub(crate) fn summaries(
 ) -> Result<Vec<Summary>, String> {
     // The workstation brief also runs before the first model request.
     // Do not create the store just to report that it contains no terminals.
+    match read_existing(state_dir)? {
+        Some(connection) => list(&connection, project, agent, session),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn read_existing(state_dir: &Path) -> Result<Option<Connection>, String> {
     let path = state_dir.join("terminals.db");
     if !path.try_exists().map_err(error)? {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let connection =
         Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(error)?;
-    if !connection
+    let exists = connection
         .table_exists(Some("main"), "terminal_states")
-        .map_err(error)?
-    {
-        return Ok(Vec::new());
-    }
-    list(&connection, project, agent, session)
+        .map_err(error)?;
+    Ok(exists.then_some(connection))
 }
 
 #[cfg(test)]
 mod summary_tests {
     use super::*;
+
+    #[test]
+    fn end_run_does_not_create_storage_and_clears_only_that_runs_state() {
+        let state = crate::controller::Controller::scratch("terminal-end-run");
+        std::fs::create_dir(&state).unwrap();
+        let path = state.join("terminals.db");
+        end_run(&state, "run").unwrap();
+        assert!(!path.exists());
+
+        let empty = Connection::open(&path).unwrap();
+        end_run(&state, "run").unwrap();
+        assert!(!empty.table_exists(Some("main"), "terminal_states").unwrap());
+        drop(empty);
+
+        let writable = db(&state).unwrap();
+        writable
+            .execute_batch(
+                "INSERT INTO terminal_states VALUES ('project','agent','run','one','saved','{}'),
+                                               ('project','agent','other','two','saved','{}');",
+            )
+            .unwrap();
+        end_run(&state, "missing").unwrap();
+        end_run(&state, "run").unwrap();
+        let states: Vec<(Option<String>, String)> = writable
+            .prepare("SELECT state, summary FROM terminal_states ORDER BY name")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            states,
+            [(None, "{}".into()), (Some("saved".into()), "{}".into())]
+        );
+        drop(writable);
+        std::fs::remove_dir_all(state).unwrap();
+    }
 
     #[test]
     fn summaries_read_existing_rows_and_do_not_create_storage() {
@@ -297,9 +338,31 @@ impl Snapshot {
 }
 
 pub(crate) fn end_run(state_dir: &Path, session: &str) -> Result<(), String> {
-    db(state_dir)?
+    let Some(reader) = read_existing(state_dir)? else {
+        return Ok(());
+    };
+    let active: bool = reader
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM terminal_states WHERE session=?1 AND state IS NOT NULL)",
+            [session],
+            |row| row.get(0),
+        )
+        .map_err(error)?;
+    drop(reader);
+    if !active {
+        return Ok(());
+    }
+    let writer = Connection::open_with_flags(
+        state_dir.join("terminals.db"),
+        OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .map_err(error)?;
+    writer
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(error)?;
+    writer
         .execute(
-            "UPDATE terminal_states SET state=NULL WHERE session=?1",
+            "UPDATE terminal_states SET state=NULL WHERE session=?1 AND state IS NOT NULL",
             [session],
         )
         .map(|_| ())

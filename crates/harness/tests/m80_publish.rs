@@ -41,7 +41,7 @@ impl Fixture {
         };
         repo.git_ok(&["remote", "add", "origin", remote]);
         let forge = Arc::new(MockForge::new(kind, repo.head()));
-        let controller = Controller::open(&Controller::scratch("m80"), 1)
+        let controller = Controller::open_fixture(&Controller::scratch("m80"), 1)
             .unwrap()
             .with_publish_forge(forge.clone());
         (Self::enroll(repo, controller), forge)
@@ -125,7 +125,7 @@ impl Fixture {
     }
 
     fn restart(&mut self, forge: Arc<MockForge>) {
-        let controller = Controller::open(&self.api.controller.dir, 1)
+        let controller = Controller::open_fixture(&self.api.controller.dir, 1)
             .unwrap()
             .with_publish_forge(forge);
         self.api = Api::new(Arc::new(controller));
@@ -494,7 +494,7 @@ fn live_controller_publication() {
     );
     let f = Fixture::enroll(
         repo,
-        Controller::open(&Controller::scratch("m80-live"), 1).unwrap(),
+        Controller::open_fixture(&Controller::scratch("m80-live"), 1).unwrap(),
     );
     let settings = format!("/api/projects/{}/settings", f.project);
     // The local verifier is a syntax check; forge CI exercises the

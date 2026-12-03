@@ -17,7 +17,8 @@ fn parsed(body: &str) -> Value {
 fn extension_config_can_be_updated_from_settings() {
     let _guard = ENV_LOCK.lock().unwrap();
     std::env::remove_var("ENTROPY_REQUIRE_AUTH");
-    let controller = Arc::new(Controller::open(&Controller::scratch("m27-config"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m27-config"), 1).unwrap());
     let api = Api::new(controller.clone());
     let (status, body) = api.handle(
         "POST",
@@ -58,7 +59,8 @@ fn extension_config_can_be_updated_from_settings() {
 fn credential_changes_require_an_owner_session() {
     let _guard = ENV_LOCK.lock().unwrap();
     std::env::set_var("ENTROPY_REQUIRE_AUTH", "1");
-    let controller = Arc::new(Controller::open(&Controller::scratch("m27-auth"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m27-auth"), 1).unwrap());
     controller
         .auth
         .set_password("owner", Role::Owner, "owner-secret")

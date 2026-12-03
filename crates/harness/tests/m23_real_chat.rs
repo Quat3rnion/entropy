@@ -156,7 +156,8 @@ fn provider_protocol_persists() {
 #[test]
 fn chat_uses_the_model_records_usage_and_is_not_an_echo() {
     let (base, _) = serve_once(OPENAI_BODY);
-    let controller = Arc::new(Controller::open(&Controller::scratch("m23-real-chat"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m23-real-chat"), 1).unwrap());
     let project = controller.board.create_project("demo").unwrap();
     std::env::set_var("ENTROPY_M23_TOKEN", "token");
     let record = controller
@@ -207,7 +208,8 @@ fn chat_uses_the_model_records_usage_and_is_not_an_echo() {
 
 #[test]
 fn chat_without_a_model_reports_an_error_instead_of_echoing() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m23-no-model"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m23-no-model"), 1).unwrap());
     let project = controller.board.create_project("demo").unwrap();
     let api = Api::new(controller);
     let (status, body) = api.handle(
@@ -225,7 +227,8 @@ fn chat_without_a_model_reports_an_error_instead_of_echoing() {
 
 #[test]
 fn slash_commands_stay_deterministic_even_with_a_model_configured() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m23-command"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m23-command"), 1).unwrap());
     let project = controller.board.create_project("demo").unwrap();
     let api = Api::new(controller);
     let (status, body) = api.handle(
@@ -245,7 +248,8 @@ fn slash_commands_stay_deterministic_even_with_a_model_configured() {
 #[test]
 fn chat_without_a_route_uses_the_only_usable_provider() {
     let (base, seen) = serve_once(OPENAI_BODY);
-    let controller = Arc::new(Controller::open(&Controller::scratch("m23-no-route"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m23-no-route"), 1).unwrap());
     let project = controller.board.create_project("demo").unwrap();
     controller
         .providers

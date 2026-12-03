@@ -6,9 +6,10 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::thread::JoinHandle;
 use std::time::Duration;
+use tokio::sync::oneshot;
 use url::{Host, Url};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -240,10 +241,16 @@ pub struct Status {
 
 pub struct Pricing {
     path: PathBuf,
-    url: String,
-    cached: RwLock<Cached>,
-    refreshing: AtomicBool,
+    url: Option<String>,
+    cached: Arc<RwLock<Cached>>,
+    refresh: Mutex<Refresh>,
     overrides: Mutex<Connection>,
+}
+
+#[derive(Default)]
+struct Refresh {
+    stopped: bool,
+    worker: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
 }
 
 impl Pricing {
@@ -254,6 +261,14 @@ impl Pricing {
     }
 
     pub fn open_with_url(dir: &Path, url: String) -> Result<Arc<Self>, String> {
+        Self::open_inner(dir, Some(url))
+    }
+
+    pub(crate) fn open_offline(dir: &Path) -> Result<Arc<Self>, String> {
+        Self::open_inner(dir, None)
+    }
+
+    fn open_inner(dir: &Path, url: Option<String>) -> Result<Arc<Self>, String> {
         let path = dir.join("models-dev.json");
         let mut cached = Cached::default();
         match std::fs::read(&path) {
@@ -283,8 +298,8 @@ impl Pricing {
         Ok(Arc::new(Self {
             path,
             url,
-            cached: RwLock::new(cached),
-            refreshing: AtomicBool::new(false),
+            cached: Arc::new(RwLock::new(cached)),
+            refresh: Mutex::new(Refresh::default()),
             overrides: Mutex::new(overrides),
         }))
     }
@@ -299,7 +314,7 @@ impl Pricing {
         }
     }
 
-    pub fn refresh_if_stale(self: &Arc<Self>) {
+    pub fn refresh_if_stale(&self) {
         if self
             .status()
             .fetched_at
@@ -310,61 +325,106 @@ impl Pricing {
     }
 
     /// Start a single background refresh. Readers keep the last good index.
-    pub fn refresh(self: &Arc<Self>) -> Result<bool, String> {
-        if self.refreshing.swap(true, Ordering::AcqRel) {
+    pub fn refresh(&self) -> Result<bool, String> {
+        let url = self
+            .url
+            .clone()
+            .ok_or("Pricing refresh is disabled for this controller.")?;
+        let mut refresh = self.refresh.lock().unwrap_or_else(|err| err.into_inner());
+        if refresh.stopped {
+            return Err("Pricing refresh has shut down.".into());
+        }
+        if refresh
+            .worker
+            .as_ref()
+            .is_some_and(|(_, job)| !job.is_finished())
+        {
             return Ok(false);
         }
-        let pricing = self.clone();
-        if let Err(err) = std::thread::Builder::new()
+        if let Some((_, job)) = refresh.worker.take() {
+            let _ = job.join();
+        }
+        let (cancel, stopped) = oneshot::channel();
+        let path = self.path.clone();
+        let cached = self.cached.clone();
+        let job = std::thread::Builder::new()
             .name("models-dev-refresh".into())
             .spawn(move || {
-                let result = pricing.download();
-                let mut cached = pricing
-                    .cached
-                    .write()
-                    .unwrap_or_else(|err| err.into_inner());
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|err| err.to_string())
+                    .and_then(|runtime| {
+                        use futures_util::future::{select, Either};
+                        runtime.block_on(async {
+                            match select(stopped, Box::pin(Self::download(&url))).await {
+                                Either::Left(_) => Ok(None),
+                                Either::Right((result, _)) => result.map(Some),
+                            }
+                        })
+                    });
+                let result = match result {
+                    Ok(None) => return,
+                    Ok(Some(bytes)) => Self::save(&path, &bytes),
+                    Err(err) => Err(err),
+                };
+                let mut cached = cached.write().unwrap_or_else(|err| err.into_inner());
                 match result {
                     Ok(book) => {
                         *cached = Cached {
                             book,
                             fetched_at: Some(Utc::now()),
                             last_error: None,
-                        }
+                        };
                     }
                     Err(err) => cached.last_error = Some(err),
                 }
-                pricing.refreshing.store(false, Ordering::Release);
             })
-        {
-            self.refreshing.store(false, Ordering::Release);
-            return Err(err.to_string());
-        }
+            .map_err(|err| err.to_string())?;
+        refresh.worker = Some((cancel, job));
         Ok(true)
     }
 
-    fn download(&self) -> Result<PriceBook, String> {
-        use std::io::Read;
-        const MAX_BYTES: u64 = 32 * 1024 * 1024;
-        let response = reqwest::blocking::Client::builder()
+    /// Stop accepting refreshes and join any active worker before returning.
+    pub fn shutdown(&self) {
+        let mut refresh = self.refresh.lock().unwrap_or_else(|err| err.into_inner());
+        refresh.stopped = true;
+        if let Some((cancel, job)) = refresh.worker.take() {
+            let _ = cancel.send(());
+            let _ = job.join();
+        }
+    }
+
+    async fn download(url: &str) -> Result<Vec<u8>, String> {
+        const MAX_BYTES: usize = 32 * 1024 * 1024;
+        let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
             .build()
-            .and_then(|c| c.get(&self.url).send())
-            .and_then(reqwest::blocking::Response::error_for_status)
+            .map_err(|e| e.without_url().to_string())?;
+        let mut response = client
+            .get(url)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
             .map_err(|e| e.without_url().to_string())?;
         let mut bytes = Vec::new();
-        response
-            .take(MAX_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err("models.dev catalog exceeds 32 MiB".into());
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| e.without_url().to_string())?
+        {
+            if chunk.len() > MAX_BYTES - bytes.len() {
+                return Err("models.dev catalog exceeds 32 MiB".into());
+            }
+            bytes.extend_from_slice(&chunk);
         }
-        let book = PriceBook::parse(&bytes)?;
-        let scratch = self
-            .path
-            .with_extension(format!("{}.new", uuid::Uuid::new_v4()));
-        let write =
-            std::fs::write(&scratch, bytes).and_then(|()| std::fs::rename(&scratch, &self.path));
+        Ok(bytes)
+    }
+
+    fn save(path: &Path, bytes: &[u8]) -> Result<PriceBook, String> {
+        let book = PriceBook::parse(bytes)?;
+        let scratch = path.with_extension(format!("{}.new", uuid::Uuid::new_v4()));
+        let write = std::fs::write(&scratch, bytes).and_then(|()| std::fs::rename(&scratch, path));
         if let Err(err) = write {
             let _ = std::fs::remove_file(scratch);
             return Err(err.to_string());
@@ -464,5 +524,11 @@ impl Pricing {
                 priced: false,
             },
         }
+    }
+}
+
+impl Drop for Pricing {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }

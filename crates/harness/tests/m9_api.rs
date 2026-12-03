@@ -12,7 +12,7 @@ fn json_value(body: &str) -> Value {
 
 #[test]
 fn agent_usage_trace_session_and_broadcast_api() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m9-api"), 1).unwrap());
+    let controller = Arc::new(Controller::open_fixture(&Controller::scratch("m9-api"), 1).unwrap());
     let api = Api::new(controller.clone());
 
     let definition = json!({

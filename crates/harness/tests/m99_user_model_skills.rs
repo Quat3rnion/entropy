@@ -16,7 +16,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(endpoint: &str, model: &str) -> Self {
-        let c = Arc::new(Controller::open(&Controller::scratch("m99"), 1).unwrap());
+        let c = Arc::new(Controller::open_fixture(&Controller::scratch("m99"), 1).unwrap());
         let project = c.board.create_project("M99").unwrap().id;
         let provider = c
             .providers

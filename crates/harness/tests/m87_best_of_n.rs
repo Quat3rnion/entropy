@@ -30,7 +30,7 @@ impl Fixture {
         repo.write("choice.txt", "base\n");
         repo.git_ok(&["add", "choice.txt"]);
         repo.git_ok(&["commit", "-qm", "base"]);
-        let controller = Controller::open(&Controller::scratch("m87"), capacity).unwrap();
+        let controller = Controller::open_fixture(&Controller::scratch("m87"), capacity).unwrap();
         let project = controller.board.create_project("best-of").unwrap().id;
         harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
             .unwrap();
@@ -177,7 +177,7 @@ impl Fixture {
 
     fn restart(&mut self) {
         self.api = Api::new(Arc::new(
-            Controller::open(&self.api.controller.dir, self.capacity).unwrap(),
+            Controller::open_fixture(&self.api.controller.dir, self.capacity).unwrap(),
         ));
     }
 
@@ -437,7 +437,7 @@ fn a_crashed_worker_is_unknown_and_is_not_started_again() {
 #[ignore = "subprocess helper; the crash test stops it at the model request"]
 fn child_drain() {
     let dir = std::path::PathBuf::from(std::env::var_os("ENTROPY_M87_CHILD_DIR").unwrap());
-    Controller::open(&dir, 1)
+    Controller::open_fixture(&dir, 1)
         .unwrap()
         .drain_provider_queues()
         .unwrap();

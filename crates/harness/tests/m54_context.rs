@@ -41,7 +41,7 @@ const NO_USAGE: &str = r#"{"choices":[{"message":{"role":"assistant","content":"
 
 fn setup(label: &str, replies: Vec<&'static str>) -> (Arc<Controller>, String, String) {
     let base = serve(replies);
-    let controller = Arc::new(Controller::open(&Controller::scratch(label), 1).unwrap());
+    let controller = Arc::new(Controller::open_fixture(&Controller::scratch(label), 1).unwrap());
     let project = controller.board.create_project("demo").unwrap();
     let provider = controller
         .providers

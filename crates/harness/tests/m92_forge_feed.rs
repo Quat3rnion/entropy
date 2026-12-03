@@ -21,7 +21,7 @@ use std::time::Duration;
 
 #[test]
 fn card_starts_with_an_empty_activity_feed() {
-    let controller = Controller::open(&Controller::scratch("m92"), 2).unwrap();
+    let controller = Controller::open_fixture(&Controller::scratch("m92"), 2).unwrap();
     let project = controller.board.create_project("forge activity").unwrap();
     let card = controller
         .board
@@ -130,7 +130,9 @@ impl Fixture {
 
     fn open(dir: &std::path::Path, mock: Arc<MockForge>) -> Api {
         Api::new(Arc::new(
-            Controller::open(dir, 2).unwrap().with_feed_forge(mock),
+            Controller::open_fixture(dir, 2)
+                .unwrap()
+                .with_feed_forge(mock),
         ))
     }
 

@@ -21,7 +21,8 @@ impl Fixture {
     fn new() -> Self {
         let server = Server::http("127.0.0.1:0").unwrap();
         let repo = DisposableRepo::new("m89-repo");
-        let controller = Arc::new(Controller::open(&Controller::scratch("m89"), 1).unwrap());
+        let controller =
+            Arc::new(Controller::open_fixture(&Controller::scratch("m89"), 1).unwrap());
         let project = controller.board.create_project("m89").unwrap().id;
         harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
             .unwrap();
@@ -571,7 +572,7 @@ fn a_busy_editor_parks_the_plan_in_fifo_and_resumes_without_replanning() {
         waiting[0].id
     );
     drop(occupied);
-    let restarted = Arc::new(Controller::open(&f.controller.dir, 1).unwrap());
+    let restarted = Arc::new(Controller::open_fixture(&f.controller.dir, 1).unwrap());
     assert_eq!(
         restarted.queue.items(&editor.id).unwrap()[0].id,
         waiting[0].id

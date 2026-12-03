@@ -69,12 +69,6 @@ fn run(
             .open(dir.join("desktop.lock"))?;
         lock.try_lock()
             .map_err(|error| format!("Cannot lock local controller state: {error}"))?;
-        // The launcher keeps stdin open. The OS closes it even if the
-        // desktop is killed, so the controller cannot outlive the launcher.
-        std::thread::spawn(|| {
-            let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
-            std::process::exit(0);
-        });
         Some(lock)
     } else {
         None
@@ -84,8 +78,34 @@ fn run(
         .server_addr()
         .to_ip()
         .ok_or("No TCP listen address.")?;
+    #[cfg(unix)]
+    let mut signals = signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGINT,
+    ])?;
     let controller = Controller::open(&dir, capacity)
         .map_err(|err| format!("Cannot open controller state {}: {err}", dir.display()))?;
+    let pricing = controller.pricing.clone();
+    #[cfg(unix)]
+    {
+        let pricing = pricing.clone();
+        std::thread::spawn(move || {
+            if signals.forever().next().is_some() {
+                pricing.shutdown();
+                std::process::exit(0);
+            }
+        });
+    }
+    if local {
+        // The launcher keeps stdin open. The OS closes it even if the
+        // desktop is killed, so the controller cannot outlive the launcher.
+        let pricing = pricing.clone();
+        std::thread::spawn(move || {
+            let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+            pricing.shutdown();
+            std::process::exit(0);
+        });
+    }
     let mut api = Api::new(Arc::new(controller));
     if let Some(web) = std::env::var_os("ENTROPY_WEB_DIR") {
         api = api
@@ -116,6 +136,8 @@ fn run(
         println!("entropy controller ready");
         io::stdout().flush()?;
     }
-    Arc::new(api).serve_bound(server)?;
+    let result = Arc::new(api).serve_bound(server);
+    pricing.shutdown();
+    result?;
     Ok(())
 }

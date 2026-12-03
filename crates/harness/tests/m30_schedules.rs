@@ -61,7 +61,8 @@ fn prompt_schedules_are_stored_and_due() {
 #[test]
 fn running_a_prompt_schedule_calls_the_model() {
     let (base, calls) = mock_model();
-    let controller = Arc::new(Controller::open(&Controller::scratch("m30-prompt"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m30-prompt"), 1).unwrap());
     let project = controller.board.create_project("demo").unwrap();
     std::env::set_var("ENTROPY_M30_TOKEN", "token");
     let provider = controller
@@ -114,7 +115,8 @@ fn running_a_prompt_schedule_calls_the_model() {
 
 #[test]
 fn running_a_card_schedule_readies_and_dispatches_it() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m30-card"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m30-card"), 1).unwrap());
     let project = controller.board.create_project("demo").unwrap();
     let card = controller
         .board
@@ -215,7 +217,8 @@ fn agents_can_create_and_manage_schedules() {
 
 #[test]
 fn schedules_can_be_created_from_a_card_and_run_through_the_api() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m30-api"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m30-api"), 1).unwrap());
     let api = Api::new(controller.clone());
     let project = controller.board.create_project("demo").unwrap();
     let card = controller

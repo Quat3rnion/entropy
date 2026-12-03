@@ -619,7 +619,7 @@ async fn live_workshop_renders_an_in_flight_delta() {
     let path = scratch.0.clone();
     let (send, receive) = mpsc::channel();
     std::thread::spawn(move || {
-        let controller = Controller::open(&path, 1).unwrap();
+        let controller = Controller::open_fixture(&path, 1).unwrap();
         let project = controller.board.create_project("Live Workshop").unwrap();
         let provider = controller
             .providers

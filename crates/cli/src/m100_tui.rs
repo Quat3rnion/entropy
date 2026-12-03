@@ -273,7 +273,7 @@ async fn live_halogen_renders_a_streamed_reply() {
     let root = Controller::scratch("m100-live-halogen");
     let state = root.clone();
     std::thread::spawn(move || {
-        let controller = Controller::open(&state, 1).unwrap();
+        let controller = Controller::open_fixture(&state, 1).unwrap();
         let project = controller.board.create_project("Live TUI check").unwrap();
         let model = "halogen-v2-abliterated";
         let provider = controller

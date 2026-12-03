@@ -198,7 +198,8 @@ fn plugin_storage_persists_across_invocations_and_sandbox_has_no_os() {
 
 #[test]
 fn plugin_api_routes_work() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m31-api"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m31-api"), 1).unwrap());
     let api = Api::new(controller);
     let (status, body) = api.handle(
         "POST",

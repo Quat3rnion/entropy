@@ -347,7 +347,7 @@ fn approval_api_remembers_only_the_requested_resource_and_scope() {
     let repo = DisposableRepo::new("m67-approval");
     let ctx = context(&repo);
     let state = repo.root.join("state");
-    let controller = Arc::new(Controller::open(&state, 1).unwrap());
+    let controller = Arc::new(Controller::open_fixture(&state, 1).unwrap());
     let api = Api::new(controller.clone());
     let store = &controller.permissions;
     set(

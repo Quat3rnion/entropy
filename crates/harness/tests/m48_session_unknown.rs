@@ -29,7 +29,8 @@ impl ModelAdapter for PanickingModel {
 
 #[test]
 fn a_panicking_run_marks_the_session_unknown_not_running() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m48-panic"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m48-panic"), 1).unwrap());
     let sessions = SessionRegistry::open_in_memory().unwrap();
     let session = sessions
         .create("worker", "project-x", "panic probe")
@@ -81,7 +82,8 @@ fn parsed(body: &str) -> serde_json::Value {
 
 #[test]
 fn search_route_decodes_the_needle_and_reconcile_refuses_unknown_statuses() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m48-api"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m48-api"), 1).unwrap());
     let api = harness::server::Api::new(controller);
     let (status, body) = api.handle("GET", "/api/sessions/search?project=p&q=fix%20login", "");
     assert_eq!(status, 200, "{body}");
@@ -106,7 +108,7 @@ fn startup_marks_orphan_sessions_unknown() {
     use harness::sessions::SessionStatus;
     let dir = Controller::scratch("m48-startup");
     let (chat, card_run, orphan) = {
-        let controller = Controller::open(&dir, 1).unwrap();
+        let controller = Controller::open_fixture(&dir, 1).unwrap();
         let project = controller.board.create_project("demo").unwrap();
         let card = controller
             .board
@@ -130,7 +132,7 @@ fn startup_marks_orphan_sessions_unknown() {
             .unwrap();
         (chat.id, card_run.id, orphan.id)
     };
-    let controller = Controller::open(&dir, 1).unwrap();
+    let controller = Controller::open_fixture(&dir, 1).unwrap();
     let status = |id: &str| controller.sessions.get(id).unwrap().unwrap().status;
     assert_eq!(status(&chat), SessionStatus::Running, "chat stays open");
     assert_eq!(status(&card_run), SessionStatus::Unknown);

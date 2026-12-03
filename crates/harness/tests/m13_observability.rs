@@ -77,7 +77,8 @@ fn notifications_persist_and_can_be_marked_read() {
 
 #[test]
 fn notification_and_search_are_reachable_through_the_api() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m13-api"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m13-api"), 1).unwrap());
     let api = Api::new(controller.clone());
     let session = controller
         .sessions

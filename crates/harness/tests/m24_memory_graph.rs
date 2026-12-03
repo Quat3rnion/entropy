@@ -201,7 +201,8 @@ fn explain_shows_links_and_supersession() {
 
 #[test]
 fn memory_api_round_trips_entries_links_and_chains() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m24-api"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m24-api"), 1).unwrap());
     let api = Api::new(controller);
     let first = entry("Fact A", "the first fact", MemoryScope::Global);
     let (status, body) = api.handle(
@@ -282,7 +283,7 @@ fn recalled_memory_is_injected_into_the_model_prompt() {
     });
 
     let controller =
-        Arc::new(Controller::open(&Controller::scratch("m24-chat-memory"), 1).unwrap());
+        Arc::new(Controller::open_fixture(&Controller::scratch("m24-chat-memory"), 1).unwrap());
     let project = controller.board.create_project("demo").unwrap();
     std::env::set_var("ENTROPY_M24_TOKEN", "token");
     let provider = controller

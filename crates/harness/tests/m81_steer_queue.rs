@@ -19,7 +19,8 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let server = Server::http("127.0.0.1:0").unwrap();
-        let controller = Arc::new(Controller::open(&Controller::scratch("m81"), 1).unwrap());
+        let controller =
+            Arc::new(Controller::open_fixture(&Controller::scratch("m81"), 1).unwrap());
         let project = controller.board.create_project("m81").unwrap().id;
         let session = controller
             .sessions

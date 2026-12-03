@@ -18,6 +18,7 @@ impl Fixture {
         let root =
             std::env::temp_dir().join(format!("entropy-panel-{}-{name}", std::process::id()));
         fs::create_dir_all(root.join("web/assets")).unwrap();
+        harness::controller::Controller::seed_fixture_catalog(&root.join("state")).unwrap();
         fs::write(root.join("web/index.html"), "<title>Fixture</title>").unwrap();
         fs::write(root.join("web/assets/index-Abc12345.js"), "export {};").unwrap();
         fs::write(root.join("private.txt"), "secret outside the panel").unwrap();
@@ -29,6 +30,7 @@ impl Fixture {
             .env("ENTROPY_LISTEN", "127.0.0.1:0")
             .env("ENTROPY_REQUIRE_AUTH", "0")
             .env("ENTROPY_LOCAL_APP", if local { "1" } else { "0" })
+            .env("ENTROPY_MODELS_DEV_URL", "http://127.0.0.1:0")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         if serve_web {
@@ -102,7 +104,8 @@ fn opt_in_serves_the_panel_without_shadowing_the_api() {
     let health = panel.get("/api/health");
     assert!(health.starts_with("HTTP/1.1 200 "));
     assert!(health.contains("Content-Type: application/json"));
-    assert!(health.ends_with(r#"{"status":"ok"}"#));
+    assert!(health.contains(r#""status":"ok""#));
+    assert!(health.contains(r#""sandbox_warmup":"#));
     let missing_api = panel.get("/api/no-such-route");
     assert!(missing_api.starts_with("HTTP/1.1 404 "));
     assert!(missing_api.contains("Content-Type: application/json"));

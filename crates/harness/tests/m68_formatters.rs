@@ -24,7 +24,7 @@ impl Fixture {
         let host = DisposableRepo::new("m68-state");
         let repo = DisposableRepo::new("m68-src");
         repo.write("Cargo.toml", "[package]\nedition = '2021'\n");
-        let ctrl = Arc::new(Controller::open(&host.path("state"), 1).unwrap());
+        let ctrl = Arc::new(Controller::open_fixture(&host.path("state"), 1).unwrap());
         let project = ctrl.board.create_project("formatters").unwrap().id;
         Self {
             api: Api::new(ctrl.clone()),

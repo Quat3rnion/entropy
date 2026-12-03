@@ -10,6 +10,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tiny_http::{Response, Server};
 
+#[cfg(target_os = "linux")]
+#[path = "support/syncs.rs"]
+mod syncs;
+
 fn answer(text: &str) -> Value {
     json!({"choices":[{"message":{"content":text}}],"usage":{"prompt_tokens":7,"completion_tokens":2}})
 }
@@ -59,7 +63,8 @@ impl Fixture {
     fn new(reply: impl Fn(Value) -> Value + Send + Sync + 'static) -> Self {
         let server = Server::http("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", server.server_addr());
-        let controller = Arc::new(Controller::open(&Controller::scratch("m73"), 1).unwrap());
+        let controller =
+            Arc::new(Controller::open_fixture(&Controller::scratch("m73"), 1).unwrap());
         let project = controller.board.create_project("m73").unwrap().id;
         let session = controller
             .sessions
@@ -546,6 +551,8 @@ fn stop_interrupts_a_child_waiting_for_the_provider() {
     std::thread::scope(|scope| {
         let handle = scope.spawn(|| f.collect("stop fixture"));
         entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        #[cfg(target_os = "linux")]
+        syncs::watch(&f.controller.dir);
         let stopped_at = Instant::now();
         assert_eq!(
             f.api
@@ -564,6 +571,26 @@ fn stop_interrupts_a_child_waiting_for_the_provider() {
             "Stop waited for the provider reply"
         );
         release.send(()).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let syncs::Counts {
+                terminals,
+                traces,
+                sessions,
+                usage,
+            } = syncs::counts();
+            eprintln!("Stop-to-join syncs: terminals={terminals}, traces={traces}, sessions={sessions}, usage={usage}");
+            assert_eq!(terminals, 0, "the child did not open a terminal");
+            assert!(
+                traces > 0 && traces <= 3,
+                "trace finalisation wrote {traces} times"
+            );
+            assert!(
+                sessions > 0 && sessions <= 5,
+                "session finalisation wrote {sessions} times"
+            );
+            assert!(usage > 0, "cancelled provider usage must be durable");
+        }
         assert!(
             stop_to_join < Duration::from_secs(2),
             "Stop-to-join took {stop_to_join:?}"

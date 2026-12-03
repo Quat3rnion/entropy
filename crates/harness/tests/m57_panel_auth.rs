@@ -10,7 +10,7 @@ use std::sync::Arc;
 fn api(label: &str) -> Api {
     std::env::remove_var("ENTROPY_REQUIRE_AUTH");
     Api::new(Arc::new(
-        Controller::open(&Controller::scratch(label), 1).unwrap(),
+        Controller::open_fixture(&Controller::scratch(label), 1).unwrap(),
     ))
 }
 
@@ -61,7 +61,7 @@ fn state_reports_off_with_no_users_and_setup_creates_one_owner() {
 fn an_owner_switches_sign_in_on_and_it_persists() {
     let dir = Controller::scratch("m57-switch");
     std::env::remove_var("ENTROPY_REQUIRE_AUTH");
-    let api = Api::new(Arc::new(Controller::open(&dir, 1).unwrap()));
+    let api = Api::new(Arc::new(Controller::open_fixture(&dir, 1).unwrap()));
     // Turning it on with no owner would lock everyone out.
     let on = json!({"required": true}).to_string();
     let (status, body) = api.handle_with_auth("PUT", "/api/auth/settings", &on, None);
@@ -77,7 +77,7 @@ fn an_owner_switches_sign_in_on_and_it_persists() {
     let (status, _) = api.handle_with_auth("GET", "/api/projects", "", None);
     assert_eq!(status, 401);
     drop(api);
-    let api = Api::new(Arc::new(Controller::open(&dir, 1).unwrap()));
+    let api = Api::new(Arc::new(Controller::open_fixture(&dir, 1).unwrap()));
     let (status, _) = api.handle_with_auth("GET", "/api/projects", "", None);
     assert_eq!(status, 401);
     let (status, _) = api.handle_with_auth("GET", "/api/projects", "", Some(&owner));

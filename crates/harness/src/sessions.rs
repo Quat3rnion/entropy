@@ -126,6 +126,7 @@ impl SessionRegistry {
         let conn = Connection::open(path).map_err(|e| SessionError::Io(e.to_string()))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=FULL;
              CREATE TABLE IF NOT EXISTS sessions (
                  id TEXT PRIMARY KEY, agent TEXT NOT NULL, project TEXT NOT NULL,
                  goal TEXT NOT NULL, status TEXT NOT NULL,
@@ -692,18 +693,20 @@ impl SessionRegistry {
     }
 
     pub fn append(&self, id: &str, role: &str, text: &str) -> Result<(), SessionError> {
-        let conn = self.lock()?;
-        conn.execute(
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(Self::injection_error)?;
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
             "INSERT INTO transcript (session_id, at, role, text) VALUES (?1, ?2, ?3, ?4)",
-            params![id, Utc::now().to_rfc3339(), role, text],
+            params![id, now, role, text],
         )
         .map_err(|e| SessionError::Io(format!("append: {e}")))?;
-        conn.execute(
+        tx.execute(
             "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
-            params![Utc::now().to_rfc3339(), id],
+            params![now, id],
         )
         .map_err(|e| SessionError::Io(e.to_string()))?;
-        Ok(())
+        tx.commit().map_err(Self::injection_error)
     }
 
     pub(crate) fn record_verification(
@@ -762,9 +765,15 @@ impl SessionRegistry {
         parent: &str,
         index: i64,
         text: &str,
+        child: &Session,
+        thinking: &str,
+        instructions: Option<&crate::instructions::Instructions>,
+        failed: bool,
     ) -> Result<(), SessionError> {
-        let conn = self.lock()?;
-        let changed = conn.execute(
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(Self::injection_error)?;
+        let now = Utc::now().to_rfc3339();
+        let changed = tx.execute(
             "UPDATE transcript SET text = ?1 WHERE session_id = ?2 AND id = ?3 AND role = 'subagent'",
             params![text, parent, index],
         ).map_err(|e| SessionError::Io(e.to_string()))?;
@@ -773,12 +782,31 @@ impl SessionRegistry {
                 "subagent transcript entry is missing".into(),
             ));
         }
-        conn.execute(
+        tx.execute(
             "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
-            params![Utc::now().to_rfc3339(), parent],
+            params![now, parent],
         )
-        .map_err(|e| SessionError::Io(e.to_string()))?;
-        Ok(())
+        .map_err(Self::injection_error)?;
+        if failed || !thinking.is_empty() {
+            tx.execute(
+                "UPDATE sessions SET updated_at=?2,
+                    status=CASE WHEN ?3 AND status='running' THEN 'failed' ELSE status END
+                 WHERE id=?1",
+                params![child.id, now, failed],
+            )
+            .map_err(Self::injection_error)?;
+        }
+        if !thinking.is_empty() {
+            tx.execute(
+                "INSERT INTO transcript (session_id, at, role, text) VALUES (?1, ?2, 'thinking', ?3)",
+                params![child.id, now, thinking],
+            )
+            .map_err(Self::injection_error)?;
+        }
+        if let Some(instructions) = instructions {
+            Self::write_instructions(&tx, &child.id, instructions).map_err(SessionError::Io)?;
+        }
+        tx.commit().map_err(Self::injection_error)
     }
 
     pub(crate) fn instructions(
@@ -805,15 +833,22 @@ impl SessionRegistry {
         id: &str,
         instructions: &crate::instructions::Instructions,
     ) -> Result<(), String> {
+        let conn = self.lock().map_err(|error| error.to_string())?;
+        Self::write_instructions(&conn, id, instructions)
+    }
+
+    fn write_instructions(
+        conn: &Connection,
+        id: &str,
+        instructions: &crate::instructions::Instructions,
+    ) -> Result<(), String> {
         let payload = serde_json::to_string(instructions).map_err(|error| error.to_string())?;
-        self.lock()
-            .map_err(|error| error.to_string())?
-            .execute(
-                "INSERT INTO session_instructions (session_id, payload) VALUES (?1, ?2)
+        conn.execute(
+            "INSERT INTO session_instructions (session_id, payload) VALUES (?1, ?2)
              ON CONFLICT (session_id) DO UPDATE SET payload = excluded.payload",
-                params![id, payload],
-            )
-            .map_err(|error| error.to_string())?;
+            params![id, payload],
+        )
+        .map_err(|error| error.to_string())?;
         Ok(())
     }
 

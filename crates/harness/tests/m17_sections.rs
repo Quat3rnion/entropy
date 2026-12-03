@@ -39,7 +39,8 @@ fn sections_persist_and_can_be_deleted() {
 
 #[test]
 fn section_and_move_endpoints_work() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m17-api"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m17-api"), 1).unwrap());
     let api = Api::new(controller.clone());
     let project = controller.board.create_project("sections").unwrap();
     let card = controller

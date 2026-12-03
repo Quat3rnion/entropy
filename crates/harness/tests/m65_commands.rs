@@ -77,7 +77,7 @@ impl Fixture {
     fn new(label: &str) -> Self {
         let state = Controller::scratch(label);
         let repo = harness::fixture::DisposableRepo::new(label);
-        let controller = Arc::new(Controller::open(&state, 1).unwrap());
+        let controller = Arc::new(Controller::open_fixture(&state, 1).unwrap());
         let project = controller.board.create_project("demo").unwrap().id;
         harness::git_projects::locate(&controller.board, &project, repo.root.to_str().unwrap())
             .unwrap();

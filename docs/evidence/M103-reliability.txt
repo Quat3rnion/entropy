@@ -1,0 +1,116 @@
+M103: controller reliability follow-ups
+
+t_c29f8b6c: Stop-to-join and terminal cleanup
+- Cause: The M73 Stop-to-join probe counted nine session, five trace,
+  three terminal and two usage syncs. The terminal syncs came from
+  creating the schema even though the child had no saved terminal state.
+  SQLite also synced the containing directory (not in the file count).
+- Fix: Read terminal storage before opening a writer. Combine transcript
+  updates and timestamps, child results and saved guidance, and final
+  trace events and outcomes in transactions in their respective stores.
+  Sessions and traces remain in WAL mode with synchronous=FULL. Do not
+  acknowledge a Stop before its durable commit or drop usage accounting.
+- Proof: The M73 regression failed with three terminal syncs. The unit
+  regression failed because cleanup created a database. After the fix,
+  M73 counted zero terminal, three trace, five session and two usage syncs.
+  Five regular-service M73 runs passed. The M45 completed-card check
+  also counted zero terminal syncs. Populated cleanup preserved the
+  summary and a different session's state. M81 and M88 passed.
+
+t_33b87553: served first delta
+- Cause: In a regular user service, first delta took 2.755 s in one
+  failing run. Trace and usage syncs took less than 1 ms each. The
+  provider flush reached the client in 1.85 ms. A second failing run
+  took 3.383 s, with a 3.35 s gap between workstation open and the
+  terminal brief, during confinement/overlay setup. The concurrent
+  agent threads waited for the cold host probe; one accrued 3.33 s of
+  kernel run-queue wait.
+- Fix: Start the host sandbox probe in the background. Agent runs join
+  the same probe; health returns immediately with sandbox_warmup set to
+  preparing, ready, or failed. M51 waits for the probe to settle before
+  starting the unchanged 1.4 s
+  timer. The provider cannot end its reply until the test sees a delta
+  and receives a separate health response. The pre-dispatch trace and
+  durable usage intent remain on the request path.
+- Proof: Five regular-service M51 runs passed with the initial warmup.
+  The synchronous warmup made M76 time out waiting for health under load.
+  A shell shim that holds the probe reproduced that failure. The new
+  regression requires health to respond while the probe is held and
+  checks that the first agent turn proceeds after one shared probe.
+  M88 still counted zero terminal, one trace and one usage
+  sync and verified the intent from a second connection before dispatch.
+
+t_089243c6: extra M98 delivery
+- Cause: The saved failure shows a late "Paired" reply and exactly one
+  host alert. There was no background host probe in the fixture. Its
+  clock sampled before polling; if enqueue crossed a second boundary,
+  the new reply was not yet due and the test's queue drain stopped.
+- Fix: Sample the fixture's delivery clock after polling and enqueue.
+  The production gateway already samples the clock at delivery. The
+  fanout still checks all four deliveries, including the host alert.
+- Proof: A scripted clock gave the previous second until poll ran. The
+  original code delivered zero replies; the fixed code delivered one.
+  Five full regular-service runs passed all 13 M98 tests.
+
+t_62b56f07: M2.5 process exit
+- Cause: coredumpctl info 1819062 recorded SIGABRT on reqwest-internal,
+  in aws_lc_0_47_0_CRYPTO_MUTEX_lock_read via RAND_bytes and rustls
+  ClientHello. Two other threads were in Pricing::refresh/download
+  during process shutdown. Controller open and reopen both started an
+  unrelated pricing catalog fetch. AWS-LC deliberately locks and clears
+  each thread's random state during process teardown. Its random-state
+  lock is thread-local and otherwise uncontended.
+- Fix (test): Rust controller fixtures share a local models.dev catalog.
+  A fixture cannot start a catalog download; a guard rejects use of
+  the production constructor in integration tests. The panel process
+  and browser scratch script also seed the catalog. Pricing tests that
+  need a network transport use a loopback listener. The default URL tripwire
+  exits nonzero if it receives a request; it caught one request from
+  the earlier M98 binary. Browser scratch startup with SKIP_BUILD=1
+  and SEED_ONLY=1 passed and retained the seeded local catalog.
+- Fix (production): Cancel the in-flight HTTP future, drop its runtime
+  on the worker, and join the worker on controller drop. The live
+  server does this before exiting on SIGTERM, SIGINT, or desktop EOF.
+- Proof: The historical abort did not recur in 40 baseline loops with
+  RUST_BACKTRACE=1 and LimitCORE=infinity. The deterministic slow-refresh
+  regression failed before the fix because the connection stayed open;
+  after the fix the peer gets EOF without releasing a response. The
+  gate and the regressions passed in five regular-service runs.
+
+t_d9728300: M60 provider fixture timeouts
+- Cause: The mock HTTP listeners started a five-second expiry before
+  project/provider/schedule setup. A six-second setup delay made both
+  original tests fail with recv_timeout returning None. No model call
+  was needed to reach that failure. The trace and usage storage counts
+  are recorded above; the fix does not change spending or accounting.
+- Fix: Stop and join each listener when its test ends, not when a slow
+  runner has not submitted a request yet. Keep the expected counts
+  (five chat requests and one scheduled request) and all usage assertions.
+- Proof under forced pressure: Both old listeners expired with a 6 s
+  setup delay. With the fix, an fsync/fdatasync interposer delayed the
+  first setup sync after each mock bound by 6 s. All six tests passed
+  in 170.76 s total. The six tests also passed in five regular-service
+  runs with no added delay.
+
+Workspace verification
+- Pass 1: 662 passed, 13 ignored, one M61 Chromium redirect fixture
+  failed on its initial open. The same test then passed 3/3 in a regular
+  service (0.49, 0.43, and 0.43 s). No M61 code or timeouts changed.
+- Pass 2: 662 passed, 13 ignored, one M76 health read timed out. This
+  motivated the concurrent probe fix above. The service output receiver
+  disconnected at 12:51:50 EST while tests were still running, but the
+  child finished and logged the verdict. At that time dbus-broker exited
+  with "sockopt_get_peerpidfd: Too many open files". The parent found
+  473 unrelated OpenChamber glab credential processes blocked on the
+  keyring and holding user-bus connections (broker limit: 1024).
+  This was not an OOM or a restart of the user manager.
+- Both passes had zero default pricing requests and passed the live
+  SIGTERM regression.
+- Final pass after the concurrent probe fix: `cargo test --workspace
+  --no-fail-fast` passed 663, failed zero, and ignored 13. The offline
+  pricing wrapper recorded zero unexpected requests. Focused M51, M76,
+  and M95 also passed (7, 9, and 2 tests respectively). All runs used
+  a regular user service with LimitNOFILE=65536 and loopback NO_PROXY.
+  The generated M1.5, M2.5, and M7.4 evidence was restored after the run.
+- `cargo fmt --all -- --check`, `git diff --check`, and
+  `bash -n web/test/browser/scratch.sh` passed.

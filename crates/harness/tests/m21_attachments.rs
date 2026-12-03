@@ -39,7 +39,8 @@ fn attachments_are_stored_with_generated_ids_and_reject_unsafe_names() {
 
 #[test]
 fn attachment_endpoints_work() {
-    let controller = Arc::new(Controller::open(&Controller::scratch("m21-api"), 1).unwrap());
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m21-api"), 1).unwrap());
     let api = Api::new(controller.clone());
     let encoded = base64::engine::general_purpose::STANDARD.encode(b"report");
     let (status, body) = api.handle(

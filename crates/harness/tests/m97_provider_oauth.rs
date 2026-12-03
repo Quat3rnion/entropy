@@ -15,7 +15,7 @@ const DEVICE: &str = "mock-oauth-device-never-serialized";
 const CLIENT_SECRET: &str = "mock-app-secret-never-serialized";
 
 fn fixture() -> (Api, String) {
-    let controller = Controller::open(&Controller::scratch("m97-oauth"), 1).unwrap();
+    let controller = Controller::open_fixture(&Controller::scratch("m97-oauth"), 1).unwrap();
     controller
         .auth
         .set_password("operator", Role::Operator, "m97-operator-test")

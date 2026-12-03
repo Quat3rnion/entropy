@@ -120,15 +120,29 @@ impl TraceStore {
     /// Seal a session with an explicit outcome. An explicitly finished
     /// Unknown is distinct from an interrupted session without a finish.
     pub fn finish(&self, session_id: &str, outcome: TraceOutcome) -> Result<(), String> {
-        let changed = self
-            .lock()?
+        self.finish_with_events(session_id, outcome, &[])
+    }
+
+    pub(crate) fn finish_with_events(
+        &self,
+        session_id: &str,
+        outcome: TraceOutcome,
+        events: &[TraceEvent],
+    ) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(db_error)?;
+        for event in events {
+            Self::insert_event(&tx, event, &event.detail, false)?;
+        }
+        let changed = tx
             .execute(
                 "UPDATE trace_sessions SET status = ?2, finished_at = ?3
                  WHERE id = ?1 AND finished_at IS NULL",
                 params![session_id, format!("{outcome:?}"), Utc::now().to_rfc3339()],
             )
             .map_err(db_error)?;
-        Self::require_open_session(changed)
+        Self::require_open_session(changed)?;
+        tx.commit().map_err(db_error)
     }
 
     pub fn get(&self, session_id: &str) -> Result<Option<TraceSession>, String> {
@@ -315,6 +329,16 @@ impl TraceStore {
     }
 
     fn write_event(&self, event: &TraceEvent, detail: &str, sensitive: bool) -> Result<(), String> {
+        let conn = self.lock()?;
+        Self::insert_event(&conn, event, detail, sensitive)
+    }
+
+    fn insert_event(
+        conn: &Connection,
+        event: &TraceEvent,
+        detail: &str,
+        sensitive: bool,
+    ) -> Result<(), String> {
         let detail = Self::redact(detail);
         let mut end = detail.len().min(DETAIL_LIMIT);
         while !detail.is_char_boundary(end) {
@@ -330,8 +354,7 @@ impl TraceStore {
             at: event.at,
         };
         let payload = serde_json::to_string(&stored).map_err(|e| e.to_string())?;
-        let changed = self
-            .lock()?
+        let changed = conn
             .execute(
                 "INSERT INTO trace_events (session_id, payload, sensitive)
                  SELECT id, ?2, ?3 FROM trace_sessions WHERE id = ?1 AND finished_at IS NULL",
