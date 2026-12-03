@@ -2,6 +2,8 @@
 //! forge settings. Tokens stay in the controller environment; the store keeps
 //! only the variable NAME.
 
+mod feed;
+
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -90,6 +92,7 @@ impl ForgeStore {
              );",
         )
         .map_err(|e| e.to_string())?;
+        feed::initialize(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -186,6 +189,9 @@ impl ForgeStore {
     }
 
     pub fn unlink(&self, id: &str) -> Result<(), String> {
+        if id.starts_with("flnk-published-") {
+            return Err("A published change remains linked to its card.".into());
+        }
         self.lock()?
             .execute("DELETE FROM forge_links WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;

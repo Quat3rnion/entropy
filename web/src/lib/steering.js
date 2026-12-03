@@ -13,4 +13,4 @@ export function moveQueue(rows, id, direction) {
   return {before_id: rows[direction < 0 ? to : to + 1]?.id ?? null};
 }
 
-export const deliveredRole = injection => injection?.kind === 'steer' ? 'steer' : 'queued';
+export const deliveredRole = injection => injection?.source === 'forge_event' ? 'forge_event' : injection?.kind === 'steer' ? 'steer' : 'queued';

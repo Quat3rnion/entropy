@@ -1,6 +1,6 @@
 //! Attempt-scoped review snapshots, comments and decisions.
 
-use super::{board_io, publication, Board, BoardError, Card, CardStatus};
+use super::{best_of, board_io, publication, Board, BoardError, Card, CardStatus};
 use crate::policy::Policy;
 use crate::verifier::CandidatePatch;
 use chrono::{DateTime, Utc};
@@ -272,6 +272,70 @@ fn diff_for(db: &Connection, attempt: &str) -> Result<String, BoardError> {
 }
 
 impl Board {
+    pub(crate) fn has_forge_rework(&self, event: &str) -> Result<bool, BoardError> {
+        self.lock()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM forge_rework_events WHERE id=?1)",
+                [event],
+                |r| r.get(0),
+            )
+            .map_err(board_io)
+    }
+
+    /// External review and CI evidence use the M78 next-goal path, in the
+    /// same transaction as the M79-style return to Ready (or dependency hold).
+    pub(crate) fn forge_rework(
+        &self,
+        id: &str,
+        event: &crate::forge_feed::Activity,
+        quoted: &str,
+    ) -> Result<bool, BoardError> {
+        let mut db = self.lock()?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        let mut card = Self::card_in(&tx, id)?;
+        if !matches!(
+            card.status,
+            CardStatus::Draft
+                | CardStatus::Todo
+                | CardStatus::Ready
+                | CardStatus::Review
+                | CardStatus::Done
+        ) || best_of::active(&tx, id)?
+            || !publication::prepare_forge_rework(&tx, &card, event)?
+        {
+            return Ok(false);
+        }
+        if tx
+            .execute(
+                "INSERT OR IGNORE INTO forge_rework_events VALUES (?1)",
+                [&event.id],
+            )
+            .map_err(board_io)?
+            == 0
+        {
+            return Ok(true);
+        }
+        let status = if Self::has_open_parent(&tx, id)? {
+            CardStatus::Todo
+        } else {
+            CardStatus::Ready
+        };
+        tx.execute("DELETE FROM review_manual_queue WHERE card_id=?1", [id])
+            .map_err(board_io)?;
+        Self::event(&tx, id, "forge.feed_rework", quoted)?;
+        Self::move_card(
+            &tx,
+            &mut card,
+            status,
+            "review.forge_requeued",
+            "Forge feedback recorded",
+        )?;
+        tx.commit().map_err(board_io)?;
+        Ok(true)
+    }
+
     pub(crate) fn review_state(&self, id: &str) -> Result<Value, BoardError> {
         let db = self.lock()?;
         let card = Self::card_in(&db, id)?;

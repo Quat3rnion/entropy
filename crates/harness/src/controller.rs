@@ -120,6 +120,8 @@ pub struct Controller {
     pub forge: Arc<ForgeStore>,
     pub(crate) forge_reader: Option<Arc<dyn crate::forge::Forge>>,
     pub(crate) publish_forge: Option<Arc<dyn crate::publish_worker::PublishForge>>,
+    pub(crate) feed_forge: Option<Arc<dyn crate::forge_feed::FeedForge>>,
+    pub(crate) feed_sweep: std::sync::Mutex<()>,
     pub(crate) publish_gate: std::sync::Mutex<()>,
     pub otlp: Option<OtlpExporter>,
     pub dir: PathBuf,
@@ -222,6 +224,8 @@ impl Controller {
             forge: Arc::new(ForgeStore::open(&dir.join("forge.db")).map_err(|e| e.to_string())?),
             forge_reader: None,
             publish_forge: None,
+            feed_forge: None,
+            feed_sweep: std::sync::Mutex::new(()),
             publish_gate: std::sync::Mutex::new(()),
             otlp: std::env::var("ENTROPY_OTLP_ENDPOINT")
                 .ok()
@@ -591,7 +595,7 @@ impl Controller {
                     text: entry.text.clone(),
                     tool_calls: Vec::new(),
                 }),
-                "user" | "steer" | "queued" => {
+                "user" | "steer" | "queued" | "forge_event" => {
                     let records = transcript
                         .get(index + 1)
                         .filter(|next| next.role == "attachments")
@@ -951,7 +955,7 @@ impl Controller {
                 if entry.reverted {
                     return None;
                 }
-                if matches!(entry.role.as_str(), "steer" | "queued") {
+                if matches!(entry.role.as_str(), "steer" | "queued" | "forge_event") {
                     return Some(entry.index);
                 }
                 if entry.role != "user" {
@@ -2080,7 +2084,17 @@ impl Controller {
     /// Refresh link state from GitLab and post a completion comment when a
     /// linked card reaches done. Comments post once per card per verdict.
     pub fn forge_sync(&self, project_id: &str) -> Result<Vec<serde_json::Value>, String> {
-        let links = self.forge_links_for_project(project_id)?;
+        let links: Vec<_> = self
+            .forge_links_for_project(project_id)?
+            .into_iter()
+            .filter(|link| {
+                !link.id.starts_with("flnk-published-")
+                    && !link.web_url.starts_with("https://github.com/")
+            })
+            .collect();
+        if links.is_empty() {
+            return Ok(vec![]);
+        }
         let client = self.forge.client(project_id)?;
         let mut out = Vec::new();
         for link in links {

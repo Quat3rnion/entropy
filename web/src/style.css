@@ -1789,3 +1789,8 @@ button.badge.pj-chip:hover { border-color: var(--line-strong); }
 /* M7.91 Recipe schedules and run evidence */
 [data-recipes] .plain.stack, [data-recipe-run] .plain.stack { grid-template-columns: minmax(0, 1fr); }
 [data-recipes] .panel, [data-recipe-run] { min-width: 0; }
+
+/* M7.92: preserve quoted forge text and wrap at narrow inspector widths. */
+[data-forge-activity], .kanban { position: relative; }
+[data-forge-activity] .item-card { min-width: 0; }
+.forge-activity-text { white-space: pre-wrap; overflow-wrap: anywhere; }

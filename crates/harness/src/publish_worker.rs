@@ -223,6 +223,35 @@ fn branch_name(card: &Card) -> String {
 }
 
 impl Publication {
+    pub(crate) fn forge_link(
+        &self,
+        card: &Card,
+        at: DateTime<Utc>,
+    ) -> Option<crate::forge_store::ForgeLink> {
+        use crate::forge_store::{ForgeLink, ForgeLinkKind};
+        let dest = self.dest.as_ref()?;
+        let number = self.number?;
+        let pull = dest.pull(number);
+        Some(ForgeLink {
+            id: format!("flnk-published-{}", self.attempt),
+            card_id: card.id.clone(),
+            project_id: card.project_id.clone(),
+            kind: ForgeLinkKind::MergeRequest,
+            iid: number,
+            web_url: pull.url,
+            gitlab_project: format!("{}/{}", pull.host, pull.path),
+            title: card.title.clone(),
+            state: match self.state {
+                State::Merged => "merged",
+                State::Closed => "closed",
+                _ => "opened",
+            }
+            .into(),
+            created_at: at,
+            updated_at: at,
+        })
+    }
+
     pub(crate) fn requested(
         card: &Card,
         attempt: &str,
@@ -371,7 +400,11 @@ impl Controller {
         }
         self.board
             .save_publication(id, &row)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if let Some(link) = row.forge_link(&card, Utc::now()) {
+            self.forge.remember_published_link(&link)?;
+        }
+        Ok(())
     }
 
     fn publish_context(

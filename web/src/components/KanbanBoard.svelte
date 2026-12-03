@@ -6,6 +6,7 @@
   import InfoNote from './InfoNote.svelte';
   import StatusMark from './StatusMark.svelte';
   import ForgeBadges from './ForgeBadges.svelte';
+  import ForgeUnreadBadge from './ForgeUnreadBadge.svelte';
   import ForgeWaitBadge from './ForgeWaitBadge.svelte';
   import PublishBadge from './PublishBadge.svelte';
   import {mergingPublication} from '../lib/publication.js';
@@ -60,11 +61,11 @@
         <ul class="k-cards plain">
           {#each col.cards as card (card.id)}
             <li><button class="k-card" class:grabbed={grab?.id === card.id} class:dragging={drag?.id === card.id} class:secondary={card.status === 'archived'} draggable="true" data-card={card.id} data-status={card.status}
-              aria-selected={ui.selected === card.id} aria-roledescription="draggable card" aria-keyshortcuts="Space" aria-label="{card.title}, status {card.status}{stallOf(card.id, ui.stalled) ? ', stalled' : ''}, priority {card.priority}{ui.moving[card.id] ? ', moving' : ''}"
+              aria-selected={ui.selected === card.id} aria-roledescription="draggable card" aria-keyshortcuts="Space" aria-label="{card.title}, status {card.status}{stallOf(card.id, ui.stalled) ? ', stalled' : ''}, priority {card.priority}{card.forge_unread ? `, ${card.forge_unread} unread forge events` : ''}{ui.moving[card.id] ? ', moving' : ''}"
               ondragstart={e => dragStart(e, card)} ondragend={dragEnd} onclick={() => selectCard(card.id)} onkeydown={e => cardKey(e, card, ci)}>
               <span class="k-title">{card.title}</span>
               <span class="k-meta"><span class="prio" class:hi={card.priority > 0} class:lo={card.priority < 0}>P{card.priority > 0 ? '+' : ''}{card.priority}</span><code class="xs">{shortId(card.id)}</code>
-                <ForgeBadges id={card.id} /><StalledMark id={card.id} plain /><ContextMeter compact snap={cardContextOf(card.id)} name="Card context" /><SpendMark row={cardSpendingOf(card.id)} badge />
+                <ForgeBadges id={card.id} /><ForgeUnreadBadge count={card.forge_unread} /><StalledMark id={card.id} plain /><ContextMeter compact snap={cardContextOf(card.id)} name="Card context" /><SpendMark row={cardSpendingOf(card.id)} badge />
                 {#if openDeps(card)}<span class="badge warn xs">{openDeps(card)} open dep{openDeps(card) === 1 ? '' : 's'}</span>{/if}
                 {#if owner(card) && owner(card) !== 'unclaimed'}<span class="faint xs">{owner(card)}</span>{/if}
                 {#if ui.moving[card.id]}<span class="faint xs">moving...</span>{/if}</span>

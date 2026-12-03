@@ -1,0 +1,106 @@
+<script>
+  import {onMount} from 'svelte';
+  import Combo from './Combo.svelte';
+  import InfoNote from './InfoNote.svelte';
+  import RoleNeed from './RoleNeed.svelte';
+  import {api, enc, post} from '../lib/api.js';
+  import {pollIntervalValid} from '../lib/forgeFeed.js';
+  import {redactText} from '../lib/format.js';
+  import {need, submit, ui} from '../lib/store.svelte.js';
+
+  let {project} = $props();
+  let form = $state(null), options = $state(null), loadError = $state(''), peopleError = $state(''), actionError = $state('');
+  let host = $state(''), username = $state(''), pick = $state('');
+  let serial = 0;
+  const base = $derived(`/projects/${enc(project)}/forge`);
+  const restricted = $derived(need('PUT', `${base}/activity`));
+  const id = person => `${person.host}:${person.username.toLowerCase()}`;
+  const people = $derived((options?.people ?? []).filter(p => !form?.people.some(q => id(p) === id(q))));
+  const hostOptions = $derived((options?.hosts ?? []).map(value => ({value, label: value})));
+  const invalid = $derived(form && !pollIntervalValid(form.interval_seconds));
+
+  onMount(() => { load(); return () => { serial++; }; });
+  async function load() {
+    const token = ++serial;
+    loadError = '';
+    try { const current = await api(`${base}/activity`); if (token === serial) form = current; }
+    catch (e) { if (token === serial) loadError = e.message; }
+  }
+  async function loadPeople() {
+    const token = serial;
+    peopleError = '';
+    try {
+      const current = await api(`${base}/people`, {timeout: 60000});
+      if (token === serial) {
+        options = current;
+        host = current.hosts.length === 1 ? current.hosts[0] : '';
+      }
+    } catch (e) { if (token === serial) peopleError = e.message; }
+  }
+  $effect(() => { if (form?.allowlist_enabled && !restricted && !options && !peopleError) loadPeople(); });
+
+  function add() {
+    const person = people.find(p => id(p) === pick);
+    if (person) form.people = [...form.people, person];
+    pick = '';
+  }
+  async function validate() {
+    actionError = '';
+    const input = username.trim();
+    const token = serial;
+    const ok = await submit(async () => {
+      const person = await post(`${base}/people/validate`, {host, username: input}, 60000);
+      if (token === serial) {
+        if (!form.people.some(p => id(p) === id(person))) form.people = [...form.people, person];
+        username = '';
+      }
+    }, 'Username verified. Save to add it to the allowlist.', input);
+    if (!ok && token === serial) actionError = ui.failure;
+  }
+  async function save() {
+    actionError = '';
+    const token = serial;
+    const ok = await submit(async () => {
+      const saved = await api(`${base}/activity`, {method: 'PUT', body: JSON.stringify(form), timeout: 60000});
+      if (token === serial) form = saved;
+    }, 'Forge activity settings saved.', 'Forge activity');
+    if (!ok && token === serial) actionError = ui.failure;
+  }
+</script>
+
+<section class="panel" aria-labelledby="forge-feed-settings" data-forge-feed-settings>
+  <header><h2 id="forge-feed-settings">Forge activity</h2></header>
+  <div class="body stack">
+    {#if loadError}<p class="note {loadError.includes('(404)') ? 'warn' : 'bad'}" role={loadError.includes('(404)') ? 'status' : 'alert'}>{loadError}</p><button class="btn small" onclick={load}>Retry</button>
+    {:else if !form}<p class="hint">Loading forge settings...</p>
+    {:else}
+      <RoleNeed need={restricted} what="Change forge activity settings" />
+      <label class="check"><input type="checkbox" bind:checked={form.enabled} disabled={!!restricted || ui.busy} /> Poll linked forge items</label>
+      <label class="field"><span>Polling interval (seconds)</span><input type="number" min="15" max="3600" step="1" bind:value={form.interval_seconds} disabled={!!restricted || ui.busy} /></label>
+      {#if invalid}<p class="hint bad-t" data-problem>Enter a whole number from 15 to 3600.</p>{/if}
+      <div class="cluster"><label class="check"><input type="checkbox" bind:checked={form.allowlist_enabled} disabled={!!restricted || ui.busy} /> Only listed people can guide runs</label><InfoNote topic="the forge allowlist">Events from other accounts still appear in Activity and notify the operator. They do not queue messages for running agents or return a card to Ready.</InfoNote></div>
+      {#if form.allowlist_enabled}
+        {#if form.people.length}
+          <ul class="plain stack tight" aria-label="People on the allowlist">
+            {#each form.people as person (id(person))}
+              <li class="between"><span>{redactText(person.username)} <span class="sub">· {person.host}</span></span>
+                <button class="btn small" disabled={!!restricted || ui.busy} onclick={() => form.people = form.people.filter(p => id(p) !== id(person))} aria-label="Remove {redactText(person.username)}">Remove</button></li>
+            {/each}
+          </ul>
+        {:else}<p class="hint">No one is on the allowlist.</p>{/if}
+        {#if !restricted}
+          {#if peopleError}<p class="note bad" role="alert">{peopleError}</p><button class="btn small" onclick={loadPeople}>Retry people</button>{/if}
+          {#each options?.errors ?? [] as error}<p class="note warn" role="status">{error}</p>{/each}
+          <Combo label="Forge collaborator or recent commenter" bind:value={pick} options={people.map(p => ({value: id(p), label: p.username, sub: p.host}))}
+            loading={!options && !peopleError} empty="No more people. Verify an exact username below." placeholder="Search people" />
+          <div><button class="btn small" disabled={!pick || ui.busy} onclick={add}>Add selected person</button></div>
+          <Combo label="Forge host" bind:value={host} options={hostOptions} empty="Enroll a project remote or link a forge item first." loading={!options && !peopleError} />
+          <label class="field"><span>Exact forge username</span><input bind:value={username} maxlength="100" autocomplete="off" disabled={!host || ui.busy} /></label>
+          <div><button class="btn small" disabled={!host || !username.trim() || ui.busy} onclick={validate}>Verify and add username</button></div>
+        {/if}
+      {/if}
+      <div><button class="btn primary" disabled={!!restricted || invalid || ui.busy} onclick={save}>Save forge activity</button></div>
+      {#if actionError}<p class="note bad" role="alert" data-row-error>{actionError}</p>{/if}
+    {/if}
+  </div>
+</section>

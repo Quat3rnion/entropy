@@ -11,6 +11,7 @@
   import WorkflowTab from './WorkflowTab.svelte';
   import LinksTab from './LinksTab.svelte';
   import ForgeCardLinks from './ForgeCardLinks.svelte';
+  import CardForgeActivity from './CardForgeActivity.svelte';
   import ForgeWaitBadge from './ForgeWaitBadge.svelte';
   import CardPublication from './CardPublication.svelte';
   import {publicationLabel} from '../lib/publication.js';
@@ -197,6 +198,7 @@
           {/if}
           <ContractPanel events={d.events} checks={d.checks} />
         {:else if ui.tab === 'activity'}
+          {#key card.id}<CardForgeActivity {card} />{/key}
           {#if !d.events}<p class="hint err">Events unavailable.</p>{:else}<EventGroups events={d.events} />{/if}
         {:else if ui.tab === 'workflow'}
           {#key card.id}<WorkflowTab {card} events={d.events} checks={d.checks} />{/key}

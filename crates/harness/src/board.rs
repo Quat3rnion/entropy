@@ -282,6 +282,8 @@ impl Board {
         review::initialize(&conn)?;
         best_of::initialize(&conn)?;
         publication::initialize(&conn)?;
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS forge_rework_events (id TEXT PRIMARY KEY);")
+            .map_err(board_io)?;
         delegation::initialize(&conn)?;
         spending::initialize(&conn)?;
         recipe_runs::initialize(&conn)?;

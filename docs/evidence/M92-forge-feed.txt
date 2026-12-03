@@ -1,0 +1,69 @@
+M92: Forge activity for linked cards
+Worktree: lane/forgefeed, base afed864
+
+Behavior
+
+- The controller polls linked issues and changes. It also links changes
+  created by the publisher. The default interval is 60 seconds. Activity
+  slows down polling for quiet links and observes Retry-After per forge host.
+- The controller stores the event before delivery. Card, forge, repository,
+  item and remote event identify one record. Queue, rework, and notification
+  writes use that identity to avoid a second delivery after restart.
+- An active card receives an M81 Queue message marked Forge event. A request
+  for changes or a failing PR check returns an eligible idle, Review or Done
+  card to Ready with evidence in the next goal. Existing dependency and
+  publication ownership checks still apply. Forge data is quoted line by
+  line and grants no permissions. CallPolicy did not change.
+- The people allowlist is off by default. If enabled, it gates queue and
+  rework. Other people's events remain visible and notify the operator.
+  Forge identity and bot filters are independent of the allowlist. The
+  controller validates new users and enforces the operator role on writes.
+- The inspector groups Activity by item and can mark events read. The list
+  and kanban show unread counts. Control Center has per-project settings.
+  GitHub links use a loaded, searchable list of issues and pull requests.
+
+RED
+
+- `cargo test -p harness --test m92_forge_feed` failed because the card
+  Activity endpoint returned HTTP 404.
+- `node --test web/test/forgeFeed.test.js` failed because the feed module
+  did not exist.
+
+Focused GREEN
+
+- `cargo test -p harness --test m92_forge_feed --test m78_forge_wait
+  --test m79_review_loop --test m80_publish --test m81_steer_queue`:
+  M92 8 passed; M78 9 passed, 1 ignored; M79 3 passed; M80 5 passed,
+  1 ignored; M81 6 passed.
+- `cargo build -p entropy-server`: passed.
+- `cargo test --workspace --no-fail-fast`: 584 passed, 0 failed, 3
+  ignored. The known M2.5 SIGABRT and stop-to-join issues did not recur.
+- Rust commands used `build-gate.sh quiet` and
+  `systemd-run --user --collect --wait --pipe -p LimitNOFILE=65536`, with
+  TMPDIR=/arboretum, CARGO_TARGET_DIR=/arboretum/entropy-wt-forgefeed-target,
+  CARGO_BUILD_JOBS=2, CARGO_PROFILE_TEST_DEBUG=0 and CARGO_PROFILE_DEV_DEBUG=0.
+- `cargo fmt --all -- --check` and `git diff --check`: passed.
+- `npm -C web test`: 487 passed. `npm run build`: passed with existing
+  Svelte accessibility and chunk-size warnings.
+- `GREP='m792 ' SUITES=m792 bash web/test/browser/scratch.sh`: 5 passed,
+  no skips. The controller seed was real; the forge page calls were mocked.
+  Desktop and mobile exercise the badge, Activity, untrusted text, read
+  state and notification. Other cases cover the operator's settings,
+  viewer restrictions, and the loaded GitHub PR picker.
+- Restored `web/dist` and the generated M1.5, M2.5 and M7.4 evidence.
+  Removed the assigned Rust target directory. All changes are unstaged.
+
+Live GitHub (2026-12-03 UTC)
+
+- A scratch controller linked the existing PR #5 on
+  https://github.com/Quat3rnion/entropy-publish-test/pull/5 through the new
+  link API. The GitHub picker read five PRs with the correct states.
+- `gh api --method POST repos/Quat3rnion/entropy-publish-test/issues/5/comments`
+  created comment 7366204730. A successful feed poll after the comment
+  left Activity empty because the commenter was the controller's own
+  `Quat3rnion` identity. Deleted the comment with `gh api --method DELETE`;
+  a follow-up GET returned HTTP 404. No branch or PR was created or changed.
+- No second GitHub identity was available for a positive live delivery.
+  Positive delivery was tested with the mock forge. Live GitLab was not
+  run. Its REST adapter uses the controller's configured HTTPS API host.
+  Push activity depends on the forge supplying an actor and event ID.

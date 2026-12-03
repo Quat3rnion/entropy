@@ -500,15 +500,30 @@ fn next_poll(now: DateTime<Utc>, delay: Duration) -> DateTime<Utc> {
 pub(crate) fn goal_context(board: &Board, card: &str, attempt: &str) -> Option<String> {
     let events = board.events(card).ok()?;
     let mut details = None;
+    let mut reviews = Vec::new();
     for event in events {
         match event.kind.as_str() {
             "attempt.reserved" if event.detail == attempt => break,
-            "attempt.reserved" => details = None,
+            "attempt.reserved" => {
+                details = None;
+                reviews.clear();
+            }
             "forge.wait_resolved" => details = Some(event.detail),
+            "forge.feed_rework" => reviews.push(event.detail),
             _ => {}
         }
     }
-    details
+    if reviews.is_empty() {
+        details
+    } else {
+        // Keep the latest external feedback bounded without cutting a quote
+        // into a line that could be mistaken for a controller instruction.
+        if let Some(detail) = details {
+            reviews.insert(0, detail);
+        }
+        let start = reviews.len().saturating_sub(8);
+        Some(reviews[start..].join("\n\n"))
+    }
 }
 
 impl Controller {

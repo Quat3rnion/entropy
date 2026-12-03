@@ -291,7 +291,7 @@ impl GitLab {
     }
 
     // Forge reads bind the token to the enrolled host and never redirect it.
-    fn forge_read(
+    pub(crate) fn forge_read(
         &self,
         path: &str,
     ) -> Result<reqwest::blocking::Response, crate::forge::ForgeError> {
@@ -319,6 +319,9 @@ impl GitLab {
                     .and_then(crate::forge_cli::retry_delay)
                     .unwrap_or(std::time::Duration::from_secs(60)),
             ));
+        }
+        if response.status().is_redirection() {
+            return Err(ForgeError::Read("Forge request redirected".into()));
         }
         response
             .error_for_status()
@@ -628,7 +631,7 @@ fn state_encode(state: &str) -> String {
     }
 }
 
-fn url_encode(value: &str) -> String {
+pub(crate) fn url_encode(value: &str) -> String {
     let mut out = String::new();
     for byte in value.trim().bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {

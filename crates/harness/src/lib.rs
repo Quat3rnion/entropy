@@ -38,6 +38,7 @@ pub mod extension_catalog;
 pub mod fixture;
 pub mod forge;
 pub mod forge_cli;
+pub mod forge_feed;
 pub mod forge_store;
 pub mod forge_transport;
 pub mod forge_wait;

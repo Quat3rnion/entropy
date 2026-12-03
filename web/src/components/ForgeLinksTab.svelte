@@ -8,7 +8,7 @@
   import {ref, kindShort, kindLabel, syncView, syncKey, syncText, safeUrl, API_ONLY_NOTE} from '../lib/forge.js';
   let {project} = $props();
   let sync = $state(null), syncErr = $state(''), syncing = $state(false), rowErr = $state({});
-  const links = $derived(ui.forgeLinks);
+  const links = $derived(ui.forgeLinks?.filter(l => !l.web_url?.startsWith('https://github.com/') && !l.id.startsWith('flnk-published-')));
   const cards = $derived(cardChoices());
   const card = id => cards.find(c => c.id === id);
   const result = $derived(new Map((sync?.rows ?? []).map(r => [r.key, r])));
