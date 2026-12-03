@@ -1,0 +1,52 @@
+M87 - Several attempts on one card
+
+Scope
+- An operator can queue two to four attempts, with optional agent and model
+  or route choices. Each attempt uses a detached worktree at the Git revision
+  recorded when the batch starts. A card's approved plan applies to each attempt.
+- The project capacity counts each running attempt. The provider queue and
+  provider caps apply independently. Each model request uses the card's M84
+  spend record. The start dialog shows the remaining card budget when it has
+  a limit; the controller does not estimate future cost.
+- The controller records the batch and stable attempt IDs before execution.
+  An interrupted attempt shows Unknown after restart. The controller does not
+  run it again; it can still dispatch siblings that never started.
+- The inspector compares outcomes, diffs, checks, duration, and price status.
+  Confirming one verified candidate opens normal review. Other attempts stay
+  available for inspection but cannot enter publication.
+- A spending pause can retain an unsealed checkout until the operator
+  acknowledges edit loss and releases the pause. It does not resume the
+  same turn. Carrying the checkout across resume is tracked by t_72c9ce6c.
+
+Verification
+- RED: cargo test -p harness --test m87_best_of_n reached the API and failed
+  because POST /best-of did not exist (HTTP 400 instead of 202).
+- RED: node --test test/best-of.test.js failed because the comparison helper
+  module did not exist.
+- GREEN: cargo test -p harness --test m87_best_of_n: 4 passed. The ignored
+  subprocess helper is executed by the crash test. The suite checks the
+  captured base across a HEAD advance, capacity 1 and 2, provider cap 1,
+  model/route and agent choices, the approved plan, the spending pause,
+  retained edit cleanup, crash recovery, and a two-step operator-only pick
+  whose chosen revision alone enters the publication queue.
+- cargo test -p harness --test m79_review_loop --test m80_publish
+  --test m84_spend_limits: 3, 5, and 9 passed, respectively. The live-forge
+  publication test stayed ignored.
+- cargo test --workspace --no-fail-fast: 550 passed, 3 ignored, 1 failed.
+  The only failure was M51's served chat first-delta check (1.999919417 s,
+  threshold 1.4 s). Its isolated quiet-gate rerun failed at 1.999449602 s.
+  The same isolated test on unmodified main 7d539cf failed at 4.178423728 s
+  under the same environment and gate. No M51 source or threshold changed.
+  Follow-up: t_d20f167f. Output: /arboretum/m87-workspace.log,
+  /arboretum/m87-m51-isolated.log, /arboretum/m87-m51-baseline.log.
+- Heavy Rust commands used build-gate.sh quiet, TMPDIR=/arboretum,
+  CARGO_TARGET_DIR=/arboretum/entropy-wt-bestofn-target, CARGO_BUILD_JOBS=2,
+  CARGO_PROFILE_TEST_DEBUG=0, and CARGO_PROFILE_DEV_DEBUG=0.
+- cargo build -p entropy-server passed.
+- cargo fmt --all -- --check and git diff --check passed.
+- npm test: 477 passed.
+- npm run build: passed; Vite printed existing warnings and the chunk-size notice.
+- SUITES=m787 GREP='m787 ' bash test/browser/scratch.sh: 4 passed in the
+  mocked run against the rebuilt scratch controller. Desktop and mobile comparison,
+  operator confirmation, read-only viewer, and spending edit-loss warning.
+  Screenshots: /arboretum/m87-shots/m787-compare-{desktop,mobile}.png.

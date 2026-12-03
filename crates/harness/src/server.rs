@@ -535,6 +535,13 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            (method, ["api", "cards", card, "best-of", rest @ ..]) => self.handle_best_of(
+                method,
+                card,
+                rest,
+                query_param(path, "batch").as_deref(),
+                body,
+            ),
             ("POST", ["api", "cards", card_id, "auto-run"]) => {
                 // Bounded automatic run: the controller reserves, runs the
                 // agent loop, verifies and lands the card; the circuit
@@ -3279,6 +3286,7 @@ impl Api {
             revision: u64,
             draft: Option<Draft>,
             comment: Option<String>,
+            run: Option<bool>,
         }
         let input: Input = match serde_json::from_str(body) {
             Ok(input) => input,
@@ -3319,7 +3327,7 @@ impl Api {
                 eprintln!("Could not record plan decision in card {card}'s transcript: {err}");
             }
         }
-        if action == "edit" {
+        if action == "edit" || (action == "approve" && input.run == Some(false)) {
             return ok(json!(plan));
         }
         match self.controller.auto_run_card(card, 3) {
@@ -3327,6 +3335,55 @@ impl Api {
             // The decision is already durable. If the controller cannot run
             // it now, the operator can retry from Ready without reapproving.
             Err(err) => ok(json!({"status":plan.state, "error":err})),
+        }
+    }
+
+    fn handle_best_of(
+        &self,
+        method: &str,
+        card: &str,
+        rest: &[&str],
+        batch: Option<&str>,
+        body: &str,
+    ) -> (u16, String) {
+        use crate::board::BoardError;
+        let controller = &self.controller;
+        let result = match (method, rest) {
+            ("GET", []) => crate::best_of::view(controller, card, batch).map(|v| (200, v)),
+            ("POST", []) => {
+                let input = match serde_json::from_str(body) {
+                    Ok(input) => input,
+                    Err(e) => return bad(&e.to_string()),
+                };
+                crate::best_of::start(controller, card, input).map(|v| (202, v))
+            }
+            ("POST", ["pick"]) => {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Pick {
+                    attempt_id: String,
+                    confirmation: Option<String>,
+                }
+                let pick: Pick = match serde_json::from_str(body) {
+                    Ok(input) => input,
+                    Err(e) => return bad(&e.to_string()),
+                };
+                controller
+                    .board
+                    .pick_best_of(card, &pick.attempt_id, pick.confirmation.as_deref())
+                    .and_then(|token| match token {
+                        Some(token) => Ok(json!({"confirmation":token})),
+                        None => crate::best_of::view(controller, card, None),
+                    })
+                    .map(|v| (200, v))
+            }
+            _ => return not_found("not found"),
+        };
+        match result {
+            Ok((code, v)) => (code, v.to_string()),
+            Err(BoardError::NotFound(e)) => not_found(&e),
+            Err(BoardError::ReviewConflict(e)) => (409, json!({"error":e}).to_string()),
+            Err(e) => bad(&e.to_string()),
         }
     }
 
@@ -3740,6 +3797,13 @@ impl Api {
             self.controller.browser.set_controller_address(address);
         }
         let sweeper = Arc::clone(self);
+        let queue = Arc::clone(&self.controller);
+        std::thread::spawn(move || loop {
+            if let Err(err) = queue.spawn_queued_workers() {
+                eprintln!("queue drain failed: {err}");
+            }
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        });
         let publisher = Arc::clone(&self.controller);
         std::thread::spawn(move || loop {
             if let Err(err) = publisher.sweep_publications(chrono::Utc::now()) {
@@ -3751,10 +3815,6 @@ impl Api {
             let controller = &sweeper.controller;
             if let Err(err) = controller.run_due_schedules() {
                 eprintln!("schedule sweep failed: {err}");
-            }
-            // Drain queued provider work as capacity frees up.
-            if let Err(err) = controller.drain_provider_queues() {
-                eprintln!("queue drain failed: {err}");
             }
             // Automatic card runs opted in by execution overrides.
             if let Err(err) = controller.sweep_forge_waits(chrono::Utc::now()) {

@@ -7,7 +7,10 @@
   // The list is moved to <body> and placed with position:fixed. The sticky header uses
   // backdrop-filter, which makes it a stacking context and the containing block of fixed
   // descendants, so a list left inside it was painted under the job strip and mispositioned.
-  function portal(node) { document.body.appendChild(node); return {destroy() { node.remove(); }}; }
+  function portal(node) {
+    (node.closest('dialog[data-variant="best-of"]') ?? document.body).appendChild(node);
+    return {destroy() { node.remove(); }};
+  }
   let {
     options = [], value = $bindable(''), values = $bindable([]), multiple = false,
     label, hideLabel = false, placeholder = 'Type to search', empty = 'Nothing to choose from.', error = '', loading = false,

@@ -42,16 +42,20 @@ pub struct WorktreeGuard {
 impl WorktreeGuard {
     pub(crate) fn detached(main_repo: &Path) -> Result<Self, String> {
         let root = scratch_root().join(format!("delegated-{}", Uuid::new_v4()));
+        Self::detached_at(main_repo, root, "HEAD")
+    }
+
+    pub(crate) fn detached_at(main_repo: &Path, root: PathBuf, base: &str) -> Result<Self, String> {
         let out = checkout_git(main_repo)
             .map_err(|e| e.to_string())?
             .args(["worktree", "add", "--detach", "--"])
             .arg(&root)
-            .arg("HEAD")
+            .arg(base)
             .output()
             .map_err(|e| e.to_string())?;
         if !out.status.success() {
             return Err(format!(
-                "Could not open a child worktree: {}",
+                "Could not open a detached worktree: {}",
                 String::from_utf8_lossy(&out.stderr)
             ));
         }
@@ -60,6 +64,20 @@ impl WorktreeGuard {
             main_repo: main_repo.into(),
             registered: true,
         })
+    }
+
+    pub(crate) fn remove_detached(main_repo: &Path, root: &Path) {
+        if root.exists() {
+            drop(Self {
+                root: root.into(),
+                main_repo: main_repo.into(),
+                registered: true,
+            });
+        }
+    }
+
+    pub(crate) fn retain(mut self) {
+        self.root.clear();
     }
 
     /// Create a worktree at `base_branch` (default HEAD). The worktree gets
@@ -119,6 +137,9 @@ impl WorktreeGuard {
 
 impl Drop for WorktreeGuard {
     fn drop(&mut self) {
+        if self.root.as_os_str().is_empty() {
+            return;
+        }
         if self.registered {
             let _ = controller_git()
                 .args(["worktree", "remove", "--force", self.root.to_str().unwrap()])

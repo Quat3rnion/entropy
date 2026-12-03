@@ -96,7 +96,7 @@ pub struct Controller {
     pub interactions: crate::interactions::InteractionStore,
     pub discord: crate::discord::Bridge,
     pub browser: crate::browser::Browser,
-    interaction_wait: Option<std::time::Duration>,
+    pub(crate) interaction_wait: Option<std::time::Duration>,
     pub explorer: FileExplorer,
     pub sections: Arc<SectionStore>,
     pub providers: Arc<ProviderStore>,
@@ -113,6 +113,7 @@ pub struct Controller {
     pub plugins: Arc<PluginStore>,
     pub gate: Arc<crate::concurrency::ConcurrencyGate>,
     pub queue: Arc<crate::provider_queue::ProviderQueue>,
+    queue_drain: std::sync::Mutex<()>,
     pub lsp: Arc<LspSettings>,
     pub registry: Arc<RegistryIndex>,
     pub forge: Arc<ForgeStore>,
@@ -209,6 +210,7 @@ impl Controller {
                 crate::provider_queue::ProviderQueue::open(&dir.join("queue.db"))
                     .map_err(|e| e.to_string())?,
             ),
+            queue_drain: Default::default(),
             plugins: Arc::new(plugin_store),
             lsp: Arc::new(LspSettings::open(&dir.join("lsp.db")).map_err(|e| e.to_string())?),
             registry: Arc::new(RegistryIndex::open(
@@ -242,6 +244,7 @@ impl Controller {
         controller.board.bind_child_sessions(&controller.sessions);
         controller.reconcile_orphan_sessions();
         crate::goals::recover(&controller.schedules)?;
+        crate::best_of::recover(&controller)?;
         controller.pricing.refresh_if_stale();
         Ok(controller)
     }
@@ -1113,32 +1116,30 @@ impl Controller {
                 continue;
             }
             let attempts = self.board.attempts(&card.id).map_err(|e| e.to_string())?;
-            let Some(open) = attempts.iter().find(|a| a.finished_at.is_none()) else {
-                continue;
-            };
-            let run = self
-                .lifecycle
-                .run_for_card(&card.id)
-                .map_err(|e| e.to_string())?
-                .filter(|run| run.attempt_id == open.id);
-            let (last_seen, reason) = match &run {
-                Some(run) => (
-                    run.last_heartbeat,
-                    format!("worker {} stopped sending heartbeats", run.worker),
-                ),
-                None => (
-                    open.reserved_at,
-                    "no worker picked up the reserved attempt".to_string(),
-                ),
-            };
-            if last_seen <= cutoff {
-                out.push(json!({
-                    "card_id": card.id,
-                    "title": card.title,
-                    "attempt_id": open.id,
-                    "last_seen": last_seen.to_rfc3339(),
-                    "reason": reason,
-                }));
+            for open in attempts.iter().filter(|a| a.finished_at.is_none()) {
+                let run = self
+                    .lifecycle
+                    .run_for_attempt(&open.id)
+                    .map_err(|e| e.to_string())?;
+                let (last_seen, reason) = match &run {
+                    Some(run) => (
+                        run.last_heartbeat,
+                        format!("worker {} stopped sending heartbeats", run.worker),
+                    ),
+                    None => (
+                        open.reserved_at,
+                        "no worker picked up the reserved attempt".to_string(),
+                    ),
+                };
+                if last_seen <= cutoff {
+                    out.push(json!({
+                        "card_id": card.id,
+                        "title": card.title,
+                        "attempt_id": open.id,
+                        "last_seen": last_seen.to_rfc3339(),
+                        "reason": reason,
+                    }));
+                }
             }
         }
         Ok(out)
@@ -1147,6 +1148,13 @@ impl Controller {
     /// Operator release of a running card: finish its open attempt and return
     /// it to Ready so it frees its capacity slot. Refused unless running.
     pub fn release_card(&self, card_id: &str) -> Result<crate::board::Card, String> {
+        if self
+            .board
+            .best_of_active(card_id)
+            .map_err(|e| e.to_string())?
+        {
+            return Err("Best-of attempts cannot be released to the single-run queue.".into());
+        }
         let card = self.board.card(card_id).map_err(|e| e.to_string())?;
         if card.status != CardStatus::Running {
             return Err(format!(
@@ -1180,6 +1188,13 @@ impl Controller {
         for project in self.board.projects().map_err(|e| e.to_string())? {
             let cards = self.board.cards(&project.id).map_err(|e| e.to_string())?;
             for card in cards.iter().filter(|card| card.status == CardStatus::Ready) {
+                if self
+                    .board
+                    .best_of_active(&card.id)
+                    .map_err(|e| e.to_string())?
+                {
+                    continue;
+                }
                 let wants = self
                     .overrides
                     .get(&card.id)
@@ -1226,6 +1241,26 @@ impl Controller {
     /// through run_schedule (which re-checks the gate); a card item readies and
     /// dispatches. Items whose provider is still busy stay queued.
     pub fn drain_provider_queues(&self) -> Result<Value, String> {
+        std::thread::scope(|workers| {
+            self.drain_provider_queues_in(|prepared| {
+                workers.spawn(move || crate::best_of::run(self, prepared));
+            })
+        })
+    }
+
+    pub(crate) fn spawn_queued_workers(self: &Arc<Self>) -> Result<Value, String> {
+        self.drain_provider_queues_in(|prepared| {
+            let c = Arc::clone(self);
+            std::thread::spawn(move || crate::best_of::run(&c, prepared));
+        })
+    }
+
+    fn drain_provider_queues_in(
+        &self,
+        mut launch: impl FnMut(crate::best_of::Prepared),
+    ) -> Result<Value, String> {
+        let _drain = self.queue_drain.lock().map_err(|e| e.to_string())?;
+        crate::best_of::enqueue(self)?;
         let mut report = json!({ "ran": 0, "failed": 0, "deferred": 0 });
         for (provider_id, depth) in self.queue.depths()? {
             // Visit at most the items queued when the drain began: an item
@@ -1243,6 +1278,27 @@ impl Controller {
                     Some(item) => item,
                     None => break,
                 };
+                if item.kind == "best_of" {
+                    use crate::best_of::Wake;
+                    match crate::best_of::prepare(self, &item) {
+                        Ok(Wake::Run(prepared)) => {
+                            launch(prepared);
+                            report["ran"] = json!(report["ran"].as_u64().unwrap_or(0) + 1);
+                        }
+                        Ok(Wake::Deferred) => {
+                            self.queue.restore(&item)?;
+                            report["deferred"] =
+                                json!(report["deferred"].as_u64().unwrap_or(0) + 1);
+                            break;
+                        }
+                        Ok(Wake::Stale) => {}
+                        Err(e) => {
+                            self.queue.restore(&item)?;
+                            return Err(e);
+                        }
+                    }
+                    continue;
+                }
                 let outcome = match item.kind.as_str() {
                     // A run that deferred again has re-queued itself; count it
                     // as deferred, not ran.

@@ -10,6 +10,7 @@ pub mod antigravity;
 pub mod assembler;
 pub mod attribution;
 pub mod auth;
+mod best_of;
 pub mod board;
 pub mod boards;
 pub mod browser;

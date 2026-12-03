@@ -25,12 +25,12 @@
     editRevision = plan.revision;
     editing = true;
   }
-  async function send(action) {
+  async function send(action, run = true) {
     if (role || busy) return;
     const id = card.id, edit = action === 'edit';
-    const payload = edit ? {revision: editRevision, draft} : {revision: plan.revision, comment};
+    const payload = edit ? {revision: editRevision, draft} : {revision: plan.revision, comment, ...(run ? {} : {run:false})};
     busy = true; error = '';
-    if (!edit) onrunning?.(id, true);
+    if (!edit && run) onrunning?.(id, true);
     try {
       const ok = await submit(async () => {
         const result = await api(edit ? path : `${path}/${action}`, {method: edit ? 'PATCH' : 'POST', body: JSON.stringify(payload), timeout: edit ? 12000 : 600000});
@@ -50,7 +50,7 @@
       }
     } finally {
       busy = false;
-      if (!edit) onrunning?.(id, false);
+      if (!edit && run) onrunning?.(id, false);
     }
   }
 </script>
@@ -104,6 +104,7 @@
     <div class="cluster">
       <button class="btn small" disabled={ui.busy || busy || !!role} onclick={edit}>Edit plan</button>
       <button class="btn small primary" disabled={ui.busy || busy || !!role || !!approveProblem} onclick={() => send('approve')}>Approve and run</button>
+      <button class="btn small" disabled={ui.busy || busy || !!role || !!approveProblem} onclick={() => send('approve', false)}>Approve plan only</button>
       <ConfirmButton small label="Reject plan" confirmLabel="Confirm rejection" disabled={ui.busy || busy || !!role || !!rejectProblem} onconfirm={() => send('reject')} />
       <RoleNeed need={role} what="changing the plan" />
     </div>

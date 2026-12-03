@@ -419,6 +419,8 @@ pub struct RunOptions<'a> {
     pub card_budget: Option<(&'a crate::budget::BudgetLedger, &'a str)>,
     #[doc(hidden)]
     pub deadline: Option<std::time::Instant>,
+    #[doc(hidden)]
+    pub defer_terminal_handoff: bool,
 }
 
 impl Default for RunOptions<'_> {
@@ -462,6 +464,7 @@ impl Default for RunOptions<'_> {
             permission_ceilings: &[],
             card_budget: None,
             deadline: None,
+            defer_terminal_handoff: false,
         }
     }
 }
@@ -808,7 +811,14 @@ impl AgentLoop {
                 #[cfg(target_os = "linux")]
                 workstation: work,
             });
-        let attempt_id = format!("attempt-{}", uuid::Uuid::new_v4());
+        let attempt_id = options
+            .checkpoint
+            .as_ref()
+            .and_then(|scope| scope.card)
+            .map_or_else(
+                || format!("attempt-{}", uuid::Uuid::new_v4()),
+                |(_, attempt)| attempt.into(),
+            );
         let session_id = options.session_id.map(str::to_string);
         let call_policy = options.permissions.map(|store| CallPolicy {
             store,
@@ -2237,11 +2247,9 @@ impl AgentLoop {
         } else {
             TraceOutcome::Failed
         };
-        if let Some((lifecycle, run_id)) = options
-            .lifecycle
-            .zip(options.run_id)
-            .filter(|_| !matches!(result, Err(AgentError::SpendingPaused(_))))
-        {
+        if let Some((lifecycle, run_id)) = options.lifecycle.zip(options.run_id).filter(|_| {
+            !options.defer_terminal_handoff && !matches!(result, Err(AgentError::SpendingPaused(_)))
+        }) {
             let kind = if result.is_err() {
                 TerminalKind::Blocked
             } else if options.interactions.is_none()
