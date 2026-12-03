@@ -92,6 +92,7 @@ impl AssignmentRecord {
             priority: parent.priority,
             dependencies: vec![],
             plan: None,
+            recipe: None,
             created_at: chrono::Utc::now(),
         }
     }
@@ -157,6 +158,9 @@ pub(crate) fn split(
     request: Request,
 ) -> Result<Vec<serde_json::Value>, String> {
     let parent = controller.board.card(parent_id).map_err(error)?;
+    if parent.recipe.is_some() {
+        return Err("Recipe cards use their pinned steps, not delegated cards.".into());
+    }
     if project.is_some_and(|id| id != parent.project_id)
         || request
             .parent_id

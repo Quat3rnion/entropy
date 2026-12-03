@@ -22,6 +22,7 @@
   import CardAutoRun from './CardAutoRun.svelte';
   import CardBestOf from './CardBestOf.svelte';
   import CardPlan from './CardPlan.svelte';
+  import CardRecipe from './CardRecipe.svelte';
   import CardLiveRun from './CardLiveRun.svelte';
   import CardTranscript from './CardTranscript.svelte';
   import CardDelegation from './CardDelegation.svelte';
@@ -109,7 +110,7 @@
         {#if card.publish && ui.tab !== 'publish'}<button class="btn small" onclick={() => (ui.tab = 'publish')}>{publicationLabel(card.publish)}</button>{/if}
         <CardInteractions {card} />
         {#if card.plan}{#key card.id}<CardPlan {card} onrunning={markLaunching} />{/key}{/if}
-        {#key card.id}<CardBestOf {card} onactive={value => bestOfActive = value} />{/key}
+        {#if !card.recipe}{#key card.id}<CardBestOf {card} onactive={value => bestOfActive = value} />{/key}{/if}
         {#if !bestOfActive && !card.waiting_on_model && !NO_AUTORUN.has(card.status)}<CardAutoRun {card} onrunning={markLaunching} />{/if}
       {:else}<h2 id="insp-title">{d ? 'Card unavailable' : 'Loading card...'}</h2>{/if}
       {#if d?.errors?.length}<p class="note bad" role="alert">{d.errors.join(' | ')}</p>{/if}
@@ -129,7 +130,8 @@
           </dl>
           <h3>Spending limit</h3>
           {#key card.id}<SpendingForm id={card.id} name={card.title} />{/key}
-          {#key card.id}<CardDelegation {card} />{/key}
+          {#if card.recipe}{#key card.id}<CardRecipe {card} />{/key}
+          {:else}{#key card.id}<CardDelegation {card} />{/key}{/if}
           <h3>Attempts {d.attempts ? `(${d.attempts.length})` : ''}</h3>
           {#if !d.attempts}<p class="hint err">Attempts unavailable.</p>
           {:else if !d.attempts.length}<p class="hint">No attempts yet.</p>
@@ -149,7 +151,7 @@
           {/if}
           {#if launching === card.id || card.status === 'running'}{#key card.id}<CardLiveRun {card} />{/key}{/if}
           <CardTranscript {card} />
-          <CardSchedule {card} />
+          {#if !card.recipe}<CardSchedule {card} />{/if}
           <h3>Action log (this tab)</h3>
           <Receipts target={card.title} limit={5} />
         {:else if ui.tab === 'workspace'}

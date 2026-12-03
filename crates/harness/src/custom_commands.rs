@@ -447,7 +447,7 @@ fn truncate_shell(mut output: String) -> String {
     output
 }
 
-fn read_beneath(
+pub(crate) fn read_beneath(
     root: &Path,
     path: &Path,
     limit: usize,

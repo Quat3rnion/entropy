@@ -672,6 +672,21 @@ impl Store {
 }
 
 impl Controller {
+    pub(crate) fn recipe_environment_id(&self, project: &str, name: &str) -> Result<String> {
+        self.environments
+            .db()
+            .query_row(
+                "SELECT id FROM definitions WHERE project=?1 AND name=?2",
+                params![project, name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(err)?
+            .ok_or_else(|| {
+                format!("Recipe environment {name:?} is not registered in this project.")
+            })
+    }
+
     pub(crate) fn environment_for_run(
         &self,
         card: &Card,
@@ -680,8 +695,41 @@ impl Controller {
         settings: &ProjectSettings,
         cancellation: Option<&Cancellation>,
     ) -> Result<Option<Runtime>> {
+        self.environment_for_worker(card, worker, root, settings, cancellation, None)
+    }
+
+    pub(crate) fn environment_for_recipe(
+        &self,
+        card: &Card,
+        worker: &WorkerRun,
+        root: &Path,
+        settings: &ProjectSettings,
+        named: Option<(&str, &str)>,
+    ) -> Result<Option<Runtime>> {
+        self.environment_for_worker(card, worker, root, settings, None, named)
+    }
+
+    fn environment_for_worker(
+        &self,
+        card: &Card,
+        worker: &WorkerRun,
+        root: &Path,
+        settings: &ProjectSettings,
+        cancellation: Option<&Cancellation>,
+        named: Option<(&str, &str)>,
+    ) -> Result<Option<Runtime>> {
         let store = &self.environments;
-        let attempt = &worker.attempt_id;
+        let scope;
+        let attempt = if let Some((path, _)) = named.filter(|(path, _)| !path.is_empty()) {
+            scope = format!(
+                "{}/{}",
+                worker.attempt_id,
+                crate::types::revision_of(path.as_bytes())
+            );
+            &scope
+        } else {
+            &worker.attempt_id
+        };
         if let Some(pinned) = store.pinned(attempt)? {
             let heartbeat = pinned
                 .as_ref()
@@ -695,9 +743,12 @@ impl Controller {
                 heartbeat,
             );
         }
-        let selected = store
-            .selection(&card.id)?
-            .or(store.selection(&card.project_id)?);
+        let selected = match named {
+            Some((_, name)) => Some(self.recipe_environment_id(&card.project_id, name)?),
+            None => store
+                .selection(&card.id)?
+                .or(store.selection(&card.project_id)?),
+        };
         let heartbeat = selected
             .as_ref()
             .map(|_| Heartbeat::start(self.lifecycle.clone(), worker))

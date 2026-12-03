@@ -2493,7 +2493,12 @@ fn call_schedule(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolErro
     let output = match action {
         "list" => {
             let mut schedules = store.list(project).map_err(ToolError::Workspace)?;
-            schedules.retain(|s| !matches!(s.target, ScheduleTarget::Goal { .. }));
+            schedules.retain(|s| {
+                !matches!(
+                    s.target,
+                    ScheduleTarget::Goal { .. } | ScheduleTarget::Recipe { .. }
+                )
+            });
             serde_json::to_string(&schedules).unwrap_or_default()
         }
         "create" => {
@@ -2510,9 +2515,9 @@ fn call_schedule(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolErro
                 serde_json::from_value(args.get("target").cloned().unwrap_or(Value::Null))
                     .map_err(|e| ToolError::BadArguments(e.to_string()))?;
             let created = match target {
-                ScheduleTarget::Goal { .. } => {
+                ScheduleTarget::Goal { .. } | ScheduleTarget::Recipe { .. } => {
                     return Err(ToolError::BadArguments(
-                        "Only the operator can manage goal schedules.".into(),
+                        "Only the operator can manage goal or recipe schedules.".into(),
                     ));
                 }
                 ScheduleTarget::Card { id } => store.create(&id, project, kind, Utc::now()),
@@ -2534,9 +2539,12 @@ fn call_schedule(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolErro
                 .get(id)
                 .map_err(ToolError::Workspace)?
                 .ok_or_else(|| ToolError::Workspace(format!("no schedule '{id}'")))?;
-            if matches!(schedule.target, ScheduleTarget::Goal { .. }) {
+            if matches!(
+                schedule.target,
+                ScheduleTarget::Goal { .. } | ScheduleTarget::Recipe { .. }
+            ) {
                 return Err(ToolError::BadArguments(
-                    "Only the operator can manage goal schedules.".into(),
+                    "Only the operator can manage goal or recipe schedules.".into(),
                 ));
             }
             match action {

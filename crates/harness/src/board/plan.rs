@@ -63,11 +63,17 @@ pub struct CardPlan {
     pub comment: Option<String>,
     pub approval_comment: Option<String>,
     session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipe_gate: Option<String>,
 }
 
 impl CardPlan {
     pub(crate) fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
+    }
+
+    pub(crate) fn recipe_gate(&self) -> Option<&str> {
+        self.recipe_gate.as_deref()
     }
 }
 
@@ -127,6 +133,7 @@ impl Board {
                 comment: None,
                 approval_comment: None,
                 session_id: None,
+                recipe_gate: None,
             })
             .clone();
         Self::save(&tx, &card)?;
@@ -142,12 +149,44 @@ impl Board {
         draft: Draft,
         outcome: &str,
     ) -> Result<CardStatus, BoardError> {
+        self.finish_plan_in(attempt_id, Some(session), draft, outcome, None)
+    }
+
+    pub(crate) fn finish_recipe_gate(
+        &self,
+        attempt_id: &str,
+        gate: &str,
+        draft: Draft,
+        outcome: &str,
+    ) -> Result<CardStatus, BoardError> {
+        self.finish_plan_in(attempt_id, None, draft, outcome, Some(gate))
+    }
+
+    fn finish_plan_in(
+        &self,
+        attempt_id: &str,
+        session: Option<&str>,
+        draft: Draft,
+        outcome: &str,
+        gate: Option<&str>,
+    ) -> Result<CardStatus, BoardError> {
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
         let mut attempt = owned_attempt(&tx, attempt_id)?;
         let mut card = Self::card_in(&tx, &attempt.card_id)?;
+        if let Some(gate) = gate.filter(|_| card.recipe.is_some()) {
+            card.plan = Some(CardPlan {
+                state: State::Planning,
+                revision: card.plan.as_ref().map_or(0, |plan| plan.revision),
+                draft: None,
+                comment: None,
+                approval_comment: None,
+                session_id: None,
+                recipe_gate: Some(gate.into()),
+            });
+        }
         let plan = card
             .plan
             .as_mut()
@@ -157,7 +196,7 @@ impl Board {
         plan.state = State::Ready;
         plan.revision += 1;
         plan.draft = Some(draft);
-        plan.session_id = Some(session.into());
+        plan.session_id = session.map(str::to_owned);
         record(&tx, &card.id, "plan.ready", plan)?;
         attempt.finished_at = Some(Utc::now());
         let payload =
@@ -198,6 +237,11 @@ impl Board {
             })?;
         let kind = match change {
             Change::Edit(draft) => {
+                if plan.recipe_gate.is_some() {
+                    return Err(BoardError::PlanConflict(
+                        "Edit the recipe and create a new run to change these steps.".into(),
+                    ));
+                }
                 draft.validate().map_err(BoardError::Io)?;
                 plan.draft = Some(draft);
                 "plan.edited"
@@ -231,7 +275,11 @@ impl Board {
         plan.revision += 1;
         let plan = plan.clone();
         if plan.state != State::Ready {
-            card.status = CardStatus::Ready;
+            card.status = if plan.state == State::Planning && plan.recipe_gate.is_some() {
+                CardStatus::Canceled
+            } else {
+                CardStatus::Ready
+            };
         }
         Self::save(&tx, &card)?;
         record(&tx, id, kind, &plan)?;

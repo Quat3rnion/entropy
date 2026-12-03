@@ -12,6 +12,10 @@ fn all_catalog_commands_parse() {
             SlashCommand::Plan("test the build".into()),
         ),
         (
+            r#"/recipe inspect {"target":"report"}"#,
+            SlashCommand::Recipe(r#"inspect {"target":"report"}"#.into()),
+        ),
+        (
             "/compact",
             SlashCommand::Compact {
                 focus: None,
@@ -64,6 +68,7 @@ fn invalid_commands_return_useful_errors() {
         "/goal",
         "/goal \t\n",
         "/plan \t",
+        "/recipe",
         "/stop now",
         "/undo now",
         "/redo now",
@@ -204,6 +209,7 @@ fn evaluating_commands_does_not_apply_their_actions() {
         let input = match name {
             "/goal" => "/goal replacement goal",
             "/plan" => "/plan a different plan",
+            "/recipe" => "/recipe inspect",
             _ => name,
         };
         let command = parse(input).unwrap();

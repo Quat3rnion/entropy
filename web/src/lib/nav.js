@@ -3,8 +3,9 @@
 // and can use), Ops (running sessions and configuration). DESIGN.md says which group a new view joins.
 export const NAV_GROUPS = [
   {id: 'work', label: 'Work', views: [['board', 'Board'], ['chat', 'Chat'], ['queue', 'Queue'], ['activity', 'Activity'], ['projects', 'Projects']]},
+  {id: 'automation', label: 'Automation', views: [['recipes', 'Recipes'], ['skills', 'Skills']]},
   {id: 'code', label: 'Code', views: [['files', 'Files'], ['git', 'Git'], ['gitlab', 'GitLab']]},
-  {id: 'intel', label: 'Intelligence', views: [['knowledge', 'Knowledge'], ['memory', 'Memory'], ['skills', 'Skills'], ['mcp', 'MCP servers'], ['plugins', 'Plugins']]},
+  {id: 'intel', label: 'Intelligence', views: [['knowledge', 'Knowledge'], ['memory', 'Memory'], ['mcp', 'MCP servers'], ['plugins', 'Plugins']]},
   {id: 'ops', label: 'Ops', views: [['sessions', 'Sessions'], ['conversations', 'Conversations'], ['workstations', 'Workstations'], ['stats', 'Stats'], ['settings', 'Control Center']]}
 ];
 // Flat list in rail order: the palette's "Go to" commands, the page title and the view lists of the tests read it.

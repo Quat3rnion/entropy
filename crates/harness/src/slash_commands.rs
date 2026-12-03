@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub enum SlashCommand {
     Goal(String),
     Plan(String),
+    Recipe(String),
     Compact {
         focus: Option<String>,
         method: Option<String>,
@@ -51,6 +52,7 @@ pub struct CommandOutcome {
 const CATALOG: &[(&str, &str)] = &[
     ("/goal", "Set a persistent goal: /goal <text>"),
     ("/plan", "Request a plan: /plan <text>"),
+    ("/recipe", "Run a recipe: /recipe NAME [JSON parameters]"),
     ("/compact", "Request context compaction: /compact [focus]"),
     (
         "/shake",
@@ -90,6 +92,11 @@ pub fn parse(input: &str) -> Result<SlashCommand, String> {
     let command = match name {
         "/goal" => return text().map(Goal).ok_or_else(|| "Usage: /goal <text>".into()),
         "/plan" => return text().map(Plan).ok_or_else(|| "Usage: /plan <text>".into()),
+        "/recipe" => {
+            return text()
+                .map(Recipe)
+                .ok_or_else(|| "Usage: /recipe NAME [JSON parameters]".into())
+        }
         "/compact" => {
             return Ok(Compact {
                 focus: text(),
@@ -149,6 +156,10 @@ pub fn evaluate(command: SlashCommand, current_goal: Option<&str>) -> CommandOut
         ),
         Plan(text) => (
             format!("The controller must generate a plan for: {text}"),
+            CommandAction::None,
+        ),
+        Recipe(_) => (
+            "The controller must start a recipe card.".into(),
             CommandAction::None,
         ),
         Compact { focus, method } => {

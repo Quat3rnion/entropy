@@ -14,6 +14,7 @@ pub(crate) mod best_of;
 mod delegation;
 pub mod plan;
 mod publication;
+mod recipe_runs;
 pub(crate) mod review;
 mod spending;
 
@@ -93,6 +94,8 @@ pub struct Card {
     pub created_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<plan::CardPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<crate::recipes::RecipePin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,6 +284,7 @@ impl Board {
         publication::initialize(&conn)?;
         delegation::initialize(&conn)?;
         spending::initialize(&conn)?;
+        recipe_runs::initialize(&conn)?;
         crate::publish::initialize_policy(&conn).map_err(board_io)?;
         for column in [
             "directory",
@@ -696,6 +700,7 @@ impl Board {
     ) -> Result<Card, BoardError> {
         self.create_card_in_phase(
             None,
+            None,
             project_id,
             title,
             body,
@@ -714,6 +719,7 @@ impl Board {
     ) -> Result<Card, BoardError> {
         self.create_card_in_phase(
             None,
+            None,
             project_id,
             title,
             body,
@@ -731,13 +737,42 @@ impl Board {
         title: &str,
         body: &str,
     ) -> Result<Card, BoardError> {
-        self.create_card_in_phase(Some(id), project_id, title, body, 0, &[], CardStatus::Draft)
+        self.create_card_in_phase(
+            Some(id),
+            None,
+            project_id,
+            title,
+            body,
+            0,
+            &[],
+            CardStatus::Draft,
+        )
+    }
+
+    pub(crate) fn create_recipe_card(
+        &self,
+        id: Option<&str>,
+        project: &str,
+        snapshot: &crate::recipes::Snapshot,
+        description: &str,
+    ) -> Result<Card, BoardError> {
+        self.create_card_in_phase(
+            id,
+            Some(snapshot),
+            project,
+            &format!("Recipe: {}", snapshot.pin.name),
+            description,
+            0,
+            &[],
+            CardStatus::Draft,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn create_card_in_phase(
         &self,
         id: Option<&str>,
+        recipe: Option<&crate::recipes::Snapshot>,
         project_id: &str,
         title: &str,
         body: &str,
@@ -761,7 +796,12 @@ impl Board {
             .map_err(board_io)?;
         if let Some(id) = id {
             match Self::card_in(&tx, id) {
-                Ok(card) if card.project_id == project_id => return Ok(card),
+                Ok(card)
+                    if card.project_id == project_id
+                        && card.recipe.as_ref() == recipe.map(|r| &r.pin) =>
+                {
+                    return Ok(card)
+                }
                 Err(BoardError::NotFound(_)) => {}
                 Ok(_) => {
                     return Err(BoardError::Corrupt(
@@ -783,6 +823,7 @@ impl Board {
             dependencies: dependencies.iter().map(|s| s.to_string()).collect(),
             created_at: Utc::now(),
             plan: None,
+            recipe: recipe.map(|r| r.pin.clone()),
         };
         let payload =
             serde_json::to_string(&card).map_err(|e| BoardError::Corrupt(e.to_string()))?;
@@ -799,6 +840,9 @@ impl Board {
             ],
         )
         .map_err(|e| BoardError::Io(format!("insert card: {e}")))?;
+        if let Some(snapshot) = recipe {
+            recipe_runs::insert(&tx, &card.id, snapshot)?;
+        }
         for dep in dependencies {
             tx.execute(
                 "INSERT INTO deps (card_id, dep_id) VALUES (?1, ?2)",

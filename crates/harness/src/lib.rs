@@ -73,6 +73,7 @@ pub mod provider_presets;
 pub mod provider_queue;
 pub mod publish;
 pub mod publish_worker;
+mod recipes;
 pub mod registry_index;
 #[doc(hidden)]
 pub mod repo_map;

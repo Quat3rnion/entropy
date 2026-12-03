@@ -164,6 +164,10 @@ impl Board {
             return Ok(false);
         }
         if once {
+            let block = Self::spending_block_in(&tx, id)?;
+            if block.is_some_and(|reason| reason.starts_with("Recipe budget ")) {
+                return Err(BoardError::Io("A pinned recipe budget cannot be bypassed. Create a new recipe version to change it.".into()));
+            }
             tx.execute("INSERT OR IGNORE INTO spending_grants VALUES (?1)", [id])
                 .map_err(board_io)?;
         }

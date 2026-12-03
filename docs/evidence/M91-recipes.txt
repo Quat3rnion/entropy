@@ -1,0 +1,90 @@
+M91: Reusable recipes
+
+Implementation
+
+- Read versioned TOML from .entropy/recipes/ or the controller library.
+  Run cards retain the input values and SHA-256 pins of the recipe graph.
+- Execute prompts and sequential/parallel sub-recipes through project and
+  agent policy, the provider FIFO, and the spending ledger. A revision-bound
+  operator decision gates continuation. A check reports output and exit
+  status; a missing check reports not_run.
+- Start from chat, the Recipes view, a draft card, or a recipe schedule.
+  The inspector shows the pinned version and durable progress. Schedules
+  require a new operator review after a recipe in their graph changes.
+- Resolve an environment name within the project at run time. A named
+  environment overrides the project default for tool calls and checks.
+
+Verification
+
+Rust runs used:
+  BUILD_GATE_NAME=entropy-recipes BUILD_MAX_HOLD=900 \
+    /home/quaternion/Projects/agent-resource-guarding/bin/build-gate.sh quiet \
+    systemd-run --user --collect --wait --pipe -p LimitNOFILE=65536 \
+    --working-directory=/arboretum/entropy-wt/recipes \
+    env TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/entropy-wt-recipes-target \
+        CARGO_BUILD_JOBS=2 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 \
+        <command>
+
+RED: cargo test -p harness --test m91_recipes
+  Recipe validation returned 404; test expected 200.
+GREEN: cargo test -p harness --test m91_recipes --test m30_schedules \
+  --test m83_plan_mode --test m84_spend_limits
+  m91: 7 passed, m30: 5 passed, m83: 6 passed, m84: 9 passed.
+  Logs: /arboretum/entropy-m91-{red,focused}.log.
+
+M90 integration after rebase:
+  ENTROPY_REQUIRE_DOCKER=1 cargo test -p harness --test m91_recipes \
+    a_named_environment_overrides_the_project_default_for_steps_and_checks
+  RED: the named environment with spaces returned 400; expected 201.
+  ENTROPY_REQUIRE_DOCKER=1 cargo test -p harness --test m91_recipes
+  GREEN: 8 passed. Docker 29.10.1 and the local alpine:3.23 image.
+  The model called managed_shell in the named container; the literal check
+  returned named-docker with exit 0. An unknown name sent no model request.
+  Logs: /arboretum/entropy-m91-docker-{red,green1}.log.
+
+Live provider smoke (scratch controller, prior to M90 rebase):
+  POST /api/projects/:id/recipes/halogen-smoke/run, parameters {"tag":"ORBIT"}
+  Provider: halogen-v2-abliterated at http://192.168.50.177:8731/v1.
+  One card, version 1, SHA-256
+  9fdaccc6f1ecf2c1c654e034075caf915a3afe4b9ff1f25b84cfcfb6ff387aa9.
+  Prompt output ORBIT; second prompt output ORBIT using the first output.
+  check:fixture passed, exit 0, output "halogen-recipe-check".
+  Card state review. Sandbox explicitly off for this scratch check.
+  Log: /arboretum/entropy-m91-live2.log.
+
+Web:
+  node --test test/recipes.test.js first failed because the helper was missing.
+  TMPDIR=/arboretum npm test: 487 passed.
+  TMPDIR=/arboretum npm run build: passed, 1.64 s.
+  GREP='m791 ' SUITES=m791 SKIP_BUILD=1 bash test/browser/scratch.sh:
+    4 passed, 0 failed, 0 skipped. Two mocked run/inspector viewports,
+    viewer controls, and a read-only empty catalog on the scratch API.
+  Rebuilt the rebased server and repeated the browser run: 4 passed.
+  Screenshots: /arboretum/entropy-m91-shots/m791-recipes-{desktop,mobile}.png.
+  Logs: /arboretum/entropy-m91-final-{npm-test,npm-build,browser}.log.
+  Rebased-server browser log: /arboretum/entropy-m91-rebuilt-browser.log.
+
+Workspace after rebase:
+  ENTROPY_REQUIRE_DOCKER=1 cargo test --workspace --no-fail-fast
+  First pass: 580 passed, 2 failed, 3 ignored. Both failures were in the
+  M19 fixture, which enumerated the slash catalog without /recipe.
+  After updating the fixture, cargo test -p harness --test m19_commands
+  passed all 6 tests. Final workspace: exit 0, 582 passed, 0 failed, and
+  3 ignored. The known M2.5 SIGABRT and Stop-to-join issues did not recur.
+  Log: /arboretum/entropy-m91-workspace-final.log.
+  cargo fmt --all -- --check and git diff --check passed.
+
+Cleanup: restored the three regenerated gate files and web/dist. Removed
+the scratch Cargo target. The M90 integration and this evidence are unstaged.
+
+Limits
+
+- A sub-recipe's budget can lower the aggregate recipe spending limit.
+  It does not allocate a separate amount for each branch.
+- The library enforces a version increase on save. A repository author
+  updates the version in Git; the content hash still identifies exact bytes.
+- A provider wait enters the provider FIFO. If it times out before
+  admission, the controller readies the card for a later sweep.
+- Parallel steps share the checkout. Steps should do independent work.
+- A check that must wait for a tool approval does not run if the request
+  times out. An interrupted step with an unknown outcome does not restart.

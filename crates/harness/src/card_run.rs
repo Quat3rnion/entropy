@@ -77,7 +77,7 @@ struct CardFrames {
 }
 
 impl CardStream {
-    fn event(&self, event: ChatEvent) {
+    pub(crate) fn event(&self, event: ChatEvent) {
         let session = matches!(event, ChatEvent::SessionStarted { .. });
         let (kind, data) = event.wire();
         self.push(kind, &data, session, false);
@@ -625,14 +625,27 @@ fn run_card_stream(
         let card = controller.board.card(card_id).map_err(|e| e.to_string())?;
         return Ok(waiting_for_model(&card));
     }
-    let result = run_card_inner(
-        controller,
-        card_id,
-        run,
-        stream.as_ref().map(|scope| &scope.stream),
-        None,
-        queued,
-    );
+    let result = if queued.is_none()
+        && controller
+            .board
+            .card(card_id)
+            .is_ok_and(|card| card.recipe.is_some())
+    {
+        crate::recipes::run(
+            controller,
+            card_id,
+            stream.as_ref().map(|scope| &scope.stream),
+        )
+    } else {
+        run_card_inner(
+            controller,
+            card_id,
+            run,
+            stream.as_ref().map(|scope| &scope.stream),
+            None,
+            queued,
+        )
+    };
     if let Some(scope) = stream {
         match &result {
             Ok(outcome) => scope.stream.finish("done", &json!(outcome)),
@@ -667,6 +680,9 @@ fn run_card_inner(
     mut queued: Option<QueuedPhase>,
 ) -> Result<CardRunOutcome, String> {
     let card = controller.board.card(card_id).map_err(|e| e.to_string())?;
+    if card.recipe.is_some() {
+        return Err("Use the recipe runner for this card.".into());
+    }
     let comparing = sibling.is_some();
     if !comparing
         && controller
