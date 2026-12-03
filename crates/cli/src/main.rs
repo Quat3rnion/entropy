@@ -31,14 +31,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Open the terminal panel on a running controller.
-    Tui {
-        #[arg(long, value_enum, default_value_t = tui::Theme::Night)]
-        theme: tui::Theme,
-        #[arg(long)]
-        no_color: bool,
-        #[arg(long)]
-        ansi16: bool,
-    },
+    Tui(tui::Overrides),
     /// Export redacted training data from a running controller.
     Export {
         #[command(subcommand)]
@@ -381,18 +374,9 @@ fn run_client(task: impl std::future::Future<Output = Result<(), Box<dyn std::er
 fn main() {
     let cli = Cli::parse();
     match cli.command {
-        Cmd::Tui {
-            theme,
-            no_color,
-            ansi16,
-        } => run_client(async move {
-            tui::run(
-                controller_client()?,
-                theme,
-                tui::ColorMode::detect(no_color, ansi16),
-            )
-            .await
-        }),
+        Cmd::Tui(options) => {
+            run_client(async move { tui::run(controller_client()?, options.load()?).await })
+        }
         Cmd::Export {
             kind:
                 ExportKind::Trajectories {

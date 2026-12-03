@@ -1,104 +1,36 @@
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::{
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers, MouseEventKind,
+    },
+    execute,
+};
 use entropy_client::{
-    Access, Card, CardStatus, Chat, ChatEvent, Client, Guidance, InteractionRequest, Project, Role,
-    Session,
+    Access, ApprovalScope, Card, CardStatus, Chat, ChatEvent, Client, Guidance, InteractionRequest,
+    Project, Role, Session,
 };
 use ratatui::{
     layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::Modifier,
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+    widgets::{Block, Clear, Paragraph, Wrap},
     Frame,
 };
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-#[derive(Clone, Copy, clap::ValueEnum)]
-pub enum Theme {
-    Night,
-    Day,
-}
+mod approval;
+mod display;
+#[cfg(test)]
+mod tests;
+mod view;
 
-#[derive(Clone, Copy)]
-pub enum ColorMode {
-    None,
-    Ansi16,
-    Rgb,
-}
-
-impl ColorMode {
-    pub fn detect(no_color: bool, ansi16: bool) -> Self {
-        if no_color
-            || std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
-            || std::env::var("TERM").as_deref() == Ok("dumb")
-        {
-            Self::None
-        } else if !ansi16
-            && matches!(
-                std::env::var("COLORTERM").as_deref(),
-                Ok("truecolor" | "24bit")
-            )
-        {
-            Self::Rgb
-        } else {
-            Self::Ansi16
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Tone {
-    Text,
-    Muted,
-    Accent,
-    Ok,
-    Warn,
-    Bad,
-    Info,
-    Review,
-}
-
-#[derive(Clone, Copy)]
-struct Palette(Theme, ColorMode);
-
-impl Palette {
-    fn color(self, night: u32, day: u32, ansi_night: Color, ansi_day: Color) -> Color {
-        let day_theme = matches!(self.0, Theme::Day);
-        match self.1 {
-            ColorMode::None => Color::Reset,
-            ColorMode::Ansi16 => {
-                if day_theme {
-                    ansi_day
-                } else {
-                    ansi_night
-                }
-            }
-            ColorMode::Rgb => {
-                let c = if day_theme { day } else { night };
-                Color::Rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
-            }
-        }
-    }
-    fn ink(self, tone: Tone) -> Style {
-        use Color::*;
-        let color = match tone {
-            Tone::Text => self.color(0xece8f5, 0x1b1430, White, Black),
-            Tone::Muted => self.color(0xa79dbd, 0x5b5070, Gray, DarkGray),
-            Tone::Accent => self.color(0xb69cff, 0x5b2bb5, LightMagenta, Magenta),
-            Tone::Ok => self.color(0x3ddc97, 0x0f7a4f, LightGreen, Green),
-            Tone::Warn => self.color(0xf5b544, 0xa35f00, LightYellow, Red),
-            Tone::Bad => self.color(0xff6b7a, 0xc2283b, LightRed, Red),
-            Tone::Info => self.color(0x6cb8f5, 0x1f74bd, LightBlue, Blue),
-            Tone::Review => self.color(0xe8a6f2, 0x8a2f9a, LightMagenta, Magenta),
-        };
-        Style::default().fg(color)
-    }
-    fn base(self) -> Style {
-        self.ink(Tone::Text)
-            .bg(self.color(0x0d0a14, 0xf6f4fb, Color::Black, Color::White))
-    }
-}
+pub(super) use display::Overrides;
+#[cfg(test)]
+pub(super) use display::{ColorMode, Theme};
+use display::{Display, Tone};
+use view::{Activity, HELP};
 
 const COLUMNS: &[(CardStatus, &str, Tone)] = &[
     (CardStatus::Draft, "Draft", Tone::Muted),
@@ -127,14 +59,23 @@ enum Page {
 
 enum Row {
     Text(String),
+    User(String),
     Reply(String),
     Thinking(String),
     Tool {
         id: String,
         name: String,
         detail: String,
-        state: &'static str,
+        state: ToolState,
     },
+}
+
+enum ToolState {
+    Running,
+    Done,
+    Failed,
+    Recorded,
+    NoResult,
 }
 
 enum Ask {
@@ -143,6 +84,7 @@ enum Ask {
         name: String,
         arguments: Value,
         resources: Vec<Value>,
+        remember_project: bool,
     },
     Interaction {
         item: InteractionRequest,
@@ -153,6 +95,7 @@ enum Ask {
 struct ChatState {
     id: Option<String>,
     profile: Option<String>,
+    model: Option<String>,
     live: bool,
     status: String,
     visit: Vec<Row>,
@@ -166,6 +109,7 @@ impl Default for ChatState {
         Self {
             id: None,
             profile: None,
+            model: None,
             live: false,
             status: "Idle".into(),
             visit: vec![],
@@ -179,7 +123,8 @@ impl Default for ChatState {
 pub(super) struct App {
     client: Client,
     access: Access,
-    palette: Palette,
+    display: Display,
+    activity: Activity,
     page: Page,
     previous: Page,
     projects: Vec<Project>,
@@ -205,11 +150,16 @@ pub(super) struct App {
 }
 
 impl App {
+    #[cfg(test)]
     pub(super) async fn connect(
         client: Client,
         theme: Theme,
         colors: ColorMode,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open(client, Display::testing(theme, colors)).await
+    }
+
+    async fn open(client: Client, display: Display) -> Result<Self, Box<dyn std::error::Error>> {
         let access = client.access().await?;
         if access.required && access.principal.is_none() {
             return Err("Sign in with ENTROPY_TOKEN or ENTROPY_SESSION_COOKIE.".into());
@@ -218,7 +168,8 @@ impl App {
             projects: client.projects().await?,
             client,
             access,
-            palette: Palette(theme, colors),
+            display,
+            activity: Activity::default(),
             page: Page::Board,
             previous: Page::Board,
             project: 0,
@@ -372,7 +323,7 @@ impl App {
         match self.client.transcript(&id).await {
             Ok(entries) => {
                 self.chat = ChatState {
-                    id: can_continue.then_some(id),
+                    id: Some(id),
                     profile: Some(profile),
                     status: if can_continue {
                         "Idle"
@@ -384,6 +335,8 @@ impl App {
                         .into_iter()
                         .filter(|e| !e.reverted)
                         .map(|e| match e.role.as_str() {
+                            "user" => Row::User(e.text),
+                            "assistant" => Row::Reply(e.text),
                             "thinking" => Row::Thinking(e.text),
                             "tool" => {
                                 let data: Value =
@@ -395,7 +348,7 @@ impl App {
                                         .get("arguments")
                                         .map(Value::to_string)
                                         .unwrap_or_default(),
-                                    state: "recorded",
+                                    state: ToolState::Recorded,
                                 }
                             }
                             _ => Row::Text(format!("{}: {}", e.role, e.text)),
@@ -418,9 +371,10 @@ impl App {
         let client = self.client.clone();
         let session = self.chat.id.clone();
         let profile = self.chat.profile.clone();
-        self.chat.visit.push(Row::Text(format!("You: {text}")));
+        self.chat.visit.push(Row::User(text.clone()));
         self.chat.live = true;
         self.chat.status = "Streaming".into();
+        self.activity = Activity::default();
         self.scrollback = 0;
         let (tx, rx) = mpsc::channel(64);
         self.chat.stream = Some(rx);
@@ -457,8 +411,10 @@ impl App {
         }));
     }
 
-    pub(super) fn drain(&mut self) {
+    pub(super) fn drain(&mut self) -> bool {
+        let mut changed = false;
         while let Some(event) = self.chat.stream.as_mut().and_then(|rx| rx.try_recv().ok()) {
+            changed = true;
             match event {
                 Ok(ChatEvent::SessionStarted { session_id }) => self.chat.id = Some(session_id),
                 Ok(ChatEvent::Thinking(text)) => match self.chat.visit.last_mut() {
@@ -473,7 +429,7 @@ impl App {
                     id: tool.id,
                     name: tool.name,
                     detail: tool.arguments.to_string(),
-                    state: "running",
+                    state: ToolState::Running,
                 }),
                 Ok(ChatEvent::ToolResult(result)) => {
                     if let Some(Row::Tool { state, .. }) = self
@@ -484,9 +440,9 @@ impl App {
                         .find(|row| matches!(row, Row::Tool { id, .. } if *id == result.id))
                     {
                         *state = if result.output.starts_with("error:") {
-                            "error"
+                            ToolState::Failed
                         } else {
-                            "done"
+                            ToolState::Done
                         };
                     }
                 }
@@ -496,11 +452,18 @@ impl App {
                         name: ask.name,
                         arguments: ask.arguments,
                         resources: ask.resources,
+                        remember_project: ask
+                            .remember_options
+                            .iter()
+                            .any(|scope| scope == "project"),
                     });
                 }
                 Ok(ChatEvent::Interaction(item)) => self.add_interaction(item),
                 Ok(ChatEvent::Other { event, data }) if event == "context" => {
                     self.chat.context = Some(data)
+                }
+                Ok(ChatEvent::Other { event, data }) if event == "run_model" => {
+                    self.chat.model = data["model"].as_str().map(str::to_owned);
                 }
                 Ok(ChatEvent::Other { event, data }) if event == "injection_delivered" => {
                     let payload = &data["injection"];
@@ -517,6 +480,9 @@ impl App {
                     if let Some(id) = done.session_id {
                         self.chat.id = Some(id);
                     }
+                    if done.model.is_some() {
+                        self.chat.model = done.model;
+                    }
                     if let Some(error) = done.error {
                         if self.chat.status == "Stopping" {
                             self.end_chat("Stopped".into());
@@ -530,9 +496,7 @@ impl App {
                                 .visit
                                 .iter()
                                 .rev()
-                                .take_while(
-                                    |r| !matches!(r, Row::Text(s) if s.starts_with("You: ")),
-                                )
+                                .take_while(|r| !matches!(r, Row::User(_)))
                                 .any(|r| matches!(r, Row::Reply(_)))
                         {
                             self.chat.visit.push(Row::Reply(done.text));
@@ -550,6 +514,7 @@ impl App {
                 _ => {}
             }
         }
+        changed
     }
 
     fn add_interaction(&mut self, item: InteractionRequest) {
@@ -571,6 +536,15 @@ impl App {
         self.chat.stream = None;
         self.chat.job = None;
         self.confirm_stop = false;
+        for row in &mut self.chat.visit {
+            if let Row::Tool {
+                state: state @ ToolState::Running,
+                ..
+            } = row
+            {
+                *state = ToolState::NoResult;
+            }
+        }
     }
 
     async fn submit(&mut self, steer: bool) {
@@ -670,13 +644,27 @@ impl App {
         self.notice = "Response sent.".into();
     }
 
-    async fn decide(&mut self, approve: bool) {
+    async fn decide(&mut self, action: char) {
         if !self.operator() {
             return;
         }
-        let result = match self.asks.get(self.ask) {
-            Some(Ask::Approval { id, .. }) => self.client.decide_approval(id, approve).await,
-            Some(Ask::Interaction { item, .. }) if !approve => {
+        let result = match (self.asks.get(self.ask), action) {
+            (Some(Ask::Approval { id, .. }), 'a' | 'd') => {
+                self.client.decide_approval(id, action == 'a').await
+            }
+            (
+                Some(Ask::Approval {
+                    id,
+                    remember_project: true,
+                    ..
+                }),
+                'A',
+            ) => {
+                self.client
+                    .approve_with_scope(id, Some(ApprovalScope::Project))
+                    .await
+            }
+            (Some(Ask::Interaction { item, .. }), 'd') => {
                 self.client.answer_interaction(&item.id, None).await
             }
             _ => return,
@@ -824,8 +812,12 @@ impl App {
             }
             KeyCode::Char('t') if matches!(self.page, Page::Chat) => self.thinking = !self.thinking,
             KeyCode::F(4) if matches!(self.page, Page::Chat) => self.stop().await,
-            KeyCode::Char('a' | 'd') if matches!(self.page, Page::Inbox) => {
-                self.decide(key.code == KeyCode::Char('a')).await
+            KeyCode::Char(action @ ('a' | 'A' | 'd'))
+                if matches!(self.page, Page::Inbox)
+                    && key.kind == KeyEventKind::Press
+                    && (key.modifiers - KeyModifiers::SHIFT).is_empty() =>
+            {
+                self.decide(action).await
             }
             KeyCode::Enter => match self.page {
                 Page::Board => self.inspect().await,
@@ -869,37 +861,17 @@ impl App {
 
     pub(super) fn draw(&self, frame: &mut Frame<'_>) {
         let area = frame.area();
-        let p = self.palette;
+        let d = self.display;
+        let p = d.palette;
         frame.render_widget(Block::default().style(p.base()), area);
         let [header, body, footer] = Layout::vertical([
-            Constraint::Length(1),
+            Constraint::Length(2),
             Constraint::Min(0),
             Constraint::Length(2),
         ])
         .areas(area);
-        let project = self
-            .projects
-            .get(self.project)
-            .map(|p| p.name.as_str())
-            .unwrap_or("No project");
-        let role = match &self.access.principal {
-            Some(principal) => format!("{} · {:?}", principal.name, principal.role),
-            None => "Sign-in off".into(),
-        };
-        frame.render_widget(
-            Paragraph::new(safe(&format!(" Entropy  |  {project}  |  {role}")))
-                .style(p.ink(Tone::Accent)),
-            header,
-        );
-        let nav = format!(
-            " b Board  p Projects  c Chat  s Sessions  i Inbox ({})  ? Help  q Quit",
-            self.asks.len()
-        );
-        frame.render_widget(
-            Paragraph::new(vec![Line::from(nav), Line::from(safe(&self.notice))])
-                .style(p.ink(Tone::Muted)),
-            footer,
-        );
+        self.draw_header(frame, header);
+        self.draw_footer(frame, footer);
         match self.page {
             Page::Board => self.draw_board(frame, body),
             Page::Chat => self.draw_chat(frame, body),
@@ -911,7 +883,7 @@ impl App {
                         .collect::<Vec<_>>()
                 } else {
                     self.session_options()
-                        .map(|s| format!("[{:?}] {} · {}", s.status, s.agent, s.goal))
+                        .map(|s| format!("[{:?}] {}{}{}", s.status, s.agent, d.dot(), s.goal))
                         .collect()
                 };
                 let title = if matches!(self.page, Page::Projects) {
@@ -932,192 +904,104 @@ impl App {
                         .collect()
                 };
                 let mut lines = vec![
-                    Line::from(safe(&format!("/ Search: {}", self.filter))),
+                    Line::from(d.inline(&format!("/ Search: {}", self.filter))),
                     Line::default(),
                 ];
                 lines.extend(list);
-                frame.render_widget(Paragraph::new(lines).block(panel(title, p)), body);
+                frame.render_widget(Paragraph::new(lines).block(d.panel(title)), body);
             }
         }
         if let Some(summary) = &self.inspector {
-            self.overlay(frame, "Card inspector · Esc closes", &summary.join("\n\n"));
+            self.overlay(
+                frame,
+                "Card inspector (Esc closes)",
+                d.text(&summary.join("\n\n"))
+                    .lines()
+                    .map(|line| Line::from(line.to_owned()))
+                    .collect(),
+            );
         }
         if self.help {
             self.overlay(
                 frame,
-                "Keyboard help",
-                "b / p / c / s / i   Board / Projects / Chat / Sessions / Inbox\n\
-                 Arrows / Enter      Select / Open\n\
-                 /                   Search projects and sessions\n\
-                 e / Enter           Edit / Send (Queue while streaming)\n\
-                 F2 / Ctrl+Enter     Steer while streaming\n\
-                 F4 twice            Stop the current turn\n\
-                 t / n               Think disclosure / New chat\n\
-                 PgUp / PgDn / End   Scroll chat / Follow latest\n\
-                 a / d / Enter       Approve / Deny or decline / Answer\n\
-                 Esc / ? / q         Close / Help / Quit",
+                "Keyboard help (Esc closes)",
+                HELP.iter()
+                    .map(|&(keys, action)| {
+                        Line::from(vec![
+                            d.chip(keys, Tone::Accent),
+                            Span::raw(format!("  {action}")),
+                        ])
+                    })
+                    .collect(),
             );
         }
     }
 
     fn selected(&self, selected: bool, text: &str) -> Line<'static> {
-        let text = safe(&format!("{} {text}", if selected { ">" } else { " " }));
+        let text = self
+            .display
+            .inline(&format!("{} {text}", if selected { ">" } else { " " }));
         if selected {
             Line::styled(
                 text,
-                self.palette.ink(Tone::Accent).add_modifier(Modifier::BOLD),
+                self.display
+                    .palette
+                    .ink(Tone::Accent)
+                    .add_modifier(Modifier::BOLD),
             )
         } else {
             Line::from(text)
         }
     }
 
-    fn overlay(&self, frame: &mut Frame<'_>, title: &str, body: &str) {
+    fn overlay(&self, frame: &mut Frame<'_>, title: &str, body: Vec<Line<'static>>) {
         let a = frame.area();
         let width = a.width.saturating_sub(4).min(85);
         let height = a.height.saturating_sub(2).min(20);
         let rect = Rect::new(
-            (a.width - width) / 2,
-            (a.height - height) / 2,
+            a.x + (a.width - width) / 2,
+            a.y + (a.height - height) / 2,
             width,
             height,
         );
         frame.render_widget(Clear, rect);
         frame.render_widget(
-            Paragraph::new(safe(body))
-                .style(self.palette.base())
-                .block(panel(title, self.palette))
+            Paragraph::new(body)
+                .style(self.display.palette.paint(Tone::Text, Tone::Surface))
+                .block(self.display.panel(title))
                 .wrap(Wrap { trim: false }),
             rect,
         );
     }
 
-    fn draw_board(&self, frame: &mut Frame<'_>, area: Rect) {
-        if self.projects.is_empty() {
-            frame.render_widget(
-                Paragraph::new("No projects. Enroll one on the controller.")
-                    .block(panel("Board", self.palette)),
-                area,
-            );
-            return;
-        }
-        let columns = (area.width / 23).clamp(1, 5) as usize;
-        let start = self
-            .column
-            .saturating_sub(columns / 2)
-            .min(COLUMNS.len() - columns);
-        let layout = Layout::horizontal((0..columns).map(|_| Constraint::Ratio(1, columns as u32)))
-            .split(area);
-        for (offset, rect) in layout.iter().enumerate() {
-            let column = start + offset;
-            let (_, name, tone) = COLUMNS[column];
-            let rows: Vec<_> = self.column_cards(column).collect();
-            let first = if self.column == column {
-                self.row
-                    .saturating_sub(rect.height.saturating_sub(3) as usize)
-            } else {
-                0
-            };
-            let title = format!(" {name} ({}) ", rows.len());
-            let lines = if rows.is_empty() {
-                vec![Line::styled(" No cards", self.palette.ink(Tone::Muted))]
-            } else {
-                rows.iter()
-                    .enumerate()
-                    .skip(first)
-                    .map(|(index, card)| {
-                        self.selected(
-                            column == self.column && index == self.row,
-                            &format!("[P{}] {}", card.priority, card.title),
-                        )
-                    })
-                    .collect()
-            };
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .title(title)
-                .border_style(self.palette.ink(if column == self.column {
-                    Tone::Accent
-                } else {
-                    Tone::Muted
-                }))
-                .title_style(self.palette.ink(tone).add_modifier(Modifier::BOLD));
-            frame.render_widget(Paragraph::new(lines).block(block), *rect);
-        }
-    }
-
-    fn draw_chat(&self, frame: &mut Frame<'_>, area: Rect) {
-        let [transcript, composer] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(4)]).areas(area);
-        let (meter, tone) = context_meter(self.chat.context.as_ref());
-        let mut lines = Vec::new();
-        for row in &self.chat.visit {
-            let (body, tone) = match row {
-                Row::Text(text) => (text.clone(), Tone::Text),
-                Row::Reply(text) => (format!("Assistant: {text}"), Tone::Info),
-                Row::Thinking(text) if self.thinking => (format!("Thinking: {text}"), Tone::Muted),
-                Row::Thinking(_) => ("Thinking (collapsed)".into(), Tone::Muted),
-                Row::Tool {
-                    name,
-                    detail,
-                    state,
-                    ..
-                } => (
-                    format!("[{state}] {name} {detail}"),
-                    match *state {
-                        "done" => Tone::Ok,
-                        "error" => Tone::Bad,
-                        _ => Tone::Info,
-                    },
-                ),
-            };
-            lines.extend(
-                safe(&body)
-                    .split('\n')
-                    .map(|line| Line::styled(line.to_owned(), self.palette.ink(tone))),
-            );
-        }
-        let content_width = transcript.width.saturating_sub(2);
-        let height = transcript.height.saturating_sub(2) as usize;
-        let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-        let wrapped_rows = paragraph.line_count(content_width);
-        let offset = wrapped_rows
-            .saturating_sub(height)
-            .saturating_sub(self.scrollback);
-        let title = format!("Chat · {}", safe(&self.chat.status));
-        frame.render_widget(
-            paragraph
-                .scroll((offset.min(u16::MAX as usize) as u16, 0))
-                .block(panel(&title, self.palette)),
-            transcript,
-        );
-        let prompt = if self.typing {
-            format!("> {}", self.draft)
-        } else if !self.operator() {
-            "Read-only · operator role required".into()
-        } else if self.chat.live {
-            "e Edit · Enter Queue · F2 Steer · F4 Stop".into()
-        } else {
-            "e Edit · Enter Send · n New chat".into()
-        };
-        frame.render_widget(
-            Paragraph::new(vec![
-                Line::from(safe(&prompt)),
-                Line::from(Span::styled(meter, self.palette.ink(tone))),
-            ])
-            .block(panel("Message", self.palette)),
-            composer,
-        );
-    }
-
     fn draw_inbox(&self, frame: &mut Frame<'_>, area: Rect) {
+        let d = self.display;
+        let approval = self
+            .asks
+            .get(self.ask)
+            .filter(|ask| matches!(ask, Ask::Approval { .. }));
+        let (area, detail_area) = if approval.is_some() {
+            let [list, detail] = Layout::vertical([
+                Constraint::Length(
+                    (self.asks.len().min(6) as u16 + 2).min((area.height / 2).max(3)),
+                ),
+                Constraint::Min(0),
+            ])
+            .areas(area);
+            (list, detail)
+        } else {
+            (area, Rect::ZERO)
+        };
         let mut lines = Vec::new();
         for (index, ask) in self
             .asks
             .iter()
             .enumerate()
-            .skip(self.ask.saturating_sub(3))
-            .take(6)
+            .skip(
+                self.ask
+                    .saturating_sub(usize::from(area.height.saturating_sub(3).min(3))),
+            )
+            .take(usize::from(area.height.saturating_sub(2).min(6)))
         {
             let title = match ask {
                 Ask::Approval { name, .. } => format!("[Approval] {name}"),
@@ -1136,22 +1020,9 @@ impl App {
         if self.asks.is_empty() {
             lines.push(Line::from("No pending requests."));
         }
-        if let Some(item) = self.asks.get(self.ask) {
+        if let Some(item) = self.asks.get(self.ask).filter(|_| approval.is_none()) {
             lines.push(Line::default());
             let detail = match item {
-                Ask::Approval {
-                    name,
-                    arguments,
-                    resources,
-                    ..
-                } => {
-                    let resources = if resources.is_empty() {
-                        String::new()
-                    } else {
-                        format!("\nResources: {}", json!(resources))
-                    };
-                    format!("a Approve once · d Deny\n{name}: {arguments}{resources}")
-                }
                 Ask::Interaction { item, answers } if item.kind == "question" => {
                     let q = &item.payload["questions"][answers.len()];
                     let prompt = q["question"].as_str().unwrap_or("Question");
@@ -1167,7 +1038,7 @@ impl App {
                         if self.typing {
                             format!("> {}", self.draft)
                         } else {
-                            "Enter Answer in your own words · d Decline".into()
+                            format!("Enter Answer in your own words{}d Decline", d.dot())
                         }
                     )
                 }
@@ -1177,7 +1048,7 @@ impl App {
                 lines.push(Line::from("The operator role is required to respond."));
             }
             lines.extend(
-                safe(&detail)
+                d.text(&detail)
                     .split('\n')
                     .map(|line| Line::from(line.to_owned())),
             );
@@ -1185,9 +1056,12 @@ impl App {
         frame.render_widget(
             Paragraph::new(lines)
                 .wrap(Wrap { trim: false })
-                .block(panel("Inbox · Esc returns", self.palette)),
+                .block(d.panel("Inbox (Esc returns)")),
             area,
         );
+        if let Some(approval) = approval {
+            self.draw_approval(frame, detail_area, approval, true);
+        }
     }
 }
 
@@ -1200,67 +1074,53 @@ fn card_summary(status: &CardStatus, priority: i32, deps: usize) -> String {
     format!("{label} · P{priority} · {deps} dependencies")
 }
 
-fn panel(title: &str, palette: Palette) -> Block<'static> {
-    Block::default()
-        .borders(Borders::ALL)
-        .title(format!(" {title} "))
-        .border_style(palette.ink(Tone::Muted))
-}
-
-fn safe(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
-        .collect()
-}
-
-fn context_meter(context: Option<&Value>) -> (String, Tone) {
-    let Some(context) = context else {
-        return ("Context: not measured".into(), Tone::Muted);
-    };
-    let Some(tokens) = context["tokens"].as_u64() else {
-        return ("Context: not measured".into(), Tone::Muted);
-    };
-    let prefix = if context["estimated"] == true {
-        "~"
-    } else {
-        ""
-    };
-    if let Some(window) = context["window"].as_u64().filter(|n| *n > 0) {
-        let percent = tokens.saturating_mul(100) / window;
-        let filled = (percent / 10).min(10) as usize;
-        let bar = format!("{}{}", "#".repeat(filled), "-".repeat(10 - filled));
-        (
-            format!("Context [{bar}] {prefix}{tokens} / {window} · {percent}%"),
-            if percent >= 90 {
-                Tone::Bad
-            } else if percent >= 75 {
-                Tone::Warn
-            } else {
-                Tone::Muted
-            },
-        )
-    } else {
-        (
-            format!("Context: {prefix}{tokens} tokens (limit unknown)"),
-            Tone::Muted,
-        )
-    }
-}
-
-pub async fn run(
-    client: Client,
-    theme: Theme,
-    colors: ColorMode,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut app = App::connect(client, theme, colors).await?;
+pub async fn run(client: Client, display: Display) -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = App::open(client, display).await?;
     let mut terminal = ratatui::try_init()?;
     let result = async {
+        if app.display.mouse {
+            execute!(terminal.backend_mut(), EnableMouseCapture)?;
+        }
+        let mut dirty = true;
         while !app.quit {
-            app.drain();
-            terminal.draw(|frame| app.draw(frame))?;
+            dirty |= app.drain();
+            let area = terminal.size()?;
+            dirty |= app.tick(Instant::now(), area.width, area.height);
+            if dirty {
+                terminal.draw(|frame| app.draw(frame))?;
+                dirty = false;
+            }
             if event::poll(Duration::from_millis(40))? {
-                if let Event::Key(key) = event::read()? {
-                    app.key(key).await;
+                match event::read()? {
+                    Event::Key(key) => {
+                        app.key(key).await;
+                        dirty = true;
+                    }
+                    Event::Mouse(mouse)
+                        if matches!(
+                            mouse.kind,
+                            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                        ) =>
+                    {
+                        let up = mouse.kind == MouseEventKind::ScrollUp;
+                        let key = if matches!(app.page, Page::Chat) {
+                            if up {
+                                KeyCode::PageUp
+                            } else {
+                                KeyCode::PageDown
+                            }
+                        } else if up {
+                            KeyCode::Up
+                        } else {
+                            KeyCode::Down
+                        };
+                        if !app.typing && !app.searching {
+                            app.key(KeyEvent::new(key, KeyModifiers::NONE)).await;
+                            dirty = true;
+                        }
+                    }
+                    Event::Resize(..) => dirty = true,
+                    _ => {}
                 }
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1270,6 +1130,9 @@ pub async fn run(
     .await;
     if let Some(job) = app.chat.job {
         job.abort();
+    }
+    if display.mouse {
+        let _ = execute!(terminal.backend_mut(), DisableMouseCapture);
     }
     let restored = ratatui::try_restore();
     result?;

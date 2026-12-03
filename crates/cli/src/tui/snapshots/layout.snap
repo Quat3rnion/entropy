@@ -1,0 +1,92 @@
+=== workshop-powerline / board ===
+◀ Entropy ▶◀ Motor Workshop ▶◀ s_workshop_12 ▶◀ Streaming ▶◀ halogen-v2-abliterated ▶
+ Controller: ada (Operator) · Profile: operator-default
+ ◇ ENTROPY WORKSHOP  /  Project board
+ Left/Right Column  Up/Down Card  Enter Inspect
+╭ Plan ready (1) ───────────────────╮ ╭ > Running (2) ───────────────────╮ ╭ Paused (1) ───────────────────────╮
+│ ╭───────────────────────────────╮ │ │ ╭──────────────────────────────╮ │ │ ╭───────────────────────────────╮ │
+│ │  Review task outline          │ │ │ │> Repair bench tests after    │ │ │ │  Prepare release notes        │ │
+│ │                               │ │ │ │motor calibration             │ │ │ │                               │ │
+│ │ [Plan ready] [P1]             │ │ │ │ [Running] [P2]               │ │ │ │ [Paused] [P1]                 │ │
+│ ╰───────────────────────────────╯ │ │ ╰──────────────────────────────╯ │ │ ╰───────────────────────────────╯ │
+│                                   │ │                                  │ │                                   │
+│                                   │ │ ╭──────────────────────────────╮ │ │                                   │
+│                                   │ │ │  Check power meter           │ │ │                                   │
+│                                   │ │ │                              │ │ │                                   │
+│                                   │ │ │ [Running] [P3]               │ │ │                                   │
+│                                   │ │ ╰──────────────────────────────╯ │ │                                   │
+│                                   │ │                                  │ │                                   │
+│                                   │ │                                  │ │                                   │
+│                                   │ │                                  │ │                                   │
+╰───────────────────────────────────╯ ╰──────────────────────────────────╯ ╰───────────────────────────────────╯
+[b] Board [p] Projects [c] Chat [s] Sessions [i] Inbox (0) [?] Help [q] Quit
+
+=== workshop-powerline / chat ===
+◀ Entropy ▶◀ Motor Workshop ▶◀ s_workshop_12 ▶◀ Streaming ▶◀ halogen-v2-abliterated ▶
+ Controller: ada (Operator) · Profile: operator-default
+╭ Chat · Streaming ────────────────────────────────────────────────────────────────────────────────────────────╮
+│ You:  Which bench is affected?                                                                               │
+│ Assistant:  The motor service bench.                                                                         │
+│                                                                                                              │
+│ You:  Check the failing bench tests.                                                                         │
+│Thinking (collapsed)  [t]                                                                                     │
+│┊ ≡ read [✓ done] crates/harness/src/lib.rs                                                                   │
+│┊ ⑂ git_diff [✓ done] bench/fixtures                                                                          │
+│┊ › tests [✗ failed] cargo test -p harness bench                                                              │
+│┊ ≡ grep [◐ running] bearing                                                                                  │
+│ Assistant:  The fixture uses a worn bearing. I found the matching test.                                      │
+│                                                                                                              │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭ Message ─────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│e Edit · Enter Queue · F2 Steer · F4 Stop                                                                     │
+│Context ▰▰▰▰▰▱▱▱▱▱ ~9216 / 16384 · 56%                                                                        │
+│◐ streaming...                                                                                                │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+[b] Board [p] Projects [c] Chat [s] Sessions [i] Inbox (0) [?] Help [q] Quit
+
+=== field-console / board ===
+Entropy | Motor Workshop | s_workshop_12 | Streaming | halogen-v2-abliterated
+ Controller: ada (Operator) · Profile: operator-default
+ Project board / Field Console
+ Left/Right Column  Up/Down Card  Enter Inspect
+ Plan ready (1) ─────────────────────  > Running (2) ─────────────────────  Paused (1) ─────────────────────────
+  Review task outline                 > Repair bench tests after motor       Prepare release notes
+                                      calibration
+ [Plan ready] [P1]                     [Running] [P2]                       [Paused] [P1]
+                                        Check power meter
+
+                                       [Running] [P3]
+
+
+
+
+
+
+
+
+
+b Board p Projects c Chat s Sessions i Inbox (0) ? Help q Quit
+
+=== field-console / chat ===
+Entropy | Motor Workshop | s_workshop_12 | Streaming | halogen-v2-abliterated
+ Controller: ada (Operator) · Profile: operator-default
+ Chat · Streaming ──────────────────────────────────────────────────────────────────────────────────────────────
+You: Which bench is affected?
+Assistant: The motor service bench.
+
+You: Check the failing bench tests.
+Thinking (collapsed)  [t]
+  read [✓ done] crates/harness/src/lib.rs
+  git_diff [✓ done] bench/fixtures
+  tests [✗ failed] cargo test -p harness bench
+  grep [◐ running] bearing
+Assistant: The fixture uses a worn bearing. I found the matching test.
+
+
+
+ Message ───────────────────────────────────────────────────────────────────────────────────────────────────────
+e Edit · Enter Queue · F2 Steer · F4 Stop
+Context ▰▰▰▰▰▱▱▱▱▱ ~9216 / 16384 · 56%
+◐ streaming...
+b Board p Projects c Chat s Sessions i Inbox (0) ? Help q Quit
+

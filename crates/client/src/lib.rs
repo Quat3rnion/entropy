@@ -221,6 +221,16 @@ pub struct Approval {
     pub request_id: String,
     pub arguments: Value,
     pub resources: Vec<Value>,
+    #[serde(default)]
+    pub remember_options: Vec<String>,
+}
+
+/// A scope the controller can offer for a remembered approval.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalScope {
+    Session,
+    Project,
 }
 
 #[derive(Debug, Deserialize)]
@@ -450,6 +460,24 @@ impl Client {
             Method::POST,
             &["permissions", "approvals", id, action],
             Some(&json!({})),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Approve once, or remember the approval at an advertised scope.
+    pub async fn approve_with_scope(
+        &self,
+        id: &str,
+        scope: Option<ApprovalScope>,
+    ) -> Result<(), Error> {
+        let Some(scope) = scope else {
+            return self.decide_approval(id, true).await;
+        };
+        self.request(
+            Method::POST,
+            &["permissions", "approvals", id, "approve"],
+            Some(&json!({"remember": scope})),
         )
         .await?;
         Ok(())
