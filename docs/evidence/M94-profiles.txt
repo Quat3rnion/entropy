@@ -1,0 +1,73 @@
+M94: Profiles and specialist bots
+Worktree: lane/profiles, base 24638ad. Changes left unstaged.
+
+Behavior
+
+- Each project gets General without copying its existing data. The controller
+  adds a General owner to old cards, sessions, and schedules. The original
+  memory database stays with General.
+- A specialist has its own memory database, its own instruction directory,
+  and its own workstation and terminal identity. Chat, card phases, child
+  sessions, and scheduled runs bind the profile before they call a model.
+  Switching requires an idle chat. The switch clears the cached instructions,
+  not the transcript. The next turn recalls from the selected database.
+- Tool authorization intersects the profile rules with the project and agent
+  ceilings. The controller checks skills by trusted catalog ID and checks
+  named secret references before decrypting them, including when preparing a
+  named run environment. Provider credentials used by the controller for
+  inference are not named secrets and are not sent to worker commands.
+- A profile clone copies settings but not its memory or schedules. An archive
+  stops new runs. The scheduler disables due archived-profile schedules and
+  card schedules whose owner no longer matches. Profile edits, chat switches,
+  and owner changes require the operator role.
+- Control Center shows specialist settings and grants. Chat has a profile
+  picker and asks for confirmation on a leading @Profile mention. Card
+  Overview has a searchable owner field. Prompt schedules can select a
+  profile. The controller exports a mention resolver for a future gateway.
+- A controller with specialists requires command confinement and disables
+  host networking for worker commands to protect its profile data. Specialists
+  do not use the shared messaging identity, arbitrary local MCP processes,
+  browser or web-fetch transports, legacy session recovery, card delegation,
+  or the legacy chat command and direct tool-action paths. Child sessions
+  started by the model use the parent's profile and permission ceilings.
+
+Red and initial verification
+
+- `cargo test -p harness --test m94_profiles` failed with HTTP 404 on the
+  profile catalog before implementation. The first catalog-only green
+  run passed.
+- An interim workspace run passed: 597 passed, 0 failed, 4 ignored.
+  M84 passed 9/9 and M89 passed 9/9. This run preceded the final hardening
+  and the explicit old-schema migration test.
+- `npm test`: 491 passed, 0 failed. `npm run build`: passed. Vite reported
+  a bundle size warning.
+- `GREP='m794 ' web/test/browser/scratch.sh`: 6 passed, 0 failed, 0
+  skipped, using a scratch controller and intercepted writes. Desktop and
+  mobile screenshots: /arboretum/entropy-m94-shots/m794-{profiles,chat}-*.png.
+- `SUITES=settings GREP='schedules' web/test/browser/scratch.sh`: 13 passed.
+
+Focused Rust verification
+
+- `cargo test -p harness --test m94_profiles --test m89_planner_editor
+  --test m84_spend_limits --no-fail-fast`: M94 7 passed, 1 ignored; M89
+  9 passed; M84 9 passed.
+- `cargo test -p harness --test m94_profiles
+  live_halogen_answers_from_each_private_memory -- --ignored --nocapture`:
+  1 passed. The no-auth Halogen endpoint returned `amber-wombat` for
+  Alpha and `violet-gecko` for Beta. Neither answer contained the other fact.
+- `cargo fmt --all -- --check` and `git diff --check`: passed.
+
+Workspace verification
+
+- `cargo test --workspace --no-fail-fast`: 599 passed, 0 failed, 4 ignored.
+  Neither the known M2.5 SIGABRT nor the stop-to-join timing failure
+  reproduced in this run. The later terminal-summary scope adjustment
+  was checked by rerunning the focused suites.
+- Restored M1.5, M2.5, and M7.4 generated evidence and web/dist.
+
+Rust service settings
+
+All heavy Rust commands use build-gate.sh quiet in a regular transient
+user service, with LimitNOFILE=65536, TMPDIR=/arboretum,
+CARGO_TARGET_DIR=/arboretum/entropy-wt-profiles-target, CARGO_BUILD_JOBS=2,
+CARGO_PROFILE_TEST_DEBUG=0, and CARGO_PROFILE_DEV_DEBUG=0.

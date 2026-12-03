@@ -694,8 +694,17 @@ impl Controller {
         root: &Path,
         settings: &ProjectSettings,
         cancellation: Option<&Cancellation>,
+        profile: &crate::profiles::Profile,
     ) -> Result<Option<Runtime>> {
-        self.environment_for_worker(card, worker, root, settings, cancellation, None)
+        self.environment_for_worker(
+            card,
+            worker,
+            root,
+            settings,
+            cancellation,
+            None,
+            Some(profile),
+        )
     }
 
     pub(crate) fn environment_for_recipe(
@@ -706,7 +715,7 @@ impl Controller {
         settings: &ProjectSettings,
         named: Option<(&str, &str)>,
     ) -> Result<Option<Runtime>> {
-        self.environment_for_worker(card, worker, root, settings, None, named)
+        self.environment_for_worker(card, worker, root, settings, None, named, None)
     }
 
     fn environment_for_worker(
@@ -717,6 +726,7 @@ impl Controller {
         settings: &ProjectSettings,
         cancellation: Option<&Cancellation>,
         named: Option<(&str, &str)>,
+        profile: Option<&crate::profiles::Profile>,
     ) -> Result<Option<Runtime>> {
         let store = &self.environments;
         let scope;
@@ -741,6 +751,7 @@ impl Controller {
                 pinned,
                 cancellation,
                 heartbeat,
+                profile,
             );
         }
         let selected = match named {
@@ -777,6 +788,7 @@ impl Controller {
             snapshot.clone(),
             cancellation,
             heartbeat,
+            profile,
         )?;
         store.pin(card, attempt, snapshot.as_ref())?;
         Ok(runtime)
@@ -787,12 +799,14 @@ impl Controller {
         card: &Card,
         attempt: &str,
     ) -> Result<Option<Runtime>> {
+        let profile = self.profiles.get(&card.project_id, &card.owner_profile)?;
         self.open_environment(
             &card.project_id,
             attempt,
             self.environments.pinned(attempt)?.flatten(),
             None,
             None,
+            Some(&profile),
         )
     }
 
@@ -803,6 +817,7 @@ impl Controller {
         snapshot: Option<Snapshot>,
         cancellation: Option<&Cancellation>,
         heartbeat: Option<Arc<Heartbeat>>,
+        profile: Option<&crate::profiles::Profile>,
     ) -> Result<Option<Runtime>> {
         snapshot
             .map(|snapshot| {
@@ -811,7 +826,7 @@ impl Controller {
                     .iter()
                     .map(|(key, reference)| {
                         self.secrets
-                            .resolve_named(project, reference)
+                            .resolve_for_profile(project, reference, profile)
                             .map(|value| (key.clone(), value))
                     })
                     .collect::<Result<Env>>()?;

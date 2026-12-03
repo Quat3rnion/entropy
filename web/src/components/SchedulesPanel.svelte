@@ -12,11 +12,14 @@
   import RoleNeed from './RoleNeed.svelte';
   const adminNeed = $derived(need('POST', '/schedules'));
   import {api, post, del, enc} from '../lib/api.js';
+  import {profileOptions, profilesPath} from '../lib/profiles.js';
   import {projectOptions, cardOptions, relTime, clock, shortId, redactText} from '../lib/format.js';
   import {UNITS, blankSchedule, scheduleProblem, schedulePayload, frequentWarning, kindText, normaliseKind, sortSchedules, targetOf, runResult, runsSummary} from '../lib/settings.js';
 
   let project = $state(ui.project), list = $state(null), err = $state(''), cards = $state(null), cardsErr = $state(''), f = $state({...blankSchedule(), project: ui.project}), showForm = $state(false), actionErr = $state('');
   let results = $state({}), dueRuns = $state(null);
+  let profiles = $state(null), profileError = $state(''), profile = $state('');
+  const profileChoices = $derived(profileOptions(profiles));
   const uid = Math.random().toString(36).slice(2, 7);
   let token = 0, ctoken = 0;
   const rows = $derived(projectRows().rows);
@@ -39,11 +42,20 @@
   onMount(() => { load(); });
   $effect(() => { project; load(); });
   $effect(() => { loadCards(project); });
+  $effect(() => {
+    const pid = project;
+    profiles = null; profileError = ''; profile = '';
+    if (!pid) return;
+    let active = true;
+    api(profilesPath(pid)).then(r => { if (active) profiles = r.profiles; })
+      .catch(e => { if (active) profileError = e.status === 404 ? 'This controller does not have profiles.' : e.message; });
+    return () => { active = false; };
+  });
   // The form's project follows the list's project until the operator changes it there.
   $effect(() => { f.project = project; f.card = ''; });
 
   async function run(fn, msg, target) { actionErr = ''; const ok = await submit(fn, msg, target); if (!ok) actionErr = ui.failure; else await load(); return ok; }
-  const create = async () => { if (problem) return; const ok = await run(() => post('/schedules', schedulePayload(f)), 'Schedule created.', f.target === 'prompt' ? 'prompt schedule' : (cardTitle(f.card) ?? 'schedule')); if (ok) { showForm = false; f = {...blankSchedule(), project}; } };
+  const create = async () => { if (problem) return; const ok = await run(() => post('/schedules', {...schedulePayload(f), ...(f.target === 'prompt' && profile ? {profile_id: profile} : {})}), 'Schedule created.', f.target === 'prompt' ? 'prompt schedule' : (cardTitle(f.card) ?? 'schedule')); if (ok) { showForm = false; f = {...blankSchedule(), project}; profile = ''; } };
   // The answer is the run itself. It is kept per schedule and shown under it, ok or not; a failed run is not an error of this page.
   const runNow = s => run(async () => { const r = await post(`/schedules/${enc(s.id)}/run`, {}); results[s.id] = {at: Date.now(), res: runResult(r), raw: r}; return r; }, r => (runResult(r).known ? (r.ok ? 'Schedule ran.' : 'Schedule ran and failed. See the result under it.') : 'The controller accepted the request but returned no run result.'), short(s));
   const runDue = () => run(async () => { const r = await post('/schedules/run-due', {}); dueRuns = {at: Date.now(), runs: Array.isArray(r) ? r : []}; for (const x of dueRuns.runs) results[x.schedule_id] = {at: Date.now(), res: runResult(x), raw: x}; return r; }, r => { const m = runsSummary(r); return m.n ? `Ran ${m.n} due ${m.n === 1 ? 'schedule' : 'schedules'}: ${m.ok} ok, ${m.failed} failed.` : 'No schedule was due.'; }, 'due schedules');
@@ -75,11 +87,13 @@
         <ul class="plain stack tight" aria-label="Schedules of {projectLabel(project)}">
           {#each rowsSorted as s (s.id)}
             {@const k = normaliseKind(s.kind)}{@const t = targetOf(s)}{@const r = results[s.id]}
+            {@const owner = profiles?.find(row => row.id === s.profile_id)}
             <li class="item-card" data-schedule={s.id} data-enabled={String(s.enabled)} data-target={t?.type ?? 'unknown'}>
               <div class="between"><b data-sched-card>{#if t?.type === 'prompt'}<span class="badge plain">prompt</span> {redactText(t.text).slice(0, 120)}{redactText(t.text).length > 120 ? '...' : ''}{:else}{name(s)}{/if}</b>
                 <span class="badges"><span class="badge" data-tone={s.enabled ? 'ok' : 'warn'} data-sched-state><span class="shape" aria-hidden="true"></span>{s.enabled ? 'enabled' : 'disabled'}</span><span class="badge plain" data-sched-kind>{kindText(k)}</span></span></div>
               <dl class="kv small-kv">
-                <dt>Runs</dt><dd data-sched-target>{t?.type === 'prompt' ? 'a prompt sent to orchestrator chat' : t?.type === 'card' ? 'a card, readied and dispatched' : 'unknown target'}</dd>
+                <dt>Runs</dt><dd data-sched-target>{t?.type === 'prompt' ? (s.profile_id && s.profile_id !== 'general' ? 'a prompt sent to the selected profile' : 'a prompt sent to orchestrator chat') : t?.type === 'card' ? 'a card, readied and dispatched' : 'unknown target'}</dd>
+                {#if s.profile_id}<dt>Profile</dt><dd>{owner?.name ?? 'Unavailable'}{owner?.archived ? ' (archived)' : ''}</dd>{/if}
                 <dt>Next</dt><dd data-next>{#if s.enabled}<time datetime={s.next_at} title={clock(s.next_at)}>{relTime(s.next_at, ui.now)}</time> <span class="faint">{clock(s.next_at)}</span>{:else}<span class="muted">not while disabled</span>{/if}</dd>
                 <dt>Last run</dt><dd data-last>{#if s.last_at}<time datetime={s.last_at} title={clock(s.last_at)}>{relTime(s.last_at, ui.now)}</time>{:else}<span class="muted">never</span>{/if}</dd>
                 {#if t?.type === 'card'}<dt>Card</dt><dd><code class="faint">{shortId(t.id)}</code></dd>{/if}
@@ -115,7 +129,9 @@
           <Combo label="Card to run" bind:value={f.card} options={cardOptions(cards)} loading={cards === null && !cardsErr && !!project} error={cardsErr} empty="This project has no cards." placeholder="Search cards by title" />
           <p class="hint xs"><InfoNote topic="card schedules">The controller readies the card and dispatches it when the schedule runs. It is dispatched only if the dispatch plan allows it, and the result says so.</InfoNote></p>
         {:else}
-          <label class="field"><span>Prompt (sent to orchestrator chat)</span><textarea rows="4" bind:value={f.prompt} data-sched-prompt></textarea></label>
+          <Combo label="Schedule profile" bind:value={profile} options={profileChoices} loading={profiles === null && !profileError}
+            error={profileError} placeholder="Use General" clearable empty="No active profiles." />
+          <label class="field"><span>Prompt (sent to the selected profile)</span><textarea rows="4" bind:value={f.prompt} data-sched-prompt></textarea></label>
           <p class="hint xs">A prompt cannot hold a secret: nothing here is encrypted.<InfoNote topic="prompt schedules">Sent as one chat message to the orchestrator of this project. The controller picks the model as chat does with no model chosen: the route <code>orchestrator</code>, the route of this project, then the first enabled provider with a credential and a default model. At a provider's concurrency cap the prompt is queued and runs later. A prompt cannot hold a secret: nothing here is encrypted.</InfoNote></p>
         {/if}
         <div class="field"><span id="st-{uid}">Repeat</span>

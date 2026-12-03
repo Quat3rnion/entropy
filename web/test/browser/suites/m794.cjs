@@ -1,0 +1,151 @@
+const {suite, assert} = require('../lib.cjs');
+const {json} = require('./_shared.cjs');
+const H = require('./orchestrator.cjs').helpers;
+
+const baseProfile = {
+  archived: false, description: '', avatar: '', agent: null,
+  permissions: {default: 'deny', rules: [], order: 'last_match'},
+  skill_ids: [], secret_refs: []
+};
+
+async function mock(t, role = 'operator') {
+  const project = t.data.projectId;
+  const path = `/api/projects/${project}/profiles`;
+  const card = {...t.data.cards[0], status: 'draft', title: 'Profile test card', owner_profile: 'general'};
+  const rows = [
+    {...baseProfile, id: 'general', name: 'general'},
+    {...baseProfile, id: 'prof-build', name: 'Build', description: 'Works on build requests', skill_ids: ['skill-build'], secret_refs: ['registry']},
+    {...baseProfile, id: 'prof-old', name: 'Retired', archived: true}
+  ];
+  const calls = [];
+  const record = (route, path) => {
+    const body = route.request().postDataJSON();
+    calls.push([path, body]);
+    return body;
+  };
+  await t.page.route('**/api/auth/state', route => json(route, {required: true, has_users: true, principal: {id: role, name: role, role}}));
+  await t.page.route(`**${path}`, route => {
+    if (route.request().method() === 'GET') return json(route, {profiles: rows, schedules: []});
+    const row = {...baseProfile, ...record(route, 'create'), id: 'prof-new'};
+    rows.push(row);
+    return json(route, row, 201);
+  });
+  await t.page.route(`**${path}/choices`, route => json(route, {agents: [], orchestrator: 'orchestrator', skills: [{id: 'skill-build', name: 'Build checklist'}], secret_refs: ['registry']}));
+  await t.page.route(`**${path}/prof-new`, route => {
+    Object.assign(rows.find(row => row.id === 'prof-new'), record(route, 'edit'));
+    return json(route, rows.find(row => row.id === 'prof-new'));
+  });
+  await t.page.route(`**${path}/prof-new/clone`, route => {
+    const clone = {...rows.find(row => row.id === 'prof-new'), id: 'prof-copy', ...record(route, 'clone')};
+    rows.push(clone);
+    return json(route, clone, 201);
+  });
+  await t.page.route(`**${path}/prof-copy/archive`, route => {
+    record(route, 'archive');
+    const copy = rows.find(row => row.id === 'prof-copy');
+    copy.archived = true;
+    return json(route, copy);
+  });
+  await t.page.route('**/api/board?*', route => json(route, {cards: [card], decisions: []}));
+  await t.page.route(`**/api/projects/${project}/cards`, route => json(route, [card]));
+  await t.page.route(`**/api/cards/${card.id}`, route => json(route, card));
+  await t.page.route(`**/api/cards/${card.id}/profile`, route => {
+    card.owner_profile = record(route, 'card').profile_id;
+    return json(route, card);
+  });
+  return {card, calls};
+}
+
+async function settings(t) {
+  await t.open({view: 'settings'});
+  await t.page.getByRole('navigation', {name: 'Control Center sections'}).getByRole('button', {name: 'Profiles', exact: true}).click();
+  await t.page.locator('[data-profile=prof-build]').waitFor();
+}
+
+module.exports = suite('m794', [
+  {name: 'm794 specialist settings: grants, create, edit, clone and archive', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], fn: async t => {
+    const {calls} = await mock(t);
+    await settings(t);
+    const build = t.page.locator('[data-profile=prof-build]');
+    assert.match(await build.innerText(), /Build checklist/);
+    assert.match(await build.innerText(), /registry/);
+    await H.noOverflow(t);
+    await t.shot(`m794-profiles-${t.vpName}.png`);
+    await t.page.getByRole('button', {name: 'Create profile'}).click();
+    await t.page.getByLabel('Profile name').fill('Support');
+    await t.page.getByRole('checkbox', {name: 'registry'}).check();
+    await t.page.getByRole('button', {name: 'Save profile'}).click();
+    const row = t.page.locator('[data-profile=prof-new]');
+    await row.getByText('Support', {exact: true}).waitFor();
+    await row.getByRole('button', {name: 'Edit'}).click();
+    await t.page.getByLabel('Description', {exact: true}).fill('Answers support requests');
+    await t.page.getByRole('button', {name: 'Save profile'}).click();
+    await row.getByText('Answers support requests').waitFor();
+    await row.getByRole('button', {name: 'Clone'}).click();
+    await t.page.getByLabel('Profile name').fill('Support-Copy');
+    await t.page.getByRole('button', {name: 'Save profile'}).click();
+    const copy = t.page.locator('[data-profile=prof-copy]');
+    await copy.getByRole('button', {name: 'Archive', exact: true}).click();
+    await copy.getByRole('button', {name: 'Confirm archive'}).click();
+    await copy.getByText('Archived', {exact: true}).waitFor();
+    assert.deepEqual(calls.map(([op]) => op), ['create', 'edit', 'clone', 'archive']);
+    assert.deepEqual(calls[0][1].secret_refs, ['registry']);
+  }},
+  {name: 'm794 a viewer can see grants but cannot edit', needs: ['project', 'cards'], fn: async t => {
+    const {calls} = await mock(t, 'viewer');
+    await settings(t);
+    assert(await t.page.getByRole('button', {name: 'Create profile'}).isDisabled());
+    await t.page.locator('[data-profiles] [data-role-need=operator]').waitFor();
+    assert.deepEqual(calls, []);
+  }},
+  {name: 'm794 chat switch requires mention confirmation and retains transcript', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], fn: async t => {
+    await mock(t);
+    const id = 'ses-profile-fixture';
+    const session = {...H.SESS(id, 'Profile chat'), profile_id: 'general'};
+    const calls = [];
+    await t.page.route('**/api/sessions?project=*', route => json(route, [session]));
+    await t.page.route(`**/api/sessions/${id}/transcript`, route => json(route, [{role: 'assistant', at: new Date().toISOString(), text: 'Earlier reply stays.'}]));
+    await t.page.route(`**/api/sessions/${id}/profile`, route => {
+      const body = route.request().postDataJSON();
+      calls.push(['switch', body]);
+      session.profile_id = body.profile_id;
+      return json(route, session);
+    });
+    await t.page.route('**/api/chat/stream', route => {
+      calls.push(['chat', route.request().postDataJSON()]);
+      return route.fulfill({contentType: 'text/event-stream', body: 'event: done\ndata: {"text":"New specialist reply.","tool_calls":[],"actions":[]}\n\n'});
+    });
+    await H.chatOpen(t);
+    await H.pick(t, 'Record in session', /Profile chat/);
+    await H.conv(t).getByText('Earlier reply stays.').waitFor();
+    const draft = H.composer(t);
+    await draft.fill('@Build Check the compiler');
+    await t.page.getByRole('button', {name: 'Send', exact: true}).click();
+    const dialog = t.page.getByRole('dialog', {name: 'Switch to Build?'});
+    await dialog.waitFor();
+    assert.deepEqual(calls, []);
+    await dialog.getByRole('button', {name: 'Switch profile'}).click();
+    await t.page.locator('[data-active-profile]').filter({hasText: /^Build$/}).waitFor();
+    await H.conv(t).getByText('New specialist reply.').waitFor();
+    assert(await H.conv(t).getByText('Earlier reply stays.').isVisible());
+    assert.deepEqual(calls[0], ['switch', {profile_id: 'prof-build'}]);
+    assert.equal(calls[1][1].profile_id, 'prof-build');
+    assert.equal(calls[1][1].input, 'Check the compiler');
+    await H.noOverflow(t);
+    await t.shot(`m794-chat-${t.vpName}.png`);
+  }},
+  {name: 'm794 card owner is chosen from the active profiles', needs: ['project', 'cards'], fn: async t => {
+    const {card, calls} = await mock(t);
+    await t.open();
+    await t.openDrawer(card.title);
+    const select = t.page.getByRole('combobox', {name: 'Owner profile'});
+    await select.click();
+    await select.fill('Retired');
+    assert.equal(await t.page.getByRole('option', {name: 'Retired', exact: true}).count(), 0);
+    await select.fill('Bui');
+    await t.page.getByRole('option', {name: /Build/}).click();
+    await t.page.getByRole('button', {name: 'Save owner profile'}).click();
+    await t.page.getByText('Owner profile saved.', {exact: true}).first().waitFor();
+    assert.deepEqual(calls, [['card', {profile_id: 'prof-build'}]]);
+  }}
+]);

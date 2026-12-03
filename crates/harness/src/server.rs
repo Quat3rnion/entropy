@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tiny_http::{Header, Method, Response, StatusCode};
 
+mod profiles;
 mod recipes;
 mod transfers;
 
@@ -419,6 +420,9 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            (method, ["api", "projects", project, "profiles", rest @ ..]) => {
+                self.handle_profiles(method, project, rest, body)
+            }
             ("GET", ["api", "schedules"]) => {
                 let project = query_param(path, "project");
                 match self.controller.schedules.list(project.as_deref()) {
@@ -457,22 +461,45 @@ impl Api {
                 };
                 let from = chrono::Utc::now();
                 let project_id = payload["project_id"].as_str().unwrap_or("");
-                let created = if payload["target"]["type"].as_str() == Some("prompt") {
-                    self.controller.schedules.create_prompt(
+                let created = (|| {
+                    use crate::scheduler::ScheduleTarget;
+                    let requested = payload["profile_id"].as_str();
+                    let (target, profile) = if payload["target"]["type"].as_str() == Some("prompt")
+                    {
+                        (
+                            ScheduleTarget::Prompt {
+                                text: payload["target"]["text"].as_str().unwrap_or("").into(),
+                            },
+                            self.controller.active_profile(
+                                project_id,
+                                requested.unwrap_or(crate::profiles::GENERAL),
+                            )?,
+                        )
+                    } else {
+                        let id = payload["target"]["id"]
+                            .as_str()
+                            .or_else(|| payload["card_id"].as_str())
+                            .unwrap_or("");
+                        let card = self.controller.board.card(id).map_err(|e| e.to_string())?;
+                        if card.project_id != project_id
+                            || requested.is_some_and(|p| p != card.owner_profile)
+                        {
+                            return Err("Choose a card owned by the schedule profile.".into());
+                        }
+                        (
+                            ScheduleTarget::Card { id: id.into() },
+                            self.controller
+                                .active_profile(project_id, &card.owner_profile)?,
+                        )
+                    };
+                    self.controller.schedules.create_for_profile(
+                        &target,
                         project_id,
-                        payload["target"]["text"].as_str().unwrap_or(""),
                         kind,
                         from,
+                        &profile.id,
                     )
-                } else {
-                    let card_id = payload["target"]["id"]
-                        .as_str()
-                        .or_else(|| payload["card_id"].as_str())
-                        .unwrap_or("");
-                    self.controller
-                        .schedules
-                        .create(card_id, project_id, kind, from)
-                };
+                })();
                 match created {
                     Ok(schedule) => (201, serde_json::to_string(&schedule).unwrap_or_default()),
                     Err(err) => bad(&err),
@@ -598,23 +625,31 @@ impl Api {
                         seconds: payload["kind"]["seconds"].as_u64().unwrap_or(86400),
                     }
                 };
-                let project = self
-                    .controller
-                    .board
-                    .card(card_id)
-                    .ok()
-                    .map(|card| card.project_id);
-                let project_id = payload["project_id"]
-                    .as_str()
-                    .map(str::to_string)
-                    .or(project)
-                    .unwrap_or_default();
-                match self.controller.schedules.create(
-                    card_id,
-                    &project_id,
-                    kind,
-                    chrono::Utc::now(),
-                ) {
+                let created = (|| {
+                    let card = self
+                        .controller
+                        .board
+                        .card(card_id)
+                        .map_err(|err| err.to_string())?;
+                    if payload["project_id"]
+                        .as_str()
+                        .is_some_and(|id| id != card.project_id)
+                    {
+                        return Err("The scheduled card belongs to another project.".into());
+                    }
+                    self.controller
+                        .active_profile(&card.project_id, &card.owner_profile)?;
+                    self.controller.schedules.create_for_profile(
+                        &crate::scheduler::ScheduleTarget::Card {
+                            id: (*card_id).into(),
+                        },
+                        &card.project_id,
+                        kind,
+                        chrono::Utc::now(),
+                        &card.owner_profile,
+                    )
+                })();
+                match created {
                     Ok(schedule) => (201, serde_json::to_string(&schedule).unwrap_or_default()),
                     Err(err) => bad(&err),
                 }
@@ -1868,8 +1903,19 @@ impl Api {
                     payload["route_key"].as_str(),
                     &attachments,
                     None,
+                    payload["profile_id"].as_str(),
                 ) {
                     Ok(response) => ok(json!(response)),
+                    Err(err) => bad(&err),
+                }
+            }
+            ("PUT", ["api", "sessions", id, "profile"]) => {
+                let payload: Value = serde_json::from_str(body).unwrap_or_default();
+                let Some(profile) = payload["profile_id"].as_str() else {
+                    return bad("Select a profile.");
+                };
+                match self.controller.switch_chat_profile(id, profile) {
+                    Ok(session) => ok(json!(session)),
                     Err(err) => bad(&err),
                 }
             }
@@ -2286,6 +2332,28 @@ impl Api {
                 match self.controller.board.card(card_id) {
                     Ok(card) => ok(self.card_with_forge_wait(&card)),
                     Err(err) => not_found(&err.to_string()),
+                }
+            }
+            ("PUT", ["api", "cards", card_id, "profile"]) => {
+                let payload: Value = serde_json::from_str(body).unwrap_or_default();
+                let result = (|| -> Result<_, String> {
+                    let card = self
+                        .controller
+                        .board
+                        .card(card_id)
+                        .map_err(|err| err.to_string())?;
+                    let id = payload["profile_id"]
+                        .as_str()
+                        .ok_or("Select an owner profile.")?;
+                    self.controller.active_profile(&card.project_id, id)?;
+                    self.controller
+                        .board
+                        .set_owner_profile(card_id, id)
+                        .map_err(|err| err.to_string())
+                })();
+                match result {
+                    Ok(card) => ok(self.card_with_forge_wait(&card)),
+                    Err(err) => bad(&err),
                 }
             }
             ("GET", ["api", "cards", card_id, "publish"]) => {
@@ -2706,7 +2774,23 @@ impl Api {
                 let agent = payload["agent"].as_str().unwrap_or("worker");
                 let project = payload["project"].as_str().unwrap_or("");
                 let goal = payload["goal"].as_str().unwrap_or("");
-                match self.controller.sessions.create(agent, project, goal) {
+                let created = if let Some(id) = payload["profile_id"].as_str() {
+                    self.controller
+                        .active_profile(project, id)
+                        .and_then(|profile| {
+                            let agent = self.controller.profile_agent(&profile)?;
+                            self.controller
+                                .sessions
+                                .create_profile(&agent.name, project, goal, id)
+                                .map_err(|e| e.to_string())
+                        })
+                } else {
+                    self.controller
+                        .sessions
+                        .create(agent, project, goal)
+                        .map_err(|e| e.to_string())
+                };
+                match created {
                     Ok(session) => (201, serde_json::to_string(&session).unwrap_or_default()),
                     Err(err) => bad(&err.to_string()),
                 }
@@ -4000,11 +4084,17 @@ impl Api {
                         .board
                         .project(project)
                         .map_err(|err| err.to_string())?;
-                    let agent = self.controller.agents.global()?;
+                    let profile = self.controller.active_profile(
+                        project,
+                        payload["profile_id"]
+                            .as_str()
+                            .unwrap_or(crate::profiles::GENERAL),
+                    )?;
+                    let agent = self.controller.profile_agent(&profile)?;
                     Some(
                         self.controller
                             .sessions
-                            .create(&agent.name, project, "Operator chat")
+                            .create_profile(&agent.name, project, "Operator chat", &profile.id)
                             .map_err(|err| err.to_string())?,
                     )
                 } else {
@@ -4033,6 +4123,7 @@ impl Api {
             payload["route_key"].as_str(),
             attachments,
             Some(&mut forward),
+            payload["profile_id"].as_str(),
         );
         match result {
             Ok(mut response) => {

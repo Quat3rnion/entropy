@@ -287,6 +287,20 @@ pub(crate) fn reserved_env(name: &str) -> bool {
 }
 
 impl Sandbox {
+    pub(crate) fn holds_profile_state(&self) -> bool {
+        self.state_dir
+            .as_ref()
+            .is_some_and(|state| state.join("profile-memory").is_dir())
+    }
+
+    fn mode(&self) -> Mode {
+        if self.holds_profile_state() {
+            Mode::Required
+        } else {
+            self.settings.sandbox.mode
+        }
+    }
+
     pub fn assert_root(&self, root: &Path) -> Result<(), String> {
         self.mount_paths(root).map(|_| ())
     }
@@ -311,7 +325,7 @@ impl Sandbox {
     }
 
     fn fallback_reason(&self, reason: String) -> Result<String, String> {
-        if self.settings.sandbox.mode == Mode::Required || self.settings.network_forbidden() {
+        if self.mode() == Mode::Required || self.settings.network_forbidden() {
             return Err(format!("worker sandbox required: {reason}"));
         }
         Ok(reason)
@@ -345,7 +359,7 @@ impl Sandbox {
             return Err("Streaming subprocesses are not available in Docker environments.".into());
         }
         let (root, protected) = self.mount_paths(root)?;
-        let reason = if self.settings.sandbox.mode == Mode::Off {
+        let reason = if self.mode() == Mode::Off {
             "project sandbox.mode is off".into()
         } else {
             let (bwrap, status) = detect();
@@ -423,6 +437,10 @@ impl Sandbox {
     ) -> Result<WorkerOutput, String> {
         let (root, protected) = self.mount_paths(root)?;
         if let Some(environment) = &self.environment {
+            let mut settings = self.settings.clone();
+            if self.holds_profile_state() {
+                settings.sandbox.network = Network::None;
+            }
             return environment.run(
                 &root,
                 program,
@@ -430,13 +448,13 @@ impl Sandbox {
                 secrets,
                 writable_files,
                 target,
-                &self.settings,
+                &settings,
                 cancellation,
             );
         }
         let check_mount = |path: &Path| check_mount(&protected, path);
 
-        let mode = self.settings.sandbox.mode;
+        let mode = self.mode();
         let reason = if mode == Mode::Off {
             "project sandbox.mode is off".to_string()
         } else {
@@ -489,9 +507,7 @@ impl Sandbox {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn confined(&self) -> bool {
-        self.environment.is_none()
-            && self.settings.sandbox.mode != Mode::Off
-            && detect().1.available
+        self.environment.is_none() && self.mode() != Mode::Off && detect().1.available
     }
 
     #[cfg(target_os = "linux")]
@@ -562,7 +578,7 @@ impl Sandbox {
         let (root, protected) = self.mount_paths(root)?;
         let (bwrap, status) = detect();
         let fds: Vec<_> = files.iter().map(|file| file.as_raw_fd()).collect();
-        if self.settings.sandbox.mode == Mode::Off || !status.available {
+        if self.mode() == Mode::Off || !status.available {
             return Err("terminal state requires a confined worker".into());
         }
         let (output, interrupted) = self
@@ -606,8 +622,9 @@ impl Sandbox {
         use std::io::{Seek, Write};
         use std::os::fd::{AsRawFd, FromRawFd};
 
-        let network =
-            !self.settings.network_forbidden() && self.settings.sandbox.network == Network::Host;
+        let network = !self.holds_profile_state()
+            && !self.settings.network_forbidden()
+            && self.settings.sandbox.network == Network::Host;
         let mut command = base_command(bwrap, network);
         if workstation.is_some_and(crate::workstation::Run::overlay) {
             // Wait on the namespace's init directly. Otherwise bwrap's reaper

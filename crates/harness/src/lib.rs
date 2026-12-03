@@ -68,6 +68,7 @@ pub mod plugin_api;
 pub mod plugins;
 pub mod policy;
 pub mod pricing;
+pub mod profiles;
 pub mod provider_capabilities;
 pub mod provider_config;
 pub mod provider_presets;

@@ -22,7 +22,7 @@
 
   let {text = $bindable(''), sid = '', project = '', commands = null, skills = null, tools = null, sending = false, usage = null, usageErr = '', usageScope = 'all',
     onsend, onslash, onstart, cmdErr = '', cmdLoading = false, skillErr = '', toolErr = '', catalogLine = '', streaming = false, onstop, picker, meter,
-    agents = [], stopping = false, locked = '', guidanceSession = '', queueRevision = 0, oninject} = $props();
+    agents = [], stopping = false, locked = '', specialist = '', guidanceSession = '', queueRevision = 0, oninject} = $props();
   let injecting = $state(false);
 
   let caret = $state(0), dismissed = $state(false), active = $state(0), area = $state(), fileInput = $state();
@@ -240,7 +240,7 @@
       <textarea bind:this={area} bind:value={text} rows="2" role="combobox" aria-label="Message to the orchestrator" aria-autocomplete="list" aria-expanded={open} aria-controls={open ? `sug-${uid}` : undefined}
         aria-describedby={hint ? `command-hint-${uid}` : undefined}
         aria-activedescendant={open ? `sug-${uid}-${active}` : undefined} aria-haspopup="listbox" spellcheck="false"
-        disabled={!!locked} placeholder={locked || 'Message the orchestrator. / commands, $ skills, @ agents and tools, + attach'} oninput={oninput} onkeydown={keydown} onkeyup={sync} onclick={sync} onselect={sync} onpaste={paste}></textarea></label>
+        disabled={!!locked} placeholder={locked || (specialist ? `Message ${specialist}. $ skills, @ profiles, + attach` : 'Message the orchestrator. / commands, $ skills, @ agents and tools, + attach')} oninput={oninput} onkeydown={keydown} onkeyup={sync} onclick={sync} onselect={sync} onpaste={paste}></textarea></label>
     {#if dragOver}<div class="drop-hint" aria-hidden="true">Drop files to attach</div>{/if}
     {#if hint}<p id="command-hint-{uid}" class="command-hint hint xs wrap-any" data-command-hint>{hint}</p>{/if}
 

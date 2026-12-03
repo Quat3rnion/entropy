@@ -16,6 +16,15 @@ Set `ENTROPY_CONTROLLER` to the address of the running controller. Vite forwards
 Open **Automation → Recipes** to validate, run, or schedule a recipe in
 the selected project. See [Recipes](../docs/recipes.md) for the TOML format.
 
+Open **Control Center → Profiles** to create a specialist and grant access
+to approved skills and stored secret references. Select a profile in the
+chat header, or start a message with `@ProfileName` and confirm the switch.
+The transcript stays. The next turn uses the selected profile's memory.
+Set the owner profile in a card's Overview, or select a profile for a prompt
+schedule. General keeps the existing settings and memory. Once a controller
+has a specialist, it requires isolation for worker commands to protect
+profile data.
+
 The look follows the Model Brewery workbench (`docs/visual-direction.md`): IBM Plex Sans (self-hosted through `@fontsource-variable/ibm-plex-sans`), a purple-tinted dark palette (Entropy Night) with a light theme of the same geometry (Entropy Day), 23 more built-in themes and custom themes (M7.35, `src/lib/themes.js`; see `DESIGN.md`, Theme), flat bordered panels, no general shadows, and `--s-1..--s-6` and `--r-sm..--r-pill` tokens in `src/style.css`.
 
 - Sticky translucent header, one row at every width: Menu (760px or less), brand mark, the current project, the current view's name, a text connection status measured from `GET /api/health`, and a Dark or Light segmented control, all in one row (M7.11). **Dispatch** and **Commands** (`Ctrl K` still works) moved to the left sidebar. When cards are running or sessions are live, an active-job strip sits under the header. It holds no view tabs and never scrolls sideways (M7.18).

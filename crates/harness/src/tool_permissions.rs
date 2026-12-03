@@ -220,7 +220,7 @@ impl PermissionSet {
         })
     }
 
-    fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), String> {
         for (i, rule) in self.rules.iter().enumerate() {
             if let ToolRule::Ordered(rule) = rule {
                 if self.order() == RuleOrder::Legacy
@@ -788,6 +788,15 @@ impl CallPolicy<'_> {
         ancestors: &[String],
     ) -> Result<ToolCheck, String> {
         Self::check_plan(self.plan_read_only, tool, args)?;
+        if self
+            .ctx
+            .services
+            .profile
+            .as_deref()
+            .is_some_and(|profile| !profile.tool_available(tool))
+        {
+            return Err(format!("tool {tool} is denied by the active profile"));
+        }
         let set = self.store.get(self.agent)?;
         let evaluate = |set: &PermissionSet| {
             ToolCheck::evaluate(set, tool, args, self.ctx)
@@ -797,6 +806,14 @@ impl CallPolicy<'_> {
         let inherited = self
             .ceilings
             .iter()
+            .chain(
+                self.ctx
+                    .services
+                    .profile
+                    .as_deref()
+                    .filter(|profile| profile.specialist())
+                    .map(|profile| &profile.config.permissions),
+            )
             .map(|set| Ok(std::borrow::Cow::Borrowed(set)))
             .chain(
                 ancestors
@@ -843,7 +860,15 @@ impl CallPolicy<'_> {
         let remembered = |check: &ToolCheck| {
             if check.ask.is_empty() {
                 Ok(true)
-            } else if ancestors.is_empty() && self.ceilings.is_empty() {
+            } else if ancestors.is_empty()
+                && self.ceilings.is_empty()
+                && !self
+                    .ctx
+                    .services
+                    .profile
+                    .as_deref()
+                    .is_some_and(crate::profiles::Profile::specialist)
+            {
                 self.store
                     .session_allows(&self.scope, self.agent, tool, &check.ask)
             } else {
