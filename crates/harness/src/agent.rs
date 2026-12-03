@@ -1050,6 +1050,7 @@ impl AgentLoop {
         let mut inference_errors = 0;
         let mut usage_tools = BTreeMap::<String, ToolCount>::new();
         let mut previous_model_tools = Vec::new();
+        let upkeep_scope = options.interactions.zip(ctx.services.profile.as_deref());
         let spending = options
             .interactions
             .zip(ctx.services.project.as_deref())
@@ -1274,6 +1275,25 @@ impl AgentLoop {
                     let phase_model = options
                         .phase
                         .and_then(|phase| adapter.phase_model().map(|model| (phase, model)));
+                    // Reload on every inference, never persist operator facts to
+                    // history or summaries, and give this optional block the
+                    // lowest priority if the prompt needs to shrink.
+                    let fact_block = upkeep_scope
+                        .and_then(|(scope, profile)| scope.controller.upkeep.context(profile).ok())
+                        .filter(|block| !block.is_empty());
+                    let mut facts = fact_block.map(ModelMessage::System);
+                    let (skills, skill_versions) =
+                        upkeep_scope.map_or_else(Default::default, |(scope, profile)| {
+                            crate::skills_hub::context(&crate::skills_hub::requested_skills(
+                                scope.controller,
+                                profile,
+                                options.audit_goal.unwrap_or(goal),
+                            ))
+                        });
+                    let skill_block = (!skills.is_empty()).then_some(ModelMessage::System(skills));
+                    let skill_tokens = skill_block
+                        .as_ref()
+                        .map_or(0, crate::chat_tools::message_tokens);
                     let overhead = phase_model
                         .as_ref()
                         .map_or(0, |(_, (_, _, size))| *size + 8 * messages.len());
@@ -1285,9 +1305,14 @@ impl AgentLoop {
                             }
                             _ => budget,
                         };
-                        let budget = budget.saturating_sub(overhead);
+                        let budget = budget.saturating_sub(overhead + skill_tokens);
                         let mut tokens: usize =
                             messages.iter().map(crate::chat_tools::message_tokens).sum();
+                        if facts.as_ref().is_some_and(|block| {
+                            tokens + crate::chat_tools::message_tokens(block) > budget
+                        }) {
+                            facts = None;
+                        }
                         if tokens > budget {
                             if let Some(index) = mapped_goal.take() {
                                 let message = &mut messages[index];
@@ -1442,6 +1467,22 @@ impl AgentLoop {
                             ledger.charge_model_call(card).map_err(AgentError::Tool)?;
                         }
                         requests += 1;
+                        let mut injected = 0;
+                        if let Some(block) = skill_block {
+                            messages.insert(1, block);
+                            injected += 1;
+                        }
+                        if let Some(block) = facts {
+                            messages.insert(1, block);
+                            injected += 1;
+                        }
+                        if !skill_versions.is_empty() {
+                            if let Some((scope, p)) = upkeep_scope {
+                                scope
+                                    .controller
+                                    .record_skill_uses(p, &attempt_id, &skill_versions);
+                            }
+                        }
                         if let Some((phase, (model, window, _))) = phase_model {
                             let event = crate::chat_model::ChatEvent::RunModel {
                                 phase,
@@ -1465,6 +1506,7 @@ impl AgentLoop {
                             .inspect_err(|_| {
                                 inference_errors += 1;
                             });
+                        messages.drain(1..1 + injected);
                         if cancelled() {
                             return Ok(steps);
                         }
@@ -2197,6 +2239,23 @@ impl AgentLoop {
                                 if result.output.starts_with("error:") {
                                     count.errors += 1;
                                 }
+                                if call.name == "skill_view" {
+                                    if let Some((scope, p)) = upkeep_scope {
+                                        let data = serde_json::from_str::<serde_json::Value>(
+                                            &result.output,
+                                        )
+                                        .unwrap_or_default();
+                                        if let (Some(id), Some(version)) =
+                                            (data["id"].as_str(), data["version"].as_str())
+                                        {
+                                            scope.controller.record_skill_uses(
+                                                p,
+                                                &attempt_id,
+                                                &[(id.into(), version.into())],
+                                            );
+                                        }
+                                    }
+                                }
                                 plugin_event(
                                     "tool_result",
                                     serde_json::json!({
@@ -2409,6 +2468,19 @@ impl AgentLoop {
             if !(sessions.is_stopped(id) || options.continue_run && result.is_ok()) {
                 let _ = sessions.set_status(id, status);
             }
+        }
+        if let Some((scope, p)) = upkeep_scope {
+            scope.controller.finish_skill_uses(
+                p,
+                &attempt_id,
+                if cancelled() {
+                    "interrupted"
+                } else if result.is_ok() {
+                    "completed"
+                } else {
+                    "failed"
+                },
+            );
         }
         if let Some(ledger) = options.usage {
             let recorded_parent = options.task_parent.and_then(|parent| {

@@ -14,6 +14,7 @@ use tiny_http::{Header, Method, Response, StatusCode};
 mod hosts;
 mod profiles;
 mod recipes;
+mod skills_hub;
 mod transfers;
 
 pub struct Api {
@@ -441,6 +442,9 @@ impl Api {
             }
             (method, ["api", "projects", project, "profiles", rest @ ..]) => {
                 self.handle_profiles(method, project, rest, body)
+            }
+            (method, ["api", "projects", project, "skills-hub", rest @ ..]) => {
+                self.handle_skills_hub(method, project, rest, body)
             }
             ("GET", ["api", "schedules"]) => {
                 let project = query_param(path, "project");
@@ -1364,7 +1368,10 @@ impl Api {
                 .extensions
                 .list(None, Some(crate::extension_catalog::ExtensionKind::Skill))
             {
-                Ok(records) => ok(json!(records)),
+                Ok(records) => ok(json!(records
+                    .into_iter()
+                    .filter(|r| !crate::skills_hub::is_managed(r))
+                    .collect::<Vec<_>>())),
                 Err(err) => bad(&err),
             },
             ("GET", ["api", "mcp"]) => match self
@@ -2182,7 +2189,19 @@ impl Api {
                     }
                 });
                 match self.controller.extensions.list(scope.as_deref(), kind) {
-                    Ok(records) => ok(json!(records)),
+                    Ok(mut records) => {
+                        for record in records
+                            .iter_mut()
+                            .filter(|record| crate::skills_hub::is_managed(record))
+                        {
+                            record
+                                .config
+                                .as_object_mut()
+                                .expect("hub config")
+                                .remove("instructions");
+                        }
+                        ok(json!(records))
+                    }
                     Err(err) => bad(&err),
                 }
             }
@@ -4451,6 +4470,13 @@ impl Api {
             }
             std::thread::sleep(std::time::Duration::from_secs(5));
         });
+        let upkeep = self.controller.clone();
+        std::thread::spawn(move || loop {
+            if let Err(err) = upkeep.sweep_user_upkeep() {
+                eprintln!("operator upkeep failed: {err}");
+            }
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        });
         std::thread::spawn(move || loop {
             let controller = &sweeper.controller;
             if let Err(err) = controller.run_due_schedules() {
@@ -4807,6 +4833,12 @@ fn minimum_role(method: &str, route: &str) -> crate::auth::Role {
         return Role::Operator;
     }
     if area == "checkpoints" {
+        return Role::Operator;
+    }
+    if area == "projects"
+        && (segments.get(3) == Some(&"skills-hub")
+            || (segments.get(3) == Some(&"profiles") && segments.get(5) == Some(&"user-model")))
+    {
         return Role::Operator;
     }
     if area == "providers"

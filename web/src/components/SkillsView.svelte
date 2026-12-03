@@ -4,8 +4,9 @@
   import Tabs from './Tabs.svelte';
   import CatalogPanel from './CatalogPanel.svelte';
   import RegistryBrowser from './RegistryBrowser.svelte';
+  import SkillsHub from './SkillsHub.svelte';
   let tab = $state('installed'), reload = $state(0);
-  const tabs = [{id: 'installed', label: 'Installed'}, {id: 'browse', label: 'Browse skills.sh'}];
+  const tabs = [{id: 'installed', label: 'Installed'}, {id: 'hub', label: 'Skills Hub'}, {id: 'browse', label: 'Browse skills.sh'}];
 </script>
 
 <div class="stack">
@@ -13,6 +14,7 @@
   <div class="toolbar"><Tabs {tabs} bind:value={tab} label="Skills views" idPrefix="sk" /></div>
   <div id="sk-panel" role="tabpanel" aria-labelledby="sk-{tab}">
     {#if tab === 'installed'}<CatalogPanel kind="skill" reloadKey={reload} />
+    {:else if tab === 'hub'}<SkillsHub />
     {:else}<RegistryBrowser kind="skill" onimported={() => { reload++; }} />
       <p class="hint" data-after-import><button class="link" onclick={() => (tab = 'installed')}>Open Installed</button> to review what you imported.</p>{/if}
   </div>

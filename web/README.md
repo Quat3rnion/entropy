@@ -95,6 +95,8 @@ Operator interactions (M7.31). Agents ask the operator with the `question`, `ren
 | Skills, MCP | `GET /api/skills`, `GET /api/mcp`, `POST/PUT/DELETE /api/extensions...`, `POST /api/mcp/:id/connect`, `PUT /api/mcp/:id/access`, `GET /api/registry/{stats,search,skills/preview,mcp/detail}`, `POST /api/registry/{sync,skills/import,mcp/import}` |
 | Plugins | `GET/POST /api/plugins`, `POST /api/plugins/:id/{enable,disable}`, `PUT /api/plugins/:id/config`, `GET /api/plugins/{receipts,:id/receipts}`, `POST /api/plugins/emit` |
 | Memory dreams | `GET /api/memory/dreams`, `POST /api/memory/dreams/:id/restore` |
+| Operator facts | `/api/projects/:project/profiles/:profile/user-model` and its extraction and fact routes |
+| Skills Hub | `/api/projects/:project/skills-hub` and its source, catalogue, pinned skill and proposal routes |
 | GitLab | `GET/PUT /api/projects/:id/forge`, `GET /api/forge/{whoami,projects,branches,issues,merge_requests,comments}`, `GET /api/projects/:id/forge/links`, `POST /api/projects/:id/forge/sync`, `GET /api/cards/:id/forge`, `POST /api/cards/:id/forge/{link,import}`, `DELETE /api/forge/links/:id` |
 | Git | `GET /api/git/{overview,timeline,commit,file_history,branches,stashes}`, `POST /api/git/branches`, `POST /api/git/stashes`, `GET/DELETE /api/cards/:id/worktree`, `GET/PUT /api/cards/:id/execution` |
 | Language servers | `GET /api/lsp`, `PUT /api/lsp/:language` |

@@ -113,6 +113,7 @@ pub struct Controller {
     pub routes: Arc<ModelRouteStore>,
     pub memory: Arc<MemoryGraphStore>,
     pub profiles: crate::profiles::ProfileStore,
+    pub(crate) upkeep: crate::user_model::Upkeep,
     pub plugins: Arc<PluginStore>,
     pub gate: Arc<crate::concurrency::ConcurrencyGate>,
     pub queue: Arc<crate::provider_queue::ProviderQueue>,
@@ -211,6 +212,7 @@ impl Controller {
                 MemoryGraphStore::open(&dir.join("memory.db")).map_err(|e| e.to_string())?,
             ),
             profiles: crate::profiles::ProfileStore::open(&dir.join("profiles.db"))?,
+            upkeep: crate::user_model::Upkeep::open(&dir.join("upkeep.db"))?,
             gate: Arc::new(
                 crate::concurrency::ConcurrencyGate::open(&dir.join("concurrency.db"))
                     .map_err(|e| e.to_string())?,
@@ -2975,6 +2977,7 @@ impl Controller {
                 )
                 .unwrap_or_default()
                 .into_iter()
+                .filter(|record| !crate::skills_hub::is_managed(record))
                 .map(|record| record.name)
                 .collect()
         };
@@ -3175,7 +3178,10 @@ impl Controller {
                     // are loaded, bounded, and framed as guidance data.
                     let mut skill_context = String::new();
                     for record in &active {
-                        if response.skills.contains(&record.name) && skill_context.len() < 12_000 {
+                        if !crate::skills_hub::is_managed(record)
+                            && response.skills.contains(&record.name)
+                            && skill_context.len() < 12_000
+                        {
                             let body: String = record.config["instructions"]
                                 .as_str()
                                 .unwrap_or("")

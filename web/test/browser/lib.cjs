@@ -91,7 +91,8 @@ async function runTest(browser, data, def, vpName) {
   // every failed resource as a console error, so those two documented probes are ignored. Any other 4xx/5xx is a failure.
   // GET sections (M7.6), /api/providers and /api/extensions (M7.8) answer 404 on an older controller; the UI then shows the default columns and says why.
   const probe = m => /\/api\/(skills|mcp)(\?.*)?$/.test(m.location().url || '') || (/\/api\/(projects\/[^/]+\/(sections|stalled|goals|profiles(\/choices)?|spending(\/(cards|chat))?)|(cards|sessions)\/[^/]+\/spending|providers(\/[^/]+\/auth|\/presets(\/oauth)?)?|tools|chat\/attachments|model-routes|memory\/[a-z]+|schedules|notifications|extensions|lsp|concurrency|readiness|plugins(\/receipts)?|registry\/[a-z]+(\/[a-z]+)?|permissions\/pending|agents\/definitions\/global|interactions|workstations|messages(\/threads)?)(\?.*)?$/.test(m.location().url || '') && /status of 404/.test(m.text()));
-  page.on('console', m => { if (m.type() === 'error' && !probe(m) && !(def.allowResourceErrors && /Failed to load resource|status of/.test(m.text()))) errors.push('console: ' + m.text() + (m.location().url ? ' @ ' + m.location().url : '')); });
+  const upkeepProbe = m => /\/api\/projects\/[^/]+\/(skills-hub|profiles\/[^/]+\/user-model)$/.test(m.location().url || '') && /status of 404/.test(m.text());
+  page.on('console', m => { if (m.type() === 'error' && !probe(m) && !upkeepProbe(m) && !(def.allowResourceErrors && /Failed to load resource|status of/.test(m.text()))) errors.push('console: ' + m.text() + (m.location().url ? ' @ ' + m.location().url : '')); });
   await ctx.route('**/api/**', route => {
     const m = route.request().method();
     if (m !== 'GET' && !ALLOW_WRITES) { writes.push(`${m} ${route.request().url()}`); return route.abort('blockedbyclient'); }

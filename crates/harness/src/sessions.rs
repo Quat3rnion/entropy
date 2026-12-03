@@ -162,6 +162,26 @@ impl SessionRegistry {
              );",
         )
         .map_err(|e| SessionError::Io(e.to_string()))?;
+        // A pre-M99 transcript does not identify which prior profile owned
+        // each turn. Do not reassign its messages to its currently active one.
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| SessionError::Io(e.to_string()))?;
+        let had_evidence = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='operator_evidence_boundaries')",
+            [], |row| row.get::<_, bool>(0),
+        ).map_err(|e| SessionError::Io(e.to_string()))?;
+        if !had_evidence {
+            tx.execute_batch(
+                "CREATE TABLE operator_evidence_boundaries (
+                   session_id TEXT PRIMARY KEY, after_message INTEGER NOT NULL
+                 );
+                 INSERT INTO operator_evidence_boundaries
+                 SELECT session_id,max(id) FROM transcript GROUP BY session_id;",
+            )
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| SessionError::Io(e.to_string()))?;
         if conn
             .query_row(
                 "SELECT count(*) FROM pragma_table_info('sessions') WHERE name='profile_id'",
@@ -313,7 +333,58 @@ impl SessionRegistry {
         }
         tx.execute("DELETE FROM session_instructions WHERE session_id=?1", [id])
             .map_err(|e| SessionError::Io(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO operator_evidence_boundaries
+             SELECT ?1, coalesce(max(id),0) FROM transcript WHERE session_id=?1
+             ON CONFLICT(session_id) DO UPDATE SET after_message=excluded.after_message",
+            [id],
+        )
+        .map_err(|e| SessionError::Io(e.to_string()))?;
         tx.commit().map_err(|e| SessionError::Io(e.to_string()))
+    }
+
+    pub(crate) fn operator_evidence(
+        &self,
+        project: &str,
+        profile: &str,
+        id: &str,
+    ) -> Result<Vec<(i64, String)>, String> {
+        use crate::user_model::error;
+        let conn = self.lock().map_err(error)?;
+        let matches: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions
+             WHERE project=? AND profile_id=? AND id=? AND parent_id IS NULL
+               AND NOT EXISTS(SELECT 1 FROM card_sessions WHERE session_id=sessions.id))",
+                params![project, profile, id],
+                |row| row.get(0),
+            )
+            .map_err(error)?;
+        if !matches {
+            return Err("Choose an operator session in this profile.".into());
+        }
+        let mut query = conn.prepare(
+            "SELECT id,text FROM transcript
+             WHERE session_id=?1 AND role IN ('user','queued','steer') AND rewind_id IS NULL
+               AND id>coalesce((SELECT after_message FROM operator_evidence_boundaries WHERE session_id=?1),0)
+             ORDER BY id DESC LIMIT 5",
+        ).map_err(error)?;
+        let mut rows = query
+            .query_map([id], |row| {
+                let text: String = row.get(1)?;
+                Ok((
+                    row.get(0)?,
+                    crate::traces::TraceStore::redact(&text)
+                        .chars()
+                        .take(500)
+                        .collect(),
+                ))
+            })
+            .map_err(error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)?;
+        rows.reverse();
+        Ok(rows)
     }
 
     pub(crate) fn create_child(

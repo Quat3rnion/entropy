@@ -95,6 +95,7 @@ fn router_routes() -> Routes {
                             | "api/runbooks/*"
                             | "api/projects/{project}/recipes/*"
                             | "api/projects/{project}/profiles/*"
+                            | "api/projects/{project}/skills-hub/*"
                             | "api/projects/{project}/environments/*"
                             | "api/projects/{project}/environment/*"
                             | "api/cards/{card}/best-of/*"
@@ -119,6 +120,12 @@ fn router_routes() -> Routes {
             "handle_profiles",
             &["method", "rest"][..],
             "api/projects/{project}/profiles",
+        ),
+        (
+            include_str!("../src/server/skills_hub.rs"),
+            "handle_skills_hub",
+            &["method", "rest"][..],
+            "api/projects/{project}/skills-hub",
         ),
         (
             include_str!("../src/server/recipes.rs"),
@@ -372,6 +379,14 @@ fn document(routes: &Routes) -> Value {
                 ("200", "ProviderAppSaved", "ProviderAppRegistration")
             }
             ("delete", "/api/providers/{id}/oauth") => ("200", "ProviderSignOut", ""),
+            ("post", "/api/projects/{project}/profiles/{id}/user-model/extract") => {
+                ("202", "", "*")
+            }
+            (
+                "post",
+                "/api/projects/{project}/skills-hub/sources"
+                | "/api/projects/{project}/skills-hub/catalogue/{entry}/install",
+            ) => ("201", "", "*"),
             _ => (
                 "2XX",
                 "",
@@ -425,6 +440,9 @@ fn document(routes: &Routes) -> Value {
         }
         if path == "/api/providers/oauth/callback" {
             operation["description"] = json!("Consumes an unexpired, single-use state from an authenticated operator's sign-in attempt. A cross-site redirect does not need a session cookie.");
+        }
+        if path.contains("/user-model") || path.contains("/skills-hub") {
+            operation["description"] = json!("Requires the operator role when sign-in is enabled.");
         }
         if path.ends_with("/run-stream") {
             operation["responses"]["204"] = json!({"description":"No active run."});

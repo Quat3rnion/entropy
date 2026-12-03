@@ -1,0 +1,67 @@
+M99: Operator facts and Skills Hub
+Branch: lane/skills, based on 4244fb2.
+
+Operator facts
+- Memory queues extraction from recent operator messages in the selected
+  project and profile. It keeps the session, message number, exact excerpt
+  and confidence. The controller rejects quotes that are not in the source.
+- Facts are proposed unless that profile enables auto-accept. Operators can
+  accept, reject, edit, merge evidence or delete a fact. Only accepted facts
+  enter the marked context block for the current profile. The context meter
+  includes the block, and context pressure drops it before other content.
+- The controller does not copy the block into the transcript or compaction
+  summary. It reloads the current facts before each request. An already sent
+  request cannot be recalled. Pre-M99 turns are ineligible because they lack
+  profile provenance. A profile switch also sets an evidence boundary.
+
+Skills Hub
+- The Hub searches cached SKILL.md entries from configured local directories
+  and Git repositories. Git uses the M96 package clone path. Only SKILL.md
+  text is pinned; the Hub does not copy or run auxiliary files.
+- Installs, grants and revisions are checked against the exact content hash.
+  The review shows static findings and revision differences. Warnings need
+  explicit approval. A known out-of-grant tool request blocks approval.
+  Static findings are not a guarantee that instructions are safe.
+- Upkeep records a use against the pinned version and profile, and records
+  the run outcome. Improvement requests use aggregate outcomes, not private
+  transcripts. Proposals include a diff and reason and never apply on their
+  own. The worker uses the provider gate and project spending controls and
+  caps maintenance at eight started jobs per project per UTC day.
+- All Hub and operator fact routes require the operator role when sign-in is
+  enabled. The generated OpenAPI document and TypeScript client list them.
+
+Verification
+Rust build settings: TMPDIR=/arboretum,
+CARGO_TARGET_DIR=/arboretum/entropy-wt-skills-target, CARGO_BUILD_JOBS=2,
+CARGO_PROFILE_TEST_DEBUG=0, CARGO_PROFILE_DEV_DEBUG=0. Cargo builds used
+agent-resource-guarding/bin/build-gate.sh quiet.
+
+- RED, before implementation: m99 failed to compile because the controller
+  had no sweep_user_upkeep method (entropy-m99-red.log).
+- m99: 5 passed, 1 ignored in the default run. Covers proposed/accepted
+  injection, meter, compaction, deletion, profile isolation and a profile
+  switch, auto-accept and evidence merge, warning approval, blocked grants,
+  pin/update, usage, improvement approval, spending admission and roles.
+- m94_profiles: 7 passed, 1 ignored. m47_compaction_loop: 1 passed.
+- cargo test --workspace --no-fail-fast, in a regular user service with
+  LimitNOFILE=65536: 624 passed, 10 ignored, 0 failed. The known m51,
+  m2_5_gate and stop-to-join problems did not reproduce. A later narrow
+  change also hides ungranted Hub skill names from the General prompt.
+  The final m99, m94, m47 and m95 rerun passed after this change:
+  15 passed, 2 ignored, 0 failed.
+- Live m99 Halogen test, run separately in the regular user service: passed.
+  The free local halogen-v2-abliterated model proposed "The operator prefers
+  tabular summaries." from the one-message fixture and gave its message ID.
+- ENTROPY_UPDATE_OPENAPI=1 cargo test -p harness --test m95_openapi:
+  2 passed. clients/ts: bun install && bun run generate succeeded.
+  bun run generate --check also passed.
+- cargo fmt --all -- --check and git diff --check: passed.
+- web: npm test, 497 passed. npm run build: passed, with the existing
+  Svelte accessibility and bundle-size warnings.
+- web: SUITES=m799 GREP='m799 ' bash test/browser/scratch.sh, with mocked
+  feature routes: desktop and mobile, 6 passed. The test used a seeded
+  scratch controller for unrelated APIs. Screenshots:
+  /arboretum/entropy-wt-skills-mock-shots/m799-{memory,skills}-{desktop,mobile}.png.
+  A redundant run switched to the restored baseline web/dist before it
+  finished. Its screenshots show the old Skills view without the Hub tab.
+  The passing run above used the full M99 frontend throughout.

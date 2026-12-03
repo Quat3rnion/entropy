@@ -21,6 +21,7 @@ names.push('m794');
 names.push('m796');
 names.push('m797');
 names.push('m740');
+names.push('m799');
 const requested = process.env.SUITES?.split(',').map(n => n.trim()) ?? names;
 const unknown = requested.filter(n => !names.includes(n));
 if (unknown.length) { console.error(`unknown browser suites: ${unknown.join(', ')}`); process.exit(2); }

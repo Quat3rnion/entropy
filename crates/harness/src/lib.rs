@@ -91,6 +91,7 @@ pub mod sections;
 pub mod server;
 pub mod sessions;
 pub mod skills;
+mod skills_hub;
 pub mod slash_commands;
 #[doc(hidden)]
 pub mod spending;
@@ -105,6 +106,7 @@ pub mod tools;
 pub mod traces;
 pub mod types;
 pub mod usage;
+mod user_model;
 pub mod verifier;
 mod web_fetch;
 pub mod web_search;
