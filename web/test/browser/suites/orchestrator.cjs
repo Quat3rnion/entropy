@@ -185,6 +185,10 @@ const chatOpen = async t => { await t.open({view: 'chat'}); await composer(t).wa
 const send = async (t, text) => { await composer(t).fill(text); await t.page.keyboard.press('Enter'); await t.page.waitForFunction(() => document.querySelector('textarea[role=combobox]')?.value === '', null, {timeout: 8000}); };
 const sugg = (t, name) => t.page.getByRole('listbox', {name});
 
+// The chat request body as the UI sends it now. A turn without a session asks the controller to record one (record_session, the steer
+// and queue change in 2fb9dab), and every turn names the chat profile (abbc54b): with no choice that is the General profile, which the
+// controller always has. Tests list the other fields they expect; nothing else may be sent.
+const chatBody = (t, fields) => ({project_id: t.data.projectId, ...(fields.session_id ? {} : {record_session: true}), profile_id: 'general', ...fields});
 const SUITE = suite('orchestrator', [
   // ================= Providers: presets and inline keys =================
   {name: 'presets: Add provider lists every catalog preset with its sign-in method and badges, filters as you type, and choosing one opens its filled form', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
@@ -322,8 +326,8 @@ const SUITE = suite('orchestrator', [
   {name: 'chat: with no project the view says so and links to the project list', allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await t.page.route('**/api/projects', r => r.request().method() === 'GET' ? json(r, []) : r.continue()); await t.open({project: '', view: 'chat'}); await t.page.getByRole('heading', {name: 'No project open'}).waitFor(); assert.equal(await composer(t).count(), 0);
   }},
-  {name: 'chat: a plain message goes to the controller as {project_id, input}; the answer is shown as it came, marked as an echo, never invented', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
-    const st = fakeChat(t); await chatOpen(t); await send(t, 'hello **there**'); await conv(t).locator('.msg[data-role=assistant]').waitFor(); assert.deepEqual(st.calls.at(-1), {project_id: t.data.projectId, input: 'hello **there**'});
+  {name: 'chat: a plain message goes to the controller as {project_id, record_session, profile_id, input}; the answer is shown as it came, marked as an echo, never invented', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
+    const st = fakeChat(t); await chatOpen(t); await send(t, 'hello **there**'); await conv(t).locator('.msg[data-role=assistant]').waitFor(); assert.deepEqual(st.calls.at(-1), chatBody(t, {input: 'hello **there**'}));
     assert.equal(await conv(t).locator('.msg[data-role=user]').innerText().then(x => x.includes('hello **there**')), true, 'the user message is plain text'); const a = conv(t).locator('.msg[data-role=assistant]'); assert.equal(await a.locator('strong').innerText(), 'there'); assert.equal(await a.locator('[data-echo]').count(), 1);
     assert.equal(await conv(t).locator('.msg').count(), 2, 'extra messages appeared'); assert.equal(await composer(t).inputValue(), ''); assert.equal(await t.page.evaluate(() => document.activeElement.getAttribute('role')), 'combobox', 'focus left the composer'); await noOverflow(t); await t.shot(`ch-echo-${t.vpName}.png`);
   }},
@@ -389,7 +393,7 @@ const SUITE = suite('orchestrator', [
     const s1 = SESS('ses-chat-1', 'Operator chat'), tr = {'ses-chat-1': [{role: 'user', text: 'hello', at}, {role: 'assistant', text: 'hello', at}, {role: 'user', text: '/goal ship', at}, {role: 'assistant', text: 'Goal update requested: ship', at}, {role: 'system', text: 'goal: ship', at}]};
     const st = fakeChat(t, {sessions: [s1, SESS('ses-chat-2', 'Other')], transcript: tr}); await chatOpen(t); assert.match(await conv(t).innerText(), /No messages yet/); await openCombo(t, 'Record in session'); assert.deepEqual((await t.page.locator('ul[role=listbox] > li[role=option]').allInnerTexts()).map(x => x.split('\n')[0]), ['Operator chat', 'Other']); await t.page.locator('ul[role=listbox]').getByRole('option', {name: /Operator chat/}).click();
     await conv(t).locator('.msg[data-source=transcript]').first().waitFor(); assert.deepEqual(await conv(t).locator('.msg').evaluateAll(es => es.map(e => e.dataset.role)), ['user', 'assistant', 'user', 'assistant', 'system']); assert.equal(await conv(t).locator('.msg[data-role=assistant]').first().locator('[data-echo]').count(), 1); assert.equal(await conv(t).locator('.msg[data-role=assistant]').nth(1).locator('[data-echo]').count(), 0);
-    assert.ok(st.gets.includes('transcript ses-chat-1')); await send(t, 'next'); await conv(t).locator('.msg[data-source=turn][data-role=user]').waitFor(); assert.deepEqual(st.calls.at(-1), {project_id: t.data.projectId, session_id: 'ses-chat-1', input: 'next'}); assert.equal(await conv(t).locator('.msg').count(), 7);
+    assert.ok(st.gets.includes('transcript ses-chat-1')); await send(t, 'next'); await conv(t).locator('.msg[data-source=turn][data-role=user]').waitFor(); assert.deepEqual(st.calls.at(-1), chatBody(t, {session_id: 'ses-chat-1', input: 'next'})); assert.equal(await conv(t).locator('.msg').count(), 7);
     await t.shot(`ch-session-${t.vpName}.png`); await noOverflow(t);
   }},
   {name: 'chat: Start recorded session creates an orchestrator session through the sessions endpoint and selects it (fake)', needs: ['project'], allowResourceErrors: true, fn: async t => {
@@ -484,5 +488,5 @@ const SUITE = suite('orchestrator', [
     assert.equal((await call('GET', '/agents/definitions/global')).body.some(a => a.name === name), false);
   }}
 ]);
-SUITE.helpers = {addProvider, reveal, modelPop, sessionPop, startRecorded, fakeAgents, fakeProviders, PV, PRESETS, defOrch, BLOB, fakeChat, fakePerm, SESS, SK, TOOLS, composer, conv, chatOpen, send, sugg, openCombo, pick, noOverflow, cc, panel, call, HELP};
+SUITE.helpers = {chatBody, addProvider, reveal, modelPop, sessionPop, startRecorded, fakeAgents, fakeProviders, PV, PRESETS, defOrch, BLOB, fakeChat, fakePerm, SESS, SK, TOOLS, composer, conv, chatOpen, send, sugg, openCombo, pick, noOverflow, cc, panel, call, HELP};
 module.exports = SUITE;

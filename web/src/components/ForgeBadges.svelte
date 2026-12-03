@@ -17,6 +17,6 @@
     <svg class="forge-i" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" focusable="false">
       {#if l.kind === 'merge_request'}<circle cx="3" cy="2.5" r="1.5"/><circle cx="3" cy="9.5" r="1.5"/><circle cx="9" cy="9.5" r="1.5"/><path d="M3 4v4M9 8V5.5A2 2 0 0 0 7 3.5H5.5"/>
       {:else}<circle cx="6" cy="6" r="4.6"/><circle cx="6" cy="6" r="1.2" class="dot"/>{/if}
-    </svg><span class="sr">{display} </span>{number}</span>
+    </svg><span class="sr">{`${display} `}</span>{number}</span>
 {/each}
 {#if links.length > shown.length}<span class="badge plain forge-b" title="{links.length - shown.length} more forge links">+{links.length - shown.length}</span>{/if}

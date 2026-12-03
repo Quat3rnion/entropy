@@ -156,15 +156,15 @@ module.exports = suite('routing', [
   {name: 'chat selector: lists routes and enabled providers from the controller (a disabled provider is not offered), says what it sends, and sends nothing extra when no model is chosen', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
     const st = await chatSetup(t); await H.reveal(t, 'Model for this chat'); await modelSel(t).waitFor(); assert.match(await t.page.locator('[data-model-note]').innerText(), /No model chosen: the controller picks one itself[\s\S]*1 disabled provider is not listed/);
     const o = await listed(t, 'Model for this chat'); assert.equal(o.length, 3); assert.match(o[0], /Route orchestrator global route \| big-1 \+2 fallbacks/); assert.match(o[1], /Main OpenAI \/ big-1 direct provider \| OpenAI-compatible/); assert.match(o[2], /Claude host \/ claude-x direct provider \| Anthropic Messages/);
-    await t.shot(`mr-selector-${t.vpName}.png`); await t.page.keyboard.press('Escape'); await send(t, 'plain'); assert.deepEqual(st.calls.at(-1), {project_id: t.data.projectId, input: 'plain'}); await noOverflow(t);
+    await t.shot(`mr-selector-${t.vpName}.png`); await t.page.keyboard.press('Escape'); await send(t, 'plain'); assert.deepEqual(st.calls.at(-1), H.chatBody(t, {input: 'plain'})); await noOverflow(t);
   }},
   {name: 'chat selector: choosing a route sends route_key, a direct provider sends provider_id, clearing sends neither', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, fn: async t => {
-    const st = await chatSetup(t); await pick(t, 'Model for this chat', /Route orchestrator/); assert.match(await t.page.locator('[data-model-note]').innerText(), /Sent as route_key: the controller uses the first usable target/); await send(t, 'one'); assert.deepEqual(st.calls.at(-1), {project_id: t.data.projectId, route_key: 'orchestrator', input: 'one'});
-    await pick(t, 'Model for this chat', /Claude host/); assert.match(await t.page.locator('[data-model-note]').innerText(), /Sent as provider_id: this provider answers directly, with no fallback/); await send(t, 'two'); assert.deepEqual(st.calls.at(-1), {project_id: t.data.projectId, provider_id: 'prv-2222-bbbb', input: 'two'});
+    const st = await chatSetup(t); await pick(t, 'Model for this chat', /Route orchestrator/); assert.match(await t.page.locator('[data-model-note]').innerText(), /Sent as route_key: the controller uses the first usable target/); await send(t, 'one'); assert.deepEqual(st.calls.at(-1), H.chatBody(t, {route_key: 'orchestrator', input: 'one'}));
+    await pick(t, 'Model for this chat', /Claude host/); assert.match(await t.page.locator('[data-model-note]').innerText(), /Sent as provider_id: this provider answers directly, with no fallback/); await send(t, 'two'); assert.deepEqual(st.calls.at(-1), H.chatBody(t, {provider_id: 'prv-2222-bbbb', input: 'two'}));
     await H.modelPop(t);
     await t.page.locator('[data-model-pop]').getByRole('button', {name: 'Clear Model for this chat', exact: true}).click();
     assert.match(await t.page.locator('[data-model-note]').innerText(), /No model chosen: the controller picks one itself/);
-    await send(t, 'three'); assert.deepEqual(st.calls.at(-1), {project_id: t.data.projectId, input: 'three'});
+    await send(t, 'three'); assert.deepEqual(st.calls.at(-1), H.chatBody(t, {input: 'three'}));
   }},
   {name: 'chat selector: a route from another project is not offered', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, fn: async t => {
     await chatSetup(t, {routes: [R_GLOBAL, {key: 'other', project_id: 'prj-other', primary: tg('prv-1111-aaaa', 'big-1'), fallbacks: []}, {key: 'mine', project_id: t.data.projectId, primary: tg('prv-1111-aaaa', 'big-1'), fallbacks: []}]});

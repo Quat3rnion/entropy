@@ -593,7 +593,7 @@ export function buildColumns(sections, cards, {showArchived = false} = {}) {
 
 // Transitions the controller accepts through POST /api/cards/:id/move (mirrors board.rs `transition`).
 // Only a hint for drop targets: the controller decides and its error is shown on refusal.
-const MOVES = {draft: ['ready'], ready: ['running', 'paused', 'canceled'], running: ['blocked', 'paused', 'canceled', 'review'], paused: ['ready'], blocked: ['ready', 'archived'], review: ['review'], done: ['archived'], canceled: ['archived']};
+const MOVES = {draft: ['ready'], ready: ['running', 'paused', 'canceled'], plan_ready: ['canceled'], running: ['blocked', 'paused', 'canceled', 'review'], paused: ['ready'], blocked: ['ready', 'archived'], review: ['review'], done: ['archived'], canceled: ['archived']};
 export const likelyMove = (from, to) => from !== to && (MOVES[from] ?? []).includes(to);
 
 export const nextSectionPosition = sections => (sections ?? []).reduce((m, s) => Math.max(m, s.position), -1) + 1;

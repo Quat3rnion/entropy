@@ -1,4 +1,4 @@
-const {suite, assert} = require('../lib.cjs');
+const {suite, assert, getJson} = require('../lib.cjs');
 const {json} = require('./_shared.cjs');
 const {noOverflow} = require('./orchestrator.cjs').helpers;
 
@@ -75,9 +75,21 @@ module.exports = suite('m791', [
     }
     assert.deepEqual(calls, []);
   }},
-  {name:'m791 live read-only empty catalog reports no recipes', needs:['project'], fn:async t => {
+  // The controller ships bundled runbook recipes (18bf3be), so the live catalog is not empty. The page must list exactly what the controller
+  // returns: "No recipes." for an empty catalog, otherwise every recipe name as a choice in the Recipe select.
+  {name:'m791 live read-only catalog lists the recipes the controller has, or reports no recipes', needs:['project'], fn:async t => {
+    const listed = (await getJson(`${t.BASE}api/projects/${encodeURIComponent(t.data.projectId)}/recipes`)).recipes;
     await t.open({view:'recipes'});
-    await t.page.getByText('No recipes.', {exact:false}).waitFor();
+    if (!listed.length) await t.page.getByText('No recipes.', {exact:false}).waitFor();
+    else {
+      assert.equal(await t.page.getByText('No recipes.', {exact:false}).count(), 0, 'the page says No recipes while the controller has some');
+      const input = t.page.getByRole('combobox', {name:'Recipe', exact:true}); await input.click();
+      const opts = t.page.getByRole('listbox').getByRole('option'); await opts.first().waitFor();
+      const shown = await opts.allInnerTexts();
+      assert.equal(shown.length, listed.length, shown.join(' | '));
+      for (const r of listed) assert.ok(shown.some(o => o.includes(r.name)), `${r.name} is not offered: ${shown.join(' | ')}`);
+      await t.page.keyboard.press('Escape');
+    }
     await noOverflow(t);
   }},
 ]);

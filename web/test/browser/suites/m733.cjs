@@ -17,15 +17,17 @@ const PROVIDERS = [
   {id: 'halogen', name: 'Halogen', kind: 'openai', protocol: 'openai', enabled: true, models: ['halogen-v2-abliterated', 'capability:web_search']}
 ];
 
-// 30 UTC days ending today. Saturdays and Sundays are empty; day 10 is all unpriced (cost null); every 4th day has 2 unpriced requests.
+// 30 UTC days ending today. Saturdays and Sundays are empty; the first weekday from day 10 on is all unpriced (cost null); every 4th day has 2 unpriced requests.
 function fixture(pid, pname) {
   const today = Date.parse(ymd(Date.now()) + 'T00:00:00Z'), start = today - 29 * DAY;
   const series = [], heatmap = [], byModel = {s: [], q: [], h: []};
   let tot = {requests: 0, errors: 0, input: 0, output: 0, reasoning: 0, cache_read: 0, cache_write: 0, unpriced: 0, cost: 0};
+  // The all-unpriced day is the first weekday from day 10 on, so the fixture has one whatever day of the week the test runs.
+  let unpricedDay = 10; while ([0, 6].includes(new Date(start + unpricedDay * DAY).getUTCDay())) unpricedDay++;
   for (let i = 0; i < 30; i++) {
     const t = start + i * DAY, wd = new Date(t).getUTCDay(), empty = wd === 0 || wd === 6;
     const requests = empty ? 0 : 5 + (i * 3) % 11, errors = !empty && i % 9 === 0 ? 1 : 0;
-    const allUnpriced = i === 10 && !empty, unpriced = empty ? 0 : allUnpriced ? requests : i % 4 === 0 ? 2 : 0;
+    const allUnpriced = i === unpricedDay, unpriced = empty ? 0 : allUnpriced ? requests : i % 4 === 0 ? 2 : 0;
     const cost = empty ? 0 : allUnpriced ? null : +(requests * 0.031).toFixed(4);
     const p = {t: iso(t), requests, errors, input: requests * 1200, output: requests * 400, reasoning: requests * 50, cache_read: requests * 3000, cache_write: requests * 200, cost, unpriced};
     series.push(p);

@@ -35,7 +35,7 @@ const DONE = (text, extra = {}) => ({text, model: 'Halogen:halogen-v2-abliterate
 module.exports = suite('m726', [
   {name: 'm726 stream: deltas render as they arrive with a caret, Markdown included; the model chip sits in the header row and never overlaps the text', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await open(t); await ask(t, 'hello');
-    const calls = await t.page.evaluate(() => window.__sse.calls); assert.deepEqual(calls, [{project_id: t.data.projectId, input: 'hello'}]);
+    const calls = await t.page.evaluate(() => window.__sse.calls); assert.deepEqual(calls, [H.chatBody(t, {input: 'hello'})]);
     const a = asst(t); await a.waitFor(); assert.equal(await a.getAttribute('data-streaming'), 'true'); await a.locator('[data-waiting]').waitFor();
     assert.ok(await t.page.locator('[data-stop]').isVisible(), 'Stop is not shown while streaming'); assert.equal(await t.page.getByRole('button', {name: 'Send', exact: true}).count(), 0, 'Send is shown while streaming');
     await ev(t, 'delta', 'Hello **wor'); await a.locator('[data-answer]').waitFor(); assert.match(await a.locator('[data-answer]').innerText(), /Hello \*\*wor/);

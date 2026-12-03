@@ -227,7 +227,7 @@ module.exports = suite('m731', [
     const cards = [{id: 'card-m731', project_id: p, title: 'Waiting card', body: '', status: 'blocked', priority: 1, dependencies: [], created_at: AT}];
     t.page.route(/\/api\/board\?/, r => json(r, {cards, decisions: []}));
     t.page.route(new RegExp(`/api/projects/${p}/cards(\\?.*)?$`), r => json(r, cards));
-    t.page.route(/\/api\/cards\/card-m731(\/[a-z-]+)?$/, r => { const u = r.request().url(); return json(r, /\/(events|patch|attempts)$/.test(u) ? [] : u.endsWith('card-m731') ? cards[0] : {}); });
+    t.page.route(/\/api\/cards\/card-m731(\/[a-z-]+)?$/, r => { const u = r.request().url(); return json(r, /\/(events|patch|attempts)$/.test(u) ? [] : u.endsWith('card-m731') ? cards[0] : u.endsWith('/best-of') ? null : {}); }); // a card with no best-of batch reads null, as the controller answers
     t.page.route(/\/api\/checks\/card-m731$/, r => json(r, []));
     const S = {id: 'ses-m731c', agent: 'coder', project: p, goal: 'card run', status: 'completed', created_at: AT, updated_at: AT};
     t.page.route(/\/api\/cards\/card-m731\/transcript(\?.*)?$/, r => json(r, {session: S, runs: [S.id], entries: [{at: AT, role: 'user', text: 'Fix it'}, {at: AT, role: 'interaction', text: JSON.stringify({id: 'intr-c1', kind: 'question', title: 'Colour'})}]}));

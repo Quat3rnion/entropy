@@ -25,6 +25,8 @@ test('custom sections become columns in position order and every card lands some
 
 test('move hints mirror the controller and options describe the status', () => {
   assert.ok(likelyMove('ready', 'paused') && likelyMove('blocked', 'ready') && likelyMove('done', 'archived'));
+  // board.rs `transition` lets a plan_ready card be canceled and nothing else; the kanban hint must agree.
+  assert.ok(likelyMove('plan_ready', 'canceled')); assert.ok(!likelyMove('plan_ready', 'ready') && !likelyMove('plan_ready', 'running'));
   assert.ok(!likelyMove('triage', 'todo') && !likelyMove('ready', 'ready') && !likelyMove('ready', 'done') && !likelyMove('archived', 'ready'));
   assert.equal(nextSectionPosition([]), 0); assert.equal(nextSectionPosition([{position: 4}, {position: 1}]), 5);
   const cols = buildColumns([{id: 's', name: 'N', status: 'review', position: 0}], []).columns; assert.deepEqual(sectionOptions(cols), [{value: 's', label: 'N', sub: 'status review'}]);

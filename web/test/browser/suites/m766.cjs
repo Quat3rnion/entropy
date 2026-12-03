@@ -70,7 +70,7 @@ module.exports = suite('m766', [
           entries[0], {index: 3, role: 'tool', at, text: '{"name":"attributed_edit","arguments":{"path":"notes.txt"},"output":"recorded notes.txt"}'}, entries[1],
         ],
       });
-      return json(r, path.endsWith('/card-m766') ? card : /\/(events|patch|attempts)$/.test(path) ? [] : {});
+      return json(r, path.endsWith('/card-m766') ? card : /\/(events|patch|attempts)$/.test(path) ? [] : path.endsWith('/best-of') ? null : {}); // a card with no best-of batch reads null, as the controller answers
     });
     await t.page.route('**/api/checks/card-m766', r => json(r, []));
     await t.page.route('**/api/checkpoints?card=card-m766', r => json(r, [{...checkpoint, card_id: card.id, attempt_id: 'attempt-m766', message_index: null}]));

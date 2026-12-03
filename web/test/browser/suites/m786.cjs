@@ -57,6 +57,8 @@ module.exports = suite('m786', [
       await goals.getByLabel('Objective').fill('Ship the demo.');
       await goals.getByLabel('Success criteria (one per line)').fill('Build passes\nReview accepted');
       const owner = t.combo('Owner agent'), links = t.combo('Add linked cards');
+      // A scroll after the list opened closes it by design (README), so the low combo is scrolled into view first and given a moment.
+      await owner.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'})); await t.page.waitForTimeout(150);
       await owner.fill('keeper');
       await t.page.getByRole('option', {name: 'Release keeper'}).click();
       await links.scrollIntoViewIfNeeded();

@@ -62,6 +62,7 @@ async function mock(t, role = 'operator', running = false) {
 async function pick(t, name, query, option) {
   const input = t.page.getByRole('combobox', {name, exact:true});
   await input.evaluate(el => el.scrollIntoView({block:'center', behavior:'instant'}));
+  await t.page.waitForTimeout(150); // a scroll after the list opened closes it by design (README)
   await input.click();
   await input.fill(query);
   await t.page.getByRole('option', {name:option}).waitFor();
