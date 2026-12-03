@@ -74,13 +74,7 @@ fn write(db: &Connection, card: &Card, row: &Publication) -> Result<(), BoardErr
 }
 
 fn current_attempt(db: &Connection, card: &str, attempt: &str) -> Result<bool, BoardError> {
-    db.query_row(
-        "SELECT ?2 = (SELECT id FROM attempts WHERE card_id=?1 ORDER BY rowid DESC LIMIT 1)",
-        params![card, attempt],
-        |r| r.get::<_, Option<bool>>(0),
-    )
-    .map(|same| same.unwrap_or(false))
-    .map_err(board_io)
+    Ok(review::current_attempt(db, card)?.as_deref() == Some(attempt))
 }
 
 impl Board {
@@ -282,11 +276,16 @@ pub(super) fn current_request(
     db: &Connection,
     id: &str,
 ) -> Result<Option<serde_json::Value>, BoardError> {
-    let row: Option<String> = db.query_row(
-        "SELECT detail FROM events WHERE card_id=?1 AND kind='review.publish_requested'
-         AND json_extract(detail,'$.attempt_id')=(SELECT id FROM attempts WHERE card_id=?1 ORDER BY rowid DESC LIMIT 1)
-         ORDER BY seq DESC LIMIT 1", [id], |r| r.get(0),
-    ).optional().map_err(board_io)?;
+    let row: Option<String> = db
+        .query_row(
+            "SELECT detail FROM events WHERE card_id=?1 AND kind='review.publish_requested'
+         AND json_extract(detail,'$.attempt_id')=?2
+         ORDER BY seq DESC LIMIT 1",
+            params![id, review::current_attempt(db, id)?],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(board_io)?;
     if read(db, id)?.is_some_and(|p| p.state == State::Abandoned) {
         return Ok(None);
     }

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, Weak};
 use uuid::Uuid;
 
+pub(crate) mod best_of;
 mod delegation;
 pub mod plan;
 mod publication;
@@ -274,6 +275,7 @@ impl Board {
         )
         .map_err(|e| BoardError::Io(e.to_string()))?;
         review::initialize(&conn)?;
+        best_of::initialize(&conn)?;
         publication::initialize(&conn)?;
         delegation::initialize(&conn)?;
         spending::initialize(&conn)?;
@@ -945,6 +947,7 @@ impl Board {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
         let mut card = Self::card_in(&tx, id)?;
+        best_of::require_idle(&tx, id)?;
         if require_idle && card.status == CardStatus::Running {
             return Err(BoardError::InvalidTransition {
                 from: card.status,
@@ -1034,6 +1037,7 @@ impl Board {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
+        best_of::require_idle(&tx, id)?;
         publication::require_idle(&tx, id)?;
         let card = Self::block_in(&tx, id, kind, reason)?;
         tx.commit().map_err(board_io)?;
@@ -1077,7 +1081,11 @@ impl Board {
             source_phase: card.status,
             created_at: Utc::now(),
         };
-        let (to, event) = if block.count >= BLOCK_RECURRENCE_LIMIT {
+        let (to, event) = if block.count >= BLOCK_RECURRENCE_LIMIT
+            && !matches!(
+                kind,
+                BlockKind::SpendingLimit | BlockKind::SpendingLimitWithEdits
+            ) {
             (CardStatus::Triage, "block.recurrence_triage")
         } else if kind == BlockKind::Dependency && Self::has_open_parent(conn, id)? {
             (CardStatus::Todo, "dependency_wait")
@@ -1117,6 +1125,7 @@ impl Board {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
         let mut card = Self::card_in(&tx, id)?;
+        best_of::require_idle(&tx, id)?;
         let previous: Option<u32> = tx
             .query_row(
                 "SELECT count FROM blocks WHERE card_id = ?1 AND kind = ?2 AND reason = ?3",
@@ -1355,6 +1364,7 @@ impl Board {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
         let mut card = Self::card_in(&tx, id)?;
+        best_of::require_idle(&tx, id)?;
         if !(card.status == CardStatus::Review
             || (allow_running && card.status == CardStatus::Running))
         {
@@ -1521,6 +1531,7 @@ impl Board {
         let tx = conn
             .transaction()
             .map_err(|e| BoardError::Io(e.to_string()))?;
+        best_of::require_idle(&tx, card_id)?;
         if Self::reaches(&tx, dep_id, card_id, &mut Vec::new()) {
             return Err(BoardError::Cycle(format!("{card_id} -> {dep_id}")));
         }
@@ -1555,6 +1566,7 @@ impl Board {
             .map_err(board_io)?;
         let parent_card = Self::card_in(&tx, parent)?;
         let mut card = Self::card_in(&tx, child)?;
+        best_of::require_idle(&tx, child)?;
         if card.status == CardStatus::Running {
             return Err(BoardError::RunningChild(child.to_string()));
         }
@@ -1773,6 +1785,20 @@ impl Board {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
+        if let Some(reason) = failure {
+            if let Some(status) = best_of::finish_in(
+                &tx,
+                attempt_id,
+                "failed",
+                Some(reason),
+                &serde_json::json!({}),
+                None,
+                false,
+            )? {
+                tx.commit().map_err(board_io)?;
+                return Ok(status);
+            }
+        }
         let payload: String = tx
             .query_row(
                 "SELECT payload FROM attempts WHERE id = ?1",
@@ -1943,6 +1969,7 @@ impl Board {
         };
         let mut attempt: Attempt =
             serde_json::from_str(&payload).map_err(|e| BoardError::Corrupt(e.to_string()))?;
+        best_of::require_idle(&tx, &attempt.card_id)?;
         if attempt.finished_at.is_some() {
             return Ok(false);
         }

@@ -19,6 +19,14 @@ export function childEditWarning(row, once) {
   return n > 1 ? `Unsaved edits from ${n} paused children will be discarded if the new limit releases them.` : '';
 }
 
+export function spendingEditWarning(row, once) {
+  const child = childEditWarning(row, once);
+  const n = row?.paused_attempts_with_edits ?? 0;
+  const attempts = n === 1 ? "This attempt's unsaved edits will be discarded."
+    : n > 1 ? `Unsaved edits from ${n} paused attempts will be discarded.` : '';
+  return [child, attempts].filter(Boolean).join(' ');
+}
+
 export function spendLabel(spend) {
   if (!spend || !Number.isFinite(spend.known_usd)) return '';
   const known = spend.known_usd > 0 && spend.known_usd < 0.00000001

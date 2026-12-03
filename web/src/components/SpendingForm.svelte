@@ -2,7 +2,7 @@
   import {onMount} from 'svelte';
   import {api, enc, put, post} from '../lib/api.js';
   import {ui, need, submit, refreshBoard, refreshDetail, cardSpendingOf} from '../lib/store.svelte.js';
-  import {childEditWarning, limitPayload, limitProblem, spendLabel, usd} from '../lib/spending.js';
+  import {spendingEditWarning, limitPayload, limitProblem, spendLabel, usd} from '../lib/spending.js';
   import ConfirmButton from './ConfirmButton.svelte';
   import Dialog from './Dialog.svelte';
   import InfoNote from './InfoNote.svelte';
@@ -18,7 +18,7 @@
   let reviewing = $state(false), confirmation = $state(null);
   const cap = $derived(row?.parent_remaining_usd);
   const pause = $derived(project ? null : (cardSpendingOf(id) ? cardSpendingOf(id).paused : row?.paused));
-  const ownEditWarning = $derived(childEditWarning(cardSpendingOf(id) ?? row, true));
+  const ownEditWarning = $derived(spendingEditWarning(cardSpendingOf(id) ?? row, true));
   const problem = $derived(limitProblem(total, cap) || (project ? limitProblem(daily) : ''));
   const payload = $derived(limitPayload(total, project ? daily : undefined, block));
   const dirty = $derived(row && Object.keys(payload).some(k => payload[k] !== row.limits[k]));
@@ -45,7 +45,7 @@
     try {
       const latest = await api(path);
       if (token !== readToken) return;
-      const warning = childEditWarning(latest, once);
+      const warning = spendingEditWarning(latest, once);
       if (warning) confirmation = {once, warning};
       else await write(once);
     } catch (e) { if (token === readToken) writeError = e.message; }
@@ -116,7 +116,7 @@
 </div>
 
 {#if confirmation}
-  <Dialog title={confirmation.once ? 'Resume the child once?' : 'Change the spending limit?'} onclose={() => (confirmation = null)}>
+  <Dialog title={confirmation.once ? 'Resume once?' : 'Change the spending limit?'} onclose={() => (confirmation = null)}>
     <p class="note warn">{confirmation.warning}</p>
     {#snippet foot()}
       <button class="btn" data-autofocus onclick={() => (confirmation = null)}>Cancel</button>

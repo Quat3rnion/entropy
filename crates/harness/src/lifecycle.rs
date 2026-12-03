@@ -317,6 +317,16 @@ impl Lifecycle {
             .map_err(|e| LifecycleError::Io(e.to_string()))
     }
 
+    pub(crate) fn run_for_attempt(
+        &self,
+        attempt: &str,
+    ) -> Result<Option<WorkerRun>, LifecycleError> {
+        self.lock()?.query_row(
+            &format!("SELECT {RUN_COLUMNS} FROM worker_runs WHERE attempt_id=?1 ORDER BY rowid DESC LIMIT 1"),
+            [attempt], Self::row,
+        ).optional().map_err(|e| LifecycleError::Io(e.to_string()))
+    }
+
     pub fn heartbeat(
         &self,
         id: &str,

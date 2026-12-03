@@ -19,6 +19,7 @@
   import ContractPanel from './ContractPanel.svelte';
   import CardSchedule from './CardSchedule.svelte';
   import CardAutoRun from './CardAutoRun.svelte';
+  import CardBestOf from './CardBestOf.svelte';
   import CardPlan from './CardPlan.svelte';
   import CardLiveRun from './CardLiveRun.svelte';
   import CardTranscript from './CardTranscript.svelte';
@@ -60,6 +61,7 @@
   // Lazy data for the Knowledge and Overview tabs.
   let artifacts = $state(null), artifactErr = $state(''), runs = $state({});
   let launching = $state('');
+  let bestOfActive = $state(false);
   function markLaunching(id, active) { if (active) launching = id; else if (launching === id) launching = ''; }
   $effect(() => {
     if (ui.tab !== 'knowledge' || !ui.selected || !ui.project) return;
@@ -89,11 +91,12 @@
         <h2 id="insp-title" style="font-size:var(--fs-lg)">{card.title}</h2>
         <div class="cluster">
           <StatusMark status={card.status} /><StalledMark id={card.id} />
-          {#each QUICK[card.status] ?? [] as a (a)}<button class="btn" class:primary={a === QUICK[card.status][0]} disabled={ui.busy} onclick={() => cardAction(a)}>{label(a)}</button>{/each}
+          {#each (bestOfActive ? [] : QUICK[card.status] ?? []) as a (a)}<button class="btn" class:primary={a === QUICK[card.status][0]} disabled={ui.busy} onclick={() => cardAction(a)}>{label(a)}</button>{/each}
           {#if NEEDS_WORKFLOW.has(card.status)}<button class="btn primary" onclick={() => (ui.tab = 'workflow')}>Workflow actions</button>{/if}
-          {#if CANCELLABLE.has(card.status)}<ConfirmButton label="Cancel card" confirmLabel="Confirm cancel" disabled={ui.busy} onconfirm={() => cardAction('cancel')} />{/if}
+          {#if !bestOfActive && CANCELLABLE.has(card.status)}<ConfirmButton label="Cancel card" confirmLabel="Confirm cancel" disabled={ui.busy} onconfirm={() => cardAction('cancel')} />{/if}
         </div>
-        {#if stall}<div class="note warn" role="status" data-stalled-card><p><b>Stalled.</b> {stall.reason}; last seen {relTime(stall.last_seen, ui.now)}. Nothing works on this card, and it still takes a capacity slot. The controller does not release it by itself.</p>
+        {#if stall && bestOfActive}<p class="note warn" role="status" data-stalled-card><b>Best-of attempt stalled.</b> {stall.reason}; last seen {relTime(stall.last_seen, ui.now)}. It will not retry automatically.</p>
+        {:else if stall}<div class="note warn" role="status" data-stalled-card><p><b>Stalled.</b> {stall.reason}; last seen {relTime(stall.last_seen, ui.now)}. Nothing works on this card, and it still takes a capacity slot. The controller does not release it by itself.</p>
           <div class="cluster"><ConfirmButton small danger={false} label="Release to ready" confirmLabel="Confirm release" disabled={ui.busy} onconfirm={() => releaseCard(card.id, card.title)} /></div></div>
         {:else if ui.stalled === null && presence.state === 'orphan'}<p class="note warn" role="status" data-orphan-card><b>No worker reports on this card.</b> The controller reserved {#if presence.attempt}attempt <code>{shortId(presence.attempt.id)}</code> {relTime(presence.attempt.reserved_at, ui.now)}{:else}an attempt{/if}, but no open run exists, so nothing works on it. It still takes a capacity slot. {ui.stalledAbsent ? 'This controller has no stalled-card endpoint, so it cannot release the card; pause or cancel it to free the slot.' : 'The stalled-card list could not be read.'}</p>
         {:else if presence.state === 'unknown'}<p class="hint xs" data-orphan-card="unknown">The run list is not loaded, so it is unknown whether a worker reports on this card.</p>{/if}
@@ -101,7 +104,8 @@
         {#if card.publish && ui.tab !== 'publish'}<button class="btn small" onclick={() => (ui.tab = 'publish')}>{publicationLabel(card.publish)}</button>{/if}
         <CardInteractions {card} />
         {#if card.plan}{#key card.id}<CardPlan {card} onrunning={markLaunching} />{/key}{/if}
-        {#if !NO_AUTORUN.has(card.status)}<CardAutoRun {card} onrunning={markLaunching} />{/if}
+        {#key card.id}<CardBestOf {card} onactive={value => bestOfActive = value} />{/key}
+        {#if !bestOfActive && !NO_AUTORUN.has(card.status)}<CardAutoRun {card} onrunning={markLaunching} />{/if}
       {:else}<h2 id="insp-title">{d ? 'Card unavailable' : 'Loading card...'}</h2>{/if}
       {#if d?.errors?.length}<p class="note bad" role="alert">{d.errors.join(' | ')}</p>{/if}
       </div>

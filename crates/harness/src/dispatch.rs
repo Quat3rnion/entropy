@@ -47,10 +47,7 @@ impl Dispatcher {
     pub fn plan(&self, project_id: &str) -> Result<Vec<Decision>, BoardError> {
         self.board.promote_ready(project_id)?;
         let cards = self.board.cards(project_id)?;
-        let active = cards
-            .iter()
-            .filter(|c| c.status == CardStatus::Running)
-            .count();
+        let active = self.board.active_dispatch_slots(project_id)?;
         let by_id: std::collections::HashMap<&str, &Card> =
             cards.iter().map(|c| (c.id.as_str(), c)).collect();
         let mut reserved = 0usize;
@@ -90,11 +87,12 @@ impl Dispatcher {
                 });
                 continue;
             }
-            if self
-                .board
-                .attempts(&card.id)?
-                .iter()
-                .any(|attempt| attempt.finished_at.is_none())
+            if self.board.best_of_active(&card.id)?
+                || self
+                    .board
+                    .attempts(&card.id)?
+                    .iter()
+                    .any(|attempt| attempt.finished_at.is_none())
             {
                 decisions.push(Decision::Waiting {
                     card_id: card.id.clone(),
@@ -131,7 +129,9 @@ impl Dispatcher {
                 attempt_id,
             } = decision
             {
-                if let Some(attempt) = self.claim_in(project_id, &card_id, &attempt_id, None)? {
+                if let Some(attempt) =
+                    self.claim_in(project_id, &card_id, &attempt_id, None, false)?
+                {
                     attempts.push(attempt);
                 }
             }
@@ -151,7 +151,17 @@ impl Dispatcher {
         attempt_id: &str,
         lifecycle: &Lifecycle,
     ) -> Result<Option<Attempt>, BoardError> {
-        self.claim_in(project_id, card_id, attempt_id, Some(lifecycle))
+        self.claim_in(project_id, card_id, attempt_id, Some(lifecycle), false)
+    }
+
+    pub(crate) fn claim_best_of(
+        &self,
+        project_id: &str,
+        card_id: &str,
+        attempt_id: &str,
+        lifecycle: &Lifecycle,
+    ) -> Result<Option<Attempt>, BoardError> {
+        self.claim_in(project_id, card_id, attempt_id, Some(lifecycle), true)
     }
 
     fn claim_in(
@@ -160,6 +170,7 @@ impl Dispatcher {
         card_id: &str,
         attempt_id: &str,
         lifecycle: Option<&Lifecycle>,
+        best_of: bool,
     ) -> Result<Option<Attempt>, BoardError> {
         let db_error = |e: rusqlite::Error| BoardError::Io(format!("claim attempt: {e}"));
         let mut conn = self.board.conn_for_events()?;
@@ -168,21 +179,28 @@ impl Dispatcher {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
+        use crate::board::best_of as batch;
+        if batch::active(&tx, card_id)? != best_of
+            || (best_of && !batch::claimable(&tx, card_id, attempt_id)?)
+            || batch::active_slots(&tx, project_id)? >= self.capacity
+        {
+            return Ok(None);
+        }
         if !Board::pending_children_in(&tx, card_id)?.is_empty() {
             return Ok(None);
         }
         let payload: Option<String> = tx
             .query_row(
-                "SELECT payload FROM cards WHERE id = ?1 AND project_id = ?2 AND status = 'ready'
+                "SELECT payload FROM cards WHERE id = ?1 AND project_id = ?2
+                 AND (status = 'ready' OR (?3 AND status = 'running'))
                  AND NOT EXISTS (SELECT 1 FROM attempts WHERE id = ?4 OR (card_id = ?1
-                                 AND json_extract(payload, '$.finished_at') IS NULL))
+                                 AND NOT ?3 AND json_extract(payload, '$.finished_at') IS NULL))
                  AND NOT EXISTS (
                      SELECT 1 FROM deps LEFT JOIN cards AS parent ON parent.id = deps.dep_id
                      WHERE deps.card_id = ?1 AND (parent.id IS NULL OR parent.project_id != ?2
                             OR parent.status NOT IN ('done', 'archived'))
-                 )
-                 AND (SELECT COUNT(*) FROM cards WHERE project_id = ?2 AND status = 'running') < ?3",
-                params![card_id, project_id, i64::try_from(self.capacity).unwrap_or(i64::MAX), attempt_id],
+                 )",
+                params![card_id, project_id, best_of, attempt_id],
                 |row| row.get(0),
             )
             .optional()
@@ -199,6 +217,9 @@ impl Dispatcher {
             reserved_at: Utc::now(),
             finished_at: None,
         };
+        if best_of {
+            batch::claimed(&tx, attempt_id, attempt.reserved_at)?;
+        }
         let attempt_payload =
             serde_json::to_string(&attempt).map_err(|e| BoardError::Corrupt(e.to_string()))?;
         let card_payload =
@@ -223,7 +244,11 @@ impl Dispatcher {
             )
             .map_err(db_error)?;
         }
-        let worker = format!("worker-{card_id}");
+        let worker = if best_of {
+            format!("worker-{attempt_id}")
+        } else {
+            format!("worker-{card_id}")
+        };
         let run = if let Some(lifecycle) = lifecycle {
             lifecycle.start(card_id, attempt_id, &worker)
         } else {

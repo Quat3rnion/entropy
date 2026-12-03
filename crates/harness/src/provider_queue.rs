@@ -74,12 +74,37 @@ impl ProviderQueue {
             project_id: project_id.to_string(),
             enqueued_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
         };
+        self.insert(&item)?;
+        Ok(item)
+    }
+
+    pub(crate) fn enqueue_best_of(
+        &self,
+        provider: &str,
+        attempt: &str,
+        project: &str,
+    ) -> Result<(), String> {
+        self.insert(&QueuedItem {
+            id: format!("pq-{attempt}"),
+            provider_id: provider.into(),
+            kind: "best_of".into(),
+            target_id: attempt.into(),
+            project_id: project.into(),
+            enqueued_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+        })
+    }
+
+    pub(crate) fn restore(&self, item: &QueuedItem) -> Result<(), String> {
+        self.insert(item)
+    }
+
+    fn insert(&self, item: &QueuedItem) -> Result<(), String> {
         self.conn
             .lock()
             .map_err(|e| e.to_string())?
             .execute(
                 "INSERT INTO provider_queue (id, provider_id, kind, target_id, project_id, enqueued_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO NOTHING",
                 params![
                     item.id,
                     item.provider_id,
@@ -90,7 +115,7 @@ impl ProviderQueue {
                 ],
             )
             .map_err(|e| e.to_string())?;
-        Ok(item)
+        Ok(())
     }
 
     /// Pop the oldest item for a provider, FIFO. None when the queue is empty.

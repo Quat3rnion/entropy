@@ -141,6 +141,7 @@ impl Board {
             return Ok(existing);
         }
         let mut parent = Self::card_in(&tx, parent_id)?;
+        super::best_of::require_idle(&tx, parent_id)?;
         publication::require_idle(&tx, parent_id)?;
         let assembling = tx
             .query_row(

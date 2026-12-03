@@ -1759,3 +1759,18 @@ button.badge.pj-chip:hover { border-color: var(--line-strong); }
 /* Standing goals (M86). */
 .goals-list { grid-template-columns: minmax(0, 1fr); }
 [data-goals] .goal-card-link { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+
+/* Best-of comparisons (M7.87). Keep combobox lists in the dialog's top layer. */
+.dialog[data-variant='best-of'] {
+  inset-inline: var(--s-3);
+  margin-inline: auto;
+  transform: none;
+  width: min(70rem, calc(100% - var(--s-5)));
+}
+.best-of-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr));
+  gap: var(--gap-in);
+}
+.best-of-grid > * { min-width: 0; }
+.best-of-grid > .item-card { margin-block-start: 0; }

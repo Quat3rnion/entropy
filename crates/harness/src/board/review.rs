@@ -185,14 +185,23 @@ struct Snapshot {
     checks: Value,
 }
 
+pub(super) fn current_attempt(db: &Connection, card: &str) -> Result<Option<String>, BoardError> {
+    db.query_row(
+        "SELECT a.id FROM attempts a LEFT JOIN best_of_attempts b ON b.id=a.id
+         WHERE a.card_id=?1 AND (b.id IS NULL OR b.status='selected')
+         ORDER BY a.rowid DESC LIMIT 1",
+        [card],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(board_io)
+}
+
 fn current_snapshot(db: &Connection, card: &str) -> Result<Option<Snapshot>, BoardError> {
     let row: Option<(String, String, String, String)> = db
         .query_row(
-            "SELECT attempt_id, patch, revision, checks FROM review_candidates
-             WHERE attempt_id = (
-                 SELECT id FROM attempts WHERE card_id = ?1 ORDER BY rowid DESC LIMIT 1
-             )",
-            [card],
+            "SELECT attempt_id, patch, revision, checks FROM review_candidates WHERE attempt_id = ?1",
+            [current_attempt(db, card)?],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()

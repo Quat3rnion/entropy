@@ -289,6 +289,47 @@ pub(crate) fn session_view(c: &Controller, project: &str, session: &str) -> Resu
     Ok(json!({"spend":spend}))
 }
 
+pub(crate) fn attempt_views(
+    c: &Controller,
+    project: &str,
+    ids: &BTreeSet<&str>,
+) -> Result<BTreeMap<String, (Value, BTreeSet<String>)>, String> {
+    let mut attempts = BTreeMap::<_, (Spend, BTreeSet<String>)>::new();
+    let rows = priced_rows(c, project, Utc::now())?;
+    let parents = rows
+        .iter()
+        .filter_map(|(r, _)| {
+            r.details
+                .parent_session_id
+                .as_ref()
+                .map(|p| (r.usage.session_id.clone(), p.clone()))
+        })
+        .collect();
+    let sessions = rows
+        .iter()
+        .filter(|(r, _)| ids.contains(r.usage.attempt_id.as_str()))
+        .map(|(r, _)| (r.usage.session_id.clone(), r.usage.attempt_id.clone()))
+        .collect::<BTreeMap<_, _>>();
+    for (row, cost) in rows {
+        if row.details.requests == 0 {
+            continue;
+        }
+        let Some(attempt) = chain(&parents, &row.usage.session_id).find_map(|s| sessions.get(s))
+        else {
+            continue;
+        };
+        let (spend, models) = attempts.entry(attempt.clone()).or_default();
+        spend.add(cost, row.details.requests);
+        if attempt == &row.usage.attempt_id {
+            models.insert(row.details.model_id.unwrap_or(row.usage.model));
+        }
+    }
+    Ok(attempts
+        .into_iter()
+        .map(|(id, (spend, models))| (id, (json!(spend), models)))
+        .collect())
+}
+
 struct Check {
     key: String,
     label: &'static str,
@@ -351,7 +392,8 @@ pub(crate) fn project_view(c: &Controller, id: &str) -> Result<Value, String> {
         .count();
     Ok(
         json!({"limits":s.limits, "spend":s.total, "daily_spend":s.daily,
-        "day_utc":s.now.date_naive(), "paused_children_with_edits":paused_children_with_edits}),
+        "day_utc":s.now.date_naive(), "paused_children_with_edits":paused_children_with_edits,
+        "paused_attempts_with_edits":c.board.best_of_paused_edits(id,None).map_err(error)?}),
     )
 }
 
@@ -364,7 +406,7 @@ pub(crate) fn save_project(
     valid(limits.daily_limit_usd)?;
     let _guard = c.spend_gate.lock().map_err(error)?;
     c.board.save_project_spending(id, limits).map_err(error)?;
-    refresh_pauses(c, id)?;
+    refresh_pauses_in(c, id, |_| true)?;
     project_view(c, id)
 }
 
@@ -390,6 +432,13 @@ pub(crate) fn board_view(c: &Controller, project: &str) -> Result<Value, String>
     let mut out = BTreeMap::new();
     for card in c.board.cards(project).map_err(error)? {
         let item = card_summary(c, &s, &card.id, blocks.get(&card.id))?;
+        let mut item = item;
+        if blocks.contains_key(&card.id) {
+            item["paused_attempts_with_edits"] = json!(c
+                .board
+                .best_of_paused_edits(project, Some(&card.id))
+                .map_err(error)?);
+        }
         out.insert(card.id, item);
     }
     Ok(json!(out))
@@ -413,6 +462,10 @@ pub(crate) fn card_view(c: &Controller, card: &crate::board::Card) -> Result<Val
         .map_err(error)?;
     let mut row = card_summary(c, &s, &card.id, blocks.get(&card.id))?;
     row["limits"] = json!(c.board.card_spending(&card.id).map_err(error)?);
+    row["paused_attempts_with_edits"] = json!(c
+        .board
+        .best_of_paused_edits(&card.project_id, Some(&card.id))
+        .map_err(error)?);
     row["parent_remaining_usd"] = json!(remaining(c, &s, &card.id)?);
     row["paused_children_with_edits"] = json!(blocks
         .iter()
@@ -444,15 +497,31 @@ pub(crate) fn save_card(
     c.board
         .save_card_spending(&card.id, limits)
         .map_err(error)?;
-    refresh_pauses(c, &card.project_id)?;
+    refresh_pauses_in(c, &card.project_id, |id| id == card.id)?;
     card_view(c, card)
 }
 
 pub(crate) fn refresh_pauses(c: &Controller, project: &str) -> Result<(), String> {
+    refresh_pauses_in(c, project, |_| false)
+}
+
+fn refresh_pauses_in(
+    c: &Controller,
+    project: &str,
+    may_discard_best_of_edits: impl Fn(&str) -> bool,
+) -> Result<(), String> {
     let blocks = c.board.project_spending_blocks(project).map_err(error)?;
     if !blocks.is_empty() {
         let s = Snapshot::read(c, project, Utc::now())?;
         for card in blocks.keys() {
+            if !may_discard_best_of_edits(card)
+                && c.board
+                    .best_of_paused_edits(project, Some(card))
+                    .map_err(error)?
+                    > 0
+            {
+                continue;
+            }
             if s.reason(&s.checks(c, Some(card), true)?).is_none() {
                 c.board.resume_spending(card, false).map_err(error)?;
             }

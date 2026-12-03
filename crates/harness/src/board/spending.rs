@@ -169,6 +169,7 @@ impl Board {
         }
         let mut card = Self::card_in(&tx, id)?;
         Self::unblock_in(&tx, &mut card, None, "spend.resumed")?;
+        best_of::resume_in(&tx, &mut card)?;
         tx.commit().map_err(board_io)?;
         Ok(true)
     }
