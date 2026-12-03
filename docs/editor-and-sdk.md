@@ -89,7 +89,36 @@ to the panel address. If sign-in is on, set `ENTROPY_TOKEN` to a bearer token
 or `ENTROPY_SESSION_COOKIE` to the value of `entropy_session`. The controller
 checks the role. Viewers can read the board and session transcripts. Operators
 can send chat messages, guide a live turn, and respond to requests.
-Use `--theme day`, `--ansi16`, or `--no-color` to change the display.
+
+### Set the terminal display
+
+Workshop Powerline is the default. Use `--skin field-console` for plain
+segments, thin rules, and a compact footer. To save preferences, set these
+keys in `~/.config/entropy/tui.toml` (or `$XDG_CONFIG_HOME/entropy/tui.toml`):
+
+```toml
+skin = "workshop-powerline"
+theme = "night"
+glyphs = "auto"
+motion = true
+```
+
+Use `--theme` with `night`, `day`, `firehouse`, or `firehouse-day`. Use
+`--glyphs nerd` only if the terminal uses a Nerd Font. Auto uses Unicode
+unless the terminal or locale indicates ASCII. `--glyphs ascii` also
+escapes non-ASCII text. Flags override the file. Use `motion = false` or
+`--no-motion` for a static activity label. The panel detects true colour and
+256 colours. Use `--ansi16` to limit it to 16 colours. `--no-color` or a
+non-empty `NO_COLOR` uses the terminal's default colours. The mouse wheel
+scrolls chat or moves the current selection.
+
+Use Left and Right to reach columns when the board shows fewer columns.
+Press `t` to show or hide thinking. An approval shows the tool and target,
+with a short change preview for edits. In the Inbox, press `a` to approve
+once or `d` to deny. Press `A` to allow the matched resources for this project
+only when the approval shows that option.
+
+### Use the desktop panel
 
 On Linux, build the desktop shell with
 `cargo build -p entropy-desktop --features native`. It needs GTK 3, WebKitGTK
