@@ -269,7 +269,10 @@ fn err(error: impl std::fmt::Display) -> String {
 impl Store {
     pub(crate) fn open(state: &Path) -> Result<Self> {
         let dir = state.join("environments");
+        #[cfg(target_os = "linux")]
         crate::workstation::private_dir(&dir).map_err(err)?;
+        #[cfg(not(target_os = "linux"))]
+        std::fs::create_dir_all(&dir).map_err(err)?;
         let dir = dir.canonicalize().map_err(err)?;
         let db = Connection::open(dir.join("state.db")).map_err(err)?;
         db.execute_batch(
@@ -728,6 +731,13 @@ impl Controller {
         named: Option<(&str, &str)>,
         profile: Option<&crate::profiles::Profile>,
     ) -> Result<Option<Runtime>> {
+        if self.on_phone() {
+            return if named.is_some() {
+                Err(crate::platform::PHONE_REFUSAL.into())
+            } else {
+                Ok(None)
+            };
+        }
         let store = &self.environments;
         let scope;
         let attempt = if let Some((path, _)) = named.filter(|(path, _)| !path.is_empty()) {

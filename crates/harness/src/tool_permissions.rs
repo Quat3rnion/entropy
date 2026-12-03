@@ -810,6 +810,7 @@ impl CallPolicy<'_> {
         args: &Value,
         ancestors: &[String],
     ) -> Result<ToolCheck, String> {
+        self.ctx.services.platform.check_tool(tool)?;
         Self::check_plan(self.plan_read_only, tool, args)?;
         if self
             .ctx
@@ -1415,4 +1416,96 @@ fn read_approval(row: &Row<'_>) -> rusqlite::Result<ApprovalRequest> {
 
 fn db_error(error: rusqlite::Error) -> String {
     error.to_string()
+}
+
+#[cfg(test)]
+mod platform_tests {
+    use super::*;
+    use crate::{
+        platform::Platform,
+        tools::{ToolContext, ToolServices},
+        workspace::Workspace,
+    };
+
+    #[test]
+    fn phone_capabilities_override_agent_and_plan_permissions() {
+        let store = PermissionStore::open_in_memory().unwrap();
+        store
+            .set("worker", &PermissionSet::new(ToolPermission::Allow))
+            .unwrap();
+        let root = crate::types::scratch_root().canonicalize().unwrap();
+        let ctx = ToolContext {
+            workspace: std::sync::Arc::new(Workspace::new(root.clone())),
+            root,
+            card_id: "phone".into(),
+            owner: "worker".into(),
+            services: ToolServices {
+                platform: Platform::AndroidLocal,
+                ..Default::default()
+            },
+            board: None,
+            journal: None,
+        };
+        let policy = CallPolicy {
+            store: &store,
+            scope: ApprovalScope {
+                project: None,
+                session: None,
+                caller: "phone",
+            },
+            agent: "worker",
+            ctx: &ctx,
+            plan_read_only: true,
+            ceilings: &[],
+        };
+        for tool in [
+            "managed_shell",
+            "shell",
+            "tests",
+            "diagnostics",
+            "lsp",
+            "browser",
+            "environment",
+            "ssh",
+            "runbook",
+            "plugin_process",
+            "formatter",
+            "terminal",
+            "workstation",
+        ] {
+            let result = policy.check_inherited(tool, &serde_json::json!({"command":"true"}), &[]);
+            assert_eq!(
+                result.err().as_deref(),
+                Some("Not available on this phone. Connect to a controller for this tool."),
+                "{tool}"
+            );
+        }
+        for tool in [
+            "read",
+            "glob",
+            "grep",
+            "board_inspect",
+            "web_fetch",
+            "web_search",
+        ] {
+            let check = policy
+                .check_inherited(tool, &serde_json::json!({}), &[])
+                .unwrap();
+            assert!(!check.denied, "{tool}");
+        }
+        let policy = CallPolicy {
+            plan_read_only: false,
+            ..policy
+        };
+        assert!(
+            !policy
+                .check_inherited(
+                    "attributed_edit",
+                    &serde_json::json!({"path":"note.txt"}),
+                    &[]
+                )
+                .unwrap()
+                .denied
+        );
+    }
 }

@@ -26,6 +26,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import org.json.JSONArray
@@ -42,11 +43,29 @@ class MainActivity : TauriActivity() {
   private lateinit var body: LinearLayout
   private var panel: WebView? = null
   private var controller: URI? = null
+  private var phoneToken: String? = null
+  private var openingPhone = false
+  private var visible = false
   private var active = false
   private var initialized = false
   private var lastCookie: String? = null
   private val seen = LinkedHashSet<String>()
   private val poll = Runnable { pollNotifications() }
+  private var pendingPatch: ByteArray? = null
+  private val savePatch = registerForActivityResult(ActivityResultContracts.CreateDocument("text/x-diff")) { uri ->
+    val patch = pendingPatch
+    pendingPatch = null
+    if (uri != null && patch != null) {
+      worker.execute {
+        val saved = runCatching {
+          contentResolver.openOutputStream(uri)?.use { it.write(patch) } ?: error("Cannot open document.")
+        }.isSuccess
+        handler.post {
+          Toast.makeText(this, if (saved) "Patch saved." else "Cannot save the patch.", Toast.LENGTH_SHORT).show()
+        }
+      }
+    }
+  }
 
   override fun onWebViewCreate(webView: WebView) {
     // Wry attaches its own WebView after this callback. Replace the visible
@@ -66,21 +85,93 @@ class MainActivity : TauriActivity() {
         insets
       }
       body.addView(Button(this).apply {
-        text = "Controller URL"
+        text = "Controller settings"
         setOnClickListener { chooseController() }
       })
       setContentView(body)
+      restoreMode()
+    }
+  }
+
+  private fun chooseController() {
+    AlertDialog.Builder(this)
+      .setTitle("Choose a controller")
+      .setItems(arrayOf("Run on this phone", "Connect to a controller")) { _, which ->
+        if (which == 0) {
+          if (isPhone() && panel != null) return@setItems
+          preferences.edit().putString("mode", "phone").apply()
+          switchPanel { openPhone() }
+          askNotifications()
+        } else {
+          chooseRemote()
+        }
+      }
+      .setNegativeButton("Cancel", null)
+      .show()
+  }
+
+  private fun isPhone() = preferences.getString("mode", "") == "phone"
+
+  private fun restoreMode() {
+    if (isPhone()) {
+      openPhone()
+    } else if (panel == null) {
       val saved = parseController(preferences.getString("url", "").orEmpty())
       if (saved == null) chooseController() else openPanel(saved)
     }
   }
 
-  private fun chooseController() {
+  private fun openPhone() {
+    if (!visible || openingPhone) return
+    openingPhone = true
+    PhoneController.open(this) { local ->
+      openingPhone = false
+      if (isDestroyed || !visible || !isPhone()) return@open
+      if (local == null) {
+        closePanel()
+        Toast.makeText(this, "Cannot start the controller on this phone.", Toast.LENGTH_LONG).show()
+      } else {
+        if (phoneToken == local.token && panel != null) {
+          panel?.settings?.blockNetworkLoads = false
+          panel?.onResume()
+          schedulePoll()
+          return@open
+        }
+        closePanel()
+        phoneToken = local.token
+        CookieManager.getInstance().setCookie(local.origin.toString(),
+          "entropy_phone=${local.token}; Path=/; HttpOnly; SameSite=Strict") {
+          if (!isDestroyed && visible && isPhone()) openPanel(local.origin)
+        }
+      }
+    }
+  }
+
+  private fun switchPanel(next: () -> Unit) {
+    val previous = controller
+    closePanel()
+    controller = null
+    phoneToken = null
+    if (previous == null) {
+      next()
+    } else {
+      // Cookies are shared by hostname, even across ports.
+      CookieManager.getInstance().removeAllCookies {
+        if (!isDestroyed) {
+          CookieManager.getInstance().flush()
+          WebStorage.getInstance().deleteAllData()
+          next()
+        }
+      }
+    }
+  }
+
+  private fun chooseRemote() {
     val entry = EditText(this).apply {
       hint = "https://entropy.example"
       inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
       setSingleLine()
-      setText(controller?.toString().orEmpty())
+      setText(preferences.getString("url", "").orEmpty())
     }
     val dialog = AlertDialog.Builder(this)
       .setTitle("Connect to an Entropy controller")
@@ -97,30 +188,20 @@ class MainActivity : TauriActivity() {
       }
       dialog.dismiss()
       val previous = controller
-      if (next == previous) {
+      if (next == previous && !isPhone()) {
         panel?.reload()
       } else {
-        closePanel()
-        // Cookies are shared by hostname, even across ports. Remove the old
-        // controller's sign-in before the first request to a new origin.
-        if (previous != null && !sameOrigin(previous, next)) {
-          CookieManager.getInstance().removeAllCookies {
-            if (!isDestroyed) {
-              CookieManager.getInstance().flush()
-              WebStorage.getInstance().deleteAllData()
-              saveAndOpen(next)
-            }
-          }
-        } else {
-          saveAndOpen(next)
+        if (isPhone()) PhoneController.hide(this)
+        preferences.edit().putString("mode", "remote").putString("url", next.toString()).apply()
+        switchPanel {
+          if (!isPhone()) openPanel(next)
         }
+        askNotifications()
       }
     }
   }
 
-  private fun saveAndOpen(next: URI) {
-    preferences.edit().putString("url", next.toString()).apply()
-    openPanel(next)
+  private fun askNotifications() {
     val permission = Manifest.permission.POST_NOTIFICATIONS
     if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED &&
       !preferences.getBoolean("asked-notifications", false)) {
@@ -185,10 +266,41 @@ class MainActivity : TauriActivity() {
         }
       }
     }
+    if (isPhone()) web.setDownloadListener { url, _, _, _, _ -> downloadPatch(web, origin, url) }
     web.visibility = View.INVISIBLE
     body.addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
     web.loadUrl(origin.toString())
     schedulePoll()
+  }
+
+  private fun downloadPatch(web: WebView, origin: URI, rawUrl: String) {
+    val target = parseUri(rawUrl) ?: return
+    if (!sameOrigin(origin, target) || !Regex("/api/cards/[A-Za-z0-9-]+/review/patch").matches(target.path)) return
+    val cookie = CookieManager.getInstance().getCookie(target.toString()) ?: return
+    worker.execute {
+      val patch = runCatching {
+        val request = target.toURL().openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection
+        try {
+          request.instanceFollowRedirects = false
+          request.connectTimeout = 5000
+          request.readTimeout = 5000
+          request.setRequestProperty("Cookie", cookie)
+          check(request.responseCode == 200 && request.contentType == "text/x-diff")
+          val limit = 16 * 1024 * 1024
+          request.inputStream.use { it.readNBytesCompat(limit + 1) }.also { check(it.size <= limit) }
+        } finally {
+          request.disconnect()
+        }
+      }.getOrNull()
+      handler.post {
+        if (panel !== web || isDestroyed) return@post
+        if (patch == null) Toast.makeText(this, "Cannot download the patch.", Toast.LENGTH_SHORT).show()
+        else {
+          pendingPatch = patch
+          savePatch.launch("entropy-card.patch")
+        }
+      }
+    }
   }
 
   private fun closePanel() {
@@ -214,8 +326,25 @@ class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
     active = true
-    panel?.onResume()
+    if (!isPhone()) panel?.onResume()
     schedulePoll()
+  }
+
+  override fun onStart() {
+    super.onStart()
+    visible = true
+    if (::body.isInitialized && isPhone()) openPhone()
+  }
+
+  override fun onStop() {
+    visible = false
+    if (isPhone()) {
+      // Do not send cookies to an old loopback port after the child exits.
+      // Keep the document for a pending provider sign-in or active card.
+      panel?.settings?.blockNetworkLoads = true
+      PhoneController.hide(this)
+    }
+    super.onStop()
   }
 
   override fun onDestroy() {
@@ -227,7 +356,7 @@ class MainActivity : TauriActivity() {
 
   private fun schedulePoll(delay: Long = 5000) {
     handler.removeCallbacks(poll)
-    if (active && panel != null) handler.postDelayed(poll, delay)
+    if (active && panel?.settings?.blockNetworkLoads == false) handler.postDelayed(poll, delay)
   }
 
   private fun pollNotifications() {
@@ -235,7 +364,9 @@ class MainActivity : TauriActivity() {
     val base = controller ?: return
     val endpoint = URI("${base.scheme}://${base.rawAuthority}${base.rawPath.trimEnd('/')}/api/notifications")
     val cookie = CookieManager.getInstance().getCookie(endpoint.toString())
-      ?.split(';')?.map(String::trim)?.firstOrNull { it.startsWith("entropy_session=") }
+      ?.split(';')?.map(String::trim)?.filter {
+        it.startsWith("entropy_session=") || (phoneToken != null && it.startsWith("entropy_phone="))
+      }?.joinToString("; ")
     worker.execute {
       val notices = try {
         val connection = endpoint.toURL().openConnection() as HttpURLConnection

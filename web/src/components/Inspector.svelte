@@ -111,8 +111,9 @@
         {/if}
         {#if card.publish && ui.tab !== 'publish'}<button class="btn small" onclick={() => (ui.tab = 'publish')}>{publicationLabel(card.publish)}</button>{/if}
         <CardInteractions {card} />
+        {#if card.phone_workspace_notice}<p class="note info">{card.phone_workspace_notice}</p>{/if}
         {#if card.plan}{#key card.id}<CardPlan {card} onrunning={markLaunching} />{/key}{/if}
-        {#if !card.recipe}{#key card.id}<CardBestOf {card} onactive={value => bestOfActive = value} />{/key}{/if}
+        {#if !card.recipe && !card.phone_workspace_notice}{#key card.id}<CardBestOf {card} onactive={value => bestOfActive = value} />{/key}{/if}
         {#if !bestOfActive && !card.waiting_on_model && !NO_AUTORUN.has(card.status)}<CardAutoRun {card} onrunning={markLaunching} />{/if}
       {:else}<h2 id="insp-title">{d ? 'Card unavailable' : 'Loading card...'}</h2>{/if}
       {#if d?.errors?.length}<p class="note bad" role="alert">{d.errors.join(' | ')}</p>{/if}
@@ -165,7 +166,7 @@
           </dl>
           <p class="hint">As the controller reports them.<InfoNote topic="workspace values">Values are what the controller reports. The controller enforces claims and budgets, not this page.</InfoNote></p>
           <CardWorktree {card} />
-          {#key card.id}<EnvironmentSelection project={card.project_id} {card} />{/key}
+          {#if !card.phone_workspace_notice}{#key card.id}<EnvironmentSelection project={card.project_id} {card} />{/key}{/if}
         {:else if ui.tab === 'patch'}
           {#if !d.patch}<p class="hint err">Patch unavailable.</p>
           {:else if !d.patch.length}<p class="hint">No recorded changes.</p>

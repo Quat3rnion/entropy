@@ -181,13 +181,72 @@ static EXCLUSIVE: Mutex<()> = Mutex::new(());
 /// Git tools run inside the sandbox; these commands provision or tear down
 /// the filesystem that those tools will see.
 pub(crate) fn controller_git() -> Command {
+    #[cfg(not(target_os = "android"))]
     let mut command = Command::new("git");
-    command.args([
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "core.fsmonitor=false",
-    ]);
+    #[cfg(target_os = "android")]
+    let mut command = {
+        let mut cmd = Command::new(
+            std::env::var_os("ENTROPY_ANDROID_GIT").unwrap_or_else(|| "/nonexistent/git".into()),
+        );
+        cmd.env_clear();
+        if let Some(path) = std::env::var_os("ENTROPY_ANDROID_GIT_HOME") {
+            let home = PathBuf::from(path);
+            cmd.env("HOME", &home)
+                .env("PATH", home.join("bin"))
+                .env("GIT_EXEC_PATH", home.join("bin"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_ATTR_NOSYSTEM", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_CONFIG_COUNT", "0")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_ASKPASS", home.join("bin/git-askpass"))
+                .env("GIT_SSL_CAINFO", home.join("ca.pem"))
+                .env("GIT_TEMPLATE_DIR", home.join("empty"));
+            cmd.arg("-c")
+                .arg(format!("core.hooksPath={}", home.join("empty").display()));
+        }
+        cmd.args([
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.https.allow=always",
+            "-c",
+            "protocol.file.allow=always",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "http.sslVerify=true",
+            "-c",
+            "http.lowSpeedLimit=1",
+            "-c",
+            "http.lowSpeedTime=30",
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "core.symlinks=false",
+            "-c",
+            "core.quotePath=true",
+            "-c",
+            "credential.useHttpPath=true",
+            "-c",
+            "user.name=Entropy",
+            "-c",
+            "user.email=entropy@localhost",
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+        ]);
+        cmd
+    };
+    #[cfg(not(target_os = "android"))]
+    command.args(["-c", "core.hooksPath=/dev/null"]);
+    command.args(["-c", "core.fsmonitor=false"]);
     command
 }
 

@@ -416,11 +416,15 @@
       },
       "Health": {
         "properties": {
+          "platform": {
+            "const": "android_local"
+          },
           "sandbox_warmup": {
             "enum": [
               "preparing",
               "ready",
-              "failed"
+              "failed",
+              "not_required"
             ],
             "type": "string"
           },
@@ -4253,6 +4257,52 @@
         ]
       }
     },
+    "/api/cards/{card}/publish/branch": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "POST cards/{card}/publish/branch",
+        "tags": [
+          "cards"
+        ]
+      }
+    },
     "/api/cards/{card}/publish/retry": {
       "post": {
         "parameters": [
@@ -4788,6 +4838,44 @@
           }
         },
         "summary": "PATCH cards/{card}/review/comments/{id}",
+        "tags": [
+          "cards"
+        ]
+      }
+    },
+    "/api/cards/{card}/review/patch": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "card",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "GET cards/{card}/review/patch",
         "tags": [
           "cards"
         ]
@@ -10162,6 +10250,43 @@
         "summary": "GET permissions/{agent}/saved",
         "tags": [
           "permissions"
+        ]
+      }
+    },
+    "/api/phone/git-credential": {
+      "put": {
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "PUT phone/git-credential",
+        "tags": [
+          "phone"
         ]
       }
     },

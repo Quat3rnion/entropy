@@ -185,6 +185,20 @@ fn decode_env_key(value: &str) -> Result<Key<Aes256Gcm>, String> {
 }
 
 fn open_key_file(dir: &Path) -> io::Result<Key<Aes256Gcm>> {
+    #[cfg(target_os = "android")]
+    let _lock = {
+        // Android SELinux can prohibit hard links, even inside writable
+        // storage. Serialize all opens so staging can be published by rename.
+        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(KEY_MODE)
+            .open(dir.join("secret.lock"))?;
+        lock.lock()?;
+        lock
+    };
     let path = dir.join("secret.key");
     let key = match read_key_file(&path) {
         Ok(key) => key,
@@ -230,12 +244,19 @@ fn create_key_file(dir: &Path, path: &Path) -> io::Result<()> {
         file.write_all(&key)?;
         file.sync_all()?;
         // Publish a complete key without overwriting a concurrent opener's key.
-        match fs::hard_link(&staging, path) {
+        #[cfg(not(target_os = "android"))]
+        let published = match fs::hard_link(&staging, path) {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
             other => other,
-        }
+        };
+        #[cfg(target_os = "android")]
+        let published = fs::rename(&staging, path);
+        published
     })();
-    let cleanup = fs::remove_file(staging);
+    let cleanup = match fs::remove_file(staging) {
+        Err(err) if cfg!(target_os = "android") && err.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    };
     result.and(cleanup)
 }
 

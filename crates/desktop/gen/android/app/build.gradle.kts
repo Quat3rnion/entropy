@@ -59,6 +59,11 @@ android {
     buildFeatures {
         buildConfig = true
     }
+    // The controller and Git are PIE executables, not loaded libraries.
+    packaging.jniLibs.useLegacyPackaging = true
+    System.getenv("ENTROPY_ANDROID_ASSETS")?.let {
+        sourceSets.getByName("main").assets.srcDir(it)
+    }
 }
 
 kotlin {

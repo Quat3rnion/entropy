@@ -63,6 +63,15 @@ pub fn prepare(
     available_skills: &[String],
     available_tools: &[String],
 ) -> ChatResponse {
+    prepare_for_platform(input, available_skills, available_tools, Default::default())
+}
+
+pub(crate) fn prepare_for_platform(
+    input: &str,
+    available_skills: &[String],
+    available_tools: &[String],
+    platform: crate::platform::Platform,
+) -> ChatResponse {
     let mut response = ChatResponse {
         text: input.into(),
         commands: Vec::new(),
@@ -115,7 +124,13 @@ pub fn prepare(
             }
         }
     }
-    prepare_references(input, available_skills, available_tools, &mut response);
+    prepare_references(
+        input,
+        available_skills,
+        available_tools,
+        platform,
+        &mut response,
+    );
     response
 }
 
@@ -123,6 +138,7 @@ fn prepare_references(
     input: &str,
     available_skills: &[String],
     available_tools: &[String],
+    platform: crate::platform::Platform,
     response: &mut ChatResponse,
 ) {
     let mut rest = input;
@@ -156,9 +172,19 @@ fn prepare_references(
             continue;
         }
 
-        let available = available_tools.iter().any(|tool| tool == name);
+        let available =
+            platform.allows_tool(name) && available_tools.iter().any(|tool| tool == name);
         if !available {
-            add_notice(&mut response.text, &format!("Tool @{name} is unavailable."));
+            let notice = match platform.check_tool(name) {
+                Err(error) => {
+                    if input.trim_start().starts_with(&format!("@{name}")) {
+                        response.error = Some(error.clone());
+                    }
+                    error
+                }
+                Ok(()) => format!("Tool @{name} is unavailable."),
+            };
+            add_notice(&mut response.text, &notice);
         }
 
         // Consume one complete object before scanning for more references.

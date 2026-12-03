@@ -26,6 +26,7 @@ pub struct Api {
     require_auth: bool,
     panel: Option<panel::Panel>,
     local_origin: Option<std::net::SocketAddr>,
+    phone_token: Option<String>,
     editor_requests: crate::editor_chat::Requests,
     provider_sign_ins: Arc<crate::provider_oauth::Attempts>,
 }
@@ -40,6 +41,7 @@ impl Api {
             require_auth,
             panel: None,
             local_origin: None,
+            phone_token: None,
             editor_requests: Default::default(),
             provider_sign_ins: Default::default(),
         }
@@ -56,6 +58,14 @@ impl Api {
     pub fn with_local_origin(mut self, address: std::net::SocketAddr) -> Self {
         self.require_auth = true;
         self.local_origin = Some(address);
+        self
+    }
+
+    /// Loopback is not app-private on Android. The app gives its WebView
+    /// a launch-scoped cookie before the first panel request. Control calls
+    /// require the native header, not a cookie a page can send implicitly.
+    pub fn with_phone_token(mut self, token: String) -> Self {
+        self.phone_token = Some(token);
         self
     }
 
@@ -97,10 +107,14 @@ impl Api {
                 };
                 crate::recipes::progress(&self.controller, &card).map_or_else(|err| bad(&err), ok)
             }
-            ("GET", ["api", "health"]) => ok(json!({
-                "status": "ok",
-                "sandbox_warmup": self.controller.sandbox_warmup_status()
-            })),
+            ("GET", ["api", "health"]) => {
+                let mut health =
+                    json!({"status":"ok","sandbox_warmup":self.controller.sandbox_warmup_status()});
+                if self.controller.on_phone() {
+                    health["platform"] = json!("android_local");
+                }
+                ok(health)
+            }
             ("GET", ["api", "openapi.json"]) => (200, include_str!("server/openapi.json").into()),
             ("POST", ["api", "export", "trajectories"]) => match serde_json::from_str(body) {
                 Ok(filters) => match trajectories::export(&self.controller, filters) {
@@ -232,6 +246,12 @@ impl Api {
                     Err(_) => return bad("invalid JSON"),
                 };
                 let name = payload["name"].as_str().unwrap_or("");
+                if self.controller.on_phone() {
+                    return self
+                        .controller
+                        .create_phone_project(name, None)
+                        .map_or_else(|err| bad(&err), |project| (201, json!(project).to_string()));
+                }
                 match self.controller.board.create_project(name) {
                     Ok(project) => (201, serde_json::to_string(&project).unwrap_or_default()),
                     Err(err) => bad(&err.to_string()),
@@ -1885,6 +1905,15 @@ impl Api {
                     .map_or_else(|err| bad(&err), ok)
             }
             ("GET", ["api", "tools"]) => {
+                if self.controller.on_phone() {
+                    return ok(json!(crate::tools::ToolRegistry::for_platform(
+                        self.controller.platform
+                    )
+                    .names()
+                    .into_iter()
+                    .filter_map(crate::tools::schema)
+                    .collect::<Vec<_>>()));
+                }
                 let project = query_param(path, "project");
                 let mut tools = crate::tools::schemas();
                 match self
@@ -2373,42 +2402,55 @@ impl Api {
             ("GET", ["api", "fs", "project"]) => {
                 let project_id = query_param(path, "project").unwrap_or_default();
                 let rel = query_param(path, "path").unwrap_or_default();
-                match self.controller.board.project(&project_id) {
-                    Ok(project) => match project.directory {
-                        Some(directory) => {
-                            match self
-                                .controller
-                                .explorer
-                                .list_project(Path::new(&directory), &rel)
-                            {
-                                Ok(entries) => ok(json!(entries)),
-                                Err(err) => bad(&err.to_string()),
-                            }
+                if self.controller.on_phone()
+                    && !rel.is_empty()
+                    && !crate::policy::canonical_path(&rel)
+                {
+                    return bad("Expected a path in the phone workspace.");
+                }
+                let root = self
+                    .controller
+                    .board
+                    .project(&project_id)
+                    .map_err(|err| err.to_string())
+                    .and_then(|project| self.controller.workspace_root(&project));
+                match root {
+                    Ok(Some(directory)) => {
+                        match self.controller.explorer.list_project(&directory, &rel) {
+                            Ok(entries) => ok(json!(entries)),
+                            Err(err) => bad(&err.to_string()),
                         }
-                        None => bad("project has no enrolled directory"),
-                    },
+                    }
+                    Ok(None) => bad("project has no enrolled directory"),
                     Err(err) => bad(&err.to_string()),
                 }
             }
             ("GET", ["api", "fs", "read"]) => {
                 let project_id = query_param(path, "project").unwrap_or_default();
                 let rel = query_param(path, "path").unwrap_or_default();
-                match self.controller.board.project(&project_id) {
-                    Ok(project) => match project.directory {
-                        Some(directory) => {
-                            match self.controller.explorer.read_project(
-                                Path::new(&directory),
-                                &rel,
-                                65_536,
-                            ) {
-                                Ok((text, truncated)) => {
-                                    ok(json!({"path": rel, "text": text, "truncated": truncated}))
-                                }
-                                Err(err) => bad(&err.to_string()),
+                if self.controller.on_phone() && !crate::policy::canonical_path(&rel) {
+                    return bad("Expected a path in the phone workspace.");
+                }
+                let root = self
+                    .controller
+                    .board
+                    .project(&project_id)
+                    .map_err(|err| err.to_string())
+                    .and_then(|project| self.controller.workspace_root(&project));
+                match root {
+                    Ok(Some(directory)) => {
+                        match self
+                            .controller
+                            .explorer
+                            .read_project(&directory, &rel, 65_536)
+                        {
+                            Ok((text, truncated)) => {
+                                ok(json!({"path": rel, "text": text, "truncated": truncated}))
                             }
+                            Err(err) => bad(&err.to_string()),
                         }
-                        None => bad("project has no enrolled directory"),
-                    },
+                    }
+                    Ok(None) => bad("project has no enrolled directory"),
                     Err(err) => bad(&err.to_string()),
                 }
             }
@@ -2419,6 +2461,12 @@ impl Api {
                 };
                 let name = payload["name"].as_str().unwrap_or("");
                 let url = payload["git_url"].as_str().unwrap_or("");
+                if self.controller.on_phone() {
+                    return self
+                        .controller
+                        .create_phone_project(name, Some(url))
+                        .map_or_else(|err| bad(&err), |project| (201, json!(project).to_string()));
+                }
                 match crate::git_projects::clone(&self.controller.board, name, url) {
                     Ok(project) => (201, serde_json::to_string(&project).unwrap_or_default()),
                     Err(err) => bad(&err.to_string()),
@@ -2587,6 +2635,20 @@ impl Api {
                             Ok(payload) => payload,
                             Err(err) => return bad(&err.to_string()),
                         };
+                    if self.controller.on_phone() {
+                        if payload
+                            .get("formatters")
+                            .is_some_and(|value| value != &json!({}) && value != &json!([]))
+                            || payload.get("verification_command").is_some_and(|value| {
+                                !value.is_null()
+                                    && value.as_str().is_none_or(|s| !s.trim().is_empty())
+                            })
+                        {
+                            return bad(crate::platform::PHONE_REFUSAL);
+                        }
+                        payload.remove("formatters");
+                        payload.remove("verification_command");
+                    }
                     let mode = match payload.remove("publish_policy") {
                         Some(value) => match value.as_str().and_then(crate::policy::Policy::from_key) {
                             Some(mode) => Some(mode),
@@ -3673,6 +3735,9 @@ impl Api {
     ) -> (u16, String) {
         let route = path.split('?').next().unwrap_or(path);
         let parts: Vec<_> = route.trim_matches('/').split('/').collect();
+        if self.controller.on_phone() && phone_endpoint_forbidden(method, &parts) {
+            return bad(crate::platform::PHONE_REFUSAL);
+        }
         let callback =
             method == "GET" && parts.as_slice() == ["api", "providers", "oauth", "callback"];
         if !callback {
@@ -3764,6 +3829,17 @@ impl Api {
                 oauth_result(oauth.sign_out(providers, id))
             }
             ("POST", ["api", "messages"]) => self.send_json_message(body, token),
+            ("PUT", ["api", "phone", "git-credential"]) if self.controller.on_phone() => {
+                let value = parse_json(body);
+                self.controller
+                    .save_phone_git_credential(&value)
+                    .map_or_else(|err| bad(&err), |()| ok(json!({"stored":true})))
+            }
+            ("POST", ["api", "cards", card, "publish", "branch"]) if self.controller.on_phone() => {
+                self.controller
+                    .publish_phone_branch(card, &parse_json(body))
+                    .map_or_else(|err| bad(&err), ok)
+            }
             (
                 "POST",
                 ["api", "goals", id, action @ ("run" | "note" | "pause" | "resume" | "complete" | "abandon")],
@@ -3976,7 +4052,13 @@ impl Api {
             None => return (401, json!({"error": "sign in required"}).to_string()),
         };
         let result = match (method, action, rest) {
-            ("GET", "comments", []) => board.review_state(card).map(|state| ok(state)),
+            ("GET", "comments", []) => board.review_state(card).map(|mut state| {
+                if self.controller.on_phone() {
+                    state["phone_branch"] =
+                        json!(self.controller.phone_branch_status(card, &state));
+                }
+                ok(state)
+            }),
             ("POST", "comments", []) => {
                 let new = match serde_json::from_str(body) {
                     Ok(new) => new,
@@ -4025,6 +4107,12 @@ impl Api {
                         auto_run,
                     )
                 } else {
+                    if self.controller.on_phone()
+                        && board.publication_mode(&board.card(card).map_or(String::new(), |row| row.project_id))
+                            .is_ok_and(|mode| mode != Policy::PatchOnly)
+                    {
+                        return bad("Select Patch only to approve on this phone. Use Publish branch to send the approved commit.");
+                    }
                     let expected_policy = match decision.publish_policy.as_deref() {
                         Some(key) => match Policy::from_key(key) {
                             Some(mode) => Some(mode),
@@ -4468,6 +4556,9 @@ impl Api {
     fn card_with_forge_wait(&self, card: &crate::board::Card) -> Value {
         let forge_unread = self.controller.forge.feed_unread(&card.id).ok();
         let mut view = json!(card);
+        if self.controller.on_phone() {
+            view["phone_workspace_notice"] = json!(crate::platform::PHONE_WORKSPACE_NOTICE);
+        }
         if let Ok(Some(assignment)) = self.controller.board.child_assignment(&card.id) {
             view["parent_id"] = json!(assignment.parent_id);
             view["owner"] = json!(assignment.spec.owner);
@@ -4508,22 +4599,28 @@ impl Api {
         if let Some(address) = server.server_addr().to_ip() {
             self.controller.browser.set_controller_address(address);
         }
-        self.controller.start_messaging();
+        if !self.controller.on_phone() {
+            self.controller.start_messaging();
+        }
         let sweeper = Arc::clone(self);
         let queue = Arc::clone(&self.controller);
         std::thread::spawn(move || loop {
-            if let Err(err) = queue.spawn_queued_workers() {
-                eprintln!("queue drain failed: {err}");
+            if !queue.on_phone() || queue.phone_runs.accepts() {
+                if let Err(err) = queue.spawn_queued_workers() {
+                    eprintln!("queue drain failed: {err}");
+                }
             }
             std::thread::sleep(std::time::Duration::from_secs(5));
         });
         let publisher = Arc::clone(&self.controller);
-        std::thread::spawn(move || loop {
-            if let Err(err) = publisher.sweep_publications(chrono::Utc::now()) {
-                eprintln!("publish sweep failed: {err}");
-            }
-            std::thread::sleep(std::time::Duration::from_secs(5));
-        });
+        if !self.controller.on_phone() {
+            std::thread::spawn(move || loop {
+                if let Err(err) = publisher.sweep_publications(chrono::Utc::now()) {
+                    eprintln!("publish sweep failed: {err}");
+                }
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            });
+        }
         let feed = Arc::clone(&self.controller);
         std::thread::spawn(move || loop {
             if let Err(err) = feed.sweep_forge_feed(chrono::Utc::now()) {
@@ -4540,6 +4637,10 @@ impl Api {
         });
         std::thread::spawn(move || loop {
             let controller = &sweeper.controller;
+            if controller.on_phone() && !controller.phone_runs.accepts() {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                continue;
+            }
             if let Err(err) = controller.run_due_schedules() {
                 eprintln!("schedule sweep failed: {err}");
             }
@@ -4571,6 +4672,11 @@ impl Api {
     fn respond(&self, mut request: tiny_http::Request) {
         let method = format!("{:?}", request.method()).to_uppercase();
         let path = request.url().to_string();
+        // OAuth callbacks have their own one-time state and an authorized
+        // initiator. They can arrive from the external Android browser.
+        let phone_oauth_callback = self.phone_token.is_some()
+            && method == "GET"
+            && path.starts_with("/api/providers/oauth/callback?");
         if let Some(address) = self.local_origin {
             let host = address.to_string();
             let origin = format!("http://{host}");
@@ -4580,11 +4686,62 @@ impl Api {
                 .any(|header| header.field.equiv("Host") && header.value.as_str() == host)
                 || headers.iter().any(|header| {
                     (header.field.equiv("Origin") && header.value.as_str() != origin)
-                        || (header.field.equiv("Sec-Fetch-Site")
+                        || (!phone_oauth_callback
+                            && header.field.equiv("Sec-Fetch-Site")
                             && !matches!(header.value.as_str(), "same-origin" | "none"))
                 })
             {
                 let _ = request.respond(Response::empty(403));
+                return;
+            }
+        }
+        if let Some(secret) = &self.phone_token {
+            let equal = |value: &str| {
+                value.len() == secret.len()
+                    && value
+                        .bytes()
+                        .zip(secret.bytes())
+                        .fold(0, |result, (a, b)| result | (a ^ b))
+                        == 0
+            };
+            let native = request.headers().iter().any(|header| {
+                header.field.equiv("X-Entropy-Phone") && equal(header.value.as_str())
+            });
+            let cookie = request
+                .headers()
+                .iter()
+                .filter(|header| header.field.equiv("Cookie"))
+                .any(|header| {
+                    header.value.as_str().split(';').any(|cookie| {
+                        cookie
+                            .trim()
+                            .strip_prefix("entropy_phone=")
+                            .is_some_and(equal)
+                    })
+                });
+            let control = match (method.as_str(), path.as_str()) {
+                ("GET", "/api/phone/status") => Some(None),
+                ("POST", "/api/phone/pause") => Some(Some(false)),
+                ("POST", "/api/phone/resume") => Some(Some(true)),
+                _ => None,
+            };
+            if (control.is_some() || (!cookie && !phone_oauth_callback)) && !native {
+                let _ = request.respond(Response::empty(403));
+                return;
+            }
+            if let Some(accepting) = control {
+                let active = self.controller.phone_runs.activity(accepting);
+                let _ = request.respond(
+                    json_response(
+                        200,
+                        json!({
+                            "active":active,
+                            "sign_in_pending":self.provider_sign_ins.has_pending(),
+                        })
+                        .to_string(),
+                    )
+                    .with_header(http_header("Cache-Control", "no-store")),
+                );
                 return;
             }
         }
@@ -4637,6 +4794,28 @@ impl Api {
         let route = path.split('?').next().unwrap_or(&path).to_string();
         let parts: Vec<_> = route.split('/').skip(1).collect();
         let lane = http_lane(&method, &parts);
+        if let HttpLane::PhonePatch(card) = lane {
+            if !self.controller.on_phone() {
+                let (status, text) = not_found("not found");
+                let _ = request.respond(json_response(status, text));
+                return;
+            }
+            let response = match self.authorize(&method, &route, token.as_deref()) {
+                Err((status, text)) => json_response(status, text),
+                Ok(()) => match self.controller.phone_candidate_patch(card) {
+                    Ok(bytes) => Response::from_data(bytes)
+                        .with_header(http_header("Content-Type", "text/x-diff"))
+                        .with_header(http_header(
+                            "Content-Disposition",
+                            "attachment; filename=\"entropy-card.patch\"",
+                        ))
+                        .with_header(http_header("Cache-Control", "no-store")),
+                    Err(err) => json_response(400, json!({"error":err}).to_string()),
+                },
+            };
+            let _ = request.respond(response);
+            return;
+        }
         if matches!(lane, HttpLane::Message) {
             self.respond_to_message(request, token.as_deref());
             return;
@@ -4666,6 +4845,9 @@ impl Api {
             let (payload, attachments, editor) = match serde_json::from_str::<Value>(&body)
                 .map_err(|err| err.to_string())
                 .and_then(|payload| {
+                    if self.controller.on_phone() && payload.get("editor").is_some() {
+                        return Err(crate::platform::PHONE_REFUSAL.into());
+                    }
                     let editor = payload
                         .get("editor")
                         .map(|editor| {
@@ -4757,7 +4939,8 @@ impl Api {
             return;
         }
         let mut response = json_response(status, text.clone());
-        if route.trim_matches('/') == "api/providers/oauth/callback"
+        if route == "/api/phone/git-credential"
+            || route.trim_matches('/') == "api/providers/oauth/callback"
             || route.starts_with("/api/providers/oauth/")
             || route.trim_matches('/').starts_with("api/messaging")
         {
@@ -4832,6 +5015,19 @@ impl Api {
     }
 }
 
+fn phone_endpoint_forbidden(method: &str, parts: &[&str]) -> bool {
+    match parts {
+        ["api", "hosts" | "lsp" | "workstations" | "runbooks" | "mcp" | "screenshots" | "forge", ..]
+        | ["api", "projects", _, "environment" | "environments" | "runbooks" | "forge" | "location" | "repo-map", ..]
+        | ["api", "cards", _, "environment" | "best-of", ..]
+        | ["api", "chat", "editor", ..]
+        | ["api", "cards", _, "publish", "retry" | "abandon"] => true,
+        ["api", "plugins", id, ..] if method != "GET" => *id != crate::web_search::bundled::ID,
+        ["api", "plugins"] => method != "GET",
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum HttpLane<'a> {
     Message,
@@ -4840,6 +5036,7 @@ enum HttpLane<'a> {
     ChatStream,
     Attachment(&'a str),
     Screenshot(&'a str),
+    PhonePatch(&'a str),
     Json,
 }
 
@@ -4855,6 +5052,7 @@ fn http_lane<'a>(method: &str, parts: &[&'a str]) -> HttpLane<'a> {
             HttpLane::Attachment(id)
         }
         ("GET", ["api", "screenshots", id]) => HttpLane::Screenshot(id),
+        ("GET", ["api", "cards", card, "review", "patch"]) => HttpLane::PhonePatch(card),
         _ => HttpLane::Json,
     }
 }
@@ -4980,6 +5178,9 @@ fn minimum_role(method: &str, route: &str) -> crate::auth::Role {
         return Role::Operator;
     }
     if area == "projects" && segments.get(3) == Some(&"settings") {
+        return Role::Admin;
+    }
+    if area == "phone" && segments.get(2) == Some(&"git-credential") {
         return Role::Admin;
     }
     match area {
@@ -5223,7 +5424,7 @@ fn percent_decode(value: &str) -> String {
 /// directory or Git cannot read it: the caller reports null, not a clean tree.
 fn repo_state(directory: Option<&str>) -> Result<Value, String> {
     let directory = directory.ok_or_else(|| "no directory enrolled".to_string())?;
-    let out = std::process::Command::new("git")
+    let out = crate::execution::controller_git()
         .args([
             "-c",
             "core.hooksPath=/dev/null",

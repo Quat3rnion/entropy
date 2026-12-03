@@ -987,9 +987,13 @@ impl AgentLoop {
                 "\n\nMemory: save durable user preferences, corrections, environment facts, conventions and non-trivial lessons with the `memory` tool (target `user` or `memory`, operations add/patch/remove). Do not save ephemeral or easily retrievable detail. Call `dream` to preview consolidation; it writes only with apply=true and an operator can restore preimages.",
             );
             }
-            system.push_str(
+            if ctx.services.platform == crate::platform::Platform::AndroidLocal {
+                system.push_str("\n\nUse the in-process file tools to inspect or change this phone workspace. Local checks cannot run. Use Git status and diff only to inspect changes.");
+            } else {
+                system.push_str(
             "\n\nTools: read returns numbered lines, bounded at 2000 lines with a continuation offset - use offset/limit for large files. grep takes a regex with an optional glob filter, mode (content|files_with_matches|count), context and head_limit. symbol_navigation finds definitions. attributed_edit prefers old_string/new_string exact replacement: old_string must match exactly once unless replace_all is true; it returns a bounded diff, and on failure tells you why (not found, or ambiguous with the first match location) so you can retry with more context. managed_shell is confined: only allowed paths are applied; it reports exit status, applied and denied paths, stderr and truncation. Check your work: run tests or diagnostics after edits, and verify the diff the edit returns matches your intent.",
         );
+            }
             if ctx.services.schedules.is_some() {
                 system.push_str(
                 "\n\nScheduling: use the `schedule` tool to create, list, enable or delete recurring work in this project. A schedule targets a card or a raw prompt; due schedules run on the controller's next sweep.",
@@ -1920,11 +1924,15 @@ impl AgentLoop {
                                 let count = usage_tools.entry(call.name.clone()).or_default();
                                 // Before plugin hooks, forge argument binding, or
                                 // approvals. Return the refusal to the planner.
-                                if let Err(error) = CallPolicy::check_plan(
-                                    options.plan_read_only,
-                                    &call.name,
-                                    &call.arguments,
-                                ) {
+                                if let Err(error) =
+                                    ctx.services.platform.check_tool(&call.name).and_then(|_| {
+                                        CallPolicy::check_plan(
+                                            options.plan_read_only,
+                                            &call.name,
+                                            &call.arguments,
+                                        )
+                                    })
+                                {
                                     count.errors += 1;
                                     let output = format!("error: {error}");
                                     notify(

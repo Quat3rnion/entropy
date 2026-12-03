@@ -170,6 +170,7 @@ pub(crate) fn run(
             board: Some(c.board.clone()),
             journal: None,
             services: ToolServices {
+                platform: c.platform,
                 providers: Some(c.providers.as_ref()),
                 plugins: Some(c.plugins.clone()),
                 project: Some(card.project_id.clone()),
@@ -607,7 +608,7 @@ impl Runtime<'_> {
         let ctx = self.with_owner(&agent.name);
         let loop_ = AgentLoop::new(
             InferenceRouter::new(vec![Box::new(adapter)]),
-            ToolRegistry::builtins(),
+            ToolRegistry::for_platform(self.c.platform),
         );
         let options = RunOptions {
             agent: Some(agent),
@@ -750,7 +751,7 @@ impl Runtime<'_> {
         if let Some(evidence) = self.current(id)? {
             return match evidence["state"].as_str() {
                 Some("passed") => Ok(()),
-                Some("not_run") if command.trim().is_empty() => Ok(()),
+                Some("not_run") if command.trim().is_empty() || self.c.on_phone() => Ok(()),
                 _ => Err(format!(
                     "Recipe check {id} did not pass; it will not replay automatically"
                 )
@@ -761,6 +762,12 @@ impl Runtime<'_> {
             return self.set(
                 id,
                 json!({"state":"not_run","reason":"No command is configured"}),
+            );
+        }
+        if self.c.on_phone() {
+            return self.set(
+                id,
+                json!({"state":"not_run","reason":crate::platform::PHONE_REFUSAL}),
             );
         }
         const TOOL: &str = "managed_shell";

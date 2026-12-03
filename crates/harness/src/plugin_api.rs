@@ -275,6 +275,7 @@ pub const CONTROL_EVENTS: &[&str] = &["tool_call", "model_request", "permission_
 pub struct PluginStore {
     conn: Arc<Mutex<Connection>>,
     changes: Arc<Mutex<()>>,
+    phone: bool,
 }
 
 impl PluginStore {
@@ -309,11 +310,25 @@ impl PluginStore {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             changes: Arc::new(Mutex::new(())),
+            phone: false,
         })
     }
 
     pub fn open_in_memory() -> Result<Self, PluginError> {
         Self::open(Path::new(":memory:"))
+    }
+
+    pub(crate) fn for_phone(mut self, phone: bool) -> Self {
+        self.phone = phone;
+        self
+    }
+
+    pub(crate) fn permits_runtime(&self, record: &PluginRecord) -> bool {
+        !self.phone
+            || record
+                .package
+                .as_ref()
+                .is_none_or(|pkg| !pkg.runtime.is_process())
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, PluginError> {
@@ -523,6 +538,9 @@ impl PluginStore {
         let mut record = self
             .get(id)?
             .ok_or_else(|| PluginError::NotFound(id.to_string()))?;
+        if !self.permits_runtime(&record) {
+            return Err(PluginError::Runtime(crate::platform::PHONE_REFUSAL.into()));
+        }
         if let Some(package) = &record.package {
             if revision != Some(&package.revision) {
                 return Err(PluginError::Invalid(
@@ -991,7 +1009,8 @@ impl PluginStore {
             .list_with_source(false)?
             .into_iter()
             .filter(|record| {
-                record.enabled
+                self.permits_runtime(record)
+                    && record.enabled
                     && record.trusted
                     && record.applies_to(project)
                     && record

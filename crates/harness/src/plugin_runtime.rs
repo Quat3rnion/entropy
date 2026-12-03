@@ -55,6 +55,9 @@ pub(crate) fn run(
     cancellation: Option<&Cancellation>,
     allow_http: bool,
 ) -> Result<Report, PluginError> {
+    if !store.permits_runtime(record) {
+        return Err(PluginError::Runtime(crate::platform::PHONE_REFUSAL.into()));
+    }
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     static ACTIVE: AtomicUsize = AtomicUsize::new(0);
     if ACTIVE.fetch_add(1, Relaxed) >= 24 {

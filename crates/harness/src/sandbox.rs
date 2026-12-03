@@ -412,6 +412,9 @@ impl Sandbox {
         args: &[String],
         secrets: &[(&str, &str)],
     ) -> Result<(Child, Option<String>), String> {
+        if cfg!(target_os = "android") {
+            return Err(crate::platform::PHONE_REFUSAL.into());
+        }
         if self.environment.is_some() {
             return Err("Streaming subprocesses are not available in Docker environments.".into());
         }
@@ -492,6 +495,9 @@ impl Sandbox {
         target: &str,
         cancellation: Option<&crate::subagents::Cancellation>,
     ) -> Result<WorkerOutput, String> {
+        if cfg!(target_os = "android") {
+            return Err(crate::platform::PHONE_REFUSAL.into());
+        }
         if Path::new("/.flatpak-info").is_file() {
             return Err(FLATPAK_REFUSAL.into());
         }

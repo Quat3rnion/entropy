@@ -288,11 +288,11 @@ pub(crate) fn list(controller: &Controller, project: Option<&str>) -> Result<Vec
 }
 
 fn project_root(controller: &Controller, project: &str) -> Result<Option<PathBuf>, String> {
-    controller
+    let project = controller
         .board
         .project(project)
-        .map(|row| row.directory.map(PathBuf::from))
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+    controller.workspace_root(&project)
 }
 
 fn discover(
@@ -372,6 +372,7 @@ pub(crate) fn run_shell(
     checkpoint: Option<crate::checkpoints::RunScope<'_>>,
 ) -> Result<String, String> {
     const TOOL: &str = "managed_shell";
+    controller.platform.check_tool(TOOL)?;
     if !agent.tool_allow.is_empty() && !agent.tool_allow.iter().any(|name| name == TOOL) {
         return Err(format!("{TOOL} is not allowed for agent {}", agent.name));
     }
@@ -501,7 +502,12 @@ fn open_beneath(root: &Path, path: &Path, no_symlinks: bool) -> Result<File, Str
     .map_err(|err| err.to_string())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "android")]
+fn open_beneath(root: &Path, path: &Path, _no_symlinks: bool) -> Result<File, String> {
+    crate::platform::open_phone_file(root, path).map_err(|err| err.to_string())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn open_beneath(_root: &Path, _path: &Path, _no_symlinks: bool) -> Result<File, String> {
     Err("Secure command file access requires Linux".into())
 }

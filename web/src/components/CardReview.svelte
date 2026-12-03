@@ -14,6 +14,7 @@
   const waiting = $derived(review?.publish_requested);
   const canDecide = $derived(!readOnly && card.status === 'review' && !!review?.attempt_id && !waiting);
   const author = $derived(ui.auth.principal?.name ?? 'operator');
+  const phone = $derived(!!card.phone_workspace_notice);
   const threads = $derived(reviewThreads(review?.attempt_id, review?.comments));
   let history = $derived((review?.attempts ?? []).map(attempt => ({
     ...attempt,
@@ -81,6 +82,10 @@
     const payload = action === 'approve' ? {attempt_id, publish_policy, note} : {attempt_id, summary};
     return write(path => post(`${path}/${action}`, payload), () => { summary = note = ''; anchor = null; }, true);
   }
+  function publishBranch() {
+    const attempt_id = review.attempt_id;
+    return write(() => post(`/cards/${enc(cardId)}/publish/branch`, {attempt_id}, 120000));
+  }
   const decisionLabel = kind => ({'review.changes_requested': 'Changes requested', 'review.approved': 'Approved', 'review.publish_requested': 'Publication requested'})[kind];
 </script>
 
@@ -142,6 +147,7 @@
   {#if review.attempt_id}
     <h4>Candidate diff</h4>
     <p class="hint">Candidate checks: regression {review.checks?.regression ?? 'not_run'}, base {review.checks?.base ?? 'not_run'}.</p>
+    {#if phone && review.checks?.candidate_revision}<a class="btn small" href={`/api${base}/patch`} download="entropy-card.patch">Download patch</a>{/if}
     {#if canDecide}<p class="hint">Select a line number to add a comment.</p>{/if}
     <GitDiff patch={review.patch ?? ''} truncated={review.truncated} reviewThread={inlineThread} onanchor={canDecide ? chooseAnchor : undefined} threadsFor={threads.at} />
     <h4>General comments</h4>
@@ -181,6 +187,10 @@
       {:else}<p class="hint">The publication policy is unavailable.</p>{/if}
     </div>
   {:else if readOnly && card.status === 'review'}<p class="hint">The operator role is required to review this card.</p>{/if}
+  {#if phone && !readOnly && card.status === 'done' && review.attempt_id && review.history.some(row => row.kind === 'review.approved' && row.attempt_id === review.attempt_id)}
+    {#if review.phone_branch}<p class="note ok" role="status">{review.phone_branch.message}: <code>{review.phone_branch.branch}</code></p>
+    {:else}<ConfirmButton danger={false} label="Publish branch" confirmLabel="Confirm branch push" disabled={busy} onconfirm={publishBranch} />{/if}
+  {/if}
   <h4>Review history</h4>
   {#each history as attempt (attempt.id)}
     <details class="disclosure">

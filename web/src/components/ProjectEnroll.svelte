@@ -3,17 +3,40 @@
   import SshNote from './SshNote.svelte';
   import Combo from './Combo.svelte';
   import PathField from './PathField.svelte';
+  import {put} from '../lib/api.js';
   import {ui, createProject, cloneProject, createAndLocate, locateProject, projectRows} from '../lib/store.svelte.js';
   import {sshUrlProblem, projectOptions} from '../lib/format.js';
   let {wide = false} = $props();
   let mode = $state('create'), name = $state(''), url = $state(''), dir = $state(''), target = $state(''), which = $state('existing');
-  const modes = [['create', 'Create', 'Create empty project'], ['enroll', 'Enroll', 'Enroll existing checkout'], ['clone', 'Clone', 'Clone from SSH remote']];
+  const phone = $derived(ui.health?.platform === 'android_local');
+  const modes = $derived(phone ? [['create', 'Create', 'Create empty project'], ['clone', 'Clone', 'Clone from HTTPS remote']] :
+    [['create', 'Create', 'Create empty project'], ['enroll', 'Enroll', 'Enroll existing checkout'], ['clone', 'Clone', 'Clone from SSH remote']]);
   const rows = $derived(projectRows().rows);
-  const urlBad = $derived(sshUrlProblem(url));
+  const urlBad = $derived(phone ? httpsProblem(url) : sshUrlProblem(url));
   const needsName = $derived(mode === 'create' || mode === 'clone' || (mode === 'enroll' && which === 'new'));
   const ready = $derived(!ui.busy && (!needsName || name.trim())
     && (mode !== 'clone' || (url.trim() && !urlBad)) && (mode !== 'enroll' || (dir && (which === 'new' || target))));
   const uid = Math.random().toString(36).slice(2, 7);
+  let token = $state(''), username = $state(''), credentialError = $state(''), saving = $state(false);
+
+  function httpsProblem(value) {
+    if (!value.trim()) return '';
+    try {
+      const parsed = new URL(value);
+      if (parsed.protocol === 'https:' && !parsed.username && !parsed.password && !parsed.search && !parsed.hash) return '';
+    } catch { /* Show the same hint for a malformed URL. */ }
+    return 'Enter an HTTPS URL without credentials, a query, or a fragment.';
+  }
+
+  async function saveCredential() {
+    saving = true; credentialError = '';
+    try {
+      await put('/phone/git-credential', {url: url.trim(), token, username});
+      token = username = '';
+      credentialError = 'Git credential stored on this phone.';
+    } catch (error) { credentialError = error.message; }
+    finally { saving = false; }
+  }
 
   async function run(e) {
     e.preventDefault();
@@ -49,12 +72,23 @@
       <PathField label="Checkout directory on the controller host" bind:value={dir} hint="Choose an existing Git checkout from the allowed roots. The controller checks that it is a Git checkout and reads its branch." />
     {/if}
     {#if mode === 'clone'}
-      <label class="field"><span>SSH remote</span>
-        <input bind:value={url} required autocomplete="off" spellcheck="false" placeholder="git@host:org/repo.git" aria-invalid={urlBad ? 'true' : undefined} aria-describedby="url-h-{uid}"></label>
-      <p id="url-h-{uid}" class="hint" class:bad-t={urlBad}>{urlBad || 'Accepted: git@host:path or ssh://host/path. No passwords in the URL. The controller checks the URL again.'}</p>
-      {#if !wide}<SshNote short />{/if}
+      <label class="field"><span>{phone ? 'HTTPS remote' : 'SSH remote'}</span>
+        <input bind:value={url} required autocomplete="off" spellcheck="false" placeholder={phone ? 'https://host/org/repo.git' : 'git@host:org/repo.git'} aria-invalid={urlBad ? 'true' : undefined} aria-describedby="url-h-{uid}"></label>
+      <p id="url-h-{uid}" class="hint" class:bad-t={urlBad}>{urlBad || (phone ? 'Git uses HTTPS. Do not put credentials in the URL.' : 'Accepted: git@host:path or ssh://host/path. No passwords in the URL. The controller checks the URL again.')}</p>
+      {#if phone}
+        <details class="disclosure">
+          <summary>Git credentials</summary>
+          <label class="field">Username (optional)<input bind:value={username} autocomplete="off"></label>
+          <label class="field">Access token<input type="password" bind:value={token} autocomplete="off"></label>
+          <button type="button" class="btn small" disabled={!url.trim() || !!urlBad || !token || saving} onclick={saveCredential}>Store credential for this repository</button>
+          {#if credentialError}<p class="hint" role="status">{credentialError}</p>{/if}
+        </details>
+      {:else if !wide}<SshNote short />{/if}
     {/if}
-    {#if mode === 'create'}<p class="hint">No directory yet.<InfoNote topic="empty projects">Creates an empty project with no directory. Enroll a checkout later from Control Center.</InfoNote></p>{/if}
+    {#if mode === 'create'}
+      {#if phone}<p class="hint">Creates a private workspace on this phone.</p>
+      {:else}<p class="hint">No directory yet.<InfoNote topic="empty projects">Creates an empty project with no directory. Enroll a checkout later from Control Center.</InfoNote></p>{/if}
+    {/if}
     <button class="btn small primary" disabled={!ready}>{ui.busy ? 'Working...' : mode === 'create' ? 'Create project' : mode === 'enroll' ? (which === 'new' ? 'Create and enroll' : 'Enroll checkout') : 'Clone and create'}</button>
     {#if mode === 'clone' && ui.busy}<p class="hint" role="status">Git is cloning on the controller host. This can take a while.</p>{/if}
   </form>

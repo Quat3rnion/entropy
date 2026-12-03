@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::Command;
 
 const MAX_FILES_PER_COMMIT: usize = 200;
 const MAX_DIFF_BYTES: usize = 256 * 1024;
@@ -37,7 +36,7 @@ impl std::fmt::Display for GitViewError {
 impl std::error::Error for GitViewError {}
 
 fn run(directory: &Path, args: &[&str]) -> Result<String, GitViewError> {
-    let out = Command::new("git")
+    let out = crate::execution::controller_git()
         .args(args)
         .current_dir(directory)
         .output()

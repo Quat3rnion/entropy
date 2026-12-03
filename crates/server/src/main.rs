@@ -57,6 +57,19 @@ fn run(
     capacity: usize,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let local = std::env::var("ENTROPY_LOCAL_APP").as_deref() == Ok("1");
+    let phone_token = if cfg!(target_os = "android") {
+        Some(
+            std::env::var("ENTROPY_ANDROID_TOKEN")
+                .ok()
+                .filter(|token| token.len() >= 64)
+                .ok_or("The phone controller requires an app launch token.")?,
+        )
+    } else {
+        None
+    };
+    if phone_token.is_some() && !local {
+        return Err("Android requires a bundled loopback controller.".into());
+    }
     if local && addr != "127.0.0.1:0" {
         return Err("The bundled controller must bind to 127.0.0.1:0.".into());
     }
@@ -83,7 +96,12 @@ fn run(
         signal_hook::consts::SIGTERM,
         signal_hook::consts::SIGINT,
     ])?;
-    let controller = Controller::open(&dir, capacity)
+    let platform = if phone_token.is_some() {
+        harness::platform::Platform::AndroidLocal
+    } else {
+        harness::platform::Platform::Host
+    };
+    let controller = Controller::open_for_platform(&dir, capacity, platform)
         .map_err(|err| format!("Cannot open controller state {}: {err}", dir.display()))?;
     let pricing = controller.pricing.clone();
     #[cfg(unix)]
@@ -115,6 +133,9 @@ fn run(
     if local {
         api = api.with_local_origin(address);
     }
+    if let Some(token) = phone_token {
+        api = api.with_phone_token(token);
+    }
     println!(
         "entropy controller listening on {address} (state {})",
         dir.display()
@@ -122,7 +143,7 @@ fn run(
     io::stdout().flush()?;
     if local {
         let sandbox = harness::sandbox::runtime();
-        if !sandbox.available {
+        if platform == harness::platform::Platform::Host && !sandbox.available {
             let reason = sandbox.reason.as_deref().unwrap_or("bwrap unavailable");
             if std::path::Path::new("/.flatpak-info").is_file() {
                 println!("Sandboxed runs are unavailable: {reason}");

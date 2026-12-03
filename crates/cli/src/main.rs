@@ -938,6 +938,7 @@ fn bugfix(dir: &PathBuf, adapter: &str, offline: bool) -> Result<(), String> {
         card_id: card.id.clone(),
         owner: "cli-worker".to_string(),
         services: harness::tools::ToolServices {
+            platform: controller.platform,
             profile: None,
             memory: Some(controller.memory.clone()),
             extensions: Some(controller.extensions.clone()),

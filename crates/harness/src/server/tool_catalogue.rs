@@ -25,7 +25,8 @@ pub(super) fn catalogue(
         .map(crate::tools::Builtin::name)
         .collect();
     let available = |name: &str| {
-        profile.as_ref().is_none_or(|p| p.tool_available(name))
+        c.platform.allows_tool(name)
+            && profile.as_ref().is_none_or(|p| p.tool_available(name))
             && (network || !network_tools.contains(name))
     };
     let mut tools = Vec::new();

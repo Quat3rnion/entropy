@@ -127,7 +127,7 @@ pub(crate) fn schemas(
         .into_iter()
         .map(|a| a.name)
         .collect();
-    let registry = ToolRegistry::builtins();
+    let registry = ToolRegistry::for_platform(controller.platform);
     let mut schemas: Vec<_> = registry
         .names()
         .into_iter()
@@ -162,9 +162,10 @@ pub(crate) fn schemas(
         .map_err(|err| err.to_string())?
     {
         let name = reg.dispatch_name();
-        if allowlists
-            .iter()
-            .all(|allow| allow.is_empty() || allow.contains(&name))
+        if controller.platform.allows_tool(&name)
+            && allowlists
+                .iter()
+                .all(|allow| allow.is_empty() || allow.contains(&name))
             && sets.iter().all(|set| set.advertises(project, &name))
         {
             schemas.push(reg.tool_schema());
@@ -414,6 +415,7 @@ impl Tasks<'_> {
                 card_id: card.unwrap_or(&child.id).to_string(),
                 owner: agent.name.clone(),
                 services: crate::tools::ToolServices {
+                    platform: self.controller.platform,
                     agent: Some(agent.name.clone()),
                     attachment_scope: Some((self.controller.attachments.clone(), child.id.clone())),
                     ..self.ctx.services.clone()
@@ -448,7 +450,7 @@ impl Tasks<'_> {
                 let run = scope.spawn(|| {
                     let loop_ = AgentLoop::new(
                         InferenceRouter::new(vec![Box::new(adapter)]),
-                        ToolRegistry::builtins(),
+                        ToolRegistry::for_platform(self.controller.platform),
                     );
                     let options = RunOptions {
                         agent: Some(agent),
