@@ -18566,6 +18566,8 @@ export interface components {
             role?: string;
         };
         Health: {
+            /** @enum {string} */
+            sandbox_warmup: "preparing" | "ready" | "failed";
             /** @constant */
             status: "ok";
         };

@@ -11,7 +11,7 @@ use std::{fs, sync::Arc};
 fn catalogue_lists_project_plugin_and_marked_capability_with_sources() {
     let dir = harness::fixture::DisposableRepo::new("m104-catalogue");
     let api = Api::new(Arc::new(
-        Controller::open(&dir.root.join("state"), 1).unwrap(),
+        Controller::open_fixture(&dir.root.join("state"), 1).unwrap(),
     ));
     let c = &api.controller;
     let key = dir.root.join("fixture-key");
