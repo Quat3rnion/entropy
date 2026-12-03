@@ -1,9 +1,8 @@
 # Install Entropy on one Linux host
 
-Entropy runs the controller service, the operator CLI, and a static Svelte
-board on one host. Rust 1.85 or newer, Git, Node.js and npm are build
-requirements. The runtime needs Git and a Linux host; SurrealDB is optional
-for trials and is not required for the embedded SQLite state.
+Entropy runs the controller service, the operator CLI, and the web panel
+on one host. To build from source, use Rust 1.97 or newer, Git, Node.js
+and npm. The Linux runtime needs Git and uses embedded SQLite.
 
 ## Build and install
 
@@ -21,6 +20,81 @@ systemctl enable --now entropy
 
 Or run `ENTROPY_STATE_DIR=/var/lib/entropy ENTROPY_LISTEN=127.0.0.1:8080
 /opt/entropy/bin/entropy-server` directly.
+
+Set `ENTROPY_WEB_DIR=/opt/entropy/web` to serve the installed panel on the
+same port. Without this variable, the listener serves only `/api`. An
+existing reverse proxy that serves the panel and forwards `/api` still works.
+The HTML entry point revalidates on each visit. Hashed assets have a
+one-year cache. Keep the panel files read-only to the controller and to
+any project workspaces.
+
+To install a tagged Linux tarball, extract it and run
+`bash scripts/install.sh` from the extracted directory. The script uses
+the supplied binaries and does not build them again.
+
+## Run the controller in a container
+
+```sh
+docker build -f Containerfile -t entropy-controller:local .
+docker compose up -d
+```
+
+Open `http://127.0.0.1:8080`. The example requires sign-in and the first
+user is the owner. Do first setup on an isolated port before you expose
+the panel through an HTTPS reverse proxy. The image runs as UID and GID
+10001; keep `/var/lib/entropy` on a named volume. Restart or replace the
+container without removing that volume. If you use a bind mount instead,
+give only its mapped service user access to write to it. Mount project
+checkouts separately if the controller needs to work on them.
+
+With rootless Podman:
+
+```sh
+podman build -f Containerfile -t entropy-controller:local .
+podman run -d --name entropy-controller \
+  -p 127.0.0.1:8080:8080 -e ENTROPY_REQUIRE_AUTH=1 \
+  -v entropy-state:/var/lib/entropy entropy-controller:local
+```
+
+The image health check calls `/api/health`. To check both HTTP surfaces,
+the non-root user and persistent state, run
+`bash scripts/test-release-image.sh entropy-controller:local`. Set
+`ENTROPY_CONTAINER_RUNTIME=podman` to run the same check under Podman.
+
+### Permit worker sandboxes
+
+Check `/api/sandbox` before you run work. A healthy controller can
+still refuse worker commands. Default Docker and rootless Podman policies
+can block nested Bubblewrap namespaces. The host must allow unprivileged
+user namespaces. The outer container's seccomp profile must allow the
+namespace and mount operations that Bubblewrap needs, and AppArmor or
+another host policy must also allow them. Bubblewrap 0.12 can also report
+that `/proc/sys/user/max_user_namespaces` is read-only in the outer
+container. Changing seccomp alone does not fix that error.
+
+On a dedicated, trusted test host only, `--security-opt seccomp=unconfined`
+can help identify a seccomp denial with either engine. It removes that
+layer of protection. Use `--security-opt seccomp=/path/to/profile.json`
+with a profile reviewed for your host in production, or run the
+controller directly on Linux if nested isolation is not available.
+Do not use `--privileged`, expose the engine socket, or turn off Entropy's
+worker sandbox to work around an outer runtime denial.
+
+## Package a tagged release
+
+The GitLab pipeline runs only for `vMAJOR.MINOR.PATCH` tags, with an
+optional prerelease suffix. It publishes the image to the project's
+GitLab container registry and links the tarball, AppImage, APK and Flatpak
+from the GitLab release. It does not publish to Flathub or to a public
+container registry.
+
+Use Linux x86-64 runners, a Docker-in-Docker runner with the standard
+shared TLS client directory `/certs/client`, and a runner tagged `flatpak`
+that permits unprivileged user namespaces. Enable the GitLab Generic
+Package Registry. Set `ENTROPY_ANDROID_KEYSTORE` as a protected CI file
+variable and set `ENTROPY_ANDROID_KEY_ALIAS`, `ENTROPY_ANDROID_STORE_PASSWORD`
+and `ENTROPY_ANDROID_KEY_PASSWORD` as protected CI variables. Mask the
+passwords. Run a debug build for local tests; it does not use those keys.
 
 ## First start and project enrollment
 
@@ -83,4 +157,4 @@ is deleted. Keep backups private because they can contain secrets.
    and database integrity before it copies files. Backups from earlier
    versions that do not have a manifest cannot be restored by this script.
 4. Reconcile claims and remote effects before you resume dispatch. See
-   [the release guide](release.md).
+   [the recovery checklist](evidence/M8.2-reconcile.md).

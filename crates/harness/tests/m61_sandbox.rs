@@ -287,13 +287,16 @@ fn missing_bwrap_modes() {
     if std::env::var_os(CHILD).is_none() {
         // Use a subprocess so other integration tests and worker threads
         // never observe a process-wide environment mutation.
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "missing_bwrap_modes", "--nocapture"])
-            .env(CHILD, "1")
-            .env("ENTROPY_BWRAP", "/arboretum/entropy-m61-nonexistent-bwrap")
-            .status()
-            .unwrap();
-        assert!(status.success());
+        for local in ["0", "1"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "missing_bwrap_modes", "--nocapture"])
+                .env(CHILD, "1")
+                .env("ENTROPY_LOCAL_APP", local)
+                .env("ENTROPY_BWRAP", "/arboretum/entropy-m61-nonexistent-bwrap")
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
         return;
     }
     let host = DisposableRepo::new("m61-missing-host");
@@ -307,6 +310,14 @@ fn missing_bwrap_modes() {
         "{err}"
     );
     settings(&api, &project, json!({"sandbox":{"mode":"best_effort"}}));
+    if std::env::var("ENTROPY_LOCAL_APP").as_deref() == Ok("1") {
+        let err = shell(&ctx, "echo command-ran").unwrap_err();
+        assert!(
+            err.contains("worker sandbox required: bwrap unavailable"),
+            "{err}"
+        );
+        return;
+    }
     let output = shell(&ctx, "echo command-ran").unwrap();
     assert!(
         output.starts_with("unconfined: bwrap unavailable"),

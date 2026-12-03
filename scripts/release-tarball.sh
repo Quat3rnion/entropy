@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+output="$(realpath -m "${1:?Usage: release-tarball.sh OUTPUT_DIRECTORY}")"
+cd "$root"
+target="$(realpath -m "${CARGO_TARGET_DIR:-target}")"
+build="$(mktemp -d)"
+trap 'rm -rf "$build"' EXIT
+
+cargo build --locked --release -p entropy-cli -p entropy-server
+npm --prefix web ci
+npm --prefix web run build
+name="entropy-linux-$(uname -m)"
+package="$build/$name"
+install -d "$output" "$package/bin" "$package/web/dist" "$package/scripts" "$package/docs/evidence"
+install -s "$target/release/entropy-server" "$package/bin/entropy-server"
+install -s "$target/release/entropy-cli" "$package/bin/entropy"
+install -m 0755 scripts/{install,backup,restore}.sh scripts/backup-state.py "$package/scripts/"
+install -m 0644 docs/install.md "$package/docs/"
+install -m 0644 docs/evidence/M8.2-reconcile.md "$package/docs/evidence/"
+cp -a web/dist/. "$package/web/dist/"
+git describe --always > "$package/VERSION"
+tar -C "$build" -czf "$output/$name.tar.gz" "$name"

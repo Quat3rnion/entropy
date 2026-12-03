@@ -294,6 +294,15 @@ pub struct TrajectoryFilters {
 
 impl Client {
     pub fn new(url: &str, auth: Auth<'_>) -> Result<Self, Error> {
+        Self::connect(url, auth, false)
+    }
+
+    /// Contact the bundled controller without sending its cookie to a proxy.
+    pub fn loopback(url: &str, auth: Auth<'_>) -> Result<Self, Error> {
+        Self::connect(url, auth, true)
+    }
+
+    fn connect(url: &str, auth: Auth<'_>, loopback: bool) -> Result<Self, Error> {
         let base = Url::parse(url).map_err(|_| Error::Configuration)?;
         if !matches!(base.scheme(), "http" | "https")
             || base.host_str().is_none()
@@ -301,6 +310,7 @@ impl Client {
             || base.password().is_some()
             || base.query().is_some()
             || base.fragment().is_some()
+            || (loopback && base.host_str() != Some("127.0.0.1"))
         {
             return Err(Error::Configuration);
         }
@@ -319,12 +329,17 @@ impl Client {
             value.set_sensitive(true);
             headers.insert(name, value);
         }
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .default_headers(headers)
             .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| Error::Configuration)?;
+            .redirect(reqwest::redirect::Policy::none());
+        let http = if loopback {
+            builder.no_proxy()
+        } else {
+            builder
+        }
+        .build()
+        .map_err(|_| Error::Configuration)?;
         Ok(Self { http, base })
     }
 

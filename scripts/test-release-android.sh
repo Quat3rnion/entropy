@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# Inspect the APK. For a runtime smoke, set ANDROID_SERIAL to a disposable
+# emulator and ENTROPY_SERVER to the scratch controller binary.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+apk="$(realpath "${1:?Usage: test-release-android.sh APK}")"
+tools="${ANDROID_HOME:?}/build-tools/36.0.0"
+package=software.lumina.entropy
+badging="$("$tools/aapt" dump badging "$apk")"
+printf '%s\n' "$badging" | grep -E '^package:|^sdkVersion:|^targetSdkVersion:|^uses-permission:|^native-code:'
+grep -q "package: name='$package'" <<< "$badging"
+grep -q "sdkVersion:'24'" <<< "$badging"
+grep -q "uses-permission: name='android.permission.INTERNET'" <<< "$badging"
+grep -q "uses-permission: name='android.permission.POST_NOTIFICATIONS'" <<< "$badging"
+"$tools/apksigner" verify --print-certs "$apk"
+
+if [ -z "${ANDROID_SERIAL:-}" ]; then
+  printf 'APK inspected only. Set ANDROID_SERIAL and ENTROPY_SERVER for the emulator smoke.\n'
+  exit
+fi
+: "${ENTROPY_SERVER:?Set to a built entropy-server binary.}"
+[[ "$ANDROID_SERIAL" =~ ^emulator-[0-9]+$ ]]
+adb="$ANDROID_HOME/platform-tools/adb"
+scratch="$(mktemp -d)"
+cleanup() {
+  "$adb" shell am force-stop "$package" >/dev/null 2>&1 || true
+  "$adb" shell rm -f /sdcard/entropy-smoke.xml >/dev/null 2>&1 || true
+  if [ -n "${controller_pid:-}" ]; then
+    kill "$controller_pid" 2>/dev/null || true
+    wait "$controller_pid" 2>/dev/null || true
+  fi
+  rm -rf "$scratch"
+}
+trap cleanup EXIT
+ENTROPY_STATE_DIR="$scratch/state" ENTROPY_WEB_DIR="$root/web/dist" \
+  ENTROPY_LISTEN=127.0.0.1:0 ENTROPY_REQUIRE_AUTH=0 ENTROPY_LOCAL_APP=0 \
+  "$ENTROPY_SERVER" > "$scratch/controller.log" 2>&1 &
+controller_pid=$!
+for ((i=0; i<300; i++)); do
+  port="$(sed -n 's/.*listening on 127[.]0[.]0[.]1:\([0-9]*\).*/\1/p' "$scratch/controller.log")"
+  [ -z "$port" ] || break
+  kill -0 "$controller_pid" 2>/dev/null || break
+  sleep .1
+done
+if [ -z "$port" ]; then
+  printf 'The scratch controller did not report a port.\n' >&2
+  cat "$scratch/controller.log" >&2
+  exit 1
+fi
+host="http://127.0.0.1:$port"
+for ((i=0; i<100; i++)); do
+  if curl -fsS "$host/api/health" >/dev/null 2>&1; then break; fi
+  sleep .1
+done
+curl -fsS -H 'Content-Type: application/json' --data '{"name":"Entropy Emulator Smoke"}' "$host/api/projects"
+"$adb" install -r -g "$apk"
+"$adb" shell pm clear "$package" >/dev/null
+"$adb" shell pm grant "$package" android.permission.POST_NOTIFICATIONS
+"$adb" shell am start -W -n "$package/.MainActivity"
+
+dump() {
+  "$adb" shell uiautomator dump /sdcard/entropy-smoke.xml >/dev/null
+  "$adb" exec-out cat /sdcard/entropy-smoke.xml > "$scratch/ui.xml"
+}
+tap() {
+  local text="$1" coordinates
+  coordinates="$(python3 - "$scratch/ui.xml" "$text" <<'PY'
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+nodes = list(ET.parse(sys.argv[1]).iter("node"))
+target = sys.argv[2].casefold()
+node = next((n for n in nodes if target in (
+    n.get("text", "").casefold(), n.get("class", "").casefold()
+)), None)
+if node is None:
+    raise SystemExit("Missing UI control: " + sys.argv[2])
+x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.attrib["bounds"]))
+print((x1 + x2) // 2, (y1 + y2) // 2)
+PY
+)"
+  read -r x y <<< "$coordinates"
+  "$adb" shell input tap "$x" "$y"
+}
+dump
+tap android.widget.EditText
+"$adb" shell input text "http://10.0.2.2:$port"
+dump
+tap Connect
+for ((i=0; i<10; i++)); do
+  dump
+  if grep -q 'No project open. Go to the project list' "$scratch/ui.xml"; then break; fi
+done
+tap 'No project open. Go to the project list'
+for ((i=0; i<10; i++)); do
+  dump
+  if grep -iq 'Entropy Emulator Smoke' "$scratch/ui.xml"; then
+    printf '\nEmulator loaded the seeded scratch controller through 10.0.2.2.\n'
+    break
+  fi
+done
+if ! grep -iq 'Entropy Emulator Smoke' "$scratch/ui.xml"; then
+  cat "$scratch/ui.xml"
+  exit 1
+fi
+
+# Wait for the native poller's baseline, then add one fixture notice to the
+# disposable controller's database. The app must post it through Android.
+sleep 6
+python3 - "$scratch/state/notifications.db" <<'PY'
+import datetime
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("INSERT INTO notifications (id, at, kind, title, body) VALUES (?, ?, ?, ?, ?)", (
+        "note-android-smoke", datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "info", "Entropy native notification smoke", "Notification from the scratch controller.",
+    ))
+PY
+for ((i=0; i<30; i++)); do
+  "$adb" shell dumpsys notification --noredact > "$scratch/notifications.txt"
+  if grep -q 'Entropy native notification smoke' "$scratch/notifications.txt"; then
+    printf 'Android posted the seeded native notification.\n'
+    exit 0
+  fi
+  sleep .5
+done
+printf 'Android did not post the seeded native notification.\n' >&2
+exit 1

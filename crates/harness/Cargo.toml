@@ -23,6 +23,7 @@ lsp-types.workspace = true
 url.workspace = true
 rusqlite.workspace = true
 tiny_http.workspace = true
+percent-encoding = "2.3.2"
 shlex = "2.0.1"
 toml = "1.2.3"
 httpdate = "1.0.3"

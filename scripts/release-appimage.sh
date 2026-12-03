@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+output="$(realpath -m "${1:?Usage: release-appimage.sh OUTPUT_DIRECTORY}")"
+cli="${ENTROPY_TAURI_CLI:?Set ENTROPY_TAURI_CLI to the Tauri 2.13 CLI script.}"
+cd "$root"
+export CARGO_TARGET_DIR="$(realpath -m "${CARGO_TARGET_DIR:-target}")"
+input=crates/desktop/bundle-input
+test ! -e "$input"
+mkdir "$input"
+trap 'rm -rf "$root/$input"' EXIT
+cargo build --locked --release -p entropy-server
+triple="$(rustc --print host-tuple)"
+install -s "$CARGO_TARGET_DIR/release/entropy-server" "$input/entropy-server-$triple"
+npm --prefix web ci
+npm --prefix web run build
+cd crates/desktop
+config=(--config tauri.appimage.conf.json)
+if [ -n "${CI_COMMIT_TAG:-}" ]; then
+  config+=(--config "$(node -p 'JSON.stringify({version: process.argv[1]})' "${CI_COMMIT_TAG#v}")")
+fi
+XDG_CACHE_HOME="${XDG_CACHE_HOME:-$(dirname "$cli")/.cache}" \
+  node "$cli" build --ci --no-sign --features native,tauri/tray-icon "${config[@]}" -- --locked
+install -d "$output"
+set -- "$CARGO_TARGET_DIR"/release/bundle/appimage/*.AppImage
+[ "$#" -eq 1 ] && [ -f "$1" ]
+install -m 0755 "$1" "$output/entropy-linux-$(uname -m).AppImage"

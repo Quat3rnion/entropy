@@ -6,6 +6,16 @@ use std::{
 };
 use url::Url;
 
+#[cfg(all(target_os = "android", feature = "mobile"))]
+#[tauri::mobile_entry_point]
+pub fn mobile_main() {
+    // Tauri owns the application lifecycle. MainActivity puts the remote
+    // panel in a separate WebView which never receives the Tauri bridge.
+    tauri::Builder::default()
+        .run(tauri::generate_context!())
+        .expect("Start the Entropy Android application");
+}
+
 pub struct Config(Url);
 
 impl Config {

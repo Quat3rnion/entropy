@@ -1,0 +1,18 @@
+name: entropy
+services:
+  controller:
+    image: ${ENTROPY_IMAGE:-entropy-controller:local}
+    build:
+      context: .
+      dockerfile: Containerfile
+    environment:
+      ENTROPY_REQUIRE_AUTH: "1"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - entropy-state:/var/lib/entropy
+    restart: unless-stopped
+    # See docs/install.md before changing the seccomp or AppArmor policy
+    # to permit sandboxed workers. The panel does not need those changes.
+volumes:
+  entropy-state:

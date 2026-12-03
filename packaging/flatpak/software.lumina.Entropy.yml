@@ -1,0 +1,37 @@
+app-id: software.lumina.Entropy
+runtime: org.gnome.Platform
+runtime-version: "50"
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  - org.freedesktop.Sdk.Extension.node24
+command: entropy-desktop
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/node24/bin
+  env:
+    CARGO_BUILD_JOBS: "2"
+    CARGO_NET_OFFLINE: "true"
+modules:
+  - name: entropy
+    buildsystem: simple
+    build-commands:
+      - cargo build --locked --offline --release -p entropy-server
+      - cargo build --locked --offline --release -p entropy-desktop --features native
+      - cd web && npm ci --offline --cache ../npm-cache --ignore-scripts
+      - npm --prefix web run build
+      - install -Dm755 target/release/entropy-desktop /app/bin/entropy-desktop
+      - install -Dm755 target/release/entropy-server /app/bin/entropy-server
+      - mkdir -p /app/lib/Entropy/controller
+      - cp -a web/dist /app/lib/Entropy/controller/web
+      - install -Dm644 packaging/flatpak/software.lumina.Entropy.desktop /app/share/applications/software.lumina.Entropy.desktop
+      - install -Dm644 packaging/flatpak/software.lumina.Entropy.metainfo.xml /app/share/metainfo/software.lumina.Entropy.metainfo.xml
+      - install -Dm644 crates/desktop/icons/entropy.svg /app/share/icons/hicolor/scalable/apps/software.lumina.Entropy.svg
+    sources:
+      - type: dir
+        path: source

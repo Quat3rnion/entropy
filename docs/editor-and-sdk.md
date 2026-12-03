@@ -127,10 +127,75 @@ On Linux, build the desktop shell with
 the panel, not an API-only server. Sign in in the desktop window. The shell
 uses the panel cookie to read notifications and shows the unread count in its
 tray menu. Its cookie store is private to the current user and separate for
-each controller origin. If the controller is not reachable, the shell tries
-again with a delay of up to one minute. Close the window to hide it; select
-Quit to stop the shell. The shell does not start a controller. It opens external
-links in the system browser instead of navigating the panel to another origin.
+each remote controller origin. If the controller is not reachable, the shell
+tries again with a delay of up to one minute. The shell opens external links
+in the system browser instead of navigating the panel to another origin.
+
+### AppImage and Flatpak
+
+Run the AppImage as an executable, or use `--appimage-extract-and-run` on a
+host without FUSE. On first start, choose **Use this computer** or enter a
+controller URL. Local mode starts a bundled controller on an OS-assigned
+IPv4 loopback port. Complete the one-time owner setup in the panel. It
+stores state under `$XDG_DATA_HOME/software.lumina.entropy/controller`
+(normally `~/.local/share/software.lumina.entropy/controller`) and stops
+the controller when you close the window or select **Quit**. Remote
+AppImage mode hides the window on close; select **Quit** to exit. To
+change modes later, start with `--local` or `--controller URL`.
+Use local mode on a trusted workstation. Other local users can reach
+the loopback port while you complete the first owner setup.
+
+The AppImage uses the host's Bubblewrap. If Bubblewrap cannot start, the
+panel shows a warning and worker commands that request a sandbox fail.
+Use a remote controller if you cannot enable host user namespaces.
+To build the AppImage, install Tauri CLI 2.13 and the Linux desktop build
+dependencies above. Set `ENTROPY_TAURI_CLI` to the CLI's `tauri.js` script
+and run `bash scripts/release-appimage.sh OUTPUT_DIRECTORY`.
+
+To install the Flatpak for the current user:
+
+```sh
+flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+flatpak install --user flathub org.gnome.Platform//50
+flatpak install --user ./entropy-linux-x86_64.flatpak
+flatpak run software.lumina.Entropy
+```
+
+The Flatpak defaults to connecting to a remote controller. Local state stays
+in the app's XDG data directory under `~/.var/app/software.lumina.Entropy/`.
+The Flatpak does not request home-directory access or a host command bridge.
+It cannot start a nested Bubblewrap sandbox, so local worker commands are
+refused. Use a remote controller for agent runs. The notification portal
+replaces the system tray. Close the window to exit.
+
+To build it, install `org.gnome.Sdk//50`,
+`org.freedesktop.Sdk.Extension.rust-stable//25.08` and
+`org.freedesktop.Sdk.Extension.node24//25.08` with `flatpak install --user`.
+Run `bash scripts/release-flatpak.sh OUTPUT_DIRECTORY`. It vendors Cargo
+sources and prepares the npm cache before starting the offline build.
+
+### Android
+
+Install `entropy-android.apk` and enter the panel's HTTPS URL. The Android
+client keeps the panel in a WebView without app commands. It prevents
+navigation and direct resource loads outside the controller origin. Android
+does not call the resource hook for the later hops of a redirect, and the hook
+does not cover WebSockets or WebRTC. Use a trusted controller. Set a
+same-origin Content Security Policy on the controller's reverse proxy
+to restrict resource loads that bypass the app's hook. On Android 13 or later,
+grant notification permission to receive new unread notices while Entropy
+is open. The client does not poll in the background.
+
+For an emulator test, use the debug APK and
+`http://10.0.2.2:PORT` to reach a controller on the host. The release APK
+does not allow cleartext HTTP. Build with
+`bash scripts/release-android.sh OUTPUT_DIRECTORY debug`; set
+`ENTROPY_TAURI_CLI` to the installed Tauri CLI's `tauri.js` script.
+Use JDK 21, Android SDK platform 36, Build Tools 36.0.0, NDK 29.0.14206865,
+and the Rust `aarch64-linux-android` and `x86_64-linux-android` targets.
+Run `bash scripts/test-release-android.sh APK` to check the package,
+permissions and signature. Set `ANDROID_SERIAL` and `ENTROPY_SERVER` to
+include the smoke check with a disposable emulator and controller.
 
 ## Export trajectories
 

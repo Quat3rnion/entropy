@@ -1,0 +1,12 @@
+{
+  "build": { "features": ["native"] },
+  "bundle": {
+    "active": true,
+    "targets": ["appimage"],
+    "icon": ["icons/128x128.png"],
+    "externalBin": ["bundle-input/entropy-server"],
+    "resources": {
+      "../../web/dist/": "controller/web/"
+    }
+  }
+}

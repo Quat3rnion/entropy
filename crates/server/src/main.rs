@@ -2,7 +2,7 @@
 
 use harness::controller::Controller;
 use harness::server::Api;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -45,12 +45,77 @@ fn main() {
         }
         return;
     }
-    let controller = Controller::open(&dir, capacity)
-        .unwrap_or_else(|err| panic!("cannot open controller state {state}: {err}"));
-    let api = Arc::new(Api::new(Arc::new(controller)));
-    println!("entropy controller listening on {addr} (state {state})");
-    if let Err(err) = api.serve(&addr) {
+    if let Err(err) = run(dir, &addr, capacity) {
         eprintln!("server error: {err}");
         std::process::exit(1);
     }
+}
+
+fn run(
+    dir: PathBuf,
+    addr: &str,
+    capacity: usize,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let local = std::env::var("ENTROPY_LOCAL_APP").as_deref() == Ok("1");
+    if local && addr != "127.0.0.1:0" {
+        return Err("The bundled controller must bind to 127.0.0.1:0.".into());
+    }
+    let _lock = if local {
+        std::fs::create_dir_all(&dir)?;
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("desktop.lock"))?;
+        lock.try_lock()
+            .map_err(|error| format!("Cannot lock local controller state: {error}"))?;
+        // The launcher keeps stdin open. The OS closes it even if the
+        // desktop is killed, so the controller cannot outlive the launcher.
+        std::thread::spawn(|| {
+            let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+            std::process::exit(0);
+        });
+        Some(lock)
+    } else {
+        None
+    };
+    let server = tiny_http::Server::http(addr)?;
+    let address = server
+        .server_addr()
+        .to_ip()
+        .ok_or("No TCP listen address.")?;
+    let controller = Controller::open(&dir, capacity)
+        .map_err(|err| format!("Cannot open controller state {}: {err}", dir.display()))?;
+    let mut api = Api::new(Arc::new(controller));
+    if let Some(web) = std::env::var_os("ENTROPY_WEB_DIR") {
+        api = api
+            .with_panel(&PathBuf::from(web))
+            .map_err(|error| format!("Cannot open the panel at ENTROPY_WEB_DIR: {error}"))?;
+    }
+    if local {
+        api = api.with_local_origin(address);
+    }
+    println!(
+        "entropy controller listening on {address} (state {})",
+        dir.display()
+    );
+    io::stdout().flush()?;
+    if local {
+        let sandbox = harness::sandbox::runtime();
+        if !sandbox.available {
+            let reason = sandbox.reason.as_deref().unwrap_or("bwrap unavailable");
+            if std::path::Path::new("/.flatpak-info").is_file() {
+                println!("Sandboxed runs are unavailable: {reason}");
+            } else {
+                println!(
+                    "Sandboxed runs are unavailable: {reason}. Install bubblewrap and enable user namespaces."
+                );
+            }
+        }
+        // The parent reads this line before opening the panel.
+        println!("entropy controller ready");
+        io::stdout().flush()?;
+    }
+    Arc::new(api).serve_bound(server)?;
+    Ok(())
 }
