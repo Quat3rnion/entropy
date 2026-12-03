@@ -7,6 +7,8 @@
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import Dialog from './Dialog.svelte';
+  import PluginFrame from './PluginFrame.svelte';
+  import {pluginTrust} from '../lib/plugin-panels.js';
   import {ui, submit, need, projectRows, projectLabel} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
   const adminNeed = $derived(need('POST', '/plugins'));
@@ -14,8 +16,10 @@
   import {projectOptions, redactText, relTime, clock, shortId} from '../lib/format.js';
   import {PLUGIN_WHAT, CAPABILITIES, capLabel, blankPlugin, pluginProblem, pluginPayload, slug, pluginScope, pluginStatus, grantedCaps, requestedCaps, grantProblem, receiptTone, receiptSummary, eventOptions, emitOutcome, configParse} from '../lib/catalog.js';
 
+  let {packageFirst = false} = $props();
   let list = $state(null), err = $state(''), showForm = $state(false), f = $state(blankPlugin()), grant = $state(null), rowErr = $state({}), receipts = $state({}), openRc = $state(''), cfg = $state({}), allRc = $state(null), allRcErr = $state('');
   let ev = $state('session_start'), evData = $state('{}'), evRes = $state(null), evErr = $state('');
+  let installKind = $state('lua'), location = $state(''), openPanels = $state({});
   const uid = Math.random().toString(36).slice(2, 7);
   const rows = $derived(projectRows().rows);
   const handle = $derived(slug(f.name));
@@ -31,13 +35,30 @@
   const setErr = (id, m) => { rowErr[id] = m; };
   async function act(p, fn, msg) { setErr(p.manifest.id, ''); const ok = await submit(async () => { await fn(); await load(); if (openRc === p.manifest.id) await loadRc(p.manifest.id); await loadAll(); }, msg, p.manifest.name); if (!ok) setErr(p.manifest.id, ui.failure); return ok; }
   const install = () => submit(async () => { const r = await post('/plugins', pluginPayload(f)); showForm = false; f = blankPlugin(); await load(); return r; }, r => `Installed ${r.manifest.name} as a proposal. It is not trusted and not running.`, f.name.trim());
+  const installPackage = () => submit(async () => {
+    const r = await post('/plugins/install', {[installKind]: location.trim()}, 600000);
+    showForm = false; location = ''; await load(); return r;
+  }, r => `Installed ${r.manifest.name} as a proposal. Review its grants to enable it.`, location.trim());
   const disable = p => act(p, () => post(`/plugins/${enc(p.manifest.id)}/disable`, {}), `${p.manifest.name} disabled.`);
   const remove = p => act(p, () => del(`/plugins/${enc(p.manifest.id)}`), `Removed ${p.manifest.name} with its storage and receipts.`);
   const saveCfg = p => { const c = configParse(cfg[p.manifest.id]); if (c.error) { setErr(p.manifest.id, c.error); return; } return act(p, () => put(`/plugins/${enc(p.manifest.id)}/config`, {config: c.value}), `Configuration of ${p.manifest.name} saved.`); };
-  function openGrant(p) { grant = {p, caps: [], trusted: false, err: ''}; }
+  function openGrant(p) { grant = {p, caps: [], trusted: false, process: false, err: ''}; }
+  function grantError(g) {
+    if (g.p.revision) {
+      if (!g.trusted) return 'Confirm trust for this revision.';
+      if (pluginTrust(g.p).process && !g.process) return 'Approve the higher trust level separately.';
+      return '';
+    }
+    return grantProblem(g.caps, g.trusted);
+  }
   async function doGrant() {
-    const g = grant; if (!g || grantProblem(g.caps, g.trusted)) return; g.err = '';
-    const ok = await act(g.p, async () => { const r = await post(`/plugins/${enc(g.p.manifest.id)}/enable`, {trusted: true, capabilities: g.caps}); if (!r?.enabled) throw new Error('The controller kept this plugin as a proposal: it was not enabled.'); }, `${g.p.manifest.name} enabled with ${g.caps.length} ${g.caps.length === 1 ? 'capability' : 'capabilities'}.`);
+    const g = grant; if (!g || grantError(g)) return; g.err = '';
+    const ok = await act(g.p, async () => {
+      const request = {trusted: true, capabilities: g.caps};
+      if (g.p.revision) Object.assign(request, {revision: g.p.revision, allow_process: g.process});
+      const r = await post(`/plugins/${enc(g.p.manifest.id)}/enable`, request, g.p.revision ? 300000 : undefined);
+      if (!r?.enabled) throw new Error('The controller kept this plugin as a proposal: it was not enabled.');
+    }, `${g.p.manifest.name} enabled with ${g.caps.length} ${g.caps.length === 1 ? 'capability' : 'capabilities'}.`);
     if (ok) grant = null; else if (grant) grant.err = ui.failure;
   }
   const toggleCap = id => { grant.caps = grant.caps.includes(id) ? grant.caps.filter(x => x !== id) : [...grant.caps, id]; };
@@ -51,12 +72,12 @@
 </script>
 
 <div class="stack">
-  <div class="view-head"><h2 style="font-size:var(--fs-lg)">Plugins</h2><InfoNote topic="plugins" data-view-note>Sandboxed Lua hook code. It can do only what you grant it.</InfoNote></div>
-  <p class="hint">Plugins run sandboxed Lua with only the capabilities you grant.<InfoNote topic="what a plugin is" data-what>{PLUGIN_WHAT} The SDK and the events are documented in <code>docs/plugin-api.md</code>. Plugins are not skills and not MCP servers: a skill is text for a model, an MCP server is an external tool server.</InfoNote></p>
+  <div class="view-head"><h2 style="font-size:var(--fs-lg)">Plugins</h2><InfoNote topic="plugins" data-view-note>Manage plugin packages and their grants.</InfoNote></div>
+  <p class="hint">Install a package, then review its capabilities before you enable it.<InfoNote topic="what a plugin is" data-what>{PLUGIN_WHAT} See <code>docs/plugin-api.md</code> for the SDK and events. Plugins are not skills and not MCP servers.</InfoNote></p>
 
   <section class="panel" aria-labelledby="pl-h">
     <header><h2 id="pl-h">Plugins {#if list}<span class="count" data-count>{list.length}</span>{/if}</h2>
-      <div class="cluster"><button class="btn small" onclick={() => { load(); loadAll(); }}>Refresh</button><button class="btn small primary" disabled={!!adminNeed} aria-expanded={showForm} aria-controls="pf-{uid}" onclick={() => { showForm = !showForm; if (showForm) f = blankPlugin(); }}>{showForm ? 'Close form' : 'Install a plugin'}</button><RoleNeed need={adminNeed} what="Install a plugin" /></div></header>
+      <div class="cluster"><button class="btn small" onclick={() => { load(); loadAll(); }}>Refresh</button><button class="btn small primary" disabled={!!adminNeed} aria-expanded={showForm} aria-controls="pf-{uid}" onclick={() => { showForm = !showForm; if (showForm) { f = blankPlugin(); installKind = packageFirst ? 'path' : 'lua'; } }}>{showForm ? 'Close form' : 'Install a plugin'}</button><RoleNeed need={adminNeed} what="Install a plugin" /></div></header>
     <div class="body">
       {#if err}<p class="note {missing ? 'warn' : 'bad'}" role={missing ? 'status' : 'alert'} data-list-error>{missing ? 'This controller has no plugin endpoint (HTTP 404). ' : 'Plugins could not be read. '}{err}</p>
       {:else if !list}<p class="hint">Loading plugins...</p>
@@ -72,21 +93,38 @@
               {#if p.manifest.description}<p>{p.manifest.description}</p>{/if}
               <dl class="kv small-kv">
                 <dt>Handle</dt><dd><code>{id}</code> <span class="faint xs">its storage namespace</span></dd>
+                <dt>Runtime</dt><dd>{p.runtime ?? 'lua'} · {pluginTrust(p).label}</dd>
                 <dt>Granted</dt><dd data-granted>{#if granted.length}{#each granted as c (c)}<span class="badge plain" data-cap={c}>{capLabel(c)}</span> {/each}{:else}<span class="muted">nothing: it has no SDK access</span>{/if}</dd>
-                {#if !granted.length && requestedCaps(p).length}<dt>Asked for</dt><dd data-requested>{#each requestedCaps(p) as c (c)}<span class="badge plain">{capLabel(c)}</span> {/each}<span class="faint xs">only a request until you grant it</span></dd>{/if}
+                {#if (!granted.length || p.revision) && requestedCaps(p).length}<dt>Asked for</dt><dd data-requested>{#each requestedCaps(p) as c (c)}<span class="badge plain">{capLabel(c)}</span> {/each}<span class="faint xs">only a request until you grant it</span></dd>{/if}
                 {#if p.error}<dt>Error</dt><dd class="bad-t" data-plugin-error>{redactText(p.error)}</dd>{/if}
                 <dt>Installed</dt><dd><time datetime={p.installed_at} title={clock(p.installed_at)}>{relTime(p.installed_at, ui.now)}</time></dd>
               </dl>
               <div class="cluster row-acts">
-                {#if p.enabled && p.trusted}<button class="btn small" disabled={ui.busy} onclick={() => disable(p)} aria-label="Disable {p.manifest.name}">Disable</button>
+                {#if p.enabled && p.trusted}<button class="btn small" disabled={ui.busy || !!adminNeed} onclick={() => disable(p)} aria-label="Disable {p.manifest.name}">Disable</button>
                 {:else}<button class="btn small primary" disabled={ui.busy || !!adminNeed} onclick={() => openGrant(p)} aria-label="Review and enable {p.manifest.name}" data-enable>Review and enable</button>{/if}
                 <button class="btn small" aria-expanded={openRc === id} onclick={() => toggleRc(p)}>{openRc === id ? 'Hide receipts' : 'Receipts'}</button>
                 <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(p)} />
               </div>
-              <details class="disclosure"><summary>Lua source</summary><div class="dbody"><pre aria-label="Source of {p.manifest.name}" data-source>{redactText(p.source)}</pre><p class="hint xs">Shown as text. This page never runs it.</p></div></details>
+              {#if !p.revision}<details class="disclosure"><summary>Lua source</summary><div class="dbody"><pre aria-label="Source of {p.manifest.name}" data-source>{redactText(p.source)}</pre><p class="hint xs">Shown as text. This page never runs it.</p></div></details>{/if}
+              {#if p.panels?.length}
+                <h4>UI extensions</h4>
+                <ul class="plain stack tight">
+                  {#each p.panels as panel (panel.id)}
+                    {@const key = `${p.revision}:${panel.id}`}
+                    <li data-plugin-panel={panel.id}><div class="cluster"><span>{panel.title} · {panel.kind}</span>
+                      {#if p.enabled && granted.includes('ui:panels') && panel.html}
+                        <button class="btn small" disabled={!!adminNeed} aria-expanded={!!openPanels[key]} onclick={() => (openPanels[key] = !openPanels[key])}>{openPanels[key] ? 'Close panel' : 'Open panel'}</button>
+                      {:else}<span class="hint xs">Unavailable until UI panels are granted.</span>{/if}
+                    </div>
+                    {#if openPanels[key] && p.enabled && granted.includes('ui:panels') && panel.html && !adminNeed}
+                      {#key key}<PluginFrame plugin={p} {panel} grants={granted} />{/key}
+                    {/if}</li>
+                  {/each}
+                </ul>
+              {/if}
               <details class="disclosure"><summary>Configuration</summary><div class="dbody">
                 <label class="field"><span>Configuration (JSON object, read by the plugin as entropy.config)</span><textarea rows="4" bind:value={cfg[id]} spellcheck="false" data-plugin-config></textarea></label>
-                <div><button class="btn small" disabled={ui.busy || !!configParse(cfg[id]).error} onclick={() => saveCfg(p)}>Save configuration</button></div>
+                <div><button class="btn small" disabled={ui.busy || !!adminNeed || !!configParse(cfg[id]).error} onclick={() => saveCfg(p)}>Save configuration</button></div>
                 {#if configParse(cfg[id]).error}<p class="hint xs bad-t">{configParse(cfg[id]).error}</p>{/if}</div></details>
               {#if openRc === id}
                 <div data-receipts={id}>
@@ -108,6 +146,18 @@
   {#if showForm}
     <section class="panel" id="pf-{uid}" aria-labelledby="pf-h-{uid}">
       <header><h2 id="pf-h-{uid}">Install a plugin</h2></header>
+      <div class="body">
+        <label class="field narrow"><span>Install source</span><select bind:value={installKind}>
+          <option value="path">Local package</option><option value="git_url">Git repository</option><option value="lua">Inline Lua</option>
+        </select></label>
+      </div>
+      {#if installKind !== 'lua'}
+        <form class="body form narrow" aria-label="Install a plugin" onsubmit={e => { e.preventDefault(); if (location.trim() && !adminNeed) installPackage(); }}>
+          <p class="hint">The directory must contain <code>manifest.json</code>. A build can take several minutes. The plugin stays disabled until you approve its grants.</p>
+          <label class="field"><span>{installKind === 'path' ? 'Package path on the controller' : 'Git URL'}</span><input bind:value={location} required autocomplete="off" spellcheck="false"></label>
+          <div class="cluster"><button class="btn primary" disabled={ui.busy || !!adminNeed || !location.trim()}>Install as a proposal</button><button type="button" class="btn" onclick={() => (showForm = false)}>Cancel</button></div>
+        </form>
+      {:else}
       <form class="body form narrow" aria-label="Install a plugin" onsubmit={e => { e.preventDefault(); if (!problem) install(); }}>
         <p class="hint">Installing stores the plugin as a <b>proposal</b>: not trusted, not running, no SDK access. You grant capabilities afterwards.</p>
         <label class="field"><span>Name</span><input bind:value={f.name} required autocomplete="off"></label>
@@ -117,12 +167,13 @@
         {#if f.scope === 'project'}<Combo label="Project for the plugin" bind:value={f.project} options={projectOptions(rows)} empty="The controller has no projects." placeholder="Search projects" />{/if}
         <label class="field"><span>Description (optional)</span><input bind:value={f.description} autocomplete="off"></label>
         <fieldset class="field"><legend>Capabilities it will ask for (you still decide at enable time)</legend>
-          <div class="stack tight">{#each CAPABILITIES as c (c.id)}<label class="check"><input type="checkbox" checked={f.caps.includes(c.id)} onchange={() => toggleReq(c.id)}> {c.label} <code class="faint xs">{c.id}</code></label>{/each}</div></fieldset>
+          <div class="stack tight">{#each CAPABILITIES.filter(c => c.id !== 'ui:panels') as c (c.id)}<label class="check"><input type="checkbox" checked={f.caps.includes(c.id)} onchange={() => toggleReq(c.id)}> {c.label} <code class="faint xs">{c.id}</code></label>{/each}</div></fieldset>
         <label class="field"><span>Lua source (a global function setup(entropy))</span><textarea rows="10" bind:value={f.source} spellcheck="false" data-plugin-source></textarea></label>
         <label class="field"><span>Configuration (JSON object)</span><textarea rows="3" bind:value={f.config} spellcheck="false"></textarea></label>
         <div class="cluster"><button class="btn primary" disabled={ui.busy || !!problem || !!adminNeed}>Install as a proposal</button><button type="button" class="btn" onclick={() => (showForm = false)}>Cancel</button></div>
         {#if problem}<p class="hint" data-problem>Not ready: {problem}</p>{/if}
       </form>
+      {/if}
     </section>
   {/if}
 
@@ -159,18 +210,21 @@
 </div>
 
 {#if grant}
-  {@const gp = grantProblem(grant.caps, grant.trusted)}
+  {@const gp = grantError(grant)}
+  {@const trust = pluginTrust(grant.p)}
   <Dialog title="Enable {grant.p.manifest.name}" onclose={() => (grant = null)} label="Cancel enabling this plugin">
+    <p class="note {trust.process ? 'warn' : 'info'}">{trust.label}.{#if trust.process} The controller starts native code inside bwrap. Enable it only when you trust the package and its dependencies.{/if}</p>
     <p class="hint" data-grant-intro>Grant this plugin only what it needs. Each capability is separate and off until you tick it. {requestedCaps(grant.p).length ? 'The plugin asked for the ones marked requested.' : 'The plugin asked for nothing, so it can do very little.'}</p>
     <ul class="plain stack tight" aria-label="Capabilities">
-      {#each CAPABILITIES as c (c.id)}
+      {#each CAPABILITIES.filter(c => grant.p.revision ? requestedCaps(grant.p).includes(c.id) : c.id !== 'ui:panels') as c (c.id)}
         <li class="item-card cap" data-cap-row={c.id}>
           <label class="check"><input type="checkbox" checked={grant.caps.includes(c.id)} onchange={() => toggleCap(c.id)} data-autofocus={c.id === CAPABILITIES[0].id ? '' : undefined}> <b>{c.label}</b> <code class="faint xs">{c.id}</code>{#if requestedCaps(grant.p).includes(c.id)}<span class="badge plain">requested</span>{/if}</label>
           <p class="xs" data-cap-plain>{c.plain}</p><p class="faint xs">Risk: {c.risk}.</p>
         </li>
       {/each}
     </ul>
-    <label class="check consent"><input type="checkbox" bind:checked={grant.trusted}> <span>I have read the source of this plugin and I trust it with the capabilities ticked above. It runs on the controller, inside the sandbox.</span></label>
+    {#if trust.process}<label class="check consent"><input type="checkbox" bind:checked={grant.process}> <span>I approve the higher-trust separate process.</span></label>{/if}
+    <label class="check consent"><input type="checkbox" bind:checked={grant.trusted}> <span>{grant.p.revision ? 'I have reviewed this plugin and trust it with the selected capabilities.' : 'I have read the source of this plugin and trust it with the selected capabilities.'}</span></label>
     {#if gp}<p class="hint xs" data-grant-problem>{gp}</p>{/if}
     {#if grant.err}<p class="note bad" role="alert" data-grant-error>{grant.err}</p>{/if}
     {#snippet foot()}<button class="btn primary" disabled={ui.busy || !!gp} onclick={doGrant} data-grant-confirm>Enable with {grant.caps.length} {grant.caps.length === 1 ? 'capability' : 'capabilities'}</button><button class="btn" onclick={() => (grant = null)}>Cancel</button>{/snippet}

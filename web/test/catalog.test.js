@@ -47,7 +47,7 @@ test('an MCP registry entry shows description, packages and remotes; one with ne
   assert.equal(previewState({content: 'x', sha256: 's', truncated: true, install_command: 'npx skills add a/b'}).ok, true); assert.equal(previewState(null).ok, false);
 });
 test('plugins: capabilities are explained one by one; the handle is derived from the name; checks and payload', () => {
-  assert.deepEqual(CAPABILITIES.map(c => c.id), ['hooks:observe', 'hooks:control', 'storage', 'tools', 'commands']); assert.ok(CAPABILITIES.every(c => c.plain.length > 40 && c.risk)); assert.match(CAPABILITIES[1].plain, /block or change/);
+  assert.deepEqual(CAPABILITIES.map(c => c.id), ['hooks:observe', 'hooks:control', 'storage', 'tools', 'commands', 'http:fetch', 'ui:panels']); assert.ok(CAPABILITIES.every(c => c.plain.length > 40 && c.risk)); assert.match(CAPABILITIES[1].plain, /block or change/);
   assert.equal(slug('Release Watch!'), 'release-watch'); assert.equal(slug('  --x--'), 'x'); assert.equal(slug('é'), 'e');
   const f = {...blankPlugin(), name: 'Release watch'}; assert.equal(pluginProblem(f), ''); assert.match(pluginProblem({...f, name: ' '}), /name/); assert.match(pluginProblem({...f, name: '!!!'}), /letter/); assert.match(pluginProblem({...f, source: 'x = 1'}), /setup/); assert.match(pluginProblem({...f, scope: 'project'}), /project/); assert.match(pluginProblem({...f, config: '{'}), /JSON/); assert.match(pluginProblem({...f, config: '[1]'}), /object/);
   assert.deepEqual(pluginPayload({...f, caps: ['storage'], scope: 'project', project: 'p1', config: '{"a":1}'}), {manifest: {id: 'release-watch', name: 'Release watch', version: '1.0.0', description: '', capabilities: ['storage'], scope: {type: 'project', id: 'p1'}}, source: f.source, config: {a: 1}});

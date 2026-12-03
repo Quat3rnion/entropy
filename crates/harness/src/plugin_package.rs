@@ -1,0 +1,473 @@
+//! Snapshot a package without executing it in the controller's environment.
+
+use crate::plugin_api::{
+    PluginError, PluginManifest, PluginRecord, PluginRegistration, PluginStore,
+};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub(crate) const ARTIFACT_LIMIT: usize = 32 * 1024 * 1024;
+const TEXT_LIMIT: usize = 256 * 1024;
+const BUILD_TIMEOUT: Duration = Duration::from_secs(90);
+const WIT: &str = include_str!("../../../sdk/plugin-wit/entropy.wit");
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginRuntime {
+    Lua,
+    #[default]
+    RustWasm,
+    TsWasm,
+    TsProcess,
+    RustProcess,
+}
+
+impl PluginRuntime {
+    pub(crate) fn is_process(self) -> bool {
+        matches!(self, Self::TsProcess | Self::RustProcess)
+    }
+
+    fn is_ts(self) -> bool {
+        matches!(self, Self::TsWasm | Self::TsProcess)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PackageInfo {
+    pub runtime: PluginRuntime,
+    pub revision: String,
+    pub artifact_sha256: String,
+    pub requested_capabilities: Vec<String>,
+    pub panels: Vec<PluginPanel>,
+    #[serde(default)]
+    pub registrations: Vec<PluginRegistration>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginPanel {
+    pub id: String,
+    pub kind: PanelKind,
+    pub title: String,
+    pub html: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PanelKind {
+    View,
+    Card,
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    #[serde(flatten)]
+    manifest: PluginManifest,
+    #[serde(default)]
+    runtime: PluginRuntime,
+    entry: String,
+    #[serde(default)]
+    panels: Vec<PanelSource>,
+}
+
+#[derive(Deserialize)]
+struct PanelSource {
+    id: String,
+    kind: PanelKind,
+    title: String,
+    path: String,
+}
+
+pub(crate) fn validate_capabilities(caps: &[String]) -> Result<(), PluginError> {
+    let known = [
+        "hooks:observe",
+        "hooks:control",
+        "storage",
+        "tools",
+        "commands",
+        "http:fetch",
+        "ui:panels",
+    ];
+    if caps.iter().any(|cap| !known.contains(&cap.as_str())) {
+        return Err(invalid("unknown capability"));
+    }
+    Ok(())
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub(crate) fn install(
+    store: &PluginStore,
+    local: Option<&str>,
+    git: Option<&str>,
+) -> Result<PluginRecord, PluginError> {
+    static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _install = INSTALL.lock().map_err(io_error)?;
+    let scratch = Scratch::new()?;
+    let root = match (local, git) {
+        (Some(path), None) if Path::new(path).is_absolute() => {
+            let path = Path::new(path).canonicalize().map_err(io_error)?;
+            if !path.is_dir() || path == Path::new("/") {
+                return Err(invalid("package path must be a directory"));
+            }
+            path
+        }
+        (None, Some(url)) => clone_package(url, &scratch.0)?,
+        _ => return Err(invalid("provide one absolute local path or Git URL")),
+    };
+    let manifest_bytes = read(&root, "manifest.json", TEXT_LIMIT)?;
+    let Manifest {
+        manifest,
+        runtime,
+        entry,
+        panels,
+    } = serde_json::from_slice(&manifest_bytes)
+        .map_err(|err| invalid(format!("manifest.json: {err}")))?;
+    if !valid_id(&manifest.id) || manifest.name.len() > 160 || manifest.version.len() > 80 {
+        return Err(invalid("invalid plugin id, name or version"));
+    }
+    validate_capabilities(&manifest.capabilities)?;
+    if (!panels.is_empty() || manifest.capabilities.iter().any(|cap| cap == "ui:panels"))
+        && (!runtime.is_ts() || !manifest.capabilities.iter().any(|cap| cap == "ui:panels"))
+    {
+        return Err(invalid(
+            "only JS/TS packages may request and declare UI panels",
+        ));
+    }
+    if panels.len() > 16 {
+        return Err(invalid("a plugin can declare at most 16 panels"));
+    }
+    let mut declared = std::collections::HashSet::new();
+    let panels = panels
+        .into_iter()
+        .map(|p| {
+            if !valid_id(&p.id)
+                || !declared.insert(p.id.clone())
+                || p.title.trim().is_empty()
+                || p.title.len() > 160
+            {
+                return Err(invalid("invalid or duplicate panel id or title"));
+            }
+            Ok(PluginPanel {
+                id: p.id,
+                kind: p.kind,
+                title: p.title,
+                html: utf8(read(&root, &p.path, TEXT_LIMIT)?)?,
+            })
+        })
+        .collect::<Result<Vec<_>, PluginError>>()?;
+    let bytes = if runtime.is_ts() {
+        let _ = entry_path(&root, &entry)?;
+        let output = scratch.0.join("output");
+        fs::create_dir(&output).map_err(io_error)?;
+        build_ts(&root, &entry, &output, runtime)?
+    } else {
+        read(&root, &entry, ARTIFACT_LIMIT)?
+    };
+    if bytes.is_empty() {
+        return Err(invalid("empty plugin entry"));
+    }
+    if runtime == PluginRuntime::RustProcess && !bytes.starts_with(b"\x7fELF") {
+        return Err(invalid("rust-process entry must be a Linux ELF executable"));
+    }
+    let artifact_sha256 = crate::types::revision_of(&bytes);
+    if matches!(runtime, PluginRuntime::RustWasm | PluginRuntime::TsWasm) {
+        crate::plugin_runtime::validate_wasm(&artifact_sha256, &bytes)?;
+    }
+    let source = if runtime == PluginRuntime::Lua {
+        utf8(bytes)?
+    } else {
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    };
+    // A random revision also invalidates approval on an identical reinstall.
+    let package = PackageInfo {
+        runtime,
+        revision: uuid::Uuid::new_v4().to_string(),
+        artifact_sha256,
+        requested_capabilities: manifest.capabilities.clone(),
+        panels,
+        registrations: Vec::new(),
+    };
+    store.propose(&manifest, &source, &json!({}), Some(package))
+}
+
+fn clone_package(url: &str, work: &Path) -> Result<PathBuf, PluginError> {
+    if url.len() > 2048 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(invalid("invalid Git URL"));
+    }
+    if url.starts_with("https://") {
+        let checked = crate::browser_proxy::parse_web_url(url).map_err(invalid)?;
+        if checked.fragment().is_some() || checked.query().is_some() || checked.path() == "/" {
+            return Err(invalid("HTTPS Git URL must name a repository"));
+        }
+    } else {
+        crate::git_projects::validate_ssh_url(url).map_err(|err| invalid(err.to_string()))?;
+        // Reject ambiguous SCP forms, and options in the host or path.
+        if url.starts_with("git@") {
+            let (host, path) = url[4..]
+                .split_once(':')
+                .ok_or_else(|| invalid("invalid SSH Git URL"))?;
+            if host.is_empty()
+                || host.starts_with('-')
+                || !host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+                || path.is_empty()
+                || path.starts_with('-')
+            {
+                return Err(invalid("invalid SSH Git URL"));
+            }
+        } else {
+            let parsed = url::Url::parse(url).map_err(|_| invalid("invalid SSH Git URL"))?;
+            if parsed.host_str().is_none_or(|h| h.starts_with('-'))
+                || parsed.password().is_some()
+                || parsed.path() == "/"
+                || parsed.path().is_empty()
+            {
+                return Err(invalid("invalid SSH Git URL"));
+            }
+        }
+    }
+    let root = work.join("checkout");
+    let mut command = Command::new("/usr/bin/git");
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ALLOW_PROTOCOL", "https:ssh")
+        .env("GIT_SSH", "/usr/bin/ssh")
+        .env("GIT_SSH_VARIANT", "ssh")
+        .env("SSH_ASKPASS_REQUIRE", "never");
+    if let Some(sock) = std::env::var_os("SSH_AUTH_SOCK") {
+        command.env("SSH_AUTH_SOCK", sock);
+    }
+    command
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "http.followRedirects=false",
+            "clone",
+            "--depth",
+            "1",
+            "--no-recurse-submodules",
+            "--",
+            url,
+        ])
+        .arg(&root);
+    run_build(command, "Git clone")?;
+    Ok(root)
+}
+
+fn build_ts(
+    root: &Path,
+    entry: &str,
+    output: &Path,
+    runtime: PluginRuntime,
+) -> Result<Vec<u8>, PluginError> {
+    let mut command = crate::sandbox::plugin_command().map_err(invalid)?;
+    command
+        .args(["--proc", "/proc", "--remount-ro", "/proc"])
+        .arg("--ro-bind")
+        .arg(root)
+        .arg("/package")
+        .arg("--bind")
+        .arg(output)
+        .arg("/output")
+        .args([
+            "--chdir",
+            "/package",
+            "--setenv",
+            "BUN_INSTALL_CACHE_DIR",
+            "/tmp",
+            "--",
+            "/usr/bin/bun",
+            "--no-env-file",
+            "--no-install",
+            "build",
+            "--format=esm",
+            "--outfile=/output/bundle.mjs",
+            "--reject-unresolved",
+        ]);
+    if runtime == PluginRuntime::TsWasm {
+        command.args(["--target=browser", "--external=entropy:plugin/sdk@1.0.0"]);
+    } else {
+        command.arg("--target=node");
+    }
+    command.arg(Path::new("/package").join(entry));
+    run_build(command, "Bun build")?;
+    if runtime == PluginRuntime::TsProcess {
+        return read(output, "bundle.mjs", ARTIFACT_LIMIT);
+    }
+    // jco is operator-provisioned tooling; do not use npx or package scripts.
+    let jco = std::env::var_os("ENTROPY_PLUGIN_JCO")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/jco"));
+    if !jco.is_absolute() {
+        return Err(invalid("ENTROPY_PLUGIN_JCO must be an absolute path"));
+    }
+    // Do not send an unbounded bundle into the componentizer.
+    let _ = read(output, "bundle.mjs", ARTIFACT_LIMIT)?;
+    fs::write(output.join("entropy.wit"), WIT).map_err(io_error)?;
+    let mut command = Command::new(jco);
+    // Wizer needs its temporary preopen outside the input directory.
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("TMPDIR", output.parent().unwrap_or(output))
+        .current_dir(output)
+        .args([
+            "componentize",
+            "bundle.mjs",
+            "--wit",
+            "entropy.wit",
+            "--world-name",
+            "plugin",
+            "--disable",
+            "all",
+            "--out",
+            "plugin.wasm",
+        ]);
+    run_build(
+        command,
+        "jco componentize (set ENTROPY_PLUGIN_JCO to a local jco)",
+    )?;
+    read(output, "plugin.wasm", ARTIFACT_LIMIT)
+}
+
+fn run_build(mut command: Command, label: &str) -> Result<(), PluginError> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|err| invalid(format!("{label}: {err}")))?;
+    let deadline = Instant::now() + BUILD_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(invalid(format!("{label} failed ({status})"))),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                #[cfg(target_os = "linux")]
+                // Kill helper processes too (Git may have started SSH).
+                unsafe {
+                    libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(invalid(format!("{label} timed out")));
+            }
+        }
+    }
+}
+
+fn entry_path(root: &Path, relative: &str) -> Result<PathBuf, PluginError> {
+    let relative = Path::new(relative);
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(invalid("entry must be relative to the package"));
+    }
+    let path = root.join(relative).canonicalize().map_err(io_error)?;
+    if !path.starts_with(root) || !path.is_file() {
+        return Err(invalid("entry must be a file inside the package"));
+    }
+    Ok(path)
+}
+
+fn read(root: &Path, relative: &str, limit: usize) -> Result<Vec<u8>, PluginError> {
+    let _path = entry_path(root, relative)?;
+    #[cfg(target_os = "linux")]
+    let file = {
+        use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
+        let dir = File::open(root).map_err(io_error)?;
+        let fd = openat2(
+            &dir,
+            relative,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS | ResolveFlags::NO_XDEV,
+        )
+        .map_err(io_error)?;
+        File::from(fd)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let file = File::open(_path).map_err(io_error)?;
+    if !file.metadata().map_err(io_error)?.is_file() {
+        return Err(invalid("entry must be a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    if bytes.len() > limit {
+        return Err(invalid(format!(
+            "{relative} exceeds the package size limit"
+        )));
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn decode_artifact(record: &PluginRecord) -> Result<Vec<u8>, PluginError> {
+    base64::engine::general_purpose::STANDARD
+        .decode(&record.source)
+        .map_err(io_error)
+}
+
+fn utf8(bytes: Vec<u8>) -> Result<String, PluginError> {
+    String::from_utf8(bytes).map_err(|_| invalid("expected UTF-8 text"))
+}
+
+fn invalid(msg: impl Into<String>) -> PluginError {
+    PluginError::Invalid(msg.into())
+}
+
+pub(crate) fn io_error(err: impl std::fmt::Display) -> PluginError {
+    PluginError::Io(err.to_string())
+}
+
+pub(crate) struct Scratch(pub PathBuf);
+
+impl Scratch {
+    pub(crate) fn new() -> Result<Self, PluginError> {
+        let root = crate::types::scratch_root();
+        fs::create_dir_all(&root).map_err(io_error)?;
+        let path = root.join(format!("plugin-{}", uuid::Uuid::new_v4()));
+        let mut dir = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dir.mode(0o700);
+        }
+        dir.create(&path).map_err(io_error)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}

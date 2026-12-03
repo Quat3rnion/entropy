@@ -1,0 +1,40 @@
+package entropy:plugin@1.0.0;
+
+/// Documents with a `-json` suffix use UTF-8 JSON.
+interface sdk {
+    record tool {
+        kind: string,
+        name: string,
+        description: string,
+        schema-json: string,
+        handler: u32,
+    }
+
+    record header {
+        name: string,
+        value: string,
+    }
+
+    record response {
+        status: u16,
+        body: string,
+    }
+
+    on: func(event: string, handler: u32) -> result<_, string>;
+    before: func(event: string, handler: u32) -> result<_, string>;
+    register: func(spec: tool) -> result<_, string>;
+    storage-get: func(key: string) -> result<option<string>, string>;
+    storage-set: func(key: string, value-json: string) -> result<_, string>;
+    storage-remove: func(key: string) -> result<_, string>;
+    http: func(url: string, headers: list<header>, timeout-seconds: u8) -> result<response, string>;
+    config: func() -> string;
+    meta: func() -> string;
+    grants: func() -> list<string>;
+    log: func(message: string) -> result<_, string>;
+}
+
+world plugin {
+    import sdk;
+    export setup: func() -> result<_, string>;
+    export handle: func(handler: u32, input-json: string) -> result<string, string>;
+}

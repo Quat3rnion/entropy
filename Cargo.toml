@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/harness", "crates/cli", "crates/server", "crates/client"]
+members = ["crates/harness", "crates/cli", "crates/server", "crates/client", "crates/plugin-sdk-rust"]
 
 [workspace.package]
 edition = "2021"
 license = "MIT"
-rust-version = "1.90"
+rust-version = "1.97"
 
 [workspace.dependencies]
 serde = { version = "1.0.229", features = ["derive"] }

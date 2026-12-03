@@ -23,7 +23,7 @@ pub(crate) fn parse_web_url(input: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-fn authority(url: &Url) -> String {
+pub(crate) fn authority(url: &Url) -> String {
     let port = url.port_or_known_default().expect("web URL port");
     match url.host().expect("web URL host") {
         Host::Domain(host) => format!("{}:{port}", host.trim_end_matches('.')),

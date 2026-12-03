@@ -1464,10 +1464,24 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "plugins"]) => match self.controller.plugins.list() {
+            ("GET", ["api", "plugins"]) => match self.controller.plugins.list_public() {
                 Ok(records) => ok(json!(records)),
                 Err(err) => bad(&err.to_string()),
             },
+            ("POST", ["api", "plugins", "install"]) => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match crate::plugin_package::install(
+                    &self.controller.plugins,
+                    payload["path"].as_str(),
+                    payload["git_url"].as_str(),
+                ) {
+                    Ok(record) => (201, record_json(record)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
             ("POST", ["api", "plugins"]) => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
@@ -1483,26 +1497,34 @@ impl Api {
                     payload["source"].as_str().unwrap_or(""),
                     &payload.get("config").cloned().unwrap_or(json!({})),
                 ) {
-                    Ok(record) => (201, serde_json::to_string(&record).unwrap_or_default()),
+                    Ok(record) => (201, record_json(record)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
             ("POST", ["api", "plugins", id, "enable"]) => {
-                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
                 let granted: Vec<String> =
-                    serde_json::from_value(payload["capabilities"].clone()).unwrap_or_default();
-                match self.controller.plugins.enable(
+                    match serde_json::from_value(payload["capabilities"].clone()) {
+                        Ok(granted) => granted,
+                        Err(_) => return bad("capabilities must be an array of grant names"),
+                    };
+                match self.controller.plugins.enable_reviewed(
                     id,
                     payload["trusted"].as_bool().unwrap_or(false),
                     &granted,
+                    payload["revision"].as_str(),
+                    payload["allow_process"].as_bool().unwrap_or(false),
                 ) {
-                    Ok(record) => ok(json!(record)),
+                    Ok(record) => (200, record_json(record)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
             ("POST", ["api", "plugins", id, "disable"]) => {
                 match self.controller.plugins.set_enabled(id, false) {
-                    Ok(record) => ok(json!(record)),
+                    Ok(record) => (200, record_json(record)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
@@ -1520,6 +1542,25 @@ impl Api {
                 Ok(()) => ok(json!({"id": id, "deleted": true})),
                 Err(err) => bad(&err.to_string()),
             },
+            ("POST", ["api", "plugins", id, "ui"]) => {
+                if body.len() > 128 * 1024 {
+                    return bad("panel request exceeds size limit");
+                }
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                match self.controller.plugins.panel_call(
+                    id,
+                    payload["revision"].as_str().unwrap_or_default(),
+                    payload["panel"].as_str().unwrap_or_default(),
+                    payload["method"].as_str().unwrap_or_default(),
+                    &payload["params"],
+                ) {
+                    Ok(result) => ok(json!({"result":result})),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
             ("GET", ["api", "plugins", id, "receipts"]) => {
                 let limit = query_param(path, "limit")
                     .and_then(|value| value.parse().ok())
@@ -1593,7 +1634,17 @@ impl Api {
                 if !crate::plugin_api::known_event(event) {
                     return bad(&format!("unknown plugin event '{event}'"));
                 }
-                let control = crate::plugin_api::CONTROL_EVENTS.contains(&event);
+                let control = payload["control"]
+                    .as_bool()
+                    .unwrap_or_else(|| crate::plugin_api::CONTROL_EVENTS.contains(&event));
+                let allowed = if control {
+                    crate::plugin_api::CONTROL_EVENTS
+                } else {
+                    crate::plugin_api::OBSERVER_EVENTS
+                };
+                if !allowed.contains(&event) {
+                    return bad("event is not available for this hook kind");
+                }
                 let envelope = crate::plugin_api::envelope(
                     event,
                     payload.get("data").cloned().unwrap_or(json!({})),
@@ -1853,7 +1904,23 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "tools"]) => ok(json!(crate::tools::schemas())),
+            ("GET", ["api", "tools"]) => {
+                let project = query_param(path, "project");
+                let mut tools = crate::tools::schemas();
+                match self
+                    .controller
+                    .plugins
+                    .tool_registrations(project.as_deref())
+                {
+                    Ok(registrations) => tools.extend(
+                        registrations
+                            .iter()
+                            .map(crate::plugin_api::PluginRegistration::tool_schema),
+                    ),
+                    Err(err) => return bad(&err.to_string()),
+                }
+                ok(json!(tools))
+            }
             ("PUT", ["api", "permissions", agent]) => {
                 let mut set: crate::tool_permissions::PermissionSet =
                     match serde_json::from_str(body) {
@@ -4641,6 +4708,9 @@ fn minimum_role(method: &str, route: &str) -> crate::auth::Role {
     if area == "checkpoints" {
         return Role::Operator;
     }
+    if area == "plugins" && segments.get(3) == Some(&"storage") {
+        return Role::Admin;
+    }
     if method == "GET"
         && area == "projects"
         && segments.get(3..5) == Some(&["recipes", "references"])
@@ -4672,6 +4742,10 @@ fn minimum_role(method: &str, route: &str) -> crate::auth::Role {
         | "maintenance" | "settings" | "sections" | "pricing" | "workstations" => Role::Admin,
         _ => Role::Operator,
     }
+}
+
+fn record_json(record: crate::plugin_api::PluginRecord) -> String {
+    serde_json::to_string(&record.public()).unwrap_or_default()
 }
 
 fn checkpoint_force(body: &str) -> Result<bool, String> {

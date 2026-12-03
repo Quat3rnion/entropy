@@ -15,7 +15,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+pub use crate::plugin_package::{PackageInfo, PanelKind, PluginPanel, PluginRuntime};
+use crate::plugin_runtime::{self, Invocation};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -118,6 +121,65 @@ pub struct PluginRecord {
     pub status: String,
     pub error: Option<String>,
     pub installed_at: DateTime<Utc>,
+    #[serde(flatten)]
+    pub package: Option<PackageInfo>,
+}
+
+impl PluginRecord {
+    pub(crate) fn public(mut self) -> Self {
+        if let Some(package) = self.package.as_mut() {
+            self.source.clear();
+            if !self.enabled
+                || !self.trusted
+                || !self.manifest.capabilities.iter().any(|c| c == "ui:panels")
+            {
+                for panel in &mut package.panels {
+                    panel.html.clear();
+                }
+            }
+        }
+        if let Some(config) = self.config.as_object_mut() {
+            for setting in &self.manifest.settings {
+                if setting.kind == "secret" && config.contains_key(&setting.key) {
+                    config.insert(setting.key.clone(), json!("[configured]"));
+                }
+            }
+        }
+        for setting in &mut self.manifest.settings {
+            if setting.kind == "secret" {
+                setting.default = Value::Null;
+            }
+        }
+        self
+    }
+
+    pub(crate) fn public_metadata(&self) -> Self {
+        Self {
+            manifest: self.manifest.clone(),
+            source: String::new(),
+            config: self.config.clone(),
+            enabled: self.enabled,
+            trusted: self.trusted,
+            status: self.status.clone(),
+            error: None,
+            installed_at: self.installed_at,
+            package: None,
+        }
+    }
+
+    pub(crate) fn scope(&self) -> String {
+        match &self.manifest.scope {
+            PluginScope::Global => "global".into(),
+            PluginScope::Project { id } => format!("project:{id}"),
+        }
+    }
+
+    pub(crate) fn applies_to(&self, project: Option<&str>) -> bool {
+        match &self.manifest.scope {
+            PluginScope::Global => true,
+            PluginScope::Project { id } => project == Some(id.as_str()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -127,6 +189,31 @@ pub struct PluginRegistration {
     pub name: String,
     pub description: String,
     pub schema: Value,
+}
+
+impl PluginRegistration {
+    pub(crate) fn dispatch_name(&self) -> String {
+        let candidate = format!(
+            "plugin_{}_{}_{}",
+            self.plugin_id.len(),
+            self.plugin_id,
+            self.name
+        );
+        if candidate.len() <= 64 {
+            candidate
+        } else {
+            let hash = crate::types::revision_of(candidate.as_bytes());
+            format!(
+                "plugin_{}_{}",
+                &self.plugin_id[..self.plugin_id.len().min(16)],
+                &hash[..32]
+            )
+        }
+    }
+
+    pub(crate) fn tool_schema(&self) -> Value {
+        json!({"name": self.dispatch_name(), "description": self.description, "input_schema": self.schema})
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -184,9 +271,10 @@ pub const OBSERVER_EVENTS: &[&str] = &[
 
 pub const CONTROL_EVENTS: &[&str] = &["tool_call", "model_request", "permission_evaluate"];
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PluginStore {
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
+    changes: Arc<Mutex<()>>,
 }
 
 impl PluginStore {
@@ -197,7 +285,8 @@ impl PluginStore {
              CREATE TABLE IF NOT EXISTS plugins (
                  id TEXT PRIMARY KEY, manifest TEXT NOT NULL, source TEXT NOT NULL,
                  config TEXT NOT NULL, enabled INTEGER NOT NULL, trusted INTEGER NOT NULL,
-                 status TEXT NOT NULL, error TEXT, installed_at TEXT NOT NULL
+                 status TEXT NOT NULL, error TEXT, installed_at TEXT NOT NULL,
+                 package TEXT NOT NULL DEFAULT 'null'
              );
              CREATE TABLE IF NOT EXISTS plugin_storage (
                  plugin_id TEXT NOT NULL, scope TEXT NOT NULL, key TEXT NOT NULL,
@@ -210,8 +299,16 @@ impl PluginStore {
              );",
         )
         .map_err(|e| PluginError::Io(e.to_string()))?;
+        if conn.prepare("SELECT package FROM plugins LIMIT 0").is_err() {
+            conn.execute(
+                "ALTER TABLE plugins ADD COLUMN package TEXT NOT NULL DEFAULT 'null'",
+                [],
+            )
+            .map_err(|e| PluginError::Io(e.to_string()))?;
+        }
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
+            changes: Arc::new(Mutex::new(())),
         })
     }
 
@@ -233,6 +330,17 @@ impl PluginStore {
         source: &str,
         config: &Value,
     ) -> Result<PluginRecord, PluginError> {
+        self.propose(manifest, source, config, None)
+    }
+
+    pub(crate) fn propose(
+        &self,
+        manifest: &PluginManifest,
+        source: &str,
+        config: &Value,
+        package: Option<PackageInfo>,
+    ) -> Result<PluginRecord, PluginError> {
+        let _change = self.change()?;
         if manifest.id.trim().is_empty() || manifest.name.trim().is_empty() {
             return Err(PluginError::Invalid(
                 "plugin id and name are required".to_string(),
@@ -243,29 +351,72 @@ impl PluginStore {
                 "plugin version is required".to_string(),
             ));
         }
-        let now = Utc::now();
+        let previous = self.get_with_source(&manifest.id, false)?;
+        if package.is_none() && previous.as_ref().is_some_and(|r| r.package.is_some()) {
+            return Err(PluginError::Invalid(
+                "replace packages using the install route".into(),
+            ));
+        }
+        let mut config = config.clone();
+        if package.is_some() {
+            let mut merged = serde_json::Map::new();
+            if let Some(old) = previous.filter(|old| old.manifest.scope == manifest.scope) {
+                for field in &manifest.settings {
+                    let was_secret = old
+                        .manifest
+                        .settings
+                        .iter()
+                        .any(|old| old.key == field.key && old.kind == "secret");
+                    if was_secret && field.kind != "secret" {
+                        continue;
+                    }
+                    if let Some(value) = old.config.get(&field.key) {
+                        merged.insert(field.key.clone(), value.clone());
+                    }
+                }
+            }
+            for (key, value) in config.as_object().into_iter().flatten() {
+                merged.insert(key.clone(), value.clone());
+            }
+            for setting in &manifest.settings {
+                if !setting.default.is_null() {
+                    merged
+                        .entry(&setting.key)
+                        .or_insert_with(|| setting.default.clone());
+                }
+            }
+            config = Value::Object(merged);
+        }
         let record = PluginRecord {
             manifest: manifest.clone(),
             source: source.to_string(),
-            config: config.clone(),
+            config,
             enabled: false,
             trusted: false,
             status: "proposed".to_string(),
             error: None,
-            installed_at: now,
+            installed_at: Utc::now(),
+            package,
         };
         self.save(&record)?;
         Ok(record)
     }
 
+    fn change(&self) -> Result<std::sync::MutexGuard<'_, ()>, PluginError> {
+        self.changes
+            .lock()
+            .map_err(|e| PluginError::Io(e.to_string()))
+    }
+
     fn save(&self, record: &PluginRecord) -> Result<(), PluginError> {
         let conn = self.lock()?;
         conn.execute(
-            "INSERT INTO plugins (id, manifest, source, config, enabled, trusted, status, error, installed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO plugins (id, manifest, source, config, enabled, trusted, status, error, installed_at, package)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET manifest=excluded.manifest, source=excluded.source,
-               config=excluded.config, enabled=excluded.enabled, trusted=excluded.trusted,
-               status=excluded.status, error=excluded.error",
+                config=excluded.config, enabled=excluded.enabled, trusted=excluded.trusted,
+                status=excluded.status, error=excluded.error, installed_at=excluded.installed_at,
+                package=excluded.package",
             params![
                 record.manifest.id,
                 serde_json::to_string(&record.manifest).map_err(|e| PluginError::Io(e.to_string()))?,
@@ -275,7 +426,8 @@ impl PluginStore {
                 record.trusted as i64,
                 record.status,
                 record.error,
-                record.installed_at.to_rfc3339()
+                record.installed_at.to_rfc3339(),
+                serde_json::to_string(&record.package).map_err(|e| PluginError::Io(e.to_string()))?,
             ],
         )
         .map_err(|e| PluginError::Io(e.to_string()))?;
@@ -283,9 +435,17 @@ impl PluginStore {
     }
 
     pub fn get(&self, id: &str) -> Result<Option<PluginRecord>, PluginError> {
+        self.get_with_source(id, true)
+    }
+
+    fn get_with_source(&self, id: &str, source: bool) -> Result<Option<PluginRecord>, PluginError> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT manifest, source, config, enabled, trusted, status, error, installed_at FROM plugins WHERE id = ?1",
+            if source {
+                "SELECT manifest, source, config, enabled, trusted, status, error, installed_at, package FROM plugins WHERE id = ?1"
+            } else {
+                "SELECT manifest, '', config, enabled, trusted, status, error, installed_at, package FROM plugins WHERE id = ?1"
+            },
             params![id],
             Self::parse,
         )
@@ -305,6 +465,8 @@ impl PluginStore {
             trusted: row.get::<_, i64>(4)? != 0,
             status: row.get(5)?,
             error: row.get(6)?,
+            package: serde_json::from_str(&row.get::<_, String>(8)?)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?,
             installed_at: installed
                 .parse()
                 .map_err(|_| rusqlite::Error::InvalidQuery)?,
@@ -312,12 +474,23 @@ impl PluginStore {
     }
 
     pub fn list(&self) -> Result<Vec<PluginRecord>, PluginError> {
+        self.list_with_source(true)
+    }
+
+    pub(crate) fn list_public(&self) -> Result<Vec<PluginRecord>, PluginError> {
+        // The inline Lua editor still displays legacy source.
+        self.list_rows("CASE WHEN package = 'null' THEN source ELSE '' END")
+            .map(|records| records.into_iter().map(PluginRecord::public).collect())
+    }
+
+    fn list_with_source(&self, source: bool) -> Result<Vec<PluginRecord>, PluginError> {
+        self.list_rows(if source { "source" } else { "''" })
+    }
+
+    fn list_rows(&self, source_column: &'static str) -> Result<Vec<PluginRecord>, PluginError> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare(
-                "SELECT manifest, source, config, enabled, trusted, status, error, installed_at
-                 FROM plugins ORDER BY manifest",
-            )
+            .prepare(&format!("SELECT manifest, {source_column}, config, enabled, trusted, status, error, installed_at, package FROM plugins ORDER BY manifest"))
             .map_err(|e| PluginError::Io(e.to_string()))?;
         let rows = stmt
             .query_map([], Self::parse)
@@ -334,25 +507,64 @@ impl PluginStore {
         trusted: bool,
         granted: &[String],
     ) -> Result<PluginRecord, PluginError> {
-        let known = [
-            "hooks:observe",
-            "hooks:control",
-            "storage",
-            "tools",
-            "commands",
-            "http:fetch",
-        ];
-        if granted
-            .iter()
-            .any(|capability| !known.contains(&capability.as_str()))
-        {
-            return Err(PluginError::Invalid("unknown capability".to_string()));
-        }
+        self.enable_reviewed(id, trusted, granted, None, false)
+    }
+
+    pub(crate) fn enable_reviewed(
+        &self,
+        id: &str,
+        trusted: bool,
+        granted: &[String],
+        revision: Option<&str>,
+        allow_process: bool,
+    ) -> Result<PluginRecord, PluginError> {
+        let _change = self.change()?;
+        crate::plugin_package::validate_capabilities(granted)?;
         let mut record = self
             .get(id)?
             .ok_or_else(|| PluginError::NotFound(id.to_string()))?;
-        if trusted && !granted.is_empty() {
+        if let Some(package) = &record.package {
+            if revision != Some(&package.revision) {
+                return Err(PluginError::Invalid(
+                    "review the current proposal revision".into(),
+                ));
+            }
+            if granted
+                .iter()
+                .any(|grant| !package.requested_capabilities.contains(grant))
+            {
+                return Err(PluginError::Invalid(
+                    "a grant was not requested by this revision".into(),
+                ));
+            }
+            if trusted && package.runtime.is_process() && !allow_process {
+                return Err(PluginError::Invalid(
+                    "separately approve the higher-trust process runtime".into(),
+                ));
+            }
+        } else if granted.iter().any(|grant| grant == "ui:panels") {
+            return Err(PluginError::Invalid(
+                "UI panels require a JS/TS package".into(),
+            ));
+        }
+        if trusted && (!granted.is_empty() || record.package.is_some()) {
             record.manifest.capabilities = granted.to_vec();
+            if let Some(package) = &record.package {
+                let registrations = if package.runtime == PluginRuntime::Lua {
+                    let caps: Vec<_> = granted
+                        .iter()
+                        .filter(|cap| cap.as_str() != "http:fetch")
+                        .cloned()
+                        .collect();
+                    self.invoke(&record, "", &json!({}), &caps, false)?
+                        .registrations
+                } else {
+                    plugin_runtime::run(self, &record, Invocation::Discover, None, false)?
+                        .outcome
+                        .registrations
+                };
+                record.package.as_mut().unwrap().registrations = registrations;
+            }
             record.trusted = true;
             record.enabled = true;
             record.status = "enabled".to_string();
@@ -373,6 +585,7 @@ impl PluginStore {
     }
 
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<PluginRecord, PluginError> {
+        let _change = self.change()?;
         let mut record = self
             .get(id)?
             .ok_or_else(|| PluginError::NotFound(id.to_string()))?;
@@ -391,12 +604,22 @@ impl PluginStore {
     /// schema. A `secret` field that the caller left null keeps its stored
     /// value, so a UI form never echoes a secret back.
     pub fn set_config(&self, id: &str, config: &Value) -> Result<PluginRecord, PluginError> {
+        let _change = self.change()?;
         let mut record = self
             .get(id)?
             .ok_or_else(|| PluginError::NotFound(id.to_string()))?;
         let mut merged = record.config.clone();
         if let (Some(map), Some(existing)) = (config.as_object(), merged.as_object_mut()) {
             for (key, value) in map {
+                if value == "[configured]"
+                    && record
+                        .manifest
+                        .settings
+                        .iter()
+                        .any(|field| field.key == *key && field.kind == "secret")
+                {
+                    continue;
+                }
                 match value {
                     Value::Null => {
                         existing.remove(key);
@@ -417,18 +640,7 @@ impl PluginStore {
         }
         record.config = merged;
         self.save(&record)?;
-        // Never echo a secret back to any API caller.
-        if let Some(map) = record.config.as_object_mut() {
-            for setting in &record.manifest.settings {
-                if setting.kind == "secret" {
-                    map.insert(
-                        setting.key.clone(),
-                        Value::String("[configured]".to_string()),
-                    );
-                }
-            }
-        }
-        Ok(record)
+        Ok(record.public())
     }
 
     /// The config a caller may see: secrets masked, real values for the rest.
@@ -451,6 +663,7 @@ impl PluginStore {
     }
 
     pub fn delete(&self, id: &str) -> Result<(), PluginError> {
+        let _change = self.change()?;
         let conn = self.lock()?;
         conn.execute(
             "DELETE FROM plugin_storage WHERE plugin_id = ?1",
@@ -632,6 +845,18 @@ impl PluginStore {
         arguments: &Value,
         cancellation: Option<&crate::subagents::Cancellation>,
     ) -> Result<Value, PluginError> {
+        self.call_with_http(plugin_id, function, arguments, cancellation, true, None)
+    }
+
+    pub(crate) fn call_with_http(
+        &self,
+        plugin_id: &str,
+        function: &str,
+        arguments: &Value,
+        cancellation: Option<&crate::subagents::Cancellation>,
+        http: bool,
+        dispatch_project: Option<Option<&str>>,
+    ) -> Result<Value, PluginError> {
         let record = self
             .get(plugin_id)?
             .ok_or_else(|| PluginError::NotFound(plugin_id.to_string()))?;
@@ -640,23 +865,73 @@ impl PluginStore {
                 "plugin {plugin_id} is not trusted and enabled"
             )));
         }
-        let lua = Lua::new();
+        if dispatch_project.is_some_and(|project| {
+            !record.applies_to(project)
+                || !record.package.as_ref().is_some_and(|p| {
+                    p.registrations
+                        .iter()
+                        .any(|r| r.kind == "tool" && r.name == function)
+                })
+        }) {
+            return Err(PluginError::Invalid(
+                "tool is not registered in this project".into(),
+            ));
+        }
+        if record
+            .package
+            .as_ref()
+            .is_some_and(|p| p.runtime != PluginRuntime::Lua)
+        {
+            let action = Invocation::Call {
+                name: function,
+                input: arguments,
+            };
+            return self
+                .invoke_package(&record, function, action, cancellation, http)
+                .map(|report| report.value);
+        }
+        if record.package.is_some()
+            && !record
+                .manifest
+                .capabilities
+                .iter()
+                .any(|cap| cap == "tools" || cap == "commands")
+        {
+            return Err(PluginError::Invalid(
+                "tools or commands capability is required".into(),
+            ));
+        }
+        if record
+            .package
+            .as_ref()
+            .is_some_and(|p| !p.registrations.iter().any(|r| r.name == function))
+        {
+            return Err(PluginError::Invalid(
+                "only a registered plugin function may be called".into(),
+            ));
+        }
+        let lua = limited_lua(cancellation)?;
         // Sandbox: strip host-facing globals exactly like emit().
         {
             let globals = lua.globals();
             for name in [
-                "io", "os", "package", "debug", "require", "dofile", "loadfile", "load",
+                "io", "os", "package", "debug", "require", "dofile", "loadfile", "load", "print",
+                "warn",
             ] {
                 globals
                     .set(name, LuaValue::Nil)
                     .map_err(|e| PluginError::Runtime(e.to_string()))?;
             }
         }
-        let capabilities = record.manifest.capabilities.clone();
+        let mut capabilities = record.manifest.capabilities.clone();
+        if !http {
+            capabilities.retain(|cap| cap != "http:fetch");
+        }
         let sdk = lua
             .create_table()
             .map_err(|e| PluginError::Runtime(e.to_string()))?;
-        self.build_sdk(&lua, &sdk, &record, &capabilities, arguments, cancellation)?;
+        let (_, _, logs, staged, id, scope) =
+            self.build_sdk(&lua, &sdk, &record, &capabilities, arguments, cancellation)?;
         lua.globals()
             .set("entropy", sdk)
             .map_err(|e| PluginError::Runtime(e.to_string()))?;
@@ -680,17 +955,213 @@ impl PluginStore {
         let args_value = lua
             .to_value(arguments)
             .map_err(|e| PluginError::Runtime(e.to_string()))?;
-        let returned: LuaValue = callback
-            .call(args_value)
-            .map_err(|e| PluginError::Runtime(e.to_string()))?;
+        let returned: LuaValue = callback.call(args_value).map_err(|e| {
+            let _ = self.receipt(&id, function, false, &e.to_string());
+            PluginError::Runtime(e.to_string())
+        })?;
+        let mut errors = Vec::new();
+        if record.package.is_some() {
+            let writes = staged.borrow().iter().cloned().collect();
+            self.finish_package(&record, &writes)?;
+        } else {
+            self.flush_storage(&staged, &id, &scope, &mut errors);
+        }
+        if let Some(err) = errors.first() {
+            return Err(PluginError::Io(err.clone()));
+        }
         let result = serde_json::to_value(returned).unwrap_or(Value::Null);
         let _ = self.receipt(
             plugin_id,
             function,
             true,
-            &format!("call {function} ok, {} bytes", result.to_string().len()),
+            &format!(
+                "call {function} ok, {} bytes {}",
+                result.to_string().len(),
+                logs.borrow().join("\n")
+            ),
         );
         Ok(result)
+    }
+
+    pub(crate) fn tool_registrations(
+        &self,
+        project: Option<&str>,
+    ) -> Result<Vec<PluginRegistration>, PluginError> {
+        Ok(self
+            .list_with_source(false)?
+            .into_iter()
+            .filter(|record| {
+                record.enabled
+                    && record.trusted
+                    && record.applies_to(project)
+                    && record
+                        .manifest
+                        .capabilities
+                        .iter()
+                        .any(|cap| cap == "tools")
+            })
+            .filter_map(|record| record.package)
+            .flat_map(|package| package.registrations)
+            .filter(|reg| reg.kind == "tool")
+            .collect())
+    }
+
+    pub(crate) fn has_control_hooks(&self) -> bool {
+        self.lock()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM plugins, json_each(manifest, '$.capabilities')
+                 WHERE enabled AND trusted AND json_each.value = 'hooks:control')",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(crate::plugin_package::io_error)
+            })
+            .unwrap_or(true)
+    }
+
+    fn invoke_package(
+        &self,
+        record: &PluginRecord,
+        name: &str,
+        action: Invocation<'_>,
+        cancellation: Option<&crate::subagents::Cancellation>,
+        http: bool,
+    ) -> Result<plugin_runtime::Report, PluginError> {
+        let id = &record.manifest.id;
+        let result =
+            plugin_runtime::run(self, record, action, cancellation, http).and_then(|report| {
+                self.finish_package(record, &report.writes)?;
+                Ok(report)
+            });
+        match &result {
+            Ok(report) => {
+                let detail = format!(
+                    "event {name}: handled {} {}",
+                    report.outcome.handled,
+                    report.outcome.logs.join("\n")
+                );
+                let _ = self.receipt(id, name, true, &detail);
+            }
+            Err(err) => {
+                let _ = self.receipt(id, name, false, &err.to_string());
+            }
+        }
+        result
+    }
+
+    fn finish_package(
+        &self,
+        record: &PluginRecord,
+        writes: &std::collections::BTreeMap<String, Option<Value>>,
+    ) -> Result<(), PluginError> {
+        let _change = self.change()?;
+        let id = &record.manifest.id;
+        if !self.get_with_source(id, false)?.is_some_and(|current| {
+            current.enabled
+                && current.trusted
+                && current.manifest.capabilities == record.manifest.capabilities
+                && current.package.as_ref().map(|p| &p.revision)
+                    == record.package.as_ref().map(|p| &p.revision)
+        }) {
+            return Err(PluginError::Invalid(
+                "plugin changed during invocation".into(),
+            ));
+        }
+        if writes.is_empty() {
+            return Ok(());
+        }
+        let scope = record.scope();
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction()
+            .map_err(crate::plugin_package::io_error)?;
+        for (key, value) in writes {
+            match value {
+                Some(value) => tx.execute(
+                    "INSERT INTO plugin_storage (plugin_id, scope, key, value, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(plugin_id, scope, key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    params![id, scope, key, value.to_string(), Utc::now().to_rfc3339()],
+                ),
+                None => tx.execute("DELETE FROM plugin_storage WHERE plugin_id=?1 AND scope=?2 AND key=?3", params![id, scope, key]),
+            }.map_err(crate::plugin_package::io_error)?;
+        }
+        tx.commit().map_err(crate::plugin_package::io_error)
+    }
+
+    pub(crate) fn panel_call(
+        &self,
+        id: &str,
+        revision: &str,
+        panel: &str,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, PluginError> {
+        let _change = self.change()?;
+        let refuse = || PluginError::Invalid("panel is not enabled and granted".into());
+        let record = self.get_with_source(id, false)?.ok_or_else(refuse)?;
+        let grants = &record.manifest.capabilities;
+        if !record.enabled
+            || !record.trusted
+            || !grants.iter().any(|cap| cap == "ui:panels")
+            || !record
+                .package
+                .as_ref()
+                .is_some_and(|p| revision == p.revision && p.panels.iter().any(|p| p.id == panel))
+        {
+            return Err(refuse());
+        }
+        let key = || {
+            let k = params["key"].as_str().unwrap_or_default();
+            plugin_runtime::check_key(k).map_err(PluginError::Invalid)?;
+            Ok(k)
+        };
+        let scope = record.scope();
+        match method {
+            "meta" => Ok(plugin_runtime::meta(&record)),
+            "config" => {
+                let mut values = serde_json::Map::new();
+                for field in &record.manifest.settings {
+                    if field.kind != "secret" {
+                        if let Some(value) = record.config.get(&field.key) {
+                            values.insert(field.key.clone(), value.clone());
+                        }
+                    }
+                }
+                Ok(Value::Object(values))
+            }
+            "log" => {
+                let message = params["message"]
+                    .as_str()
+                    .filter(|s| s.len() <= 500)
+                    .ok_or_else(|| PluginError::Invalid("invalid log message".into()))?;
+                self.receipt(id, "ui", true, message)?;
+                Ok(Value::Null)
+            }
+            "storage.get" | "storage.set" | "storage.remove"
+                if grants.iter().any(|cap| cap == "storage") =>
+            {
+                let key = key()?;
+                match method {
+                    "storage.get" => Ok(self.storage_get(id, &scope, key)?.unwrap_or(Value::Null)),
+                    "storage.set" if params["value"].to_string().len() <= 64 * 1024 => {
+                        self.storage_set(id, &scope, key, &params["value"])?;
+                        Ok(Value::Null)
+                    }
+                    "storage.remove" => {
+                        self.storage_remove(id, &scope, key)?;
+                        Ok(Value::Null)
+                    }
+                    _ => Err(PluginError::Invalid(
+                        "storage value exceeds size limit".into(),
+                    )),
+                }
+            }
+            _ => Err(PluginError::Invalid(
+                "panel SDK method is not granted".into(),
+            )),
+        }
     }
 
     /// Build the SDK table for a sandbox. Shared by emit() and call_function:
@@ -769,6 +1240,27 @@ impl PluginStore {
     /// state is per invocation, so no plugin keeps hidden in-memory state.
     #[allow(clippy::too_many_lines)]
     pub fn emit(&self, event: &str, payload: &Value, control: bool) -> HookOutcome {
+        self.emit_with_http(event, payload, control, true)
+    }
+
+    pub(crate) fn emit_with_http(
+        &self,
+        event: &str,
+        payload: &Value,
+        control: bool,
+        http: bool,
+    ) -> HookOutcome {
+        self.emit_in_context(event, payload, control, http, None)
+    }
+
+    pub(crate) fn emit_in_context(
+        &self,
+        event: &str,
+        payload: &Value,
+        control: bool,
+        http: bool,
+        cancellation: Option<&crate::subagents::Cancellation>,
+    ) -> HookOutcome {
         let mut outcome = HookOutcome::default();
         let records = match self.list() {
             Ok(records) => records,
@@ -778,17 +1270,43 @@ impl PluginStore {
             }
         };
         for record in records {
-            if !record.enabled || !record.trusted {
+            if !record.enabled
+                || !record.trusted
+                || !record.applies_to(payload["project_id"].as_str())
+            {
                 continue;
             }
-            let capabilities: Vec<String> = record.manifest.capabilities.clone();
+            let mut capabilities: Vec<String> = record.manifest.capabilities.clone();
+            if !http {
+                capabilities.retain(|cap| cap != "http:fetch");
+            }
             if control && !capabilities.iter().any(|cap| cap == "hooks:control") {
                 continue;
             }
             if !control && !capabilities.iter().any(|cap| cap == "hooks:observe") {
                 continue;
             }
-            match self.invoke(&record, event, payload, &capabilities, control) {
+            let package = record
+                .package
+                .as_ref()
+                .is_some_and(|p| p.runtime != PluginRuntime::Lua);
+            let result = if package {
+                self.invoke_package(
+                    &record,
+                    event,
+                    Invocation::Hook {
+                        event,
+                        control,
+                        input: payload,
+                    },
+                    cancellation,
+                    http,
+                )
+                .map(|r| r.outcome)
+            } else {
+                self.invoke(&record, event, payload, &capabilities, control)
+            };
+            match result {
                 Ok(mut result) => {
                     outcome.handled += result.handled;
                     outcome.blocked = outcome.blocked.or(result.blocked);
@@ -799,7 +1317,9 @@ impl PluginStore {
                 Err(err) => {
                     let detail = err.to_string();
                     outcome.errors.push(detail.clone());
-                    let _ = self.receipt(&record.manifest.id, event, false, &detail);
+                    if !package {
+                        let _ = self.receipt(&record.manifest.id, event, false, &detail);
+                    }
                 }
             }
         }
@@ -836,22 +1356,55 @@ impl PluginStore {
                 Ok(())
             })
         };
-        let on = make_registrar(false).map_err(|e| PluginError::Runtime(e.to_string()))?;
-        let before = make_registrar(true).map_err(|e| PluginError::Runtime(e.to_string()))?;
-        sdk.set("on", on)
-            .map_err(|e| PluginError::Runtime(e.to_string()))?;
-        sdk.set("before", before)
-            .map_err(|e| PluginError::Runtime(e.to_string()))?;
+        for (name, cap, control) in [
+            ("on", "hooks:observe", false),
+            ("before", "hooks:control", true),
+        ] {
+            if capabilities.iter().any(|grant| grant == cap) {
+                let callback =
+                    make_registrar(control).map_err(|e| PluginError::Runtime(e.to_string()))?;
+                sdk.set(name, callback)
+                    .map_err(|e| PluginError::Runtime(e.to_string()))?;
+            }
+        }
 
         let reg = registrations.clone();
+        let grants = capabilities.to_vec();
+        let is_package = record.package.is_some();
         let register = lua
             .create_function(move |_lua, args: LuaValue| {
                 if let LuaValue::Table(table) = args {
                     let kind: String = table.get("kind").unwrap_or_else(|_| "tool".to_string());
+                    let cap = if kind == "tool" {
+                        "tools"
+                    } else if kind == "command" {
+                        "commands"
+                    } else {
+                        return Ok(());
+                    };
+                    if !grants.iter().any(|grant| grant == cap) {
+                        return Ok(());
+                    }
                     let name: String = table.get("name").unwrap_or_default();
                     let description: String = table.get("description").unwrap_or_default();
                     let schema: LuaValue = table.get("input_schema").unwrap_or(LuaValue::Nil);
                     let schema = serde_json::to_value(schema).unwrap_or(Value::Null);
+                    if is_package
+                        && (name.is_empty()
+                            || name.len() > 48
+                            || !name
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                            || description.len() > 1024
+                            || schema["type"] != "object"
+                            || schema.to_string().len() > 8192
+                            || reg.borrow().len() >= 64
+                            || reg.borrow().iter().any(|item| item.name == name))
+                    {
+                        return Err(mlua::Error::runtime(
+                            "invalid or duplicate tool registration",
+                        ));
+                    }
                     reg.borrow_mut().push(PluginRegistration {
                         plugin_id: String::new(),
                         kind,
@@ -903,6 +1456,16 @@ impl PluginStore {
         // request. The response body is capped and returned as text.
         if capabilities.iter().any(|cap| cap == "http:fetch") {
             let cancel = cancellation.cloned();
+            // Only the exact controller-bundled Lua source may reach the
+            // operator-configured local SearXNG authority.
+            let searxng = (record.package.is_none()
+                && record.manifest.id == crate::web_search::bundled::ID
+                && record.source == crate::web_search::bundled::SOURCE
+                && record.config["provider"].as_str().unwrap_or("searxng") == "searxng")
+                .then(|| record.config["base_url"].as_str())
+                .flatten()
+                .and_then(|url| crate::browser_proxy::parse_web_url(url).ok())
+                .map(|url| crate::browser_proxy::authority(&url));
             let fetch = lua
                 .create_function(move |lua, args: LuaValue| {
                     let table: mlua::Table = match args {
@@ -934,28 +1497,14 @@ impl PluginStore {
                         .get::<Option<u64>>("timeout")?
                         .unwrap_or(15)
                         .clamp(1, 30);
-                    let (status, body) =
-                        crate::subagents::Cancellation::block_on(cancel.as_ref(), async {
-                            let client = reqwest::Client::builder()
-                                .timeout(std::time::Duration::from_secs(timeout_secs))
-                                .build()
-                                .map_err(|err| err.to_string())?;
-                            let mut request = client.get(&url);
-                            for (name, value) in &header_pairs {
-                                request = request.header(name.as_str(), value.as_str());
-                            }
-                            let response = request.send().await.map_err(|err| err.to_string())?;
-                            let status = response.status().as_u16();
-                            let body = response
-                                .text()
-                                .await
-                                .map_err(|err| err.to_string())?
-                                .chars()
-                                .take(256 * 1024)
-                                .collect::<String>();
-                            Ok((status, body))
-                        })
-                        .map_err(mlua::Error::external)?;
+                    let (status, body) = crate::web_fetch::plugin_get(
+                        &url,
+                        header_pairs,
+                        std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs),
+                        cancel.as_ref(),
+                        searxng.clone(),
+                    )
+                    .map_err(mlua::Error::external)?;
                     let result = lua.create_table()?;
                     result.set("status", status)?;
                     result.set("body", body)?;
@@ -1041,14 +1590,15 @@ impl PluginStore {
         capabilities: &[String],
         control: bool,
     ) -> Result<HookOutcome, PluginError> {
-        let lua = Lua::new();
+        let lua = limited_lua(None)?;
         // Lua 5.5 has no built-in sandbox helper. Remove every global that
         // could reach the host: filesystem, process, package loading and the
         // debug library. Rust-side `lua.load` still works through the registry.
         {
             let globals = lua.globals();
             for name in [
-                "io", "os", "package", "debug", "require", "dofile", "loadfile", "load",
+                "io", "os", "package", "debug", "require", "dofile", "loadfile", "load", "print",
+                "warn",
             ] {
                 globals
                     .set(name, LuaValue::Nil)
@@ -1114,7 +1664,14 @@ impl PluginStore {
             }
         }
         result.logs.extend(logs.borrow().iter().cloned());
-        self.flush_storage(&staged, &plugin_id, &scope, &mut result.errors);
+        if result.errors.is_empty() && !event.is_empty() {
+            if record.package.is_some() {
+                let writes = staged.borrow().iter().cloned().collect();
+                self.finish_package(record, &writes)?;
+            } else {
+                self.flush_storage(&staged, &plugin_id, &scope, &mut result.errors);
+            }
+        }
         result.registrations = registrations
             .borrow()
             .iter()
@@ -1125,16 +1682,19 @@ impl PluginStore {
             })
             .collect();
         let detail = format!(
-            "event {event}: handled {}, errors {}",
+            "event {event}: handled {}, errors {} {}",
             result.handled,
-            result.errors.len()
+            result.errors.len(),
+            result.logs.join("\n")
         );
-        let _ = self.receipt(
-            &record.manifest.id,
-            event,
-            result.errors.is_empty(),
-            &detail,
-        );
+        if !event.is_empty() {
+            let _ = self.receipt(
+                &record.manifest.id,
+                event,
+                result.errors.is_empty(),
+                &detail,
+            );
+        }
         // Lua 5.5 has no manual GC step here; dropping the registry values and
         // Lua state releases the plugin for this invocation.
         for (_, reference, _) in handlers.borrow_mut().drain(..) {
@@ -1142,6 +1702,34 @@ impl PluginStore {
         }
         Ok(result)
     }
+}
+
+fn limited_lua(cancellation: Option<&crate::subagents::Cancellation>) -> Result<Lua, PluginError> {
+    let lua = Lua::new();
+    lua.set_memory_limit(32 * 1024 * 1024)
+        .map_err(|e| PluginError::Runtime(e.to_string()))?;
+    let ticks = std::cell::Cell::new(0_u32);
+    let cancellation = cancellation.cloned();
+    lua.set_global_hook(
+        mlua::HookTriggers::new().every_nth_instruction(1000),
+        move |_, _| {
+            ticks.set(ticks.get() + 1);
+            if ticks.get() > 10_000 {
+                return Err(mlua::Error::runtime(
+                    "plugin exceeded Lua instruction limit",
+                ));
+            }
+            if let Some(reason) = cancellation
+                .as_ref()
+                .and_then(crate::subagents::Cancellation::reason)
+            {
+                return Err(mlua::Error::runtime(reason));
+            }
+            Ok(mlua::VmState::Continue)
+        },
+    )
+    .map_err(|e| PluginError::Runtime(e.to_string()))?;
+    Ok(lua)
 }
 
 fn storage_function(

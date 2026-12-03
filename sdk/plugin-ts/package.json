@@ -1,0 +1,13 @@
+{
+  "name": "@entropy/plugin-sdk",
+  "version": "1.0.0",
+  "type": "module",
+  "exports": {
+    "./wasm": "./wasm.ts",
+    "./process": "./process.ts",
+    "./panel": "./panel.ts"
+  },
+  "devDependencies": {
+    "@bytecodealliance/jco": "1.43.0"
+  }
+}
