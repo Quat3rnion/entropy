@@ -10,17 +10,21 @@
   import ProviderSignIn from './ProviderSignIn.svelte';
   import ProviderConcurrency from './ProviderConcurrency.svelte';
   import QueuedWork from './QueuedWork.svelte';
+  import ProviderPicker from './ProviderPicker.svelte';
+  import {rank} from '../lib/auth.js';
   import {hasCapabilities, discoveredModels, markersLost, markedKeys, capabilityPayload} from '../lib/capabilities.js';
   import {ui, submit, need} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
   const adminNeed = $derived(need('POST', '/providers'));
+  // Sign-in needs the operator role (the controller's rule for /providers/oauth); a key or a custom endpoint needs admin.
+  const signNeed = $derived(need('POST', '/providers/oauth/start') || (rank(ui.auth?.principal?.role) < rank('operator') ? 'operator' : ''));
   import {api, post, put, del, enc} from '../lib/api.js';
   import {redactText, shortId} from '../lib/format.js';
   import {presetProtocol, protocolLabel, protocolOf, PROTOCOLS} from '../lib/routing.js';
-  import {envNameProblem, credentialPathProblem, endpointProblem, keyProblem, providerPayload, keepAuth, authRef, authInfo, testOutcome, modelList, presetOptions, presetDefaults, presetFlow, presetIsOAuth, plainError} from '../lib/management.js';
+  import {envNameProblem, credentialPathProblem, endpointProblem, keyProblem, providerPayload, keepAuth, authRef, authInfo, testOutcome, modelList, presetDefaults, presetFlow, presetIsOAuth, plainError} from '../lib/management.js';
 
   let list = $state(null), err = $state(''), auth = $state({}), tests = $state({}), refreshes = $state({}), manualModel = $state(false), editing = $state(''), shown = $state(false);
-  let presets = $state(null), presetErr = $state(''), presetId = $state('');
+  let presets = $state(null), presetErr = $state(''), presetId = $state(''), picking = $state(false), signOpen = $state(false), signer = $state(), addBtn = $state();
   const blank = () => ({name: '', kind: 'hosted', protocol: 'openai', model: '', endpoint: '', auth: 'inline', apiKey: '', envVar: '', filePath: ''});
   let f = $state(blank());
   const uid = Math.random().toString(36).slice(2, 7);
@@ -39,12 +43,31 @@
     capsLoading = true;
     try { caps = await api('/concurrency'); capsErr = ''; } catch (e) { capsErr = e.message; } finally { capsLoading = false; }
   }
-  async function loadPresets() {
-    if (presets || presetErr) return;
+  async function loadPresets(again = false) {
+    if (!again && (presets || presetErr)) return;
+    presetErr = ''; presets = null;
     try { presets = await api('/providers/presets'); } catch (e) { presetErr = e.message; }
   }
   onMount(() => { load(); loadCaps(); });
-  $effect(() => { if (shown) loadPresets(); });
+  $effect(() => { if (shown || picking) loadPresets(); });
+  // Add provider: the picker first, then the setup that the chosen entry needs. Only one setup panel is open at a time.
+  function openPicker() { if (picking) { closePicker(); return; } reset(); signOpen = false; picking = true; }
+  function closePicker() { picking = false; addBtn?.focus(); }
+  function pickEntry(e) {
+    picking = false;
+    if (e === 'custom') { reset(); signOpen = false; shown = true; scrollTo('pv-form'); return; }
+    if (e.setup === 'signin') { reset(); signer?.begin(e.id); return; }
+    signOpen = false; editing = ''; f = blank(); shown = true; choose(e.id); scrollTo('pv-form');
+  }
+  const scrollTo = id => setTimeout(() => { const el = document.getElementById(id); el?.scrollIntoView({block: 'nearest'}); el?.querySelector('input, button')?.focus(); }, 0);
+  const signing_ = p => ['oauth', 'antigravity'].includes(p.auth?.type);
+  const signOut = p => submit(async () => {
+    const outcome = await api(`/providers/${enc(p.id)}/oauth`, {method: 'DELETE', timeout: 30000});
+    await load();
+    return outcome.vendor_revocation === 'revoked' ? `Signed out of ${p.name}. The vendor revoked the credential.`
+      : outcome.vendor_revocation === 'failed' ? `Signed out of ${p.name} here. The vendor could not revoke the credential. Revoke it in your vendor account.`
+      : `Signed out of ${p.name} here. Revoke access in your vendor account if necessary.`;
+  }, m => m, p.name);
 
   const current = $derived((list ?? []).find(p => p.id === editing));
   const preset = $derived((presets ?? []).find(p => p.id === presetId));
@@ -64,13 +87,13 @@
     const d = presetDefaults(p, f); f.name = d.name; f.kind = d.kind; f.endpoint = d.endpoint; f.auth = d.auth; f.protocol = presetProtocol(p);
   }
   function useKey(p) {
-    editing = ''; shown = true; presetId = p.id;
+    signOpen = false; editing = ''; shown = true; presetId = p.id;
     f = {...blank(), name: p.name, endpoint: p.id === 'google_vertex' ? 'https://aiplatform.googleapis.com' : p.base_url,
       protocol: presetProtocol(p)};
     setTimeout(() => document.getElementById('pv-form')?.scrollIntoView(), 0);
   }
   function edit(p) {
-    editing = p.id; shown = true; presetId = '';
+    picking = false; signOpen = false; editing = p.id; shown = true; presetId = '';
     manualModel = false;
     f = {name: p.name, kind: p.kind, protocol: protocolOf(p), model: p.model, endpoint: p.endpoint ?? '', auth: ['inline', 'antigravity', 'oauth'].includes(p.auth?.type) ? 'keep' : p.auth?.type ?? 'none', apiKey: '', envVar: p.auth?.var ?? '', filePath: p.auth?.path ?? ''};
   }
@@ -122,12 +145,12 @@
   <section class="panel" aria-labelledby="pv-h">
     <header><h2 id="pv-h">Providers {#if list}<span class="count">{list.length}</span>{/if}</h2>
       <div class="cluster"><button class="btn small" onclick={load}>Refresh</button>
-        <button class="btn small primary" disabled={!!adminNeed} aria-expanded={shown} aria-controls="pv-form" onclick={() => { if (shown && !editing) reset(); else { editing = ''; f = blank(); presetId = ''; shown = true; } }}>{shown && !editing ? 'Close form' : 'Add provider'}</button><RoleNeed need={adminNeed} what="Add provider" /></div></header>
+        <button bind:this={addBtn} class="btn small primary" disabled={!!adminNeed && !!signNeed} aria-expanded={picking} aria-controls="pv-add" onclick={openPicker} data-add-provider>Add provider</button>{#if adminNeed && signNeed}<RoleNeed need={adminNeed} what="Add provider" />{/if}</div></header>
     <div class="body">
       {#if err && missing}<div class="note warn" role="status" data-providers-absent><p>This controller cannot manage providers. Update the controller to add and test providers here.</p><ErrorDetails detail={plainError(err).detail} /></div>
       {:else if err}{@const pe = plainError(err)}<div class="note bad" role="alert" data-providers-error><p>Could not read the providers. {pe.text}</p><div class="cluster"><button type="button" class="btn small" onclick={load}>Retry</button><ErrorDetails detail={pe.detail} /></div></div>
       {:else if !list}<p class="hint">Loading providers...</p>
-      {:else if !list.length}<div class="empty left"><h3>No providers</h3><p>Add one to record which model endpoint the controller may use and how it authenticates.</p></div>
+      {:else if !list.length}<div class="empty left" data-providers-empty><h3>No providers yet</h3><p>Press Add provider to sign in to a provider or to store an API key. Agents and chat use the providers listed here.</p></div>
       {:else}
         <ul class="plain stack tight" aria-label="Providers">
           {#each list as p (p.id)}
@@ -137,7 +160,7 @@
                 <span class="badges">
                   <span class="badge plain">{p.kind}</span>
                   <span class="badge" data-tone={p.enabled ? 'ok' : 'warn'}><span class="shape" aria-hidden="true"></span>{p.enabled ? 'enabled' : 'disabled'}</span>
-                  <span class="badge" data-tone={info?.tone ?? 'unknown'} data-auth><span class="shape" aria-hidden="true"></span>{a?.loading ? 'checking credential' : a?.error ? 'credential state unavailable' : (info?.label ?? 'not checked')}</span>
+                  <span class="badge" data-tone={info?.tone ?? 'unknown'} data-auth><span class="shape" aria-hidden="true"></span>{a?.loading ? 'checking credential' : a?.error ? 'credential state unavailable' : signing_(p) && a?.status?.status === 'present' ? 'signed in' : (info?.label ?? 'not checked')}</span>
                 </span></div>
               <dl class="kv small-kv">
                 <dt>Model</dt><dd><code>{p.model}</code></dd>
@@ -153,6 +176,8 @@
                 <button class="btn small" disabled={ui.busy} onclick={() => toggle(p)} aria-label="{p.enabled ? 'Disable' : 'Enable'} provider {p.name}">{p.enabled ? 'Disable' : 'Enable'}</button>
                 <button class="btn small" disabled={t?.loading} onclick={() => test(p)} aria-label="Test provider {p.name}" title="Sends a real authenticated request to the endpoint">{t?.loading ? 'Testing...' : 'Test'}</button>
                 <button class="btn small" disabled={refreshes[p.id]?.loading} onclick={() => refreshModels(p)} aria-label="Refresh the models of {p.name}" title="Asks the endpoint which models it offers">{refreshes[p.id]?.loading ? 'Refreshing...' : 'Refresh models'}</button>
+                {#if signing_(p)}<button class="btn small" disabled={ui.busy || !!signNeed} onclick={() => { picking = false; shown = false; signer?.again(p); }} aria-label="Sign in to {p.name} again">Sign in again</button>
+                  {#if a?.status?.status !== 'signed_out'}<ConfirmButton small label="Sign out" confirmLabel="Confirm sign out" disabled={ui.busy || !!signNeed} onconfirm={() => signOut(p)} />{/if}{/if}
                 <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(p)} />
               </div>
               {#if t?.error}{@const pe = plainError(t.error)}<div class="note bad" role="alert" data-test-failed><p>Test failed. {pe.text}</p><ErrorDetails detail={pe.detail} /></div>
@@ -180,18 +205,17 @@
     </div>
   </section>
 
-  <QueuedWork providers={list} />
+  {#if picking}<ProviderPicker {presets} error={presetErr} keyNeed={adminNeed} {signNeed} onpick={pickEntry} onclose={closePicker} onretry={() => loadPresets(true)} />{/if}
 
-  <ProviderSignIn providers={list} {auth} onChanged={load} onKey={adminNeed ? undefined : useKey} />
+  <ProviderSignIn bind:this={signer} bind:open={signOpen} onChanged={load} onKey={adminNeed ? undefined : useKey} />
 
   {#if shown}
     <section class="panel" id="pv-form" aria-labelledby="pf-h">
-      <header><h2 id="pf-h">{editing ? `Edit provider ${current?.name ?? ''}` : 'Add provider'}</h2></header>
+      <header><h2 id="pf-h">{editing ? `Edit provider ${current?.name ?? ''}` : preset ? `Add ${preset.name}` : 'Add a custom endpoint'}</h2></header>
       <form class="body form narrow" autocomplete="off" onsubmit={e => { e.preventDefault(); if (!invalid) save(); }}>
         {#if !editing}
-          <Combo label="Start from a preset (optional)" bind:value={presetId} options={presetOptions(presets)} clearable loading={presets === null && !presetErr} error={presetErr}
-            empty="The controller lists no presets." placeholder="Search presets by name, protocol or URL" onchange={choose}
-            hint="A preset only fills in this form. Nothing is saved and no endpoint is contacted." />
+          <div class="between"><p class="hint">{preset ? 'The preset filled in this form. Nothing is saved until you press Create provider.' : 'Enter the address and the credential of any compatible endpoint.'}</p>
+            <button type="button" class="btn small" onclick={() => { shown = false; picking = true; }} data-change-preset>Choose another provider</button></div>
           {#if preset}
             <dl class="kv small-kv" data-preset={preset.id}>
               <dt>Protocol</dt><dd><code>{preset.kind}</code> <span class="faint">The provider is saved with protocol <b data-preset-protocol>{presetProtocol(preset)}</b> ({protocolLabel(presetProtocol(preset))}).</span></dd>
@@ -199,7 +223,9 @@
               <dt>Sign-in</dt><dd>{presetFlow(preset.auth)}</dd>
               <dt>Catalog status</dt><dd><span class="badge" data-tone={preset.verified ? 'ok' : 'warn'}><span class="shape" aria-hidden="true"></span>{preset.verified ? 'verified' : 'unverified'}</span> <span class="faint">Status from the catalog, not a live check.</span></dd>
             </dl>
-            {#if presetIsOAuth(preset.auth)}<p class="note warn" role="status">To connect this preset with OAuth, use <a href="#provider-sign-in">Provider sign-in</a>. Use this form only if the provider also accepts an API key or a credential reference.</p>{/if}
+            {#if presetIsOAuth(preset.auth) && preset.sign_in}<div class="note warn" role="status"><p>This provider normally connects with a sign-in. Use this form only if it also accepts an API key or a credential reference.</p>
+              <button type="button" class="btn small" disabled={!!signNeed} onclick={() => { const id = preset.id; reset(); signer?.begin(id); }}>Sign in instead</button></div>
+            {:else if presetIsOAuth(preset.auth)}<p class="note warn" role="status">This controller cannot run the sign-in for this provider. Use an API key or a credential reference if the provider has one.</p>{/if}
             {#if preset.base_url.includes('<')}<p class="hint">The base URL has a placeholder in angle brackets. Replace it with your own value.</p>{/if}
           {/if}
         {/if}
@@ -256,5 +282,7 @@
       </form>
     </section>
   {/if}
+
+  <QueuedWork providers={list} />
 
 </div>

@@ -98,3 +98,18 @@ test('plainError: an API error becomes a plain sentence; the path and the HTTP s
   assert.deepEqual(plainError(new TypeError('Failed to fetch')), {text: 'Failed to fetch', detail: '', status: 0});
   assert.deepEqual(plainError(''), {text: '', detail: '', status: 0});
 });
+
+test('presetEntry: sign-in method, official and unofficial badges, and what choosing it opens (M7.40)', async () => {
+  const {presetEntry, filterPresets} = await import('../src/lib/management.js');
+  const key = presetEntry({id: 'openai', name: 'OpenAI', kind: 'openai', base_url: 'https://api.openai.com', auth: {api_key: {header: 'bearer'}}, verified: true});
+  assert.deepEqual([key.method, key.setup, key.badges.map(b => b.text)], ['API key', 'key', ['official']]);
+  const claude = presetEntry({id: 'claude', name: 'Claude subscription', kind: 'anthropic', auth: {oauth_pkce: {}}, sign_in: {unofficial: true}, verified: true});
+  assert.deepEqual([claude.method, claude.setup, claude.badges.map(b => b.text)], ['Sign in', 'signin', ['unofficial']]);
+  const old = presetEntry({id: 'codex', name: 'Codex', kind: 'openai', auth: {oauth_device: {}}, verified: false});
+  assert.deepEqual([old.setup, old.badges.map(b => b.text)], ['oauth', ['no sign-in here', 'unverified']], 'an OAuth preset without sign_in is not called official');
+  const local = presetEntry({id: 'local', name: 'Local server', kind: 'openai', auth: 'local', verified: true});
+  assert.deepEqual([local.method, local.badges], ['Local server', []]);
+  const list = [{id: 'azure', name: 'Azure OpenAI', kind: 'openai', base_url: '', auth: {api_key: {header: 'api-key'}}}, {id: 'openai', name: 'OpenAI', kind: 'openai', base_url: '', auth: {api_key: {header: 'bearer'}}}, {name: 'no id'}];
+  assert.deepEqual(filterPresets(list, 'open').map(e => e.id), ['openai', 'azure'], 'names that start with the text first');
+  assert.deepEqual(filterPresets(list, '').map(e => e.id), ['azure', 'openai']); assert.deepEqual(filterPresets(null, 'x'), []);
+});

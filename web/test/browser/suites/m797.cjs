@@ -1,5 +1,6 @@
 const {suite, assert} = require('../lib.cjs');
 const {json} = require('./_shared.cjs');
+const H = require('./orchestrator.cjs').helpers;
 
 const PRESETS = [
   {id: 'hugging_face', name: 'Hugging Face', kind: 'openai', base_url: 'https://router.huggingface.co/v1', auth: {oauth_device: {}}, sign_in: {registered_app: true}},
@@ -55,20 +56,12 @@ async function mount(t, role = 'admin') {
   return {calls, panel: t.page.locator('#provider-sign-in')};
 }
 
-async function pick(t, panel, name) {
-  const input = panel.getByRole('combobox', {name: 'Sign-in preset'});
-  await input.scrollIntoViewIfNeeded();
-  await input.click();
-  await input.fill(name);
-  await t.page.getByRole('option', {name: new RegExp(name)}).waitFor({timeout: 5000});
-  await input.press('Enter');
-}
-
 module.exports = suite('m797', [
   {name: 'm797 registered app, API-key fallback, device code, link and local QR', viewports: VIEWS, fn: async t => {
     const {panel, calls} = await mount(t);
-    await panel.getByRole('button', {name: 'Add a sign-in'}).click();
-    await pick(t, panel, 'Hugging Face');
+    // M7.40: Add provider opens the catalog picker; a sign-in preset opens this panel with the preset chosen.
+    await H.addProvider(t, 'hugging_face');
+    await t.page.waitForFunction(() => document.querySelector('#provider-sign-in [role=combobox]')?.value === 'Hugging Face', null, {timeout: 5000});
     await panel.getByText('Register an OAuth app first.').waitFor();
     assert(await panel.getByRole('button', {name: 'Start sign-in', exact: true}).isDisabled());
     assert(await panel.getByRole('button', {name: 'Use API key instead'}).isEnabled());
@@ -89,8 +82,10 @@ module.exports = suite('m797', [
   }},
   {name: 'm797 expired sign-in, PKCE paste, and local sign-out', viewports: VIEWS, fn: async t => {
     const {panel, calls} = await mount(t, 'operator');
-    await panel.getByText('Sign-in expired', {exact: true}).waitFor();
-    await panel.getByRole('button', {name: 'Sign in again', exact: true}).click();
+    // M7.40: the sign-in state and Sign in again / Sign out are on the provider card.
+    const card = t.page.locator('[data-provider="prv-router"]');
+    await card.locator('[data-auth]', {hasText: 'sign-in expired'}).waitFor();
+    await card.getByRole('button', {name: 'Sign in to Existing OpenRouter again'}).click();
     await panel.getByRole('button', {name: 'Start sign-in again'}).click();
     const link = panel.getByRole('link', {name: 'Open provider sign-in'});
     await link.waitFor();
@@ -102,14 +97,15 @@ module.exports = suite('m797', [
     await panel.getByText('Provider connected.').waitFor();
     assert.deepEqual(calls[1], ['paste', {redirect}]);
     assert(!await panel.getByText('one-use', {exact: false}).count());
-    await panel.getByRole('button', {name: 'Sign out', exact: true}).click();
-    await panel.getByRole('button', {name: 'Confirm sign out'}).click();
-    await panel.getByText('Signed out', {exact: true}).waitFor();
+    await card.locator('[data-auth]', {hasText: 'signed in'}).waitFor();
+    await card.getByRole('button', {name: 'Sign out', exact: true}).click();
+    await card.getByRole('button', {name: 'Confirm sign out'}).click();
+    await card.locator('[data-auth]', {hasText: 'signed out'}).waitFor();
+    assert.equal(await card.getByRole('button', {name: 'Sign out', exact: true}).count(), 0);
   }},
   {name: 'm797 Claude is off until the operator confirms the warning', viewports: VIEWS, fn: async t => {
     const {panel, calls} = await mount(t, 'operator');
-    await panel.getByRole('button', {name: 'Add a sign-in'}).click();
-    await pick(t, panel, 'Claude subscription');
+    await H.addProvider(t, 'claude');
     await panel.getByLabel('Model', {exact: true}).fill('mock-model');
     assert(await panel.getByRole('button', {name: 'Start sign-in', exact: true}).isDisabled());
     assert.match(await panel.getByRole('link', {name: "Read Anthropic's terms"}).getAttribute('href'), /legal-and-compliance/);

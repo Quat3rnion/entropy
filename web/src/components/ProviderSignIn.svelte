@@ -8,8 +8,10 @@
   import {presetFlow, presetOptions, plainError} from '../lib/management.js';
   import ErrorDetails from './ErrorDetails.svelte';
 
-  let {providers = [], auth = {}, onChanged, onKey} = $props();
-  let open = $state(false), presets = $state(null), settings = $state(null);
+  // M7.40: the Providers page opens this panel from Add provider (begin) or from a provider card (again). Signed-in providers and
+  // their Sign out action are on the provider cards.
+  let {open = $bindable(false), onChanged, onKey} = $props();
+  let presets = $state(null), settings = $state(null);
   let error = $state(''), notice = $state(''), busy = $state(false);
   let choice = $state(''), name = $state(''), model = $state(''), resource = $state(''), project = $state('');
   let client = $state(''), secret = $state(''), tenant = $state(''), callback = $state('');
@@ -20,7 +22,6 @@
   const denied = $derived(!!need('POST', `${route}/start`) || rank(ui.auth?.principal?.role) < rank('operator'));
   const needsApp = $derived(preset?.sign_in?.registered_app && !settings?.apps?.[choice]);
   const claudeOff = $derived(choice === 'claude' && !settings?.allow_claude);
-  const signedIn = $derived((providers ?? []).filter(p => ['oauth', 'antigravity'].includes(p.auth?.type)));
   const qr = $derived.by(() => {
     if (!safeLink(attempt?.verification_url)) return '';
     try {
@@ -113,45 +114,30 @@
     await put(`${route}/settings/claude`, {enabled});
     await load(); await onChanged?.();
   });
-  async function signInAgain(p) {
+  const show = () => setTimeout(() => document.getElementById('provider-sign-in')?.scrollIntoView({block: 'nearest'}), 0);
+  export async function begin(id) {
+    open = true;
+    if (!presets) await load();
+    choose(id); show();
+  }
+  export async function again(p) {
     const id = p.auth?.preset ?? 'gemini-cli';
     open = true;
     if (!presets) await load();
-    choose(id); retry = p; name = p.name; model = p.model;
-    document.getElementById('provider-sign-in')?.scrollIntoView();
+    choose(id); retry = p; name = p.name; model = p.model; show();
   }
-  const signOut = p => act(async () => {
-    const outcome = await api(`/providers/${enc(p.id)}/oauth`, {method: 'DELETE', timeout: 30000});
-    notice = outcome.vendor_revocation === 'revoked' ? 'Signed out. The vendor revoked the credential.'
-      : outcome.vendor_revocation === 'failed' ? 'Signed out here. The vendor could not revoke the credential. Revoke it in your vendor account.'
-      : 'Signed out here. Revoke access in your vendor account if necessary.';
-    await onChanged?.();
-  });
   async function copy(text, what) {
     try { await navigator.clipboard.writeText(text); notice = `Copied: ${what}.`; }
     catch { notice = `Could not copy the ${what}. Copy it from this panel.`; }
   }
 </script>
 
+{#if open}
 <section class="panel" id="provider-sign-in" aria-labelledby="provider-sign-in-title">
-  <header><h2 id="provider-sign-in-title">Provider sign-in</h2>
-    <button class="btn small" aria-expanded={open} aria-controls="provider-oauth-form" onclick={() => (open = !open)}>{open ? 'Close sign-in form' : 'Add a sign-in'}</button>
+  <header><h2 id="provider-sign-in-title">{retry ? `Sign in to ${retry.name} again` : preset ? `Sign in to ${preset.name}` : 'Provider sign-in'}</h2>
+    <button type="button" class="btn small ghost" onclick={() => { open = false; attempt = null; retry = null; }}>Close</button>
   </header>
   <div class="body stack">
-    {#if signedIn.length}
-      <ul class="plain stack tight" aria-label="Connected provider sign-ins">
-        {#each signedIn as p (p.id)}
-          {@const state = auth[p.id]?.status?.status}
-          <li class="item-card cluster">
-            <b>{p.name}</b>
-            {#if state === 'sign_in_expired'}<span class="badge" data-tone="warn">Sign-in expired</span>
-            {:else if state === 'signed_out'}<span class="badge plain">Signed out</span>{/if}
-            <button class="btn small" disabled={busy || denied} onclick={() => signInAgain(p)}>Sign in again</button>
-            {#if state !== 'signed_out'}<ConfirmButton small label="Sign out" confirmLabel="Confirm sign out" disabled={busy || denied} onconfirm={() => signOut(p)} />{/if}
-          </li>
-        {/each}
-      </ul>
-    {/if}
     {#if denied}<p class="hint">Sign in to Entropy as an operator to manage provider sign-in. If panel sign-in is off, turn it on in Control Center, Access.</p>{/if}
     {#if error}{@const pe = plainError(error)}<div class="note bad" role="alert"><p>{pe.text}</p><div class="cluster">{#if !presets}<button class="btn small" onclick={load}>Retry</button>{/if}<ErrorDetails detail={pe.detail} /></div></div>{/if}
     {#if notice}<p class="note" role="status">{notice}</p>{/if}
@@ -238,6 +224,7 @@
     {/if}
   </div>
 </section>
+{/if}
 
 <style>
   .qr { width: min(100%, 160px); height: auto; image-rendering: pixelated; }

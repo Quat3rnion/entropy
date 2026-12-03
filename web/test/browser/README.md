@@ -296,3 +296,4 @@ server and MCP tool name fields, the probe, a missing (404) and a failed tool li
 that are not listed, Backspace, the exact saved list), the profile tool rule rows with the JSON switch, and the Providers page: no
 HTTP status, API path or cipher name in visible text, the warnings kept, and the detail in Details disclosures. `M740_BEFORE=1
 GREP='m740 providers: visible'` saves only the full-page Providers screenshot (used for the before image).
+The `m740 providers layout` test covers the restructured page: configured providers only, the Add provider picker (badges, search, keyboard, Escape), and the setup each entry opens. Other suites open the form with `H.addProvider(t, presetId | 'custom')` from `suites/orchestrator.cjs`.

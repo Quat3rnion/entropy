@@ -184,3 +184,29 @@ export function plainError(error) {
   const text = m[2].trim();
   return {text, detail: `${m[1]} answered HTTP ${m[3]}`, status: Number(m[3])};
 }
+
+// ---- Add provider picker (M7.40) ----
+// One catalog entry as the picker shows it: how it connects and which badges it gets. `setup` says what choosing it opens:
+//   signin  the controller can run this OAuth sign-in (the preset has `sign_in`)
+//   oauth   an OAuth preset that this controller cannot sign in to: only a key or a credential reference is possible
+//   key     the provider form with the preset filled in (API key, service account or local server)
+// Official means the vendor's own API key or sign-in. A sign-in that borrows a vendor CLI client is unofficial. The catalog's
+// own `verified` flag is a separate badge, shown only when it is false.
+export function presetEntry(p) {
+  const oauth = presetIsOAuth(p?.auth), signIn = oauth && !!p?.sign_in, local = p?.auth === 'local';
+  const method = local ? 'Local server' : p?.auth === 'service_account' ? 'Service account' : p?.auth?.api_key ? 'API key' : signIn ? 'Sign in' : oauth ? 'OAuth sign-in' : 'Unknown';
+  const badges = [];
+  if (signIn && p.sign_in.unofficial) badges.push({text: 'unofficial', tone: 'warn'});
+  else if (!local && method !== 'Unknown' && (!oauth || signIn)) badges.push({text: 'official', tone: 'ok'});
+  if (oauth && !signIn) badges.push({text: 'no sign-in here', tone: 'unknown'});
+  if (p?.verified === false) badges.push({text: 'unverified', tone: 'warn'});
+  return {id: p?.id, name: p?.name ?? p?.id, kind: p?.kind ?? '', method, badges, setup: signIn ? 'signin' : oauth ? 'oauth' : 'key',
+    keywords: `${p?.id ?? ''} ${p?.name ?? ''} ${p?.kind ?? ''} ${p?.base_url ?? ''} ${method}`.toLowerCase()};
+}
+export function filterPresets(list, q) {
+  const entries = (Array.isArray(list) ? list : []).filter(p => p && typeof p.id === 'string').map(presetEntry);
+  const s = String(q ?? '').trim().toLowerCase();
+  if (!s) return entries;
+  const starts = entries.filter(e => e.name.toLowerCase().startsWith(s));
+  return [...starts, ...entries.filter(e => !starts.includes(e) && e.keywords.includes(s))];
+}

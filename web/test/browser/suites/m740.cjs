@@ -159,7 +159,7 @@ module.exports = suite('m740', [
     await card('prv-1111-aaaa').getByRole('button', {name: /^Test provider/}).click(); await card('prv-1111-aaaa').locator('[data-test]').waitFor();
     await card('prv-2222-bbbb').getByRole('button', {name: /^Test provider/}).click(); await card('prv-2222-bbbb').locator('[data-test]').waitFor();
     await card('prv-2222-bbbb').getByRole('button', {name: /^Refresh the models/}).click(); await card('prv-2222-bbbb').locator('[data-refresh]').waitFor();
-    await t.page.getByRole('button', {name: 'Add provider'}).click(); await t.page.locator('#pv-form').waitFor(); await t.page.waitForTimeout(250);
+    await H.addProvider(t, 'custom'); await t.page.waitForTimeout(250);
     const full = async name => t.page.screenshot({path: require('path').join(process.env.SHOT_DIR ?? '/arboretum/entropy-pickers-shots', name), fullPage: true});
     if (process.env.SHOT_DIR) await full(`m740-providers-${BEFORE ? 'before' : 'after'}-${t.vpName}.png`);
     if (BEFORE) return;
@@ -185,5 +185,46 @@ module.exports = suite('m740', [
     status = 500; await t.page.getByRole('button', {name: 'Refresh'}).first().click(); const e = t.page.locator('[data-providers-error]'); await e.waitFor(); assert.equal(await e.getAttribute('role'), 'alert');
     assert.match(await e.innerText(), /Could not read the providers\. database is locked/); assert.equal(await e.getByRole('button', {name: 'Retry'}).count(), 1);
     await e.locator('summary').click(); assert.match(await e.locator('details').innerText(), /\/providers answered HTTP 500/);
+  }},
+  {name: 'm740 providers layout: the page lists only configured providers with their status; Add provider opens a searchable catalog with sign-in method and badges and a custom endpoint; a sign-in preset opens the sign-in, a key preset the key form; keyboard and Escape', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    if (BEFORE) return;
+    const PRESETS = [
+      {id: 'openai', name: 'OpenAI', kind: 'openai', base_url: 'https://api.openai.com', auth: {api_key: {header: 'bearer'}}, verified: true},
+      {id: 'openrouter', name: 'OpenRouter', kind: 'openai', base_url: 'https://openrouter.ai/api/v1', auth: {oauth_pkce: {}}, verified: true, sign_in: {unofficial: false}},
+      {id: 'claude', name: 'Claude subscription', kind: 'anthropic', base_url: 'https://api.anthropic.com', auth: {oauth_pkce: {}}, verified: true, sign_in: {unofficial: true, paste_code: true}},
+      {id: 'local', name: 'Local server (custom URL)', kind: 'openai', base_url: '', auth: 'local', verified: true}
+    ];
+    let list = [];
+    t.page.route('**/api/auth/state', r => json(r, {required: true, has_users: true, principal: {id: 'admin', name: 'admin', role: 'admin'}}));
+    t.page.route(/\/api\/providers$/, r => json(r, list)); t.page.route(/\/api\/providers\/presets$/, r => json(r, PRESETS)); t.page.route(/\/api\/providers\/presets\/oauth$/, r => json(r, PRESETS.filter(p => p.sign_in)));
+    t.page.route(/\/api\/providers\/oauth\/settings$/, r => json(r, {apps: {}, allow_claude: false})); t.page.route(/\/api\/providers\/[^/]+\/auth$/, r => json(r, r.request().url().includes('prv-or') ? {status: 'present'} : {status: 'sign_in_expired'}));
+    t.page.route(/\/api\/(concurrency|queue)$/, r => json(r, {error: 'not found'}, 404));
+    await H.cc(t, 'Providers'); const empty = t.page.locator('[data-providers-empty]'); await empty.waitFor(); assert.match(await empty.innerText(), /No providers yet[\s\S]*Press Add provider/);
+    assert.equal(await t.page.locator('[data-provider-picker], #provider-sign-in, #pv-form').count(), 0, 'catalog or setup clutter on the main page');
+    if (process.env.SHOT_DIR) await t.page.screenshot({path: require('path').join(process.env.SHOT_DIR, `m740-providers-empty-${t.vpName}.png`), fullPage: true});
+    const add = t.page.getByRole('button', {name: 'Add provider', exact: true}); await add.click(); const pk = t.page.locator('[data-provider-picker]'); await pk.locator('[data-preset-pick=openai]').waitFor();
+    assert.equal(await add.getAttribute('aria-expanded'), 'true'); assert.ok(await pk.getByLabel('Search providers').evaluate(e => e === document.activeElement), 'focus did not move to the search');
+    const row = id => pk.locator(`[data-preset-pick="${id}"]`).innerText().then(x => x.replace(/\s+/g, ' '));
+    assert.match(await row('openai'), /API key official/); assert.match(await row('openrouter'), /Sign in official/); assert.match(await row('claude'), /Sign in unofficial/); assert.match(await row('local'), /Local server/); assert.doesNotMatch(await row('local'), /official/);
+    await t.shot(`m740-providers-picker-${t.vpName}.png`);
+    // Keyboard: type, ArrowDown to the first entry, Escape closes and returns focus.
+    await t.page.keyboard.type('claude'); assert.deepEqual(await pk.locator('[data-preset-pick]').evaluateAll(es => es.map(e => e.dataset.presetPick)), ['claude', 'custom']);
+    await t.page.keyboard.press('ArrowDown'); assert.equal(await t.page.evaluate(() => document.activeElement?.dataset.presetPick), 'claude');
+    await t.page.keyboard.press('Escape'); await pk.waitFor({state: 'detached'}); assert.ok(await add.evaluate(e => e === document.activeElement), 'focus did not return to Add provider');
+    // A sign-in preset opens the sign-in panel; a key preset opens the key form; only one setup is open.
+    await H.addProvider(t, 'openrouter'); const sp = t.page.locator('#provider-sign-in'); await sp.getByRole('heading', {name: 'Sign in to OpenRouter'}).waitFor(); assert.equal(await t.page.locator('#pv-form').count(), 0);
+    await t.shot(`m740-providers-signin-${t.vpName}.png`);
+    await H.addProvider(t, 'openai'); const form = t.page.locator('#pv-form'); await form.getByRole('heading', {name: 'Add OpenAI'}).waitFor(); assert.equal(await sp.count(), 0, 'two setup panels are open');
+    assert.equal(await form.getByLabel(/^Endpoint/).inputValue(), 'https://api.openai.com');
+    await H.addProvider(t, 'custom'); await form.getByRole('heading', {name: 'Add a custom endpoint'}).waitFor(); assert.equal(await form.getByLabel(/^Endpoint/).inputValue(), '');
+    // Configured providers show their status and every action, including sign-in actions for a signed-in provider.
+    list = [{id: 'prv-or', name: 'My OpenRouter', kind: 'hosted', model: 'r-1', endpoint: 'https://openrouter.ai/api/v1', auth: {type: 'oauth', preset: 'openrouter'}, enabled: true, models: []},
+      {id: 'prv-cl', name: 'Claude', kind: 'hosted', model: 'c-1', endpoint: 'https://api.anthropic.com', protocol: 'anthropic', auth: {type: 'oauth', preset: 'claude'}, enabled: false, models: []}];
+    await form.getByRole('button', {name: 'Cancel'}).click(); await t.page.getByRole('button', {name: 'Refresh', exact: true}).first().click();
+    const or = t.page.locator('[data-provider="prv-or"]'), cl = t.page.locator('[data-provider="prv-cl"]'); await or.waitFor();
+    await or.locator('[data-auth]', {hasText: 'signed in'}).waitFor(); await cl.locator('[data-auth]', {hasText: 'sign-in expired'}).waitFor(); assert.match(await cl.innerText(), /disabled/);
+    for (const name of ['Edit', 'Enable', 'Test', 'Refresh the models', 'Sign in to', 'Sign out', 'Delete']) assert.ok(await cl.getByRole('button', {name: new RegExp('^' + name)}).count() >= 1, `missing action ${name}`);
+    await t.page.locator('[data-provider]').nth(1).scrollIntoViewIfNeeded(); await H.noOverflow(t);
+    if (process.env.SHOT_DIR) await t.page.screenshot({path: require('path').join(process.env.SHOT_DIR, `m740-providers-configured-${t.vpName}.png`), fullPage: true});
   }}
 ]);

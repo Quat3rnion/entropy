@@ -1809,3 +1809,13 @@ button.badge.pj-chip:hover { border-color: var(--line-strong); }
 details.err-detail > summary { font-size: var(--fs-xs); color: var(--text-2); }
 details.err-detail > code { display: block; margin-top: var(--s-1); font-size: var(--fs-xs); }
 [data-auth-error] { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s-2); }
+/* M7.40 Add provider picker (ProviderPicker.svelte) */
+.pp-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-1); max-height: 28rem; overflow-y: auto; margin: 0; padding: 2px; overscroll-behavior: contain; }
+.pp-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--s-1) var(--s-3); width: 100%; min-height: var(--ctl); padding: var(--s-2) var(--s-3); border: 1px solid var(--line-soft); border-radius: var(--r-tile); background: var(--bg); color: var(--text); text-align: left; cursor: pointer; }
+.pp-item:hover:not(:disabled) { border-color: var(--line-strong); background: var(--surface-2); }
+.pp-item:disabled { cursor: not-allowed; opacity: .6; }
+.pp-item .pp-name { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.pp-item .pp-sub { grid-column: 1 / -1; }
+.pp-item.pp-custom { border-style: dashed; }
+.pp-none { padding: var(--s-2) var(--s-3); }
+@media (max-width: 640px) { .pp-item { grid-template-columns: minmax(0, 1fr); } }

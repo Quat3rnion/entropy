@@ -138,10 +138,10 @@ module.exports = suite('routing', [
 
   // ================= Providers: protocol =================
   {name: 'providers: a preset sets the protocol (openai kind -> openai, anthropic kind -> anthropic, other kinds -> openai-compatible); the POST carries it; no credential is shown', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const st = fakeProviders(t, PV); await cc(t, 'Providers'); await t.page.getByRole('button', {name: 'Add provider'}).click(); const f = t.page.locator('#pv-form'); const proto = async () => f.locator('[data-preset-protocol]').innerText();
-    await pick(t, 'Start from a preset (optional)', /^Anthropic/); assert.equal(await proto(), 'anthropic'); assert.equal(await f.getByRole('button', {name: 'Anthropic Messages'}).getAttribute('aria-pressed'), 'true');
-    await pick(t, 'Start from a preset (optional)', /OpenAI/); assert.equal(await proto(), 'openai'); assert.equal(await f.getByRole('button', {name: 'OpenAI-compatible'}).getAttribute('aria-pressed'), 'true');
-    await pick(t, 'Start from a preset (optional)', /Maybe Cloud/); assert.equal(await proto(), 'openai', 'a cohere preset is openai-compatible'); await pick(t, 'Start from a preset (optional)', /^Anthropic/);
+    const st = fakeProviders(t, PV); await cc(t, 'Providers'); const f = t.page.locator('#pv-form'); const proto = async () => f.locator('[data-preset-protocol]').innerText();
+    await H.addProvider(t, 'anthropic'); assert.equal(await proto(), 'anthropic'); assert.equal(await f.getByRole('button', {name: 'Anthropic Messages'}).getAttribute('aria-pressed'), 'true');
+    await H.addProvider(t, 'openai'); assert.equal(await proto(), 'openai'); assert.equal(await f.getByRole('button', {name: 'OpenAI-compatible'}).getAttribute('aria-pressed'), 'true');
+    await H.addProvider(t, 'maybe'); assert.equal(await proto(), 'openai', 'a cohere preset is openai-compatible'); await H.addProvider(t, 'anthropic');
     await f.getByLabel('Model', {exact: true}).fill('claude-x'); await f.getByLabel(/API key/).fill('sk-ant-0123456789abcdefghij'); await t.shot(`mr-protocol-${t.vpName}.png`); await f.getByRole('button', {name: 'Create provider'}).click(); await t.page.locator('[data-provider]').nth(2).waitFor();
     const b = st.calls.find(c => c.m === 'POST').body; assert.equal(b.protocol, 'anthropic'); assert.equal(b.auth.type, 'inline'); assert.ok(!(await t.page.locator('main').innerText()).includes('sk-ant-0123456789'), 'the key is shown after saving'); await noOverflow(t);
   }},

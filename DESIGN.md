@@ -637,6 +637,21 @@ text field. Use `RulePicker.svelte`:
   read-only), `legacy` (trailing `*` prefix), `exact` (allowlists, probe),
   `host` (ASCII case-insensitive).
 
+**Providers page (M7.40).** The page lists only configured providers: each
+card shows its status (enabled or disabled, signed in, key stored, sign-in
+expired, signed out, the last test) and all its actions (Edit, Enable or
+Disable, Test, Refresh models, Sign in again and Sign out for a signed-in
+provider, Delete, capabilities, concurrency). With none, an empty state says
+to press Add provider. Add provider opens `ProviderPicker.svelte`: a search
+field over the whole catalog (`GET /api/providers/presets`) with the method
+(API key, Sign in, Local server, Service account) and badges (`official`,
+`unofficial`, `unverified`, `no sign-in here`), plus Custom endpoint.
+`presetEntry()` in `lib/management.js` decides them. A preset with `sign_in`
+opens `ProviderSignIn` (`begin(id)`); any other entry opens the provider
+form with the preset filled in. Only one setup panel is open at a time.
+Arrow keys move through the list; Escape closes it and focus returns to Add
+provider.
+
 **Error details (M7.40).** An operator sentence has no HTTP status, API path
 or cipher name. `plainError()` in `lib/management.js` splits an `api()` error
 into the controller message and a detail; show the detail with
