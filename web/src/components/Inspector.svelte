@@ -15,6 +15,7 @@
   import CardPublication from './CardPublication.svelte';
   import {publicationLabel} from '../lib/publication.js';
   import CardWorktree from './CardWorktree.svelte';
+  import EnvironmentSelection from './EnvironmentSelection.svelte';
   import Markdown from './Markdown.svelte';
   import ContractPanel from './ContractPanel.svelte';
   import CardSchedule from './CardSchedule.svelte';
@@ -159,6 +160,7 @@
           </dl>
           <p class="hint">As the controller reports them.<InfoNote topic="workspace values">Values are what the controller reports. The controller enforces claims and budgets, not this page.</InfoNote></p>
           <CardWorktree {card} />
+          {#key card.id}<EnvironmentSelection project={card.project_id} {card} />{/key}
         {:else if ui.tab === 'patch'}
           {#if !d.patch}<p class="hint err">Patch unavailable.</p>
           {:else if !d.patch.length}<p class="hint">No recorded changes.</p>

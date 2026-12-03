@@ -93,6 +93,7 @@ pub(crate) struct Sandbox {
     pub settings: ProjectSettings,
     pub state_dir: Option<PathBuf>,
     pub read_only: bool,
+    pub environment: Option<crate::environments::Runtime>,
 }
 
 pub(crate) struct WorkerOutput {
@@ -340,6 +341,9 @@ impl Sandbox {
         args: &[String],
         secrets: &[(&str, &str)],
     ) -> Result<(Child, Option<String>), String> {
+        if self.environment.is_some() {
+            return Err("Streaming subprocesses are not available in Docker environments.".into());
+        }
         let (root, protected) = self.mount_paths(root)?;
         let reason = if self.settings.sandbox.mode == Mode::Off {
             "project sandbox.mode is off".into()
@@ -418,6 +422,18 @@ impl Sandbox {
         cancellation: Option<&crate::subagents::Cancellation>,
     ) -> Result<WorkerOutput, String> {
         let (root, protected) = self.mount_paths(root)?;
+        if let Some(environment) = &self.environment {
+            return environment.run(
+                &root,
+                program,
+                args,
+                secrets,
+                writable_files,
+                target,
+                &self.settings,
+                cancellation,
+            );
+        }
         let check_mount = |path: &Path| check_mount(&protected, path);
 
         let mode = self.settings.sandbox.mode;
@@ -473,7 +489,9 @@ impl Sandbox {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn confined(&self) -> bool {
-        self.settings.sandbox.mode != Mode::Off && detect().1.available
+        self.environment.is_none()
+            && self.settings.sandbox.mode != Mode::Off
+            && detect().1.available
     }
 
     #[cfg(target_os = "linux")]
@@ -869,8 +887,7 @@ fn check_mount(protected: &[PathBuf], path: &Path) -> Result<(), String> {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn linked_git_metadata(root: &Path, git: &Path) -> Option<(PathBuf, PathBuf)> {
+pub(crate) fn linked_git_metadata(root: &Path, git: &Path) -> Option<(PathBuf, PathBuf)> {
     if !git.is_file() || git.metadata().ok()?.len() > 4096 {
         return None;
     }

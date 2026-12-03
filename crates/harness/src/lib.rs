@@ -31,6 +31,8 @@ pub mod discord;
 pub mod dispatch;
 pub mod dream;
 pub mod effect;
+#[doc(hidden)]
+pub mod environments;
 pub mod execution;
 pub mod extension_catalog;
 pub mod fixture;

@@ -30,7 +30,7 @@ const labelsOk = async (t, where) => {
   return r;
 };
 const cc = async (t, name) => { await t.open({view: 'settings'}); await t.page.locator('.cc-nav').getByRole('button', {name: new RegExp('^' + name + '( \\d+)?$')}).click(); await t.page.waitForTimeout(300); };
-const PANELS = ['Health', 'Security', 'Access', 'Schedules', 'Notifications', "This tab's action log", 'Project location', 'Publication policy', 'Agents', 'Tool permissions', 'Providers', 'Usage', 'Runtime', 'Language servers', 'Display'];
+const PANELS = ['Health', 'Security', 'Access', 'Schedules', 'Notifications', "This tab's action log", 'Project location', 'Publication policy', 'Environments', 'Agents', 'Tool permissions', 'Providers', 'Usage', 'Runtime', 'Language servers', 'Display'];
 const VP = ['desktop', 'tablet', 'mobile'];
 
 // M7.16 layout audit. Fails when a control, chip or field sticks out of the card, note or panel that holds it; when a box that is not meant to scroll sideways

@@ -400,6 +400,9 @@ impl Controller {
         Ok((
             dest.clone(),
             Sandbox {
+                environment: self
+                    .published_environment(card, &row.attempt)
+                    .map_err(ForgeError::Read)?,
                 settings,
                 state_dir: Some(self.dir.clone()),
                 read_only: false,

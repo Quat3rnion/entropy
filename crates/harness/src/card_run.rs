@@ -1069,6 +1069,23 @@ fn run_card_inner(
         session_id: session.id.clone(),
         message_index: None,
     });
+    let environment = match controller.environment_for_run(
+        &card,
+        &worker,
+        &directory,
+        &settings,
+        Some(&cancellation),
+    ) {
+        Ok(environment) => environment,
+        Err(error) => {
+            let _ = controller.sessions.fail_running(&session.id);
+            observer(ChatEvent::SessionEnded);
+            return before_model_failure(controller, &card, &worker, &error);
+        }
+    };
+    // Keep the worker and session active through the environment's verifier,
+    // so Stop and steer can interrupt the check rather than only the model.
+    let docker_handoff = environment.is_some() && !planning && assignment.is_none() && !comparing;
 
     // Without an injected router the run uses the configured provider, the
     // same model chat uses, and holds a concurrency permit for its duration.
@@ -1354,7 +1371,7 @@ fn run_card_inner(
         plan_read_only: read_only,
         tool_errors_to_model: read_only,
         phase,
-        continue_run,
+        continue_run: continue_run || docker_handoff,
         providers: Some(controller.providers.as_ref()),
         permissions: Some(&controller.permissions),
         approval_wait: run.approval_wait,
@@ -1387,6 +1404,7 @@ fn run_card_inner(
         card_budget: assignment.as_ref().map(|_| (&controller.budgets, card_id)),
         deadline,
         defer_terminal_handoff: comparing,
+        environment: environment.as_ref(),
         ..RunOptions::default()
     };
     // The options carry the agent, its permissions and the approval wait;
@@ -1526,8 +1544,14 @@ fn run_card_inner(
         }
     };
     // Errors before model dispatch do not pass through the agent's handoff.
-    if let Err(crate::agent::AgentError::Tool(_)) = &steps {
-        let _ = controller.sessions.fail_running(&session.id);
+    if steps.is_err()
+        && docker_handoff
+        && !matches!(steps, Err(crate::agent::AgentError::SpendingPaused(_)))
+        || matches!(steps, Err(crate::agent::AgentError::Tool(_)))
+    {
+        if matches!(steps, Err(crate::agent::AgentError::Tool(_))) {
+            let _ = controller.sessions.fail_running(&session.id);
+        }
         let _ = controller
             .lifecycle
             .terminal(&worker.id, crate::lifecycle::TerminalKind::Blocked);
@@ -1673,6 +1697,14 @@ fn run_card_inner(
             .has_assignments(card_id)
             .map_err(|e| e.to_string())?
     {
+        if docker_handoff && steps.is_ok() {
+            let _ = controller
+                .sessions
+                .set_status(&session.id, crate::sessions::SessionStatus::Completed);
+            let _ = controller
+                .lifecycle
+                .terminal(&worker.id, crate::lifecycle::TerminalKind::Completed);
+        }
         controller
             .board
             .park_for_children(&worker.attempt_id)
@@ -1811,15 +1843,18 @@ fn run_card_inner(
     // Verify the deltas in clean checkouts.
     let repo = crate::fixture::DisposableRepo::wrap(directory.clone());
     let sandbox = crate::sandbox::Sandbox {
+        environment,
         settings,
         state_dir: Some(controller.dir.clone()),
         read_only: false,
     };
-    let verification = if let Some(base) = &base {
+    if docker_handoff || base.is_some() {
         controller
             .lifecycle
-            .heartbeat(&worker.id, "verifying the candidate", Some(base))
+            .heartbeat(&worker.id, "verifying the candidate", base.as_deref())
             .map_err(|e| e.to_string())?;
+    }
+    let verification = if let Some(base) = &base {
         crate::verifier::verify_at_revision(
             &repo,
             &card.id,
@@ -1839,6 +1874,37 @@ fn run_card_inner(
             true,
         )
     };
+    if docker_handoff {
+        let passed = verification
+            .as_ref()
+            .is_ok_and(|(result, _, _)| result.candidate == crate::verifier::CheckOutcome::Passed);
+        if !cancellation.stopped() {
+            use crate::sessions::SessionStatus;
+            controller
+                .sessions
+                .set_status(
+                    &session.id,
+                    if passed {
+                        SessionStatus::Completed
+                    } else {
+                        SessionStatus::Failed
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        use crate::lifecycle::TerminalKind;
+        controller
+            .lifecycle
+            .terminal(
+                &worker.id,
+                if passed {
+                    TerminalKind::Review
+                } else {
+                    TerminalKind::Blocked
+                },
+            )
+            .map_err(|e| e.to_string())?;
+    }
     verified_outcome(
         controller,
         &card,
@@ -1899,6 +1965,7 @@ fn verified_outcome(
         "candidate_revision": verification.as_ref().ok().map(|(v, _, _)| v.candidate_revision.clone()).unwrap_or_default(),
         "base_revision": verification.as_ref().ok().map(|(v, _, _)| &v.base_revision),
         "command": sandbox.settings.verification_command(),
+        "environment": sandbox.environment.as_ref().map(|env| env.identity()),
         "sandbox_notices": verification.as_ref().ok().map(|(v, _, _)| &v.sandbox_notices),
     });
 
@@ -2000,12 +2067,17 @@ fn assemble_children(
     directory: PathBuf,
 ) -> Result<CardRunOutcome, String> {
     use crate::lifecycle::TerminalKind;
-    let repo = crate::fixture::DisposableRepo::wrap(directory);
+    let repo = crate::fixture::DisposableRepo::wrap(directory.clone());
     let settings = controller
         .board
         .project_settings(&card.project_id)
         .map_err(|e| e.to_string())?;
     let sandbox = crate::sandbox::Sandbox {
+        environment: match controller.environment_for_run(card, worker, &directory, &settings, None)
+        {
+            Ok(environment) => environment,
+            Err(error) => return before_model_failure(controller, card, worker, &error),
+        },
         settings,
         state_dir: Some(controller.dir.clone()),
         read_only: false,

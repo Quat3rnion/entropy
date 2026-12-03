@@ -168,6 +168,17 @@ impl Api {
                 Ok(rows) => ok(json!(rows)),
                 Err(err) => bad(&err),
             },
+            (
+                method,
+                ["api", "projects", project, area @ ("environments" | "environment"), rest @ ..],
+            ) => self.environment_route(method, project, area, rest, body),
+            (method @ ("GET" | "PUT"), ["api", "cards", card, "environment"]) => {
+                let card = match self.controller.board.card(card) {
+                    Ok(card) => card,
+                    Err(err) => return not_found(&err.to_string()),
+                };
+                self.environment_selection(method, &card.project_id, &card.id, body)
+            }
             ("GET", ["api", "projects", project, "goals"]) => {
                 match crate::goals::project_view(&self.controller, project) {
                     Ok(rows) => ok(rows),
@@ -222,6 +233,7 @@ impl Api {
                     settings,
                     state_dir: Some(self.controller.dir.clone()),
                     read_only: true,
+                    environment: None,
                 };
                 let view = crate::repo_map::get(
                     std::path::Path::new(&directory),
@@ -3595,7 +3607,108 @@ impl Api {
             settings,
             state_dir: Some(self.controller.dir.clone()),
             read_only: false,
+            environment: None,
         })
+    }
+
+    fn environment_route(
+        &self,
+        method: &str,
+        project: &str,
+        area: &str,
+        rest: &[&str],
+        body: &str,
+    ) -> (u16, String) {
+        let controller = &self.controller;
+        let row = match controller.board.project(project) {
+            Ok(row) => row,
+            Err(error) => return not_found(&error.to_string()),
+        };
+        let store = &controller.environments;
+        let result = match (area, method, rest) {
+            ("environment", "GET" | "PUT", []) => {
+                return self.environment_selection(method, project, project, body);
+            }
+            ("environments", "GET", []) => store.list(project).map(|rows| json!(rows)),
+            ("environments", "GET", ["secret-refs"]) => controller
+                .secrets
+                .named_refs(project)
+                .map(|refs| json!(refs)),
+            ("environments", "POST", []) | ("environments", "PUT", [_]) => {
+                let definition = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(error) => return bad(&error.to_string()),
+                };
+                return match store.save(project, rest.first().copied(), definition) {
+                    Ok(row) if method == "POST" => (201, json!(row).to_string()),
+                    Ok(row) => ok(json!(row)),
+                    Err(error) => bad(&error),
+                };
+            }
+            ("environments", "POST", [id, "rebuild"]) => {
+                let Some(directory) = row.directory else {
+                    return bad("Enroll a project checkout before you build an environment.");
+                };
+                let settings = match controller.board.project_settings(project) {
+                    Ok(settings) => settings,
+                    Err(error) => return bad(&error.to_string()),
+                };
+                let sandbox = crate::sandbox::Sandbox {
+                    state_dir: Some(controller.dir.clone()),
+                    ..Default::default()
+                };
+                sandbox
+                    .checked_root(std::path::Path::new(&directory))
+                    .and_then(|root| {
+                        store
+                            .rebuild(project, id, &root, &settings)
+                            .map(|()| json!({"built":true}))
+                    })
+            }
+            _ => return not_found("not found"),
+        };
+        match result {
+            Ok(value) => ok(value),
+            Err(error) => bad(&error),
+        }
+    }
+
+    fn environment_selection(
+        &self,
+        method: &str,
+        project: &str,
+        scope: &str,
+        body: &str,
+    ) -> (u16, String) {
+        let store = &self.controller.environments;
+        let selected = || -> Result<Value, String> {
+            if method == "PUT" {
+                let input: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
+                let id = match input.get("environment_id") {
+                    Some(Value::Null) => None,
+                    Some(Value::String(id)) => Some(id.as_str()),
+                    _ => {
+                        return Err(
+                            "Choose an environment or use null to clear the selection.".into()
+                        )
+                    }
+                };
+                store.select(project, scope, id)?;
+            }
+            let id = store.selection(scope)?;
+            if scope == project {
+                Ok(json!({"environment_id":id}))
+            } else {
+                Ok(json!({
+                    "environment_id":id, "project_environment_id":store.selection(project)?,
+                    "last_run":store.latest_run(scope)?,
+                }))
+            }
+        };
+        match selected() {
+            Ok(value) => ok(value),
+            Err(error) => bad(&error),
+        }
     }
 
     /// PNG bytes of a browser screenshot. Only ids of the shape the browser

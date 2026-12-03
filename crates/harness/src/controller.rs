@@ -101,6 +101,7 @@ pub struct Controller {
     pub sections: Arc<SectionStore>,
     pub providers: Arc<ProviderStore>,
     pub secrets: Arc<SecretStore>,
+    pub(crate) environments: Arc<crate::environments::Store>,
     pub extensions: Arc<ExtensionManager>,
     pub auth: Arc<AuthStore>,
     pub boards: Arc<BoardRegistry>,
@@ -183,6 +184,7 @@ impl Controller {
                     .with_secrets(secrets.clone()),
             ),
             secrets,
+            environments: Arc::new(crate::environments::Store::open(dir)?),
             extensions: Arc::new(
                 ExtensionManager::open(&dir.join("extensions.db")).map_err(|e| e.to_string())?,
             ),
@@ -3278,6 +3280,7 @@ impl Controller {
                         park_forge: false,
                         observer: None,
                         cancellation: cancellation.as_ref(),
+                        environment: None,
                         chat_session: None,
                         chat_input: input,
                         chat_attachments: &[],
