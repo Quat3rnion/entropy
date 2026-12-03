@@ -1,16 +1,23 @@
-   Compiling harness v0.1.0 (/home/quaternion/Projects/Entropy/crates/harness)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.96s
-     Running tests/m4_gate.rs (/arboretum/entropy-m8-target/debug/deps/m4_gate-9c83fc256c440285)
+Installed two-agent feature, via the controller API on 127.0.0.1:18584.
+Provider: Halogen, halogen-v2-abliterated, OpenAI-compatible, no auth.
+Project: prj-9d56aa28-7cf9-4135-be6a-449e1a680a29 (local inference, patch only).
+Parent: card-42b3b495-05b9-426c-92c8-149c342e08db.
 
-running 1 test
-test two_green_children_can_make_a_red_parent_until_the_offline_handoff_is_replayed ... ok
+The operator assigned separate profiles and file claims using
+POST /api/cards/:id/children. POST /api/cards/:id/auto-run ran each child:
+  m84-api: card-df43f94b-501a-4fc2-a01d-4d2fd4a90038, Review, app.rs only.
+  m84-cli: card-0277285f-21c8-4398-9889-f069575d0914, Review, parser.rs only.
+Neither child's isolated handoff ran the parent regression. Both reported
+not_run for checks. The controller assembled both edits.
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.54s
+GET /api/cards/:id/review/comments confirmed that the API emits "v2:7"
+and the CLI parser accepts the prefix "v2:". The integration test checks
+the API string and that the real parser returns Some(7).
 
-     Running tests/m7_4_gate.rs (/arboretum/entropy-m8-target/debug/deps/m7_4_gate-a2f7c58e598c075b)
+Command: rustc --edition 2021 --test integration.rs -o gate-tests && ./gate-tests
+Base: a454b5184aecf76d5e5d99b13f36162c6417d998 (failed)
+Candidate: b4e67be9ebed65ecbf8f82ce0aaa0f0e830d62e2 (passed)
+Parent review: attempt-d704eaa8-027d-4b09-9710-9bd052a757be
 
-running 1 test
-test discord_and_board_operator_gate ... ok
-
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
-
+No live Discord bot drove this run. See M4.4-gate.md for the deterministic
+contract recovery case and M7.4-gate.md for the Discord thread fixture.

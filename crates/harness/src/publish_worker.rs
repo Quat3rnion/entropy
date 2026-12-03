@@ -459,20 +459,19 @@ impl Controller {
             return Err(ForgeError::Read("This attempt has no publishable Git verification evidence. Abandon and run a new attempt.".into()));
         }
         let (dest, sandbox) = self.publish_context(card, row)?;
-        let live = crate::forge_cli::GhCli {
+        let github = crate::forge_cli::GhCli {
             host: Some(dest.host.clone()),
         };
-        let forge = self
-            .publish_forge
-            .as_deref()
-            .or_else(|| (dest.kind == ForgeKind::GitHub).then_some(&live as &dyn PublishForge))
-            .filter(|forge| forge.forge_kind() == dest.kind)
-            .ok_or_else(|| {
-                ForgeError::Read(
-                    "No publisher configured for this forge (GitLab publication is mock-only)."
-                        .into(),
-                )
-            })?;
+        let gitlab = crate::forge_cli::GlabCli {
+            host: dest.host.clone(),
+        };
+        let forge = self.publish_forge.as_deref().unwrap_or(match dest.kind {
+            ForgeKind::GitHub => &github,
+            ForgeKind::GitLab => &gitlab,
+        });
+        if forge.forge_kind() != dest.kind {
+            return Err(ForgeError::Denied);
+        }
         row.poll_at = now + TimeDelta::seconds(5);
         if matches!(row.state, State::Requested | State::Pushing) {
             // Reloads after a crash resume lookup and use the same source ref.
@@ -499,6 +498,7 @@ impl Controller {
             row.reason = Some(format!("PR #{number} closed without merging."));
             return Ok(());
         }
+        row.reason = None;
         if row.state == State::DraftOpen {
             row.poll_at = now + TimeDelta::minutes(1);
             row.latest = Some(status);
@@ -538,10 +538,15 @@ impl Controller {
         if base != row.base_revision {
             return self.rebuild_publication(card, row, &dest, forge, &sandbox, &base);
         }
-        if status.state == ChangeState::Draft
+        let manual_gitlab = row.policy == Policy::HumanApproval && dest.kind == ForgeKind::GitLab;
+        if manual_gitlab
+            || status.state == ChangeState::Draft
             || (row.policy == Policy::HumanApproval && !forge.approved(&dest, number, &status)?)
         {
             row.state = State::WaitingForReview;
+            if manual_gitlab {
+                row.reason = Some("Waiting for a maintainer to merge on GitLab (Entropy can't confirm which revision was approved)".into());
+            }
             row.poll_at = now + TimeDelta::seconds(15);
             return Ok(());
         }
@@ -900,6 +905,7 @@ impl Controller {
         }
         row.latest = Some(status);
         row.merge_commit = Some(revision);
+        row.reason = None;
         // An operator can merge a draft directly on the forge. Preserve
         // that observation even when the local completion contract refuses Done.
         self.board

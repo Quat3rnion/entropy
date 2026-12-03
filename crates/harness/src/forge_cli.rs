@@ -310,6 +310,26 @@ impl GlabCli {
     fn project_path(target: &Target) -> String {
         url_encode(&target.project_id)
     }
+
+    fn pipeline_jobs(&self, project: &str, id: u64) -> Result<Vec<Value>, ForgeError> {
+        let mut jobs = Vec::new();
+        for page in 1.. {
+            let rows = self
+                .call(&[
+                    "api",
+                    &format!("{project}/pipelines/{id}/jobs?per_page=100&page={page}"),
+                ])
+                .map_err(read_error)?;
+            let rows = rows
+                .as_array()
+                .ok_or_else(|| ForgeError::Read("missing GitLab jobs list".into()))?;
+            jobs.extend(rows.iter().cloned());
+            if rows.len() < 100 {
+                break;
+            }
+        }
+        Ok(jobs)
+    }
 }
 
 fn url_encode(value: &str) -> String {
@@ -360,24 +380,10 @@ impl Forge for GlabCli {
         )
         .map_err(read_error)?;
         let mr = json_value(&mr)?;
-        let mut jobs = Vec::new();
-        if let Some(id) = mr["head_pipeline"]["id"].as_u64() {
-            for page in 1.. {
-                let rows = self
-                    .call(&[
-                        "api",
-                        &format!("{path}/pipelines/{id}/jobs?per_page=100&page={page}"),
-                    ])
-                    .map_err(read_error)?;
-                let rows = rows
-                    .as_array()
-                    .ok_or_else(|| ForgeError::Read("missing GitLab jobs list".into()))?;
-                jobs.extend(rows.iter().cloned());
-                if rows.len() < 100 {
-                    break;
-                }
-            }
-        }
+        let jobs = match mr["head_pipeline"]["id"].as_u64() {
+            Some(id) => self.pipeline_jobs(&path, id)?,
+            None => Vec::new(),
+        };
         gitlab_status(&mr, &Value::Array(jobs))
     }
 
@@ -543,7 +549,11 @@ fn publish_change(dest: &Destination, number: u64) -> (ScopedToken, Change) {
 }
 
 fn push_repo(dest: &Destination) -> String {
-    format!("https://{}/{}.git", dest.host, dest.target.project_id)
+    let scheme = match dest.kind {
+        ForgeKind::GitHub => "https://",
+        ForgeKind::GitLab => "ssh://git@",
+    };
+    format!("{scheme}{}/{}.git", dest.host, dest.target.project_id)
 }
 
 struct Bare(std::path::PathBuf);
@@ -568,7 +578,7 @@ impl Bare {
             .ok_or_else(|| ForgeError::Read("Publisher scratch path is not UTF-8".into()))
     }
 
-    fn git(&self, args: &[&str]) -> Result<String, ForgeError> {
+    fn git(&self, kind: ForgeKind, args: &[&str]) -> Result<String, ForgeError> {
         let mut argv = vec![
             "-C",
             self.path()?,
@@ -577,14 +587,24 @@ impl Bare {
             "-c",
             "protocol.allow=never",
             "-c",
-            "protocol.https.allow=always",
-            "-c",
             "http.followRedirects=false",
             "-c",
             "credential.helper=",
-            "-c",
-            "credential.helper=!gh auth git-credential",
         ];
+        argv.extend(match kind {
+            ForgeKind::GitHub => [
+                "-c",
+                "protocol.https.allow=always",
+                "-c",
+                "credential.helper=!gh auth git-credential",
+            ],
+            ForgeKind::GitLab => [
+                "-c",
+                "protocol.ssh.allow=always",
+                "-c",
+                "core.sshCommand=ssh -F /dev/null -oBatchMode=yes -oStrictHostKeyChecking=yes -oForwardAgent=no",
+            ],
+        });
         argv.extend_from_slice(args);
         run("git", &argv, call_timeout()).map_err(read_error)
     }
@@ -631,6 +651,321 @@ impl Bare {
 impl Drop for Bare {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fetch_publish_base(dest: &Destination, repo: &std::path::Path) -> Result<(), ForgeError> {
+    let bare = Bare::new()?;
+    let target = format!("refs/heads/{}:refs/heads/base", dest.target.branch);
+    bare.git(
+        dest.kind,
+        &[
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            &push_repo(dest),
+            &target,
+        ],
+    )?;
+    let repo = repo
+        .to_str()
+        .ok_or_else(|| ForgeError::Read("Repository path is not UTF-8.".into()))?;
+    let source = url::Url::from_directory_path(&bare.0)
+        .map_err(|_| ForgeError::Read("Invalid publisher scratch path.".into()))?;
+    run(
+        "git",
+        &[
+            "-C",
+            repo,
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.file.allow=always",
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            source.as_str(),
+            "refs/heads/base",
+        ],
+        call_timeout(),
+    )
+    .map_err(read_error)?;
+    Ok(())
+}
+
+fn push_publish_candidate(
+    dest: &Destination,
+    repo: &std::path::Path,
+    branch: &str,
+    candidate: &str,
+    previous: Option<&str>,
+) -> Result<(), ForgeError> {
+    let bare = Bare::new()?;
+    bare.link_objects(repo)?;
+    let url = push_repo(dest);
+    let branch = format!("refs/heads/{branch}");
+    let found = bare.git(dest.kind, &["ls-remote", "--refs", &url, &branch])?;
+    let head = found.split_whitespace().next();
+    if head == Some(candidate) {
+        return Ok(());
+    }
+    if head != previous {
+        return Err(ForgeError::Read(
+            "The source branch changed outside the publisher; nothing was overwritten.".into(),
+        ));
+    }
+    let lease = format!(
+        "--force-with-lease={branch}:{}",
+        previous.unwrap_or_default()
+    );
+    bare.git(
+        dest.kind,
+        &[
+            "push",
+            &lease,
+            "--porcelain",
+            &url,
+            &format!("{candidate}:{branch}"),
+        ],
+    )?;
+    Ok(())
+}
+
+impl GlabCli {
+    fn publish_project(dest: &Destination) -> String {
+        format!("projects/{}", Self::project_path(&dest.target))
+    }
+
+    fn publish_mr(&self, dest: &Destination, number: u64) -> Result<Value, ForgeError> {
+        let path = format!("{}/merge_requests/{number}", Self::publish_project(dest));
+        let mr = self.call(&["api", &path]).map_err(read_error)?;
+        if mr["iid"].as_u64() != Some(number)
+            || !gitlab_same_project(&mr)
+            || mr["target_branch"] != dest.target.branch
+        {
+            return Err(ForgeError::ReviewConflict);
+        }
+        Ok(mr)
+    }
+}
+
+fn gitlab_same_project(mr: &Value) -> bool {
+    mr["project_id"].as_u64().is_some_and(|id| {
+        mr["source_project_id"].as_u64() == Some(id) && mr["target_project_id"].as_u64() == Some(id)
+    })
+}
+
+fn gitlab_published_pr(mr: &Value) -> Option<PublishedPr> {
+    Some(PublishedPr {
+        number: mr["iid"].as_u64()?,
+        head: field(mr, "sha")?,
+    })
+}
+
+fn gitlab_head_pipeline(mr: &Value) -> Option<&Value> {
+    let pipeline = &mr["head_pipeline"];
+    let sha = mr["sha"].as_str()?;
+    (pipeline["sha"].as_str() == Some(sha) && pipeline["id"].as_u64().is_some()).then_some(pipeline)
+}
+
+impl PublishForge for GlabCli {
+    fn forge_kind(&self) -> ForgeKind {
+        ForgeKind::GitLab
+    }
+
+    fn base(&self, dest: &Destination) -> Result<Revision, ForgeError> {
+        let path = format!(
+            "{}/repository/branches/{}",
+            Self::publish_project(dest),
+            url_encode(&dest.target.branch)
+        );
+        let value = self.call(&["api", &path]).map_err(read_error)?;
+        field(&value["commit"], "id")
+            .ok_or_else(|| ForgeError::Read("GitLab did not return the target SHA.".into()))
+    }
+
+    fn find(&self, dest: &Destination, branch: &str) -> Result<Option<PublishedPr>, ForgeError> {
+        let path = format!(
+            "{}/merge_requests?scope=all&source_branch={}&per_page=100",
+            Self::publish_project(dest),
+            url_encode(branch)
+        );
+        let rows = self.call(&["api", &path]).map_err(read_error)?;
+        let rows = rows
+            .as_array()
+            .filter(|rows| rows.len() < 100)
+            .ok_or_else(|| ForgeError::Read("Incomplete GitLab MR list.".into()))?;
+        let mut matching = rows
+            .iter()
+            .filter(|mr| mr["source_branch"] == branch && gitlab_same_project(mr));
+        let Some(mr) = matching.next() else {
+            return Ok(None);
+        };
+        if matching.next().is_some() || mr["target_branch"] != dest.target.branch {
+            return Err(ForgeError::ReviewConflict);
+        }
+        gitlab_published_pr(mr)
+            .map(Some)
+            .ok_or(ForgeError::ReviewConflict)
+    }
+
+    fn fetch_base(&self, dest: &Destination, repo: &std::path::Path) -> Result<(), ForgeError> {
+        fetch_publish_base(dest, repo)
+    }
+
+    fn push(
+        &self,
+        dest: &Destination,
+        repo: &std::path::Path,
+        branch: &str,
+        candidate: &str,
+        previous: Option<&str>,
+    ) -> Result<(), ForgeError> {
+        push_publish_candidate(dest, repo, branch, candidate, previous)
+    }
+
+    fn open(
+        &self,
+        dest: &Destination,
+        branch: &str,
+        title: &str,
+        body: &str,
+        draft: bool,
+    ) -> Result<PublishedPr, ForgeError> {
+        let path = format!("{}/merge_requests", Self::publish_project(dest));
+        let title = if draft {
+            format!("Draft: {title}")
+        } else {
+            title.to_owned()
+        };
+        let mr = self
+            .call(&[
+                "api",
+                &path,
+                "--method",
+                "POST",
+                "-f",
+                &format!("source_branch={branch}"),
+                "-f",
+                &format!("target_branch={}", dest.target.branch),
+                "-f",
+                &format!("title={title}"),
+                "-f",
+                &format!("description={body}"),
+                "-F",
+                "remove_source_branch=false",
+            ])
+            .map_err(write_error)?;
+        if !gitlab_same_project(&mr)
+            || mr["source_branch"] != branch
+            || mr["target_branch"] != dest.target.branch
+        {
+            return Err(ForgeError::LostResponse);
+        }
+        gitlab_published_pr(&mr).ok_or(ForgeError::LostResponse)
+    }
+
+    fn status(&self, dest: &Destination, number: u64) -> Result<ChangeStatus, ForgeError> {
+        let mut mr = self.publish_mr(dest, number)?;
+        let jobs = if let Some(id) = gitlab_head_pipeline(&mr).and_then(|row| row["id"].as_u64()) {
+            self.pipeline_jobs(&Self::publish_project(dest), id)?
+        } else {
+            mr["head_pipeline"] = Value::Null;
+            Vec::new()
+        };
+        let mut status = gitlab_status(&mr, &Value::Array(jobs))?;
+        if status.overall == crate::forge::Overall::Success
+            && mr["head_pipeline"]["status"] != "success"
+        {
+            status.overall = crate::forge::Overall::Pending;
+        }
+        // A squash does not land the verified head as a parent.
+        status.merge_commit = if mr["squash_commit_sha"].is_null() {
+            field(&mr, "merge_commit_sha")
+        } else {
+            None
+        };
+        Ok(status)
+    }
+
+    fn update_body(&self, dest: &Destination, number: u64, body: &str) -> Result<(), ForgeError> {
+        self.call(&[
+            "api",
+            &format!("{}/merge_requests/{number}", Self::publish_project(dest)),
+            "--method",
+            "PUT",
+            "-f",
+            &format!("description={body}"),
+        ])
+        .map_err(write_error)?;
+        Ok(())
+    }
+
+    fn merge(
+        &self,
+        dest: &Destination,
+        number: u64,
+        candidate: &str,
+        base: &str,
+    ) -> Result<(), ForgeError> {
+        let path = Self::publish_project(dest);
+        let project = self.call(&["api", &path]).map_err(read_error)?;
+        if project["merge_method"] != "merge"
+            || !matches!(
+                project["squash_option"].as_str(),
+                Some("never" | "default_off" | "default_on")
+            )
+        {
+            return Err(ForgeError::Read(
+                "GitLab must allow merge commits without squash.".into(),
+            ));
+        }
+        let mr = self.publish_mr(dest, number)?;
+        if mr["state"] != "opened"
+            || mr["sha"] != candidate
+            || mr["draft"] != false
+            || gitlab_head_pipeline(&mr).is_none_or(|pipeline| pipeline["status"] != "success")
+        {
+            return Err(ForgeError::Read(
+                "GitLab MR head, status or checks changed; merge was not sent.".into(),
+            ));
+        }
+        let actual = PublishForge::base(self, dest)?;
+        if actual != base {
+            return Err(ForgeError::Stale { actual });
+        }
+        // GitLab guards the head, not the base. Do not schedule a merge
+        // against an unverified future target.
+        let result = self
+            .call(&[
+                "api",
+                &format!("{path}/merge_requests/{number}/merge"),
+                "--method",
+                "PUT",
+                "-f",
+                &format!("sha={candidate}"),
+                "-F",
+                "squash=false",
+                "-F",
+                "should_remove_source_branch=false",
+            ])
+            .map_err(write_error)?;
+        if result["iid"].as_u64() != Some(number) {
+            return Err(ForgeError::LostResponse);
+        }
+        Ok(())
+    }
+
+    fn failed_log(
+        &self,
+        dest: &Destination,
+        number: u64,
+        check: &Check,
+    ) -> Result<Option<String>, ForgeError> {
+        let (token, change) = publish_change(dest, number);
+        Forge::failed_log(self, &token, &change, check)
     }
 }
 
@@ -684,41 +1019,7 @@ impl PublishForge for GhCli {
     }
 
     fn fetch_base(&self, dest: &Destination, repo: &std::path::Path) -> Result<(), ForgeError> {
-        let bare = Bare::new()?;
-        let target = format!("refs/heads/{}:refs/heads/base", dest.target.branch);
-        bare.git(&[
-            "fetch",
-            "--no-tags",
-            "--no-recurse-submodules",
-            &push_repo(dest),
-            &target,
-        ])?;
-        let repo = repo
-            .to_str()
-            .ok_or_else(|| ForgeError::Read("Repository path is not UTF-8.".into()))?;
-        let source = url::Url::from_directory_path(&bare.0)
-            .map_err(|_| ForgeError::Read("Invalid publisher scratch path.".into()))?;
-        run(
-            "git",
-            &[
-                "-C",
-                repo,
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "protocol.allow=never",
-                "-c",
-                "protocol.file.allow=always",
-                "fetch",
-                "--no-tags",
-                "--no-recurse-submodules",
-                source.as_str(),
-                "refs/heads/base",
-            ],
-            call_timeout(),
-        )
-        .map_err(read_error)?;
-        Ok(())
+        fetch_publish_base(dest, repo)
     }
 
     fn push(
@@ -729,32 +1030,7 @@ impl PublishForge for GhCli {
         candidate: &str,
         previous: Option<&str>,
     ) -> Result<(), ForgeError> {
-        let bare = Bare::new()?;
-        bare.link_objects(repo)?;
-        let url = push_repo(dest);
-        let branch = format!("refs/heads/{branch}");
-        let found = bare.git(&["ls-remote", "--refs", &url, &branch])?;
-        let head = found.split_whitespace().next();
-        if head == Some(candidate) {
-            return Ok(());
-        }
-        if head != previous {
-            return Err(ForgeError::Read(
-                "The source branch changed outside the publisher; nothing was overwritten.".into(),
-            ));
-        }
-        let lease = format!(
-            "--force-with-lease={branch}:{}",
-            previous.unwrap_or_default()
-        );
-        bare.git(&[
-            "push",
-            &lease,
-            "--porcelain",
-            &url,
-            &format!("{candidate}:{branch}"),
-        ])?;
-        Ok(())
+        push_publish_candidate(dest, repo, branch, candidate, previous)
     }
 
     fn open(

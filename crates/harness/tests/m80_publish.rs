@@ -482,6 +482,143 @@ fn failures_requeue_with_a_log_and_closed_prs_require_operator_action() {
 }
 
 #[test]
+#[cfg(unix)]
+fn gitlab_cli_publishes_the_sealed_head_after_its_own_pipeline() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    // Confine fake CLI PATH and credentials to this test's subprocess.
+    if let Some(dir) = std::env::var_os("M80_GITLAB_CLI_FIXTURE") {
+        let dir = Path::new(&dir);
+        let (f, _) = Fixture::mocked(ForgeKind::GitLab);
+        f.repo.git_ok(&["branch", "-M", "main"]);
+        let f = Fixture::enroll(
+            f.repo,
+            Controller::open_fixture(&Controller::scratch("m80-glab"), 1).unwrap(),
+        );
+        let base = f.repo.head();
+        std::fs::write(dir.join("base"), &base).unwrap();
+        let (card, sha) = f.approve("auto_merge", "src/lib.rs", "= 7", "= 8");
+
+        f.step(0); // GitLab accepts the MR, but the CLI loses the response.
+        f.step(6); // Recover by source branch, without creating a second MR.
+        let opened = f.publication(&card);
+        assert_eq!(opened["state"], "pr_open", "{opened}");
+        assert_eq!(opened["number"], 7);
+        assert_eq!(opened["candidate_revision"], sha);
+
+        f.step(12); // An older green pipeline does not authorize this head.
+        assert_eq!(f.publication(&card)["state"], "waiting_on_checks");
+        std::fs::write(dir.join("phase"), "skipped").unwrap();
+        f.step(18);
+        assert_eq!(f.publication(&card)["state"], "waiting_on_checks");
+        std::fs::write(dir.join("phase"), "success").unwrap();
+        f.step(24);
+        let merged = f.publication(&card);
+        assert_eq!(merged["state"], "merged", "{merged}");
+        assert_eq!(merged["merge_commit"], "c".repeat(40));
+        assert_eq!(
+            request(&f.api, "GET", &format!("/api/cards/{card}"), Value::Null).1["status"],
+            "done"
+        );
+
+        f.repo.git_ok(&["restore", "src/lib.rs"]);
+        for file in ["pushed", "created", "merged"] {
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
+        std::fs::write(dir.join("manual"), "").unwrap();
+        let (manual_card, _) = f.approve("approval", "src/lib.rs", "= 7", "= 9");
+        f.step(0);
+        f.step(6);
+        f.step(12);
+        let waiting = f.publication(&manual_card);
+        assert_eq!(waiting["state"], "waiting_for_review", "{waiting}");
+        assert_eq!(waiting["number"], 8);
+        assert_eq!(
+            waiting["reason"],
+            "Waiting for a maintainer to merge on GitLab (Entropy can't confirm which revision was approved)"
+        );
+        assert!(
+            !dir.join("merged").exists(),
+            "Entropy merged without approval"
+        );
+        std::fs::write(dir.join("merged"), "").unwrap(); // A maintainer merged on GitLab.
+        f.step(28);
+        let merged = f.publication(&manual_card);
+        assert_eq!(merged["state"], "merged", "{merged}");
+        assert_eq!(merged["merge_commit"], "c".repeat(40));
+        assert!(merged["reason"].is_null(), "{merged}");
+        assert_eq!(
+            request(
+                &f.api,
+                "GET",
+                &format!("/api/cards/{manual_card}"),
+                Value::Null
+            )
+            .1["status"],
+            "done"
+        );
+
+        f.repo.git_ok(&["restore", "src/lib.rs"]);
+        for file in ["pushed", "created", "merged", "manual"] {
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
+        std::fs::write(dir.join("phase"), "failed").unwrap();
+        let (failed_card, _) = f.approve("auto_merge", "src/lib.rs", "= 7", "= 10");
+        f.step(0);
+        f.step(6);
+        f.step(12);
+        let failed = f.publication(&failed_card);
+        assert_eq!(failed["state"], "failed", "{failed}");
+        let path = format!("/api/cards/{failed_card}");
+        assert_eq!(
+            request(&f.api, "GET", &path, Value::Null).1["status"],
+            "ready"
+        );
+        let (_, events) = request(&f.api, "GET", &format!("{path}/events"), Value::Null);
+        assert!(events.as_array().unwrap().iter().any(|event| {
+            event["kind"] == "forge.wait_resolved"
+                && event["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("fixture job failed"))
+        }));
+        assert!(!dir.join("merged").exists());
+        return;
+    }
+
+    let scratch = DisposableRepo::new("m80-cli");
+    let dir = &scratch.root;
+    let real_git = Command::new("which").arg("git").output().unwrap();
+    assert!(real_git.status.success());
+    std::fs::write(dir.join("real-git"), real_git.stdout).unwrap();
+    for (name, script) in [
+        ("git", include_str!("fixtures/m80_gitlab_git.py")),
+        ("glab", include_str!("fixtures/m80_gitlab_cli.py")),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::join_paths(
+        std::iter::once(dir.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "gitlab_cli_publishes_the_sealed_head_after_its_own_pipeline",
+            "--nocapture",
+        ])
+        .env("PATH", path)
+        .env("M80_GITLAB_CLI_FIXTURE", dir)
+        .env("GITLAB_TOKEN", "fixture-token-for-a-different-host")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
 #[ignore = "writes only to the operator-approved GitHub test repository"]
 fn live_controller_publication() {
     let path = std::env::var("M80_LIVE_REPO").expect("set M80_LIVE_REPO to the test clone");
