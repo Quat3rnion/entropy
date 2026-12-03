@@ -236,6 +236,11 @@ impl Tasks<'_> {
                 project,
                 goal,
                 self.options.task_attachments,
+                self.ctx
+                    .services
+                    .profile
+                    .as_deref()
+                    .map_or(crate::profiles::GENERAL, |p| &p.id),
             )
             .map_err(|e| err(e.to_string()))?;
         let card = self.options.interactions.and_then(|scope| scope.card_id);
@@ -347,13 +352,20 @@ impl Tasks<'_> {
             }
             let mut advertised = allowlists.clone();
             advertised.push(agent.tool_allow.clone());
-            let schemas = schemas(
+            let mut schemas = schemas(
                 self.controller,
                 &parent.project,
                 &agent.name,
                 &advertised,
                 &ancestors,
             )?;
+            if let Some(profile) = &self.ctx.services.profile {
+                schemas.retain(|schema| {
+                    schema["name"]
+                        .as_str()
+                        .is_some_and(|name| profile.tool_available(name))
+                });
+            }
             let cancellation = Cancellation::new(&self.controller.sessions, &child.id);
             let (sender, receiver) = mpsc::channel();
             let policy = ProjectPolicy {
@@ -396,7 +408,20 @@ impl Tasks<'_> {
                 .board
                 .project(&parent.project)
                 .map_err(|e| e.to_string())?;
-            instructions.load_initial(&self.controller.dir, &project.instructions);
+            let instruction_root = self.ctx.services.profile.as_deref().map_or_else(
+                || self.controller.dir.clone(),
+                |p| p.instruction_root(&self.controller.dir),
+            );
+            instructions.load_initial(&instruction_root, &project.instructions);
+            let context =
+                if let Some(profile) = ctx.services.profile.as_deref().filter(|p| p.specialist()) {
+                    let mut context = self.controller.profile_context(profile, prompt)?;
+                    self.controller
+                        .append_profile_skills(profile, prompt, &mut context);
+                    context
+                } else {
+                    String::new()
+                };
             let observer = move |event| {
                 let _ = sender.send(event);
             };
@@ -414,6 +439,8 @@ impl Tasks<'_> {
                         usage: Some(&self.controller.usage),
                         usage_kind: UsageKind::Subagent,
                         permissions: Some(&self.controller.permissions),
+                        permission_ceilings: self.options.permission_ceilings,
+                        system_extra: (!context.is_empty()).then_some(context.as_str()),
                         plugins: Some(&self.controller.plugins),
                         approval_wait: self.options.approval_wait,
                         interaction_wait: self.options.interaction_wait,

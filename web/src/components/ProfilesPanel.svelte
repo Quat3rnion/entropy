@@ -1,0 +1,148 @@
+<script>
+  import {onMount} from 'svelte';
+  import Combo from './Combo.svelte';
+  import ConfirmButton from './ConfirmButton.svelte';
+  import InfoNote from './InfoNote.svelte';
+  import RoleNeed from './RoleNeed.svelte';
+  import PhaseModelFields from './PhaseModelFields.svelte';
+  import {api, enc, post, put} from '../lib/api.js';
+  import {ui, need, submit} from '../lib/store.svelte.js';
+  import {profileNameProblem, profilesPath} from '../lib/profiles.js';
+  import {targetLabel} from '../lib/phaseModels.js';
+
+  let {project} = $props();
+  const path = $derived(profilesPath(project));
+  const required = $derived(need('POST', path));
+  let data = $state(null), choices = $state(null), loadError = $state(null), writeError = $state('');
+  let draft = $state(null), editing = $state(''), cloning = $state(false), rules = $state('');
+  const agents = $derived([...new Set([choices?.orchestrator, ...(choices?.agents ?? []).map(row => row.name)].filter(Boolean))]
+    .map(name => ({value: name, label: name})));
+  const skillName = id => choices?.skills?.find(skill => skill.id === id)?.name ?? 'Unavailable skill';
+  const nameProblem = $derived(draft ? profileNameProblem(draft.name) : '');
+  const permissionProblem = $derived.by(() => {
+    if (!draft || cloning) return '';
+    try { return Array.isArray(JSON.parse(rules)) ? '' : 'Enter tool rules as a JSON array.'; }
+    catch { return 'Enter valid JSON for the tool rules.'; }
+  });
+
+  async function load() {
+    loadError = null;
+    try { [data, choices] = await Promise.all([api(path), api(`${path}/choices`)]); }
+    catch (error) { loadError = error; }
+  }
+  onMount(load);
+
+  function edit(row, clone = false) {
+    writeError = '';
+    cloning = clone;
+    editing = row?.id ?? '';
+    draft = {
+      name: clone ? '' : row?.name ?? '', description: row?.description ?? '', avatar: row?.avatar ?? '',
+      agent: row?.agent ?? '', model: row?.model ?? null, planner_model: row?.planner_model ?? null, editor_model: row?.editor_model ?? null,
+      skill_ids: [...(row?.skill_ids ?? [])], secret_refs: [...(row?.secret_refs ?? [])],
+      permissions: {default: row?.permissions?.default ?? 'deny', order: row?.permissions?.order ?? 'last_match'}
+    };
+    rules = JSON.stringify(row?.permissions?.rules ?? [], null, 2);
+  }
+  async function write(action, message, target) {
+    writeError = '';
+    const good = await submit(action, message, target);
+    if (!good) { writeError = ui.failure; return false; }
+    await load();
+    return true;
+  }
+  async function save() {
+    if (required || nameProblem || permissionProblem) return;
+    const name = draft.name.trim();
+    const body = {...$state.snapshot(draft), name, agent: draft.agent || null, permissions: {...draft.permissions, rules: cloning ? [] : JSON.parse(rules)}};
+    if (await write(() => cloning ? post(`${path}/${enc(editing)}/clone`, {name}) :
+      editing ? put(`${path}/${enc(editing)}`, body) : post(path, body), 'Profile saved.', name)) draft = null;
+  }
+  const profileSchedules = id => (data?.schedules ?? []).filter(schedule => schedule.profile_id === id);
+</script>
+
+<section class="panel" aria-labelledby="profiles-heading" data-profiles>
+  <header><h2 id="profiles-heading">Profiles</h2>
+    <div class="cluster"><button class="btn small" onclick={load}>Refresh</button>
+      <button class="btn small primary" disabled={ui.busy || !!required || !choices} onclick={() => edit(null)}>Create profile</button>
+      <RoleNeed need={required} what="change profiles" />
+    </div>
+  </header>
+  <div class="body">
+    {#if writeError}<p class="note bad slim" role="alert" data-row-error>{writeError}</p>{/if}
+    {#if loadError}
+      <p class="note {loadError.status === 404 ? 'warn' : 'bad'}" role={loadError.status === 404 ? 'status' : 'alert'}>
+        {loadError.status === 404 ? 'This controller does not have a profiles endpoint.' : loadError.message}
+      </p>
+    {:else if !data}<p class="hint" role="status">Loading profiles…</p>
+    {:else if !data.profiles.length}<p class="hint">No profiles loaded.</p>
+    {:else}
+      <ul class="plain stack tight">
+        {#each data.profiles as row (row.id)}
+          <li class="item-card" data-profile={row.id}>
+            <div class="between"><b class="wrap-any">{row.avatar ? `${row.avatar} ` : ''}{row.name}</b>{#if row.archived}<span class="badge plain">Archived</span>{/if}</div>
+            {#if row.description}<p class="wrap-any">{row.description}</p>{/if}
+            <dl class="kv small-kv">
+              <dt>Memory</dt><dd>{row.id === 'general' ? 'Existing controller memory' : 'Private to this profile'}</dd>
+              <dt>Agent</dt><dd>{row.agent || choices?.orchestrator || 'Project default'}</dd>
+              <dt>Models</dt><dd>{targetLabel(row.model) || 'Default'}{row.planner_model ? ` · Planner: ${targetLabel(row.planner_model)}` : ''}{row.editor_model ? ` · Editor: ${targetLabel(row.editor_model)}` : ''}</dd>
+              <dt>Tools</dt><dd>{row.id === 'general' ? 'Existing tool policy' : `${row.permissions.default} by default · ${row.permissions.rules.length} rules`}</dd>
+              <dt>Skills</dt><dd>{row.id === 'general' ? 'Existing catalog access' : row.skill_ids.map(skillName).join(', ') || 'None'}</dd>
+              <dt>Secret references</dt><dd>{row.id === 'general' ? 'Existing project references' : row.secret_refs.join(', ') || 'None'}</dd>
+              <dt>Schedules</dt><dd>{profileSchedules(row.id).length} {profileSchedules(row.id).length === 1 ? 'schedule' : 'schedules'}</dd>
+            </dl>
+            {#if row.permissions.rules.length}
+              <details class="disclosure"><summary>Tool rules</summary>
+                <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+                <pre class="dbody" tabindex="0" aria-label="Profile tool rules">{JSON.stringify(row.permissions.rules, null, 2)}</pre>
+              </details>
+            {/if}
+            {#if row.id !== 'general'}
+              <div class="cluster row-acts">
+                {#if !row.archived}<button class="btn small" disabled={ui.busy || !!required} onclick={() => edit(row)}>Edit</button>{/if}
+                <button class="btn small" disabled={ui.busy || !!required} onclick={() => edit(row, true)}>Clone</button>
+                {#if !row.archived}<ConfirmButton small label="Archive" confirmLabel="Confirm archive" disabled={ui.busy || !!required}
+                  onconfirm={() => write(() => post(`${path}/${enc(row.id)}/archive`, {}), 'Profile archived.', row.name)} />{/if}
+              </div>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </div>
+</section>
+
+{#if draft}
+  <section class="panel" aria-labelledby="profile-edit">
+    <header><h2 id="profile-edit">{cloning ? 'Clone profile' : editing ? 'Edit profile' : 'Create profile'}</h2></header>
+    <form class="body form" onsubmit={event => { event.preventDefault(); save(); }}>
+      <label class="field"><span>Profile name</span><input bind:value={draft.name} required maxlength="48" /></label>
+      {#if nameProblem}<p class="hint bad-t" data-problem>{nameProblem}</p>{/if}
+      {#if cloning}<p class="hint">The clone copies settings. It starts with empty memory and no schedules.</p>
+      {:else}
+        <label class="field"><span>Description</span><textarea bind:value={draft.description} rows="2" maxlength="2000"></textarea></label>
+        <label class="field"><span>Avatar (short text or emoji)</span><input bind:value={draft.avatar} maxlength="16" /></label>
+        <Combo label="Default agent" bind:value={draft.agent} options={agents} clearable placeholder="Use the orchestrator" empty="No agents loaded." />
+        <PhaseModelFields {project} bind:model={draft.model} bind:planner={draft.planner_model} bind:editor={draft.editor_model} defaultField disabled={!!required} />
+        <label class="field"><span>Default tool permission <InfoNote topic="profile tool permissions">These rules can only restrict the existing project and agent policy. Commands require isolation and cannot use host networking.</InfoNote></span>
+          <select bind:value={draft.permissions.default}><option value="deny">Deny</option><option value="ask">Ask</option><option value="allow">Allow</option></select>
+        </label>
+        <label class="field"><span>Tool rules (JSON array)</span><textarea bind:value={rules} rows="3" spellcheck="false"></textarea></label>
+        {#if permissionProblem}<p class="hint bad-t" data-problem>{permissionProblem}</p>{/if}
+        <fieldset class="field"><legend>Trusted skills</legend>
+          {#each choices?.skills ?? [] as skill (skill.id)}
+            <label class="check"><input type="checkbox" value={skill.id} bind:group={draft.skill_ids} /> {skill.name}</label>
+          {:else}<p class="hint">No enabled trusted skills in this project.</p>{/each}
+        </fieldset>
+        <fieldset class="field"><legend>Stored secret references</legend>
+          <p class="note warn slim">Granting a reference lets this profile use its stored credential in commands. This page does not show secret values.</p>
+          {#each choices?.secret_refs ?? [] as name (name)}
+            <label class="check"><input type="checkbox" value={name} bind:group={draft.secret_refs} /> {name}</label>
+          {:else}<p class="hint">No stored secret references in this project.</p>{/each}
+        </fieldset>
+      {/if}
+      <div class="cluster"><button class="btn primary" disabled={ui.busy || !!required || !!nameProblem || !!permissionProblem}>Save profile</button>
+        <button type="button" class="btn" onclick={() => (draft = null)}>Cancel</button></div>
+    </form>
+  </section>
+{/if}

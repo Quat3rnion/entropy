@@ -26,6 +26,7 @@ fn policy(mode: Policy) -> ProjectPolicy {
 
 fn card() -> Card {
     Card {
+        owner_profile: "general".into(),
         id: "fix-parser".into(),
         project_id: target().project_id,
         title: "Fix parser".into(),

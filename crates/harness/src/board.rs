@@ -86,6 +86,8 @@ fn project_instructions(row: &rusqlite::Row<'_>) -> rusqlite::Result<Vec<String>
 pub struct Card {
     pub id: String,
     pub project_id: String,
+    #[serde(default = "crate::profiles::general_id")]
+    pub owner_profile: String,
     pub title: String,
     pub body: String,
     pub status: CardStatus,
@@ -818,6 +820,7 @@ impl Board {
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("card-{}", Uuid::new_v4())),
             project_id: project_id.to_string(),
+            owner_profile: crate::profiles::general_id(),
             title: title.to_string(),
             body: body.to_string(),
             status,
@@ -968,6 +971,38 @@ impl Board {
     pub fn card(&self, id: &str) -> Result<Card, BoardError> {
         let conn = self.lock()?;
         Self::card_in(&conn, id)
+    }
+
+    pub(crate) fn set_owner_profile(&self, id: &str, profile: &str) -> Result<Card, BoardError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        let mut card = Self::card_in(&tx, id)?;
+        let delegated: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM delegated_assignments WHERE card_id=?1 OR parent_id=?1)",
+            [id], |row| row.get(0),
+        ).map_err(board_io)?;
+        Self::reject_queued_model(&tx, id)?;
+        if !matches!(
+            card.status,
+            CardStatus::Draft
+                | CardStatus::Triage
+                | CardStatus::Todo
+                | CardStatus::Blocked
+                | CardStatus::Ready
+        ) || card.recipe.is_some()
+            || delegated
+        {
+            return Err(BoardError::Io(
+                "Only an idle, standalone card can change its owner profile.".into(),
+            ));
+        }
+        card.owner_profile = profile.into();
+        Self::save(&tx, &card)?;
+        Self::event(&tx, id, "card.owner_profile", profile)?;
+        tx.commit().map_err(board_io)?;
+        Ok(card)
     }
 
     /// Inspect a card. This records an event but reserves no attempt and

@@ -20,6 +20,7 @@
   import Markdown from './Markdown.svelte';
   import ContractPanel from './ContractPanel.svelte';
   import CardSchedule from './CardSchedule.svelte';
+  import CardProfile from './CardProfile.svelte';
   import CardAutoRun from './CardAutoRun.svelte';
   import CardBestOf from './CardBestOf.svelte';
   import CardPlan from './CardPlan.svelte';
@@ -129,6 +130,7 @@
             <dt>Created</dt><dd><time datetime={card.created_at} title={clock(card.created_at)}>{relTime(card.created_at)}</time></dd>
             <dt>Context</dt><dd data-card-context><span class="cluster">{#if ui.cardCtxError && !ui.cardCtx}<span class="bad-t" role="alert">Could not be read: {ui.cardCtxError}</span>{:else if ui.cardCtx === null}<span class="faint">loading...</span>{:else}<ContextMeter snap={cardContextOf(card.id)} empty="text" name="Card context" />{/if}<SpendMark row={cardSpendingOf(card.id)} badge /></span></dd>
           </dl>
+          {#if card.owner_profile}{#key card.id}<CardProfile {card} locked={bestOfActive || launching === card.id} />{/key}{/if}
           <h3>Spending limit</h3>
           {#key card.id}<SpendingForm id={card.id} name={card.title} />{/key}
           {#if card.recipe}{#key card.id}<CardRecipe {card} />{/key}

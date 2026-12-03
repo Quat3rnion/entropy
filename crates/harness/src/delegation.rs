@@ -74,6 +74,7 @@ pub(crate) struct AssignmentRecord {
 impl AssignmentRecord {
     pub fn make_card(&self, parent: &Card) -> Card {
         Card {
+            owner_profile: parent.owner_profile.clone(),
             id: format!("card-{}", uuid::Uuid::new_v4()),
             project_id: parent.project_id.clone(),
             title: self.spec.title.clone(),
@@ -381,6 +382,7 @@ pub(crate) fn call(
                         project,
                         run.chat_input,
                         run.chat_attachments,
+                        crate::profiles::GENERAL,
                     )
                 })
                 .transpose()

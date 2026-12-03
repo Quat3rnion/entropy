@@ -5,6 +5,7 @@
   import AccessPanel from './AccessPanel.svelte';
   import RoleNeed from './RoleNeed.svelte';
   import SchedulesPanel from './SchedulesPanel.svelte';
+  import ProfilesPanel from './ProfilesPanel.svelte';
   import NotificationsPanel from './NotificationsPanel.svelte';
   import RuntimePanel from './RuntimePanel.svelte';
   import LspPanel from './LspPanel.svelte';
@@ -33,7 +34,7 @@
   const GROUPS = [
     ['Controller', 'Global', 'These settings belong to the controller and apply to every project.', [['health', 'Health'], ['security', 'Security'], ['auth', 'Access'], ['notifications', 'Notifications'], ['usage', 'Usage'], ['runtime', 'Runtime'], ['lsp', 'Language servers']]],
     ['Models and agents', 'Global and project', 'Providers and tool permissions are global. Agents are global, and a project can override one by name.', [['providers', 'Providers'], ['agents', 'Agents'], ['permissions', 'Tool permissions']]],
-    ['Project', 'Project', 'These settings belong to the open project.', [['location', 'Project location'], ['project', 'Publication policy'], ['forge-activity', 'Forge activity'], ['environments', 'Environments'], ['spending', 'Spending limits'], ['schedules', 'Schedules']]],
+    ['Project', 'Project', 'These settings belong to the open project.', [['location', 'Project location'], ['project', 'Publication policy'], ['forge-activity', 'Forge activity'], ['environments', 'Environments'], ['spending', 'Spending limits'], ['profiles', 'Profiles'], ['schedules', 'Schedules']]],
     ['This browser', 'Browser only', 'These live in this browser or this tab. The controller does not keep them.', [['display', 'Display'], ['receipts', "This tab's action log"]]]
   ];
   // Sections whose changes need the admin role while sign-in is on (lib/auth.js mirrors the controller's table).
@@ -134,6 +135,10 @@
 
     {:else if ui.cc === 'schedules'}
       <SchedulesPanel />
+
+    {:else if ui.cc === 'profiles'}
+      {#if ui.project}{#key ui.project}<ProfilesPanel project={ui.project} />{/key}
+      {:else}<p class="hint">Open a project to manage its profiles.</p>{/if}
 
     {:else if ui.cc === 'spending'}
       <section class="panel" aria-labelledby="spending-h">

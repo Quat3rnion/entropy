@@ -61,6 +61,7 @@ pub struct ToolResult {
 /// explicitly when a service is missing; they never fabricate a result.
 #[derive(Clone, Default)]
 pub struct ToolServices<'a> {
+    pub profile: Option<Arc<crate::profiles::Profile>>,
     pub memory: Option<Arc<MemoryGraphStore>>,
     pub extensions: Option<Arc<ExtensionManager>>,
     pub schedules: Option<Arc<crate::scheduler::ScheduleStore>>,
@@ -386,7 +387,7 @@ impl Builtin {
                 revision: None,
             })
         };
-        let (kind, payload) = match self {
+        let (kind, mut payload) = match self {
             Self::AskOperator => {
                 let prompt = Self::arg_str(args, "prompt")?;
                 (
@@ -526,6 +527,9 @@ impl Builtin {
             }
             _ => unreachable!(),
         };
+        if let Some(profile) = ctx.services.profile.as_deref().filter(|p| p.specialist()) {
+            payload["profile_id"] = json!(profile.id);
+        }
         let item = controller
             .interactions
             .create(
@@ -1118,7 +1122,7 @@ impl Builtin {
                         crate::terminal::Terminal::open(
                             state,
                             project,
-                            agent,
+                            &agent,
                             session,
                             terminal_name(args)?,
                         )
@@ -1134,7 +1138,7 @@ impl Builtin {
                             crate::workstation::Workstation::open(
                                 state,
                                 project,
-                                agent,
+                                &agent,
                                 &sandbox.settings.workstation,
                                 true,
                             )?
@@ -1202,7 +1206,7 @@ impl Builtin {
                             .interaction
                             .controller
                             .secrets
-                            .resolve_named(project, name)
+                            .resolve_for_profile(project, name, ctx.services.profile.as_deref())
                             .map_err(ToolError::Workspace)?;
                         process = process.with_secret_env(env, value);
                     }
@@ -1289,7 +1293,7 @@ impl Builtin {
                     let output = crate::terminal::Terminal::manage(
                         state,
                         project,
-                        agent,
+                        &agent,
                         session,
                         terminal_name(args)?,
                         Self::arg_str(args, "action")?,
@@ -1548,6 +1552,10 @@ impl Builtin {
                                 project,
                                 run.chat_input,
                                 run.chat_attachments,
+                                ctx.services
+                                    .profile
+                                    .as_deref()
+                                    .map_or(crate::profiles::GENERAL, |p| &p.id),
                             )
                             .ok()
                             .map(|session| session.id)
@@ -1795,13 +1803,17 @@ fn terminal_scope<'a>(
     ctx: &'a ToolContext<'_>,
     run: Option<&'a ToolRun<'_>>,
     sandbox: &'a Sandbox,
-) -> Option<(&'a Path, &'a str, &'a str, &'a str)> {
+) -> Option<(&'a Path, &'a str, std::borrow::Cow<'a, str>, &'a str)> {
     let state = sandbox.state_dir.as_deref()?;
     let project = ctx.services.project.as_deref()?;
     let agent = run
         .map(|run| run.agent)
         .or(ctx.services.agent.as_deref())
         .unwrap_or(&ctx.owner);
+    let agent = ctx.services.profile.as_deref().map_or_else(
+        || std::borrow::Cow::Borrowed(agent),
+        |p| p.workstation_agent(agent),
+    );
     let session = run
         .and_then(|run| run.interaction.session_id)
         .or_else(|| {
@@ -2146,6 +2158,16 @@ pub(crate) fn validate_skill(content: &str) -> Result<(), ToolError> {
 }
 
 fn call_skill_manage(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+    if ctx
+        .services
+        .profile
+        .as_deref()
+        .is_some_and(crate::profiles::Profile::specialist)
+    {
+        return Err(ToolError::Workspace(
+            "Only General can propose changes to the project skill catalog.".into(),
+        ));
+    }
     let manager = ctx
         .services
         .extensions
@@ -2253,6 +2275,12 @@ fn call_skills_list(ctx: &ToolContext) -> Result<ToolResult, ToolError> {
         .map_err(ToolError::Workspace)?;
     let summary: Vec<Value> = records
         .into_iter()
+        .filter(|record| {
+            ctx.services
+                .profile
+                .as_deref()
+                .is_none_or(|profile| profile.can_use_skill(record))
+        })
         .map(|record| {
             json!({
                 "id": record.id, "name": record.name, "scope": record.scope,
@@ -2275,7 +2303,20 @@ fn call_skill_view(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolEr
         .ok_or_else(|| ToolError::Workspace("no extension manager".to_string()))?;
     let name = string_arg(args, "name")?;
     let scope = skill_scope(ctx, args["scope"].as_str())?;
-    let record = find_skill(manager, name, &scope)?;
+    let record = if let Some(profile) = ctx.services.profile.as_deref().filter(|p| p.specialist()) {
+        manager
+            .list(None, Some(ExtensionKind::Skill))
+            .map_err(ToolError::Workspace)?
+            .into_iter()
+            .find(|record| {
+                record.name == name && record.scope == scope && profile.can_use_skill(record)
+            })
+            .ok_or_else(|| {
+                ToolError::Workspace("That skill is not granted to the active profile.".into())
+            })?
+    } else {
+        find_skill(manager, name, &scope)?
+    };
     Ok(ToolResult {
         output: json!({
             "id": record.id, "name": record.name, "scope": record.scope,
@@ -2480,6 +2521,11 @@ fn call_schedule(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolErro
         .as_ref()
         .ok_or_else(|| ToolError::Workspace("no schedule store".to_string()))?;
     let action = string_arg(args, "action")?;
+    let profile = ctx
+        .services
+        .profile
+        .as_deref()
+        .map_or(crate::profiles::GENERAL, |p| &p.id);
     // An agent may only act inside its own project.
     let project = match (ctx.services.project.as_deref(), args["project_id"].as_str()) {
         (Some(owned), Some(requested)) if owned != requested => {
@@ -2494,10 +2540,11 @@ fn call_schedule(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolErro
         "list" => {
             let mut schedules = store.list(project).map_err(ToolError::Workspace)?;
             schedules.retain(|s| {
-                !matches!(
-                    s.target,
-                    ScheduleTarget::Goal { .. } | ScheduleTarget::Recipe { .. }
-                )
+                s.profile_id == profile
+                    && !matches!(
+                        s.target,
+                        ScheduleTarget::Goal { .. } | ScheduleTarget::Recipe { .. }
+                    )
             });
             serde_json::to_string(&schedules).unwrap_or_default()
         }
@@ -2514,23 +2561,37 @@ fn call_schedule(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolErro
             let target: ScheduleTarget =
                 serde_json::from_value(args.get("target").cloned().unwrap_or(Value::Null))
                     .map_err(|e| ToolError::BadArguments(e.to_string()))?;
-            let created = match target {
+            match &target {
                 ScheduleTarget::Goal { .. } | ScheduleTarget::Recipe { .. } => {
                     return Err(ToolError::BadArguments(
                         "Only the operator can manage goal or recipe schedules.".into(),
                     ));
                 }
-                ScheduleTarget::Card { id } => store.create(&id, project, kind, Utc::now()),
+                ScheduleTarget::Card { id } => {
+                    let board = ctx
+                        .board
+                        .as_ref()
+                        .ok_or_else(|| ToolError::Workspace("no board".into()))?;
+                    let card = board
+                        .card(id)
+                        .map_err(|err| ToolError::Workspace(err.to_string()))?;
+                    if card.project_id != project || card.owner_profile != profile {
+                        return Err(ToolError::BadArguments(
+                            "Choose a card owned by the active profile.".into(),
+                        ));
+                    }
+                }
                 ScheduleTarget::Prompt { text } => {
                     if text.trim().is_empty() {
                         return Err(ToolError::BadArguments(
                             "a prompt schedule needs text".to_string(),
                         ));
                     }
-                    store.create_prompt(project, &text, kind, Utc::now())
                 }
-            }
-            .map_err(ToolError::Workspace)?;
+            };
+            let created = store
+                .create_for_profile(&target, project, kind, Utc::now(), profile)
+                .map_err(ToolError::Workspace)?;
             serde_json::to_string(&created).unwrap_or_default()
         }
         "run" | "enable" | "delete" => {
@@ -2539,6 +2600,11 @@ fn call_schedule(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolErro
                 .get(id)
                 .map_err(ToolError::Workspace)?
                 .ok_or_else(|| ToolError::Workspace(format!("no schedule '{id}'")))?;
+            if project.is_some_and(|project| schedule.project_id != project)
+                || schedule.profile_id != profile
+            {
+                return Err(ToolError::Workspace(format!("no schedule '{id}'")));
+            }
             if matches!(
                 schedule.target,
                 ScheduleTarget::Goal { .. } | ScheduleTarget::Recipe { .. }
@@ -3068,6 +3134,16 @@ impl ToolRegistry {
         let builtin = self.known.get(name).copied().ok_or_else(|| {
             ToolError::Missing(format!("{name} (available: {})", self.names().join(", ")))
         })?;
+        if ctx
+            .services
+            .profile
+            .as_deref()
+            .is_some_and(|profile| !profile.tool_available(name))
+        {
+            return Err(ToolError::EgressDenied(format!(
+                "{name} is denied by the active profile"
+            )));
+        }
         let plan_read_only = run.is_some_and(|run| run.plan_read_only);
         crate::tool_permissions::CallPolicy::check_plan(plan_read_only, name, args)
             .map_err(ToolError::EgressDenied)?;
@@ -3085,6 +3161,9 @@ impl ToolRegistry {
         };
         settings.offline |= egress.policy == NetworkPolicy::Offline;
         settings.local_only |= egress.policy == NetworkPolicy::LocalOnly;
+        if let Some(profile) = &ctx.services.profile {
+            profile.restrict_sandbox(&mut settings);
+        }
         if (builtin.needs_network() || (plan_read_only && builtin == Builtin::ProviderSearch))
             && settings.network_forbidden()
         {
@@ -3152,6 +3231,21 @@ impl ToolRegistry {
                 .map(|run| run.interaction.controller.dir.clone())
                 .or_else(|| ctx.services.state_dir.clone()),
         };
+        if sandbox.holds_profile_state()
+            && matches!(
+                builtin,
+                Builtin::Read
+                    | Builtin::Glob
+                    | Builtin::Grep
+                    | Builtin::Edit
+                    | Builtin::Symbol
+                    | Builtin::RepoMap
+            )
+        {
+            sandbox
+                .assert_root(&ctx.root)
+                .map_err(ToolError::Workspace)?;
+        }
         let attachment_session = ctx
             .services
             .attachment_scope

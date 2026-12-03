@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use uuid::Uuid;
 
-const COLUMNS: &str = "id, card_id, project_id, target, kind, enabled, next_seconds, next_nanos, last_seconds, last_nanos";
+const COLUMNS: &str = "id, card_id, project_id, target, kind, enabled, next_seconds, next_nanos, last_seconds, last_nanos, profile_id";
 
 /// What a schedule executes when it is due. A card is readied and dispatched;
 /// a prompt is sent to orchestrator chat with the configured model.
@@ -42,6 +42,8 @@ pub struct Schedule {
     pub id: String,
     pub card_id: String,
     pub project_id: String,
+    #[serde(default = "crate::profiles::general_id")]
+    pub profile_id: String,
     pub target: ScheduleTarget,
     pub kind: ScheduleKind,
     pub enabled: bool,
@@ -63,6 +65,7 @@ impl ScheduleStore {
                  id TEXT PRIMARY KEY NOT NULL,
                  card_id TEXT NOT NULL,
                  project_id TEXT NOT NULL,
+                 profile_id TEXT NOT NULL DEFAULT 'general',
                  target TEXT NOT NULL DEFAULT '',
                  kind TEXT NOT NULL,
                  enabled INTEGER NOT NULL,
@@ -81,6 +84,21 @@ impl ScheduleStore {
             [],
         );
         crate::goals::initialize(&conn)?;
+        if conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('schedules') WHERE name='profile_id'",
+                [],
+                |row| row.get::<_, u32>(0),
+            )
+            .map_err(|e| e.to_string())?
+            == 0
+        {
+            conn.execute(
+                "ALTER TABLE schedules ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'general'",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -169,6 +187,42 @@ impl ScheduleStore {
         kind: ScheduleKind,
         from: DateTime<Utc>,
     ) -> Result<Schedule, String> {
+        Self::insert_for_profile(
+            conn,
+            target,
+            card_id,
+            project_id,
+            kind,
+            from,
+            crate::profiles::GENERAL,
+        )
+    }
+
+    pub(crate) fn create_for_profile(
+        &self,
+        target: &ScheduleTarget,
+        project: &str,
+        kind: ScheduleKind,
+        from: DateTime<Utc>,
+        profile: &str,
+    ) -> Result<Schedule, String> {
+        let card = match target {
+            ScheduleTarget::Card { id } => id,
+            _ => "",
+        };
+        let conn = self.lock()?;
+        Self::insert_for_profile(&conn, target, card, project, kind, from, profile)
+    }
+
+    fn insert_for_profile(
+        conn: &Connection,
+        target: &ScheduleTarget,
+        card_id: &str,
+        project_id: &str,
+        kind: ScheduleKind,
+        from: DateTime<Utc>,
+        profile: &str,
+    ) -> Result<Schedule, String> {
         let next_at = next_occurrence(&kind, from, 0)?;
         let kind_json = serde_json::to_string(&kind).map_err(|e| e.to_string())?;
         let target_json = serde_json::to_string(target).map_err(|e| e.to_string())?;
@@ -176,6 +230,7 @@ impl ScheduleStore {
             id: format!("sch-{}", Uuid::new_v4()),
             card_id: card_id.to_string(),
             project_id: project_id.to_string(),
+            profile_id: profile.into(),
             target: target.clone(),
             kind,
             enabled: true,
@@ -184,8 +239,8 @@ impl ScheduleStore {
         };
         conn.execute(
             "INSERT INTO schedules
-                 (id, card_id, project_id, target, kind, enabled, next_seconds, next_nanos)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)",
+                 (id, card_id, project_id, target, kind, enabled, next_seconds, next_nanos, profile_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8)",
             params![
                 schedule.id,
                 card_id,
@@ -193,7 +248,8 @@ impl ScheduleStore {
                 target_json,
                 kind_json,
                 next_at.timestamp(),
-                next_at.timestamp_subsec_nanos()
+                next_at.timestamp_subsec_nanos(),
+                profile,
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -350,6 +406,7 @@ fn read_schedule(row: &Row<'_>) -> rusqlite::Result<Schedule> {
         id: row.get(0)?,
         card_id: row.get(1)?,
         project_id: row.get(2)?,
+        profile_id: row.get(10)?,
         target,
         kind,
         enabled: row.get(5)?,

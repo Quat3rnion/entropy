@@ -179,6 +179,8 @@ pub struct CardRunOutcome {
 /// The controller's execution policy for an automatic run.
 #[derive(Default)]
 pub struct CardRunPolicy {
+    /// A specialist schedule may only start a card with this owner.
+    pub expected_profile: Option<String>,
     pub offline: bool,
     /// Project policy inference route override; default scripted for tests,
     /// resolved from the model route when a provider is configured.
@@ -231,6 +233,7 @@ fn tool_context<'a>(
         owner: "controller".to_string(),
         services: ToolServices {
             memory: Some(controller.memory.clone()),
+            profile: None,
             extensions: Some(controller.extensions.clone()),
             schedules: Some(controller.schedules.clone()),
             messaging: Some(controller.messaging.clone()),
@@ -458,8 +461,14 @@ pub(crate) struct PhaseHandoff {
 
 fn profile_fingerprint(
     profile: Option<&crate::agents::AgentDefinition>,
+    specialist: &crate::profiles::Profile,
 ) -> Result<Option<[u8; 32]>, String> {
     use sha2::{Digest, Sha256};
+    if specialist.specialist() {
+        return serde_json::to_vec(&(profile, specialist))
+            .map(|data| Some(Sha256::digest(data).into()))
+            .map_err(|err| err.to_string());
+    }
     profile
         .map(|profile| {
             serde_json::to_vec(profile)
@@ -680,6 +689,25 @@ fn run_card_inner(
     mut queued: Option<QueuedPhase>,
 ) -> Result<CardRunOutcome, String> {
     let card = controller.board.card(card_id).map_err(|e| e.to_string())?;
+    if run
+        .expected_profile
+        .as_ref()
+        .is_some_and(|p| p != &card.owner_profile)
+    {
+        return Err("The scheduled card is not owned by this profile.".into());
+    }
+    let specialist = Arc::new(
+        controller
+            .profiles
+            .get(&card.project_id, &card.owner_profile)?,
+    );
+    if specialist.archived && queued.is_none() {
+        return Err("The owner profile is archived. Select another profile.".into());
+    }
+    let specialist_agent = specialist
+        .specialist()
+        .then(|| controller.profile_agent(&specialist))
+        .transpose()?;
     if card.recipe.is_some() {
         return Err("Use the recipe runner for this card.".into());
     }
@@ -734,7 +762,10 @@ fn run_card_inner(
                 })
         })
         .transpose()?;
-    let mut agent = assigned_agent.as_ref().or(run.agent.as_ref());
+    let mut agent = specialist_agent
+        .as_ref()
+        .or(assigned_agent.as_ref())
+        .or(run.agent.as_ref());
     if card.status == CardStatus::Blocked {
         if queued.is_none()
             && controller
@@ -852,7 +883,7 @@ fn run_card_inner(
         agent = profile;
     }
     if let Some(queued) = &queued {
-        if profile_fingerprint(agent)? != queued.handoff.profile_fingerprint {
+        if profile_fingerprint(agent, &specialist)? != queued.handoff.profile_fingerprint {
             let reason = "The agent profile changed while the model phase was queued. Review the profile before starting a new run.";
             controller
                 .board
@@ -927,6 +958,21 @@ fn run_card_inner(
         }
     };
 
+    // Resolve specialist services before reserving capacity. Failure to open
+    // a private store must not strand a worker before a session exists.
+    let memory = controller.profile_memory(&specialist)?;
+    let profile_context = if specialist.specialist() {
+        let input = format!("{} {}", card.title, card.body);
+        let mut context = controller.profile_context(&specialist, &input)?;
+        controller.append_profile_skills(&specialist, &input, &mut context);
+        context
+    } else {
+        String::new()
+    };
+    let mut ceilings = assignment
+        .as_ref()
+        .map_or_else(Vec::new, |child| child.ceilings.clone());
+    ceilings.extend(controller.specialist_ceilings(&specialist, true)?);
     // Readied then reserved through the same dispatch path a worker uses.
     // A card already Ready (or triaged back and re-promoted) stays as is.
     let wait = if comparing {
@@ -994,6 +1040,20 @@ fn run_card_inner(
     if assembling {
         return assemble_children(controller, &card, &worker, directory);
     }
+    if controller
+        .board
+        .card(card_id)
+        .map_err(|err| err.to_string())?
+        .owner_profile
+        != card.owner_profile
+    {
+        return before_model_failure(
+            controller,
+            &card,
+            &worker,
+            "The card owner profile changed before reservation. Start a new run.",
+        );
+    }
     let active_plan = if planning {
         let draft = controller
             .board
@@ -1020,6 +1080,8 @@ fn run_card_inner(
         Err(err) => return before_model_failure(controller, &card, &worker, &err),
     };
     let mut ctx = tool_context(controller, &card, directory.clone());
+    ctx.services.memory = Some(memory);
+    ctx.services.profile = Some(specialist.clone());
     ctx.owner.clone_from(&agent_name);
     ctx.services.agent = Some(agent_name.clone());
     let mut policy = policy_for(controller, &card, run);
@@ -1027,8 +1089,12 @@ fn run_card_inner(
     policy.local_only |= settings.local_only;
     settings.offline |= policy.offline;
     settings.local_only |= policy.local_only;
+    specialist.restrict_sandbox(&mut settings);
     // Do not replace an operator's saved policy.
-    if assignment.is_none() && !controller.permissions.saved(&agent_name).unwrap_or(true) {
+    if assignment.is_none()
+        && (!specialist.specialist() || specialist.config.agent.is_none())
+        && !controller.permissions.saved(&agent_name).unwrap_or(true)
+    {
         let _ = controller.permissions.set(
             &agent_name,
             &crate::tool_permissions::PermissionSet::new(
@@ -1063,15 +1129,10 @@ fn run_card_inner(
             .map_err(|err| err.to_string())?;
         session
     } else {
-        let session = controller
-            .sessions
-            .create(&agent_name, &card.project_id, &card.title)
-            .map_err(|err| err.to_string())?;
         controller
             .sessions
-            .link_card(&card.id, &session.id)
-            .map_err(|err| err.to_string())?;
-        session
+            .create_card_profile(&agent_name, &card)
+            .map_err(|err| err.to_string())?
     };
     ctx.services.attachment_scope = Some((controller.attachments.clone(), session.id.clone()));
     let cancellation = crate::subagents::Cancellation::new(&controller.sessions, &session.id)
@@ -1091,6 +1152,7 @@ fn run_card_inner(
         &directory,
         &settings,
         Some(&cancellation),
+        &specialist,
     ) {
         Ok(environment) => environment,
         Err(error) => {
@@ -1137,11 +1199,24 @@ fn run_card_inner(
                     })?,
             )
         } else {
-            match provider.take() {
-                Some(routed) => Some((routed.provider, routed.remaining, Some(routed.permit))),
-                None => controller
-                    .agent_provider(&card.project_id, &card.id, &agent_name)
-                    .map(|(provider, remaining)| (provider, remaining, None)),
+            if let Some(target) = specialist.config.model.as_ref() {
+                Some(
+                    controller
+                        .phase_targets(
+                            &card.project_id,
+                            target,
+                            policy.local_only || policy.offline,
+                        )
+                        .map(|(provider, remaining)| (provider, remaining, None))
+                        .ok_or_else(|| "The owner profile has no usable model.".to_string())?,
+                )
+            } else {
+                match provider.take() {
+                    Some(routed) => Some((routed.provider, routed.remaining, Some(routed.permit))),
+                    None => controller
+                        .agent_provider(&card.project_id, &card.id, &agent_name)
+                        .map(|(provider, remaining)| (provider, remaining, None)),
+                }
             }
         };
         if phase.is_some() && policy.offline && run.router_builder.is_none() {
@@ -1183,7 +1258,7 @@ fn run_card_inner(
                                     fallbacks: remaining,
                                     draft: phase.draft.cloned(),
                                     editor_after_planner: phase.editor_after_planner.cloned(),
-                                    profile_fingerprint: profile_fingerprint(agent)?,
+                                    profile_fingerprint: profile_fingerprint(agent, &specialist)?,
                                 })));
                             }
                         },
@@ -1205,6 +1280,14 @@ fn run_card_inner(
                         allow,
                         &[],
                     )?;
+                    schemas.retain(|schema| {
+                        schema["name"].as_str().is_some_and(|name| {
+                            specialist.tool_available(name)
+                                && ceilings
+                                    .iter()
+                                    .all(|set| set.advertises(&card.project_id, name))
+                        })
+                    });
                     if read_only {
                         schemas.retain(|schema| {
                             schema["name"]
@@ -1279,7 +1362,15 @@ fn run_card_inner(
             .interactions
             .deferred_answers(&card.project_id, Some(card_id), None)
         {
-            Ok(answers) => answers,
+            Ok(answers) => answers
+                .into_iter()
+                .filter(|item| {
+                    item.payload["profile_id"]
+                        .as_str()
+                        .unwrap_or(crate::profiles::GENERAL)
+                        == specialist.id
+                })
+                .collect::<Vec<_>>(),
             Err(error) => return before_model_failure(controller, &card, &worker, &error),
         };
     let mut goal = format!(
@@ -1326,11 +1417,19 @@ fn run_card_inner(
     }
     #[cfg(target_os = "linux")]
     if let Some(ids) = previous_sessions.ok().filter(|_| !comparing) {
-        if let Some(previous) = ids.iter().find(|id| **id != session.id) {
+        if let Some(previous) = ids.iter().find(|id| {
+            **id != session.id
+                && controller
+                    .sessions
+                    .get(id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|previous| previous.profile_id == specialist.id)
+        }) {
             if let Ok(rows) = crate::terminal::summaries(
                 &controller.dir,
                 &card.project_id,
-                &agent_name,
+                &specialist.workstation_agent(&agent_name),
                 Some(previous),
             ) {
                 if !rows.is_empty() {
@@ -1375,6 +1474,7 @@ fn run_card_inner(
     }
     let options = |read_only, phase, continue_run, focus_paths: &BTreeSet<String>| RunOptions {
         agent,
+        system_extra: (!profile_context.is_empty()).then_some(profile_context.as_str()),
         repo_map: Some(crate::repo_map::Focus {
             focus_paths: focus_paths.iter().take(64).cloned().collect(),
             mentions: format!(
@@ -1414,9 +1514,7 @@ fn run_card_inner(
         usage: Some(controller.usage.as_ref()),
         usage_kind: crate::usage::UsageKind::Card,
         delegated_tools: assignment.as_ref().map(|child| child.tools.as_slice()),
-        permission_ceilings: assignment
-            .as_ref()
-            .map_or(&[], |child| child.ceilings.as_slice()),
+        permission_ceilings: &ceilings,
         card_budget: assignment.as_ref().map(|_| (&controller.budgets, card_id)),
         deadline,
         defer_terminal_handoff: comparing,
@@ -1426,7 +1524,10 @@ fn run_card_inner(
     // The options carry the agent, its permissions and the approval wait;
     // a plain run() dropped them all.
     let mut instructions = crate::instructions::Instructions::new(Some(&directory), None);
-    instructions.load_initial(&controller.dir, &project.instructions);
+    instructions.load_initial(
+        &specialist.instruction_root(&controller.dir),
+        &project.instructions,
+    );
     let mut run_phase =
         |goal: &str, phase: Option<PhaseRequest<'_>>, read_only, focus: &BTreeSet<String>| {
             let (loop_, policy) = model_loop(phase.as_ref(), read_only)?;
@@ -2084,12 +2185,15 @@ fn assemble_children(
 ) -> Result<CardRunOutcome, String> {
     use crate::lifecycle::TerminalKind;
     let repo = crate::fixture::DisposableRepo::wrap(directory.clone());
-    let settings = controller
+    let mut settings = controller
         .board
         .project_settings(&card.project_id)
         .map_err(|e| e.to_string())?;
+    let profile = controller.active_profile(&card.project_id, &card.owner_profile)?;
+    profile.restrict_sandbox(&mut settings);
     let sandbox = crate::sandbox::Sandbox {
-        environment: match controller.environment_for_run(card, worker, &directory, &settings, None)
+        environment: match controller
+            .environment_for_run(card, worker, &directory, &settings, None, &profile)
         {
             Ok(environment) => environment,
             Err(error) => return before_model_failure(controller, card, worker, &error),

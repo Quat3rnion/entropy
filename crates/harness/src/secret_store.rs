@@ -91,6 +91,18 @@ impl SecretStore {
         self.decrypt(&serde_json::from_str(&encrypted).map_err(|e| e.to_string())?)
     }
 
+    pub(crate) fn resolve_for_profile(
+        &self,
+        project: &str,
+        name: &str,
+        profile: Option<&crate::profiles::Profile>,
+    ) -> Result<String, String> {
+        if profile.is_some_and(|profile| !profile.allows_secret(project, name)) {
+            return Err("This secret reference is not granted to the active profile.".into());
+        }
+        self.resolve_named(project, name)
+    }
+
     pub(crate) fn named_refs(&self, project: &str) -> Result<Vec<String>, String> {
         let db = self.named_connection()?;
         let mut stmt = db

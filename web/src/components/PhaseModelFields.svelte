@@ -6,7 +6,7 @@
   import {goTo} from '../lib/store.svelte.js';
   import {phaseKey, phaseModelOptions, targetLabel} from '../lib/phaseModels.js';
 
-  let {planner = $bindable(null), editor = $bindable(null), project = null, disabled = false, inherit = false} = $props();
+  let {model = $bindable(null), defaultField = false, planner = $bindable(null), editor = $bindable(null), project = null, disabled = false, inherit = false} = $props();
   let providers = $state([]), routes = $state([]), error = $state(''), loading = $state(true);
   const options = $derived(phaseModelOptions(routes, providers, project));
   const target = value => options.find(o => o.value === value)?.target ?? null;
@@ -24,6 +24,8 @@
 <div class="stack tight" data-phase-model-fields>
   <div class="cluster"><b>Phase models</b><InfoNote topic="phase models">Set both models to use two phases. The planner can read files, but cannot change them. The editor receives the plan. If plan mode is on, an operator still approves the plan first.</InfoNote></div>
   <div class="split">
+    {#if defaultField}<Combo label="Default model" bind:value={() => phaseKey(model), value => (model = target(value))} {options} {loading} {disabled}
+      clearable={!disabled} fallback={targetLabel(model)} placeholder="Use controller routing" empty="No routes or models to choose." />{/if}
     <Combo label="Planner model" bind:value={() => phaseKey(planner), value => (planner = target(value))} {options} {loading} {disabled}
       clearable={!disabled} fallback={targetLabel(planner)} placeholder={inherit ? 'Use profile setting' : 'No planner selected'} empty="No routes or models to choose." />
     <Combo label="Editor model" bind:value={() => phaseKey(editor), value => (editor = target(value))} {options} {loading} {disabled}

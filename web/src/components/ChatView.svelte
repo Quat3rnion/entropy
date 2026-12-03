@@ -11,6 +11,7 @@
   import Readiness from './Readiness.svelte';
   import ChatRouteSwitch from './ChatRouteSwitch.svelte';
   import ChatPop from './ChatPop.svelte';
+  import Dialog from './Dialog.svelte';
   import ContextMeter from './ContextMeter.svelte';
   import {meterSpendingPath} from '../lib/spending.js';
   import InfoNote from './InfoNote.svelte';
@@ -26,7 +27,9 @@
   import {zenParts, workStats, callStats} from '../lib/zen.js';
   import {ui, projectLabel, goTo, submit, cards, need} from '../lib/store.svelte.js';
   import {readinessView, modelStep} from '../lib/catalog.js';
-  import {api, post, enc, noteStatus} from '../lib/api.js';
+  import {api, post, put, enc, noteStatus} from '../lib/api.js';
+  import {profileMention, profileOptions, profilesPath} from '../lib/profiles.js';
+  import {targetLabel as profileModelLabel} from '../lib/phaseModels.js';
   import {relTime, clock, sessionOptions, redactText, shortId, liveSession} from '../lib/format.js';
   import {chatModelOptions, chatModelFields, modelInfo, chatRouteInEffect} from '../lib/routing.js';
   import {chatContextPath, fromEvent, normalize, pickerTarget, pickerText, windowText} from '../lib/context.js';
@@ -64,7 +67,7 @@
   const checkpoints = $derived(turnCheckpoints(snapshots));
   const key = $derived(`${ui.project}|${sid}`);
   const turns = $derived(ui.chat[key] ?? []);
-  const catalogLine = $derived(skills ? `${commands ? `${commands.length} commands` : 'Type / to load commands'}, ${skills.length} skills${tools && !toolErr ? ` and ${tools.length} tools` : ''} from the controller.` : '');
+  const catalogLine = $derived(specialist ? `${scopedSkills?.length ?? 0} skills granted to ${activeProfile.name}.` : skills ? `${commands ? `${commands.length} commands` : 'Type / to load commands'}, ${skills.length} skills${tools && !toolErr ? ` and ${tools.length} tools` : ''} from the controller.` : '');
   const modelOpts = $derived(chatModelOptions((routes ?? []).filter(r => !r.project_id || r.project_id === ui.project), providers));
   const modelSel = $derived(ui.chatModel[ui.project] ?? '');
   const disabledCount = $derived((providers ?? []).filter(p => !p.enabled).length);
@@ -75,12 +78,56 @@
   // parent_session). It is kept per project in ui.chatBound; later turns, Stop and the child links use it. The tab keeps the earlier turns.
   const bound = $derived(sid ? '' : (ui.chatBound?.[ui.project] ?? ''));
   const eff = $derived(sid || bound);
+  let profiles = $state(null), profileError = $state(null), profileOpen = $state(false), profilePrompt = $state(null);
+  let draftProfile = $state(''), sessionProfiles = $state({}), switchError = $state('');
+  const profileChoices = $derived(profileOptions(profiles));
+  const profileId = $derived(eff ? (sessionProfiles[eff] ?? sessions?.find(s => s.id === eff)?.profile_id ?? draftProfile) : draftProfile);
+  const activeProfile = $derived(profiles?.find(row => row.id === (profileId || 'general')));
+  const specialist = $derived(Boolean(activeProfile && activeProfile.id !== 'general'));
+  const profileDisabled = $derived(sending || streaming || ui.busy || !!parentOf || !!cardRun || !!need('POST', '/chat'));
+  const scopedSkills = $derived(specialist ? (skills ?? []).filter(skill => activeProfile.skill_ids.some(id => skillIds[skill.name]?.includes(id))) : skills);
+  let skillIds = $state({});
+  let answerSwitch = null;
+  async function loadProfiles() {
+    const project = ui.project;
+    profiles = null; profileError = null; if (!project) return;
+    try { const result = await api(profilesPath(project)); if (project === ui.project) profiles = result.profiles; }
+    catch (e) { if (project === ui.project) profileError = e; }
+  }
+  function confirmSwitch(row) {
+    profilePrompt = row;
+    return new Promise(resolve => (answerSwitch = resolve));
+  }
+  function finishSwitch(accepted) {
+    profilePrompt = null;
+    answerSwitch?.(accepted);
+    answerSwitch = null;
+  }
+  async function switchProfile(row, confirm = true) {
+    if (!row || profileDisabled || profilePrompt) return false;
+    const k = key, session = eff;
+    if (confirm && !(await confirmSwitch(row))) return false;
+    if (k !== key || session !== eff || profileDisabled) return false;
+    switchError = '';
+    if (!session) { draftProfile = row.value; return true; }
+    if ((profileId || 'general') === row.value) return true;
+    const ok = await submit(async () => {
+      const updated = await put(`/sessions/${enc(session)}/profile`, {profile_id: row.value});
+      sessionProfiles[session] = updated.profile_id;
+    }, `Switched to ${row.label}.`, row.label);
+    if (!ok) switchError = ui.failure;
+    return ok;
+  }
   // A subagent's own session is read-only for chat: the controller refuses POST /api/chat for it.
   const parentOf = $derived(sel?.parent_id || '');
   const cardRun = $derived(sel?.card_id || '');
   // @agent completion: GET /api/agents?project=ID lists the effective definitions of this project; the global list is the fallback.
   let projAgents = $state(null);
-  const agentSugg = $derived(agentCompletions(projAgents?.agents ?? ui.agents, projAgents?.global ?? ui.agentsGlobal, ui.project));
+  const agentSugg = $derived([
+    ...profileChoices.map(row => ({name: row.label, description: `Profile · ${row.sub || 'Switch after confirmation'}`})),
+    ...(!specialist ? agentCompletions(projAgents?.agents ?? ui.agents, projAgents?.global ?? ui.agentsGlobal, ui.project)
+      .filter(agent => !profileChoices.some(row => row.label.toLowerCase() === agent.name.toLowerCase())) : [])
+  ]);
   async function loadAgents() { const p = ui.project; projAgents = null; if (!p) return; try { const r = await api(`/agents?project=${enc(p)}`); if (p === ui.project) projAgents = r; } catch { /* the global list stays */ } }
   const orchestrator = $derived(ui.agentsGlobal?.name ?? 'orchestrator');
   const uid = Math.random().toString(36).slice(2, 7);
@@ -132,7 +179,16 @@
   async function loadCatalogs() {
     skills = null; skillErr = ''; tools = null; toolErr = ''; if (!ui.project) return; const p = ui.project;
     // The controller recognises every project skill plus the trusted, enabled user-scope skills, so both lists are read.
-    try { const [r, u] = await Promise.all([api(`/extensions?kind=skill&scope=project:${p}`), api('/extensions?kind=skill&scope=user')]); if (p === ui.project) skills = skillCatalog(chatSkillRecords(r, u)); } catch (e) { skillErr = e.message; skills = skillCatalog([]); }
+    try {
+      const [r, u] = await Promise.all([api(`/extensions?kind=skill&scope=project:${p}`), api('/extensions?kind=skill&scope=user')]);
+      if (p === ui.project) {
+        const records = chatSkillRecords(r, u);
+        const ids = {};
+        for (const skill of records) if (skill.trusted && skill.status === 'enabled') (ids[skill.name] ??= []).push(skill.id);
+        skillIds = ids;
+        skills = skillCatalog(records);
+      }
+    } catch (e) { skillErr = e.message; skills = skillCatalog([]); skillIds = {}; }
     try { const r = await api('/tools'); if (p === ui.project) tools = toolNames(r); } catch (e) { toolErr = e.message; tools = []; }
   }
   // Reload the read-only catalog each time a slash draft begins.
@@ -162,7 +218,7 @@
   }
   async function reloadRoutes() { try { routes = await api('/model-routes'); routesErr = ''; } catch (e) { routesErr = e.message; } }
   onMount(loadSessions);
-  $effect(() => { ui.project; sid = ''; commands = null; cmdErr = ''; cmdLoading = false; loadSessions(); loadCatalogs(); loadModels(); loadAgents(); });
+  $effect(() => { ui.project; sid = ''; draftProfile = ''; commands = null; cmdErr = ''; cmdLoading = false; untrack(() => { finishSwitch(false); loadProfiles(); }); loadSessions(); loadCatalogs(); loadModels(); loadAgents(); });
   // M7.31: the inbox opens a chat session here.
   $effect(() => { const s = ui.chatOpenSession; if (s) untrack(() => { sid = s; ui.chatOpenSession = ''; }); });
   $effect(() => { sid; loadHistory(); });
@@ -185,12 +241,19 @@
   // M7.32: att = {ids, records} of the files sent with the message (from the composer chips). Their IDs go out as attachment_ids, and the turn
   // keeps the records for the thumbnails under the message.
   async function send(input, att = null) {
-    if (input.trim() === '/undo' || input.trim() === '/redo') return rewind(input.trim().slice(1));
+    if (!specialist && (input.trim() === '/undo' || input.trim() === '/redo')) return rewind(input.trim().slice(1));
     // The records come from the composer's state; a plain copy, because the turn is stored with structuredClone.
     const ids = Array.isArray(att?.ids) ? [...att.ids] : [], recs = ids.length ? $state.snapshot(att.records ?? []) : [];
     if ((!input && !ids.length) || sending || streaming || !ui.project || parentOf || cardRun) return false;
+    const mention = profileMention(input, profiles);
+    if (mention) {
+      if (!(await switchProfile(mention))) return false;
+      input = mention.input;
+      if (!input && !ids.length) return true;
+    }
     sending = true; follow = true; const k = key, at = new Date().toISOString(), id = at + (ui.chat[k]?.length ?? 0);
-    const body = {project_id: ui.project, ...(eff ? {session_id: eff} : !input.trimStart().startsWith('/') ? {record_session: true} : {}), ...chatModelFields(modelSel, modelOpts), input, ...(ids.length ? {attachment_ids: ids} : {})};
+    const selectedProfile = profileId || activeProfile?.id;
+    const body = {project_id: ui.project, ...(eff ? {session_id: eff} : !input.trimStart().startsWith('/') ? {record_session: true} : {}), ...(selectedProfile ? {profile_id: selectedProfile} : {}), ...(!activeProfile?.model ? chatModelFields(modelSel, modelOpts) : {}), input, ...(ids.length ? {attachment_ids: ids} : {})};
     if (ids.length) rememberRecords(recs);
     const withAtt = turn => (ids.length ? Object.assign(turn, {attachments: recs}) : turn);
     const ctl = new AbortController(); let res = null;
@@ -233,6 +296,7 @@
         (name === 'session_started' || name === 'done') && typeof data?.session_id === 'string' ? data.session_id : '';
       if (made && !streamSid && !k.split('|')[1]) {
         streamSid = made; turn.recordingStarted = true; ui.chatBound = {...(ui.chatBound ?? {}), [k.split('|')[0]]: made};
+        sessionProfiles[made] = draftProfile || 'general';
       }
       // The meter follows the stream: each model request reports its prompt size; the done answer carries the recorded snapshot.
       if (k === key && name === 'context') ctx = fromEvent(normalize(ctx) ?? ctx, data);
@@ -293,7 +357,7 @@
   const lastIsText = t => t.parts?.at(-1)?.kind === 'text';
   async function startSession() {
     if (starting || !ui.project) return; starting = true;
-    try { const s = await post('/sessions', {agent: orchestrator, project: ui.project, goal: 'Operator chat'}); await loadSessions(); sid = s.id; }
+    try { const s = await post('/sessions', {agent: orchestrator, project: ui.project, goal: 'Operator chat', ...(profileId ? {profile_id: profileId} : {})}); await loadSessions(); sid = s.id; }
     catch (e) { sessErr = e.message; } finally { starting = false; }
   }
   // Persisted transcript entries (M7.28): tool rows recorded between a message and the answer sit inside the answer, as in the live stream; an
@@ -332,6 +396,9 @@
 {/if}
 
 {#snippet picker()}
+  {#if activeProfile?.model}
+    <span class="badge plain" data-profile-model>{profileModelLabel(activeProfile.model)}</span>
+  {:else}
   <ChatPop label="Model and route" bind:open={modelOpen} btnLabel="Model: {targetLabel}. Change model or route" title={targetTitle} data-model-pop>
     {#snippet button()}<span class="truncate cpop-v" data-picker-label>{targetLabel}</span>{/snippet}
     <div class="cp-sec">
@@ -342,6 +409,7 @@
     </div>
     <ChatRouteSwitch {routes} {providers} error={routesErr} absent={noRoutes} onsaved={reloadRoutes} />
   </ChatPop>
+  {/if}
 {/snippet}
 {#snippet part(t, p, i)}
   {#if p.kind === 'thinking'}
@@ -413,6 +481,16 @@
         <div class="cluster"><button type="button" class="btn small" disabled={starting} onclick={async () => { await startSession(); sessOpen = false; }}>Start recorded session</button>
           <InfoNote topic="recorded sessions">A recorded session keeps the transcript on the controller and allows file uploads. A model run starts one if you have not selected a session.</InfoNote></div>
       </ChatPop>
+      {#if profiles?.length || profileError}
+        <ChatPop label="Profile" bind:open={profileOpen} side="down" align="end" btnLabel="Profile: {activeProfile?.name ?? 'unavailable'}. Change" data-profile-pop>
+          {#snippet button()}<span class="cpop-k">Profile</span><span class="truncate cpop-v" data-active-profile>{activeProfile?.name ?? 'Unavailable'}{activeProfile?.archived ? ' (archived)' : ''}</span>{/snippet}
+          <Combo label="Chat profile" value={profileId || activeProfile?.id || ''} options={profileChoices} disabled={profileDisabled}
+            empty="No active profiles loaded." placeholder="Search profiles"
+            onchange={value => { profileOpen = false; switchProfile(profileChoices.find(row => row.value === value), false); }} />
+          {#if profileError}<p class="note slim {profileError.status === 404 ? 'warn' : 'bad'}" role={profileError.status === 404 ? 'status' : 'alert'}>{profileError.status === 404 ? 'This controller does not have profiles.' : profileError.message} <button class="btn small" onclick={loadProfiles}>Retry</button></p>{/if}
+          <button class="btn small" onclick={() => goTo('settings:profiles')}>Manage profiles</button>
+        </ChatPop>
+      {/if}
       {#if runState || eff}<span class="badge" data-tone={runState ? runState.tone : sel && liveSession(sel) ? 'ok' : 'info'} data-context="session" data-run-state={runState?.k}><span class="shape" aria-hidden="true"></span>{runState ? runState.label : sid ? `session ${sel?.status ?? 'selected'}` : 'recorded'}</span>{/if}
       <span class="c-modes"><ChatDensityToggle /><ZenToggle /></span>
     </header>
@@ -421,6 +499,7 @@
     <div class="chat-wrap">
     <ol class="chat" bind:this={listEl} aria-label="Conversation" tabindex="0" onscroll={onListScroll} data-chat-density={dense ? 'compact' : undefined}>
       {#if rewindError}<li class="chat-note"><p class="note bad" role="alert">{rewindError}</p></li>{/if}
+      {#if switchError}<li class="chat-note"><p class="note bad" role="alert" data-row-error>{switchError}</p></li>{/if}
       {#if rewindNote}<li class="chat-note"><p class="note" role="status">{rewindNote}</p></li>{/if}
       {#if sid && checkpointError}<li class="chat-note"><p class="hint" role="status">Could not load checkpoints: {checkpointError}</p></li>{/if}
       {#if sid && histErr}<li class="chat-note"><p class="note bad" role="alert">The transcript could not be read: {histErr}</p></li>{/if}
@@ -571,8 +650,12 @@
       <button type="button" class="btn small" data-open-parent onclick={() => (sid = parentOf)}>Open the parent chat</button></div>{/if}
     {#if stopErr}<p class="note bad slim" role="alert" data-stop-error>{stopErr}</p>{/if}
     {#if injectErr}<p class="note bad slim" role="alert">{injectErr}</p>{/if}
-    <ChatComposer bind:text sid={eff} agents={agentSugg} {stopping} locked={parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : cardRun ? 'Guide this run from the card inspector.' : ''} project={ui.project} {commands} {skills} {tools} sending={sending || (streaming && streamKey !== key)} streaming={streaming && streamKey === key} onstop={stop} oninject={inject} {guidanceSession} {queueRevision} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={loadCommands}
+    <ChatComposer bind:text sid={eff} agents={agentSugg} {stopping} locked={parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : cardRun ? 'Guide this run from the card inspector.' : ''} project={ui.project} specialist={specialist ? activeProfile.name : ''} commands={specialist ? [] : commands} skills={scopedSkills} tools={specialist ? [] : tools} sending={sending || (streaming && streamKey !== key)} streaming={streaming && streamKey === key} onstop={stop} oninject={inject} {guidanceSession} {queueRevision} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={specialist ? undefined : loadCommands}
       onstart={startSession} {cmdErr} {cmdLoading} {skillErr} {toolErr} {catalogLine} {picker} {meter} />
+    {#if profilePrompt}<Dialog title={`Switch to ${profilePrompt.label}?`} onclose={() => finishSwitch(false)}>
+      <p>The transcript stays. The next turn uses the selected profile’s memory, skills and secret grants.</p>
+      {#snippet foot()}<button class="btn primary" onclick={() => finishSwitch(true)}>Switch profile</button><button class="btn" onclick={() => finishSwitch(false)}>Cancel</button>{/snippet}
+    </Dialog>{/if}
   </section>
 </div>
 {/if}

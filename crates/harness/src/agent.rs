@@ -735,20 +735,27 @@ impl AgentLoop {
         ) {
             let controller = interactions.controller;
             let storage = (|| {
-                let settings = controller
+                let mut settings = controller
                     .board
                     .project_settings(project)
                     .map_err(|err| err.to_string())?;
+                if let Some(profile) = &ctx.services.profile {
+                    profile.restrict_sandbox(&mut settings);
+                }
                 let sandbox = crate::sandbox::Sandbox {
                     settings,
                     state_dir: Some(controller.dir.clone()),
                     read_only: false,
                     environment: None,
                 };
+                let station_agent = ctx.services.profile.as_deref().map_or_else(
+                    || std::borrow::Cow::Borrowed(agent_name.as_str()),
+                    |p| p.workstation_agent(&agent_name),
+                );
                 let station = crate::workstation::Workstation::open(
                     &controller.dir,
                     project,
-                    &agent_name,
+                    &station_agent,
                     &sandbox.settings.workstation,
                     true,
                 )?;
@@ -841,6 +848,19 @@ impl AgentLoop {
                 str::to_owned,
             );
         let session_id = options.session_id.map(str::to_string);
+        let caller = options
+            .session_id
+            .filter(|_| options.subagent.is_some())
+            .unwrap_or(&ctx.card_id);
+        let caller = ctx
+            .services
+            .profile
+            .as_deref()
+            .filter(|p| p.specialist())
+            .map_or_else(
+                || std::borrow::Cow::Borrowed(caller),
+                |p| format!("{}:{caller}", p.id).into(),
+            );
         let call_policy = options.permissions.map(|store| CallPolicy {
             store,
             scope: ApprovalScope {
@@ -851,10 +871,7 @@ impl AgentLoop {
                     .map(|child| child.approval_session_id)
                     .or(options.session_id)
                     .or_else(|| options.interactions.and_then(|scope| scope.session_id)),
-                caller: options
-                    .session_id
-                    .filter(|_| options.subagent.is_some())
-                    .unwrap_or(&ctx.card_id),
+                caller: &caller,
             },
             agent: &agent_name,
             ctx,
@@ -1065,7 +1082,10 @@ impl AgentLoop {
                             .as_ref()
                             .zip(ctx.services.project.as_deref())
                             .and_then(|(board, id)| board.project_settings(id).ok());
-                        if let Some(settings) = settings {
+                        if let Some(mut settings) = settings {
+                            if let Some(profile) = &ctx.services.profile {
+                                profile.restrict_sandbox(&mut settings);
+                            }
                             let budget = crate::repo_map::budget(
                                 settings.repo_map_budget,
                                 adapter.context_budget().or(options.context_budget),

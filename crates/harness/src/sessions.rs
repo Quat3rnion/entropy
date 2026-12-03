@@ -67,6 +67,8 @@ pub struct Session {
     pub card_id: Option<String>,
     pub agent: String,
     pub project: String,
+    #[serde(default = "crate::profiles::general_id")]
+    pub profile_id: String,
     pub goal: String,
     pub status: SessionStatus,
     pub created_at: DateTime<Utc>,
@@ -127,7 +129,8 @@ impl SessionRegistry {
              CREATE TABLE IF NOT EXISTS sessions (
                  id TEXT PRIMARY KEY, agent TEXT NOT NULL, project TEXT NOT NULL,
                  goal TEXT NOT NULL, status TEXT NOT NULL,
-                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL, parent_id TEXT
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL, parent_id TEXT,
+                 profile_id TEXT NOT NULL DEFAULT 'general'
              );
              CREATE TABLE IF NOT EXISTS transcript (
                  id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
@@ -159,6 +162,21 @@ impl SessionRegistry {
              );",
         )
         .map_err(|e| SessionError::Io(e.to_string()))?;
+        if conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('sessions') WHERE name='profile_id'",
+                [],
+                |row| row.get::<_, u32>(0),
+            )
+            .map_err(|e| SessionError::Io(e.to_string()))?
+            == 0
+        {
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'general'",
+                [],
+            )
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        }
         if conn
             .query_row(
                 "SELECT count(*) FROM pragma_table_info('injections') WHERE name='position'",
@@ -222,6 +240,7 @@ impl SessionRegistry {
             card_id: row.get(8)?,
             agent: row.get(1)?,
             project: row.get(2)?,
+            profile_id: row.get(9)?,
             goal: row.get(3)?,
             status: match status.as_str() {
                 "running" => SessionStatus::Running,
@@ -238,8 +257,63 @@ impl SessionRegistry {
     }
 
     pub fn create(&self, agent: &str, project: &str, goal: &str) -> Result<Session, SessionError> {
-        self.create_session(agent, project, goal, None, None)
+        self.create_profile(agent, project, goal, crate::profiles::GENERAL)
+    }
+
+    pub(crate) fn create_profile(
+        &self,
+        agent: &str,
+        project: &str,
+        goal: &str,
+        profile: &str,
+    ) -> Result<Session, SessionError> {
+        self.create_session(agent, project, goal, None, None, profile)
             .map(|(session, _)| session)
+    }
+
+    pub(crate) fn create_card_profile(
+        &self,
+        agent: &str,
+        card: &crate::board::Card,
+    ) -> Result<Session, SessionError> {
+        self.create_session(
+            agent,
+            &card.project_id,
+            &card.title,
+            None,
+            Some(&card.id),
+            &card.owner_profile,
+        )
+        .map(|(session, _)| session)
+    }
+
+    pub(crate) fn switch_profile(
+        &self,
+        id: &str,
+        agent: &str,
+        profile: &str,
+    ) -> Result<(), SessionError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        let count = tx
+            .execute(
+                "UPDATE sessions SET profile_id=?1, agent=?2, updated_at=?3
+             WHERE id=?4 AND parent_id IS NULL
+               AND (status != 'running' OR NOT EXISTS (SELECT 1 FROM transcript WHERE session_id=?4))
+               AND NOT EXISTS (SELECT 1 FROM card_sessions WHERE session_id=?4)",
+                params![profile, agent, Utc::now().to_rfc3339(), id],
+            )
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        if count != 1 {
+            return Err(SessionError::Io(
+                "Only an idle chat can switch profiles.".into(),
+            ));
+        }
+        tx.execute("DELETE FROM session_instructions WHERE session_id=?1", [id])
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        tx.commit().map_err(|e| SessionError::Io(e.to_string()))
     }
 
     pub(crate) fn create_child(
@@ -257,6 +331,7 @@ impl SessionRegistry {
             goal,
             Some((&parent.id, call_id, description)),
             card,
+            &parent.profile_id,
         )?;
         Ok((session, index.expect("child has parent transcript entry")))
     }
@@ -268,6 +343,7 @@ impl SessionRegistry {
         goal: &str,
         parent: Option<(&str, &str, &str)>,
         card: Option<&str>,
+        profile: &str,
     ) -> Result<(Session, Option<i64>), SessionError> {
         let mut conn = self.lock()?;
         let tx = conn
@@ -305,14 +381,15 @@ impl SessionRegistry {
             card_id: card.map(str::to_string),
             agent: agent.to_string(),
             project: project.to_string(),
+            profile_id: profile.into(),
             goal: goal.to_string(),
             status: SessionStatus::Running,
             created_at: now,
             updated_at: now,
         };
         tx.execute(
-            "INSERT INTO sessions (id, agent, project, goal, status, created_at, updated_at, parent_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO sessions (id, agent, project, goal, status, created_at, updated_at, parent_id, profile_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 session.id,
                 session.agent,
@@ -322,6 +399,7 @@ impl SessionRegistry {
                 now.to_rfc3339(),
                 now.to_rfc3339(),
                 session.parent_id,
+                session.profile_id,
             ],
         )
         .map_err(|e| SessionError::Io(format!("create: {e}")))?;
@@ -351,7 +429,7 @@ impl SessionRegistry {
         let mut stmt = conn
             .prepare(
                 "SELECT s.id, s.agent, s.project, s.goal, s.status, s.created_at, s.updated_at,
-                        s.parent_id, c.card_id
+                        s.parent_id, c.card_id, s.profile_id
                  FROM sessions s LEFT JOIN card_sessions c ON c.session_id = s.id WHERE s.id = ?1",
             )
             .map_err(|e| SessionError::Io(e.to_string()))?;
@@ -367,7 +445,7 @@ impl SessionRegistry {
         let mut stmt = conn
             .prepare(
                 "SELECT s.id, s.agent, s.project, s.goal, s.status, s.created_at, s.updated_at,
-                        s.parent_id, c.card_id
+                        s.parent_id, c.card_id, s.profile_id
                  FROM sessions s LEFT JOIN card_sessions c ON c.session_id = s.id",
             )
             .map_err(|e| SessionError::Io(e.to_string()))?;
@@ -562,6 +640,7 @@ impl SessionRegistry {
         project: &str,
         input: &str,
         attachments: &[&str],
+        profile: &str,
     ) -> Result<Session, SessionError> {
         let mut slot = parent
             .lock()
@@ -569,7 +648,7 @@ impl SessionRegistry {
         if let Some(session) = slot.as_ref() {
             return Ok(session.clone());
         }
-        let session = self.create(agent, project, input)?;
+        let session = self.create_profile(agent, project, input, profile)?;
         self.append_chat_user(&session.id, input, attachments)?;
         *slot = Some(session.clone());
         Ok(session)
@@ -1322,7 +1401,7 @@ impl SessionRegistry {
         let mut stmt = conn
             .prepare(
                 "SELECT DISTINCT s.id, s.agent, s.project, s.goal, s.status, s.created_at, s.updated_at,
-                                 s.parent_id, c.card_id
+                                 s.parent_id, c.card_id, s.profile_id
                  FROM sessions s LEFT JOIN transcript t ON t.session_id = s.id
                  LEFT JOIN card_sessions c ON c.session_id = s.id
                  WHERE s.project = ?1 AND (s.goal LIKE ?2 OR t.text LIKE ?2)
