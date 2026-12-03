@@ -10,7 +10,7 @@
   import {api, put, post, del, enc} from '../lib/api.js';
   import {ui, need, submit} from '../lib/store.svelte.js';
   import {relTime} from '../lib/format.js';
-  import {discoveredModels} from '../lib/capabilities.js';
+  import {CAPABILITIES, discoveredModels, markedKeys, marker, isMarker} from '../lib/capabilities.js';
   import {PRICE_FIELDS, emptyOverride, overrideProblem, overrideBody, overrideForm, lookupText, fmtPrice, fmtInt} from '../lib/stats.js';
   let {providers = null, providersError = '', byModel = [], prefill = null, onchanged} = $props();
 
@@ -21,6 +21,7 @@
   const problem = $derived(overrideProblem(f));
   const overrides = $derived(Array.isArray(pricing?.overrides) ? pricing.overrides : []);
   const editing = $derived(overrides.some(o => o.provider_id === f.provider_id && o.model_id === f.model_id));
+  const capability = $derived(isMarker(f.model_id));
 
   async function load() {
     loading = true;
@@ -41,7 +42,9 @@
   const modelOpts = $derived.by(() => {
     if (!f.provider_id) return [];
     const m = new Map();
-    for (const id of discoveredModels((providers ?? []).find(p => p.id === f.provider_id)?.models)) m.set(id, {value: id, label: id, sub: 'discovered'});
+    const models = (providers ?? []).find(p => p.id === f.provider_id)?.models;
+    for (const id of discoveredModels(models)) m.set(id, {value: id, label: id, sub: 'discovered'});
+    for (const key of markedKeys(models)) m.set(marker(key), {value: marker(key), label: CAPABILITIES.find(c => c.key === key).label, sub: 'provider capability'});
     for (const r of byModel) if (r.provider_id === f.provider_id && r.model_id && !m.has(r.model_id)) m.set(r.model_id, {value: r.model_id, label: r.model_id, sub: 'seen in statistics'});
     for (const o of overrides) if (o.provider_id === f.provider_id && !m.has(o.model_id)) m.set(o.model_id, {value: o.model_id, label: o.model_id, sub: 'has an override'});
     return [...m.values()];
@@ -82,7 +85,7 @@
 </script>
 
 <section class="panel" id="stats-prices" aria-labelledby="pr-h" data-prices>
-  <header><span class="cluster"><h2 id="pr-h">Prices</h2><InfoNote topic="prices">Costs use the price per 1M tokens of each model. The controller reads prices from the <b>models.dev</b> catalog; an override on this controller wins over the catalog, and a cost the provider reported wins over both. A request whose model has no price is <b>unpriced</b>: its cost is unknown and is never counted as $0.</InfoNote></span>
+  <header><span class="cluster"><h2 id="pr-h">Prices</h2><InfoNote topic="prices">Model prices are per 1M tokens. Provider capability prices are per image or search. An override wins over the price catalogue. When the price is not known, the call is <b>unpriced</b>. It does not count as $0.</InfoNote></span>
     <span class="cluster">
       <button class="btn small" onclick={load} disabled={loading}>Reload</button>
       <button class="btn small" onclick={refresh} disabled={ui.busy || !!adminNeed || absent} data-prices-refresh>Refresh models.dev</button><RoleNeed need={adminNeed} what="refreshing prices" />
@@ -108,7 +111,7 @@
             {@const k = `${o.provider_id}/${o.model_id}`}
             <li class="item-card" data-override={k}>
               <div class="between"><b class="wrap-any">{providerName(o.provider_id)} · {o.model_id}</b>{#if o.free}<span class="badge" data-tone="ok"><span class="shape" aria-hidden="true"></span>free</span>{/if}</div>
-              {#if !o.free}<p class="small muted num">{PRICE_FIELDS.map(([pk, l]) => `${l} ${fieldPrice(o, pk)}`).join(' · ')} per 1M</p>{/if}
+              {#if !o.free}<p class="small muted num">{isMarker(o.model_id) ? `${fieldPrice(o, 'per_call')} per call` : `${PRICE_FIELDS.map(([pk, l]) => `${l} ${fieldPrice(o, pk)}`).join(' · ')} per 1M`}</p>{/if}
               <div class="cluster row-acts"><button class="btn small" onclick={() => edit(o)} disabled={!!adminNeed}>Edit</button>
                 <ConfirmButton small label="Delete" confirmLabel="Confirm delete" disabled={ui.busy || !!adminNeed} onconfirm={() => remove(o)} /><RoleNeed need={adminNeed} what="deleting a price override" /></div>
               {#if rowErr[k]}<p class="note bad slim" role="alert" data-row-error>{rowErr[k]}</p>{/if}
@@ -121,15 +124,19 @@
           <h3 id="pr-form-h" class="small">{editing ? 'Edit override' : 'New override'}</h3>
           <div class="split">
             <Combo label="Override provider" bind:value={f.provider_id} options={providerOpts} loading={providers === null && !providersError} error={providersError} empty="No providers are configured." placeholder="Search providers" fallback={f.provider_id} onchange={() => (f.model_id = '')} />
-            <Combo label="Override model" bind:value={f.model_id} options={modelOpts} disabled={!f.provider_id} empty={f.provider_id ? 'This provider has no known models. Run Test on it in Control Center, Providers.' : 'Choose a provider first.'} placeholder="Search models" fallback={f.model_id} />
+            <Combo label="Override model" bind:value={f.model_id} options={modelOpts} disabled={!f.provider_id} empty={f.provider_id ? 'This provider has no known models or capabilities. Check it in Control Center, Providers.' : 'Choose a provider first.'} placeholder="Search models or capabilities" fallback={f.model_id} />
           </div>
           {#if look}<p class="hint" data-lookup>Price now: {lookupText(look)}</p>{:else if lookErr}<p class="hint bad-t" data-lookup>Price lookup failed: {lookErr}</p>{/if}
-          <label class="check"><input type="checkbox" bind:checked={f.free} data-price-free> Free (no cost for this model)</label>
+          <label class="check"><input type="checkbox" bind:checked={f.free} data-price-free> Free ({capability ? 'no cost per call' : 'no cost for this model'})</label>
+          {#if capability}
+          <label class="field"><span>USD per {f.model_id === marker('web_search') ? 'search' : 'image'}</span><input type="text" inputmode="decimal" autocomplete="off" bind:value={f.per_call} disabled={f.free} data-price="per_call"></label>
+          {:else}
           <fieldset class="field" disabled={f.free}><legend>USD per 1M tokens</legend>
             <div class="pr-prices">
               {#each PRICE_FIELDS as [k, l] (k)}<label class="field"><span>{l}{k === 'input' || k === 'output' ? '' : ' (optional)'}</span><input type="text" inputmode="decimal" autocomplete="off" bind:value={f[k]} data-price={k}></label>{/each}
             </div>
           </fieldset>
+          {/if}
           {#if problem}<p class="hint bad-t" data-problem>{problem}</p>{/if}
           {#if saveErr}<p class="note bad slim" role="alert" data-row-error>{saveErr}</p>{/if}
           <div class="cluster"><button class="btn primary" type="submit" disabled={!!problem || ui.busy || !!adminNeed} data-override-save>Save override</button><RoleNeed need={adminNeed} what="saving a price override" />

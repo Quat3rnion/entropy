@@ -1,5 +1,5 @@
 use super::{board_io, publication, Block, BlockKind, Board, BoardError, Card, CardStatus};
-use crate::delegation::{AssignmentRecord, ChildCard, Deliverable};
+use crate::delegation::{AssignmentRecord, ChildCard, Deliverable, PausedCheckout};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
@@ -17,6 +17,9 @@ pub(super) fn initialize(db: &Connection) -> Result<(), BoardError> {
          );
          CREATE TABLE IF NOT EXISTS delegated_batches (key TEXT PRIMARY KEY, children TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS delegated_parents (card_id TEXT PRIMARY KEY, run_ready INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS delegated_paused_checkouts (
+             card_id TEXT PRIMARY KEY, snapshot TEXT NOT NULL
+         );
         ",
     )
     .map_err(board_io)
@@ -45,6 +48,25 @@ pub(super) fn record_deliverable(
     {
         return Err(BoardError::NotFound(child.into()));
     }
+    db.execute(
+        "DELETE FROM delegated_paused_checkouts WHERE card_id=?1",
+        [child],
+    )
+    .map_err(board_io)?;
+    Ok(())
+}
+
+pub(super) fn save_paused_checkout(
+    db: &Connection,
+    child: &str,
+    checkout: &PausedCheckout,
+) -> Result<(), BoardError> {
+    db.execute(
+        "INSERT INTO delegated_paused_checkouts VALUES (?1,?2)
+         ON CONFLICT(card_id) DO UPDATE SET snapshot=excluded.snapshot",
+        params![child, encode(checkout)?],
+    )
+    .map_err(board_io)?;
     Ok(())
 }
 
@@ -267,6 +289,22 @@ impl Board {
             .lock()?
             .query_row(
                 "SELECT payload FROM delegated_assignments WHERE card_id=?1",
+                [card],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(board_io)?;
+        data.as_deref().map(decode).transpose()
+    }
+
+    pub(crate) fn paused_child_checkout(
+        &self,
+        card: &str,
+    ) -> Result<Option<PausedCheckout>, BoardError> {
+        let data: Option<String> = self
+            .lock()?
+            .query_row(
+                "SELECT snapshot FROM delegated_paused_checkouts WHERE card_id=?1",
                 [card],
                 |row| row.get(0),
             )

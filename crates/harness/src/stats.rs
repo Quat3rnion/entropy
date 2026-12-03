@@ -105,6 +105,23 @@ fn price_record<'a>(
     price: &'a pricing::Match,
 ) -> (Cost, &'a str, Option<f64>) {
     let s = &row.usage.sample;
+    if crate::spending::is_capability_request(&row.usage.id) {
+        let total = (row.details.errors == 0)
+            .then(|| price.price.as_ref().and_then(pricing::Pricing::per_call))
+            .flatten();
+        return (
+            Cost {
+                total,
+                ..Cost::default()
+            },
+            if total.is_some() {
+                &price.source
+            } else {
+                "unknown"
+            },
+            None,
+        );
+    }
     let Some(price_spec) = &price.price else {
         return match s.cost {
             Some(reported) => (
@@ -210,6 +227,7 @@ pub(crate) fn spending_cost(
 ) -> Option<f64> {
     let s = &row.usage.sample;
     if !row.usage.id.starts_with("request-")
+        && !crate::spending::is_capability_request(&row.usage.id)
         && s.cost.is_none()
         && s.input_tokens == 0
         && s.output_tokens == 0
@@ -460,6 +478,7 @@ fn aggregate(
     let mut buckets = BTreeMap::<DateTime<Utc>, Counts>::new();
     let mut heat = BTreeMap::<NaiveDate, Counts>::new();
     let mut models = BTreeMap::<_, ModelCounts>::new();
+    let mut capabilities = BTreeMap::<_, Counts>::new();
     let mut provider_counts = BTreeMap::<_, Counts>::new();
     let mut project_counts = BTreeMap::<_, ProjectCounts>::new();
     let mut kinds = BTreeMap::<_, Counts>::new();
@@ -487,16 +506,27 @@ fn aggregate(
         );
         let (cost, source, savings) = price_record(row, input_tokens, matched);
         let t = range.bucket.floor(u.recorded_at);
-        priced_rows.push((model, t, row, input_tokens, cost));
-        let model_counts = models.entry(model).or_default();
-        if model_counts.label.is_empty() {
-            model_counts.label = match provider_id {
-                Some(_) => format!("{}:{model_id}", provider_name(provider_id)),
-                None => u.model.clone(),
-            };
-        }
-        if rank(source) > rank(&model_counts.price_source) {
-            model_counts.price_source = source.into();
+        if let Some(capability) = model_id
+            .strip_prefix("capability:")
+            .filter(|_| crate::spending::is_capability_request(&u.id))
+        {
+            capabilities
+                .entry((provider_id, capability))
+                .or_default()
+                .add(row, input_tokens, &cost, savings);
+        } else {
+            priced_rows.push((model, t, row, input_tokens, cost));
+            let model_counts = models.entry(model).or_default();
+            if model_counts.label.is_empty() {
+                model_counts.label = match provider_id {
+                    Some(_) => format!("{}:{model_id}", provider_name(provider_id)),
+                    None => u.model.clone(),
+                };
+            }
+            if rank(source) > rank(&model_counts.price_source) {
+                model_counts.price_source = source.into();
+            }
+            model_counts.counts.add(row, input_tokens, &cost, savings);
         }
         let p = project_counts.entry(d.project_id.as_deref()).or_default();
         if !u.session_id.is_empty() {
@@ -511,7 +541,6 @@ fn aggregate(
             &mut total,
             buckets.entry(t).or_default(),
             heat.entry(u.recorded_at.date_naive()).or_default(),
-            &mut model_counts.counts,
             provider_counts.entry(provider_id).or_default(),
             &mut p.counts,
             kinds.entry(d.kind.as_str()).or_default(),
@@ -591,6 +620,16 @@ fn aggregate(
         "provider_id": id, "name": provider_name(id), "requests": g.requests, "tokens": g.tokens(),
         "cost": g.total(), "priced_share": ratio(g.priced, g.requests)
     })).collect();
+    let by_capability: Vec<_> = capabilities
+        .iter()
+        .map(|(&(provider, key), g)| {
+            json!({
+                "provider_id":provider, "provider_name":provider_name(provider), "capability":key,
+                "requests":g.requests, "errors":g.errors, "cost":g.total(),
+                "unpriced_requests":g.requests-g.priced,
+            })
+        })
+        .collect();
     let by_project: Vec<_> = project_counts.iter().map(|(&id, p)| json!({
         "project_id": id, "name": id.map(|id| project_names.get(id).copied().unwrap_or(id)).unwrap_or("Unassigned"),
         "requests": p.counts.requests, "tokens": p.counts.tokens(), "cost": p.counts.total(),
@@ -654,7 +693,7 @@ fn aggregate(
             "tool_calls":total.tool_calls,"tool_errors":total.tool_errors,
             "avg_latency_ms":total.avg_latency(),"avg_ttft_ms":total.avg_ttft(),"output_tps":total.tps()
         },
-        "series":series,"series_by_model":series_by_model,"by_model":by_model,"by_provider":by_provider,
+        "series":series,"series_by_model":series_by_model,"by_model":by_model,"by_provider":by_provider,"by_capability":by_capability,
         "by_project":by_project,"by_kind":by_kind,"by_agent":by_agent,"by_phase":by_phase,"tools":tools,"heatmap":heatmap,
         "pricing":{"source":"models.dev","fetched_at":status.fetched_at,"last_error":status.last_error,
                    "models_known":status.models_known}

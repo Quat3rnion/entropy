@@ -40,8 +40,11 @@ an individual item. Removing a waiting item does not cancel an active run. See
   enter a secret in a chat message or question answer.
 - Stats shows usage and cost by range, project, provider, model and work
   kind. The Prices panel shows catalog status and saved overrides. An admin
-  can refresh the catalog or set and remove an override. The price unit is
-  USD per million tokens. An unknown cost is not zero.
+  can refresh the catalog or set and remove an override. Prices use USD
+  per million tokens for model calls and USD per image or search for native
+  provider capabilities. Stats lists those calls under By provider
+  capability. Spending limits include both. Plugin HTTP calls are not
+  metered. An unknown cost is not zero.
 - Zen folds thinking and tool steps in chat and transcripts. Open a folded
   group to see the steps. Zen changes the display, not controller state.
 

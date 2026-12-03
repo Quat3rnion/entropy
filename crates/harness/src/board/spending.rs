@@ -145,14 +145,27 @@ impl Board {
         &self,
         attempt: &str,
         reason: &str,
-        unsaved_child_edits: bool,
+        edits_at_risk: bool,
     ) -> Result<bool, BoardError> {
-        let kind = if unsaved_child_edits {
+        let kind = if edits_at_risk {
             BlockKind::SpendingLimitWithEdits
         } else {
             BlockKind::SpendingLimit
         };
         self.release_attempt_with_block(attempt, Some((kind, reason)))
+    }
+
+    pub(crate) fn release_for_spending_with_checkout(
+        &self,
+        attempt: &str,
+        reason: &str,
+        checkout: Option<&crate::delegation::PausedCheckout>,
+    ) -> Result<bool, BoardError> {
+        self.release_attempt_with_checkout(
+            attempt,
+            Some((BlockKind::SpendingLimit, reason)),
+            checkout,
+        )
     }
 
     pub(crate) fn resume_spending(&self, id: &str, once: bool) -> Result<bool, BoardError> {

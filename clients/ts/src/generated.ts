@@ -4072,12 +4072,12 @@ export interface paths {
             requestBody?: never;
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["SpendingView"];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -10846,19 +10846,19 @@ export interface paths {
                 path?: never;
                 cookie?: never;
             };
-            requestBody?: {
+            requestBody: {
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["PriceOverride"];
                 };
             };
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["PriceOverride"];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -17142,12 +17142,12 @@ export interface paths {
             requestBody?: never;
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["SpendingView"];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -17763,6 +17763,57 @@ export interface paths {
                     };
                     content: {
                         "application/json": unknown;
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tools/catalogue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * GET tools/catalogue
+         * @description Lists tool schemas and their sources. Select a project to include its plugins and MCP servers; select a profile within that project to apply profile restrictions. MCP names are resources of the mcp tool. The inventory does not authorize tool calls.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    project?: string;
+                    profile?: string;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["CatalogueTool"][];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -18444,6 +18495,24 @@ export interface components {
             status: "draft" | "ready" | "running" | "plan_ready" | "paused" | "blocked" | "review" | "done" | "canceled" | "triage" | "todo" | "archived";
             title: string;
         };
+        CatalogueTool: {
+            description: string;
+            input_schema: {
+                [key: string]: unknown;
+            };
+            name: string;
+            source: components["schemas"]["CatalogueToolSource"];
+        };
+        CatalogueToolSource: {
+            /** @description MCP server, plugin, or provider ID. */
+            id?: string;
+            /** @enum {string} */
+            kind: "builtin" | "mcp" | "plugin" | "capability";
+            /** @description Display name of the MCP server, plugin, or provider. */
+            label?: string;
+            /** @enum {string} */
+            runtime?: "lua" | "rust-wasm" | "ts-wasm" | "ts-process" | "rust-process";
+        };
         ChatRequest: {
             attachment_ids?: string[];
             /** @description Explicit editor capabilities for a recorded session (stream only). */
@@ -18682,6 +18751,22 @@ export interface components {
             status: string;
             trusted: boolean;
         };
+        PriceOverride: {
+            cache_read?: number | null;
+            cache_write?: number | null;
+            /** @default false */
+            free: boolean;
+            /** @description USD per million input tokens. Use 0 for a capability override. */
+            input: number;
+            /** @description Model ID, or capability:web_search, capability:image_generate or capability:image_edit. */
+            model_id: string;
+            /** @description USD per million output tokens. Use 0 for a capability override. */
+            output: number;
+            /** @description USD per image or search. Required for a capability unless free is true. */
+            per_call?: number | null;
+            provider_id: string;
+            reasoning?: number | null;
+        };
         Project: {
             /** Format: date-time */
             created_at: string;
@@ -18771,6 +18856,16 @@ export interface components {
             status: "running" | "waiting" | "stopped" | "completed" | "failed" | "unknown";
             /** Format: date-time */
             updated_at: string;
+        };
+        SpendingView: {
+            spend: {
+                /** @description Known spend in USD; excludes unpriced calls. */
+                known_usd: number;
+                priced_calls: number;
+                unpriced_calls: number;
+            };
+        } & {
+            [key: string]: unknown;
         };
         StopSession: {
             project_id?: string;

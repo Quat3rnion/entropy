@@ -14,9 +14,10 @@ Implementation
   The board shows a warning badge. Unknown prices trigger a warning by
   default. The project can require a pause instead when a limit applies.
 - The controller completes the existing tools, then checks spending before
-  the next model request. It closes the attempt and persists the spending
+  the next model request. M104 also checks before a provider capability
+  dispatch. The controller closes the attempt and persists the spending
   block in the same board transaction. Raise the limit or select Resume once
-  to make the card eligible. Resume once permits one model request.
+  to make the card eligible. Resume once permits one provider request.
 - Chat refuses an already over-limit turn before the first request or user
   transcript entry. The error gives the limit, the recorded spend, and the
   operator action.
@@ -50,10 +51,8 @@ Verification (lane/limits)
   Restored generated web/dist files after the checks.
 
 Boundary
-- This limit checks recorded model usage. A request already in flight can
-  exceed the threshold. Provider image and search tools are not metered by
-  this change (t_c8281999).
-- Resume starts a new attempt. M82's detached checkout lasts only for a
-  single attempt, so a paused delegated child cannot carry unpublished
-  edits into the next attempt yet (t_72c9ce6c). The interface confirms the
-  edit loss before it accepts a resume or limit change that can release it.
+- These limits check recorded usage. A request already in flight can exceed
+  the threshold. M104 adds native provider search and image usage.
+- Resume starts a new attempt. With M104, a delegated child's detached
+  checkout and attributed edits stay available for the next attempt.
+  Earlier controllers can still report that those edits are lost.

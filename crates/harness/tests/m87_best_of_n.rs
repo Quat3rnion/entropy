@@ -491,6 +491,8 @@ fn attempts_roll_up_spend_pause_at_limit_and_feed_the_approved_plan() {
     let spend = f.request("GET", "spending", Value::Null, 200);
     assert_eq!(spend["spend"]["known_usd"], 2.0);
     assert_eq!(spend["paused_attempts_with_edits"], 1);
+    assert_eq!(spend["paused_children_with_edits"], 0);
+    assert_eq!(spend["unsaved_child_edits"], false);
     let worktrees = || String::from_utf8(f.repo.git(&["worktree", "list"]).stdout).unwrap();
     assert!(worktrees().contains(state["attempts"][0]["id"].as_str().unwrap()));
     assert_eq!(f.calls.lock().unwrap().len(), 2);

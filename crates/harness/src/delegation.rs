@@ -105,6 +105,13 @@ pub(crate) struct Deliverable {
     pub deltas: Vec<Delta>,
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct PausedCheckout {
+    pub repo: std::path::PathBuf,
+    pub root: std::path::PathBuf,
+    pub deltas: Vec<Delta>,
+}
+
 pub(crate) struct ChildCard {
     pub card: Card,
     pub assignment: AssignmentRecord,

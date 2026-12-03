@@ -174,6 +174,12 @@ fn card_tool_waits_without_holding_capacity_then_assembles_both_children() {
         !f.repo.read("app.rs").contains("combined"),
         "child edits stay isolated"
     );
+    let worktrees = String::from_utf8(f.repo.git(&["worktree", "list"]).stdout).unwrap();
+    assert_eq!(
+        worktrees.lines().count(),
+        1,
+        "completed child worktrees close"
+    );
 }
 
 #[test]

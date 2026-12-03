@@ -1,4 +1,4 @@
-//! Cached model prices, in USD per million tokens.
+//! Cached prices in USD per million tokens or per provider capability call.
 
 use crate::provider_config::{ProviderConfig, ProviderKind, ProviderProtocol};
 use chrono::{DateTime, Utc};
@@ -19,6 +19,9 @@ pub struct Rates {
     pub cache_read: Option<f64>,
     pub cache_write: Option<f64>,
     pub reasoning: Option<f64>,
+    /// For a `capability:<key>` entry: USD per search or per image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_call: Option<f64>,
 }
 
 impl Rates {
@@ -29,6 +32,7 @@ impl Rates {
             self.cache_read,
             self.cache_write,
             self.reasoning,
+            self.per_call,
         ]
         .into_iter()
         .flatten()
@@ -140,7 +144,11 @@ impl PriceBook {
             if let Some(host) = provider.api.as_deref().and_then(endpoint_host) {
                 result.hosts.entry(host).or_default().push(id.clone());
             }
-            result.models_known += provider.models.len();
+            result.models_known += provider
+                .models
+                .keys()
+                .filter(|id| !id.starts_with("capability:"))
+                .count();
             let models = provider
                 .models
                 .into_iter()
@@ -286,15 +294,33 @@ impl Pricing {
             Err(err) => cached.last_error = Some(err.to_string()),
         }
         let overrides = Connection::open(dir.join("pricing.db")).map_err(|e| e.to_string())?;
+        let mut overrides = overrides;
         overrides
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS price_overrides (
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
+        let tx = overrides
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS price_overrides (
                 provider_id TEXT NOT NULL, model_id TEXT NOT NULL, input REAL NOT NULL,
                 output REAL NOT NULL, cache_read REAL, cache_write REAL, reasoning REAL,
-                free INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (provider_id, model_id)
+                free INTEGER NOT NULL DEFAULT 0, per_call REAL, PRIMARY KEY (provider_id, model_id)
              );",
+        )
+        .map_err(|e| e.to_string())?;
+        let has_per_call: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('price_overrides') WHERE name='per_call')",
+                [],
+                |row| row.get(0),
             )
             .map_err(|e| e.to_string())?;
+        if !has_per_call {
+            tx.execute("ALTER TABLE price_overrides ADD COLUMN per_call REAL", [])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(Arc::new(Self {
             path,
             url,
@@ -435,7 +461,7 @@ impl Pricing {
     pub fn overrides(&self) -> Result<Vec<PriceOverride>, String> {
         let conn = self.overrides.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn.prepare(
-            "SELECT provider_id, model_id, input, output, cache_read, cache_write, reasoning, free
+            "SELECT provider_id, model_id, input, output, cache_read, cache_write, reasoning, free, per_call
              FROM price_overrides ORDER BY provider_id, model_id"
         ).map_err(|e| e.to_string())?;
         let rows = stmt
@@ -449,6 +475,7 @@ impl Pricing {
                         cache_read: row.get(4)?,
                         cache_write: row.get(5)?,
                         reasoning: row.get(6)?,
+                        per_call: row.get(8)?,
                     },
                     free: row.get(7)?,
                 })
@@ -464,16 +491,34 @@ impl Pricing {
         {
             return Err("provider_id, model_id and nonnegative finite rates required".into());
         }
+        if price.model_id.starts_with("capability:")
+            && !price.free
+            && price.rates.per_call.is_none()
+        {
+            return Err("Set per_call for a provider capability, or mark it free.".into());
+        }
+        if !price.model_id.starts_with("capability:") && price.rates.per_call.is_some() {
+            return Err("per_call applies only to provider capabilities.".into());
+        }
         let rates = &price.rates;
         self.overrides.lock().map_err(|e| e.to_string())?.execute(
-            "INSERT INTO price_overrides VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO price_overrides (provider_id, model_id, input, output, cache_read, cache_write, reasoning, free, per_call)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(provider_id, model_id) DO UPDATE SET input=excluded.input, output=excluded.output,
              cache_read=excluded.cache_read, cache_write=excluded.cache_write, reasoning=excluded.reasoning,
-             free=excluded.free",
+             free=excluded.free, per_call=excluded.per_call",
             params![price.provider_id, price.model_id, rates.input, rates.output, rates.cache_read,
-                    rates.cache_write, rates.reasoning, price.free],
+                    rates.cache_write, rates.reasoning, price.free, rates.per_call],
         ).map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub(crate) fn per_call(price: &Price) -> Option<f64> {
+        if price.free {
+            Some(0.0)
+        } else {
+            price.rates.per_call.filter(|v| v.is_finite() && *v >= 0.0)
+        }
     }
 
     pub fn delete_override(&self, provider: &str, model: &str) -> Result<bool, String> {
@@ -495,34 +540,41 @@ impl Pricing {
         provider: Option<&ProviderConfig>,
         model: &str,
     ) -> Match {
+        let valid =
+            |price: &Price| !model.starts_with("capability:") || Self::per_call(price).is_some();
+        let unknown = || Match {
+            price: None,
+            source: "unknown".into(),
+            priced: false,
+        };
         let override_ = overrides
             .iter()
             .find(|p| p.provider_id == provider_id && p.model_id == model);
         if let Some(p) = override_ {
+            let price = Price {
+                rates: p.rates.clone(),
+                free: p.free,
+                context_over_200k: None,
+                tiers: vec![],
+                limit: None,
+            };
+            if !valid(&price) {
+                return unknown();
+            }
             return Match {
-                price: Some(Price {
-                    rates: p.rates.clone(),
-                    free: p.free,
-                    context_over_200k: None,
-                    tiers: vec![],
-                    limit: None,
-                }),
+                price: Some(price),
                 source: "override".into(),
                 priced: true,
             };
         }
         let cached = self.cached.read().unwrap_or_else(|err| err.into_inner());
         match provider.and_then(|provider| cached.book.find(provider, model)) {
-            Some((source, price)) => Match {
+            Some((source, price)) if valid(&price) => Match {
                 price: Some(price),
                 source,
                 priced: true,
             },
-            None => Match {
-                price: None,
-                source: "unknown".into(),
-                priced: false,
-            },
+            _ => unknown(),
         }
     }
 }

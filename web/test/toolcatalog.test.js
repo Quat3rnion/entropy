@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {wildcard, legacyMatch, matcher, isPattern, matchingNames, builtinOptions, mcpServerOptions, mcpToolOptions, matchSummary, pickerMatches, customEntry, splitNames} from '../src/lib/toolcatalog.js';
+import {wildcard, legacyMatch, matcher, isPattern, matchingNames, catalogueOptions, matchSummary, pickerMatches, customEntry, splitNames} from '../src/lib/toolcatalog.js';
 import {evaluatePermission, toolsOf, agentToForm} from '../src/lib/orchestrator.js';
 
 // Cases from crates/harness/src/tool_permissions.rs (doc comment of `wildcard`, LegacyRule::matches) and the controller tests in
@@ -55,26 +55,13 @@ test('the match modes: exact and literal compare text; isPattern says when the l
   assert.deepEqual(matchingNames('re*', ['grep', 'read', 'render', 'repo_map']), ['read', 'render', 'repo_map']); assert.deepEqual(matchingNames('', ['read']), []);
 });
 
-test('built-in options come from GET /api/tools records; no name is added that the controller did not send', () => {
-  const tools = [{name: 'read', description: 'Read a file with line numbers. Bounded: returns at most 2000 lines.'}, {name: 'glob', description: 'List files.'}, {name: 'read'}, {description: 'no name'}, 'grep'];
-  const o = builtinOptions(tools);
+const builtins = rows => catalogueOptions(rows.map(row => ({...row, source: {kind: 'builtin'}})), 'tools');
+test('built-in options come from the catalogue; no name is added that the controller did not send', () => {
+  const tools = [{name: 'read', description: 'Read a file with line numbers. Bounded: returns at most 2000 lines.'}, {name: 'glob', description: 'List files.'}, {name: 'read'}, {description: 'no name'}, {name: 'grep'}];
+  const o = builtins(tools);
   assert.deepEqual(o.map(x => x.value), ['glob', 'grep', 'read']);
   assert.equal(o.find(x => x.value === 'read').sub, 'Read a file with line numbers.'); assert.equal(o[0].group, 'Built-in tools');
-  assert.deepEqual(builtinOptions(null), []); assert.deepEqual(builtinOptions({error: 'x'}), []);
-});
-
-test('MCP servers and their tools come from GET /api/mcp; tools are grouped by server and narrowed by a server pattern', () => {
-  const recs = [
-    {name: 'docs-a', status: 'enabled', trusted: true, config: {tools: [{name: 'lookup_item'}, {name: 'status'}], access: {lookup_item: 'read_only'}}},
-    {name: 'github', status: 'installed', trusted: false, config: {}},
-    {name: 'docs-b', status: 'enabled', trusted: true, config: {tools: [{name: 'lookup_item'}]}}
-  ];
-  const s = mcpServerOptions(recs);
-  assert.deepEqual(s.map(x => x.value), ['docs-a', 'docs-b', 'github']);
-  assert.match(s[0].sub, /enabled \| trusted \| 1 of 2 tools read-only/); assert.match(s[2].sub, /not trusted \| tools not known yet/);
-  const t = mcpToolOptions(recs);
-  assert.deepEqual(t.map(x => x.value), ['lookup_item', 'status']); assert.equal(t[0].sub, 'docs-a (read-only), docs-b (blocked)'); assert.equal(t[0].group, 'MCP server docs-a');
-  assert.deepEqual(mcpToolOptions(recs, 'docs-b').map(x => x.value), ['lookup_item']); assert.deepEqual(mcpToolOptions(recs, 'git*'), []);
+  assert.deepEqual(catalogueOptions(null, 'tools'), []); assert.deepEqual(catalogueOptions({error: 'x'}, 'tools'), []);
 });
 
 test('the match summary is honest: nothing matched says so, and an empty catalogue does not pretend to match', () => {
@@ -89,8 +76,26 @@ test('the match summary is honest: nothing matched says so, and an empty catalog
   assert.equal(matchSummary('docs-?', ['docs-a'], 'glob', 'known MCP servers').text, 'Matches 1 known MCP server: docs-a.');
 });
 
+test('scoped catalogue picks callable dispatch names and keeps MCP names in resource fields', () => {
+  const rows = [
+    {name: 'read', source: {kind: 'builtin'}},
+    {name: 'mcp', source: {kind: 'builtin'}},
+    {name: 'lookup', source: {kind: 'mcp', id: 'server-a', label: 'docs-a'}},
+    {name: 'query_docs', source: {kind: 'mcp', id: 'server-b', label: 'docs-b'}},
+    {name: 'plugin_4_demo_read', source: {kind: 'plugin', id: 'demo', label: 'Demo'}},
+    {name: 'provider_web_search', source: {kind: 'capability', id: 'provider-a', label: 'Provider A'}},
+    {name: 'provider_web_search', source: {kind: 'capability', id: 'provider-b', label: 'Provider B'}}
+  ];
+  const tools = catalogueOptions(rows, 'tools');
+  assert.deepEqual(tools.map(o => o.value).sort(), ['mcp', 'plugin_4_demo_read', 'provider_web_search', 'read']);
+  assert.match(tools.find(o => o.value === 'provider_web_search').sub, /Provider A.*Provider B/);
+  assert.equal(tools.find(o => o.value === 'plugin_4_demo_read').group, 'Plugin: Demo');
+  assert.deepEqual(catalogueOptions(rows, 'mcp-servers').map(o => o.value), ['docs-a', 'docs-b']);
+  assert.deepEqual(catalogueOptions(rows, 'mcp-tools', 'docs-a').map(o => o.value), ['lookup']);
+});
+
 test('the open list: a pattern lists its matches; text filters names first, then descriptions; the custom entry is labelled', () => {
-  const o = builtinOptions([{name: 'read', description: 'Read a file'}, {name: 'grep', description: 'Search file contents'}, {name: 'repo_map'}, {name: 'web_fetch'}]);
+  const o = builtins([{name: 'read', description: 'Read a file'}, {name: 'grep', description: 'Search file contents'}, {name: 'repo_map'}, {name: 'web_fetch'}]);
   assert.deepEqual(pickerMatches(o, 're*').map(x => x.value), ['read', 'repo_map']);
   assert.deepEqual(pickerMatches(o, 'file').map(x => x.value), ['grep', 'read']);
   assert.deepEqual(pickerMatches(o, 're').map(x => x.value), ['read', 'repo_map', 'grep'], 'names that start with the text come first');

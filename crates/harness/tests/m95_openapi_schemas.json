@@ -1,4 +1,55 @@
 {
+  "CatalogueTool": {
+    "type": "object",
+    "required": ["name", "description", "input_schema", "source"],
+    "properties": {
+      "name": {"type": "string"},
+      "description": {"type": "string"},
+      "input_schema": {"type": "object", "additionalProperties": true},
+      "source": {"$ref": "#/components/schemas/CatalogueToolSource"}
+    }
+  },
+  "CatalogueToolSource": {
+    "type": "object",
+    "required": ["kind"],
+    "properties": {
+      "kind": {"type": "string", "enum": ["builtin", "mcp", "plugin", "capability"]},
+      "id": {"type": "string", "description": "MCP server, plugin, or provider ID."},
+      "label": {"type": "string", "description": "Display name of the MCP server, plugin, or provider."},
+      "runtime": {"type": "string", "enum": ["lua", "rust-wasm", "ts-wasm", "ts-process", "rust-process"]}
+    }
+  },
+  "SpendingView": {
+    "type": "object",
+    "required": ["spend"],
+    "properties": {
+      "spend": {
+        "type": "object",
+        "required": ["known_usd", "priced_calls", "unpriced_calls"],
+        "properties": {
+          "known_usd": {"type": "number", "minimum": 0, "description": "Known spend in USD; excludes unpriced calls."},
+          "priced_calls": {"type": "integer", "minimum": 0},
+          "unpriced_calls": {"type": "integer", "minimum": 0}
+        }
+      }
+    },
+    "additionalProperties": true
+  },
+  "PriceOverride": {
+    "type": "object",
+    "required": ["provider_id", "model_id", "input", "output"],
+    "properties": {
+      "provider_id": {"type": "string"},
+      "model_id": {"type": "string", "description": "Model ID, or capability:web_search, capability:image_generate or capability:image_edit."},
+      "input": {"type": "number", "minimum": 0, "description": "USD per million input tokens. Use 0 for a capability override."},
+      "output": {"type": "number", "minimum": 0, "description": "USD per million output tokens. Use 0 for a capability override."},
+      "cache_read": {"type": ["number", "null"], "minimum": 0},
+      "cache_write": {"type": ["number", "null"], "minimum": 0},
+      "reasoning": {"type": ["number", "null"], "minimum": 0},
+      "per_call": {"type": ["number", "null"], "minimum": 0, "description": "USD per image or search. Required for a capability unless free is true."},
+      "free": {"type": "boolean", "default": false}
+    }
+  },
   "TrajectoryFilters": {
     "type": "object",
     "additionalProperties": false,

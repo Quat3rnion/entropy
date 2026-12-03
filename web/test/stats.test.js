@@ -32,6 +32,7 @@ test('price source badges and the lookup line', () => {
   assert.equal(lookupText({price: null, source: 'unknown', priced: false}), 'No price known (unknown).');
   assert.equal(lookupText({price: {input: 3, output: 15, context_over_200k: {input: 6, output: 22.5}}, source: 'override'}), 'override · $3 / $15 per 1M · above 200k context $6 / $22.5');
   assert.equal(lookupText({price: {free: true, input: 0, output: 0}, source: 'override'}), 'override · free');
+  assert.equal(lookupText({price: {input: 0, output: 0, per_call: 0.15}, source: 'override'}), 'override · $0.15 per call');
 });
 test('presets map to from/to at now; All is range=all', () => {
   const now = Date.parse('2026-12-02T12:00:00Z');
@@ -120,4 +121,8 @@ test('price override form: validation and the PUT body', () => {
   assert.deepEqual(overrideBody({...f, input: '3', output: '15', cache_read: '0.3', cache_write: ' '}), {provider_id: 'or', model_id: 'm/x', input: 3, output: 15, cache_read: 0.3});
   assert.deepEqual(overrideBody({...f, input: '3', free: true}), {provider_id: 'or', model_id: 'm/x', input: 0, output: 0, free: true});
   assert.deepEqual(overrideForm({provider_id: 'or', model_id: 'x', input: 1, output: 2, cache_read: null}), {...emptyOverride(), provider_id: 'or', model_id: 'x', input: '1', output: '2'});
+  const image = {...f, model_id: 'capability:image_generate'};
+  assert.match(overrideProblem(image), /USD per call/);
+  assert.equal(overrideProblem({...image, per_call: '0.25'}), '');
+  assert.deepEqual(overrideBody({...image, per_call: '0.25'}), {provider_id:'or', model_id:'capability:image_generate', input:0, output:0, per_call:0.25});
 });

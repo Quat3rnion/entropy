@@ -7,7 +7,7 @@ use crossterm::{
 };
 use entropy_client::{
     Access, ApprovalScope, Card, CardStatus, Chat, ChatEvent, Client, Guidance, InteractionRequest,
-    Project, Role, Session,
+    Project, Role, Session, Spend,
 };
 use ratatui::{
     layout::{Constraint, Layout, Rect},
@@ -18,7 +18,7 @@ use ratatui::{
 };
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 mod approval;
 mod display;
@@ -100,6 +100,8 @@ struct ChatState {
     status: String,
     visit: Vec<Row>,
     context: Option<Value>,
+    spend: Option<Spend>,
+    spend_refresh: Option<oneshot::Receiver<Option<Spend>>>,
     stream: Option<mpsc::Receiver<Result<ChatEvent, entropy_client::Error>>>,
     job: Option<tokio::task::JoinHandle<()>>,
 }
@@ -114,10 +116,17 @@ impl Default for ChatState {
             status: "Idle".into(),
             visit: vec![],
             context: None,
+            spend: None,
+            spend_refresh: None,
             stream: None,
             job: None,
         }
     }
+}
+
+struct CardInspector {
+    summary: Vec<String>,
+    spend: Option<Spend>,
 }
 
 pub(super) struct App {
@@ -132,7 +141,7 @@ pub(super) struct App {
     cards: Vec<Card>,
     column: usize,
     row: usize,
-    inspector: Option<Vec<String>>,
+    inspector: Option<CardInspector>,
     sessions: Vec<Session>,
     filter: String,
     searching: bool,
@@ -258,12 +267,15 @@ impl App {
                     ),
                     Err(error) => format!("Verification unavailable: {error}"),
                 };
-                self.inspector = Some(vec![
-                    card.title,
-                    card_summary(&card.status, card.priority, card.dependencies.len()),
-                    checks,
-                    card.body,
-                ]);
+                self.inspector = Some(CardInspector {
+                    summary: vec![
+                        card.title,
+                        card_summary(&card.status, card.priority, card.dependencies.len()),
+                        checks,
+                        card.body,
+                    ],
+                    spend: self.client.card_spend(&id).await.ok().flatten(),
+                });
             }
             Err(error) => self.notice = error.to_string(),
         }
@@ -314,6 +326,7 @@ impl App {
             return;
         };
         let id = session.id.clone();
+        let card = session.card_id.clone();
         let profile = session.profile_id.clone();
         let can_continue = session.card_id.is_none()
             && !matches!(
@@ -322,9 +335,16 @@ impl App {
             );
         match self.client.transcript(&id).await {
             Ok(entries) => {
+                let spend = match card.as_deref() {
+                    Some(card) => self.client.card_spend(card).await,
+                    None => self.client.session_spend(&id).await,
+                }
+                .ok()
+                .flatten();
                 self.chat = ChatState {
                     id: Some(id),
                     profile: Some(profile),
+                    spend,
                     status: if can_continue {
                         "Idle"
                     } else {
@@ -413,6 +433,17 @@ impl App {
 
     pub(super) fn drain(&mut self) -> bool {
         let mut changed = false;
+        if let Some(refresh) = &mut self.chat.spend_refresh {
+            match refresh.try_recv() {
+                Ok(spend) => {
+                    self.chat.spend = spend;
+                    self.chat.spend_refresh = None;
+                    changed = true;
+                }
+                Err(oneshot::error::TryRecvError::Closed) => self.chat.spend_refresh = None,
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+        }
         while let Some(event) = self.chat.stream.as_mut().and_then(|rx| rx.try_recv().ok()) {
             changed = true;
             match event {
@@ -536,6 +567,14 @@ impl App {
         self.chat.stream = None;
         self.chat.job = None;
         self.confirm_stop = false;
+        if let Some(id) = self.chat.id.clone() {
+            let client = self.client.clone();
+            let (send, receive) = oneshot::channel();
+            self.chat.spend_refresh = Some(receive);
+            tokio::spawn(async move {
+                let _ = send.send(client.session_spend(&id).await.ok().flatten());
+            });
+        }
         for row in &mut self.chat.visit {
             if let Row::Tool {
                 state: state @ ToolState::Running,
@@ -911,11 +950,11 @@ impl App {
                 frame.render_widget(Paragraph::new(lines).block(d.panel(title)), body);
             }
         }
-        if let Some(summary) = &self.inspector {
+        if let Some(inspector) = &self.inspector {
             self.overlay(
                 frame,
                 "Card inspector (Esc closes)",
-                d.text(&summary.join("\n\n"))
+                d.text(&inspector.summary.join("\n\n"))
                     .lines()
                     .map(|line| Line::from(line.to_owned()))
                     .collect(),

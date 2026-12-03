@@ -160,8 +160,8 @@
               {#each rows as r, i (i)}
                 {@const legacy = typeof r.tool !== 'string'}
                 <li class="rule" data-profile-rule={i}>
-                  {#if legacy}<RulePicker class="grow" label="Tool pattern" note="(legacy)" bind:value={r.pattern} mode="legacy" summaryId="pm-{i}" bind:summary={sums[i]} />
-                  {:else}<RulePicker class="grow" label="Tool pattern" bind:value={r.tool} mode={r.literal ? 'literal' : 'glob'} readonly={r.literal} placeholder="read, read* or mcp" summaryId="pm-{i}" bind:summary={sums[i]} />{/if}
+                  {#if legacy}<RulePicker {project} profile={editing} class="grow" label="Tool pattern" note="(legacy)" bind:value={r.pattern} mode="legacy" summaryId="pm-{i}" bind:summary={sums[i]} />
+                  {:else}<RulePicker {project} profile={editing} class="grow" label="Tool pattern" bind:value={r.tool} mode={r.literal ? 'literal' : 'glob'} readonly={r.literal} placeholder="read, read* or mcp" summaryId="pm-{i}" bind:summary={sums[i]} />{/if}
                   <label class="field"><span>Permission</span><select bind:value={r.permission}>{#each PERMISSIONS as p (p)}<option value={p}>{p}</option>{/each}</select></label>
                   <span class="cluster rule-acts"><button type="button" class="btn small" onclick={() => (rows = rows.filter((_, j) => j !== i))} aria-label="Remove rule {i + 1}">Remove</button></span>
                   <p class="hint" id="pm-{i}" class:bad-t={sums[i]?.tone === 'bad'} data-matches>{sums[i]?.text ?? ''}{#if sums[i]?.retry}{' '}<button type="button" class="link" onclick={sums[i].retry}>Retry</button>{/if}{#if extras(r).length}{' '}Also matches on: {extras(r).join(', ')}.{/if}</p>

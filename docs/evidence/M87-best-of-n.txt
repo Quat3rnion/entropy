@@ -14,9 +14,11 @@ Scope
 - The inspector compares outcomes, diffs, checks, duration, and price status.
   Confirming one verified candidate opens normal review. Other attempts stay
   available for inspection but cannot enter publication.
-- A spending pause can retain an unsealed checkout until the operator
-  acknowledges edit loss and releases the pause. It does not resume the
-  same turn. Carrying the checkout across resume is tracked by t_72c9ce6c.
+- A Best-of-N spending pause retains an unsealed sibling checkout until the
+  operator acknowledges edit loss and releases the pause. The controller
+  does not rerun that sibling. This is separate from a delegated child's
+  checkout, which M104 keeps when the child resumes. See t_42a69ebc for the
+  Best-of-N follow-up.
 
 Verification
 - RED: cargo test -p harness --test m87_best_of_n reached the API and failed

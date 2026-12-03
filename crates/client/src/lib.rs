@@ -83,6 +83,18 @@ pub struct Session {
     pub card_id: Option<String>,
 }
 
+/// The known lower bound in USD and the number of calls with unknown cost.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct Spend {
+    pub known_usd: f64,
+    pub unpriced_calls: u64,
+}
+
+#[derive(Deserialize)]
+struct Spending {
+    spend: Spend,
+}
+
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum SessionStatus {
@@ -415,6 +427,24 @@ impl Client {
 
     pub async fn card(&self, id: &str) -> Result<Card, Error> {
         self.get(&["cards", id]).await
+    }
+
+    /// Lifetime spend across this card's attempts and delegated children.
+    pub async fn card_spend(&self, id: &str) -> Result<Option<Spend>, Error> {
+        self.spend(&["cards", id, "spending"]).await
+    }
+
+    /// Spend for one session, including its nested subagent calls.
+    pub async fn session_spend(&self, id: &str) -> Result<Option<Spend>, Error> {
+        self.spend(&["sessions", id, "spending"]).await
+    }
+
+    async fn spend(&self, path: &[&str]) -> Result<Option<Spend>, Error> {
+        match self.get::<Spending>(path).await {
+            Ok(row) => Ok(Some(row.spend)),
+            Err(Error::Http(404)) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn checks(&self, card: &str) -> Result<Vec<Check>, Error> {

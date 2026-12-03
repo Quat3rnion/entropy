@@ -840,6 +840,7 @@ impl AgentLoop {
             .interactions
             .map(|interaction| crate::tools::ToolRun {
                 interaction,
+                spending: None,
                 plan_read_only: options.plan_read_only,
                 agent: &agent_name,
                 tool_allow: options.agent.map_or(&[], |agent| &agent.tool_allow),
@@ -1106,6 +1107,10 @@ impl AgentLoop {
                 ));
             }
         };
+        let tool_run = tool_run.map(|run| crate::tools::ToolRun {
+            spending: spending.as_ref(),
+            ..run
+        });
         let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let result: Result<Vec<Step>, AgentError> = (|| {
                 if let Some(extra) = options.system_extra {
@@ -1675,6 +1680,8 @@ impl AgentLoop {
                                             | "forge_status"
                                             | "forge_wait"
                                             | "agent_message"
+                                            | "web_lookup"
+                                            | "provider_web_search"
                                             | "provider_image_generate"
                                             | "provider_image_edit"
                                     ) || crate::editor_chat::TOOLS.contains(&call.name.as_str())
@@ -1883,7 +1890,7 @@ impl AgentLoop {
                                 );
                                 continue;
                             }
-                            for call in calls {
+                            for (ordinal, call) in calls.into_iter().enumerate() {
                                 if cancelled() {
                                     return Ok(steps);
                                 }
@@ -2123,12 +2130,33 @@ impl AgentLoop {
                                         None,
                                     );
                                 }
-                                let key = effect_key(&[
+                                let metered = matches!(
+                                    call.name.as_str(),
+                                    "web_lookup"
+                                        | "provider_web_search"
+                                        | "provider_image_generate"
+                                        | "provider_image_edit"
+                                );
+                                // Some providers reuse tool call IDs in each reply.
+                                // Key paid effects by the model request and position
+                                // within the attempt, not just by the provider's ID.
+                                let dispatch_id = if metered {
+                                    let phase = options
+                                        .phase
+                                        .map_or("", crate::model_routing::RunPhase::as_str);
+                                    std::borrow::Cow::Owned(format!("{phase}:{requests}:{ordinal}"))
+                                } else {
+                                    std::borrow::Cow::Borrowed(call.id.as_str())
+                                };
+                                let identity = call.arguments.to_string();
+                                let fields = [
                                     session_id.as_deref().unwrap_or("ephemeral"),
                                     &attempt_id,
                                     &call.name,
-                                    &call.arguments.to_string(),
-                                ]);
+                                    &identity,
+                                    dispatch_id.as_ref(),
+                                ];
+                                let key = effect_key(&fields[..if metered { 5 } else { 4 }]);
                                 let previously_done = match options.effects {
                                     Some(ledger) => match ledger.begin(&key, &attempt_id) {
                                         Ok(record) if record.status != EffectStatus::Pending => {
@@ -2188,7 +2216,7 @@ impl AgentLoop {
                                             tool_run.as_ref(),
                                             instructions.is_some().then_some(&mut paths),
                                             Some(&redirect_policy),
-                                            &call.id,
+                                            dispatch_id.as_ref(),
                                         )
                                     };
                                     let outcome = if let Some(scope) = checkpoint.filter(|_| {

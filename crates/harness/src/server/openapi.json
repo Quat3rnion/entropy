@@ -164,6 +164,65 @@
         ],
         "type": "object"
       },
+      "CatalogueTool": {
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/CatalogueToolSource"
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "input_schema",
+          "source"
+        ],
+        "type": "object"
+      },
+      "CatalogueToolSource": {
+        "properties": {
+          "id": {
+            "description": "MCP server, plugin, or provider ID.",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "builtin",
+              "mcp",
+              "plugin",
+              "capability"
+            ],
+            "type": "string"
+          },
+          "label": {
+            "description": "Display name of the MCP server, plugin, or provider.",
+            "type": "string"
+          },
+          "runtime": {
+            "enum": [
+              "lua",
+              "rust-wasm",
+              "ts-wasm",
+              "ts-process",
+              "rust-process"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
       "ChatRequest": {
         "properties": {
           "attachment_ids": {
@@ -1062,6 +1121,67 @@
         ],
         "type": "object"
       },
+      "PriceOverride": {
+        "properties": {
+          "cache_read": {
+            "minimum": 0,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "cache_write": {
+            "minimum": 0,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "free": {
+            "default": false,
+            "type": "boolean"
+          },
+          "input": {
+            "description": "USD per million input tokens. Use 0 for a capability override.",
+            "minimum": 0,
+            "type": "number"
+          },
+          "model_id": {
+            "description": "Model ID, or capability:web_search, capability:image_generate or capability:image_edit.",
+            "type": "string"
+          },
+          "output": {
+            "description": "USD per million output tokens. Use 0 for a capability override.",
+            "minimum": 0,
+            "type": "number"
+          },
+          "per_call": {
+            "description": "USD per image or search. Required for a capability unless free is true.",
+            "minimum": 0,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "provider_id": {
+            "type": "string"
+          },
+          "reasoning": {
+            "minimum": 0,
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "provider_id",
+          "model_id",
+          "input",
+          "output"
+        ],
+        "type": "object"
+      },
       "Project": {
         "properties": {
           "created_at": {
@@ -1346,6 +1466,38 @@
           "status",
           "created_at",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "SpendingView": {
+        "additionalProperties": true,
+        "properties": {
+          "spend": {
+            "properties": {
+              "known_usd": {
+                "description": "Known spend in USD; excludes unpriced calls.",
+                "minimum": 0,
+                "type": "number"
+              },
+              "priced_calls": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "unpriced_calls": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "known_usd",
+              "priced_calls",
+              "unpriced_calls"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "spend"
         ],
         "type": "object"
       },
@@ -5077,10 +5229,12 @@
           }
         ],
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/SpendingView"
+                }
               }
             },
             "description": "Successful controller response."
@@ -10669,16 +10823,20 @@
         "requestBody": {
           "content": {
             "application/json": {
-              "schema": {}
+              "schema": {
+                "$ref": "#/components/schemas/PriceOverride"
+              }
             }
           },
-          "required": false
+          "required": true
         },
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/PriceOverride"
+                }
               }
             },
             "description": "Successful controller response."
@@ -16373,10 +16531,12 @@
           }
         ],
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/SpendingView"
+                }
               }
             },
             "description": "Successful controller response."
@@ -16936,6 +17096,56 @@
           }
         },
         "summary": "GET tools",
+        "tags": [
+          "tools"
+        ]
+      }
+    },
+    "/api/tools/catalogue": {
+      "get": {
+        "description": "Lists tool schemas and their sources. Select a project to include its plugins and MCP servers; select a profile within that project to apply profile restrictions. MCP names are resources of the mcp tool. The inventory does not authorize tool calls.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "profile",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/CatalogueTool"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "GET tools/catalogue",
         "tags": [
           "tools"
         ]
