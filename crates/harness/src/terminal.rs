@@ -2,7 +2,7 @@
 //! worker. Nothing the worker emits is evaluated in a controller process.
 
 use crate::sandbox::{Sandbox, WorkerOutput};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -182,7 +182,60 @@ pub(crate) fn summaries(
     agent: &str,
     session: Option<&str>,
 ) -> Result<Vec<Summary>, String> {
-    list(&db(state_dir)?, project, agent, session)
+    // The workstation brief also runs before the first model request.
+    // Do not create the store just to report that it contains no terminals.
+    let path = state_dir.join("terminals.db");
+    if !path.try_exists().map_err(error)? {
+        return Ok(Vec::new());
+    }
+    let connection =
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(error)?;
+    if !connection
+        .table_exists(Some("main"), "terminal_states")
+        .map_err(error)?
+    {
+        return Ok(Vec::new());
+    }
+    list(&connection, project, agent, session)
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+
+    #[test]
+    fn summaries_read_existing_rows_and_do_not_create_storage() {
+        let state = crate::controller::Controller::scratch("terminal-summary");
+        std::fs::create_dir(&state).unwrap();
+        let path = state.join("terminals.db");
+        let summaries = || summaries(&state, "project", "agent", Some("session")).unwrap();
+
+        assert!(summaries().is_empty());
+        assert!(!path.exists());
+
+        let empty = Connection::open(&path).unwrap();
+        assert!(summaries().is_empty());
+        assert!(!empty.table_exists(Some("main"), "terminal_states").unwrap());
+        drop(empty);
+
+        let writable = db(&state).unwrap();
+        let summary = serde_json::to_string(&Summary {
+            name: "my-terminal".into(),
+            ..Summary::default()
+        })
+        .unwrap();
+        writable
+            .execute(
+                "INSERT INTO terminal_states VALUES ('project','agent','session','my-terminal',NULL,?1)",
+                [&summary],
+            )
+            .unwrap();
+        let rows = summaries();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "my-terminal");
+        drop(writable);
+        std::fs::remove_dir_all(state).unwrap();
+    }
 }
 
 #[derive(Serialize, Deserialize)]

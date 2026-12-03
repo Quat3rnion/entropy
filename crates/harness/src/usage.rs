@@ -208,7 +208,12 @@ pub struct UsageLedger {
 
 impl UsageLedger {
     pub fn open(path: &Path) -> Result<Self, String> {
-        Self::initialize(Connection::open(path).map_err(ledger_error)?)
+        let conn = Connection::open(path).map_err(ledger_error)?;
+        // Keep the pre-dispatch intent durable across power loss, but use
+        // one WAL sync per steady-state commit instead of a rollback journal.
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
+            .map_err(ledger_error)?;
+        Self::initialize(conn)
     }
 
     pub fn open_in_memory() -> Result<Self, String> {
