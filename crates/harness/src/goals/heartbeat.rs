@@ -226,6 +226,7 @@ fn wake(c: &Controller, goal: &Goal, session: &str) -> Result<String, String> {
         card_id: String::new(),
         owner: agent.name.clone(),
         services: ToolServices {
+            platform: c.platform,
             project: Some(project.clone()),
             ..Default::default()
         },

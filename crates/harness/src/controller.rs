@@ -76,6 +76,7 @@ pub struct ScheduleRun {
 }
 
 pub struct Controller {
+    pub platform: crate::platform::Platform,
     sandbox_warmup: std::sync::OnceLock<bool>,
     pub board: Arc<Board>,
     pub dispatcher: Dispatcher,
@@ -84,6 +85,7 @@ pub struct Controller {
     pub agents: Arc<AgentRegistry>,
     pub sessions: Arc<SessionRegistry>,
     pub(crate) card_streams: crate::card_run::CardStreams,
+    pub(crate) phone_runs: crate::card_run::PhoneRuns,
     pub traces: Arc<TraceStore>,
     pub usage: Arc<UsageLedger>,
     pub pricing: Arc<crate::pricing::Pricing>,
@@ -142,15 +144,32 @@ impl Controller {
     /// Open a controller rooted at a directory. A fresh instance over the same
     /// directory is a controller restart.
     pub fn open(dir: &Path, capacity: usize) -> Result<Self, String> {
-        Self::open_inner(dir, capacity, false)
+        Self::open_for_platform(dir, capacity, Default::default())
+    }
+
+    pub fn open_for_platform(
+        dir: &Path,
+        capacity: usize,
+        platform: crate::platform::Platform,
+    ) -> Result<Self, String> {
+        Self::open_inner(dir, capacity, false, platform)
     }
 
     /// Integration-test fixture: preserve custom local catalogs but never
     /// contact the public pricing service.
     #[doc(hidden)]
     pub fn open_fixture(dir: &Path, capacity: usize) -> Result<Self, String> {
+        Self::open_fixture_for_platform(dir, capacity, Default::default())
+    }
+
+    #[doc(hidden)]
+    pub fn open_fixture_for_platform(
+        dir: &Path,
+        capacity: usize,
+        platform: crate::platform::Platform,
+    ) -> Result<Self, String> {
         Self::seed_fixture_catalog(dir)?;
-        Self::open_inner(dir, capacity, true)
+        Self::open_inner(dir, capacity, true, platform)
     }
 
     /// Seed a local catalog before spawning a controller process in a test.
@@ -172,19 +191,35 @@ impl Controller {
         Ok(())
     }
 
-    fn open_inner(dir: &Path, capacity: usize, fixture: bool) -> Result<Self, String> {
+    fn open_inner(
+        dir: &Path,
+        capacity: usize,
+        fixture: bool,
+        platform: crate::platform::Platform,
+    ) -> Result<Self, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let phone = platform == crate::platform::Platform::AndroidLocal;
+        let roots = if phone {
+            crate::platform::private_dir(dir, "scratch", true)?;
+            vec![crate::platform::private_dir(dir, "workspace", true)?]
+        } else {
+            FileExplorer::default_roots()
+        };
         let board = Arc::new(Board::open(&dir.join("board.db")).map_err(|e| e.to_string())?);
         let secrets = Arc::new(SecretStore::open(dir).map_err(|e| e.to_string())?);
         let hosts = crate::hosts::Store::open(dir)?;
         // Built-in plugin pack: registered as untrusted proposals so the
         // operator grants capabilities deliberately.
-        let plugin_store = PluginStore::open(&dir.join("plugins.db")).map_err(|e| e.to_string())?;
+        let plugin_store = PluginStore::open(&dir.join("plugins.db"))
+            .map_err(|e| e.to_string())?
+            .for_phone(phone);
         let _ = crate::web_search::bundled::ensure_registered(&plugin_store);
         let controller = Self {
+            platform,
             sandbox_warmup: Default::default(),
             dispatcher: Dispatcher::new(board.clone(), capacity),
             card_streams: Default::default(),
+            phone_runs: Default::default(),
             journal: Journal::open(&dir.join("journal.db")).map_err(|e| e.to_string())?,
             budgets: BudgetLedger::open(&dir.join("budget.db")).map_err(|e| e.to_string())?,
             agents: Arc::new(
@@ -225,7 +260,7 @@ impl Controller {
             discord: crate::discord::Bridge::new(),
             browser: crate::browser::Browser::new(dir),
             interaction_wait: None,
-            explorer: FileExplorer::new(FileExplorer::default_roots()).hide(dir.join("ssh-keys")),
+            explorer: FileExplorer::new(roots).hide(dir.join("ssh-keys")),
             sections: Arc::new(
                 SectionStore::open(&dir.join("sections.db")).map_err(|e| e.to_string())?,
             ),
@@ -303,12 +338,19 @@ impl Controller {
         controller.reconcile_orphan_sessions();
         crate::goals::recover(&controller.schedules)?;
         crate::best_of::recover(&controller)?;
-        crate::hosts::recover(&controller)?;
+        if phone {
+            controller.phone_runs.activity(Some(true));
+        } else {
+            crate::hosts::recover(&controller)?;
+        }
         controller.pricing.refresh_if_stale();
         Ok(controller)
     }
 
     pub(crate) fn prepare_worker_sandbox(&self) {
+        if self.on_phone() {
+            return;
+        }
         self.sandbox_warmup.get_or_init(|| {
             let available = crate::sandbox::runtime().available;
             #[cfg(target_os = "linux")]
@@ -320,11 +362,33 @@ impl Controller {
     }
 
     pub(crate) fn sandbox_warmup_status(&self) -> &'static str {
+        if self.on_phone() {
+            return "not_required";
+        }
         match self.sandbox_warmup.get() {
             None => "preparing",
             Some(true) => "ready",
             Some(false) => "failed",
         }
+    }
+
+    pub(crate) fn on_phone(&self) -> bool {
+        self.platform == crate::platform::Platform::AndroidLocal
+    }
+
+    pub(crate) fn phone_workspace(&self, project: &str, create: bool) -> Result<PathBuf, String> {
+        let root = crate::platform::private_dir(&self.dir, "workspace", false)?;
+        crate::platform::private_dir(&root, project, create)
+    }
+
+    pub(crate) fn workspace_root(
+        &self,
+        project: &crate::board::Project,
+    ) -> Result<Option<PathBuf>, String> {
+        if self.on_phone() {
+            return self.phone_workspace(&project.id, false).map(Some);
+        }
+        Ok(project.directory.as_ref().map(PathBuf::from))
     }
 
     pub fn scratch(name: &str) -> PathBuf {
@@ -657,7 +721,7 @@ impl Controller {
                 ),
             );
         }
-        let registry = ToolRegistry::builtins();
+        let registry = ToolRegistry::for_platform(self.platform);
         let ceilings = self.specialist_ceilings(profile, false)?;
         let mut schemas = crate::subagents::schemas(
             self,
@@ -682,7 +746,8 @@ impl Controller {
         }
         schemas.retain(|schema| {
             schema["name"].as_str().is_some_and(|name| {
-                profile.tool_available(name)
+                self.platform.allows_tool(name)
+                    && profile.tool_available(name)
                     && ceilings.iter().all(|set| set.advertises(project_id, name))
             })
         });
@@ -765,10 +830,12 @@ impl Controller {
             }
         }
         let project = self.board.project(project_id).ok();
-        let project_root = project
+        let root_path = project
             .as_ref()
-            .and_then(|project| project.directory.as_deref())
-            .map(std::path::Path::new);
+            .map(|project| self.workspace_root(project))
+            .transpose()?
+            .flatten();
+        let project_root = root_path.as_deref();
         let saved = session_id
             .map(|id| self.sessions.instructions(id))
             .transpose()?
@@ -780,6 +847,9 @@ impl Controller {
         let root = project_root
             .map(PathBuf::from)
             .unwrap_or_else(|| scratch_root().join("chat"));
+        if self.on_phone() {
+            crate::platform::assert_phone_workspace(Some(&self.dir), &root)?;
+        }
         let _ = std::fs::create_dir_all(&root);
         let workspace = Workspace::new(root);
         let ctx = ToolContext {
@@ -788,6 +858,7 @@ impl Controller {
             card_id: session_id.unwrap_or("chat").to_string(),
             owner: agent.name.clone(),
             services: crate::tools::ToolServices {
+                platform: self.platform,
                 memory: Some(self.profile_memory(profile)?),
                 profile: Some(profile.clone()),
                 plugins: Some(self.plugins.clone()),
@@ -1933,7 +2004,7 @@ impl Controller {
                 })
             }
             "/tools" => {
-                let names = ToolRegistry::builtins()
+                let names = ToolRegistry::for_platform(self.platform)
                     .names()
                     .into_iter()
                     .map(str::to_string)
@@ -1993,12 +2064,12 @@ impl Controller {
             }
             self.forge.worktree_delete(card_id)?;
         }
-        let project_dir = self
+        let project = self
             .board
             .project(&card.project_id)
-            .map_err(|err| err.to_string())?
-            .directory
-            .map(std::path::PathBuf::from)
+            .map_err(|err| err.to_string())?;
+        let project_dir = self
+            .workspace_root(&project)?
             .filter(|path| path.is_dir())
             .ok_or_else(|| "the project has no enrolled directory".to_string())?;
         let override_ = self.overrides.get(card_id).map_err(|err| err.to_string())?;
@@ -2011,7 +2082,7 @@ impl Controller {
                 ["main", "master"]
                     .into_iter()
                     .find(|branch| {
-                        std::process::Command::new("git")
+                        crate::execution::controller_git()
                             .args(["rev-parse", "--verify", "--quiet", branch])
                             .current_dir(&project_dir)
                             .output()
@@ -2061,7 +2132,7 @@ impl Controller {
             }
         }
         if let Some(parent) = std::path::Path::new(&path).parent() {
-            let mut removal = std::process::Command::new("git");
+            let mut removal = crate::execution::controller_git();
             removal.args(["worktree", "remove"]);
             if force {
                 removal.arg("--force");
@@ -2072,7 +2143,7 @@ impl Controller {
             // too, or re-provisioning the same card fails with "branch
             // already exists".
             if let Some((_, branch, _, _)) = self.forge.worktree_get(card_id)? {
-                let _ = std::process::Command::new("git")
+                let _ = crate::execution::controller_git()
                     .args(["branch", "-D", &branch])
                     .current_dir(parent)
                     .output();
@@ -3106,7 +3177,7 @@ impl Controller {
         if !profile.specialist() {
             skills.push("orchestrator".to_string());
         }
-        let mut tools = ToolRegistry::builtins()
+        let mut tools = ToolRegistry::for_platform(self.platform)
             .names()
             .into_iter()
             .filter(|name| *name != "task")
@@ -3117,7 +3188,8 @@ impl Controller {
                 .tool_registrations(Some(project_id))
                 .map_err(|err| err.to_string())?
                 .iter()
-                .map(crate::plugin_api::PluginRegistration::dispatch_name),
+                .map(crate::plugin_api::PluginRegistration::dispatch_name)
+                .filter(|name| self.platform.allows_tool(name)),
         );
         let custom = match native_input {
             Some(text) if !profile.specialist() => {
@@ -3129,7 +3201,7 @@ impl Controller {
         let first_task = native_input
             .filter(|_| !profile.specialist())
             .and_then(|text| crate::subagents::mention(self, project_id, text));
-        let mut response = orchestrator::prepare(
+        let mut response = orchestrator::prepare_for_platform(
             if command.is_some() || first_task.is_some() {
                 ""
             } else {
@@ -3137,7 +3209,12 @@ impl Controller {
             },
             &skills,
             if profile.specialist() { &[] } else { &tools },
+            self.platform,
         );
+        if self.on_phone() && response.error.as_deref() == Some(crate::platform::PHONE_REFUSAL) {
+            response.text = crate::platform::PHONE_REFUSAL.into();
+            return Ok(response);
+        }
         let is_command = command.is_none()
             && native_input.is_some_and(|text| text.trim_start().starts_with('/'));
         if is_command && profile.specialist() {
@@ -3505,10 +3582,14 @@ impl Controller {
                         )?;
                     }
                     let project = self.board.project(project_id).ok();
-                    let enrolled = project.and_then(|p| p.directory);
+                    let enrolled = project
+                        .as_ref()
+                        .map(|p| self.workspace_root(p))
+                        .transpose()?
+                        .flatten();
                     let root = enrolled
                         .as_ref()
-                        .map(PathBuf::from)
+                        .cloned()
                         .unwrap_or_else(|| scratch_root().join("chat"));
                     let workspace = Workspace::new(root);
                     let ctx = ToolContext {
@@ -3517,6 +3598,7 @@ impl Controller {
                         card_id: session_id.unwrap_or("chat").to_string(),
                         owner: agent.name.clone(),
                         services: crate::tools::ToolServices {
+                            platform: self.platform,
                             memory: Some(self.memory.clone()),
                             profile: None,
                             plugins: Some(self.plugins.clone()),
@@ -3544,7 +3626,7 @@ impl Controller {
                     let egress = ToolEgress {
                         policy: crate::tools::NetworkPolicy::Online,
                     };
-                    let registry = ToolRegistry::builtins();
+                    let registry = ToolRegistry::for_platform(self.platform);
                     let policy = CallPolicy {
                         store: &self.permissions,
                         scope: ApprovalScope {

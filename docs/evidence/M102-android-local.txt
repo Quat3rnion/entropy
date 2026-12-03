@@ -1,0 +1,126 @@
+M102 - Android local controller
+===============================
+
+Worktree: lane/android, replayed from 59cc71c onto 4596c42. Build and test logs:
+/arboretum/entropy-release-out/m102-*.log.
+
+Controller
+----------
+The Android APK launches the bundled native controller on an OS-assigned
+IPv4 loopback port. The controller requires a launch-scoped app cookie as
+well as an operator sign-in. The native lifecycle API requires a separate
+header check. Closing the parent pipe stops the process. Android keeps the
+app process in the foreground service class only while a local card runs.
+The foreground-service type is specialUse. This is operator-started agent
+work, not a transfer to synchronize data or a periodic background job.
+An active provider sign-in can keep the controller available during a
+browser round trip, but does not use the foreground service.
+
+The controller stores state, workspaces, and credentials in app-private
+storage. The secret store encrypts provider and Git credentials with its
+current AES-GCM key. On Android, the controller publishes the key with a
+locked atomic rename because SELinux denied hard links. Android Keystore
+was considered but is not used to wrap the key in this release. The APK
+opts out of Android backup.
+
+The Android capability policy filters the model's tool list and checks
+calls before agent grants or approvals. Android also refuses process
+spawns at the worker sandbox boundary. Host modes keep their existing
+sandbox policies. Local verification seals the Git candidate and reports
+base and regression checks as not_run.
+
+Git
+---
+Git 2.56.1, curl 8.23.0 and OpenSSL 4.1.0 build for arm64-v8a and x86_64.
+The sources and checksums are in scripts/build-android-native.sh. The
+Android patch prevents the file transport from invoking a shell and the
+build removes Git's shell fallback. The APK uses executable PIE files in
+its native library directory. Git uses Android's system CA roots, an
+empty hook and template folder, no global/system Git configuration, and an
+executable askpass helper. The controller uses only the exact repository's
+credential and does not follow HTTPS redirects. Project enrollment uses
+HTTPS. File transport is available for local Git operations, not remote
+enrollment. Android publication pushes the approved candidate branch
+without opening a pull request or merging. The host publication workflow
+does not change.
+
+APK and emulator
+----------------
+Baseline universal debug APK: 48,396,510 bytes. It contained
+20,749,712 bytes of native code for arm64-v8a and 20,371,416 bytes for
+x86_64 (uncompressed APK entries). No per-ABI baseline APK was supplied.
+Removing the other ABI and aligning each unsigned baseline copy with
+`zipalign -P 16 -f 4` gave 28,012,104 bytes for arm64-v8a and
+27,633,805 bytes for x86_64. These are size estimates, not release APKs.
+
+`bash scripts/release-android.sh /arboretum/entropy-release-out debug`
+built three APKs with Rust 1.99.1, Tauri CLI 2.13.0, JDK 21, SDK 36
+and NDK 29.0.14206865. `aapt dump badging` reported the expected ABIs,
+min SDK 24, target SDK 36, and the foreground service permissions.
+`apksigner verify` passed for all three:
+
+  entropy-android-debug.apk              115,241,526 bytes
+  entropy-android-arm64-v8a-debug.apk      69,782,236 bytes
+  entropy-android-x86_64-debug.apk         78,570,689 bytes
+
+These are debug-signed artifacts. Release signing was not run.
+`sha256sum -c SHA256SUMS` passed in the artifact directory.
+
+`python3 scripts/test-android-local.py <universal-debug-apk>` passed on
+the API 36 x86_64 KVM emulator. The app offered both controller modes.
+The phone controller refused a request without the app token. Its API
+listed read/edit and web tools but no shell family, and a shell call
+returned the specified refusal. Bundled Git cloned a disposable file
+remote and the operator-authorized GitHub fixture over HTTPS, then opened
+a card worktree. Halogen (`halogen-v2-abliterated` at
+`http://192.168.50.177:8731/v1`) created `entropy-android-smoke.txt` in
+the private workspace. The app posted its persistent run notification.
+The card completed while Android Home was visible, reported both checks
+as `not_run`, sealed a Git commit, recorded a checkpoint, and exported
+the candidate's patch. The idle controller stopped. Reopening the app
+started a new loopback process and retained the edit.
+
+After operator approval, the APK pushed fixture commit
+`2fb326b10ca73709b3aa722871c5785460029da1` to branch
+`entropy/card-661d0395-cc9e-4e29-ae55-d145a83aed13-2fb326b10ca7`
+in `Quat3rnion/entropy-publish-test`. It did not create a PR or merge.
+The smoke cleared the emulator app data and its test secret store.
+The parent confirmed deletion of the test branch. Only `main` remained.
+
+`bash scripts/test-release-android.sh <universal-debug-apk>` also passed.
+The emulator opened local mode, switched through Controller settings to
+the scratch host controller at `10.0.2.2`, loaded the seeded project and
+posted a native notification. The idle local controller stopped on the
+mode change.
+
+Focused host checks passed: android_local (2), platform CallPolicy (1),
+m61_sandbox (9), m95_openapi (2), and entropy-desktop (4). The panel
+unit suite passed (512). `cargo fmt --all -- --check` and
+`git diff --check` passed.
+
+A standalone x86_64 Git smoke on the API 36 KVM emulator passed `git
+init`, an empty commit, a `file://` clone, and HTTPS `ls-remote` on the
+operator's fixture repository. The emulator returned HTTP 200 from
+Halogen's `/v1/models` at the requested LAN address.
+
+After replay onto the reliability and usage merges, Android preserves the
+health sandbox_warmup field and filters both tool catalogue endpoints.
+The OpenAPI document and TypeScript client were regenerated.
+`bun run build` passed in clients/ts, and `bun test` passed (3 tests).
+The post-replay web unit suite passed (512) and Vite built the panel.
+
+The final Rust workspace run used
+`python3 scripts/test-rust-offline-pricing.py cargo test --workspace --no-fail-fast --locked`
+in a regular user service with `LimitNOFILE=65536`. It reported 667
+passed, 3 failed, 13 ignored, and zero unexpected pricing requests.
+All three failures were in `m38_lsp`: the service could not find
+`rust-analyzer`. They were `settings_api_lists_servers_with_install_status_and_overrides`,
+`lsp_diagnostics_report_real_errors_from_rust_analyzer`, and
+`the_agent_loop_sees_lsp_diagnostics_after_an_edit`. The focused
+`cargo test -p harness --test m38_lsp --locked` rerun in an offline user
+service with `--setenv=PATH` passed all 5 tests and made no unexpected
+pricing requests. The three regenerated evidence files were restored.
+The post-replay APK build passed. Both emulator smoke scripts passed
+again with the rebuilt universal APK. The local rerun used a disposable
+file repository and did not repeat the authorized GitHub push. Emulator
+app data, generated Android build output, and the scratch target were removed.

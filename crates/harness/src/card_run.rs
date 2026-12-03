@@ -25,6 +25,40 @@ use std::time::Duration;
 #[derive(Default)]
 pub(crate) struct CardStreams(Mutex<HashMap<String, Arc<CardStream>>>);
 
+#[derive(Default)]
+pub(crate) struct PhoneRuns(Mutex<(bool, usize)>);
+
+pub(crate) struct PhoneRun<'a>(&'a PhoneRuns);
+
+impl PhoneRuns {
+    pub(crate) fn accepts(&self) -> bool {
+        self.0.lock().expect("local card runs").0
+    }
+
+    pub(crate) fn activity(&self, accepting: Option<bool>) -> usize {
+        let mut state = self.0.lock().expect("local card runs");
+        if let Some(accepting) = accepting {
+            state.0 = accepting;
+        }
+        state.1
+    }
+
+    pub(crate) fn start(&self) -> Result<PhoneRun<'_>, String> {
+        let mut state = self.0.lock().expect("local card runs");
+        if !state.0 {
+            return Err("Open Entropy to start a local card run.".into());
+        }
+        state.1 += 1;
+        Ok(PhoneRun(self))
+    }
+}
+
+impl Drop for PhoneRun<'_> {
+    fn drop(&mut self) {
+        self.0 .0.lock().expect("local card runs").1 -= 1;
+    }
+}
+
 struct CardStreamRun<'a> {
     hub: &'a CardStreams,
     card: &'a str,
@@ -232,6 +266,7 @@ fn tool_context<'a>(
         card_id: card.id.clone(),
         owner: "controller".to_string(),
         services: ToolServices {
+            platform: controller.platform,
             memory: Some(controller.memory.clone()),
             profile: None,
             extensions: Some(controller.extensions.clone()),
@@ -632,6 +667,10 @@ fn run_card_stream(
     if std::path::Path::new("/.flatpak-info").is_file() {
         return Err(crate::sandbox::FLATPAK_REFUSAL.into());
     }
+    let _phone_run = controller
+        .on_phone()
+        .then(|| controller.phone_runs.start())
+        .transpose()?;
     let stream = controller.card_streams.start(card_id);
     if queued.is_some() && stream.is_none() {
         let card = controller.board.card(card_id).map_err(|e| e.to_string())?;
@@ -934,9 +973,8 @@ fn run_card_inner(
     {
         return waiting_for_children(&controller.board, card_id, Vec::new());
     }
-    let directory = project
-        .directory
-        .map(PathBuf::from)
+    let directory = controller
+        .workspace_root(&project)?
         .filter(|path| path.is_dir())
         .ok_or_else(|| "the project has no enrolled directory".to_string())?;
 
@@ -1268,7 +1306,9 @@ fn run_card_inner(
                 .into());
         }
         let loop_ = match &run.router_builder {
-            Some(builder) => AgentLoop::new(builder(), ToolRegistry::builtins()),
+            Some(builder) => {
+                AgentLoop::new(builder(), ToolRegistry::for_platform(controller.platform))
+            }
             None => match provider {
                 Some((provider, remaining, permit))
                     if !policy.offline
@@ -1387,14 +1427,14 @@ fn run_card_inner(
                     }
                     AgentLoop::new(
                         crate::agent::InferenceRouter::new(vec![Box::new(adapter)]),
-                        ToolRegistry::builtins(),
+                        ToolRegistry::for_platform(controller.platform),
                     )
                 }
                 _ => AgentLoop::new(
                     crate::agent::InferenceRouter::new(vec![Box::new(
                         crate::agent::ScriptedModel::new(Vec::new()),
                     )]),
-                    ToolRegistry::builtins(),
+                    ToolRegistry::for_platform(controller.platform),
                 ),
             },
         };
@@ -1528,7 +1568,7 @@ fn run_card_inner(
             ..Default::default()
         }),
         plan_read_only: read_only,
-        tool_errors_to_model: read_only,
+        tool_errors_to_model: read_only || controller.on_phone(),
         phase,
         continue_run: continue_run || docker_handoff,
         providers: Some(controller.providers.as_ref()),
@@ -2023,7 +2063,9 @@ fn run_card_inner(
             .heartbeat(&worker.id, "verifying the candidate", base.as_deref())
             .map_err(|e| e.to_string())?;
     }
-    let verification = if let Some(base) = &base {
+    let verification = if controller.on_phone() {
+        crate::verifier::seal_without_checks(&repo, &card.id, &deltas, base.as_deref())
+    } else if let Some(base) = &base {
         crate::verifier::verify_at_revision(
             &repo,
             &card.id,
@@ -2130,7 +2172,7 @@ fn verified_outcome(
         Some(crate::verifier::CheckOutcome::Failed) => "failed",
         _ => "not_run",
     };
-    let checks = json!({
+    let mut checks = json!({
         "regression": outcome_name(verification.as_ref().ok().map(|(v, _, _)| &v.candidate)),
         "base": outcome_name(verification.as_ref().ok().map(|(v, _, _)| &v.base)),
         "candidate_revision": verification.as_ref().ok().map(|(v, _, _)| v.candidate_revision.clone()).unwrap_or_default(),
@@ -2139,6 +2181,9 @@ fn verified_outcome(
         "environment": sandbox.environment.as_ref().map(|env| env.identity()),
         "sandbox_notices": verification.as_ref().ok().map(|(v, _, _)| &v.sandbox_notices),
     });
+    if controller.on_phone() {
+        checks["notice"] = json!(crate::platform::PHONE_WORKSPACE_NOTICE);
+    }
     // Link verification to the exact run transcript, not the card's latest
     // review candidate, which may belong to a later attempt.
     if let Err(err) = controller.sessions.record_verification(session_id, &checks) {
@@ -2147,7 +2192,8 @@ fn verified_outcome(
 
     let patch = match verification {
         Ok((result, output, patch))
-            if result.candidate != crate::verifier::CheckOutcome::Passed =>
+            if !controller.on_phone()
+                && result.candidate != crate::verifier::CheckOutcome::Passed =>
         {
             evidence.error = Some(format!(
                 "verification did not pass (regression {}); deltas kept for inspection",
@@ -2311,19 +2357,22 @@ fn assemble_children(
             instructions: Vec::new(),
         });
     }
-    let verification = crate::verifier::verify_at_revision(
-        &repo,
-        &card.id,
-        &deltas,
-        sandbox.settings.verification_command(),
-        &sandbox,
-        true,
-        &base,
-    );
-    let terminal = if verification
-        .as_ref()
-        .is_ok_and(|(check, _, _)| check.candidate == crate::verifier::CheckOutcome::Passed)
-    {
+    let verification = if controller.on_phone() {
+        crate::verifier::seal_without_checks(&repo, &card.id, &deltas, Some(&base))
+    } else {
+        crate::verifier::verify_at_revision(
+            &repo,
+            &card.id,
+            &deltas,
+            sandbox.settings.verification_command(),
+            &sandbox,
+            true,
+            &base,
+        )
+    };
+    let terminal = if verification.as_ref().is_ok_and(|(check, _, _)| {
+        controller.on_phone() || check.candidate == crate::verifier::CheckOutcome::Passed
+    }) {
         TerminalKind::Review
     } else {
         TerminalKind::Blocked

@@ -77,9 +77,13 @@ export class Client {
     method: M, template: P,
     ...args: Inputs<paths[P][M]>
   ): Promise<Result<paths[P][M]>> {
-    const options = args[0];
+    // Keep the public generated signature, but erase its path union when
+    // building a request; the encoder treats all route values alike.
+    const options = (args as unknown[])[0] as {
+      path?: Record<string, string>; query?: Record<string, unknown>; body?: unknown; signal?: AbortSignal;
+    } | undefined;
     const path = template.replace(/\{([^}]+)\}/g, (_, key: string) => {
-      const value = (options?.path as Record<string, string> | undefined)?.[key];
+      const value = options?.path?.[key];
       if (!value || value === "." || value === ".." || /[\\/]/.test(value)) throw new TypeError("Invalid path parameter");
       return encodeURIComponent(value);
     });
@@ -90,15 +94,15 @@ export class Client {
   }
 
   projects(signal?: AbortSignal) {
-    return this.json("get", "/api/projects", { signal });
+    return this.json<"/api/projects", "get">("get", "/api/projects", { signal });
   }
 
   cards(project: string, signal?: AbortSignal) {
-    return this.json("get", "/api/projects/{project}/cards", { path: { project }, signal });
+    return this.json<"/api/projects/{project}/cards", "get">("get", "/api/projects/{project}/cards", { path: { project }, signal });
   }
 
   sessions(signal?: AbortSignal) {
-    return this.json("get", "/api/sessions", { signal });
+    return this.json<"/api/sessions", "get">("get", "/api/sessions", { signal });
   }
 
   async *chat(input: Schemas["ChatRequest"], signal?: AbortSignal): AsyncGenerator<ChatEvent> {

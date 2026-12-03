@@ -310,7 +310,12 @@ fn open_beneath(root: &Path, relative: &Path) -> std::io::Result<File> {
     Ok(file.into())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "android")]
+fn open_beneath(root: &Path, relative: &Path) -> std::io::Result<File> {
+    crate::platform::open_phone_file(root, relative)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn open_beneath(_: &Path, _: &Path) -> std::io::Result<File> {
     Err(std::io::ErrorKind::Unsupported.into())
 }

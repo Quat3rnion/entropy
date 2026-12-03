@@ -11,15 +11,17 @@
   let {card, onrunning = undefined} = $props();
   const uid = Math.random().toString(36).slice(2, 7);
   let attempts = $state(String(DEFAULT_ATTEMPTS)), running = $state(false), view = $state(null), err = $state(''), forCard = '';
+  let notice = $state('');
   $effect(() => { if (card.id !== forCard) { forCard = card.id; view = null; err = ''; attempts = String(DEFAULT_ATTEMPTS); } });
   const problem = $derived(attemptsProblem(attempts));
 
   async function run() {
-    if (problem || running) return; const id = card.id; running = true; onrunning?.(id, true); err = ''; view = null;
+    if (problem || running) return; const id = card.id; running = true; onrunning?.(id, true); err = ''; view = null; notice = '';
     const ok = await submit(async () => {
       const r = await post(`/cards/${enc(id)}/auto-run`, attemptsPayload(attempts), 600000);
       if (id !== card.id) return r;
       view = autoRunView(r);
+      notice = r?.checks?.notice || '';
       if (r?.card_state && ui.detail?.card?.id === id) ui.detail.card.status = r.card_state;
       refreshDetail(); refreshBoard(); ui.transcriptRev = (ui.transcriptRev ?? 0) + 1;
       return r;
@@ -49,6 +51,7 @@
   {:else if view}
     <div class="note {view.tone === 'ok' ? 'ok' : view.tone === 'warn' ? 'warn' : view.tone === 'bad' ? 'bad' : 'info'}" role={view.role} data-autorun-result={view.tone}>
       <p><b data-autorun-title>{view.title}.</b> {view.text}</p>
+      {#if notice}<p>{notice}</p>{/if}
       {#if view.error}<p data-autorun-controller-error><b>Controller:</b> {view.error}</p>{/if}
       <dl class="kv small-kv">
         <dt>Card state</dt><dd><code data-autorun-state>{view.state || 'not reported'}</code></dd>

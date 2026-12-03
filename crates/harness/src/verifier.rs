@@ -169,6 +169,53 @@ pub(crate) fn verify_with_evidence(
     )
 }
 
+/// Build an attributable candidate, but do not invoke any test command.
+pub(crate) fn seal_without_checks(
+    repo: &DisposableRepo,
+    card_id: &str,
+    deltas: &[Delta],
+    base: Option<&str>,
+) -> Result<(Verification, FailedExcerpts, Option<CandidatePatch>), String> {
+    let base = match base {
+        Some(base) => base.to_string(),
+        None => git(&repo.root, &["rev-parse", "--verify", "HEAD"])?,
+    };
+    let dir = checkout(repo, "phone-candidate", &base)?;
+    let result = (|| -> Result<_, String> {
+        for delta in deltas {
+            let destination = dir.join(&delta.path);
+            if let Some(parent) = destination.parent() {
+                std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+            }
+            std::fs::write(destination, &delta.after).map_err(|err| err.to_string())?;
+        }
+        let patch = candidate_patch(&dir, deltas)?;
+        let revision = seal_candidate(&dir, &base, card_id, deltas, false)?;
+        Ok((patch, revision))
+    })();
+    let cleaned = remove_checkout(repo, &dir);
+    let (patch, revision) = result?;
+    cleaned?;
+    Ok((
+        Verification {
+            card_id: card_id.into(),
+            base_revision: base,
+            candidate_revision: revision,
+            regression_command: String::new(),
+            base: CheckOutcome::NotRun,
+            candidate: CheckOutcome::NotRun,
+            shared_tree: CheckOutcome::NotRun,
+            dirty_false_positive: false,
+            sandbox_notices: Vec::new(),
+        },
+        FailedExcerpts {
+            base: String::new(),
+            candidate: String::new(),
+        },
+        Some(patch),
+    ))
+}
+
 pub(crate) fn verify_at_revision(
     repo: &DisposableRepo,
     card_id: &str,
@@ -197,7 +244,7 @@ pub(crate) fn verify_at_revision(
             .then(|| candidate_patch(&candidate_dir, deltas))
             .transpose()?;
         let revision = capture_patch
-            .then(|| seal_candidate(&candidate_dir, &base_revision, card_id, deltas))
+            .then(|| seal_candidate(&candidate_dir, &base_revision, card_id, deltas, true))
             .transpose()?;
         let (check, output) = if let Some(sha) = &revision {
             check_revision(repo, sha, regression_command, sandbox, &mut sandbox_notices)?
@@ -274,7 +321,12 @@ pub(crate) fn git(dir: &std::path::Path, args: &[&str]) -> Result<String, String
     }
 }
 
-fn commit_index(dir: &std::path::Path, base: &str, card: &str) -> Result<Revision, String> {
+fn commit_index(
+    dir: &std::path::Path,
+    base: &str,
+    card: &str,
+    checks: bool,
+) -> Result<Revision, String> {
     let tree = git(dir, &["write-tree"])?;
     let revision = git(
         dir,
@@ -288,7 +340,11 @@ fn commit_index(dir: &std::path::Path, base: &str, card: &str) -> Result<Revisio
             "-p",
             base,
             "-m",
-            &format!("Verified candidate for {card}"),
+            &if checks {
+                format!("Verified candidate for {card}")
+            } else {
+                format!("Candidate for {card} (checks not run)")
+            },
         ],
     )?;
     git(
@@ -321,6 +377,7 @@ fn seal_candidate(
     base: &str,
     card: &str,
     deltas: &[Delta],
+    checks: bool,
 ) -> Result<Revision, String> {
     let paths: std::collections::BTreeSet<_> = deltas.iter().map(|d| d.path.as_str()).collect();
     for batch in paths.into_iter().collect::<Vec<_>>().chunks(100) {
@@ -328,7 +385,7 @@ fn seal_candidate(
         args.extend_from_slice(batch);
         git(dir, &args)?;
     }
-    commit_index(dir, base, card)
+    commit_index(dir, base, card, checks)
 }
 
 /// Reapply only the verified candidate's delta onto a newly observed target.
@@ -378,7 +435,7 @@ pub(crate) fn rebuild(
         applied.map_err(|message| {
             format!("the approved patch does not apply on {new_base}: {message}")
         })?;
-        let revision = commit_index(&dir, new_base, card)?;
+        let revision = commit_index(&dir, new_base, card, true)?;
         let (check, log) = check_revision(repo, &revision, command, sandbox, &mut Vec::new())?;
         if check != CheckOutcome::Passed {
             return Err(format!(

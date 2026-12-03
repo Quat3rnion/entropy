@@ -61,6 +61,7 @@ pub struct ToolResult {
 /// explicitly when a service is missing; they never fabricate a result.
 #[derive(Clone, Default)]
 pub struct ToolServices<'a> {
+    pub platform: crate::platform::Platform,
     pub profile: Option<Arc<crate::profiles::Profile>>,
     pub memory: Option<Arc<MemoryGraphStore>>,
     pub extensions: Option<Arc<ExtensionManager>>,
@@ -628,6 +629,25 @@ impl Builtin {
     }
 
     fn git(sandbox: &Sandbox, ctx: &ToolContext, args: &[&str]) -> Result<ToolResult, ToolError> {
+        if ctx.services.platform == crate::platform::Platform::AndroidLocal {
+            return crate::execution::controller_git()
+                .current_dir(&ctx.root)
+                .args(args)
+                .output()
+                .map(|output| ToolResult {
+                    output: String::from_utf8_lossy(if output.status.success() {
+                        &output.stdout
+                    } else {
+                        &output.stderr
+                    })
+                    .chars()
+                    .take(64 * 1024)
+                    .collect(),
+                    log_handle: None,
+                    revision: None,
+                })
+                .map_err(|err| ToolError::Io(err.to_string()));
+        }
         let out = sandbox
             .output(
                 &ctx.root,
@@ -672,9 +692,11 @@ impl Builtin {
             self,
             Self::Read | Self::Edit | Self::Glob | Self::Grep | Self::Symbol | Self::Diagnostics
         ) {
-            sandbox
-                .assert_root(&ctx.root)
-                .map_err(ToolError::Workspace)?;
+            if ctx.services.platform != crate::platform::Platform::AndroidLocal {
+                sandbox
+                    .assert_root(&ctx.root)
+                    .map_err(ToolError::Workspace)?;
+            }
         }
         match self {
             Self::ForgeStatus | Self::ForgeWait | Self::Delegate | Self::Runbook => {
@@ -1005,6 +1027,12 @@ impl Builtin {
             }
             Self::Edit => {
                 let path = Self::arg_str(args, "path")?;
+                if ctx.services.platform == crate::platform::Platform::AndroidLocal
+                    && args["after"].is_string()
+                    && args.get("old_string").is_none()
+                {
+                    prepare_phone_file(&ctx.root, path)?;
+                }
                 let file = workspace_path(&ctx.root, path)?;
                 let current = std::fs::read_to_string(file).unwrap_or_default();
                 // Two edit styles: whole-file write (after) or exact snippet
@@ -3066,6 +3094,33 @@ fn workspace_path(root: &Path, relative: &str) -> Result<PathBuf, ToolError> {
     Ok(file)
 }
 
+fn prepare_phone_file(root: &Path, relative: &str) -> Result<(), ToolError> {
+    if !crate::policy::canonical_path(relative) {
+        return Err(ToolError::BadArguments(
+            "path must be relative to the workspace".into(),
+        ));
+    }
+    let root = root
+        .canonicalize()
+        .map_err(|err| ToolError::Io(err.to_string()))?;
+    let file = root.join(relative);
+    let parent = file.parent().expect("relative workspace file has a parent");
+    if parent.canonicalize().ok().as_deref() != Some(parent) {
+        return Err(ToolError::BadArguments(
+            "parent directory must exist in the workspace".into(),
+        ));
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(file)
+    {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(ToolError::Io(err.to_string())),
+    }
+}
+
 /// A tiny backtracking regex good enough for tool patterns: literals plus
 /// ^ $ . * + ? [] [^] \d \w \s and groups. Anything exotic is an error the
 /// model can read and fix, rather than silent literal matching.
@@ -3119,8 +3174,13 @@ pub struct ToolRegistry {
 
 impl ToolRegistry {
     pub fn builtins() -> Self {
+        Self::for_platform(Default::default())
+    }
+
+    pub fn for_platform(platform: crate::platform::Platform) -> Self {
         let known = Builtin::all()
             .into_iter()
+            .filter(|tool| platform.allows_tool(tool.name()))
             .map(|b| (b.name().to_string(), b))
             .collect();
         Self { known }
@@ -3159,6 +3219,14 @@ impl ToolRegistry {
         redirect_policy: Option<&crate::web_fetch::RedirectPolicy<'_>>,
         call_id: &str,
     ) -> Result<ToolResult, ToolError> {
+        ctx.services
+            .platform
+            .check_tool(name)
+            .map_err(ToolError::Workspace)?;
+        if ctx.services.platform == crate::platform::Platform::AndroidLocal {
+            crate::platform::assert_phone_workspace(ctx.services.state_dir.as_deref(), &ctx.root)
+                .map_err(ToolError::Workspace)?;
+        }
         if crate::editor_chat::TOOLS.contains(&name) {
             let (run, editor) = run
                 .and_then(|run| run.editor.map(|editor| (run, editor)))
@@ -3333,7 +3401,8 @@ impl ToolRegistry {
                 .map(|run| run.interaction.controller.dir.clone())
                 .or_else(|| ctx.services.state_dir.clone()),
         };
-        if sandbox.holds_profile_state()
+        if ctx.services.platform != crate::platform::Platform::AndroidLocal
+            && sandbox.holds_profile_state()
             && matches!(
                 builtin,
                 Builtin::Read
@@ -3355,6 +3424,7 @@ impl ToolRegistry {
             .map(|(_, id)| id.as_str());
         let formatter = fmt
             .as_ref()
+            .filter(|_| ctx.services.platform != crate::platform::Platform::AndroidLocal)
             .map(|(settings, notices)| crate::formatters::Formatter {
                 settings,
                 sandbox: &sandbox,

@@ -96,6 +96,25 @@ variable and set `ENTROPY_ANDROID_KEY_ALIAS`, `ENTROPY_ANDROID_STORE_PASSWORD`
 and `ENTROPY_ANDROID_KEY_PASSWORD` as protected CI variables. Mask the
 passwords. Run a debug build for local tests; it does not use those keys.
 
+## Use Entropy on Android
+
+On first start, select **Run on this phone** or **Connect to a controller**.
+To change modes, open **Controller settings**. Use an HTTPS URL for a
+remote controller.
+
+Local mode runs a controller in the app's private storage. Add a remote
+model provider; the app does not run models on the phone. A card run can
+continue in the background with a persistent notification. The controller
+stops when the app is in the background and the run is idle.
+
+Clone projects over HTTPS. For a private repository, open **Git
+credentials** on the Clone form and store a token for that repository.
+Git commits and patches are available for review, but checks show
+`not_run`. To export the changes, select **Download patch** in review.
+After approval, **Publish branch** pushes the approved commit. It does
+not open a pull request or merge the branch. Connect to a separate
+controller to use shell, checks, browser, Docker or SSH tools.
+
 ## First start and project enrollment
 
 1. Start the controller. It creates its SQLite schema on open; there is no

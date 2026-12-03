@@ -59,7 +59,7 @@ android:
     GRADLE_USER_HOME: "$CI_PROJECT_DIR/.gradle"
     JAVA_HOME: "/usr/lib/jvm/java-21-openjdk-amd64"
   script:
-    - apt-get update && apt-get install -y --no-install-recommends openjdk-21-jdk-headless unzip
+    - apt-get update && apt-get install -y --no-install-recommends openjdk-21-jdk-headless unzip make patch perl rsync
     - export PATH="$JAVA_HOME/bin:$PATH"
     - mkdir -p "$ANDROID_HOME/cmdline-tools"
     - curl -fLsS https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip -o cmdline-tools.zip

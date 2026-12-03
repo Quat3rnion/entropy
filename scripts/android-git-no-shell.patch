@@ -1,0 +1,22 @@
+--- a/connect.c
++++ b/connect.c
+@@ -1543,6 +1543,18 @@
+ 			}
+ 		}
+-		strvec_push(&conn->args, cmd.buf);
++		if (scheme == URL_SCHEME_FILE) {
++			if (!strcmp(prog, "git-upload-pack"))
++				strvec_push(&conn->args, "upload-pack");
++			else if (!strcmp(prog, "git-receive-pack"))
++				strvec_push(&conn->args, "receive-pack");
++			else
++				die(_("unsupported file transport service"));
++			conn->git_cmd = 1;
++			conn->use_shell = 0;
++			strvec_push(&conn->args, path);
++		} else {
++			strvec_push(&conn->args, cmd.buf);
++		}
+ 
+ 		if (start_command(conn))
+ 			die(_("unable to fork"));

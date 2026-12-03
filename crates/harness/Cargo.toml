@@ -15,7 +15,6 @@ sha2.workspace = true
 argon2.workspace = true
 aes-gcm.workspace = true
 base64.workspace = true
-reqwest.workspace = true
 mlua.workspace = true
 regex-lite.workspace = true
 glob.workspace = true
@@ -45,6 +44,15 @@ tree-sitter-python = "0.25.0"
 tree-sitter-go = "0.25.0"
 wasmtime = { version = "51.0.0", default-features = false, features = ["anyhow", "component-model", "cranelift", "runtime", "std"] }
 wasmtime-wasi = { version = "51.0.0", default-features = false, features = ["p2"] }
+[target.'cfg(not(target_os = "android"))'.dependencies]
+reqwest = { workspace = true, features = ["rustls"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# The APK runs the controller as a native executable without a JVM. Use
+# OpenSSL with the system roots provided by the launcher, not JNI TLS.
+reqwest = { workspace = true, features = ["native-tls"] }
+libc = "0.2.191"
+rustix.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2.191"

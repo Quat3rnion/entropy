@@ -12,6 +12,14 @@ grep -q "package: name='$package'" <<< "$badging"
 grep -q "sdkVersion:'24'" <<< "$badging"
 grep -q "uses-permission: name='android.permission.INTERNET'" <<< "$badging"
 grep -q "uses-permission: name='android.permission.POST_NOTIFICATIONS'" <<< "$badging"
+grep -q "uses-permission: name='android.permission.FOREGROUND_SERVICE_SPECIAL_USE'" <<< "$badging"
+for abi in arm64-v8a x86_64; do
+  if grep -q "'$abi'" <<< "$badging"; then
+    for lib in libentropy_controller.so libgit.so libgit_remote_https.so libgit_askpass.so; do
+      unzip -p "$apk" "lib/$abi/$lib" >/dev/null
+    done
+  fi
+done
 "$tools/apksigner" verify --print-certs "$apk"
 
 if [ -z "${ANDROID_SERIAL:-}" ]; then
@@ -21,7 +29,7 @@ fi
 : "${ENTROPY_SERVER:?Set to a built entropy-server binary.}"
 [[ "$ANDROID_SERIAL" =~ ^emulator-[0-9]+$ ]]
 adb="$ANDROID_HOME/platform-tools/adb"
-scratch="$(mktemp -d)"
+scratch="$(mktemp -d "${TMPDIR:-/arboretum}/entropy-android-smoke.XXXXXX")"
 cleanup() {
   "$adb" shell am force-stop "$package" >/dev/null 2>&1 || true
   "$adb" shell rm -f /sdcard/entropy-smoke.xml >/dev/null 2>&1 || true
@@ -84,6 +92,17 @@ PY
   "$adb" shell input tap "$x" "$y"
 }
 dump
+tap 'Run on this phone'
+for ((i=0; i<100; i++)); do
+  if "$adb" shell run-as "$package" test -s cache/phone-smoke.json >/dev/null 2>&1; then break; fi
+  sleep .2
+done
+"$adb" shell run-as "$package" test -s cache/phone-smoke.json
+dump
+tap 'CONTROLLER SETTINGS'
+dump
+tap 'Connect to a controller'
+dump
 tap android.widget.EditText
 "$adb" shell input text "http://10.0.2.2:$port"
 dump
@@ -104,6 +123,11 @@ if ! grep -iq 'Entropy Emulator Smoke' "$scratch/ui.xml"; then
   cat "$scratch/ui.xml"
   exit 1
 fi
+if "$adb" shell run-as "$package" test -e cache/phone-smoke.json >/dev/null 2>&1; then
+  printf 'The idle local controller did not stop on the switch to remote mode.\n' >&2
+  exit 1
+fi
+printf 'The app switched from its local controller to the remote controller.\n'
 
 # Wait for the native poller's baseline, then add one fixture notice to the
 # disposable controller's database. The app must post it through Android.

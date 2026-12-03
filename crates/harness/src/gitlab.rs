@@ -692,7 +692,7 @@ pub fn parse_gitlab_url(url: &str) -> Result<(String, String, String), ForgeApiE
 /// Which GitLab project a checkout belongs to, from its origin remote. Git is
 /// invoked with an argument vector in the project directory.
 pub fn origin_of(directory: &std::path::Path) -> Option<(String, String)> {
-    let out = std::process::Command::new("git")
+    let out = crate::execution::controller_git()
         .args(["remote", "get-url", "origin"])
         .current_dir(directory)
         .output()
@@ -720,7 +720,7 @@ pub struct WorktreeStatus {
 
 pub fn worktree_status(directory: &std::path::Path) -> Result<WorktreeStatus, String> {
     let run = |args: &[&str]| -> Result<String, String> {
-        let out = std::process::Command::new("git")
+        let out = crate::execution::controller_git()
             .args([
                 "-c",
                 "core.hooksPath=/dev/null",
@@ -787,7 +787,7 @@ pub struct CommitRow {
 }
 
 pub fn recent_commits(directory: &std::path::Path, limit: usize) -> Result<Vec<CommitRow>, String> {
-    let out = std::process::Command::new("git")
+    let out = crate::execution::controller_git()
         .args([
             "log",
             &format!("-{limit}"),
@@ -821,7 +821,7 @@ pub fn diff_against(
     directory: &std::path::Path,
     base: &str,
 ) -> Result<BTreeMap<String, String>, String> {
-    let out = std::process::Command::new("git")
+    let out = crate::execution::controller_git()
         .args([
             "diff",
             "--no-ext-diff",
@@ -840,7 +840,7 @@ pub fn diff_against(
         if name.trim().is_empty() {
             continue;
         }
-        let patch = std::process::Command::new("git")
+        let patch = crate::execution::controller_git()
             .args(["diff", "--no-ext-diff", "--no-textconv", base, "--", name])
             .current_dir(directory)
             .output()

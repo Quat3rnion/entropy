@@ -600,6 +600,16 @@ impl Attempt {
 pub(crate) struct Attempts(Mutex<HashMap<String, Attempt>>);
 
 impl Attempts {
+    pub(crate) fn has_pending(&self) -> bool {
+        self.0.lock().is_ok_and(|rows| {
+            let now = Instant::now();
+            rows.values().any(|row| {
+                row.deadline > now
+                    && !matches!(row.progress, Progress::Complete(_) | Progress::Failed(_))
+            })
+        })
+    }
+
     pub(crate) fn start(
         self: &Arc<Self>,
         store: Arc<ProviderStore>,

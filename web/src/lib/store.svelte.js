@@ -489,7 +489,7 @@ export async function refreshHealth() {
   const t0 = performance.now();
   try {
     const h = await api('/health');
-    ui.health = {status: String(h?.status ?? 'unknown'), ms: Math.round(performance.now() - t0), at: Date.now(), error: ''};
+    ui.health = {status: String(h?.status ?? 'unknown'), platform: h?.platform, ms: Math.round(performance.now() - t0), at: Date.now(), error: ''};
   } catch (e) { ui.health = {status: 'unreachable', ms: null, at: Date.now(), error: e.message}; }
 }
 

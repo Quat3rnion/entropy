@@ -132,11 +132,7 @@ fn error(error: impl std::fmt::Display) -> String {
 }
 
 fn project_dir(c: &Controller, project: &str) -> Result<Option<PathBuf>, String> {
-    Ok(c.board
-        .project(project)
-        .map_err(error)?
-        .directory
-        .map(PathBuf::from))
+    c.workspace_root(&c.board.project(project).map_err(error)?)
 }
 
 fn references(c: &Controller, project: &str) -> Result<References, String> {
@@ -233,10 +229,11 @@ fn agent(c: &Controller, project: &str, name: &str) -> Result<AgentDefinition, S
 fn authority(c: &Controller, project: &str, recipe: &Recipe) -> Result<AgentDefinition, String> {
     let agent = agent(c, project, &recipe.agent)?;
     let base = c.permissions.get(&agent.name)?;
-    let registry = crate::tools::ToolRegistry::builtins();
+    let registry = crate::tools::ToolRegistry::for_platform(c.platform);
     let names = registry.names();
     let mut seen = BTreeSet::new();
     for tool in &recipe.tools {
+        c.platform.check_tool(tool)?;
         // These tools can start independent work, outside a recipe's ceiling
         // and budget, or change its trust settings.
         if matches!(
@@ -262,7 +259,8 @@ fn authority(c: &Controller, project: &str, recipe: &Recipe) -> Result<AgentDefi
             ));
         }
     }
-    if recipe.checks.values().any(|s| !s.trim().is_empty())
+    if !c.on_phone()
+        && recipe.checks.values().any(|s| !s.trim().is_empty())
         && (!seen.iter().any(|tool| tool.as_str() == "managed_shell")
             || recipe.permissions.get("managed_shell") == Some(&ToolPermission::Deny))
     {

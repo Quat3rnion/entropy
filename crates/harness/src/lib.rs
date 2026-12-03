@@ -66,6 +66,7 @@ pub mod notifications;
 pub mod orchestrator;
 pub mod otlp;
 pub mod overrides;
+pub mod platform;
 pub mod plugin_api;
 mod plugin_package;
 mod plugin_runtime;
