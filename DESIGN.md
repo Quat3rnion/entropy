@@ -63,7 +63,7 @@ Groups, and where a new view goes:
 | Group | Views | A new view goes here when it is about... |
 | --- | --- | --- |
 | Work | Board, Chat, Queue, Activity, Projects | Cards and their flow: planning, dispatching, talking to the orchestrator, watching events, and the list of every project |
-| Automation | Recipes, Skills | Reusable workflows and instructions |
+| Automation | Recipes, Hosts, Skills | Reusable workflows, host runbooks, health checks and instructions |
 | Code | Files, Git, GitLab | The project's checkout, its history and its forge |
 | Intelligence | Knowledge, Memory, MCP servers, Plugins | What agents know and which services they can use |
 | Ops | Sessions, Conversations, Workstations, Stats, Control Center | Running sessions, agent messages, agent workstations, usage statistics and cost, and configuration of the controller and the browser |

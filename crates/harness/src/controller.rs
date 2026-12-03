@@ -102,6 +102,7 @@ pub struct Controller {
     pub providers: Arc<ProviderStore>,
     pub secrets: Arc<SecretStore>,
     pub(crate) environments: Arc<crate::environments::Store>,
+    pub(crate) hosts: crate::hosts::Store,
     pub extensions: Arc<ExtensionManager>,
     pub auth: Arc<AuthStore>,
     pub boards: Arc<BoardRegistry>,
@@ -135,6 +136,7 @@ impl Controller {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let board = Arc::new(Board::open(&dir.join("board.db")).map_err(|e| e.to_string())?);
         let secrets = Arc::new(SecretStore::open(dir).map_err(|e| e.to_string())?);
+        let hosts = crate::hosts::Store::open(dir)?;
         // Built-in plugin pack: registered as untrusted proposals so the
         // operator grants capabilities deliberately.
         let plugin_store = PluginStore::open(&dir.join("plugins.db")).map_err(|e| e.to_string())?;
@@ -177,7 +179,7 @@ impl Controller {
             discord: crate::discord::Bridge::new(),
             browser: crate::browser::Browser::new(dir),
             interaction_wait: None,
-            explorer: FileExplorer::new(FileExplorer::default_roots()),
+            explorer: FileExplorer::new(FileExplorer::default_roots()).hide(dir.join("ssh-keys")),
             sections: Arc::new(
                 SectionStore::open(&dir.join("sections.db")).map_err(|e| e.to_string())?,
             ),
@@ -188,6 +190,7 @@ impl Controller {
             ),
             secrets,
             environments: Arc::new(crate::environments::Store::open(dir)?),
+            hosts,
             extensions: Arc::new(
                 ExtensionManager::open(&dir.join("extensions.db")).map_err(|e| e.to_string())?,
             ),
@@ -253,6 +256,7 @@ impl Controller {
         controller.reconcile_orphan_sessions();
         crate::goals::recover(&controller.schedules)?;
         crate::best_of::recover(&controller)?;
+        crate::hosts::recover(&controller)?;
         controller.pricing.refresh_if_stale();
         Ok(controller)
     }
@@ -324,6 +328,9 @@ impl Controller {
         let (target, ok, detail) = match &schedule.target {
             ScheduleTarget::Goal { id } => return crate::goals::run(self, &schedule, id, false),
             ScheduleTarget::Recipe { .. } => return crate::recipes::fire(self, &schedule, false),
+            ScheduleTarget::HostProbe { .. } => {
+                return crate::hosts::fire_probe(self, &schedule, false)
+            }
             ScheduleTarget::Card { id: card_id } => {
                 let card = self.board.card(card_id).map_err(|err| err.to_string())?;
                 if card.project_id != schedule.project_id || card.owner_profile != profile.id {
@@ -477,6 +484,9 @@ impl Controller {
                 }
                 ScheduleTarget::Recipe { .. } => {
                     runs.push(crate::recipes::fire(self, &schedule, true)?)
+                }
+                ScheduleTarget::HostProbe { .. } => {
+                    runs.push(crate::hosts::fire_probe(self, &schedule, true)?)
                 }
                 _ => runs.push(self.run_schedule(&schedule.id)?),
             }
@@ -3467,6 +3477,7 @@ impl Controller {
                                     | "forge_wait"
                                     | "delegate"
                                     | "repo_map"
+                                    | "runbook"
                             )
                             .then_some(run),
                             None,

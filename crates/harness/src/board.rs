@@ -772,6 +772,34 @@ impl Board {
         )
     }
 
+    /// A typed host runbook has its own operator gates. Its controller
+    /// worker projects evidence and phase onto the recipe card.
+    pub(crate) fn runbook_phase(
+        &self,
+        id: &str,
+        status: CardStatus,
+        detail: &str,
+    ) -> Result<(), BoardError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(board_io)?;
+        let mut card = Self::card_in(&tx, id)?;
+        if card.recipe.is_none()
+            || matches!(
+                card.status,
+                CardStatus::Done | CardStatus::Archived | CardStatus::Canceled
+            )
+        {
+            return Err(BoardError::InvalidTransition {
+                from: card.status,
+                to: status,
+            });
+        }
+        Self::move_card(&tx, &mut card, status, "runbook.phase", detail)?;
+        tx.commit().map_err(board_io)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn create_card_in_phase(
         &self,

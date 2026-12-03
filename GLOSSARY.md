@@ -51,3 +51,15 @@ and exact content hash of the recipe and its sub-recipes.
 **Recipe check**:
 A command that supplies an exit code and output as evidence. If the command
 did not run, its state is `not_run`.
+
+**Host**:
+A registered SSH target. A VM guest is a host with a `vm` tag, not a
+hypervisor API target.
+
+**Runbook**:
+A controller-trusted recipe that defines typed dry-run, apply, health and
+rollback steps for a host.
+
+**Dry run**:
+A read-only check that records planned changes and a fingerprint of the
+target state. An operator must approve that exact result before apply.

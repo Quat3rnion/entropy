@@ -17,7 +17,7 @@ const VIEWPORTS = {
   desktop: {width: 1440, height: 900}, laptop: {width: 1181, height: 800}, tablet: {width: 1024, height: 768},
   portrait: {width: 768, height: 1024}, mobile: {width: 360, height: 800}
 };
-const VIEWS = ['board', 'chat', 'queue', 'activity', 'projects', 'recipes', 'skills', 'git', 'gitlab', 'knowledge', 'memory', 'mcp', 'plugins', 'sessions', 'conversations', 'workstations', 'stats', 'settings'];
+const VIEWS = ['board', 'chat', 'queue', 'activity', 'projects', 'recipes', 'hosts', 'skills', 'git', 'gitlab', 'knowledge', 'memory', 'mcp', 'plugins', 'sessions', 'conversations', 'workstations', 'stats', 'settings'];
 
 function chromiumPath() {
   if (process.env.CHROMIUM_PATH) return process.env.CHROMIUM_PATH;

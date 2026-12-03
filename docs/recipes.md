@@ -96,3 +96,72 @@ To repeat the workflow, create a recipe schedule from the page. It starts
 a separate card at each due time. If the recipe or a sub-recipe changes,
 create a new schedule after you review the change. Create, edit, run and
 schedule operations need the operator role when sign-in is enabled.
+
+## Host runbooks
+
+In Control Center, Access, turn on sign-in. The controller keeps sign-in on
+while a host is enrolled. An operator can add a host on the **Hosts** page.
+Install a dedicated SSH key file in `ssh-keys/` in the controller state
+directory. The directory must have mode 0700, and the key file must have mode
+0600 and be owned by the controller account. Do not put the key in a project,
+an agent secret, or a transcript. The page lists file names, not key contents.
+The controller refuses unconfined worker commands while this directory
+contains keys.
+
+On the Hosts page, select the key and the runbooks that may run on the host.
+Use the `vm` tag for a VM guest and optionally select its hypervisor from the
+same project. Scan the host's Ed25519 key and compare its fingerprint through
+a trusted channel. Confirm only an exact match. Entropy pins the key and will
+not replace it on a later scan.
+
+Only controller-library and bundled recipes can operate on hosts. A project
+recipe cannot add or replace host authority. The bundled recipes are
+`apt-upgrade` and `compose-update`. To adapt a sample, create a library recipe
+with a new name, then allow it when you add the host. The file uses the
+usual `name`, `version`, and `description` fields, `agent = "orchestrator"`,
+an empty `prompt`, and these typed sections:
+
+| Section | APT example | Compose example |
+| --- | --- | --- |
+| `[runbook.dry_run]` | `type = "apt_upgrade"` | `type = "compose_update"` plus `directory` and `service` |
+| `[runbook.apply]` | `type = "apt_upgrade"` | `type = "compose_recreate"` |
+| `[[runbook.health]]` | `type = "systemd"`, `unit = "ssh.service"` | `type = "container"`, `container = "compose-web-1"` |
+| `[runbook.rollback]` | `type = "apt_restore"` | `type = "compose_restore"` |
+
+APT simulates an upgrade using existing package indexes. It does not refresh
+indexes on a dry run. It upgrades only the exact planned package versions.
+The host account needs `sudo -n` for installation. Rollback only works if
+the old versions are still available from APT. Compose needs Docker Compose,
+Buildx, a single existing container for the selected service, a registry
+image, and a health check in the service. The dry run reads the registry
+manifest digest without pulling the image. Apply pulls only the selected
+service, checks the digest, and recreates it if it changed. Compose rollback
+uses the previous local image, so keep that image until you accept the run.
+
+Start a dry run to create a recipe card with the plan and target fingerprint.
+Approve the exact result, then select **Apply changes**. Approval alone never
+starts a change. If the result is older than the host's age limit, or the
+target fingerprint changed, start a new dry run. Apply then checks health.
+A failure can offer the recorded rollback. Select **Prepare rollback**,
+review the recorded change, then select **Confirm rollback**.
+
+The controller records bounded, redacted SSH output in the card's recipe
+evidence. If an apply or rollback loses its outcome, the card is blocked as
+`unknown`. The controller does not replay it. Treat the host as needing
+manual inspection: this version has no in-panel reconciliation for an
+unknown SSH effect or replacement for a pinned host key.
+
+Health probes can run on an interval or a UTC daily schedule (API).
+HTTP checks the response status, does not follow redirects, and uses the
+registered host address. TCP tests a connection. Systemd and container
+probes run fixed SSH commands. The Hosts page shows the last results;
+the controller sends a notification when a probe first fails or fails
+again after recovery.
+
+Agents with permission to use `runbook` can list their project's trusted
+hosts, start a typed read-only dry run, and read a run's plan and state.
+They cannot pass SSH commands or flags, read SSH keys, approve, apply, or
+roll back. SSH output stays on the card and is not sent to the model.
+Only General can use this tool. Specialists cannot use it to run controller
+network commands. Probe schedules are stored under General but run in the
+controller, with no agent profile context.

@@ -28,6 +28,10 @@ pub enum ScheduleTarget {
         parameters: std::collections::BTreeMap<String, serde_json::Value>,
         fingerprint: String,
     },
+    #[serde(rename = "host_probe")]
+    HostProbe {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

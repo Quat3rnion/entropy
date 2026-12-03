@@ -2,16 +2,16 @@
   import {untrack} from 'svelte';
   import {api, enc} from '../lib/api.js';
   import {redactText} from '../lib/format.js';
-  import {ui} from '../lib/store.svelte.js';
+  import {goTo, ui} from '../lib/store.svelte.js';
 
   let {card} = $props();
-  let rows = $state(null), error = $state(''), missing = $state(false);
+  let rows = $state(null), runbook = $state(null), error = $state(''), missing = $state(false);
   let token = 0;
   async function load(id) {
     const seq = ++token;
     try {
       const data = await api(`/cards/${enc(id)}/recipe`);
-      if (seq === token) { rows = data.progress; error = ''; missing = false; }
+      if (seq === token) { rows = data.progress; runbook = data.runbook; error = ''; missing = false; }
     } catch (e) {
       if (seq === token) { error = e.message; missing = e.status === 404; }
     }
@@ -23,7 +23,7 @@
     untrack(() => load(id));
     return () => { ++token; };
   });
-  const tone = state => state === 'passed' ? 'ok' : state === 'failed' || state === 'interrupted' ? 'bad' : state === 'running' ? 'info' : 'unknown';
+  const tone = state => state === 'passed' ? 'ok' : ['failed', 'interrupted', 'unknown'].includes(state) ? 'bad' : state === 'running' ? 'info' : 'unknown';
 </script>
 
 <section class="item-card" aria-labelledby="recipe-run-heading" data-recipe-run>
@@ -34,6 +34,10 @@
       <dt class="wrap-any">{key}</dt><dd class="wrap-any">{redactText(String(value))}</dd>
     {/each}
   </dl>
+  {#if runbook}
+    <div class="between"><span class="wrap-any">Host run: {runbook.state.replaceAll('_', ' ')}</span>
+      <button class="btn small" onclick={() => goTo('hosts')}>Open Hosts</button></div>
+  {/if}
   {#if error}<p class="note" class:warn={missing} class:bad={!missing} role={missing ? 'status' : 'alert'}>{error}</p>{/if}
   {#if rows === null && !error}<p class="hint" role="status">Loading recipe progress…</p>
   {:else if rows}

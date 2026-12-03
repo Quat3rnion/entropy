@@ -16,6 +16,10 @@ Set `ENTROPY_CONTROLLER` to the address of the running controller. Vite forwards
 Open **Automation → Recipes** to validate, run, or schedule a recipe in
 the selected project. See [Recipes](../docs/recipes.md) for the TOML format.
 
+Open **Automation → Hosts** to register a trusted SSH host, schedule health
+probes, or review the dry-run plan and approve an apply. Sign-in must be on
+to manage hosts. Host output is in the run's card evidence.
+
 Open **Control Center → Profiles** to create a specialist and grant access
 to approved skills and stored secret references. Select a profile in the
 chat header, or start a message with `@ProfileName` and confirm the switch.

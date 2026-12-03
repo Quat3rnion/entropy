@@ -1,7 +1,7 @@
 <script>
   import {untrack} from 'svelte';
   import {api, enc, post, put, del} from '../lib/api.js';
-  import {ui, need, refreshBoard, selectCard, submit} from '../lib/store.svelte.js';
+  import {ui, need, refreshBoard, selectCard, submit, goTo} from '../lib/store.svelte.js';
   import {initialParameters, parameterInput, parameterOptions} from '../lib/recipes.js';
   import {redactText} from '../lib/format.js';
   import Combo from './Combo.svelte';
@@ -159,6 +159,11 @@
         <details class="disclosure"><summary>Recipe source</summary><div class="dbody">
           <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
           <pre tabindex="0" aria-label="Recipe TOML">{redactText(detail.source)}</pre></div></details>
+        {#if detail.recipe.runbook}
+          <div class="note info" role="status">This recipe runs on a trusted SSH host. Start its dry run in Hosts.
+            <button class="btn small" onclick={() => goTo('hosts')}>Open Hosts</button>
+          </div>
+        {:else}
         {#if refsError}<p class="note bad" role="alert">{refsError}</p>{/if}
         <div class="split">
           {#each Object.entries(schema) as [key, spec] (key)}
@@ -191,6 +196,7 @@
           <label class="field"><span>Interval in seconds</span><input type="number" min="1" step="1" bind:value={interval} disabled={!!role || ui.busy} /></label>
           <button class="btn" disabled={!!form.problem || !!role || ui.busy || !Number.isInteger(interval) || interval < 1} onclick={createSchedule}>Schedule recipe</button>
         </div>
+        {/if}
       </div></section>
     {/if}
     {#if !absent}<section class="panel"><header><h2>Recipe schedules</h2></header><div class="body">

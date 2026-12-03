@@ -33,9 +33,10 @@ verification outcomes. See `docs/harness-gap-review.md`.
   logs.
 - Host-level operations modelled as cards with approval gates and credential
   custody equal to publication.
-- Planned but not yet modelled: runbooks, scheduled maintenance, host health,
-  service restarts and SSH/remote targets. These need an explicit scope
-  decision before implementation, per the gap review.
+- SSH hosts, including VM guests and Docker hosts. Versioned runbooks
+  require a read-only dry run and operator approval before they make changes.
+  Scheduled health probes alert the operator. Host work and its evidence
+  are on cards. No hypervisor or Docker TLS API is used.
 
 ## Cross-cutting capabilities
 
