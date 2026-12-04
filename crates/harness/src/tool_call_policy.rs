@@ -440,7 +440,7 @@ fn decide_inner<'a>(
         Ok(())
     };
     let call_hook = |control| {
-        let (store, http, cancellation) = match dispatch {
+        let (store, egress, cancellation) = match dispatch {
             Dispatch::Agent {
                 plugins,
                 egress,
@@ -451,15 +451,15 @@ fn decide_inner<'a>(
                 plugins,
                 egress,
                 cancellation,
-            } => (
-                *plugins,
-                plugin_http_allowed(run, ctx, egress),
-                *cancellation,
+            } => (*plugins, *egress, *cancellation),
+            Dispatch::CustomCommand | Dispatch::RecipeCheck => (
+                ctx.services.plugins.as_deref(),
+                // No additional egress restriction from an inference run.
+                &ToolEgress {
+                    policy: NetworkPolicy::Online,
+                },
+                None,
             ),
-            Dispatch::CustomCommand | Dispatch::RecipeCheck => {
-                // These paths currently use the controller's legacy hook.
-                (ctx.services.plugins.as_deref(), true, None)
-            }
             _ => return Ok(()),
         };
         if let Some(store) = store {
@@ -477,6 +477,7 @@ fn decide_inner<'a>(
                 payload["project_id"] = json!(run.project());
             }
             let event = crate::plugin_api::envelope("tool_call", payload);
+            let http = plugin_http_allowed(run, ctx, egress);
             if let Some(reason) = store
                 .emit_in_context("tool_call", &event, control, http, cancellation)
                 .blocked
