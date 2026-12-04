@@ -1,0 +1,447 @@
+# Install Entropy v0.1.0
+
+Use Linux x86-64 for the container, AppImage, Flatpak, or tarball. The
+GitHub AppImage and tarball builds target glibc 2.39 or later. Use Android
+7.0 or later on ARM64 or x86-64 for the APK. Use GitHub CLI (`gh`) to get
+release files. If the repository is private, the operator must give you
+access and you must sign in with `gh auth login`.
+
+## Verify a release file
+
+Do these steps for the AppImage, Flatpak, tarball, and APK. For the container,
+use the separate Cosign steps.
+
+1. Get the maintainer's minisign **public** key over a trusted channel. Ask
+   the operator to confirm it. Save it as `$HOME/entropy-release.pub`.
+   Install `minisign` and `sha256sum`. Use a new download directory for each
+   release. Set `ASSET` to the exact name from the procedure you select.
+
+   ```sh
+   export TAG=v0.1.0
+   export REPO=Quat3rnion/entropy
+   mkdir -p "$HOME/entropy-downloads/$TAG"
+   cd "$HOME/entropy-downloads/$TAG"
+   ```
+
+   Expected: the shell is in the download directory.
+
+2. In that directory, download and check the file. Stop if a command fails.
+
+   ```sh
+   asset_dir="$PWD/$ASSET-files"
+   mkdir "$asset_dir" && cd "$asset_dir" &&
+     gh release download "$TAG" --repo "$REPO" \
+       --pattern "$ASSET" --pattern SHA256SUMS --pattern SHA256SUMS.minisig &&
+     minisign -Vm SHA256SUMS -p "$HOME/entropy-release.pub" &&
+     (awk -v name="$ASSET" '$2 == name' SHA256SUMS | sha256sum -c -)
+   ```
+
+   Expected: minisign reports `Signature and comment signature verified`.
+   The checksum check reports `<asset name>: OK`. Use this directory for
+   the install step. Move it aside before you repeat a download.
+
+## 1. Container image
+
+1. Install Docker, Cosign, and `jq`. If the registry package is private,
+   the operator must give you a GitHub token with `read:packages` and
+   access to the package. Use `docker login ghcr.io --username YOUR_GITHUB_LOGIN`;
+   enter the token at the password prompt. Omit login for a public package.
+
+2. Verify the tag. Use the digest that Cosign verifies, not the tag, to
+   start the controller.
+
+   ```sh
+   export TAG=v0.1.0
+   image=ghcr.io/quat3rnion/entropy
+   cosign verify \
+     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+     --certificate-identity "https://github.com/Quat3rnion/entropy/.github/workflows/release.yml@refs/tags/$TAG" \
+     "$image:$TAG" > entropy-cosign.json &&
+     digest="$(jq -er '.[0].critical.image["docker-manifest-digest"]' entropy-cosign.json)" &&
+     export ENTROPY_IMAGE="$image@$digest"
+   ```
+
+   Expected: Cosign verifies the certificate and signature.
+   `ENTROPY_IMAGE` contains the signed `sha256:` digest.
+
+3. Start the image with a persistent named volume. The internal HTTP port
+   is `8080`. Publish it on loopback only.
+
+   ```sh
+   docker volume create entropy-state
+   docker run -d --name entropy --restart unless-stopped \
+     -p 127.0.0.1:8080:8080 -v entropy-state:/var/lib/entropy \
+     "$ENTROPY_IMAGE"
+   export ENTROPY_URL=http://127.0.0.1:8080
+   ```
+
+   Expected: Docker prints the volume name and the container ID.
+   Do [the health and sign-in checks](#health-and-first-sign-in). Use
+   [the sandbox guide](docs/install.md#permit-worker-sandboxes) before
+   you start agent runs. A healthy container can still refuse a worker run.
+
+4. Back up the default SQLite volume. Stop the container first.
+   Do not overwrite an existing backup. Keep the archive private.
+
+   ```sh
+   docker stop entropy
+   (umask 077; set -C; docker run --rm --entrypoint tar \
+     -v entropy-state:/var/lib/entropy:ro "$ENTROPY_IMAGE" \
+     -C /var/lib/entropy -cf - . > entropy-state.tar)
+   tar -tf entropy-state.tar
+   docker start entropy
+   ```
+
+   Expected: the archive lists the state files, then Docker starts `entropy`.
+   For a restore, keep that container stopped. Restore to a volume that
+   does not already exist. The operator must check and reconcile pending
+   work before dispatch resumes.
+
+   ```sh
+   docker stop entropy
+   ! docker volume inspect entropy-restored >/dev/null 2>&1 &&
+     docker volume create entropy-restored &&
+     docker run --rm -i --entrypoint tar -v entropy-restored:/var/lib/entropy \
+       "$ENTROPY_IMAGE" -C /var/lib/entropy -xf - < entropy-state.tar
+   ```
+
+   Expected: the extraction exits with status `0`. Use `entropy-restored`
+   in the mount command in step 3 and use a new container name. Keep the
+   previous volume until you verify the recovered state.
+
+5. To upgrade, back up the volume. Repeat step 2 with the new tag. Run
+   `docker rm -f entropy`, then repeat step 3 with the same volume.
+   To uninstall, run `docker rm -f entropy` without starting a new
+   container. Expected: Docker prints `entropy` and retains the data
+   volume. Delete that volume only if the operator approves data loss.
+
+## 2. AppImage
+
+1. Install Git and Bubblewrap if you need local agent runs. In a graphical
+   Linux session, verify the asset:
+
+   ```sh
+   export ASSET=entropy-linux-x86_64.AppImage
+   ```
+
+   Expected: this selects the AppImage in [the verification procedure](#verify-a-release-file).
+
+2. Use the verified file. The extract-and-run option does not need FUSE.
+
+   ```sh
+   chmod +x entropy-linux-x86_64.AppImage
+   APPIMAGE_EXTRACT_AND_RUN=1 ./entropy-linux-x86_64.AppImage
+   ```
+
+   Expected: first start opens **Set up Entropy**. The operator must select
+   **Use this computer** or enter a trusted controller URL and select
+   **Connect**. Local mode prints `Bundled controller: http://127.0.0.1:PORT/`;
+   use that address for [the health and sign-in checks](#health-and-first-sign-in).
+   Remote mode uses the remote controller's URL and state.
+
+3. Close the window to stop the local controller. For local backup and
+   restore, use [the desktop state procedure](#desktop-state) with
+   this path:
+
+   ```sh
+   export ENTROPY_STATE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/software.lumina.entropy/controller"
+   ```
+
+   Expected: this points to the local controller state after its first start.
+   To upgrade, back up the state and launch a newly verified AppImage.
+   To uninstall, close the application and remove only the AppImage:
+
+   ```sh
+   rm -- entropy-linux-x86_64.AppImage
+   ```
+
+   Expected: the AppImage file is gone. The local state and configuration remain.
+
+## 3. Flatpak bundle
+
+1. Install Flatpak. The operator must approve adding Flathub as a source
+   for the runtime. Verify the asset before you install it:
+
+   ```sh
+   export ASSET=entropy-linux-x86_64.flatpak
+   ```
+
+   Expected: this selects the Flatpak in [the verification procedure](#verify-a-release-file).
+
+2. Install the runtime and bundle, then start the app.
+
+   ```sh
+   flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+   flatpak install --user -y flathub org.gnome.Platform//50
+   flatpak install --user -y ./entropy-linux-x86_64.flatpak
+   flatpak run --user software.lumina.Entropy
+   ```
+
+   Expected: Flatpak installs `software.lumina.Entropy` and opens
+   **Set up Entropy** on first start. Select **Use this computer** for the
+   local panel, or enter a trusted controller URL and select **Connect**.
+   Use a remote controller for agent runs. Flatpak local mode cannot
+   start a worker sandbox. Local mode prints the ephemeral loopback URL.
+   Use it, or the remote URL, for [the health and sign-in checks](#health-and-first-sign-in).
+
+3. Close the window. For a local backup or restore, use
+   [the desktop state procedure](#desktop-state) with this path:
+
+   ```sh
+   export ENTROPY_STATE_DIR="$HOME/.var/app/software.lumina.Entropy/data/software.lumina.entropy/controller"
+   ```
+
+   Expected: this points to the local controller state after its first start.
+   To upgrade, back up the state, verify the new bundle, then run:
+
+   ```sh
+   flatpak install --user --or-update -y ./entropy-linux-x86_64.flatpak
+   ```
+
+   Expected: Flatpak installs the new revision. To uninstall, run:
+
+   ```sh
+   flatpak uninstall --user -y software.lumina.Entropy
+   ```
+
+   Expected: Flatpak removes the application and retains its data.
+
+## 4. Linux tarball
+
+1. Use Bash, Git, `tar`, `curl`, and `jq`. Install Bubblewrap and enable
+   user namespaces for worker sandboxes. Install `sqlite3`, `ss`, and
+   Python 3.9 or later for backup and restore. Verify the asset:
+
+   ```sh
+   export ASSET=entropy-linux-x86_64.tar.gz
+   ```
+
+   Expected: this selects the tarball in [the verification procedure](#verify-a-release-file).
+
+2. Use the verified file. The following commands install for the current
+   user. They do not write a systemd service. If you need a system service,
+   ask the operator and follow [the host install guide](docs/install.md).
+
+   ```sh
+   tar -xzf entropy-linux-x86_64.tar.gz
+   cd entropy-linux-x86_64
+   export PREFIX="${PREFIX:-$HOME/.local/opt/entropy}"
+   export ENTROPY_STATE_DIR="${ENTROPY_STATE_DIR:-$HOME/.local/share/entropy}"
+   export ENTROPY_LOG_DIR="${ENTROPY_LOG_DIR:-$HOME/.local/state/entropy}"
+   export ENTROPY_LISTEN="${ENTROPY_LISTEN:-127.0.0.1:8080}"
+   export ENTROPY_CAPACITY="${ENTROPY_CAPACITY:-2}"
+   export ENTROPY_WEB_DIR="$PREFIX/web"
+   export ENTROPY_REQUIRE_AUTH=1
+   umask 077
+   ENTROPY_SKIP_SYSTEM=1 bash scripts/install.sh
+   "$PREFIX/bin/entropy" version
+   ```
+
+   Expected: the installer says `install complete` and the CLI prints
+   `entropy 0.1.0`. Keep the extracted directory for the backup scripts.
+
+3. Start the service in the foreground. Use a different free loopback port
+   in `ENTROPY_LISTEN` if `8080` is in use.
+
+   ```sh
+   "$PREFIX/bin/entropy-server"
+   ```
+
+   Expected: the server prints `entropy controller listening on` with
+   the configured address. In a second terminal, set
+   `ENTROPY_URL=http://127.0.0.1:8080` (or use the address you set).
+   Do [the health and sign-in checks](#health-and-first-sign-in).
+
+4. Stop the server with Ctrl+C. In the first terminal, back up the
+   state from the extracted release directory:
+
+   ```sh
+   export BACKUP_DIR="${BACKUP_DIR:-$HOME/entropy-backups}"
+   bash scripts/backup.sh "$BACKUP_DIR"
+   cat "$BACKUP_DIR/latest"
+   ```
+
+   Expected: `latest` names a backup directory with `MANIFEST.json`.
+   If you use SurrealDB, use [the storage-specific backup procedure](docs/install.md#back-up-the-state)
+   instead of these scripts.
+
+5. To restore SQLite, stop the service. Use a new, empty state directory
+   and a separate log directory. Keep the original directories.
+
+   ```sh
+   export ENTROPY_STATE_DIR="${ENTROPY_STATE_DIR}-restored"
+   export ENTROPY_LOG_DIR="${ENTROPY_LOG_DIR}-restored"
+   bash scripts/restore.sh "$BACKUP_DIR/latest"
+   ```
+
+   Expected: the script prints `restore complete`. Follow the
+   [recovery checklist](docs/evidence/M8.2-reconcile.md) before you resume
+   dispatch. Use step 3 to start with the restored state.
+
+6. To upgrade, stop the server, make a backup, and run steps 1 to 3 with
+   the new tarball and the same prefix and state directory. To uninstall
+   a user install, stop the server and remove only the files from the
+   dedicated prefix:
+
+   ```sh
+   rm -f -- "$PREFIX/bin/entropy" "$PREFIX/bin/entropy-server" "$PREFIX/VERSION"
+   rm -r -- "$PREFIX/web"
+   ```
+
+   Expected: the binaries and panel files at the prefix are gone.
+   The state directory and backups remain.
+
+## 5. Android APK
+
+1. Install Android platform tools and Build Tools 36.0.0 on the computer.
+   The operator must authorize USB debugging on the Android device.
+   Verify the asset:
+
+   ```sh
+   export ASSET=entropy-android.apk
+   ```
+
+   Expected: this selects the APK in [the verification procedure](#verify-a-release-file).
+
+2. Check the APK signature and install the app on the one connected device.
+   Set `ANDROID_HOME` to the Android SDK path before these commands.
+
+   ```sh
+   "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs entropy-android.apk
+   "$ANDROID_HOME/platform-tools/adb" devices
+   "$ANDROID_HOME/platform-tools/adb" install -r entropy-android.apk
+   "$ANDROID_HOME/platform-tools/adb" shell am start -W -n software.lumina.entropy/.MainActivity
+   ```
+
+   Expected: the verifier prints the signing certificate. `adb devices`
+   lists one authorized `device`. The install prints `Success`, and the
+   start prints `Status: ok`. Select **Run on this phone** or
+   **Connect to a controller**. For remote mode, the operator supplies
+   a trusted HTTPS URL. Follow [the sign-in and provider procedure](#health-and-first-sign-in).
+
+3. Local mode uses a private loopback port and a launch credential. An
+   external `curl` cannot check that listener. Use the panel to check it
+   opens without a controller error. Android local mode uses only SQLite
+   and a remote model provider; it cannot use local shell or check tools.
+   See [Android operation](docs/install.md#use-entropy-on-android).
+
+4. To upgrade, verify the new APK and repeat step 2. Android requires the
+   same signing key for an in-place upgrade. Stop if the install fails.
+   This release has no local Android state backup or restore command.
+   Export needed patches from review before uninstall; these are not
+   full backups. In remote mode, back up or restore on the server.
+
+5. Uninstall only when the operator approves deletion of the app's
+   private data. Run:
+
+   ```sh
+   "$ANDROID_HOME/platform-tools/adb" uninstall software.lumina.entropy
+   ```
+
+   Expected: `Success`. The app and its local state are gone. Data on a remote
+   controller remains.
+
+## Health and first sign-in
+
+1. For a controller URL you can reach, run the health check. Set
+   `ENTROPY_URL` to the URL from the install step, without a final `/`.
+
+   ```sh
+   curl --fail --silent --show-error "$ENTROPY_URL/api/health" |
+     jq -e 'select(.status == "ok" and (.storage.backend | type == "string") and
+       (.storage.durability | type == "string") and (.sandbox_warmup | type == "string"))'
+   ```
+
+   Expected: HTTP 200 and JSON with `status: "ok"`, `sandbox_warmup`,
+   `storage.backend`, and `storage.durability`. The default backend is
+   `sqlite`. `sandbox_warmup` is `preparing`, `ready`, `failed`, or
+   `not_required`. Do not treat a healthy listener as proof that worker
+   isolation is available. Phone local mode also reports
+   `platform: "android_local"` to its launcher.
+
+2. Open the web panel or use the open application. On a new controller,
+   the operator must select a name and password and create the first owner.
+   If the panel opens with sign-in off, use **Control Center > Access**
+   to create the owner, then select **Turn sign-in on** and confirm.
+   If the controller already has an owner, sign in with an existing
+   account. Expected: the header shows your signed-in name. Do not expose
+   a fresh controller on a shared network before this step.
+
+3. Open **Control Center > Providers > Add provider**. The operator must
+   select the provider type, endpoint, model, and credential source.
+   Prefer a protected host file or environment variable where possible.
+   Save it and run **Test**. Expected: a successful provider test shows
+   the models that the provider reports. In **Control Center > Agents**,
+   select the provider and model for the appropriate route. Use a local
+   inference route for offline projects. See [Provider settings](docs/providers.md).
+
+## Desktop state
+
+1. Close the application. Set `ENTROPY_STATE_DIR` as shown in its install
+   procedure. Set the backup path to a private directory that does not exist.
+
+   ```sh
+   export DESKTOP_BACKUP="$HOME/entropy-desktop-backup"
+   test -d "$ENTROPY_STATE_DIR" &&
+     (umask 077; mkdir "$DESKTOP_BACKUP") &&
+     cp -a -- "$ENTROPY_STATE_DIR/." "$DESKTOP_BACKUP/"
+   ```
+
+   Expected: the backup directory contains the stopped controller's state.
+   This includes the key file if the controller made one.
+
+2. Restore only with the application closed and after the operator approves
+   replacement of the current state. Keep the old state. The `-T` option
+   prevents an unintended move into an existing directory.
+
+   ```sh
+   test ! -e "$ENTROPY_STATE_DIR.before-restore" &&
+     mv -T -- "$ENTROPY_STATE_DIR" "$ENTROPY_STATE_DIR.before-restore" &&
+     cp -a -- "$DESKTOP_BACKUP" "$ENTROPY_STATE_DIR"
+   ```
+
+   Expected: the backup is now at the controller state path and the
+   earlier state is beside it. Use the
+   [recovery checklist](docs/evidence/M8.2-reconcile.md) before dispatch.
+
+## Environment reference
+
+- `ENTROPY_STATE_DIR` defaults to `/var/lib/entropy`. The service user must
+  be able to write to it. The image uses UID/GID `10001`. Desktop and phone
+  launchers set their own paths.
+- `ENTROPY_LISTEN` defaults to `127.0.0.1:8080`. The image listens on
+  `0.0.0.0:8080` inside the container. Desktop and phone local launchers
+  use `127.0.0.1:0`; the OS selects the port.
+- `ENTROPY_CAPACITY` defaults to `2`. It sets the number of worker slots.
+- `ENTROPY_WEB_DIR` enables same-port panel files. If unset, only the API
+  is served. The image sets `/opt/entropy/web`; local launchers set
+  their bundled panel path.
+- `ENTROPY_REQUIRE_AUTH=1` forces sign-in. The image sets it. On a standalone
+  controller, sign-in is off by default unless it was enabled in state.
+  Use a trusted HTTPS reverse proxy for remote access.
+- `ENTROPY_SECRET_KEY` is optional. It must encode 32 bytes in hex or
+  Base64. If unset, the controller generates `secret.key` in the state
+  directory. Back up the key privately; changing it can make credentials
+  unreadable.
+- `ENTROPY_STORE_BACKEND` selects SQLite or embedded SurrealKV before first
+  start. For external SurrealDB, see [storage setup](docs/install.md#select-the-storage-backend).
+  The installer reads `ENTROPY_SURREAL_URL`, `ENTROPY_SURREAL_NAMESPACE`,
+  `ENTROPY_SURREAL_DATABASE`, and optionally `ENTROPY_SURREAL_DECLARED_SYNC`.
+- `ENTROPY_FS_ROOTS` limits file selection to colon-separated roots.
+  `ENTROPY_BWRAP` and `ENTROPY_CHROMIUM` override executable paths for the
+  respective worker tools. `ENTROPY_DISABLE_WORKSTATION_OVERLAY`, when set,
+  disables the workstation overlay. These are not needed to start the panel.
+- `ENTROPY_OTLP_ENDPOINT` enables trace export. `ENTROPY_OTLP_TOKEN_ENV`
+  names the variable that contains its token. `ENTROPY_MODELS_DEV_URL`
+  overrides the pricing URL. `ENTROPY_PUBLIC_URL` sets the base for
+  controller links in publication output. `ENTROPY_PLUGIN_JCO` is an
+  optional absolute path for JavaScript plugin packaging.
+- `ENTROPY_GITLAB_API`, `ENTROPY_GITLAB_WEB`, and `ENTROPY_FORGE_CALL_TIMEOUT_MS`
+  override forge connection defaults. Use project-scoped credentials.
+- `ENTROPY_URL`, `ENTROPY_TOKEN`, and `ENTROPY_SESSION_COOKIE` configure
+  CLI connections. Keep the token and cookie private. `PREFIX`,
+  `ENTROPY_USER`, and `ENTROPY_SKIP_SYSTEM` are installer options.
+  `ENTROPY_LOG_DIR` and `ENTROPY_BIN` are backup-script options.
+- Leave `ENTROPY_LOCAL_APP`, `ENTROPY_ANDROID_TOKEN`, `ENTROPY_ANDROID_GIT`,
+  and `ENTROPY_ANDROID_GIT_HOME` to their launchers. Leave test-only
+  variables unset.
