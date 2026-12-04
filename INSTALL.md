@@ -458,9 +458,11 @@ use the separate Cosign steps.
 - `ENTROPY_GITLAB_API`, `ENTROPY_GITLAB_WEB`, and `ENTROPY_FORGE_CALL_TIMEOUT_MS`
   override forge connection defaults. Use project-scoped credentials.
 - `ENTROPY_URL`, `ENTROPY_TOKEN`, and `ENTROPY_SESSION_COOKIE` configure
-  CLI connections. Keep the token and cookie private. `PREFIX`,
+  CLI connections. Keep the token and cookie private. `ENTROPY_ACP_PROJECT`,
+  `ENTROPY_ACP_PROFILE`, and `ENTROPY_ACP_PROVIDER` select the enrolled
+  project, agent profile, and provider for an ACP editor session. `PREFIX`,
   `ENTROPY_USER`, and `ENTROPY_SKIP_SYSTEM` are installer options.
   `ENTROPY_LOG_DIR` and `ENTROPY_BIN` are backup-script options.
 - Leave `ENTROPY_LOCAL_APP`, `ENTROPY_ANDROID_TOKEN`, `ENTROPY_ANDROID_GIT`,
-  and `ENTROPY_ANDROID_GIT_HOME` to their launchers. Leave test-only
-  variables unset.
+  and `ENTROPY_ANDROID_GIT_HOME` to their launchers. The controller sets
+  the worker and Git helper variables. Leave test-only variables unset.
