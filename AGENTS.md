@@ -19,6 +19,7 @@
 
 - Full Rust suite: `TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/<scratch> cargo test --workspace`
 - One integration test: `TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/<scratch> cargo test -p harness --test <name> -- --nocapture`
+- For storage changes, run the SurrealDB tests locally: `cargo test --locked -p harness --features surrealdb --lib storage --test m105_storage`. Run `cargo test --locked -p harness --features surrealdb --test m105_storage` separately to run the full integration matrix without the `storage` name filter.
 - Format check: `cargo fmt --all -- --check` (format with `cargo fmt --all`)
 - Web: from `web/`, `npm ci`, `npm test`, `npm run build`, `npm run test:browser`
 - Browser suites run only locally, never on GitHub runners.
