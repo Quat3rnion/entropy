@@ -73,6 +73,8 @@ struct State {
     key: String,
     #[serde(default)]
     projection: Projection,
+    #[serde(default)]
+    publication_key: Option<String>,
 }
 
 /// Terminal records outside board.db. Save these before publishing the
@@ -89,7 +91,9 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), BoardError> {
              attempt_id TEXT PRIMARY KEY REFERENCES attempts(id),
              state TEXT NOT NULL,
              needs_projection INTEGER NOT NULL DEFAULT 0
-         );",
+         );
+         CREATE INDEX IF NOT EXISTS card_run_pending_projection
+             ON card_run_states(attempt_id) WHERE needs_projection;",
     )
     .map_err(io)
 }
@@ -112,6 +116,7 @@ pub(crate) fn start_in(db: &Connection, attempt: &str) -> Result<(), BoardError>
         progress: Progress::Observed,
         key: stage_key(attempt, Stage::Reserved),
         projection: Projection::default(),
+        publication_key: None,
     };
     db.execute(
         "INSERT INTO card_run_states (attempt_id,state,needs_projection) VALUES (?1,?2,1)",
@@ -165,6 +170,24 @@ pub(crate) fn close_in(
             )
             .map_err(io)?;
         }
+    }
+    Ok(())
+}
+
+/// Board approval and publication enqueue commit in the caller's transaction.
+pub(super) fn start_publication_in(
+    db: &Connection,
+    attempt: &str,
+    card: &str,
+) -> Result<(), BoardError> {
+    if let Some(mut state) = load(db, attempt)? {
+        if !matches!(state.progress, Progress::Closed(Exit::Review, _)) {
+            return Err(BoardError::ReviewConflict(
+                "The attempt did not hand off to review.".into(),
+            ));
+        }
+        state.publication_key = Some(effect_key(&["card-run-publish-v1", card, attempt]));
+        save(db, attempt, &state)?;
     }
     Ok(())
 }
@@ -336,7 +359,20 @@ pub(super) fn reconcile(
     sessions: &SessionRegistry,
     workers: &Lifecycle,
 ) -> Result<(), BoardError> {
-    let db = board.conn_for_events()?;
+    let mut db = board.conn_for_events()?;
+    if !db
+        .prepare("SELECT 1 FROM card_run_states WHERE needs_projection LIMIT 1")
+        .and_then(|mut stmt| stmt.exists([]))
+        .map_err(io)?
+    {
+        return Ok(());
+    }
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(io)?;
+    // Serialize cross-store projection with other board writers, including
+    // controllers with another connection to the same board.
+    let db = &tx;
     let pending = {
         let mut stmt = db
             .prepare("SELECT attempt_id,state FROM card_run_states WHERE needs_projection ORDER BY rowid")
@@ -349,15 +385,17 @@ pub(super) fn reconcile(
     for (attempt, raw) in pending {
         let state: State = serde_json::from_str(&raw).map_err(io)?;
         if state.stage == Stage::Reserved && state.progress == Progress::Observed {
-            let card: String = db
+            let payload: String = db
                 .query_row(
-                    "SELECT card_id FROM attempts WHERE id=?1",
+                    "SELECT payload FROM attempts WHERE id=?1",
                     [&attempt],
                     |r| r.get(0),
                 )
                 .map_err(io)?;
-            if board_owns(&db, &attempt)? {
-                workers.ensure_reserved(&card, &attempt).map_err(io)?;
+            if board_owns(db, &attempt)? {
+                workers
+                    .ensure_reserved(&serde_json::from_str(&payload).map_err(io)?)
+                    .map_err(io)?;
             }
         }
         if let Some(kind) = state.projection.worker {
@@ -379,12 +417,12 @@ pub(super) fn reconcile(
             }
         }
         db.execute(
-            "UPDATE card_run_states SET needs_projection=0 WHERE attempt_id=?1 AND state=?2",
-            params![attempt, raw],
+            "UPDATE card_run_states SET needs_projection=0 WHERE attempt_id=?1",
+            [&attempt],
         )
         .map_err(io)?;
     }
-    Ok(())
+    tx.commit().map_err(io)
 }
 
 fn board_owns(db: &Connection, attempt: &str) -> Result<bool, BoardError> {

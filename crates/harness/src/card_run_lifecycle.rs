@@ -3,6 +3,7 @@
 mod admission;
 mod dispatch;
 mod execute;
+mod handoff;
 mod state;
 
 pub(crate) use admission::{admit_request, permit};
@@ -11,6 +12,7 @@ pub(crate) use execute::{
     PhoneRuns, QueuedPhase, SiblingRun,
 };
 pub use execute::{run_card, CardRunOutcome, CardRunPolicy};
+pub(crate) use handoff::handoff_publication;
 pub(crate) use state::{close_in, initialize, start_in, Exit};
 
 pub(crate) fn reconcile(controller: &crate::controller::Controller) -> Result<(), String> {

@@ -18,6 +18,10 @@ Follow-up t_0eb212ae covers the entry paths outside this lane:
 The tool ledger's pre-existing Pending-key behavior is t_affa2859.
 Grant consumption and provider request intent still use separate stores
 (t_9225c2d6). A stop between those writes does not authorize a replay.
+Recovery runs the effect only when the claim did not commit and the
+original inputs are available. If a live worker lost its inputs, the
+controller reports the stalled attempt instead of constructing a new
+execution from a partial transcript.
 
 Verification
 
@@ -47,3 +51,12 @@ creates the worker record and does not re-enroll the card worktree.
 Step 3: 97 passed, 2 ignored, and no failures or pricing requests.
 Added m66_checkpoints. The spend test reopens the board, consumes one
 durable Resume Once grant, then confirms the next request stops.
+
+Step 4 red: the new approval regression could not compile before the
+publication handoff and its durable key were added.
+
+Step 4 green: 124 passed, 3 ignored, and no failures or pricing requests.
+Added m58_interactions and m78_forge_wait. Process-kill tests cover the
+Prepared and Started points of each run step, an editor effect with no
+receipt, and the board commit before worker and session updates. The
+approval test rolls back and then commits the handoff key and its enqueue.

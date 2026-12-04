@@ -2463,14 +2463,19 @@ mod restart_tests {
             .run_for_attempt(attempt)
             .unwrap()
             .is_none());
+        let reserved = controller.board.attempts(&card.id).unwrap()[0].reserved_at;
         drop(controller);
 
         let controller = Controller::open_fixture(&dir.join("state"), 1).unwrap();
-        assert!(controller
-            .lifecycle
-            .run_for_attempt(attempt)
-            .unwrap()
-            .is_some());
+        assert_eq!(
+            controller
+                .lifecycle
+                .run_for_attempt(attempt)
+                .unwrap()
+                .unwrap()
+                .last_heartbeat,
+            reserved,
+        );
         let outcome = run_card(&controller, &card.id, &Default::default()).unwrap();
         assert_eq!(outcome.status, "already_running");
         assert!(controller.forge.worktree_get(&card.id).unwrap().is_none());

@@ -129,7 +129,14 @@ fn planner_editor_verifier_and_handoff_advance_the_owning_attempt() {
 #[test]
 fn a_pre_change_attempt_is_not_adopted() {
     let fixture = Fixture::legacy();
-    let run = fixture.run();
+    fixture
+        .board
+        .conn_for_events()
+        .unwrap()
+        .execute("DROP TABLE card_run_states", [])
+        .unwrap();
+    let board = Board::open(&fixture.dir.join("board.db")).unwrap();
+    let run = Run::new(&board, &fixture.attempt);
     assert!(run.prepare(Stage::Setup).is_err());
     assert!(run
         .invoke(Stage::Setup, |_| panic!("legacy effect must not run"))
@@ -142,6 +149,14 @@ fn a_pre_change_attempt_is_not_adopted() {
     );
 }
 
+const STEPS: [Stage; 5] = [
+    Stage::Setup,
+    Stage::Planner,
+    Stage::Editor,
+    Stage::Verify,
+    Stage::Handoff,
+];
+
 #[test]
 fn crash_child() {
     let Ok(path) = std::env::var("ENTROPY_LIFECYCLE_CRASH_PATH") else {
@@ -149,10 +164,27 @@ fn crash_child() {
     };
     let board = Board::open(path.as_ref()).unwrap();
     let id = std::env::var("ENTROPY_LIFECYCLE_CRASH_ATTEMPT").unwrap();
+    let stage: Stage =
+        serde_json::from_str(&std::env::var("ENTROPY_LIFECYCLE_CRASH_STAGE").unwrap()).unwrap();
     let run = Run::new(&board, &id);
-    run.prepare(Stage::Setup).unwrap();
+    for previous in STEPS.into_iter().take_while(|previous| *previous != stage) {
+        run.prepare(previous).unwrap();
+        run.invoke(previous, |_| {}).unwrap();
+    }
+    run.prepare(stage).unwrap();
     if std::env::var_os("ENTROPY_LIFECYCLE_CRASH_STARTED").is_some() {
-        run.claim(Stage::Setup).unwrap();
+        let key = run.claim(stage).unwrap();
+        if let Ok(path) = std::env::var("ENTROPY_LIFECYCLE_CRASH_EFFECT") {
+            std::fs::write(path, key).unwrap();
+        }
+    }
+    if let Ok(session) = std::env::var("ENTROPY_LIFECYCLE_CRASH_SESSION") {
+        run.project(Projection {
+            session: Some((session, SessionStatus::Completed)),
+            worker: Some(TerminalKind::Review),
+        })
+        .unwrap();
+        board.finish_card_run(&id, "{}", None, None).unwrap();
     }
     println!("lifecycle child ready");
     loop {
@@ -160,62 +192,126 @@ fn crash_child() {
     }
 }
 
+fn kill_at(
+    fixture: &Fixture,
+    stage: Stage,
+    started: bool,
+    session: Option<&str>,
+    effect: Option<&std::path::Path>,
+) {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "card_run_lifecycle::state::tests::crash_child",
+            "--nocapture",
+        ])
+        .env("ENTROPY_LIFECYCLE_CRASH_PATH", fixture.dir.join("board.db"))
+        .env("ENTROPY_LIFECYCLE_CRASH_ATTEMPT", &fixture.attempt)
+        .env(
+            "ENTROPY_LIFECYCLE_CRASH_STAGE",
+            serde_json::to_string(&stage).unwrap(),
+        )
+        .stdout(Stdio::piped());
+    if started {
+        command.env("ENTROPY_LIFECYCLE_CRASH_STARTED", "1");
+    }
+    if let Some(session) = session {
+        command.env("ENTROPY_LIFECYCLE_CRASH_SESSION", session);
+    }
+    if let Some(effect) = effect {
+        command.env("ENTROPY_LIFECYCLE_CRASH_EFFECT", effect);
+    }
+    let mut child = command.spawn().unwrap();
+    let ready = std::io::BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .any(|line| line.unwrap().contains("lifecycle child ready"));
+    assert!(ready, "stopped before crash point");
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+}
+
 #[test]
 fn kill_after_prepare_resumes_once_and_kill_after_claim_refuses() {
-    for started in [false, true] {
-        let fixture = Fixture::new();
-        let path = fixture.dir.join("board.db");
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command
-            .args([
-                "--exact",
-                "card_run_lifecycle::state::tests::crash_child",
-                "--nocapture",
-            ])
-            .env("ENTROPY_LIFECYCLE_CRASH_PATH", &path)
-            .env("ENTROPY_LIFECYCLE_CRASH_ATTEMPT", &fixture.attempt)
-            .stdout(Stdio::piped());
-        if started {
-            command.env("ENTROPY_LIFECYCLE_CRASH_STARTED", "1");
-        }
-        let mut child = command.spawn().unwrap();
-        let ready = std::io::BufReader::new(child.stdout.take().unwrap())
-            .lines()
-            .any(|line| line.unwrap().contains("lifecycle child ready"));
-        assert!(ready, "stopped before crash point");
-        child.kill().unwrap();
-        assert!(!child.wait().unwrap().success());
+    for stage in STEPS {
+        for started in [false, true] {
+            let fixture = Fixture::new();
+            kill_at(&fixture, stage, started, None, None);
+            fixture.assert_projection(
+                stage,
+                if started {
+                    Progress::Started
+                } else {
+                    Progress::Prepared
+                },
+            );
 
-        fixture.assert_projection(
-            Stage::Setup,
-            if started {
-                Progress::Started
-            } else {
-                Progress::Prepared
-            },
-        );
-        let reopened = Board::open(&path).unwrap();
-        let resumed = Run::new(&reopened, &fixture.attempt);
-        let mut calls = 0;
-        let result = resumed.invoke(Stage::Setup, |key| {
-            assert_eq!(key, stage_key(&fixture.attempt, Stage::Setup));
-            calls += 1;
-        });
-        assert_eq!(result.is_ok(), !started);
-        assert_eq!(calls, usize::from(!started));
-        assert!(resumed
-            .invoke(Stage::Setup, |_| panic!("would replay"))
-            .is_err());
-        assert!(Run::new(&reopened, &fixture.attempt)
-            .prepare(Stage::Editor)
-            .is_err());
+            let reopened = Board::open(&fixture.dir.join("board.db")).unwrap();
+            let resumed = Run::new(&reopened, &fixture.attempt);
+            let mut calls = 0;
+            let result = resumed.invoke(stage, |key| {
+                assert_eq!(key, stage_key(&fixture.attempt, stage));
+                calls += 1;
+            });
+            assert_eq!(result.is_ok(), !started);
+            assert_eq!(calls, usize::from(!started));
+            assert!(resumed.invoke(stage, |_| panic!("would replay")).is_err());
+            let reopened = Run::new(&reopened, &fixture.attempt);
+            for next in STEPS {
+                assert!(
+                    reopened.prepare(next).is_err(),
+                    "cannot continue without the original inputs"
+                );
+            }
+        }
     }
+}
+
+#[test]
+fn kill_after_dispatch_does_not_repeat_an_unobserved_effect() {
+    let fixture = Fixture::new();
+    let output = fixture.dir.join("fake-editor-effect");
+    kill_at(&fixture, Stage::Editor, true, None, Some(&output));
+    fixture.assert_projection(Stage::Editor, Progress::Started);
+    let reopened = Board::open(&fixture.dir.join("board.db")).unwrap();
+    let run = Run::new(&reopened, &fixture.attempt);
+    assert!(run
+        .invoke(Stage::Editor, |_| panic!("would repeat the effect"))
+        .is_err());
+    assert_eq!(
+        std::fs::read_to_string(output).unwrap(),
+        stage_key(&fixture.attempt, Stage::Editor)
+    );
+}
+
+#[test]
+fn separate_sqlite_connections_cannot_both_claim_one_effect() {
+    let fixture = Fixture::new();
+    fixture.run().prepare(Stage::Setup).unwrap();
+    let path = fixture.dir.join("board.db");
+    let start = std::sync::Barrier::new(2);
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let claim = || {
+        let db = Board::open(&path).unwrap();
+        start.wait();
+        Run::new(&db, &fixture.attempt)
+            .invoke(Stage::Setup, |_| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })
+            .is_ok()
+    };
+    std::thread::scope(|scope| {
+        let left = scope.spawn(&claim);
+        let right = scope.spawn(&claim);
+        assert_ne!(left.join().unwrap(), right.join().unwrap());
+    });
+    assert_eq!(calls.into_inner(), 1);
+    fixture.assert_projection(Stage::Setup, Progress::Observed);
 }
 
 #[test]
 fn restart_repairs_worker_and_session_after_the_atomic_board_handoff() {
     let fixture = Fixture::new();
-    let run = fixture.run();
     let worker_path = fixture.dir.join("workers.db");
     let session_path = fixture.dir.join("sessions.db");
     let worker_id;
@@ -229,20 +325,7 @@ fn restart_repairs_worker_and_session_after_the_atomic_board_handoff() {
             .unwrap()
             .id;
         session_id = sessions.create_card_profile("worker", &card).unwrap().id;
-        fixture.stage(&run, Stage::Setup, |_| {});
-        fixture.stage(&run, Stage::Editor, |_| {});
-        fixture.stage(&run, Stage::Verify, |_| {});
-        fixture.stage(&run, Stage::Handoff, |_| {
-            run.project(Projection {
-                session: Some((session_id.clone(), SessionStatus::Completed)),
-                worker: Some(TerminalKind::Review),
-            })
-            .unwrap();
-            fixture
-                .board
-                .finish_card_run(&fixture.attempt, "{}", None, None)
-                .unwrap();
-        });
+        kill_at(&fixture, Stage::Handoff, true, Some(&session_id), None);
         fixture.assert_projection(
             Stage::Handoff,
             Progress::Closed(Exit::Review, CardStatus::Review),
@@ -355,4 +438,83 @@ fn every_park_closes_the_attempt_with_its_existing_board_status() {
         };
         fixture.assert_projection(Stage::Handoff, Progress::Closed(exit, card));
     }
+}
+
+#[test]
+fn approval_enqueues_the_exact_attempt_in_the_same_transaction() {
+    use crate::policy::Policy;
+    use serde_json::json;
+
+    let fixture = Fixture::new();
+    let run = fixture.run();
+    for stage in [Stage::Setup, Stage::Editor, Stage::Verify] {
+        fixture.stage(&run, stage, |_| {});
+    }
+    fixture.stage(&run, Stage::Handoff, |_| {
+        fixture
+            .board
+            .finish_card_run(&fixture.attempt, "{}", None, None)
+            .unwrap();
+    });
+    let card = fixture.board.card(&fixture.card).unwrap();
+    let sha = "0123456789012345678901234567890123456789";
+    let mut calls = 0;
+    for commit in [false, true] {
+        let mut db = fixture.board.conn_for_events().unwrap();
+        let tx = db.transaction().unwrap();
+        super::super::handoff_publication(
+            &tx,
+            &card,
+            &fixture.attempt,
+            sha,
+            &json!({}),
+            Policy::DraftPrMr,
+            None,
+            |pending| {
+                calls += 1;
+                assert_eq!(pending.attempt, fixture.attempt);
+                assert_eq!(pending.candidate_revision, sha);
+                let state = load(&tx, &fixture.attempt).unwrap().unwrap();
+                assert_eq!(
+                    state.publication_key,
+                    Some(effect_key(&[
+                        "card-run-publish-v1",
+                        &card.id,
+                        &fixture.attempt
+                    ]))
+                );
+                tx.execute("CREATE TABLE IF NOT EXISTS fake_publish (attempt TEXT)", [])
+                    .unwrap();
+                tx.execute("INSERT INTO fake_publish VALUES (?1)", [&pending.attempt])
+                    .unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+        if commit {
+            tx.commit().unwrap();
+            assert!(load(&db, &fixture.attempt)
+                .unwrap()
+                .unwrap()
+                .publication_key
+                .is_some());
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM fake_publish", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+        } else {
+            tx.rollback().unwrap();
+            assert!(load(&db, &fixture.attempt)
+                .unwrap()
+                .unwrap()
+                .publication_key
+                .is_none());
+        }
+    }
+    assert_eq!(
+        calls, 2,
+        "SQL enqueue can be retried after a rolled-back transaction"
+    );
 }

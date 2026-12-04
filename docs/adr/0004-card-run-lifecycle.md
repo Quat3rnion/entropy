@@ -69,5 +69,7 @@ their existing rules pending t_0eb212ae:
   to the existing stalled-attempt and operator release path.
 
 Publication remains separate. Review approval starts it through the
-existing transactional enqueue. The publisher owns its forge seam,
-effect keys, and recovery rules. Successful verification is not approval.
+existing transactional enqueue. The handoff records the attempt's
+publication key in that same approval transaction. The publisher owns
+its forge seam, downstream effect keys, and recovery rules. Successful
+verification is not approval.

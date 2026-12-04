@@ -247,7 +247,16 @@ impl Lifecycle {
         attempt_id: &str,
         worker: &str,
     ) -> Result<WorkerRun, LifecycleError> {
-        let now = Utc::now();
+        Self::start_at(conn, card_id, attempt_id, worker, Utc::now())
+    }
+
+    fn start_at(
+        conn: &Connection,
+        card_id: &str,
+        attempt_id: &str,
+        worker: &str,
+        now: DateTime<Utc>,
+    ) -> Result<WorkerRun, LifecycleError> {
         let lease_expires_at = now + Duration::hours(4);
         let run = WorkerRun {
             id: format!("run-{}", Uuid::new_v4()),
@@ -271,7 +280,10 @@ impl Lifecycle {
         Ok(run)
     }
 
-    pub(crate) fn ensure_reserved(&self, card: &str, attempt: &str) -> Result<(), LifecycleError> {
+    pub(crate) fn ensure_reserved(
+        &self,
+        attempt: &crate::board::Attempt,
+    ) -> Result<(), LifecycleError> {
         let mut conn = self.lock()?;
         let io = |error: rusqlite::Error| LifecycleError::Io(error.to_string());
         let tx = conn
@@ -279,10 +291,16 @@ impl Lifecycle {
             .map_err(io)?;
         let exists = tx
             .prepare("SELECT 1 FROM worker_runs WHERE attempt_id=?1")
-            .and_then(|mut stmt| stmt.exists([attempt]))
+            .and_then(|mut stmt| stmt.exists([&attempt.id]))
             .map_err(io)?;
         if !exists {
-            Self::start_in(&tx, card, attempt, &format!("worker-{card}"))?;
+            Self::start_at(
+                &tx,
+                &attempt.card_id,
+                &attempt.id,
+                &format!("worker-{}", attempt.card_id),
+                attempt.reserved_at,
+            )?;
         }
         tx.commit().map_err(io)
     }
