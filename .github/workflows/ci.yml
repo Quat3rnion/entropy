@@ -15,6 +15,7 @@ on:
       - '.dockerignore'
       - '.github/workflows/**'
       - '!**/*.md'
+      - 'THIRD_PARTY_NOTICES.md'
   pull_request:
     paths:
       - 'Cargo.*'
@@ -28,6 +29,7 @@ on:
       - '.dockerignore'
       - '.github/workflows/**'
       - '!**/*.md'
+      - 'THIRD_PARTY_NOTICES.md'
 
 permissions:
   contents: read
@@ -82,6 +84,31 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+      - name: Check third-party notices
+        env:
+          TMPDIR: /arboretum/ci-tmp
+        run: |
+          cargo fetch --locked
+          inverse="$RUNNER_TEMP/surrealdb-inverse"
+          if cargo tree --locked -e normal -p entropy-server -p entropy-cli -p entropy-desktop \
+            --features entropy-desktop/native -i surrealdb > "$inverse" 2>&1; then
+            cat "$inverse"
+            echo 'The default release binaries must not include SurrealDB.' >&2
+            exit 1
+          fi
+          if ! grep -Fxq "error: package ID specification \`surrealdb\` did not match any packages" "$inverse"; then
+            cat "$inverse" >&2
+            exit 1
+          fi
+          archive=cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz
+          curl --fail --silent --show-error --location \
+            "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$archive" \
+            --output "$RUNNER_TEMP/$archive"
+          printf '%s  %s\n' '3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4' \
+            "$RUNNER_TEMP/$archive" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          CARGO_ABOUT="$RUNNER_TEMP/${archive%.tar.gz}/cargo-about" \
+            bash scripts/third-party-notices.sh --check
       - name: Check Rust format and run offline pricing tests
         env:
           TMPDIR: /arboretum/ci-tmp

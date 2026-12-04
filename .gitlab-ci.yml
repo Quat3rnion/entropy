@@ -72,7 +72,7 @@ android:
     - rustup target add aarch64-linux-android x86_64-linux-android
     - bash scripts/release-android.sh out release
   artifacts:
-    paths: [out/entropy-android.apk]
+    paths: [out/entropy-android.apk, out/entropy-android-git-source.tar.gz]
 
 container-image:
   image: docker:29.9.2-cli

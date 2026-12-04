@@ -271,8 +271,9 @@ use the separate Cosign steps.
    `ENTROPY_URL=http://127.0.0.1:8080` (or use the address you set).
    Do [the health and sign-in checks](#health-and-first-sign-in).
 
-4. Stop the server with Ctrl+C. In the first terminal, back up the
-   state from the extracted release directory:
+4. Wait for `sandbox_warmup` to change from `preparing` before you
+   stop the server. Stop it with Ctrl+C. In the first terminal, back
+   up the state from the extracted release directory:
 
    ```sh
    export BACKUP_DIR="${BACKUP_DIR:-$HOME/entropy-backups}"
@@ -343,6 +344,10 @@ use the separate Cosign steps.
    opens without a controller error. Android local mode uses only SQLite
    and a remote model provider; it cannot use local shell or check tools.
    See [Android operation](docs/install.md#use-entropy-on-android).
+   The release also includes `entropy-android-git-source.tar.gz`, which
+   contains the corresponding source for the bundled Git executables.
+   Verify it under [Verify a release file](#verify-a-release-file) before
+   you extract it.
 
 4. To upgrade, verify the new APK and repeat step 2. Android requires the
    same signing key for an in-place upgrade. Stop if the install fails.

@@ -5,7 +5,7 @@ set -euo pipefail
 : "${CI_REGISTRY_IMAGE:?}"
 api="$CI_API_V4_URL/projects/$CI_PROJECT_ID"
 packages="$api/packages/generic/entropy/$CI_COMMIT_TAG"
-files=(entropy-linux-x86_64.tar.gz entropy-linux-x86_64.AppImage entropy-android.apk entropy-linux-x86_64.flatpak)
+files=(entropy-linux-x86_64.tar.gz entropy-linux-x86_64.AppImage entropy-android.apk entropy-linux-x86_64.flatpak entropy-android-git-source.tar.gz)
 links='[]'
 for file in "${files[@]}"; do
   curl --fail-with-body --silent --show-error --header "JOB-TOKEN: $CI_JOB_TOKEN" \

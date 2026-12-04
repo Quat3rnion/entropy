@@ -25,6 +25,7 @@ repository and container package public.
    npm --prefix web ci
    npm --prefix web test
    npm --prefix web run build
+   bash scripts/third-party-notices.sh --check
    WITH_WRITES=1 bash web/test/browser/scratch.sh
    actionlint
    bash scripts/check-github-workflows.sh
@@ -37,6 +38,8 @@ repository and container package public.
    CI also omits Clippy: `cargo clippy --workspace --locked -- -D warnings`
    fails on existing harness lints, including an unused argument and a
    redundant closure.
+   The notice check needs `jq`, cargo-about 0.9.3, and `cargo fetch --locked`
+   before its first run on a clean host.
 
 ## 2. Create the signing keys
 
@@ -122,7 +125,8 @@ repository and container package public.
    ```
 
    Expected: all jobs pass. The release has `isPrerelease: true`, four
-   packages, `SHA256SUMS`, and `SHA256SUMS.minisig`. The image is in GHCR,
+   packages, `entropy-android-git-source.tar.gz`, `SHA256SUMS`, and
+   `SHA256SUMS.minisig`. The image is in GHCR,
    not among the attached files. The notes list its full digest and say
    `Container image signature: unsigned (private rehearsal).`
 
@@ -139,7 +143,8 @@ repository and container package public.
      sha256sum -c SHA256SUMS
    ```
 
-   Expected: signature verified and four `OK` results.
+   Expected: signature verified and five `OK` results. The fifth result
+   is for the Android Git source archive.
 2. Use [INSTALL.md](../INSTALL.md) to check the APK certificate and
    install each of the five artifacts. For the private run, pull the
    full image digest from the release notes and record that it was

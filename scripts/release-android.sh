@@ -25,7 +25,7 @@ export ENTROPY_ANDROID_ASSETS="$CARGO_TARGET_DIR/android-assets"
 assets="$ENTROPY_ANDROID_ASSETS/entropy-panel"
 mkdir -p "$assets"
 rsync -a --delete web/dist/ "$assets/"
-install -m 0644 LICENSE "$ENTROPY_ANDROID_ASSETS/LICENSE"
+install -m 0644 LICENSE THIRD_PARTY_NOTICES.md "$ENTROPY_ANDROID_ASSETS/"
 native=(aarch64-linux-android x86_64-linux-android)
 profile=release
 if [ "$mode" = debug ]; then profile=debug; fi
@@ -51,6 +51,14 @@ case "$mode" in
   unsigned|release)
     node "$cli" android build --ci --apk --features mobile --target aarch64 x86_64 "${config[@]}" -- --locked
     unsigned="$dist/release/app-universal-release-unsigned.apk"
+    # Include the exact sources used for the shipped Git programs and their
+    # statically linked dependencies. The native build already checked these
+    # archives against its pinned SHA-256 sums.
+    tar -czf "$output/entropy-android-git-source.tar.gz" \
+      -C "$CARGO_TARGET_DIR/android-sources" \
+      git-2.56.1.tar.xz curl-8.23.0.tar.xz openssl-4.1.0.tar.gz \
+      -C "$root" scripts/android-git-no-shell.patch scripts/build-android-native.sh \
+      scripts/android-git-askpass.c
     if [ "$mode" = unsigned ]; then
       install -m 0644 "$unsigned" "$output/entropy-android-unsigned.apk"
       exit

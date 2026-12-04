@@ -31,3 +31,4 @@ installed candidate.
 
 Entropy uses the [Apache License 2.0](LICENSE). Follow the
 [security reporting instructions](SECURITY.md) to report a vulnerability.
+See [Third-party notices](THIRD_PARTY_NOTICES.md) for the release dependencies.

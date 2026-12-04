@@ -81,6 +81,9 @@ https://www.openssl.org/source/openssl-4.1.0.tar.gz
 Build instructions and the Android file transport patch are in
 the Entropy source tree: scripts/build-android-native.sh and
 scripts/android-git-no-shell.patch.
+The matching source archive is entropy-android-git-source.tar.gz.
+Download it from the same Entropy release as this APK:
+https://github.com/Quat3rnion/entropy/releases
 EOF
   fi
   make -C "$work/git-2.56.1" -j"$jobs" \

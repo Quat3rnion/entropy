@@ -17,7 +17,7 @@ install -d "$output" "$package/bin" "$package/web/dist" "$package/scripts" "$pac
 install -s "$target/release/entropy-server" "$package/bin/entropy-server"
 install -s "$target/release/entropy-cli" "$package/bin/entropy"
 install -m 0755 scripts/{install,backup,restore}.sh scripts/backup-state.py "$package/scripts/"
-install -m 0644 LICENSE INSTALL.md "$package/"
+install -m 0644 LICENSE THIRD_PARTY_NOTICES.md INSTALL.md "$package/"
 install -m 0644 docs/install.md "$package/docs/"
 install -m 0644 docs/evidence/M8.2-reconcile.md "$package/docs/evidence/"
 cp -a web/dist/. "$package/web/dist/"

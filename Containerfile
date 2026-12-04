@@ -26,6 +26,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=panel /src/web/dist /opt/entropy/web
 COPY --from=controller /entropy-server /usr/local/bin/entropy-server
 COPY LICENSE /usr/share/doc/entropy/LICENSE
+COPY THIRD_PARTY_NOTICES.md /usr/share/doc/entropy/THIRD_PARTY_NOTICES.md
 ENV ENTROPY_STATE_DIR=/var/lib/entropy \
     ENTROPY_LISTEN=0.0.0.0:8080 \
     ENTROPY_WEB_DIR=/opt/entropy/web \

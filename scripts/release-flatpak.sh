@@ -17,7 +17,7 @@ cp "packaging/flatpak/$manifest" "$scratch/$manifest"
 # flatpak-builder, whose compile step has no network permission.
 tar --exclude='web/dist' --exclude='web/node_modules' \
     --exclude='crates/desktop/bundle-input' --exclude='crates/desktop/gen/android' \
-    -cf - Cargo.toml Cargo.lock LICENSE crates docs clients/ts/src sdk web packaging/flatpak |
+    -cf - Cargo.toml Cargo.lock LICENSE THIRD_PARTY_NOTICES.md crates docs clients/ts/src sdk web packaging/flatpak |
   tar -xf - -C "$scratch/source"
 cd "$scratch/source"
 mkdir -p .cargo
