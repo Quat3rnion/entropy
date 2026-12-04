@@ -454,6 +454,7 @@ impl Board {
         delegation::initialize(&conn)?;
         spending::initialize(&conn)?;
         recipe_runs::initialize(&conn)?;
+        crate::card_run_lifecycle::initialize(&conn)?;
         crate::publish::initialize_policy(&conn).map_err(board_io)?;
         for column in [
             "directory",
@@ -2098,6 +2099,17 @@ impl Board {
             }
             Self::move_card(&tx, &mut card, CardStatus::Review, "card.review", "review")?;
         }
+        use crate::card_run_lifecycle::Exit;
+        crate::card_run_lifecycle::close_in(
+            &tx,
+            attempt_id,
+            if failure.is_some() {
+                Exit::Failed
+            } else {
+                Exit::Review
+            },
+            card.status,
+        )?;
         tx.commit().map_err(board_io)?;
         Ok(card.status)
     }
@@ -2332,6 +2344,17 @@ impl Board {
             Self::save(&tx, &card)?;
             Self::event(&tx, &card.id, "card.requeued", card.status.as_str())?;
         }
+        use crate::card_run_lifecycle::Exit;
+        let exit = match reason.map(|(kind, _)| kind) {
+            Some(BlockKind::WaitingOnModel) => Exit::Model,
+            Some(BlockKind::SpendingLimit | BlockKind::SpendingLimitWithEdits) => Exit::Spend,
+            Some(BlockKind::WaitingOnForge) => Exit::Forge,
+            Some(BlockKind::NeedsInput) => Exit::Operator,
+            Some(BlockKind::WaitingOnChildren) => Exit::Children,
+            Some(_) => Exit::Failed,
+            None => Exit::Released,
+        };
+        crate::card_run_lifecycle::close_in(&tx, attempt_id, exit, card.status)?;
         tx.commit().map_err(board_io)?;
         Ok(true)
     }

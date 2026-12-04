@@ -4,6 +4,11 @@ Entropy is a self-hosted harness where agents do development and sysadmin work o
 
 ## Runs
 
+**Card run lifecycle**:
+The sequence that admits a card attempt, runs its phases, checks the result,
+and hands off the outcome. It records which effects can continue after an
+interruption and which need operator reconciliation.
+
 **Run context**:
 The identity, authority, and settings that apply to one phase of a run.
 A child run can add limits, but cannot remove the limits it inherits.
