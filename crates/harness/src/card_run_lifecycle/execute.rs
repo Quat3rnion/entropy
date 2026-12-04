@@ -798,20 +798,8 @@ fn run_card_inner(
         {
             return Ok(waiting_for_model(&card));
         }
-        if controller
-            .board
-            .spending_block(card_id)
-            .map_err(|e| e.to_string())?
-            .is_some()
-        {
-            crate::spending::refresh_pauses(controller, &card.project_id)?;
-            if let Some(reason) = controller
-                .board
-                .spending_block(card_id)
-                .map_err(|e| e.to_string())?
-            {
-                return Ok(spending_paused(card_id, reason, Vec::new()));
-            }
+        if let Some(reason) = super::admission::refresh_card(controller, &card)? {
+            return Ok(spending_paused(card_id, reason, Vec::new()));
         }
         if let Some((kind, reason)) = controller
             .board
@@ -1155,14 +1143,13 @@ fn run_card_inner(
     };
     let automatic_plan = phases.is_some() && !planning && active_plan.is_none();
     let budget_started = std::time::Instant::now();
-    let deadline = match assignment
-        .as_ref()
-        .map(|child| crate::delegation::prepare_budget(controller, card_id, child))
-        .transpose()
-    {
-        Ok(value) => value
-            .flatten()
-            .and_then(|left| budget_started.checked_add(left)),
+    let deadline = match super::admission::deadline(
+        controller,
+        card_id,
+        assignment.as_ref(),
+        budget_started,
+    ) {
+        Ok(deadline) => deadline,
         Err(err) => return before_model_failure(controller, &card, &worker, &err),
     };
     let workspace = Arc::new(crate::workspace::Workspace::new(directory.clone()));
@@ -1574,6 +1561,8 @@ fn run_card_inner(
         tool_errors_to_model: read_only || controller.on_phone(),
         continue_run: continue_run || docker_handoff,
         route_key: Some(&card.id),
+        // The checkpoint adapter records the pre-tool snapshot before the
+        // write. Keep its attempt and session IDs across the whole phase.
         checkpoint: (!read_only).then_some(crate::checkpoints::RunScope {
             store: &controller.checkpoints,
             session: Some(&session.id),
@@ -1805,17 +1794,7 @@ fn run_card_inner(
         ..Default::default()
     };
     if assignment.is_some() {
-        controller
-            .budgets
-            .add_usage(
-                card_id,
-                &crate::budget::Usage {
-                    elapsed_secs: budget_started.elapsed().as_secs(),
-                    cost: Some(0.0),
-                    ..Default::default()
-                },
-            )
-            .map_err(|err| err.to_string())?;
+        super::admission::record_elapsed(controller, card_id, budget_started)?;
     }
     let steps = steps.and_then(|steps| {
         if cancellation.stopped() {

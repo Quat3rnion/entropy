@@ -1,9 +1,11 @@
 //! Durable execution of a card attempt. Publication owns its own effects.
 
+mod admission;
 mod dispatch;
 mod execute;
 mod state;
 
+pub(crate) use admission::{admit_request, permit};
 pub(crate) use execute::{
     consecutive_failures, resume_phase, run_sibling, CardStream, CardStreams, PhaseHandoff,
     PhoneRuns, QueuedPhase, SiblingRun,

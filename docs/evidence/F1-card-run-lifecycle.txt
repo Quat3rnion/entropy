@@ -43,3 +43,7 @@ Step 2: 88 passed, 2 ignored, and no failures or pricing requests.
 Added m89_planner_editor to the focused command. The new restart test
 reopens a committed reservation without a worker record; startup
 creates the worker record and does not re-enroll the card worktree.
+
+Step 3: 97 passed, 2 ignored, and no failures or pricing requests.
+Added m66_checkpoints. The spend test reopens the board, consumes one
+durable Resume Once grant, then confirms the next request stops.
