@@ -1249,7 +1249,6 @@ fn run_card_inner(
     let mut model_loop = |phase: Option<&PhaseRequest<'_>>,
                           context: &RunContext<'_>|
      -> Result<(AgentLoop, ProjectPolicy), PhaseError> {
-        let read_only = context.plan_read_only();
         let mut policy = policy;
         let provider = if let Some(queued) = queued.take() {
             let target = PhaseTarget::Direct {
@@ -1353,54 +1352,7 @@ fn run_card_inner(
                         .providers
                         .resolve_secret(&provider.id)
                         .map_err(|e| e.to_string())?;
-                    let allow =
-                        agent.map_or(&[][..], |agent| std::slice::from_ref(&agent.tool_allow));
-                    let mut schemas = crate::subagents::schemas(
-                        controller,
-                        &card.project_id,
-                        &agent_name,
-                        allow,
-                        &[],
-                    )?;
-                    schemas.retain(|schema| {
-                        schema["name"].as_str().is_some_and(|name| {
-                            specialist.tool_available(name)
-                                && context
-                                    .ceilings()
-                                    .iter()
-                                    .all(|set| set.advertises(&card.project_id, name))
-                        })
-                    });
-                    if read_only {
-                        schemas.retain(|schema| {
-                            schema["name"]
-                                .as_str()
-                                .is_some_and(crate::tool_permissions::CallPolicy::planning_tool)
-                        });
-                        for schema in &mut schemas {
-                            match schema["name"].as_str() {
-                                Some("board_inspect") => {
-                                    schema["input_schema"] =
-                                        json!({"type":"object","properties":{}});
-                                }
-                                Some("diagnostics") => {
-                                    schema["input_schema"]["required"] = json!(["path"]);
-                                }
-                                Some("ast") => {
-                                    schema["input_schema"]["properties"]["action"]["enum"] =
-                                        json!(["search"]);
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    if let Some(child) = &assignment {
-                        schemas.retain(|schema| {
-                            schema["name"]
-                                .as_str()
-                                .is_some_and(|name| child.tools.iter().any(|tool| tool == name))
-                        });
-                    }
+                    let schemas = crate::subagents::schemas(controller, context, None, true, true)?;
                     policy.inference = crate::chat_tools::ProviderAdapter::route_for(&provider);
                     let mut adapter =
                         crate::chat_tools::ProviderAdapter::new(provider, secret, schemas, None)

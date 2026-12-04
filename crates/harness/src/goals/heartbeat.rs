@@ -4,8 +4,9 @@ use crate::board::CardStatus;
 use crate::chat_tools::{Failover, ProviderAdapter};
 use crate::controller::ScheduleRun;
 use crate::effect::{effect_key, EffectStatus};
+use crate::run_context::{RunContext, RunIdentity};
 use crate::spending::RunSpend;
-use crate::tool_permissions::{ApprovalScope, CallAuthorization, CallPolicy};
+use crate::tool_call_policy::{self, Dispatch};
 use crate::tools::{ToolContext, ToolServices};
 use crate::usage::{UsageDetails, UsageKind};
 use std::sync::Arc;
@@ -165,28 +166,33 @@ fn wake(c: &Controller, goal: &Goal, session: &str) -> Result<String, String> {
         .ok_or("No usable provider is configured for the goal's owner.")?;
     let permit = c.gate.try_acquire_owned(&provider.id).map_err(error)?;
     let secret = c.providers.resolve_secret(&provider.id).map_err(error)?;
-    let allow = agent.tool_allow.is_empty() || agent.tool_allow.iter().any(|item| item == TOOL);
-    let advertised = allow && c.permissions.get(&agent.name)?.advertises(project, TOOL);
-    let adapter = ProviderAdapter::new(
-        provider,
-        secret,
-        if advertised {
-            vec![tool_schema()]
-        } else {
-            vec![]
+    let context = RunContext::chat(
+        RunIdentity {
+            project: Some(project.clone()),
+            session: Some(session.into()),
+            platform: c.platform,
+            caller: agent.name.clone(),
+            agent: agent.name.clone(),
+            ..RunIdentity::default()
         },
-        None,
-    )
-    .with_failover(
-        permit,
-        Failover {
-            providers: c.providers.clone(),
-            gate: c.gate.clone(),
-            local_only: settings.local_only || settings.offline,
-        },
-        fallbacks,
-    )
-    .without_transport_retries();
+        Some(&c.permissions),
+        false,
+        &[],
+        &agent.tool_allow,
+    );
+    let schemas =
+        tool_call_policy::visible_tools(&context, vec![tool_schema()], None, false, false)?;
+    let adapter = ProviderAdapter::new(provider, secret, schemas, None)
+        .with_failover(
+            permit,
+            Failover {
+                providers: c.providers.clone(),
+                gate: c.gate.clone(),
+                local_only: settings.local_only || settings.offline,
+            },
+            fallbacks,
+        )
+        .without_transport_retries();
     let spend = RunSpend {
         controller: c,
         project,
@@ -233,18 +239,6 @@ fn wake(c: &Controller, goal: &Goal, session: &str) -> Result<String, String> {
         board: None,
         journal: None,
     };
-    let policy = CallPolicy {
-        store: &c.permissions,
-        scope: ApprovalScope {
-            project: Some(project),
-            session: Some(session),
-            caller: &agent.name,
-        },
-        agent: &agent.name,
-        ctx: &ctx,
-        plan_read_only: false,
-        ceilings: &[],
-    };
     let mut ordinal = 0;
     let mut approval_time = Duration::from_secs(45);
     for _ in 0..MAX_TURNS {
@@ -265,17 +259,19 @@ fn wake(c: &Controller, goal: &Goal, session: &str) -> Result<String, String> {
                 });
                 for call in calls {
                     ordinal += 1;
-                    let output = if call.name == TOOL && allow {
+                    let output = if tool_call_policy::heartbeat_accepts(&context, &call.name) {
                         let authorize = || {
                             let started = Instant::now();
-                            let result = policy.authorize_inherited(
-                                TOOL,
-                                &call.arguments,
+                            let result = crate::tools::authorize(
+                                &context,
+                                &ctx,
+                                (&call).into(),
+                                Dispatch::Heartbeat,
                                 approval_time,
-                                &[],
                                 || check_current(c, goal).is_err(),
                                 |_| adapter.yield_provider(),
-                            );
+                            )
+                            .result();
                             approval_time = approval_time.saturating_sub(started.elapsed());
                             result
                         };
@@ -334,19 +330,16 @@ fn invoke(
     session: &str,
     ordinal: usize,
     args: &Value,
-    authorize: impl FnOnce() -> Result<CallAuthorization, String>,
+    authorize: impl FnOnce() -> Result<Option<String>, String>,
 ) -> Result<String, String> {
     if matches!(args["action"].as_str(), Some("complete" | "abandon")) {
         return Err("Only the operator may complete or abandon a goal.".into());
     }
     let action: Action = serde_json::from_value(args.clone()).map_err(error)?;
-    match authorize()? {
-        CallAuthorization::Allowed | CallAuthorization::Approved => {}
-        CallAuthorization::Pending(id) => {
-            return Err(format!(
-                "Operator approval is required ({id}); no action was taken."
-            ))
-        }
+    if let Some(id) = authorize()? {
+        return Err(format!(
+            "Operator approval is required ({id}); no action was taken."
+        ));
     }
     // Same lock order as the spending settings and per-request admission.
     let _guard = c.spend_gate.lock().map_err(error)?;

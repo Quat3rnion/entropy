@@ -12,8 +12,9 @@ use crate::provider_config::{AuthStatus, ProviderKind, ProviderStore};
 use crate::run_context::{RunContext, RunIdentity};
 use crate::sessions::{InjectionKind, SessionRegistry, SessionStatus};
 use crate::subagents::{SubagentRun, Tasks};
-use crate::tool_permissions::{CallAuthorization, CallPolicy, PermissionStore};
-use crate::tools::{ToolContext, ToolEgress, ToolRegistry, ToolResult};
+use crate::tool_call_policy::{self, Call, Decision, Denial, Dispatch};
+use crate::tool_permissions::PermissionStore;
+use crate::tools::{authorize, Authorization, ToolContext, ToolEgress, ToolRegistry, ToolResult};
 use crate::traces::{TraceEvent, TraceOutcome, TraceStore};
 use crate::usage::{ToolCount, UsageDetails, UsageKind, UsageLedger, UsageRecord, UsageSample};
 use chrono::Utc;
@@ -843,14 +844,12 @@ impl AgentLoop {
         });
         let interrupt = || cancellation.as_ref().and_then(|token| token.reason());
         // Observer failures do not change control flow. Honor a control
-        // hook's block without giving it a way to override CallPolicy.
+        // hook's block without giving it a way to override tool call policy.
         let plugin_event = |event: &str, mut payload: Value, control: bool| {
             let store = options.plugins?;
             payload["project_id"] = serde_json::json!(ctx.services.project);
             let payload = crate::plugin_api::envelope(event, payload);
-            let http = !plan_read_only
-                && egress.policy == crate::tools::NetworkPolicy::Online
-                && crate::tool_permissions::plugin_http_allowed(ctx);
+            let http = tool_call_policy::plugin_http_allowed(context, ctx, &egress);
             if control && crate::plugin_api::OBSERVER_EVENTS.contains(&event) {
                 store.emit_in_context(event, &payload, false, http, cancellation.as_ref());
             }
@@ -907,14 +906,6 @@ impl AgentLoop {
                 str::to_owned,
             );
         let session_id = options.session_id.map(str::to_string);
-        let call_policy = context.permissions().map(|store| CallPolicy {
-            store,
-            scope: context.approval_scope(),
-            agent: &agent_name,
-            ctx,
-            plan_read_only,
-            ceilings: context.ceilings(),
-        });
         let controller_session = options.interactions.and_then(|scope| {
             options
                 .session_id
@@ -938,12 +929,6 @@ impl AgentLoop {
             #[cfg(target_os = "linux")]
             workstation: work,
         });
-        let ancestors = context.ancestors();
-        let allows = |name: &String| {
-            (!crate::editor_chat::TOOLS.contains(&name.as_str())
-                || options.editor.is_some_and(|editor| editor.supports(name)))
-                && context.allows(name)
-        };
         let cancelled = || {
             cancellation.as_ref().is_some_and(|token| token.stopped())
                 || options.interactions.is_some_and(|scope| {
@@ -1114,14 +1099,22 @@ impl AgentLoop {
                 }
                 let mut repo_map = None;
                 if let Some(focus) = options.repo_map.as_ref() {
-                    let permitted = allows(&"repo_map".into())
-                        && call_policy.as_ref().is_some_and(|policy| {
-                            ["repo_map", "read"].into_iter().all(|tool| {
-                                policy
-                                    .check_inherited(tool, &serde_json::json!({}), ancestors)
-                                    .is_ok_and(|check| !check.denied && check.ask.is_empty())
-                            })
-                        });
+                    let permitted = ["repo_map", "read"].into_iter().all(|tool| {
+                        matches!(
+                            tool_call_policy::decide(
+                                context,
+                                ctx,
+                                Call {
+                                    id: "",
+                                    tool,
+                                    args: &serde_json::json!({})
+                                },
+                                &Dispatch::Prefill,
+                                None,
+                            ),
+                            Decision::Allow(_)
+                        )
+                    });
                     if permitted {
                         let settings = ctx
                             .board
@@ -1683,19 +1676,18 @@ impl AgentLoop {
                                     {
                                         return false;
                                     }
-                                    let allowed = allows(&call.name);
-                                    allowed
-                                        && call_policy.as_ref().is_none_or(|policy| {
-                                            policy
-                                                .check_inherited(
-                                                    &call.name,
-                                                    &call.arguments,
-                                                    ancestors,
-                                                )
-                                                .is_ok_and(|check| {
-                                                    !check.denied && check.ask.is_empty()
-                                                })
-                                        })
+                                    matches!(
+                                        tool_call_policy::decide(
+                                            context,
+                                            ctx,
+                                            call.into(),
+                                            &Dispatch::Parallel {
+                                                editor: options.editor
+                                            },
+                                            None,
+                                        ),
+                                        Decision::Allow(_)
+                                    )
                                 });
                             if parallel {
                                 if options.editor.is_some() {
@@ -1716,6 +1708,7 @@ impl AgentLoop {
                                 let track_paths = instructions.is_some();
                                 let task = &task;
                                 let cancelled = &cancelled;
+                                let cancellation = cancellation.as_ref();
                                 let child_tool_run = tool_run.as_ref();
                                 let outcomes: Vec<_> = std::thread::scope(|scope| {
                                     let registry = &self.tools;
@@ -1726,27 +1719,44 @@ impl AgentLoop {
                                             scope.spawn(move || {
                                                 let mut paths = Default::default();
                                                 let result = if let Some(reason) = interrupt() {
-                                                    Err(crate::tools::ToolError::Interrupted(reason))
-                                                } else if call.name == "task" || child_tool_run.is_some() {
-                                                    if let Some(reason) = plugin_event(
-                                                        "tool_call",
-                                                        serde_json::json!({"tool":call.name,"arguments":call.arguments,
-                                                            "agent":ctx.owner,"card_id":ctx.card_id}),
-                                                        true,
-                                                    ) {
-                                                        Err(crate::tools::ToolError::Workspace(format!("{} blocked by plugin: {reason}", call.name)))
+                                                    Err(crate::tools::ToolError::Interrupted(
+                                                        reason,
+                                                    ))
+                                                } else if call.name == "task"
+                                                    || child_tool_run.is_some()
+                                                {
+                                                    if let Decision::Deny(denial) =
+                                                        tool_call_policy::decide(
+                                                            context,
+                                                            ctx,
+                                                            call.into(),
+                                                            &Dispatch::ParallelHook {
+                                                                plugins: options.plugins,
+                                                                egress,
+                                                                cancellation,
+                                                            },
+                                                            None,
+                                                        )
+                                                    {
+                                                        Err(crate::tools::ToolError::Workspace(
+                                                            denial.reason(),
+                                                        ))
                                                     } else if call.name == "task" {
                                                         task(call)
                                                     } else {
                                                         registry.call_in_run(
-                                                            &call.name, &call.arguments, ctx, egress, child_tool_run,
+                                                            &call.name,
+                                                            &call.arguments,
+                                                            ctx,
+                                                            egress,
+                                                            child_tool_run,
                                                             track_paths.then_some(&mut paths),
                                                             None,
                                                             &call.id,
                                                         )
                                                     }
-                                                } else { registry
-                                                    .call_in_run(
+                                                } else {
+                                                    registry.call_in_run(
                                                         &call.name,
                                                         &call.arguments,
                                                         ctx,
@@ -1755,7 +1765,8 @@ impl AgentLoop {
                                                         track_paths.then_some(&mut paths),
                                                         None,
                                                         &call.id,
-                                                    ) };
+                                                    )
+                                                };
                                                 (result, paths)
                                             })
                                         })
@@ -1911,129 +1922,31 @@ impl AgentLoop {
                                     continue;
                                 }
                                 let count = usage_tools.entry(call.name.clone()).or_default();
-                                // Before plugin hooks, forge argument binding, or
-                                // approvals. Return the refusal to the planner.
-                                if let Err(error) =
-                                    context.platform().check_tool(&call.name).and_then(|_| {
-                                        CallPolicy::check_plan(
-                                            plan_read_only,
-                                            &call.name,
-                                            &call.arguments,
-                                        )
-                                    })
-                                {
-                                    count.errors += 1;
-                                    let output = format!("error: {error}");
-                                    notify(
-                                        options.observer,
-                                        crate::chat_model::ChatEvent::ToolResult {
-                                            id: call.id.clone(),
-                                            name: call.name.clone(),
-                                            output: output.clone(),
-                                        },
-                                    );
-                                    record_tool(
-                                        options.sessions,
-                                        session_id.as_deref(),
-                                        &call.name,
-                                        &call.arguments,
-                                        &output,
-                                    );
-                                    messages.push(ModelMessage::ToolResult {
-                                        id: call.id,
-                                        output: output.clone(),
-                                    });
-                                    steps.push(Step {
-                                        tool: Some(call.name),
-                                        result: ToolResult {
-                                            output,
-                                            log_handle: None,
-                                            revision: None,
-                                        },
-                                    });
-                                    continue;
-                                }
-                                if !allows(&call.name) {
-                                    count.errors += 1;
-                                    return Err(AgentError::Tool(format!(
-                                        "tool {} is not allowed for agent {}",
-                                        call.name, agent_name
-                                    )));
-                                }
-                                if let Some(reason) = plugin_event(
-                                    "tool_call",
-                                    serde_json::json!({
-                                        "tool": call.name, "arguments": call.arguments,
-                                        "agent": agent_name, "card_id": ctx.card_id
-                                    }),
-                                    true,
-                                ) {
-                                    count.errors += 1;
-                                    let result = ToolResult {
-                                        output: format!(
-                                            "tool {} blocked by plugin: {reason}",
-                                            call.name
-                                        ),
-                                        log_handle: None,
-                                        revision: None,
-                                    };
-                                    notify(
-                                        options.observer,
-                                        crate::chat_model::ChatEvent::ToolResult {
-                                            id: call.id.clone(),
-                                            name: call.name.clone(),
-                                            output: result.output.clone(),
-                                        },
-                                    );
-                                    record_tool(
-                                        options.sessions,
-                                        session_id.as_deref(),
-                                        &call.name,
-                                        &call.arguments,
-                                        &result.output,
-                                    );
-                                    messages.push(ModelMessage::ToolResult {
-                                        id: call.id,
-                                        output: result.output.clone(),
-                                    });
-                                    steps.push(Step {
-                                        tool: Some(call.name),
-                                        result,
-                                    });
-                                    continue;
-                                }
-                                let is_forge =
-                                    matches!(call.name.as_str(), "forge_status" | "forge_wait");
-                                let bound_args = is_forge
-                                    .then(|| {
-                                        crate::forge_wait::bind_arguments(ctx, &call.arguments)
-                                    })
-                                    .transpose()
-                                    .map_err(AgentError::Tool)?;
-                                let authorized_args =
-                                    bound_args.as_ref().unwrap_or(&call.arguments);
-                                if let Some(policy) = &call_policy {
-                                    let wait = options
+                                let authorization = authorize(
+                                    context,
+                                    ctx,
+                                    (&call).into(),
+                                    Dispatch::Agent {
+                                        editor: options.editor,
+                                        plugins: options.plugins,
+                                        egress: &egress,
+                                        cancellation: cancellation.as_ref(),
+                                    },
+                                    options
                                         .approval_wait
-                                        .unwrap_or(std::time::Duration::from_secs(45));
-                                    let authorization =
-                                        policy.authorize_inherited(
+                                        .unwrap_or(std::time::Duration::from_secs(45)),
+                                    || interrupt().is_some() || cancelled(),
+                                    |request| {
+                                        emit_trace(
+                                            options.traces,
+                                            &trace_id,
+                                            &attempt_id,
+                                            &agent_name,
+                                            "tool.awaiting_approval",
                                             &call.name,
-                                            authorized_args,
-                                            wait,
-                                            ancestors,
-                                            || interrupt().is_some() || cancelled(),
-                                            |request| {
-                                                emit_trace(
-                                                    options.traces,
-                                                    &trace_id,
-                                                    &attempt_id,
-                                                    &agent_name,
-                                                    "tool.awaiting_approval",
-                                                    &call.name,
-                                                    None,
-                                                );
-                                                notify(
+                                            None,
+                                        );
+                                        notify(
                                             options.observer,
                                             crate::chat_model::ChatEvent::AwaitingApproval {
                                                 id: call.id.clone(),
@@ -2044,11 +1957,11 @@ impl AgentLoop {
                                                 remember_options: request.remember_options.clone(),
                                             },
                                         );
-                                            },
-                                        );
-                                    match authorization {
-                                        Ok(CallAuthorization::Allowed) => {}
-                                        Ok(CallAuthorization::Approved) => {
+                                    },
+                                );
+                                let bound_args = match authorization {
+                                    Authorization::Allow(allow) => {
+                                        if allow.approved {
                                             emit_trace(
                                                 options.traces,
                                                 &trace_id,
@@ -2059,47 +1972,69 @@ impl AgentLoop {
                                                 None,
                                             );
                                         }
-                                        Err(_) if interrupt().is_some() => {}
-                                        Err(err) => {
-                                            count.errors += 1;
-                                            return Err(AgentError::Tool(err));
-                                        }
-                                        Ok(CallAuthorization::Pending(_)) => {
-                                            let result = ToolResult {
-                                                output: format!(
-                                                    "tool {} awaits operator approval",
-                                                    call.name
-                                                ),
-                                                log_handle: None,
-                                                revision: None,
-                                            };
-                                            notify(
-                                                options.observer,
-                                                crate::chat_model::ChatEvent::ToolResult {
-                                                    id: call.id.clone(),
-                                                    name: call.name.clone(),
-                                                    output: result.output.clone(),
-                                                },
-                                            );
-                                            record_tool(
-                                                options.sessions,
-                                                session_id.as_deref(),
-                                                &call.name,
-                                                &call.arguments,
-                                                &result.output,
-                                            );
-                                            messages.push(ModelMessage::ToolResult {
-                                                id: call.id,
-                                                output: result.output.clone(),
-                                            });
-                                            steps.push(Step {
-                                                tool: Some(call.name),
-                                                result,
-                                            });
-                                            continue;
-                                        }
+                                        allow.bound
                                     }
-                                }
+                                    Authorization::Deny(Denial::Rule(_))
+                                        if interrupt().is_some() =>
+                                    {
+                                        None
+                                    }
+                                    outcome => {
+                                        let output = match outcome {
+                                            Authorization::Deny(Denial::Early(error)) => {
+                                                count.errors += 1;
+                                                format!("error: {error}")
+                                            }
+                                            Authorization::Deny(Denial::Hook(error)) => {
+                                                count.errors += 1;
+                                                error
+                                            }
+                                            Authorization::Deny(Denial::Binding(error)) => {
+                                                return Err(AgentError::Tool(error))
+                                            }
+                                            Authorization::Deny(error) => {
+                                                count.errors += 1;
+                                                return Err(AgentError::Tool(error.reason()));
+                                            }
+                                            Authorization::Pending(_) => format!(
+                                                "tool {} awaits operator approval",
+                                                call.name
+                                            ),
+                                            Authorization::Allow(_) => unreachable!(),
+                                        };
+                                        let result = ToolResult {
+                                            output,
+                                            log_handle: None,
+                                            revision: None,
+                                        };
+                                        notify(
+                                            options.observer,
+                                            crate::chat_model::ChatEvent::ToolResult {
+                                                id: call.id.clone(),
+                                                name: call.name.clone(),
+                                                output: result.output.clone(),
+                                            },
+                                        );
+                                        record_tool(
+                                            options.sessions,
+                                            session_id.as_deref(),
+                                            &call.name,
+                                            &call.arguments,
+                                            &result.output,
+                                        );
+                                        messages.push(ModelMessage::ToolResult {
+                                            id: call.id,
+                                            output: result.output.clone(),
+                                        });
+                                        steps.push(Step {
+                                            tool: Some(call.name),
+                                            result,
+                                        });
+                                        continue;
+                                    }
+                                };
+                                let authorized_args =
+                                    bound_args.as_ref().unwrap_or(&call.arguments);
                                 if cancelled() {
                                     return Ok(steps);
                                 }
@@ -2190,20 +2125,13 @@ impl AgentLoop {
                                         if call.name == "task" {
                                             return task(&call);
                                         }
-                                        if is_forge && call_policy.is_none() {
-                                            return Err(crate::tools::ToolError::EgressDenied(
-                                                format!(
-                                                    "{} requires resource permissions",
-                                                    call.name
-                                                ),
-                                            ));
-                                        }
+                                        tool_call_policy::check_forge_dispatch(
+                                            context, &call.name,
+                                        )?;
                                         let redirect_policy = |initial: &str, target: &str| {
-                                            call_policy.as_ref().map_or(Ok(()), |policy| {
-                                                policy.check_fetch_redirect(
-                                                    initial, target, ancestors,
-                                                )
-                                            })
+                                            tool_call_policy::check_redirect(
+                                                context, ctx, initial, target,
+                                            )
                                         };
                                         self.tools.call_in_run(
                                             &call.name,

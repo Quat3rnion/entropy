@@ -106,6 +106,7 @@ mod store_facade;
 pub mod subagents;
 #[cfg(target_os = "linux")]
 mod terminal;
+mod tool_call_policy;
 pub mod tool_permissions;
 pub mod tools;
 pub mod traces;

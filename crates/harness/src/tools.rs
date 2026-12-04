@@ -57,6 +57,49 @@ pub struct ToolResult {
     pub revision: Option<Revision>,
 }
 
+pub(crate) enum Authorization {
+    Allow(crate::tool_call_policy::Allowance),
+    Pending(String),
+    Deny(crate::tool_call_policy::Denial),
+}
+
+impl Authorization {
+    pub(crate) fn result(self) -> Result<Option<String>, String> {
+        match self {
+            Self::Allow(_) => Ok(None),
+            Self::Pending(id) => Ok(Some(id)),
+            Self::Deny(denial) => Err(denial.reason()),
+        }
+    }
+}
+
+/// Dispatchers choose the wait and present the question. The policy decides
+/// again with the answer before the dispatcher starts the tool.
+pub(crate) fn authorize(
+    run: &crate::run_context::RunContext<'_>,
+    ctx: &ToolContext<'_>,
+    call: crate::tool_call_policy::Call<'_>,
+    dispatch: crate::tool_call_policy::Dispatch<'_>,
+    wait: std::time::Duration,
+    cancelled: impl Fn() -> bool,
+    on_pending: impl FnOnce(&crate::tool_permissions::ApprovalRequest),
+) -> Authorization {
+    use crate::tool_call_policy::{decide, Decision, Denial};
+    match decide(run, ctx, call, &dispatch, None) {
+        Decision::Allow(allow) => Authorization::Allow(allow),
+        Decision::Deny(denial) => Authorization::Deny(denial),
+        Decision::Ask(question) => match question.wait(wait, cancelled, on_pending) {
+            Ok(Ok(answer)) => match decide(run, ctx, call, &dispatch, Some(answer)) {
+                Decision::Allow(allow) => Authorization::Allow(allow),
+                Decision::Deny(denial) => Authorization::Deny(denial),
+                Decision::Ask(_) => unreachable!("an answered question cannot ask again"),
+            },
+            Ok(Err(id)) => Authorization::Pending(id),
+            Err(reason) => Authorization::Deny(Denial::Rule(reason)),
+        },
+    }
+}
+
 /// Optional controller services available to knowledge tools. The tools fail
 /// explicitly when a service is missing; they never fabricate a result.
 #[derive(Clone, Default)]
@@ -3219,37 +3262,16 @@ impl ToolRegistry {
         redirect_policy: Option<&crate::web_fetch::RedirectPolicy<'_>>,
         call_id: &str,
     ) -> Result<ToolResult, ToolError> {
-        ctx.services
-            .platform
-            .check_tool(name)
-            .map_err(ToolError::Workspace)?;
-        if ctx.services.platform == crate::platform::Platform::AndroidLocal {
-            crate::platform::assert_phone_workspace(ctx.services.state_dir.as_deref(), &ctx.root)
-                .map_err(ToolError::Workspace)?;
-        }
+        use crate::tool_call_policy as policy;
+        policy::registry_gate(name, args, ctx, run)?;
         if crate::editor_chat::TOOLS.contains(&name) {
-            let (run, editor) = run
-                .and_then(|run| run.editor.map(|editor| (run, editor)))
-                .ok_or_else(|| {
-                    ToolError::EgressDenied("editor tools require an active editor chat".into())
-                })?;
-            crate::tool_permissions::CallPolicy::check_plan(run.plan_read_only, name, args)
-                .map_err(ToolError::EgressDenied)?;
-            return editor.call(name, args, call_id, run);
-        }
-        if ctx
-            .services
-            .profile
-            .as_deref()
-            .is_some_and(|profile| !profile.tool_available(name))
-        {
-            return Err(ToolError::EgressDenied(format!(
-                "{name} is denied by the active profile"
-            )));
+            let run = run.expect("editor run checked by policy");
+            return run
+                .editor
+                .expect("editor checked by policy")
+                .call(name, args, call_id, run);
         }
         let plan_read_only = run.is_some_and(|run| run.plan_read_only);
-        crate::tool_permissions::CallPolicy::check_plan(plan_read_only, name, args)
-            .map_err(ToolError::EgressDenied)?;
         let (mut settings, fmt) = match (&ctx.board, &ctx.services.project) {
             (Some(board), Some(project)) => match board.project_configuration(project) {
                 Ok((_, settings, fmt)) => (settings, Some((fmt, &board.formatter_notices))),
@@ -3280,30 +3302,14 @@ impl ToolRegistry {
                     .into_iter()
                     .find(|reg| reg.dispatch_name() == name)
                 {
-                    if let Some((controller, id)) = run.and_then(|run| {
-                        run.interaction
-                            .card_id
-                            .map(|id| (run.interaction.controller, id))
-                    }) {
-                        if let Some(assignment) = controller
-                            .board
-                            .child_assignment(id)
-                            .map_err(|err| ToolError::Workspace(err.to_string()))?
-                        {
-                            if !assignment.tools.iter().any(|tool| tool == name) {
-                                return Err(ToolError::EgressDenied(
-                                    "tool is outside the child assignment".into(),
-                                ));
-                            }
-                        }
-                    }
+                    policy::check_assignment(run, name, args, false, true)?;
                     let result = store
                         .call_with_http(
                             &reg.plugin_id,
                             &reg.name,
                             args,
                             run.and_then(|r| r.cancellation),
-                            !settings.network_forbidden(),
+                            policy::plugin_execution_http(&settings),
                             Some(ctx.services.project.as_deref()),
                         )
                         .map_err(|err| ToolError::Workspace(err.to_string()))?;
@@ -3319,53 +3325,14 @@ impl ToolRegistry {
                 self.names().join(", ")
             )));
         };
-        if (builtin.needs_network() || (plan_read_only && builtin == Builtin::ProviderSearch))
-            && settings.network_forbidden()
-        {
-            return Err(ToolError::EgressDenied(name.to_string()));
-        }
+        policy::check_builtin_egress(name, builtin.needs_network(), plan_read_only, &settings)?;
         if builtin == Builtin::Delegate {
             let run = run.ok_or_else(|| {
                 ToolError::EgressDenied("delegate requires the permission-checked tool loop".into())
             })?;
             return crate::delegation::call(ctx, run, args);
         }
-        if let Some((controller, id)) = run.and_then(|run| {
-            run.interaction
-                .card_id
-                .map(|id| (run.interaction.controller, id))
-        }) {
-            if builtin.may_write_workspace(args)
-                && controller
-                    .board
-                    .has_assignments(id)
-                    .map_err(|err| ToolError::Workspace(err.to_string()))?
-            {
-                return Err(ToolError::EgressDenied(
-                    "The parent cannot edit the workspace after splitting its card.".into(),
-                ));
-            }
-            if let Some(assignment) = controller
-                .board
-                .child_assignment(id)
-                .map_err(|err| ToolError::Workspace(err.to_string()))?
-            {
-                if !assignment.tools.iter().any(|tool| tool == name) {
-                    return Err(ToolError::EgressDenied(format!(
-                        "{name} exceeds the child card's authority"
-                    )));
-                }
-                if builtin == Builtin::Edit
-                    && !args["path"]
-                        .as_str()
-                        .is_some_and(|path| assignment.spec.files.iter().any(|claim| claim == path))
-                {
-                    return Err(ToolError::EgressDenied(
-                        "Edit exceeds the child card's file claims".into(),
-                    ));
-                }
-            }
-        }
+        policy::check_assignment(run, name, args, builtin.may_write_workspace(args), false)?;
         if builtin == Builtin::Runbook {
             let run = run.ok_or_else(|| {
                 ToolError::EgressDenied("runbook requires the permission-checked tool loop".into())

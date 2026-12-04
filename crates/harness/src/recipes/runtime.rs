@@ -14,7 +14,7 @@ use crate::lifecycle::{TerminalKind, WorkerRun};
 use crate::run_context::{RunContext, RunIdentity};
 use crate::sandbox::Sandbox;
 use crate::subagents::Cancellation;
-use crate::tool_permissions::{ApprovalScope, CallAuthorization, CallPolicy};
+use crate::tool_call_policy::{Call, Dispatch};
 use crate::tools::{InteractionContext, ToolContext, ToolRegistry, ToolServices};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -561,14 +561,22 @@ impl Runtime<'_> {
             .providers
             .resolve_secret(&provider.id)
             .map_err(error)?;
-        let mut schemas = crate::subagents::schemas(self.c, project, &agent.name, &[], &[])?;
-        schemas.retain(|s| {
-            s["name"].as_str().is_some_and(|name| {
-                node.recipe.tools.iter().any(|tool| tool == name)
-                    && node.recipe.permissions.get(name) != Some(&ToolPermission::Deny)
-                    && (!planning || CallPolicy::planning_tool(name))
-            })
-        });
+        let advertised: Vec<_> = node
+            .recipe
+            .tools
+            .iter()
+            .filter(|name| node.recipe.permissions.get(*name) != Some(&ToolPermission::Deny))
+            .cloned()
+            .collect();
+        let catalogue_run = RunContext::recipe_step(
+            RunIdentity::of(&self.ctx, &agent.name, None),
+            &self.c.permissions,
+            planning,
+            scope.ceilings,
+            &agent.tool_allow,
+            &advertised,
+        );
+        let schemas = crate::subagents::schemas(self.c, &catalogue_run, None, false, false)?;
         let session = self
             .c
             .sessions
@@ -780,46 +788,41 @@ impl Runtime<'_> {
         let agent = authority(self.c, &self.card.project_id, &node.recipe)?;
         let args = json!({"command": command});
         let ctx = self.with_owner(&agent.name);
-        let policy = CallPolicy {
-            store: &self.c.permissions,
-            scope: ApprovalScope {
-                project: Some(&self.card.project_id),
-                session: None,
-                caller: &self.card.id,
-            },
-            agent: &agent.name,
-            ctx: &ctx,
-            plan_read_only: false,
-            ceilings: scope.ceilings,
-        };
-        let event = crate::plugin_api::envelope(
-            "tool_call",
-            json!({"tool":TOOL,"arguments":args,"agent":agent.name,"card_id":self.card.id}),
+        let context = RunContext::recipe_step(
+            RunIdentity::of(&ctx, &agent.name, None),
+            &self.c.permissions,
+            false,
+            scope.ceilings,
+            &agent.tool_allow,
+            &node.recipe.tools,
         );
-        let allowed = self
-            .c
-            .plugins
-            .emit("tool_call", &event, true)
-            .blocked
-            .map_or_else(
-                || {
-                    policy.authorize(TOOL, &args, WAIT, |request| {
-                        if let Some(stream) = self.stream {
-                            stream.event(ChatEvent::AwaitingApproval {
-                                id: id.into(),
-                                name: TOOL.into(),
-                                request_id: request.id.clone(),
-                                arguments: args.clone(),
-                                resources: request.resources.clone(),
-                                remember_options: request.remember_options.clone(),
-                            });
-                        }
-                    })
-                },
-                |reason| Err(format!("Check blocked by plugin: {reason}")),
-            );
+        let allowed = crate::tools::authorize(
+            &context,
+            &ctx,
+            Call {
+                id,
+                tool: TOOL,
+                args: &args,
+            },
+            Dispatch::RecipeCheck,
+            WAIT,
+            || false,
+            |request| {
+                if let Some(stream) = self.stream {
+                    stream.event(ChatEvent::AwaitingApproval {
+                        id: id.into(),
+                        name: TOOL.into(),
+                        request_id: request.id.clone(),
+                        arguments: args.clone(),
+                        resources: request.resources.clone(),
+                        remember_options: request.remember_options.clone(),
+                    });
+                }
+            },
+        )
+        .result();
         match allowed {
-            Ok(CallAuthorization::Pending(request)) => {
+            Ok(Some(request)) => {
                 let reason = format!("Check awaits tool approval ({request})");
                 // Do not automatically run a command after its worker exited.
                 let _ = self.c.permissions.deny(&request);

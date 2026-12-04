@@ -110,15 +110,13 @@ pub struct SubagentRun<'a> {
 
 pub(crate) fn schemas(
     controller: &Controller,
-    project: &str,
-    agent: &str,
-    allowlists: &[Vec<String>],
-    ancestors: &[String],
+    run: &RunContext<'_>,
+    editor: Option<&crate::editor_chat::Editor<'_>>,
+    advertise_ceilings: bool,
+    narrow_plan_schemas: bool,
 ) -> Result<Vec<Value>, String> {
-    let mut sets = vec![controller.permissions.get(agent)?];
-    for ancestor in ancestors {
-        sets.push(controller.permissions.get(ancestor)?);
-    }
+    let project = run.project().unwrap_or_default();
+    let ancestors = run.ancestors();
     let agents: Vec<_> = controller
         .agents
         .list_for_project(project)?
@@ -129,12 +127,6 @@ pub(crate) fn schemas(
     let mut schemas: Vec<_> = registry
         .names()
         .into_iter()
-        .filter(|name| {
-            allowlists
-                .iter()
-                .all(|allow| allow.is_empty() || allow.iter().any(|entry| entry == name))
-                && sets.iter().all(|set| set.advertises(project, name))
-        })
         .filter_map(|name| {
             let mut schema = crate::tools::schema(name)?;
             if name == "delegate" && !ancestors.is_empty() {
@@ -159,17 +151,22 @@ pub(crate) fn schemas(
         .tool_registrations(Some(project))
         .map_err(|err| err.to_string())?
     {
-        let name = reg.dispatch_name();
-        if controller.platform.allows_tool(&name)
-            && allowlists
-                .iter()
-                .all(|allow| allow.is_empty() || allow.contains(&name))
-            && sets.iter().all(|set| set.advertises(project, &name))
-        {
-            schemas.push(reg.tool_schema());
-        }
+        schemas.push(reg.tool_schema());
     }
-    Ok(schemas)
+    if editor.is_some() {
+        schemas.extend(
+            crate::editor_chat::TOOLS
+                .into_iter()
+                .filter_map(crate::tools::schema),
+        );
+    }
+    crate::tool_call_policy::visible_tools(
+        run,
+        schemas,
+        editor,
+        advertise_ceilings,
+        narrow_plan_schemas,
+    )
 }
 
 /// Leading mentions invoke `task` directly; a name in ordinary prose does not.
@@ -368,25 +365,7 @@ impl Tasks<'_> {
                 &agent.tool_allow,
                 &self.controller.permissions,
             );
-            let mut schemas = schemas(
-                self.controller,
-                &parent.project,
-                &agent.name,
-                &[],
-                run_context.ancestors(),
-            )?;
-            schemas.retain(|schema| {
-                schema["name"]
-                    .as_str()
-                    .is_some_and(|name| run_context.allows(name))
-            });
-            if let Some(profile) = &self.ctx.services.profile {
-                schemas.retain(|schema| {
-                    schema["name"]
-                        .as_str()
-                        .is_some_and(|name| profile.tool_available(name))
-                });
-            }
+            let schemas = schemas(self.controller, &run_context, None, false, false)?;
             let cancellation = Cancellation::new(&self.controller.sessions, &child.id);
             let (sender, receiver) = mpsc::channel();
             let policy = ProjectPolicy {

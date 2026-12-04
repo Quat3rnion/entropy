@@ -3,7 +3,8 @@
 use crate::agents::AgentDefinition;
 use crate::chat_model::ChatEvent;
 use crate::controller::Controller;
-use crate::tool_permissions::{ApprovalScope, CallAuthorization, CallPolicy};
+use crate::run_context::{RunContext, RunIdentity};
+use crate::tool_call_policy::{Call, Dispatch};
 use crate::tools::{NetworkPolicy, ToolContext, ToolEgress, ToolRegistry};
 use serde::Serialize;
 use serde_json::json;
@@ -372,45 +373,41 @@ pub(crate) fn run_shell(
     checkpoint: Option<crate::checkpoints::RunScope<'_>>,
 ) -> Result<String, String> {
     const TOOL: &str = "managed_shell";
-    controller.platform.check_tool(TOOL)?;
-    if !agent.tool_allow.is_empty() && !agent.tool_allow.iter().any(|name| name == TOOL) {
-        return Err(format!("{TOOL} is not allowed for agent {}", agent.name));
-    }
     let args = json!({ "command": shell });
-    let event = crate::plugin_api::envelope(
-        "tool_call",
-        json!({
-            "tool": TOOL, "arguments": args, "agent": agent.name, "card_id": ctx.card_id
-        }),
+    let context = RunContext::chat(
+        RunIdentity::of(ctx, &agent.name, session),
+        Some(&controller.permissions),
+        false,
+        &[],
+        &agent.tool_allow,
     );
-    if let Some(reason) = controller.plugins.emit("tool_call", &event, true).blocked {
-        return Err(format!("{TOOL} blocked by plugin: {reason}"));
-    }
-    let policy = CallPolicy {
-        store: &controller.permissions,
-        scope: ApprovalScope {
-            project: ctx.services.project.as_deref(),
-            session,
-            caller: &ctx.card_id,
-        },
-        agent: &agent.name,
+    let call_id = uuid::Uuid::new_v4().to_string();
+    let decision = crate::tools::authorize(
+        &context,
         ctx,
-        plan_read_only: false,
-        ceilings: &[],
-    };
-    let decision = policy.authorize(TOOL, &args, Duration::from_secs(45), |request| {
-        if let Some(sink) = sink {
-            sink(ChatEvent::AwaitingApproval {
-                id: uuid::Uuid::new_v4().to_string(),
-                name: TOOL.into(),
-                request_id: request.id.clone(),
-                arguments: args.clone(),
-                resources: request.resources.clone(),
-                remember_options: request.remember_options.clone(),
-            });
-        }
-    })?;
-    if let CallAuthorization::Pending(id) = decision {
+        Call {
+            id: &call_id,
+            tool: TOOL,
+            args: &args,
+        },
+        Dispatch::CustomCommand,
+        Duration::from_secs(45),
+        || false,
+        |request| {
+            if let Some(sink) = sink {
+                sink(ChatEvent::AwaitingApproval {
+                    id: call_id.clone(),
+                    name: TOOL.into(),
+                    request_id: request.id.clone(),
+                    arguments: args.clone(),
+                    resources: request.resources.clone(),
+                    remember_options: request.remember_options.clone(),
+                });
+            }
+        },
+    )
+    .result()?;
+    if let Some(id) = decision {
         return Err(format!("{TOOL} awaits operator approval ({id})"));
     }
     let execute = || {
