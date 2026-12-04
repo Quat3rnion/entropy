@@ -11,6 +11,7 @@
   import MemoryEntryForm from './MemoryEntryForm.svelte';
   import DreamHistory from './DreamHistory.svelte';
   import UserModel from './UserModel.svelte';
+  import EventMemoryView from './EventMemoryView.svelte';
   import {ui, cardChoices, projectRows, refreshAgents} from '../lib/store.svelte.js';
   import {api, enc} from '../lib/api.js';
   import {shortId} from '../lib/format.js';
@@ -84,6 +85,7 @@
 
 <div class="stack" data-memory>
   <UserModel />
+  <EventMemoryView project={ui.project} />
   <section class="panel" aria-labelledby="mem-h">
     <header><h2 id="mem-h">Agent memory</h2>
       <div class="cluster"><button class="btn small" onclick={reload} disabled={loading}>{loading ? 'Loading...' : 'Refresh'}</button>

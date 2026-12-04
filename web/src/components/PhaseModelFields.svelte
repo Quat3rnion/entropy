@@ -6,7 +6,7 @@
   import {goTo} from '../lib/store.svelte.js';
   import {phaseKey, phaseModelOptions, targetLabel} from '../lib/phaseModels.js';
 
-  let {model = $bindable(null), defaultField = false, planner = $bindable(null), editor = $bindable(null), project = null, disabled = false, inherit = false} = $props();
+  let {model = $bindable(null), defaultField = false, planner = $bindable(null), editor = $bindable(null), summary = $bindable(null), summaryField = false, project = null, disabled = false, inherit = false} = $props();
   let providers = $state([]), routes = $state([]), error = $state(''), loading = $state(true);
   const options = $derived(phaseModelOptions(routes, providers, project));
   const target = value => options.find(o => o.value === value)?.target ?? null;
@@ -30,6 +30,8 @@
       clearable={!disabled} fallback={targetLabel(planner)} placeholder={inherit ? 'Use profile setting' : 'No planner selected'} empty="No routes or models to choose." />
     <Combo label="Editor model" bind:value={() => phaseKey(editor), value => (editor = target(value))} {options} {loading} {disabled}
       clearable={!disabled} fallback={targetLabel(editor)} placeholder={inherit ? 'Use profile setting' : 'No editor selected'} empty="No routes or models to choose." />
+    {#if summaryField}<Combo label="Episode summary model" bind:value={() => phaseKey(summary), value => (summary = target(value))} {options} {loading} {disabled}
+      clearable={!disabled} fallback={targetLabel(summary)} placeholder="Use the profile model" empty="No routes or models to choose." />{/if}
   </div>
   {#if error}<p class="note bad slim" role="alert">{error} <button type="button" class="btn small" onclick={load}>Retry</button></p>{/if}
   {#if !loading && !options.length}

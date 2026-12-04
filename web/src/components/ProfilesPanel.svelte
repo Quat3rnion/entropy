@@ -10,6 +10,7 @@
   import {ui, need, submit} from '../lib/store.svelte.js';
   import {profileNameProblem, profilesPath} from '../lib/profiles.js';
   import {targetLabel} from '../lib/phaseModels.js';
+  import {eventPath} from '../lib/eventMemory.js';
   import {PERMISSIONS, PERMISSION_FIELDS, rulesProblem} from '../lib/orchestrator.js';
 
   let {project} = $props();
@@ -59,6 +60,7 @@
     draft = {
       name: clone ? '' : row?.name ?? '', description: row?.description ?? '', avatar: row?.avatar ?? '',
       agent: row?.agent ?? '', model: row?.model ?? null, planner_model: row?.planner_model ?? null, editor_model: row?.editor_model ?? null,
+      memory_mode: row?.memory_mode ?? 'classic', summary_model: row?.summary_model ?? null,
       skill_ids: [...(row?.skill_ids ?? [])], secret_refs: [...(row?.secret_refs ?? [])],
       permissions: {default: row?.permissions?.default ?? 'deny', order: row?.permissions?.order ?? 'last_match'}
     };
@@ -103,7 +105,7 @@
             <div class="between"><b class="wrap-any">{row.avatar ? `${row.avatar} ` : ''}{row.name}</b>{#if row.archived}<span class="badge plain">Archived</span>{/if}</div>
             {#if row.description}<p class="wrap-any">{row.description}</p>{/if}
             <dl class="kv small-kv">
-              <dt>Memory</dt><dd>{row.id === 'general' ? 'Existing controller memory' : 'Private to this profile'}</dd>
+              <dt>Memory</dt><dd>{row.memory_mode === 'event_log' ? 'Event log' : 'Classic'}</dd>
               <dt>Agent</dt><dd>{row.agent || choices?.orchestrator || 'Project default'}</dd>
               <dt>Models</dt><dd>{targetLabel(row.model) || 'Default'}{row.planner_model ? ` · Planner: ${targetLabel(row.planner_model)}` : ''}{row.editor_model ? ` · Editor: ${targetLabel(row.editor_model)}` : ''}</dd>
               <dt>Tools</dt><dd>{row.id === 'general' ? 'Existing tool policy' : `${row.permissions.default} by default · ${row.permissions.rules.length} rules`}</dd>
@@ -116,6 +118,18 @@
                 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                 <pre class="dbody" tabindex="0" aria-label="Profile tool rules">{JSON.stringify(row.permissions.rules, null, 2)}</pre>
               </details>
+            {/if}
+            {#if row.id === 'general' && row.memory_mode}
+              {@const modePath = `${eventPath(project, row.id)}/mode`}
+              {@const modeRole = need('PUT', modePath)}
+              <label class="field"><span>Memory mode</span>
+                <select value={row.memory_mode} disabled={ui.busy || !!modeRole} onchange={async event => {
+                  const control = event.currentTarget, value = control.value;
+                  if (!await write(() => put(modePath, {memory_mode: value}), 'Memory mode saved.', row.name)) control.value = row.memory_mode;
+                }}>
+                  <option value="classic">Classic</option><option value="event_log">Event log</option>
+                </select>
+              </label>
             {/if}
             {#if row.id !== 'general'}
               <div class="cluster row-acts">
@@ -143,7 +157,10 @@
         <label class="field"><span>Description</span><textarea bind:value={draft.description} rows="2" maxlength="2000"></textarea></label>
         <label class="field"><span>Avatar (short text or emoji)</span><input bind:value={draft.avatar} maxlength="16" /></label>
         <Combo label="Default agent" bind:value={draft.agent} options={agents} clearable placeholder="Use the orchestrator" empty="No agents loaded." />
-        <PhaseModelFields {project} bind:model={draft.model} bind:planner={draft.planner_model} bind:editor={draft.editor_model} defaultField disabled={!!required} />
+        <label class="field"><span>Memory mode</span>
+          <select bind:value={draft.memory_mode}><option value="classic">Classic</option><option value="event_log">Event log</option></select>
+        </label>
+        <PhaseModelFields {project} bind:model={draft.model} bind:planner={draft.planner_model} bind:editor={draft.editor_model} bind:summary={draft.summary_model} summaryField={draft.memory_mode === 'event_log'} defaultField disabled={!!required} />
         <label class="field"><span>Default tool permission <InfoNote topic="profile tool permissions">These rules can only restrict the existing project and agent policy. Commands require isolation and cannot use host networking.</InfoNote></span>
           <select bind:value={draft.permissions.default}><option value="deny">Deny</option><option value="ask">Ask</option><option value="allow">Allow</option></select>
         </label>
