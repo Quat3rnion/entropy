@@ -153,6 +153,7 @@ impl PlatformCapabilities {
     pub(crate) fn allows_tool(self, name: &str) -> bool {
         self.shell_family() == ShellFamily::Managed
             || crate::board_tools::WriteTool::find(name).is_some()
+            || crate::working_context::is_tool(name)
             || matches!(
                 name,
                 "read"

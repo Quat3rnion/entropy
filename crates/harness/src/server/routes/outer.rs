@@ -124,6 +124,9 @@ group! {
     GetProjectsProjectProfilesChoices {
         ("GET", "/api/projects/{project}/profiles/choices", Viewer),
     }
+    PutProjectsProjectProfilesGeneralHarness {
+        ("PUT", "/api/projects/{project}/profiles/general/harness", Operator, Json("ProfileHarnessOptions"), "200", "ProfileHarnessOptions"),
+    }
     PostProjectsProjectProfiles {
         ("POST", "/api/projects/{project}/profiles", Operator),
         ("PUT", "/api/projects/{project}/profiles/{id}", Operator),

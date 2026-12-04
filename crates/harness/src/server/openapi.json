@@ -1669,6 +1669,28 @@
         ],
         "type": "object"
       },
+      "ProfileHarnessOptions": {
+        "additionalProperties": false,
+        "properties": {
+          "context_mode": {
+            "default": "compaction",
+            "enum": [
+              "compaction",
+              "self_managed"
+            ],
+            "type": "string"
+          },
+          "turn_meter": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "context_mode",
+          "turn_meter"
+        ],
+        "type": "object"
+      },
       "Project": {
         "properties": {
           "created_at": {
@@ -13267,6 +13289,56 @@
           }
         },
         "summary": "GET projects/{project}/profiles/choices",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/api/projects/{project}/profiles/general/harness": {
+      "put": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProfileHarnessOptions"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileHarnessOptions"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "PUT projects/{project}/profiles/general/harness",
         "tags": [
           "projects"
         ]

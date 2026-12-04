@@ -39,6 +39,22 @@ pub struct Turn {
     pub sample: UsageSample,
     pub reasoning_tokens: u64,
     pub ttft_ms: Option<u64>,
+    reported: ReportedUsage,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct ReportedUsage {
+    input: bool,
+    cached: bool,
+    output: bool,
+}
+
+impl ReportedUsage {
+    fn observe(&mut self, input: &Value, cached: &Value, output: &Value) {
+        self.input |= input.as_u64().is_some();
+        self.cached |= cached.as_u64().is_some();
+        self.output |= output.as_u64().is_some();
+    }
 }
 
 struct FirstToken {
@@ -470,10 +486,16 @@ fn openai(
     let mut acc = Accumulator::new(&mut observe);
     let mut sample = UsageSample::default();
     let mut reasoning_tokens = 0;
+    let mut reported = ReportedUsage::default();
     // index -> (id, name, arguments text)
     let mut calls: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
     let mut usage = |usage: &Value, sample: &mut UsageSample| {
         if usage.is_object() {
+            reported.observe(
+                &usage["prompt_tokens"],
+                &usage["prompt_tokens_details"]["cached_tokens"],
+                &usage["completion_tokens"],
+            );
             sample.input_tokens = usage["prompt_tokens"].as_u64().unwrap_or(0);
             sample.output_tokens = usage["completion_tokens"].as_u64().unwrap_or(0);
             sample.cache_read_tokens = usage["prompt_tokens_details"]["cached_tokens"]
@@ -599,6 +621,7 @@ fn openai(
         sample: completion.sample,
         reasoning_tokens,
         ttft_ms: first.elapsed.get(),
+        reported,
     })
 }
 
@@ -664,6 +687,7 @@ fn codex(
     let mut acc = Accumulator::new(&mut observe);
     let mut calls = Vec::new();
     let mut sample = UsageSample::default();
+    let mut reported = ReportedUsage::default();
     let mut complete = false;
     let mut failed = false;
     let end = io.sse(response, |_, data| {
@@ -690,6 +714,11 @@ fn codex(
             }
             Some("response.completed") => {
                 let usage = &event["response"]["usage"];
+                reported.observe(
+                    &usage["input_tokens"],
+                    &usage["input_tokens_details"]["cached_tokens"],
+                    &usage["output_tokens"],
+                );
                 sample.input_tokens = usage["input_tokens"].as_u64().unwrap_or(0);
                 sample.output_tokens = usage["output_tokens"].as_u64().unwrap_or(0);
                 sample.cache_read_tokens = usage["input_tokens_details"]["cached_tokens"]
@@ -716,6 +745,7 @@ fn codex(
         tool_calls: calls,
         sample: completion.sample,
         ttft_ms: first.elapsed.get(),
+        reported,
         ..Default::default()
     })
 }
@@ -811,6 +841,7 @@ fn anthropic(
     let mut acc = Accumulator::new(&mut observe);
     let mut sample = UsageSample::default();
     // block index -> (id, name, partial json)
+    let mut reported = ReportedUsage::default();
     let mut calls: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
     if first.streaming {
         let mut stream_error = false;
@@ -828,6 +859,11 @@ fn anthropic(
                 Some("message_stop") => complete = true,
                 Some("message_start") => {
                     let usage = &event["message"]["usage"];
+                    reported.observe(
+                        &usage["input_tokens"],
+                        &usage["cache_read_input_tokens"],
+                        &usage["output_tokens"],
+                    );
                     sample.input_tokens = usage["input_tokens"].as_u64().unwrap_or(0);
                     sample.cache_read_tokens =
                         usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
@@ -883,6 +919,7 @@ fn anthropic(
                 Some("message_delta") => {
                     if let Some(output) = event["usage"]["output_tokens"].as_u64() {
                         sample.output_tokens = output;
+                        reported.output = true;
                     }
                     if let Some(cost) = event["usage"]["cost"].as_f64().filter(|v| *v >= 0.0) {
                         sample.cost = Some(cost);
@@ -924,7 +961,13 @@ fn anthropic(
                 _ => {}
             }
         }
-        sample.input_tokens = parsed["usage"]["input_tokens"].as_u64().unwrap_or(0);
+        let usage = &parsed["usage"];
+        reported.observe(
+            &usage["input_tokens"],
+            &usage["cache_read_input_tokens"],
+            &usage["output_tokens"],
+        );
+        sample.input_tokens = usage["input_tokens"].as_u64().unwrap_or(0);
         sample.output_tokens = parsed["usage"]["output_tokens"].as_u64().unwrap_or(0);
         sample.cache_read_tokens = parsed["usage"]["cache_read_input_tokens"]
             .as_u64()
@@ -951,6 +994,7 @@ fn anthropic(
         sample: completion.sample,
         reasoning_tokens: 0,
         ttft_ms: first.elapsed.get(),
+        reported,
     })
 }
 
@@ -1063,6 +1107,12 @@ fn gemini(
         }
     }
     let usage = &parsed["usageMetadata"];
+    let mut reported = ReportedUsage::default();
+    reported.observe(
+        &usage["promptTokenCount"],
+        &usage["cachedContentTokenCount"],
+        &usage["candidatesTokenCount"],
+    );
     let reasoning_tokens = usage["thoughtsTokenCount"].as_u64().unwrap_or(0);
     let sample = UsageSample {
         input_tokens: usage["promptTokenCount"].as_u64().unwrap_or(0),
@@ -1085,6 +1135,7 @@ fn gemini(
         sample: completion.sample,
         reasoning_tokens,
         ttft_ms: None,
+        reported,
     })
 }
 
@@ -1133,6 +1184,7 @@ pub struct AdapterRecord {
     /// Messages sent with the previous request; a shorter history means the
     /// loop compacted it.
     last_len: usize,
+    meter: crate::turn_meter::Reading,
 }
 
 /// Where the adapter stores each context measurement.
@@ -1716,6 +1768,42 @@ impl ModelAdapter for ProviderAdapter {
             record.requests += 1;
             record.reasoning_tokens += turn.reasoning_tokens;
             accumulate(&mut record.sample, &turn.sample, protocol, first_request);
+            let sum = |prior: Option<u64>, value: u64, reported: bool| {
+                if reported {
+                    if first_request {
+                        Some(value)
+                    } else {
+                        prior.map(|n| n.saturating_add(value))
+                    }
+                } else {
+                    None
+                }
+            };
+            let input = if protocol == ProviderProtocol::Anthropic {
+                turn.sample
+                    .input_tokens
+                    .saturating_add(turn.sample.cache_read_tokens)
+                    .saturating_add(turn.sample.cache_write_tokens)
+            } else {
+                turn.sample.input_tokens
+            };
+            record.meter = crate::turn_meter::Reading {
+                context: Some(context_tokens),
+                estimated,
+                window,
+                input: sum(record.meter.input, input, turn.reported.input),
+                cached: sum(
+                    record.meter.cached,
+                    turn.sample.cache_read_tokens,
+                    turn.reported.cached,
+                ),
+                output: sum(
+                    record.meter.output,
+                    turn.sample.output_tokens,
+                    turn.reported.output,
+                ),
+                cost: record.sample.cost,
+            };
             record.turns += 1;
         }
         Ok(if turn.tool_calls.is_empty() {
@@ -1729,6 +1817,13 @@ impl ModelAdapter for ProviderAdapter {
         self.record
             .lock()
             .map(|record| record.sample.clone())
+            .unwrap_or_default()
+    }
+
+    fn meter_reading(&self) -> crate::turn_meter::Reading {
+        self.record
+            .lock()
+            .map(|record| record.meter)
             .unwrap_or_default()
     }
 }

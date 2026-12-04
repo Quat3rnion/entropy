@@ -171,6 +171,7 @@ impl Question<'_> {
 
 fn planning_tool(name: &str) -> bool {
     crate::event_memory::is_tool(name)
+        || crate::working_context::is_tool(name)
         || crate::board_tools::WriteTool::find(name).is_some_and(|tool| tool.proposal())
         || matches!(
             name,
@@ -240,6 +241,7 @@ pub(crate) fn visible_tools(
             || (crate::board_tools::WriteTool::find(name).is_some()
                 && (run.permissions().is_none() || run.project().is_none()))
             || !crate::profiles::memory_tool_available(run.profile(), name)
+            || crate::working_context::is_tool(name) && !run.self_managed_context()
             || (run.workspace_read_only() && !planning_tool(name))
             || run
                 .profile()
@@ -301,6 +303,11 @@ pub(crate) fn plugin_http_allowed(
 }
 
 fn preflight(run: &RunContext<'_>, tool: &str, args: &Value) -> Result<(), Denial> {
+    if crate::working_context::is_tool(tool) && !run.self_managed_context() {
+        return Err(Denial::Early(format!(
+            "tool {tool} is unavailable in this context mode"
+        )));
+    }
     if !crate::profiles::memory_tool_available(run.profile(), tool) {
         return Err(Denial::Early(format!(
             "tool {tool} is unavailable in this memory mode"
@@ -410,6 +417,11 @@ fn decide_inner<'a>(
 ) -> Result<Decision<'a>, Denial> {
     let tool = call.tool;
     let args = call.args;
+    if crate::working_context::is_tool(tool) && !matches!(dispatch, Dispatch::Agent { .. }) {
+        return Err(Denial::Early(format!(
+            "tool {tool} needs an active model loop"
+        )));
+    }
     let denied = || Denial::Rule(format!("tool {tool} is denied for agent {}", run.agent()));
     let changed = || {
         Denial::Rule(format!(
@@ -509,7 +521,9 @@ fn decide_inner<'a>(
             } else {
                 run.agent()
             };
-            let mut payload = json!({"tool":tool,"arguments":args,
+            let display = crate::working_context::is_tool(tool)
+                .then(|| crate::agent::display_tool_arguments(tool, args));
+            let mut payload = json!({"tool":tool,"arguments":display.as_ref().unwrap_or(args),
                                       "agent":agent,"card_id":ctx.card_id});
             if matches!(
                 dispatch,
@@ -635,10 +649,12 @@ fn decide_inner<'a>(
     let scope = run.approval_scope();
     emit(Hook::PermissionEvaluate, &|| {
         if let Some(store) = &ctx.services.plugins {
+            let display = crate::working_context::is_tool(tool)
+                .then(|| crate::agent::display_tool_arguments(tool, args));
             let event = crate::plugin_api::envelope(
                 "permission_evaluate",
                 json!({"project_id":scope.project,"session_id":scope.session,
-                       "agent":run.agent(),"tool":tool,"arguments":args}),
+                       "agent":run.agent(),"tool":tool,"arguments":display.as_ref().unwrap_or(args)}),
             );
             if let Some(reason) = store
                 .emit_with_http("permission_evaluate", &event, true, false)
@@ -806,6 +822,11 @@ pub(crate) fn registry_gate(
     run: Option<&crate::tools::ToolRun<'_>>,
 ) -> Result<(), crate::tools::ToolError> {
     use crate::tools::ToolError;
+    if crate::working_context::is_tool(name) {
+        return Err(ToolError::EgressDenied(format!(
+            "{name} needs an active model loop"
+        )));
+    }
     if !crate::profiles::memory_tool_available(ctx.services.profile.as_deref(), name) {
         return Err(ToolError::EgressDenied(format!(
             "{name} is unavailable in this memory mode"

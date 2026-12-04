@@ -116,12 +116,15 @@ mod tool_call_policy;
 pub mod tool_permissions;
 pub mod tools;
 pub mod traces;
+#[doc(hidden)]
+pub mod turn_meter;
 pub mod types;
 pub mod usage;
 mod user_model;
 pub mod verifier;
 mod web_fetch;
 pub mod web_search;
+mod working_context;
 pub mod workspace;
 #[cfg(target_os = "linux")]
 mod workstation;

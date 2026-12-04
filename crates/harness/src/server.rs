@@ -1970,11 +1970,17 @@ impl Api {
                     )
                     .names()
                     .into_iter()
+                    .filter(|name| !crate::working_context::is_tool(name))
                     .filter_map(crate::tools::schema)
                     .collect::<Vec<_>>()));
                 }
                 let project = query_param(path, "project");
                 let mut tools = crate::tools::schemas();
+                tools.retain(|schema| {
+                    !schema["name"]
+                        .as_str()
+                        .is_some_and(crate::working_context::is_tool)
+                });
                 match self
                     .controller
                     .plugins
