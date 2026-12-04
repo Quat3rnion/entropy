@@ -182,7 +182,9 @@ jobs:
           # Ubuntu's flatpak-builder ships AppStream 1.0, whose compose step
           # rejects the metainfo. Flathub's builder has a current AppStream.
           ENTROPY_FLATPAK_BUILDER: flatpak run org.flatpak.Builder
-        run: bash scripts/release-flatpak.sh out
+        # The builder's sandbox has a private /tmp, so build under the
+        # workspace's temporary directory, which the sandbox can read.
+        run: ENTROPY_FLATPAK_BUILD_DIR="$RUNNER_TEMP/flatpak-build" bash scripts/release-flatpak.sh out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: packages-flatpak
