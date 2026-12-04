@@ -657,7 +657,7 @@ impl Api {
             PostCardsCardRelease => {
                 let card_id = &parts[2];
                 match self.controller.release_card(card_id) {
-                    Ok(card) => ok(json!(card)),
+                    Ok(card) => ok(self.card_payload(&card)),
                     Err(err) => bad(&err),
                 }
             }
@@ -2454,7 +2454,7 @@ impl Api {
                 };
                 let status = parse_card_status(payload["status"].as_str().unwrap_or("ready"));
                 match self.controller.board.move_card_status(card_id, status) {
-                    Ok(card) => ok(json!(card)),
+                    Ok(card) => ok(self.card_payload(&card)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
@@ -2585,7 +2585,7 @@ impl Api {
                     .board
                     .create_card(project_id, title, body_text, priority, &dep_refs)
                 {
-                    Ok(card) => (201, serde_json::to_string(&card).unwrap_or_default()),
+                    Ok(card) => (201, self.card_payload(&card).to_string()),
                     Err(err) => bad(&err.to_string()),
                 }
             }
@@ -2653,7 +2653,7 @@ impl Api {
             PostCardsCardInspect => {
                 let card_id = &parts[2];
                 match self.controller.board.inspect(card_id) {
-                    Ok(card) => ok(json!(card)),
+                    Ok(card) => ok(self.card_payload(&card)),
                     Err(err) => not_found(&err.to_string()),
                 }
             }
@@ -3338,7 +3338,7 @@ impl Api {
                     .board
                     .create_triage_card(project, title, body_text, priority)
                 {
-                    Ok(card) => (201, serde_json::to_string(&card).unwrap_or_default()),
+                    Ok(card) => (201, self.card_payload(&card).to_string()),
                     Err(err) => bad(&err.to_string()),
                 }
             }
@@ -3354,7 +3354,7 @@ impl Api {
                     payload["approach"].as_str().unwrap_or(""),
                     payload["acceptance"].as_str().unwrap_or(""),
                 ) {
-                    Ok(card) => ok(json!(card)),
+                    Ok(card) => ok(self.card_payload(&card)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
@@ -3375,14 +3375,14 @@ impl Api {
                     kind,
                     payload["reason"].as_str().unwrap_or(""),
                 ) {
-                    Ok(card) => ok(json!(card)),
+                    Ok(card) => ok(self.card_payload(&card)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
             PostCardsCardUnblock => {
                 let card_id = &parts[2];
                 match self.controller.board.unblock_card(card_id) {
-                    Ok(card) => ok(json!(card)),
+                    Ok(card) => ok(self.card_payload(&card)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
@@ -3397,21 +3397,21 @@ impl Api {
                     payload["reviewer"].as_str().unwrap_or(""),
                     payload["rationale"].as_str().unwrap_or(""),
                 ) {
-                    Ok(card) => ok(json!(card)),
+                    Ok(card) => ok(self.card_payload(&card)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
             PostCardsCardReopenReview => {
                 let card_id = &parts[2];
                 match self.controller.board.reopen_review(card_id) {
-                    Ok(card) => ok(json!(card)),
+                    Ok(card) => ok(self.card_payload(&card)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
             PostCardsCardArchive => {
                 let card_id = &parts[2];
                 match self.controller.board.archive(card_id) {
-                    Ok(card) => ok(json!(card)),
+                    Ok(card) => ok(self.card_payload(&card)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
@@ -3427,7 +3427,7 @@ impl Api {
                     payload["summary"].as_str().unwrap_or(""),
                     &metadata,
                 ) {
-                    Ok(card) => ok(json!(card)),
+                    Ok(card) => ok(self.card_payload(&card)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
@@ -4322,7 +4322,7 @@ impl Api {
                         actor,
                     )
                 }
-                .map(|card| ok(json!(card)))
+                .map(|card| ok(self.card_payload(&card)))
             }
         };
         result.unwrap_or_else(|err| match err {
@@ -4747,7 +4747,7 @@ impl Api {
             _ => return bad("unknown action"),
         };
         match result {
-            Ok(card) => ok(json!(card)),
+            Ok(card) => ok(self.card_payload(&card)),
             Err(err) => bad(&err.to_string()),
         }
     }
@@ -4762,7 +4762,7 @@ impl Api {
 
     fn card_with_forge_wait(&self, card: &crate::board::Card) -> Value {
         let forge_unread = self.controller.forge.feed_unread(&card.id).ok();
-        let mut view = json!(card);
+        let mut view = self.card_payload(card);
         if self.controller.on_phone() {
             view["phone_workspace_notice"] = json!(crate::platform::PHONE_WORKSPACE_NOTICE);
         }
@@ -4794,6 +4794,15 @@ impl Api {
         }
         if let Some(count) = forge_unread.filter(|count| *count > 0) {
             view["forge_unread"] = json!(count);
+        }
+        view
+    }
+
+    fn card_payload(&self, card: &crate::board::Card) -> Value {
+        let mut view = json!(card);
+        if let Ok(moves) = self.controller.board.card_moves(card) {
+            view["allowed_moves"] = json!(moves.allowed_moves);
+            view["allowed_actions"] = json!(moves.allowed_actions);
         }
         view
     }

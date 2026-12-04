@@ -440,26 +440,8 @@ export function recipientOptions({agents = [], global = null, runs = [], session
 // A parent satisfies a dependency only when it is done or archived. A missing parent is open, as in the controller.
 export const closesDependency = status => status === 'done' || status === 'archived';
 
-// Actions the controller accepts per status, mirroring board.rs `transition` and the typed operations.
-// The controller stays the authority: a refused action shows its error.
-export const STATUS_ACTIONS = {
-  triage: ['specify'],
-  todo: ['block', 'promote'],
-  draft: ['ready'],
-  ready: ['pause', 'block', 'cancel'],
-  running: ['review', 'complete', 'pause', 'block', 'cancel'],
-  paused: ['resume', 'block'],
-  blocked: ['unblock', 'archive'],
-  review: ['changes', 'reopen', 'complete', 'block'],
-  done: ['archive'],
-  canceled: ['archive'],
-  archived: []
-};
-export function statusActions(status, {blocked = false} = {}) {
-  const list = [...(STATUS_ACTIONS[status] ?? [])];
-  if (status === 'todo' && blocked) { list.splice(list.indexOf('block'), 1); list.unshift('unblock'); }
-  return list;
-}
+// The controller supplies the action hints for this card.
+export const statusActions = card => card?.allowed_actions ?? [];
 
 const parseJson = text => { try { const v = JSON.parse(text); return v && typeof v === 'object' ? v : null; } catch { return null; } };
 const BLOCK_EVENTS = new Set(['card.blocked', 'dependency_wait', 'block.recurrence_triage']);
@@ -591,10 +573,8 @@ export function buildColumns(sections, cards, {showArchived = false} = {}) {
   return {columns, unmapped, usingDefaults};
 }
 
-// Transitions the controller accepts through POST /api/cards/:id/move (mirrors board.rs `transition`).
-// Only a hint for drop targets: the controller decides and its error is shown on refusal.
-const MOVES = {draft: ['ready'], ready: ['running', 'paused', 'canceled'], plan_ready: ['canceled'], running: ['blocked', 'paused', 'canceled', 'review'], paused: ['ready'], blocked: ['ready', 'archived'], review: ['review'], done: ['archived'], canceled: ['archived']};
-export const likelyMove = (from, to) => from !== to && (MOVES[from] ?? []).includes(to);
+// An absent hint does not mean the controller accepts the move.
+export const likelyMove = (card, to) => card?.status !== to && (card?.allowed_moves ?? []).includes(to);
 
 export const nextSectionPosition = sections => (sections ?? []).reduce((m, s) => Math.max(m, s.position), -1) + 1;
 export const sectionOptions = columns => columns.map(c => ({value: c.section.id, label: c.section.name, sub: `status ${c.section.status}${c.shares ? ` (cards show in ${c.shares.name})` : ''}`}));

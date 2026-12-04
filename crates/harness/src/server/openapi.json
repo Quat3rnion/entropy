@@ -176,6 +176,32 @@
       },
       "Card": {
         "properties": {
+          "allowed_actions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "allowed_moves": {
+            "items": {
+              "enum": [
+                "draft",
+                "ready",
+                "running",
+                "plan_ready",
+                "paused",
+                "blocked",
+                "review",
+                "done",
+                "canceled",
+                "triage",
+                "todo",
+                "archived"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
           "body": {
             "type": "string"
           },

@@ -19006,6 +19006,8 @@ export interface components {
             route_hints: components["schemas"]["RouteHint"][] | null;
         };
         Card: {
+            allowed_actions?: string[];
+            allowed_moves?: ("draft" | "ready" | "running" | "plan_ready" | "paused" | "blocked" | "review" | "done" | "canceled" | "triage" | "todo" | "archived")[];
             body: string;
             /** Format: date-time */
             created_at: string;

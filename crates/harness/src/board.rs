@@ -57,6 +57,44 @@ impl CardStatus {
     fn satisfies_dependency(self) -> bool {
         matches!(self, Self::Done | Self::Archived)
     }
+
+    fn move_targets(self) -> &'static [Self] {
+        use CardStatus::*;
+        match self {
+            Draft | Paused => &[Ready],
+            Ready => &[Running, Paused, Canceled],
+            PlanReady => &[Canceled],
+            Running => &[Blocked, Paused, Canceled, Review],
+            Blocked => &[Ready, Archived],
+            Review => &[Review],
+            Done | Canceled => &[Archived],
+            Triage | Todo | Archived => &[],
+        }
+    }
+
+    fn can_block(self, active: bool) -> bool {
+        !active
+            && matches!(
+                self,
+                Self::Todo | Self::Ready | Self::Running | Self::Paused | Self::Review
+            )
+    }
+
+    fn can_unblock(self, active: bool) -> bool {
+        self == Self::Blocked || (self == Self::Todo && active)
+    }
+
+    fn can_complete(self, allow_running: bool) -> bool {
+        self == Self::Review || (allow_running && self == Self::Running)
+    }
+
+    fn can_specify(self) -> bool {
+        self == Self::Triage
+    }
+
+    fn can_request_changes(self) -> bool {
+        self == Self::Review
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +136,131 @@ pub struct Card {
     pub plan: Option<plan::CardPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipe: Option<crate::recipes::RecipePin>,
+}
+
+/// Phase-level hints for the panel. Request handlers still validate locks,
+/// dependencies, review and spending rules when they apply a move.
+#[derive(Serialize)]
+pub(crate) struct CardMoves {
+    pub allowed_moves: &'static [CardStatus],
+    pub allowed_actions: Vec<&'static str>,
+}
+
+impl CardMoves {
+    fn for_card(status: CardStatus, blocked_todo: bool) -> Self {
+        use CardStatus::*;
+        let targets = status.move_targets();
+        let mut actions = Vec::new();
+        // The display order is not the transition policy. Each action uses
+        // the same phase check as its board operation.
+        let has_move = |target| targets.contains(&target);
+        let mut offer = |when, action| {
+            if when {
+                actions.push(action);
+            }
+        };
+        offer(status.can_specify(), "specify");
+        offer(status.can_request_changes(), "changes");
+        offer(status == Review && has_move(Review), "reopen");
+        offer(status == Running && has_move(Review), "review");
+        offer(status.can_complete(true), "complete");
+        offer(has_move(Paused), "pause");
+        offer(status == Paused && has_move(Ready), "resume");
+        offer(status.can_block(blocked_todo), "block");
+        // Plan-ready cards already offer Cancel in the section picker and
+        // plan UI, not in the workflow tab's phase action list.
+        offer(status != PlanReady && has_move(Canceled), "cancel");
+        offer(status.can_unblock(blocked_todo), "unblock");
+        offer(status == Todo, "promote");
+        offer(status == Draft && has_move(Ready), "ready");
+        offer(has_move(Archived), "archive");
+        Self {
+            allowed_moves: targets,
+            allowed_actions: actions,
+        }
+    }
+}
+
+#[cfg(test)]
+mod move_hint_tests {
+    use super::*;
+    use crate::{controller::Controller, server::Api};
+    use serde_json::{json, Map, Value};
+    use std::sync::Arc;
+
+    #[test]
+    fn each_card_move_hint_matches_the_board_transition() {
+        use CardStatus::*;
+        let statuses = [
+            Draft, Ready, Running, PlanReady, Paused, Blocked, Review, Done, Canceled, Triage,
+            Todo, Archived,
+        ];
+        let controller =
+            Arc::new(Controller::open_fixture(&Controller::scratch("card-moves"), 1).unwrap());
+        let api = Api::new(controller.clone());
+        let board = &controller.board;
+        let project = board.create_project("move hint parity").unwrap();
+        let card = board.create_card(&project.id, "card", "", 0, &[]).unwrap();
+        let view = |id: &str| {
+            let (status, body) = api.handle("GET", &format!("/api/cards/{id}"), "");
+            assert_eq!(status, 200, "{body}");
+            serde_json::from_str::<Value>(&body).unwrap()
+        };
+        let mut fixture = Map::new();
+        for from in statuses {
+            for to in statuses {
+                let mut setup = card.clone();
+                setup.status = from;
+                Board::save(&*board.lock().unwrap(), &setup).unwrap();
+                let report = view(&card.id);
+                let accepted = report["allowed_moves"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(to));
+                assert_eq!(
+                    accepted,
+                    board.move_card_status(&card.id, to).is_ok(),
+                    "{from:?} -> {to:?}"
+                );
+                fixture.insert(from.as_str().into(), json!({
+                    "status": from, "allowed_moves": report["allowed_moves"], "allowed_actions": report["allowed_actions"],
+                }));
+            }
+        }
+
+        let parent = board
+            .create_card(&project.id, "open parent", "", 0, &[])
+            .unwrap();
+        let mut waiting = card;
+        waiting.status = Todo;
+        Board::save(&*board.lock().unwrap(), &waiting).unwrap();
+        board.add_dependency(&waiting.id, &parent.id).unwrap();
+        assert_eq!(
+            board
+                .block_card(&waiting.id, BlockKind::Dependency, "wait for parent")
+                .unwrap()
+                .status,
+            Todo
+        );
+        let report = view(&waiting.id);
+        assert_eq!(report["allowed_actions"], json!(["unblock", "promote"]));
+        assert!(board.unblock_card(&waiting.id).is_ok());
+        fixture.insert("blocked_todo".into(), json!({
+            "status": Todo, "allowed_moves": report["allowed_moves"], "allowed_actions": report["allowed_actions"],
+        }));
+
+        let expected = format!("{}\n", serde_json::to_string_pretty(&fixture).unwrap());
+        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../web/test/fixtures/controller-card-moves.json");
+        if std::env::var("ENTROPY_UPDATE_PANEL_FIXTURES").as_deref() == Ok("1") {
+            std::fs::write(&file, expected).unwrap();
+        } else {
+            assert!(
+                std::fs::read_to_string(&file).is_ok_and(|saved| saved == expected),
+                "panel move fixtures differ; set ENTROPY_UPDATE_PANEL_FIXTURES=1 to regenerate"
+            );
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -900,7 +1063,7 @@ impl Board {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
         let mut card = Self::card_in(&tx, id)?;
-        if card.status != CardStatus::Triage {
+        if !card.status.can_specify() {
             return Err(BoardError::InvalidTransition {
                 from: card.status,
                 to: CardStatus::Todo,
@@ -1001,6 +1164,12 @@ impl Board {
         Self::card_in(&conn, id)
     }
 
+    pub(crate) fn card_moves(&self, card: &Card) -> Result<CardMoves, BoardError> {
+        let blocked_todo = card.status == CardStatus::Todo
+            && Self::active_block_source(&*self.lock()?, &card.id)?.is_some();
+        Ok(CardMoves::for_card(card.status, blocked_todo))
+    }
+
     pub(crate) fn set_owner_profile(&self, id: &str, profile: &str) -> Result<Card, BoardError> {
         let mut conn = self.lock()?;
         let tx = conn
@@ -1073,26 +1242,7 @@ impl Board {
             && to == CardStatus::Ready
             && review::held_for_manual_rework(&tx, id)?
             && !Self::has_open_parent(&tx, id)?;
-        let allowed = manual_rework
-            || matches!(
-                (card.status, to),
-                (CardStatus::Draft, CardStatus::Ready)
-                    | (CardStatus::Ready, CardStatus::Running)
-                    | (CardStatus::Ready, CardStatus::Paused)
-                    | (CardStatus::Ready, CardStatus::Canceled)
-                    | (CardStatus::PlanReady, CardStatus::Canceled)
-                    | (CardStatus::Running, CardStatus::Blocked)
-                    | (CardStatus::Running, CardStatus::Paused)
-                    | (CardStatus::Running, CardStatus::Canceled)
-                    | (CardStatus::Running, CardStatus::Review)
-                    | (CardStatus::Paused, CardStatus::Ready)
-                    | (CardStatus::Blocked, CardStatus::Ready)
-                    | (CardStatus::Review, CardStatus::Review)
-                    | (
-                        CardStatus::Done | CardStatus::Blocked | CardStatus::Canceled,
-                        CardStatus::Archived
-                    )
-            );
+        let allowed = manual_rework || card.status.move_targets().contains(&to);
         if !allowed {
             return Err(BoardError::InvalidTransition {
                 from: card.status,
@@ -1164,15 +1314,7 @@ impl Board {
         reason: &str,
     ) -> Result<Card, BoardError> {
         let mut card = Self::card_in(conn, id)?;
-        if !matches!(
-            card.status,
-            CardStatus::Todo
-                | CardStatus::Ready
-                | CardStatus::Running
-                | CardStatus::Paused
-                | CardStatus::Review
-        ) || Self::active_block_source(conn, id)?.is_some()
-        {
+        if !card.status.can_block(false) || Self::active_block_source(conn, id)?.is_some() {
             return Err(BoardError::InvalidTransition {
                 from: card.status,
                 to: CardStatus::Blocked,
@@ -1290,9 +1432,7 @@ impl Board {
         Self::reject_spending_unblock(&tx, id)?;
         Self::reject_queued_model(&tx, id)?;
         let source = Self::active_block_source(&tx, id)?;
-        if !(card.status == CardStatus::Blocked
-            || (card.status == CardStatus::Todo && source.is_some()))
-        {
+        if !card.status.can_unblock(source.is_some()) {
             return Err(BoardError::InvalidTransition {
                 from: card.status,
                 to: CardStatus::Ready,
@@ -1403,7 +1543,7 @@ impl Board {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
         let mut card = Self::card_in(&tx, id)?;
-        if card.status != CardStatus::Review {
+        if !card.status.can_request_changes() {
             return Err(BoardError::InvalidTransition {
                 from: card.status,
                 to: CardStatus::Ready,
@@ -1479,9 +1619,7 @@ impl Board {
             .map_err(board_io)?;
         let mut card = Self::card_in(&tx, id)?;
         best_of::require_idle(&tx, id)?;
-        if !(card.status == CardStatus::Review
-            || (allow_running && card.status == CardStatus::Running))
-        {
+        if !card.status.can_complete(allow_running) {
             return Err(BoardError::InvalidTransition {
                 from: card.status,
                 to: CardStatus::Done,

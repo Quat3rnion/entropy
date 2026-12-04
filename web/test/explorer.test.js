@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {readFileSync} from 'node:fs';
+const moveCards = JSON.parse(readFileSync(new URL('./fixtures/controller-card-moves.json', import.meta.url)));
 import {DEFAULT_SECTIONS, buildColumns, likelyMove, nextSectionPosition, sectionOptions, graphLayout, fitScale, encPath, unsafePath, joinPath, parentPath,
   humanSize, treeRows, crumbsOf, pickerCrumbs, looksBinary, maskedCount, STATUSES} from '../src/lib/format.js';
 import {sanitize, DEFAULTS} from '../src/lib/prefs.js';
@@ -24,10 +26,14 @@ test('custom sections become columns in position order and every card lands some
 });
 
 test('move hints mirror the controller and options describe the status', () => {
-  assert.ok(likelyMove('ready', 'paused') && likelyMove('blocked', 'ready') && likelyMove('done', 'archived'));
+  for (const card of Object.values(moveCards)) for (const to of STATUSES) {
+    assert.equal(likelyMove(card, to), card.status !== to && card.allowed_moves.includes(to), `${card.status} -> ${to}`);
+  }
+  assert.equal(likelyMove({status: 'draft'}, 'ready'), false);
+  assert.ok(likelyMove(moveCards.ready, 'paused') && likelyMove(moveCards.blocked, 'ready') && likelyMove(moveCards.done, 'archived'));
   // board.rs `transition` lets a plan_ready card be canceled and nothing else; the kanban hint must agree.
-  assert.ok(likelyMove('plan_ready', 'canceled')); assert.ok(!likelyMove('plan_ready', 'ready') && !likelyMove('plan_ready', 'running'));
-  assert.ok(!likelyMove('triage', 'todo') && !likelyMove('ready', 'ready') && !likelyMove('ready', 'done') && !likelyMove('archived', 'ready'));
+  assert.ok(likelyMove(moveCards.plan_ready, 'canceled')); assert.ok(!likelyMove(moveCards.plan_ready, 'ready') && !likelyMove(moveCards.plan_ready, 'running'));
+  assert.ok(!likelyMove(moveCards.triage, 'todo') && !likelyMove(moveCards.ready, 'ready') && !likelyMove(moveCards.ready, 'done') && !likelyMove(moveCards.archived, 'ready'));
   assert.equal(nextSectionPosition([]), 0); assert.equal(nextSectionPosition([{position: 4}, {position: 1}]), 5);
   const cols = buildColumns([{id: 's', name: 'N', status: 'review', position: 0}], []).columns; assert.deepEqual(sectionOptions(cols), [{value: 's', label: 'N', sub: 'status review'}]);
 });
