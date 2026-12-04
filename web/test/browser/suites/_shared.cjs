@@ -48,6 +48,12 @@ const json = (route, body, status = 200) => {
   return route.fulfill({status, contentType: 'application/json', body: JSON.stringify(body)});
 };
 
+// What the controller answers for a card with no spend and no running attempt (read from a scratch controller, main a4a58af).
+// Catch-all card fixtures answer these two typed reads with the real shapes.
+const NO_SPEND = {spend: {known_usd: 0, priced_calls: 0, unpriced_calls: 0}, warning: false, paused: null, unsaved_child_edits: false, limits: {limit_usd: null}, paused_attempts_with_edits: 0, parent_remaining_usd: null, paused_children_with_edits: 0};
+const emptyCardRead = route => route.op?.key === 'GET /api/cards/{id}/spending' ? json(route, NO_SPEND)
+  : route.op?.key === 'GET /api/cards/{card}/run-stream' ? route.fulfill({status: 204, body: ''}) : null;
+
 async function explanation(scope, label, text) {
   const button = scope.getByRole('button', {name: label, exact: true});
   await button.click();
@@ -58,4 +64,4 @@ async function explanation(scope, label, text) {
   await note.waitFor({state: 'hidden'});
 }
 
-module.exports = {assertListPlaced, rects, assertDisjoint, fakeRun, json, explanation};
+module.exports = {assertListPlaced, rects, assertDisjoint, fakeRun, json, explanation, NO_SPEND, emptyCardRead};
