@@ -1,0 +1,61 @@
+Architecture C: controller route catalogue and card moves
+Branch: lane/arch-c
+
+Verification
+- Focused Rust: cargo test --locked -p harness --lib --test m19_api
+  --test m19_auth --test m27_settings_api --test m33_gitlab --test m45_card_run
+  --test m57_panel_auth --test m95_openapi.
+  Run under a regular systemd user service with LimitNOFILE=65536 and the
+  offline pricing tripwire. Steps 1, 2a and 2b: 36 tests each. Step 3:
+  37 tests. Step 4: 38 tests. Step 5: 39 tests. Zero unexpected pricing
+  requests.
+- Web: npm test. Steps 1 through 5 passed (512 tests at each checkpoint).
+- The branch was rebased onto 2756752. controller.rs, tools.rs and agent.rs
+  have no diff from main.
+- Initial cargo test --workspace --no-fail-fast --locked: 689 passed,
+  14 ignored, 3 failed. The failed tests compare generated JSON bytes.
+  Workspace feature unification enabled serde_json preserve_order.
+  Sort all JSON object keys before serialization, but keep the order of
+  route and action arrays. The targeted workspace-feature rerun
+  (cargo test --workspace --locked -p harness --lib --test m95_openapi)
+  passed all 21 tests, with zero unexpected pricing requests.
+  Full locked workspace rerun after the fix: 692 passed, 14 ignored,
+  0 failed, and zero unexpected pricing requests.
+- npm run build, cargo fmt --all -- --check, bun run generate --check,
+  and bun test (3 tests) passed.
+- Scratch Chromium: SUITES=<suite> WITH_WRITES=1 SKIP_BUILD=1
+  bash web/test/browser/scratch.sh, one suite at a time (read-only then
+  WRITE) against a fresh scratch controller and the built panel:
+  m730 9 + 1 passed; settings 30 + 1; workflow 22 + 6; m740 13 + 0;
+  explorer 42 + 1. Other read-only skips were WRITE cases.
+- Two explorer WRITE cases hit the same 30-second waits on both lane C
+  and the main 2756752 controller with the main panel: plain-folder
+  enrollment error and the keyboard move receipt. The lane C drag card
+  had already reached Paused; the keyboard card was still Ready. No
+  browser fix in this lane; see t_2b019b8e.
+
+Contract
+- An unknown API path still requires a session when sign-in is on. A valid
+  session now gets 404 rather than a role-based 403 for an unregistered
+  path. No web or browser test expects 403 for an unknown route.
+- Native Android status, pause and resume use the launch credential. They
+  do not appear in public OpenAPI or panel role hints.
+- Card hints report phase-level moves. A separate card (t_22674114) tracks
+  the existing conditional move from Todo to Ready for manual rework.
+
+Web test changes
+- auth.test.js: compares first-match lookups with authorization results
+  for every role and route, including concrete IDs and reserved names.
+- hosts.test.js, interactions.test.js, messaging.test.js, spending.test.js,
+  upkeep.test.js: keep the role cases and use the generated hints with
+  the panel lookup instead of importing the old role table.
+- workflow.test.js: reads action hints from controller-generated card
+  fixtures. Keeps the expected actions, including Todo with an active block.
+- explorer.test.js: compares every status pair with controller move hints.
+  Keeps the existing permitted, refused and same-status cases.
+- Browser _shared.cjs: gives auth-state mocks the controller role hints from
+  the shared fixture. Affects m730, settings, m740, m766, m770, m772, m779,
+  m780, m783, m784, m786, m787, m789, m790, m791, m792, m793, m794, m796,
+  m797 and m798. The existing principals and assertions do not change.
+- Browser explorer.cjs: mocked card replies get move hints for the returned
+  status instead of keeping the input card's hints. Workflow reads real hints.
