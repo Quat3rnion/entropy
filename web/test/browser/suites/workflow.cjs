@@ -2,6 +2,8 @@
 // and need ALLOW_WRITES=1. The others only read and render what the controller already holds
 // (the seed creates a card in every workflow state; see seed.cjs).
 const {suite, assert, Skip, BASE, getJson} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'workflow');
 const {coveredShare} = require('../lib.cjs');
 const {explanation} = require('./_shared.cjs');
 
@@ -143,7 +145,7 @@ module.exports = suite('workflow', [
   {name: 'job strip ignores open runs of cards that are done, archived or no longer running (mocked runs)', needs: ['cards'], allowResourceErrors: true, fn: async t => {
     const d = find(t, T.done), a = find(t, T.archived), now = new Date().toISOString();
     const run = (id, c) => ({id: 'run-stale-' + id, card_id: c.id, attempt_id: 'attempt-' + id, worker: 'worker-stale-' + id, state: 'active', terminal: null, last_heartbeat: now, failures: 0});
-    await t.page.route('**/api/runs', r => r.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify([run('d', d), run('a', a)])}));
+    await fake(t.page).route(['GET /api/runs'], r => r.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify([run('d', d), run('a', a)])}));
     await t.open(); await t.page.waitForTimeout(600); const now2 = await fresh(t), running = now2.filter(c => c.status === 'running').length;
     const chips = await t.page.locator('.jobs .chip').allInnerTexts(), live = t.data.sessions.filter(x => x.status === 'running' || x.status === 'waiting').length; assert.equal(chips.length, running + live, 'chips: ' + chips.join(' | '));
     assert.ok(!chips.some(x => x.includes(d.title.slice(0, 12)) || x.includes(a.title.slice(0, 12))), 'a stale run is shown as an active job: ' + chips.join(' | '));
@@ -175,7 +177,7 @@ module.exports = suite('workflow', [
     await t.shot(`wf-contract-${t.vpName}.png`);
   }},
   {name: 'a card without a contract says so, and a failed events read says unknown rather than none (mocked 500)', needs: ['cards'], allowResourceErrors: true, fn: async t => {
-    const c = find(t, T.triage); await t.page.route('**/api/cards/*/events', r => r.fulfill({status: 500, contentType: 'application/json', body: '{"error":"boom"}'}));
+    const c = find(t, T.triage); await fake(t.page).route(['GET /api/cards/{card}/events'], r => r.fulfill({status: 500, contentType: 'application/json', body: '{"error":"boom"}'}), {url: '**/api/cards/*/events'});
     await t.open(); await pick(t, c.title); await tab(t, /^Checks/).click(); const txt = await panel(t).locator('[aria-label="Completion contract"]').innerText();
     assert.match(txt, /could not be read, so the contract is unknown/); assert.doesNotMatch(txt, /No completion contract is recorded/);
   }},
@@ -251,7 +253,7 @@ module.exports = suite('workflow', [
   }},
   {name: 'WRITE cycle and running-child refusals show the controller error and change nothing', writes: true, needs: ['project'], fn: async t => {
     const a = uniq('UI cyc A'), b = uniq('UI cyc B'), ida = await make(t, a, 'draft'), idb = await make(t, b, 'draft'); await api('POST', `/cards/${ida}/link`, {child_id: idb});
-    await t.page.route('**/api/projects/*/cards', async r => { const resp = await r.fetch(); await r.fulfill({response: resp}); });
+    await fake(t.page).route(['GET /api/projects/{project}/cards'], async r => { const resp = await r.fetch(); await r.fulfill({response: resp}); }, {url: '**/api/projects/*/cards'});
     await t.open(); await t.page.waitForTimeout(5200); await t.open(); await pick(t, a); await tab(t, /^Links/).click();
     const cc = t.combo('Add a parent'); await cc.click(); const o = (await t.page.locator('ul[role=listbox] > li[role=option]').allInnerTexts()).map(x => x.split('\n')[0]); assert.ok(!o.includes(b), 'descendant offered as a parent (would close a cycle)'); await t.page.keyboard.press('Escape');
     // the UI filters cycles, so force the request to see the controller answer

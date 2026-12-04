@@ -1,4 +1,6 @@
 const {suite, assert, rectOf, overlapArea, coveredShare} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'stacking');
 const {assertListPlaced, rects, assertDisjoint, fakeRun, json} = require('./_shared.cjs');
 const ALL = ['desktop', 'laptop', 'tablet', 'portrait', 'mobile'];
 
@@ -41,7 +43,7 @@ module.exports = suite('stacking', [
   }},
   {name: '--chrome-h follows the job strip appearing (mocked live run)', needs: ['project'], fn: async t => {
     let live = false;
-    await t.page.route('**/api/runs', r => json(r, live ? [fakeRun(1)] : []));
+    await fake(t.page).route(['GET /api/runs'], r => json(r, live ? [fakeRun(1)] : []));
     await t.open(); const before = await t.page.evaluate(() => ({h: document.querySelector('.chrome').getBoundingClientRect().height, strip: !!document.querySelector('.jobs')}));
     if (before.strip) return; // real running cards already show the strip; nothing to toggle
     live = true; await t.page.waitForSelector('.jobs', {timeout: 12000});
@@ -114,8 +116,8 @@ module.exports = suite('stacking', [
   }},
   {name: 'many job chips and a 120 character project name do not break the header (mocked)', viewports: ['desktop', 'tablet', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
     const long = 'A very long project name that keeps going and going so that the picker and the header have to cope with it 1234567890';
-    await t.page.route('**/api/projects', r => json(r, t.data.projects.map((p, i) => i === 0 ? {...p, name: long} : p)));
-    await t.page.route('**/api/runs', r => json(r, Array.from({length: 14}, (_, i) => fakeRun(i))));
+    await fake(t.page).route(['GET /api/projects'], r => json(r, t.data.projects.map((p, i) => i === 0 ? {...p, name: long} : p)));
+    await fake(t.page).route(['GET /api/runs'], r => json(r, Array.from({length: 14}, (_, i) => fakeRun(i))));
     await t.open(); await t.page.waitForFunction(() => document.querySelectorAll('.jobs .chip').length >= 14, null, {timeout: 12000});
     const m = await t.page.evaluate(() => ({sw: document.documentElement.scrollWidth, chrome: document.querySelector('.chrome').getBoundingClientRect().height, jobs: document.querySelector('.jobs').getBoundingClientRect().height, strip: (() => { const c = document.querySelector('.jobs .chips'); return {sw: c.scrollWidth, cw: c.clientWidth}; })()}));
     assert.ok(m.sw <= t.vp.width, `page overflows: ${m.sw}`); assert.ok(m.chrome < 230, `header grew to ${m.chrome}px`); assert.ok(m.jobs < 60, `job strip wrapped to ${m.jobs}px`); assert.ok(m.strip.sw > m.strip.cw, 'chips should scroll inside the strip');
@@ -124,10 +126,10 @@ module.exports = suite('stacking', [
     const c = await t.page.evaluate(coveredShare, '.chrome'); assert.ok(c.ok >= c.total - 1, 'chrome is covered by ' + c.bad.join(', '));
   }},
   {name: 'usage ring stays hit-testable and inside its panel (mocked session and usage)', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
-    const s = {id: 'ses-mock-1', agent: 'worker', project: t.data.projectId, goal: 'Mocked session for the ring', status: 'running', created_at: new Date().toISOString(), updated_at: new Date().toISOString()};
-    await t.page.route(/\/api\/sessions(\?.*)?$/, r => json(r, [s]));
-    await t.page.route(/\/api\/usage(\?.*)?$/, r => json(r, {records: 3, input_tokens: 1000, output_tokens: 200, cache_read_tokens: 3000, cache_write_tokens: 0, cost: null, latency_ms: 10}));
-    for (const u of ['transcript', 'injections']) await t.page.route(`**/api/sessions/ses-mock-1/${u}`, r => json(r, []));
+    const s = {id: 'ses-mock-1', agent: 'worker', project: t.data.projectId, profile_id: 'general', goal: 'Mocked session for the ring', status: 'running', created_at: new Date().toISOString(), updated_at: new Date().toISOString()};
+    await fake(t.page).route(['GET /api/sessions'], r => json(r, [s]));
+    await fake(t.page).route(['GET /api/usage'], r => json(r, {records: 3, input_tokens: 1000, output_tokens: 200, cache_read_tokens: 3000, cache_write_tokens: 0, cost: null, latency_ms: 10}));
+    for (const u of ['transcript', 'injections']) await fake(t.page).route(['GET /api/sessions/{session}/injections', 'GET /api/sessions/{session}/transcript'], r => json(r, []), {url: `**/api/sessions/ses-mock-1/${u}`});
     await t.open({view: 'sessions'});
     await t.combo('Session').click(); await t.page.locator('ul[role=listbox] > li').first().click(); await t.page.locator('.ring').first().waitFor(); await t.page.waitForFunction(() => document.querySelector('.ring b')?.textContent !== 'n/a', null, {timeout: 8000});
     const r = await t.page.evaluate(() => { const ring = document.querySelector('.ring'), b = ring.querySelector('b'), rr = ring.getBoundingClientRect(), br = b.getBoundingClientRect();

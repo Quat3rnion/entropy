@@ -1,4 +1,6 @@
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm765');
 const {json} = require('./_shared.cjs');
 const {chatOpen, composer} = require('./orchestrator.cjs').helpers;
 
@@ -10,11 +12,11 @@ module.exports = suite('m765', [
       {name: '/review:summary', source: 'global', description: 'Summarize the findings'}
     ];
     const requests = [];
-    await t.page.route(/\/api\/commands(?:\/[^?]+)?\?/, r => {
+    await fake(t.page).route(['GET /api/commands', 'GET /api/commands/{id}'], r => {
       const url = new URL(r.request().url());
       requests.push({path: decodeURIComponent(url.pathname), project: url.searchParams.get('project')});
       return json(r, url.pathname === '/api/commands' ? catalog : {name: catalog[1].name, body: 'Review $ARGUMENTS using @notes.md.'});
-    });
+    }, {url: /\/api\/commands(?:\/[^?]+)?\?/});
     await chatOpen(t);
     assert.equal(requests.length, 0);
     const box = composer(t);

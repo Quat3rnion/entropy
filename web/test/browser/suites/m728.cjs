@@ -4,7 +4,9 @@
 // Writes stay blocked. The live test opens a recorded chat session when the project has one and compares a card's transcript state with
 // GET /api/cards/:id/transcript.
 const {suite, assert, Skip, BASE} = require('../lib.cjs');
-const {json} = require('./_shared.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm728');
+const {json, emptyCardRead} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 const {conv, composer, chatOpen, noOverflow} = H;
 
@@ -109,7 +111,7 @@ module.exports = suite('m728', [
     const p = t.data.projectId, at = '2026-12-01T10:00:00Z', at2 = '2026-12-01T11:30:00Z';
     const C = (id, title) => ({id, project_id: p, title, body: '', status: 'review', priority: 1, dependencies: [], created_at: at});
     const cards = [C('card-m728-ran', 'Card with runs'), C('card-m728-new', 'Card never ran'), C('card-m728-err', 'Card with a broken transcript')];
-    const S = (id, created, status) => ({id, agent: 'coder', project: p, goal: 'card run', status, created_at: created, updated_at: created});
+    const S = (id, created, status) => ({id, agent: 'coder', project: p, profile_id: 'general', goal: 'card run', status, created_at: created, updated_at: created});
     const latest = {session: S('ses-m728-new', at2, 'completed'), runs: ['ses-m728-new', 'ses-m728-old'], entries: [
       {at: at2, role: 'user', text: 'Fix the login form.'}, {at: at2, role: 'assistant', text: 'I will read the **form** first.'},
       {at: at2, role: 'tool', text: JSON.stringify({name: 'read', arguments: {path: 'web/login.svelte', limit: 2}, output: '     1\t<form>\n     2\t</form>\n'})},
@@ -117,21 +119,21 @@ module.exports = suite('m728', [
       {at: at2, role: 'tool', text: 'legacy plain output'}, {at: at2, role: 'assistant', text: 'Done.'}]};
     const older = {session: S('ses-m728-old', at, 'failed'), runs: latest.runs, entries: [{at, role: 'assistant', text: 'First try failed.'}, {at, role: 'tool', text: JSON.stringify({name: 'tests', arguments: {}, output: 'exit 101\nFAILED\n'})}]};
     const reads = [];
-    t.page.route(/\/api\/board\?/, r => json(r, {cards, decisions: []}));
-    t.page.route(new RegExp(`/api/projects/${p}/cards(\\?.*)?$`), r => json(r, cards));
-    t.page.route(/\/api\/sessions\?project=/, r => json(r, [latest.session, older.session]));
-    t.page.route(/\/api\/cards\/card-m728-[a-z]+(\/[a-z-]+)?$/, r => {
+    fake(t.page).route(['GET /api/board'], r => json(r, {cards, decisions: []}), {url: /\/api\/board\?/});
+    fake(t.page).route(['GET /api/projects/{project}/cards'], r => json(r, cards), {url: new RegExp(`/api/projects/${p}/cards(\\?.*)?$`)});
+    fake(t.page).route(['GET /api/sessions'], r => json(r, [latest.session, older.session]), {url: /\/api\/sessions\?project=/});
+    fake(t.page).route(['GET /api/cards/{card}', 'GET /api/cards/{card}/attempts', 'GET /api/cards/{card}/best-of', 'GET /api/cards/{card}/budget', 'GET /api/cards/{card}/children', 'GET /api/cards/{card}/events', 'GET /api/cards/{card}/patch', 'GET /api/cards/{card}/workspace', 'GET /api/cards/{id}/spending'], r => { const empty = emptyCardRead(r); if (empty) return empty;
       const u = r.request().url(), id = /card-m728-[a-z]+/.exec(u)[0];
       if (/\/(events|patch|attempts)$/.test(u)) return json(r, []);
       return json(r, u.endsWith(id) ? cards.find(c => c.id === id) : u.endsWith('/best-of') ? null : {}); // a card with no best-of batch reads null, as the controller answers
-    });
-    t.page.route(/\/api\/checks\/card-m728-[a-z]+$/, r => json(r, []));
-    t.page.route(/\/api\/cards\/card-m728-[a-z]+\/transcript(\?.*)?$/, r => {
+    }, {url: /\/api\/cards\/card-m728-[a-z]+(\/[a-z-]+)?$/});
+    fake(t.page).route(['GET /api/checks/{card}'], r => json(r, []), {url: /\/api\/checks\/card-m728-[a-z]+$/});
+    fake(t.page).route(['GET /api/cards/{card}/transcript'], r => {
       const u = new URL(r.request().url()); reads.push(u.pathname.split('/').slice(3).join('/') + u.search);
       if (u.pathname.includes('-new/')) return json(r, null);
       if (u.pathname.includes('-err/')) return json(r, {error: 'session store is locked'}, 500);
       return json(r, u.searchParams.get('session') === 'ses-m728-old' ? older : latest);
-    });
+    }, {url: /\/api\/cards\/card-m728-[a-z]+\/transcript(\?.*)?$/});
     await t.open({view: 'board'}); await t.openDrawer('Card with runs');
     const tr = t.page.locator('[data-card-transcript]'); await tr.locator('[data-transcript-count]').waitFor();
     assert.equal(await tr.locator('[data-transcript-count]').innerText(), '6 entries, 3 tool calls, 2 runs'); assert.equal(await tr.getAttribute('open'), '', 'a short transcript is not open');
@@ -161,7 +163,7 @@ module.exports = suite('m728', [
     const at = new Date(Date.now() - 60000).toISOString();
     H.fakeChat(t, {sessions: [H.SESS('ses-m728s', 'Session with tools', 'completed')], transcript: {'ses-m728s': [{at, role: 'user', text: 'status?'},
       {at, role: 'tool', text: JSON.stringify({name: 'git_status', arguments: {}, output: ' M src/lib.rs\n'})}, {at, role: 'tool', text: 'old plain output'}, {at, role: 'assistant', text: 'One file changed.'}]}});
-    t.page.route(/\/api\/sessions\/ses-m728s\/injections$/, r => json(r, []));
+    fake(t.page).route(['GET /api/sessions/{session}/injections'], r => json(r, []), {url: /\/api\/sessions\/ses-m728s\/injections$/});
     await t.open({view: 'sessions'}); await t.page.getByRole('button', {name: /Session with tools/}).first().click();
     const list = t.page.locator('ol.transcript'); await list.locator('[data-tool-call=git_status]').waitFor();
     assert.equal(await summary(list.locator('[data-tool-call=git_status]')), 'Git status'); assert.equal(await list.locator('[data-tool-call][data-legacy]').count(), 1);

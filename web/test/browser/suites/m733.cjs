@@ -3,6 +3,8 @@
 // The fixture is realistic: 30 UTC days with weekend gaps, 3 models (one unpriced), 2 projects plus unassigned work, a mixed-cost day and
 // an all-unpriced day. The live test only reads: on a controller without /api/stats it checks the honest 404 state.
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm733');
 const {json} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 const {noOverflow, pick} = H;
@@ -69,27 +71,27 @@ function fixture(pid, pname) {
 function mock(t, {stats, pricing = true, auth = null} = {}) {
   const pid = t.data.projectId, pname = (t.data.projects.find(p => p.id === pid) || {}).name || pid;
   const st = {urls: [], puts: [], dels: [], refresh: 0, lookups: [], fx: fixture(pid, pname), overrides: [{provider_id: 'openrouter', model_id: 'qwen/qwen3-coder', input: 0.2, output: 0.8, cache_read: 0.02, cache_write: null, reasoning: null, free: false}]};
-  t.page.route(/\/api\/stats(\?.*)?$/, r => { st.urls.push(r.request().url()); return stats === 404 ? json(r, {error: 'not found'}, 404) : json(r, stats ?? st.fx); });
-  t.page.route(/\/api\/projects$/, r => (r.request().method() === 'GET' ? json(r, [...t.data.projects, {...INFRA, cards: 0}]) : r.continue()));
-  t.page.route(/\/api\/providers$/, r => json(r, PROVIDERS));
-  if (auth) t.page.route(/\/api\/auth\/state$/, r => json(r, auth));
+  fake(t.page).route(['GET /api/stats'], r => { st.urls.push(r.request().url()); return stats === 404 ? json(r, {error: 'not found'}, 404) : json(r, stats ?? st.fx); });
+  fake(t.page).route(['GET /api/projects'], r => (r.request().method() === 'GET' ? json(r, [...t.data.projects, {...INFRA, created_at: '2026-11-01T10:00:00Z'}]) : r.continue()));
+  fake(t.page).route(['GET /api/providers'], r => json(r, PROVIDERS));
+  if (auth) fake(t.page).route(['GET /api/auth/state'], r => json(r, auth));
   if (pricing) {
-    t.page.route(/\/api\/pricing$/, r => json(r, {fetched_at: st.fx.pricing.fetched_at, last_error: null, providers_known: 87, models_known: 2143, overrides: st.overrides}));
-    t.page.route(/\/api\/pricing\/lookup\?/, r => {
+    fake(t.page).route(['GET /api/pricing'], r => json(r, {fetched_at: st.fx.pricing.fetched_at, last_error: null, providers_known: 87, models_known: 2143, overrides: st.overrides}));
+    fake(t.page).route(['GET /api/pricing/lookup'], r => {
       const u = new URL(r.request().url()), p = u.searchParams.get('provider'), m = u.searchParams.get('model'); st.lookups.push(`${p}/${m}`);
       const o = st.overrides.find(x => x.provider_id === p && x.model_id === m);
       if (o) return json(r, {price: {...o}, source: 'override', priced: true});
       if (p === 'anthropic') return json(r, {price: {input: 3, output: 15, cache_read: 0.3, cache_write: 3.75, reasoning: null, free: false}, source: `models.dev:${p}/${m}`, priced: true});
       return json(r, {price: null, source: 'unknown', priced: false});
-    });
-    t.page.route(/\/api\/pricing\/overrides(\?.*)?$/, r => {
+    }, {url: /\/api\/pricing\/lookup\?/});
+    fake(t.page).route(['DELETE /api/pricing/overrides', 'PUT /api/pricing/overrides'], r => {
       const req = r.request(), u = new URL(req.url());
       if (req.method() === 'PUT') { const b = JSON.parse(req.postData()); st.puts.push(b); st.overrides = [...st.overrides.filter(o => !(o.provider_id === b.provider_id && o.model_id === b.model_id)), {cache_read: null, cache_write: null, reasoning: null, free: false, ...b}]; return json(r, b); }
       if (req.method() === 'DELETE') { const k = [u.searchParams.get('provider'), u.searchParams.get('model')]; st.dels.push(k.join('/')); st.overrides = st.overrides.filter(o => !(o.provider_id === k[0] && o.model_id === k[1])); return json(r, {deleted: true}); }
       return r.continue();
     });
-    t.page.route(/\/api\/pricing\/refresh$/, r => { st.refresh++; return json(r, {queued: true}, 202); });
-  } else t.page.route(/\/api\/pricing(\/.*)?(\?.*)?$/, r => json(r, {error: 'not found'}, 404));
+    fake(t.page).route(['POST /api/pricing/refresh'], r => { st.refresh++; return json(r, {queued: true}, 202); });
+  } else fake(t.page).route(['GET /api/pricing'], r => json(r, {error: 'not found'}, 404));
   return st;
 }
 const open = async (t, query = '') => { await t.open({query: query ? '&' + query : ''}); await t.go('stats'); await t.page.locator('[data-stats]').waitFor(); };
@@ -276,8 +278,8 @@ module.exports = suite('m733', [
   }},
   {name: 'm733 states: 404 says the controller has no statistics endpoint; a 500 shows the error with Retry; an empty range says nothing was recorded; the palette opens Stats', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     let mode = 404; const urls = [];
-    t.page.route(/\/api\/stats(\?.*)?$/, r => { urls.push(r.request().url()); return mode === 404 ? json(r, {error: 'not found'}, 404) : mode === 500 ? json(r, {error: 'stats database is locked'}, 500) : json(r, {...fixture('x', 'x'), totals: {...fixture('x', 'x').totals, requests: 0, unpriced_requests: 0}, by_model: [], by_project: [], by_provider: [], by_kind: [], by_agent: [], tools: [], heatmap: []}); });
-    t.page.route(/\/api\/pricing(\/.*)?(\?.*)?$/, r => json(r, {error: 'not found'}, 404)); t.page.route(/\/api\/providers$/, r => json(r, PROVIDERS));
+    fake(t.page).route(['GET /api/stats'], r => { urls.push(r.request().url()); return mode === 404 ? json(r, {error: 'not found'}, 404) : mode === 500 ? json(r, {error: 'stats database is locked'}, 500) : json(r, {...fixture('x', 'x'), totals: {...fixture('x', 'x').totals, requests: 0, unpriced_requests: 0}, by_model: [], by_project: [], by_provider: [], by_kind: [], by_agent: [], tools: [], heatmap: []}); });
+    fake(t.page).route(['GET /api/pricing'], r => json(r, {error: 'not found'}, 404)); fake(t.page).route(['GET /api/providers'], r => json(r, PROVIDERS));
     await t.open(); await t.page.keyboard.press('Control+k'); await t.page.keyboard.type('Go to Stats'); await t.page.keyboard.press('Enter');
     await t.page.locator('[data-stats-absent]').waitFor(); assert.match(await t.page.locator('[data-stats-absent]').innerText(), /no statistics endpoint \(404\)/);
     assert.equal(await t.page.locator('[data-stats-absent]').getAttribute('role'), 'status'); assert.match(await t.page.locator('[data-prices-absent]').innerText(), /no pricing endpoint \(404\)/);

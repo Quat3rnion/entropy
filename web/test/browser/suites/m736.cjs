@@ -2,6 +2,8 @@
 // page.route, so the read-only pass sends nothing to the controller. The archived mark and the grouped/flat choice live in localStorage.
 // The "live read-only" test reads the real summary only.
 const {suite, assert, Skip} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm736');
 const {json} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 
@@ -23,14 +25,14 @@ const COST = {[0]: {cost: 1.5, requests: 10, unpriced_requests: 2}, [1]: {cost: 
 async function fakeProjects(t, {summary, stats, status = 200} = {}) {
   const P = t.data.projectId, st = {stats: [], summaryGets: 0};
   const rows = summary ?? SUMMARY(P);
-  await t.page.route(/\/api\/projects\/summary$/, r => { st.summaryGets++; return status === 200 ? json(r, rows) : json(r, {error: status === 404 ? 'not found' : 'database is locked'}, status); });
-  await t.page.route(/\/api\/stats\?/, r => {
+  await fake(t.page).route(['GET /api/projects/summary'], r => { st.summaryGets++; return status === 200 ? json(r, rows) : json(r, {error: status === 404 ? 'not found' : 'database is locked'}, status); });
+  await fake(t.page).route(['GET /api/stats'], r => {
     const u = new URL(r.request().url()); st.stats.push(u.search);
     const id = u.searchParams.get('project'), i = rows.findIndex(x => x.id === id);
     if (stats) return stats(r, id, i);
     if (i === 2) return json(r, {error: 'stats store unavailable'}, 500);
     return json(r, {totals: COST[i] ?? {cost: null, requests: 0, unpriced_requests: 0}});
-  });
+  }, {url: /\/api\/stats\?/});
   return st;
 }
 const row = (t, id) => t.page.locator(`[data-project-row="${id}"]`);
@@ -38,7 +40,7 @@ const ids = t => t.page.locator('[data-project-row]').evaluateAll(es => es.map(e
 async function openView(t) { await t.open({view: 'projects'}); await t.page.locator('[data-projects]').waitFor(); await t.page.locator('[data-project-row]').first().waitFor(); }
 
 const at2 = m => `2026-12-01T10:${String(m).padStart(2, '0')}:00Z`;
-const SS = (id, goal, status, project, m = 0, parent_id = null) => ({id, agent: 'coder', project, goal, status, created_at: at2(m), updated_at: at2(m), parent_id});
+const SS = (id, goal, status, project, m = 0, parent_id = null) => ({id, agent: 'coder', project, profile_id: 'general', goal, status, created_at: at2(m), updated_at: at2(m), parent_id});
 function fakeSessions(t) {
   const P = t.data.projectId;
   const list = [
@@ -49,9 +51,9 @@ function fakeSessions(t) {
     SS('ses-m736-c2', 'Grandchild check', 'completed', P, 7, 'ses-m736-c1'),
     SS('ses-m736-p2', 'Another chat', 'completed', P, 1)
   ];
-  t.page.route(/\/api\/sessions(\?.*)?$/, r => json(r, list));
-  t.page.route(/\/api\/sessions\/[^/]+\/(transcript|injections)$/, r => json(r, []));
-  t.page.route(/\/api\/projects$/, r => r.request().method() === 'GET' ? json(r, [{id: P, name: 'Real board', created_at: at}, {id: 'prj-m736-b', name: 'Beta', created_at: at}]) : r.fallback());
+  fake(t.page).route(['GET /api/sessions'], r => json(r, list));
+  fake(t.page).route(['GET /api/sessions/{session}/injections', 'GET /api/sessions/{session}/transcript'], r => json(r, []), {url: /\/api\/sessions\/[^/]+\/(transcript|injections)$/});
+  fake(t.page).route(['GET /api/projects'], r => r.request().method() === 'GET' ? json(r, [{id: P, name: 'Real board', created_at: at}, {id: 'prj-m736-b', name: 'Beta', created_at: at}]) : r.fallback());
   return list;
 }
 async function openSessionsAll(t) {
@@ -157,8 +159,8 @@ module.exports = suite('m736', [
     assert.equal(await t.page.locator('[data-project-row] [data-pj-running]').first().innerText(), 'unknown');
     await t.page.unrouteAll({behavior: 'ignoreErrors'});
     let fail = true;
-    await t.page.route(/\/api\/projects\/summary$/, r => (fail ? json(r, {error: 'database is locked'}, 500) : json(r, [])));
-    await t.page.route(/\/api\/stats\?/, r => json(r, {totals: {cost: 0, requests: 0, unpriced_requests: 0}}));
+    await fake(t.page).route(['GET /api/projects/summary'], r => (fail ? json(r, {error: 'database is locked'}, 500) : json(r, [])));
+    await fake(t.page).route(['GET /api/stats'], r => json(r, {totals: {cost: 0, requests: 0, unpriced_requests: 0}}), {url: /\/api\/stats\?/});
     await t.page.reload(); await t.page.locator('[data-pj-error]').waitFor();
     assert.match(await t.page.locator('[data-pj-error]').innerText(), /database is locked/);
     fail = false; await t.page.locator('[data-pj-error]').getByRole('button', {name: 'Retry'}).click();

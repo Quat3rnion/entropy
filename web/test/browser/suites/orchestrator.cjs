@@ -2,6 +2,8 @@
 // Reads of the controller are MOCKED with small stateful fakes (page.route), so the read-only pass writes nothing and the suite also runs on a controller
 // without the M7.9 endpoints. Tests named WRITE use the real endpoints on a SCRATCH controller built from 991fd79 or later (ALLOW_WRITES=1).
 const {suite, assert, Skip, BASE, getJson, coveredShare} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'orchestrator');
 const {json, explanation} = require('./_shared.cjs');
 
 const call = async (method, path, body) => {
@@ -60,14 +62,14 @@ const PRESETS = [
 ];
 const BLOB = {algorithm: 'AES-256-GCM', nonce: 'nonce-aaaa1111', ciphertext: 'ciphertext-blob-9f8e7d6c5b4a'};
 const KEY = 'sk-live-0123456789abcdefghij';
-const agentModels = t => t.page.route('**/api/providers', r => json(r, [{
+const agentModels = t => fake(t.page).route(['GET /api/providers'], r => json(r, [{
   id: 'prv-agent-fixture', name: 'Agent fixture', model: 'm1', enabled: true,
   models: ['w-1', 'm1', 'm2', 'new', 'p-model', 'old', 'orch-model', 'g-model', 'g-model-2']
 }]));
 
 function fakeProviders(t, seed, {presets = PRESETS, presetStatus = 200, failCreate = ''} = {}) {
   const st = {list: seed.map(p => ({...p})), calls: [], presetGets: 0};
-  t.page.route(/\/api\/providers(\/[^/?]+)?(\/(auth|test))?$/, async r => {
+  fake(t.page).route(['GET /api/providers', 'POST /api/providers', 'DELETE /api/providers/{id}', 'PUT /api/providers/{id}', 'GET /api/providers/{id}/auth'], async r => {
     const req = r.request(), m = req.method(), u = new URL(req.url()), parts = u.pathname.split('/').filter(Boolean).slice(2), id = parts[0], sub = parts[1];
     const body = req.postData() ? JSON.parse(req.postData()) : null; if (m !== 'GET') st.calls.push({m, path: u.pathname.replace('/api', ''), body});
     if (!id && m === 'GET') return json(r, st.list);
@@ -83,7 +85,7 @@ function fakeProviders(t, seed, {presets = PRESETS, presetStatus = 200, failCrea
     if (m === 'DELETE') { st.list = st.list.filter(x => x.id !== id); return json(r, {id, deleted: true}); }
     return r.continue();
   });
-  t.page.route(/\/api\/providers\/presets(\/oauth)?$/, r => { st.presetGets++; if (presetStatus !== 200) return json(r, {error: 'not found'}, presetStatus); return json(r, /oauth$/.test(r.request().url()) ? presets.filter(p => typeof p.auth === 'object' && !p.auth.api_key) : presets); });
+  fake(t.page).route(['GET /api/providers/presets'], r => { st.presetGets++; if (presetStatus !== 200) return json(r, {error: 'not found'}, presetStatus); return json(r, /oauth$/.test(r.request().url()) ? presets.filter(p => typeof p.auth === 'object' && !p.auth.api_key) : presets); }, {url: /\/api\/providers\/presets(\/oauth)?$/});
   return st;
 }
 const PV = [
@@ -96,7 +98,7 @@ function fakeAgents(t, {globals = [], projects = {}, failGlobalPost = ''} = {}) 
   const st = {globals: globals.map(x => ({...x})), projects: JSON.parse(JSON.stringify(projects)), calls: [], orch: {...defOrch}};
   const merged = pid => { const own = st.projects[pid] ?? [], out = st.globals.map(g => own.find(o => o.name === g.name) ?? g); return [...out, ...own.filter(o => !st.globals.some(g => g.name === o.name))]; };
   const all = () => [...st.globals, ...Object.values(st.projects).flat()];
-  t.page.route(/\/api\/agents(\/.*)?(\?.*)?$/, async r => {
+  fake(t.page).route(['GET /api/agents', 'GET /api/agents/definitions/global', 'POST /api/agents/definitions/global', 'GET /api/agents/global', 'PUT /api/agents/global', 'DELETE /api/agents/{name}'], async r => {
     const req = r.request(), m = req.method(), u = new URL(req.url()), path = u.pathname.replace('/api', ''), body = req.postData() ? JSON.parse(req.postData()) : null;
     if (m !== 'GET') st.calls.push({m, path: path + u.search, body});
     if (path === '/agents' && m === 'GET') return json(r, {agents: all(), global: st.orch});
@@ -111,7 +113,7 @@ function fakeAgents(t, {globals = [], projects = {}, failGlobalPost = ''} = {}) 
     if (del && m === 'DELETE') { const name = decodeURIComponent(del[1]), scope = u.searchParams.get('scope'); if (scope === 'global') st.globals = st.globals.filter(g => g.name !== name); else st.projects[scope] = (st.projects[scope] ?? []).filter(x => x.name !== name); return json(r, {name, deleted: true}); }
     return r.continue();
   });
-  t.page.route(/\/api\/projects\/[^/]+\/agents$/, async r => {
+  fake(t.page).route(['GET /api/projects/{project}/agents', 'POST /api/projects/{project}/agents'], async r => {
     const req = r.request(), pid = new URL(req.url()).pathname.split('/')[3], body = req.postData() ? JSON.parse(req.postData()) : null;
     if (req.method() === 'POST') { st.calls.push({m: 'POST', path: `/projects/${pid}/agents`, body}); const d = {...body, scope: {project: pid}}; st.projects[pid] = [...(st.projects[pid] ?? []).filter(x => x.name !== d.name), d]; return json(r, d, 201); }
     return json(r, merged(pid));
@@ -122,8 +124,8 @@ const AG = (name, model = '', tools = [], scope = 'global') => ({name, soul_md: 
 
 function fakePerm(t, {sets = {}, pending = [], agents = ['reviewer', 'worker'], putError = '', pendingStatus = 200, saved = {}} = {}) {
   const st = {sets: JSON.parse(JSON.stringify(sets)), pending: pending.map(x => ({...x})), calls: [], final: new Set(), gets: 0};
-  t.page.route(/\/api\/agents$/, r => r.request().method() === 'GET' ? json(r, {agents: agents.map(n => AG(n)), global: defOrch}) : r.continue());
-  t.page.route(/\/api\/permissions\/.*$/, async r => {
+  fake(t.page).route(['GET /api/agents'], r => r.request().method() === 'GET' ? json(r, {agents: agents.map(n => AG(n)), global: defOrch}) : r.continue());
+  fake(t.page).route(['POST /api/permissions/approvals/{id}/approve', 'POST /api/permissions/approvals/{id}/deny', 'GET /api/permissions/pending', 'GET /api/permissions/{agent}', 'PUT /api/permissions/{agent}', 'GET /api/permissions/{agent}/saved'], async r => {
     const req = r.request(), m = req.method(), u = new URL(req.url()), path = u.pathname.replace('/api/permissions/', ''), body = req.postData() ? JSON.parse(req.postData()) : null;
     if (m !== 'GET') st.calls.push({m, path, body});
     if (path === 'pending') { st.gets++; return pendingStatus !== 200 ? json(r, {error: 'not found'}, pendingStatus) : json(r, st.pending); }
@@ -143,7 +145,7 @@ const PEND = [
 
 // ---- chat ----
 const HELP = ['/goal: Set a persistent goal: /goal <text>', '/plan: Request a plan: /plan <text>', '/stop: Request a stop', '/status: Show session status', '/skills: List available skills', '/help: List slash commands'].join('\n');
-const SESS = (id, goal, status = 'running') => ({id, agent: 'orchestrator', project: 'P', goal, status, created_at: at, updated_at: at});
+const SESS = (id, goal, status = 'running') => ({id, agent: 'orchestrator', project: 'P', profile_id: 'general', goal, status, created_at: at, updated_at: at});
 const TOOLS = ['agent_message', 'ask_operator', 'bash_like', 'glob', 'grep', 'read', 'tests'];
 function fakeChat(t, {sessions = [], transcript = {}, skills = [], respond = {}, chatError = '', skillsStatus = 200, tools = TOOLS, toolsStatus = 200, usage = null} = {}) {
   const st = {calls: [], gets: []};
@@ -156,25 +158,25 @@ function fakeChat(t, {sessions = [], transcript = {}, skills = [], respond = {},
     const hit = respond[body.input]; if (hit) return {status: 200, body: typeof hit === 'function' ? hit(body) : hit};
     return {status: 200, body: {text: body.input, commands: [], skills: [], tool_calls: [], actions: []}};
   };
-  t.page.route(/\/api\/chat$/, async r => { const body = JSON.parse(r.request().postData() || '{}'); st.calls.push(body); const o = st.reply(body); return json(r, o.body, o.status); });
-  t.page.route(/\/api\/chat\/stream$/, async r => {
+  fake(t.page).route(['POST /api/chat'], async r => { const body = JSON.parse(r.request().postData() || '{}'); st.calls.push(body); const o = st.reply(body); return json(r, o.body, o.status); });
+  fake(t.page).route(['POST /api/chat/stream'], async r => {
     const body = JSON.parse(r.request().postData() || '{}'); st.calls.push(body); const o = st.reply(body);
     if (o.status !== 200) return json(r, o.body, o.status);
     return r.fulfill({status: 200, contentType: 'text/event-stream', body: `event: done\ndata: ${JSON.stringify(o.body)}\n\n`});
   });
-  t.page.route(/\/api\/sessions(\?.*)?$/, r => r.request().method() === 'GET' ? json(r, sessions.map(s => ({...s, project: P}))) : r.continue());
-  t.page.route(/\/api\/sessions\/[^/]+\/transcript$/, r => { const id = r.request().url().split('/').slice(-2)[0]; st.gets.push('transcript ' + id); return json(r, transcript[id] ?? []); });
-  t.page.route(/\/api\/extensions\?/, r => { st.gets.push(new URL(r.request().url()).search); return skillsStatus !== 200 ? json(r, {error: 'not found'}, skillsStatus) : json(r, skills); });
-  t.page.route(/\/api\/commands\?/, r => {
+  fake(t.page).route(['GET /api/sessions'], r => r.request().method() === 'GET' ? json(r, sessions.map(s => ({...s, project: P}))) : r.continue());
+  fake(t.page).route(['GET /api/sessions/{session}/transcript'], r => { const id = r.request().url().split('/').slice(-2)[0]; st.gets.push('transcript ' + id); return json(r, transcript[id] ?? []); });
+  fake(t.page).route(['GET /api/extensions'], r => { st.gets.push(new URL(r.request().url()).search); return skillsStatus !== 200 ? json(r, {error: 'not found'}, skillsStatus) : json(r, skills); }, {url: /\/api\/extensions\?/});
+  fake(t.page).route(['GET /api/commands'], r => {
     st.gets.push('commands ' + new URL(r.request().url()).searchParams.get('project'));
     const list = HELP.split('\n').map(line => {
       const i = line.indexOf(': ');
       return {name: line.slice(0, i), description: line.slice(i + 2), source: 'builtin'};
     });
     return json(r, list);
-  });
-  t.page.route(/\/api\/tools$/, r => { st.gets.push('tools'); return toolsStatus !== 200 ? json(r, {error: 'not found'}, toolsStatus) : json(r, tools); });
-  if (usage) t.page.route(/\/api\/usage(\?.*)?$/, r => { const q = new URL(r.request().url()).searchParams.get('session'); st.gets.push('usage' + (q ? ' ' + q : '')); const u = typeof usage === 'function' ? usage(q) : usage; return u.__status ? json(r, {error: u.error}, u.__status) : json(r, u); });
+  }, {url: /\/api\/commands\?/});
+  fake(t.page).route(['GET /api/tools'], r => { st.gets.push('tools'); return toolsStatus !== 200 ? json(r, {error: 'not found'}, toolsStatus) : json(r, tools); });
+  if (usage) fake(t.page).route(['GET /api/usage'], r => { const q = new URL(r.request().url()).searchParams.get('session'); st.gets.push('usage' + (q ? ' ' + q : '')); const u = typeof usage === 'function' ? usage(q) : usage; return u.__status ? json(r, {error: u.error}, u.__status) : json(r, u); });
   return st;
 }
 const SK = (name, source = 'git:x') => ({id: 'e-' + name, kind: 'skill', name, source, scope: {project: 'P'}, status: 'enabled', trusted: true, config: {instructions: 'x'}, note: 'ok', installed_at: at});
@@ -286,7 +288,7 @@ const SUITE = suite('orchestrator', [
   {name: 'permissions: a refused save shows the controller error and keeps the edits (mocked 400); a failed read shows the error', allowResourceErrors: true, noWaitRows: true, fn: async t => {
     fakePerm(t, {sets: {reviewer: {default: 'deny', rules: []}}, putError: 'unknown variant `bogus`, expected one of `allow`, `ask`, `deny`'}); await cc(t, 'Tool permissions'); await pick(t, 'Agent', /reviewer/); await panel(t).getByLabel('Default when no rule matches').selectOption('allow'); await panel(t).getByRole('button', {name: 'Save policy'}).click();
     const bad = t.page.locator('.note.bad[role=alert]'); await bad.first().waitFor(); assert.match(await bad.first().innerText(), /unknown variant/); assert.equal(await panel(t).getByLabel('Default when no rule matches').inputValue(), 'allow', 'the edit was lost'); assert.equal(await t.page.locator('.note.ok').count(), 0);
-    await t.page.unroute(/\/api\/permissions\/.*$/); await t.page.route(/\/api\/permissions\/(?!pending).*$/, r => json(r, {error: 'policy store is locked'}, 400)); await pick(t, 'Agent', /worker/); await t.page.waitForTimeout(250); assert.match(await panel(t).innerText(), /Could not read the policy for worker: .*policy store is locked/);
+    await fake(t.page).unroute(['POST /api/permissions/approvals/{id}/approve', 'POST /api/permissions/approvals/{id}/deny', 'GET /api/permissions/pending', 'GET /api/permissions/{agent}', 'PUT /api/permissions/{agent}', 'GET /api/permissions/{agent}/saved']); await fake(t.page).route(['GET /api/permissions/{agent}', 'GET /api/permissions/{agent}/saved'], r => json(r, {error: 'policy store is locked'}, 400), {url: /\/api\/permissions\/(?!pending).*$/}); await pick(t, 'Agent', /worker/); await t.page.waitForTimeout(250); assert.match(await panel(t).innerText(), /Could not read the policy for worker: .*policy store is locked/);
   }},
   {name: 'approvals: pending requests list agent, tool, arguments hash and age; Approve needs a second click, both decisions use their endpoints and refresh the list', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakePerm(t, {pending: [{...PEND[0], project: t.data.projectId, resources: [{command: 'ls -la'}], remember_options: ['once', 'session', 'project']}, ...PEND.slice(1)]}); await cc(t, 'Tool permissions'); const items = t.page.locator('[data-approval]'); await items.nth(2).waitFor(); assert.equal(await items.count(), 3); assert.match(await items.nth(0).innerText(), /pending[\s\S]*reviewer[\s\S]*asks to run[\s\S]*bash[\s\S]*sha256:aaaa1111/); await t.shot(`or-approvals-${t.vpName}.png`);
@@ -301,8 +303,8 @@ const SUITE = suite('orchestrator', [
   }},
   {name: 'approvals: the agent filter narrows the list; an old controller (404) and a failed read are visible (mocked)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
     fakePerm(t, {pending: PEND}); await cc(t, 'Tool permissions'); await t.page.locator('[data-approval]').nth(2).waitFor(); await t.page.getByLabel('Show agent').selectOption('worker'); assert.equal(await t.page.locator('[data-approval]').count(), 1); await t.page.getByLabel('Show agent').selectOption('all');
-    await t.page.unroute(/\/api\/permissions\/.*$/); await t.page.route(/\/api\/permissions\/pending/, r => json(r, {error: 'not found'}, 404)); await t.page.getByRole('button', {name: 'Refresh'}).click(); await t.page.waitForTimeout(250); assert.match(await t.page.locator('[aria-labelledby=pa-h] .note.bad').innerText(), /no approvals endpoint \(HTTP 404\)/);
-    await t.page.unroute(/\/api\/permissions\/pending/); await t.page.route(/\/api\/permissions\/pending/, r => json(r, {error: 'database is locked'}, 500)); await t.page.getByRole('button', {name: 'Refresh'}).click(); await t.page.waitForTimeout(250); assert.match(await t.page.locator('[aria-labelledby=pa-h] .note.bad').innerText(), /could not be read[\s\S]*database is locked/);
+    await fake(t.page).unroute(['POST /api/permissions/approvals/{id}/approve', 'POST /api/permissions/approvals/{id}/deny', 'GET /api/permissions/pending', 'GET /api/permissions/{agent}', 'PUT /api/permissions/{agent}', 'GET /api/permissions/{agent}/saved']); await fake(t.page).route(['GET /api/permissions/pending'], r => json(r, {error: 'not found'}, 404), {url: /\/api\/permissions\/pending/}); await t.page.getByRole('button', {name: 'Refresh'}).click(); await t.page.waitForTimeout(250); assert.match(await t.page.locator('[aria-labelledby=pa-h] .note.bad').innerText(), /no approvals endpoint \(HTTP 404\)/);
+    await fake(t.page).unroute(['GET /api/permissions/pending']); await fake(t.page).route(['GET /api/permissions/pending'], r => json(r, {error: 'database is locked'}, 500), {url: /\/api\/permissions\/pending/}); await t.page.getByRole('button', {name: 'Refresh'}).click(); await t.page.waitForTimeout(250); assert.match(await t.page.locator('[aria-labelledby=pa-h] .note.bad').innerText(), /could not be read[\s\S]*database is locked/);
   }},
   {name: 'permissions: the rule rows are reachable and operable by keyboard alone', allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakePerm(t, {sets: {reviewer: {default: 'deny', rules: []}}}); await cc(t, 'Tool permissions'); await t.combo('Agent').focus(); await t.page.keyboard.press('ArrowDown'); await t.page.keyboard.press('ArrowDown'); await t.page.keyboard.press('Enter'); await t.page.getByLabel('Default when no rule matches').waitFor();
@@ -324,7 +326,7 @@ const SUITE = suite('orchestrator', [
     assert.equal(st.calls.length, 0, 'opening the view sent a chat request'); assert.match(await t.page.getByRole('heading', {name: /^Chat/}).first().innerText(), /Chat/); assert.equal(await t.page.getByText('The controller handles every message').count(), 0, 'the removed chat note is back'); assert.doesNotMatch(await t.page.locator('main').innerText(), /handles every message/); assert.match(await conv(t).innerText(), /No messages yet/); await noOverflow(t); await t.shot(`ch-empty-${t.vpName}.png`);
   }},
   {name: 'chat: with no project the view says so and links to the project list', allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    await t.page.route('**/api/projects', r => r.request().method() === 'GET' ? json(r, []) : r.continue()); await t.open({project: '', view: 'chat'}); await t.page.getByRole('heading', {name: 'No project open'}).waitFor(); assert.equal(await composer(t).count(), 0);
+    await fake(t.page).route(['GET /api/projects'], r => r.request().method() === 'GET' ? json(r, []) : r.continue()); await t.open({project: '', view: 'chat'}); await t.page.getByRole('heading', {name: 'No project open'}).waitFor(); assert.equal(await composer(t).count(), 0);
   }},
   {name: 'chat: a plain message goes to the controller as {project_id, record_session, profile_id, input}; the answer is shown as it came, marked as an echo, never invented', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
     const st = fakeChat(t); await chatOpen(t); await send(t, 'hello **there**'); await conv(t).locator('.msg[data-role=assistant]').waitFor(); assert.deepEqual(st.calls.at(-1), chatBody(t, {input: 'hello **there**'}));
@@ -386,7 +388,7 @@ const SUITE = suite('orchestrator', [
   }},
   {name: 'chat: a failed skill or command catalog is said so and chat still works (404 and 500, mocked)', needs: ['project'], allowResourceErrors: true, fn: async t => {
     fakeChat(t, {skillsStatus: 404}); await chatOpen(t); assert.match(await t.page.locator('main').innerText(), /Skills could not be loaded, so only the built-in skill is suggested/); await composer(t).fill('$'); assert.deepEqual(await sugg(t, 'Skills').getByRole('option').evaluateAll(es => es.map(e => e.querySelector('b').textContent)), ['$orchestrator']);
-    await t.page.unroute(/\/api\/commands\?/); await t.page.route(/\/api\/commands\?/, r => json(r, {error: 'catalog is unavailable'}, 500)); await composer(t).fill('/'); await t.page.getByText(/Slash commands could not be loaded.*catalog is unavailable/).waitFor(); assert.equal(await sugg(t, 'Slash commands').count(), 0);
+    await fake(t.page).unroute(['GET /api/commands']); await fake(t.page).route(['GET /api/commands'], r => json(r, {error: 'catalog is unavailable'}, 500), {url: /\/api\/commands\?/}); await composer(t).fill('/'); await t.page.getByText(/Slash commands could not be loaded.*catalog is unavailable/).waitFor(); assert.equal(await sugg(t, 'Slash commands').count(), 0);
     await composer(t).fill('plain text'); assert.ok(!(await t.page.getByRole('button', {name: 'Send', exact: true}).isDisabled()));
   }},
   {name: 'chat: a recorded session is chosen from the loaded sessions; its transcript is read from the controller with user, assistant and system roles; the request carries session_id', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
@@ -397,11 +399,11 @@ const SUITE = suite('orchestrator', [
     await t.shot(`ch-session-${t.vpName}.png`); await noOverflow(t);
   }},
   {name: 'chat: Start recorded session creates an orchestrator session through the sessions endpoint and selects it (fake)', needs: ['project'], allowResourceErrors: true, fn: async t => {
-    const st = fakeChat(t, {sessions: []}); let made = null; await t.page.route(/\/api\/sessions$/, async r => { if (r.request().method() !== 'POST') return r.fallback(); made = JSON.parse(r.request().postData()); st.sessions = [SESS('ses-new-1', 'Operator chat')]; return json(r, SESS('ses-new-1', 'Operator chat'), 201); });
+    const st = fakeChat(t, {sessions: []}); let made = null; await fake(t.page).route(['POST /api/sessions'], async r => { if (r.request().method() !== 'POST') return r.fallback(); made = JSON.parse(r.request().postData()); st.sessions = [SESS('ses-new-1', 'Operator chat')]; return json(r, SESS('ses-new-1', 'Operator chat'), 201); });
     await chatOpen(t); await startRecorded(t); await t.page.waitForTimeout(400); assert.deepEqual(made, {agent: 'orchestrator', project: t.data.projectId, goal: 'Operator chat'});
   }},
   {name: 'chat: switching project clears the conversation and the selected session', needs: ['project'], allowResourceErrors: true, fn: async t => {
-    fakeChat(t); await t.page.route('**/api/projects', r => r.request().method() === 'GET' ? json(r, [...t.data.projects, {id: 'prj-zzzzzzzz-9999-4999-8999-zzzzzzzzzzzz', name: 'Other project', created_at: at, directory: null, git_url: null, default_branch: null}]) : r.continue());
+    fakeChat(t); await fake(t.page).route(['GET /api/projects'], r => r.request().method() === 'GET' ? json(r, [...t.data.projects, {id: 'prj-zzzzzzzz-9999-4999-8999-zzzzzzzzzzzz', name: 'Other project', created_at: at, directory: null, git_url: null, default_branch: null}]) : r.continue());
     await chatOpen(t); await send(t, 'in first project'); await conv(t).locator('.msg').first().waitFor(); await t.openRail(); await t.rail().locator('.proj-item', {hasText: 'Other project'}).click(); await t.page.waitForTimeout(400); assert.match(await conv(t).innerText(), /No messages yet/);
   }},
   {name: 'chat at 360px: long unbroken tool output, a long message and the suggestion list stay inside the viewport', viewports: ['mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
@@ -432,7 +434,7 @@ const SUITE = suite('orchestrator', [
     assert.match(await proj.getByRole('list', {name: 'Inherited agents'}).innerText(), /Edit it under Global agents/); await noOverflow(t); await t.shot(`or-agents-${t.vpName}.png`);
   }},
   {name: 'agents: the project is chosen from the loaded projects; switching it reloads that project\'s agents (project ids are never typed)', needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const other = 'prj-oooooooo-1111-4111-8111-oooooooooooo'; await t.page.route('**/api/projects', r => r.request().method() === 'GET' ? json(r, [...t.data.projects, {id: other, name: 'Other project', created_at: at, directory: null, git_url: null, default_branch: null}]) : r.continue());
+    const other = 'prj-oooooooo-1111-4111-8111-oooooooooooo'; await fake(t.page).route(['GET /api/projects'], r => r.request().method() === 'GET' ? json(r, [...t.data.projects, {id: other, name: 'Other project', created_at: at, directory: null, git_url: null, default_branch: null}]) : r.continue());
     fakeAgents(t, {globals: [AG('auditor')], projects: {[t.data.projectId]: [AG('mine', '', [], {project: t.data.projectId})], [other]: [AG('theirs', '', [], {project: other})]}}); await cc(t, 'Agents'); const proj = panel(t).locator('section[aria-labelledby=ap-h]'); await proj.locator('[data-agent=mine]').waitFor();
     assert.equal(await proj.locator('input:not([role=combobox])').count(), 0, 'a typed project field exists'); await pick(t, 'Project', /Other project/); await proj.locator('[data-agent=theirs]').waitFor(); assert.equal(await proj.locator('[data-agent=mine]').count(), 0);
   }},
@@ -449,7 +451,7 @@ const SUITE = suite('orchestrator', [
   {name: 'agents: a failed global edit puts the old definition back and shows the controller error (mocked refusal)', allowResourceErrors: true, noWaitRows: true, needs: ['project'], fn: async t => {
     await agentModels(t);
     const st = fakeAgents(t, {globals: [AG('auditor', 'keep-me', ['read'])]}); await cc(t, 'Agents'); const glob = panel(t).locator('section[aria-labelledby=ag-h]'); await glob.locator('[data-agent=auditor]').waitFor();
-    let n = 0; await t.page.route(/\/api\/agents\/definitions\/global$/, r => { if (r.request().method() === 'POST' && n++ === 0) return json(r, {error: 'invalid agent definition'}, 400); return r.fallback(); });
+    let n = 0; await fake(t.page).route(['GET /api/agents/definitions/global', 'POST /api/agents/definitions/global'], r => { if (r.request().method() === 'POST' && n++ === 0) return json(r, {error: 'invalid agent definition'}, 400); return r.fallback(); });
     await glob.getByRole('button', {name: 'Edit global agent auditor'}).click(); const af = t.page.getByRole('form', {name: 'Agent definition'}); await pick(t, 'Agent model', /^new\b/); await af.getByRole('button', {name: 'Save changes'}).click(); const bad = t.page.locator('.note.bad[role=alert]'); await bad.first().waitFor(); assert.match(await bad.first().innerText(), /invalid agent definition/);
     await t.page.waitForTimeout(300); assert.equal(st.globals.find(g => g.name === 'auditor')?.model, 'keep-me', 'the old definition was not restored');
   }},
@@ -468,7 +470,7 @@ const SUITE = suite('orchestrator', [
     const o = panel(t).getByRole('form', {name: 'Orchestrator'}); await pick(t, 'Orchestrator model', /^orch-model\b/); await o.getByRole('button', {name: 'Save orchestrator'}).click(); await t.page.locator('.note.ok', {hasText: 'Orchestrator saved.'}).waitFor(); assert.deepEqual(st.calls.at(-1), {m: 'PUT', path: '/agents/global', body: {...defOrch, model: 'orch-model', tool_allow: []}});
   }},
   {name: 'agents: failed reads are visible per section; an old controller (404) is named (mocked)', allowResourceErrors: true, noWaitRows: true, needs: ['project'], fn: async t => {
-    await t.page.route(/\/api\/agents\/definitions\/global$/, r => json(r, {error: 'not found'}, 404)); await t.page.route(/\/api\/projects\/[^/]+\/agents$/, r => json(r, {error: 'database is locked'}, 500)); await cc(t, 'Agents');
+    await fake(t.page).route(['GET /api/agents/definitions/global', 'POST /api/agents/definitions/global'], r => json(r, {error: 'not found'}, 404)); await fake(t.page).route(['GET /api/projects/{project}/agents', 'POST /api/projects/{project}/agents'], r => json(r, {error: 'database is locked'}, 500)); await cc(t, 'Agents');
     await t.page.locator('section[aria-labelledby=ag-h] .note.bad').waitFor(); assert.match(await t.page.locator('section[aria-labelledby=ag-h] .note.bad').innerText(), /no global agent endpoint \(HTTP 404\)/); await t.page.locator('section[aria-labelledby=ap-h] .note.bad').waitFor(); assert.match(await t.page.locator('section[aria-labelledby=ap-h] .note.bad').innerText(), /could not be read[\s\S]*database is locked/);
   }},
   {name: 'agents on the real controller: the seeded global agent, its project override, the project-only agent and the inherited one are grouped correctly', needs: ['m79', 'seed79', 'project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {

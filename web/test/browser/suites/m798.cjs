@@ -1,10 +1,12 @@
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm798');
 const {json} = require('./_shared.cjs');
 const noOverflow = async t => assert((await t.page.evaluate(() => document.documentElement.scrollWidth)) <= t.vp.width);
 
 const views = ['desktop', 'mobile'];
 const platform = {platform: 'telegram', credentials: [{name: 'token', stored: true}],
-  state: 'disconnected', paired_users: [], failed_deliveries: 0, config: null};
+  state: 'disconnected', paired_users: [], failed_deliveries: 0, retry_at: null, config: null};
 
 async function open(t) {
   await t.open({view: 'settings'});
@@ -17,28 +19,28 @@ module.exports = suite('m798', [
     const calls = [];
     let current = {...platform};
     let reads = 0;
-    await t.page.route('**/api/messaging', r => {
+    await fake(t.page).route(['GET /api/messaging'], r => {
       reads++;
       return json(r, {platforms: [current, {...platform, platform: 'matrix', credentials: [{name: 'token', stored: false}]}]});
     });
-    await t.page.route('**/api/messaging/telegram', r => {
+    await fake(t.page).route(['PUT /api/messaging/{platform}'], r => {
       const data = r.request().postDataJSON();
       calls.push(data); current = {...current, state: 'connected', config: data};
       return json(r, {connected: true});
-    });
-    await t.page.route('**/api/messaging/telegram/pair', r => {
+    }, {url: '**/api/messaging/telegram'});
+    await fake(t.page).route(['POST /api/messaging/{platform}/pair'], r => {
       calls.push(r.request().postDataJSON());
-      current.paired_users = [{id: 'paired', user: 'Sample account', allowed: false, role: 'operator', preferences: {}}];
+      current.paired_users = [{id: 'paired', platform: current.platform, user: 'Sample account', allowed: false, role: 'operator', preferences: {}}];
       return json(r, {code: 'one-time-fixture', expires_at: 1920000000});
-    });
-    await t.page.route('**/api/messaging/telegram/users/paired', r => {
+    }, {url: '**/api/messaging/telegram/pair'});
+    await fake(t.page).route(['PUT /api/messaging/{platform}/users/{user}'], r => {
       const data = r.request().postDataJSON();
       calls.push(data); current.paired_users = [{...current.paired_users[0], ...data}];
       return json(r, current.paired_users[0]);
-    });
-    await t.page.route('**/api/messaging/telegram/test', r => {
+    }, {url: '**/api/messaging/telegram/users/paired'});
+    await fake(t.page).route(['POST /api/messaging/{platform}/test'], r => {
       calls.push(r.request().postDataJSON()); return json(r, {queued: true});
-    });
+    }, {url: '**/api/messaging/telegram/test'});
     const panel = await open(t);
     const project = panel.getByRole('combobox', {name: 'Messaging project'});
     try { await project.click({timeout: 6000}); }
@@ -70,8 +72,8 @@ module.exports = suite('m798', [
   }},
   {name: 'm798 viewer sees the role requirement and does not request paired users', viewports: views, fn: async t => {
     let requests = 0;
-    await t.page.route('**/api/auth/state', r => json(r, {required: true, principal: {id: 'view', name: 'view', role: 'viewer'}}));
-    await t.page.route('**/api/messaging', r => { requests++; return json(r, {error: 'the operator role is required'}, 403); });
+    await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required: true, env_forced: false, has_users: true, principal: {id: 'view', name: 'view', role: 'viewer'}}));
+    await fake(t.page).route(['GET /api/messaging'], r => { requests++; return json(r, {error: 'the operator role is required'}, 403); });
     const panel = await open(t);
     await panel.getByText(/Messaging needs the operator role/).waitFor();
     assert.equal(requests, 0);

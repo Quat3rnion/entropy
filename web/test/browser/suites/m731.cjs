@@ -5,7 +5,9 @@
 // questions a blocked card waits on; the header inbox counts pending interactions and links to them. Browser screenshots show in the tool row.
 // The live test only reads GET /api/interactions and checks the inbox against it.
 const {suite, assert, BASE} = require('../lib.cjs');
-const {json} = require('./_shared.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm731');
+const {json, emptyCardRead} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 const {conv, composer, chatOpen, noOverflow} = H;
 
@@ -55,7 +57,7 @@ odd = Fancy(1)`;
 function fakeIx(t, rows = []) {
   const st = {rows: new Map(rows.map(r => [r.id, {state: 'pending', answer: null, summary: null, answered_at: null, card_id: null, session_id: null, project_id: t.data.projectId, agent: 'orchestrator', created_at: AT, ...r}])), posts: [], gets: []};
   st.add = r => st.rows.set(r.id, {state: 'pending', answer: null, summary: null, card_id: null, session_id: null, project_id: t.data.projectId, agent: 'orchestrator', created_at: AT, ...r});
-  t.page.route(/\/api\/interactions(\/[^?]*)?(\?.*)?$/, r => {
+  fake(t.page).route(['GET /api/interactions', 'GET /api/interactions/{id}', 'POST /api/interactions/{id}/answer', 'POST /api/interactions/{id}/decline', 'POST /api/interactions/{id}/secret'], r => {
     const req = r.request(), u = new URL(req.url()), parts = u.pathname.split('/').slice(2); // ['interactions', id?, verb?]
     if (req.method() === 'GET' && parts.length === 1) {
       st.gets.push(u.search); const q = u.searchParams;
@@ -70,7 +72,7 @@ function fakeIx(t, rows = []) {
     else if (parts[2] === 'secret') Object.assign(row, {state: 'answered', answer: {name: row.payload.save_as ?? id}, answered_at: new Date().toISOString()});
     else Object.assign(row, {state: 'answered', answer: body.answer, summary: body.summary ?? null, answered_at: new Date().toISOString()});
     return json(r, row);
-  });
+  }, {url: /\/api\/interactions(\/[^?]*)?(\?.*)?$/});
   return st;
 }
 async function open(t, {chat = {}, ix = [], zen = false} = {}) {
@@ -225,12 +227,12 @@ module.exports = suite('m731', [
   {name: 'm731 inspector and inbox: a blocked card shows its pending question; answering says it is eligible again; the header inbox counts and links', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
     const p = t.data.projectId;
     const cards = [{id: 'card-m731', project_id: p, title: 'Waiting card', body: '', status: 'blocked', priority: 1, dependencies: [], created_at: AT}];
-    t.page.route(/\/api\/board\?/, r => json(r, {cards, decisions: []}));
-    t.page.route(new RegExp(`/api/projects/${p}/cards(\\?.*)?$`), r => json(r, cards));
-    t.page.route(/\/api\/cards\/card-m731(\/[a-z-]+)?$/, r => { const u = r.request().url(); return json(r, /\/(events|patch|attempts)$/.test(u) ? [] : u.endsWith('card-m731') ? cards[0] : u.endsWith('/best-of') ? null : {}); }); // a card with no best-of batch reads null, as the controller answers
-    t.page.route(/\/api\/checks\/card-m731$/, r => json(r, []));
-    const S = {id: 'ses-m731c', agent: 'coder', project: p, goal: 'card run', status: 'completed', created_at: AT, updated_at: AT};
-    t.page.route(/\/api\/cards\/card-m731\/transcript(\?.*)?$/, r => json(r, {session: S, runs: [S.id], entries: [{at: AT, role: 'user', text: 'Fix it'}, {at: AT, role: 'interaction', text: JSON.stringify({id: 'intr-c1', kind: 'question', title: 'Colour'})}]}));
+    fake(t.page).route(['GET /api/board'], r => json(r, {cards, decisions: []}), {url: /\/api\/board\?/});
+    fake(t.page).route(['GET /api/projects/{project}/cards'], r => json(r, cards), {url: new RegExp(`/api/projects/${p}/cards(\\?.*)?$`)});
+    fake(t.page).route(['GET /api/cards/{card}', 'GET /api/cards/{card}/attempts', 'GET /api/cards/{card}/best-of', 'GET /api/cards/{card}/budget', 'GET /api/cards/{card}/children', 'GET /api/cards/{card}/events', 'GET /api/cards/{card}/patch', 'GET /api/cards/{card}/workspace', 'GET /api/cards/{id}/spending'], r => { const empty = emptyCardRead(r); if (empty) return empty; const u = r.request().url(); return json(r, /\/(events|patch|attempts)$/.test(u) ? [] : u.endsWith('card-m731') ? cards[0] : u.endsWith('/best-of') ? null : {}); }, {url: /\/api\/cards\/card-m731(\/[a-z-]+)?$/}); // a card with no best-of batch reads null, as the controller answers
+    fake(t.page).route(['GET /api/checks/{card}'], r => json(r, []), {url: /\/api\/checks\/card-m731$/});
+    const S = {id: 'ses-m731c', agent: 'coder', project: p, profile_id: 'general', goal: 'card run', status: 'completed', created_at: AT, updated_at: AT};
+    fake(t.page).route(['GET /api/cards/{card}/transcript'], r => json(r, {session: S, runs: [S.id], entries: [{at: AT, role: 'user', text: 'Fix it'}, {at: AT, role: 'interaction', text: JSON.stringify({id: 'intr-c1', kind: 'question', title: 'Colour'})}]}), {url: /\/api\/cards\/card-m731\/transcript(\?.*)?$/});
     const st = fakeIx(t, [{id: 'intr-c1', kind: 'question', payload: Q, card_id: 'card-m731', session_id: S.id, agent: 'coder'}, {id: 'intr-chat', kind: 'secret', payload: {label: 'Deploy key', reason: 'r', env: 'K'}, session_id: 'ses-m731chat', created_at: new Date().toISOString()}]);
     H.fakeChat(t, {sessions: [H.SESS('ses-m731chat', 'Release chat')]});
     await t.open({view: 'board'});
@@ -264,7 +266,7 @@ module.exports = suite('m731', [
   }},
   {name: 'm731 browser tool: the screenshot shows in the expanded row with the page title; read text is readable; Raw stays opt-in', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const id = 'shot-0f0e0d0c-1111-4222-8333-444455556666'; let fetched = 0;
-    t.page.route(new RegExp(`/api/screenshots/${id}$`), r => { fetched++; return r.fulfill({status: 200, contentType: 'image/png', body: PNG}); });
+    fake(t.page).route(['GET /api/screenshots/{id}'], r => { fetched++; return r.fulfill({status: 200, contentType: 'image/png', body: PNG}); }, {url: new RegExp(`/api/screenshots/${id}$`)});
     await open(t); await ask(t, 'look');
     await ev(t, 'tool_call', {id: 'b1', name: 'browser', arguments: {action: 'screenshot'}}); await ev(t, 'tool_result', {id: 'b1', name: 'browser', output: JSON.stringify({id, path: '/var/lib/entropy/screenshots/' + id + '.png', title: 'Example Domain'})});
     await ev(t, 'tool_call', {id: 'b2', name: 'browser', arguments: {action: 'read'}}); await ev(t, 'tool_result', {id: 'b2', name: 'browser', output: JSON.stringify({title: 'Example Domain', text: 'This domain is for use in examples.', offset: 0, next_offset: 6000})});

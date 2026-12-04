@@ -3,6 +3,8 @@ const cardMoves = require('../../fixtures/controller-card-moves.json');
 // Tests named WRITE create data through the API or the UI of a SCRATCH controller (ALLOW_WRITES=1). The rest only read,
 // and mock refusals or delays in the browser with page.route, so no write reaches the controller.
 const {suite, assert, Skip, BASE, getJson, coveredShare} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'explorer');
 const {explanation} = require('./_shared.cjs');
 
 const api = async (method, path, body) => {
@@ -31,7 +33,7 @@ async function dragTo(t, id, status) {
   assert.ok(s && d && d.x + 20 < t.vp.width && s.x >= 0, 'source and target are not both on screen');
   await t.page.mouse.move(s.x + s.width / 2, s.y + s.height / 2); await t.page.mouse.down(); await t.page.mouse.move(s.x + s.width / 2 + 12, s.y + s.height / 2 + 6, {steps: 3}); await t.page.mouse.move(d.x + d.width / 2, d.y + 20, {steps: 12}); await t.page.mouse.up();
 }
-const mockMove = (t, handler) => t.page.route(/\/api\/cards\/[^/]+\/move$/, handler);
+const mockMove = (t, handler) => fake(t.page).route(['POST /api/cards/{card}/move'], handler);
 
 module.exports = suite('explorer', [
   // ================= Files view =================
@@ -81,22 +83,22 @@ module.exports = suite('explorer', [
     await item(t, e.path).click(); const alert = t.page.locator('main .note.bad[role=alert]'); await alert.waitFor(); const txt = await alert.innerText(); assert.match(txt, /Could not read my file\.txt: .*400/); assert.match(await t.page.locator('main').innerText(), /without decoding it/);
   }},
   {name: 'Files view: the loading state shows while the listing is pending (delayed response)', needs: ['directory'], allowResourceErrors: true, fn: async t => {
-    let release, armed = false; const gate = new Promise(r => { release = r; }); await t.page.route(/\/api\/fs\/project\?/, async r => { if (armed) await gate; return r.continue(); });
+    let release, armed = false; const gate = new Promise(r => { release = r; }); await fake(t.page).route(['GET /api/fs/project'], async r => { if (armed) await gate; return r.continue(); }, {url: /\/api\/fs\/project\?/});
     await t.open(); armed = true; await t.page.locator('#view-files').click(); await t.page.getByText('Loading files...').waitFor(); // a direct click: t.go waits for the network to settle, which the gate holds release(); await tree(t).waitFor();
   }},
   {name: 'Files view: a failed root listing and a failed sub-directory listing show the controller error (mocked)', needs: ['fs', 'directory'], allowResourceErrors: true, fn: async t => {
     const root = await projectRoot(t), d = root.find(x => x.kind === 'directory'); if (!d) throw new Skip('no directory in the project');
-    await t.page.route(/\/api\/fs\/project\?.*path=.+/, r => json(r, {error: 'filesystem error: permission denied'}, 400)); await openFiles(t); await item(t, d.path).click();
+    await fake(t.page).route(['GET /api/fs/project'], r => json(r, {error: 'filesystem error: permission denied'}, 400), {url: /\/api\/fs\/project\?.*path=.+/}); await openFiles(t); await item(t, d.path).click();
     await t.page.locator('.t-ph .bad-t').waitFor(); assert.match(await t.page.locator('.t-ph').innerText(), /Could not list: .*filesystem error: permission denied/); assert.equal(await item(t, d.path).getAttribute('aria-expanded'), 'true');
-    await t.page.unroute(/\/api\/fs\/project\?.*path=.+/); await t.page.route(/\/api\/fs\/project\?/, r => json(r, {error: 'project has no enrolled directory'}, 400)); await t.page.getByRole('button', {name: 'Refresh'}).click();
+    await fake(t.page).unroute(['GET /api/fs/project']); await fake(t.page).route(['GET /api/fs/project'], r => json(r, {error: 'project has no enrolled directory'}, 400), {url: /\/api\/fs\/project\?/}); await t.page.getByRole('button', {name: 'Refresh'}).click();
     await t.page.locator('main .note.bad[role=alert]').first().waitFor(); assert.match(await t.page.locator('main .note.bad').first().innerText(), /project has no enrolled directory/); await t.shot('ex-files-error.png');
   }},
   {name: 'Files view: a failed preview shows the controller error and keeps the tree (mocked)', needs: ['fs', 'directory'], allowResourceErrors: true, fn: async t => {
-    const f = (await projectRoot(t)).find(x => x.kind === 'file'); if (!f) throw new Skip('no file'); await t.page.route(/\/api\/fs\/read\?/, r => json(r, {error: 'path not found: x'}, 400)); await openFiles(t); await item(t, f.path).click();
+    const f = (await projectRoot(t)).find(x => x.kind === 'file'); if (!f) throw new Skip('no file'); await fake(t.page).route(['GET /api/fs/read'], r => json(r, {error: 'path not found: x'}, 400), {url: /\/api\/fs\/read\?/}); await openFiles(t); await item(t, f.path).click();
     await t.page.locator('main .note.bad[role=alert]').waitFor(); assert.match(await t.page.locator('main .note.bad').innerText(), /Could not read .*path not found: x/); assert.ok(await item(t, f.path).count() === 1);
   }},
   {name: 'Files view: a project without a directory says so and links to Project location (mocked)', needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    await t.page.route('**/api/projects', r => r.request().method() === 'GET' ? json(r, t.data.projects.map(p => ({...p, directory: null, git_url: null, default_branch: null}))) : r.continue());
+    await fake(t.page).route(['GET /api/projects'], r => r.request().method() === 'GET' ? json(r, t.data.projects.map(p => ({...p, directory: null, git_url: null, default_branch: null}))) : r.continue());
     await t.open({view: 'files'}); await t.page.getByRole('heading', {name: 'No directory is enrolled'}).waitFor(); assert.equal(await t.page.getByRole('tree').count(), 0);
     await t.page.getByRole('button', {name: 'Open Project location'}).click(); await t.page.getByRole('heading', {name: 'Project location'}).first().waitFor();
   }},
@@ -125,11 +127,11 @@ module.exports = suite('explorer', [
     assert.ok(await t.createForm().isVisible(), 'Escape closed the Projects page form too'); await t.createForm().getByRole('button', {name: 'Browse...'}).click(); await dlg.waitFor(); await t.page.mouse.click(4, 4); await dlg.waitFor({state: 'detached'});
   }},
   {name: 'path picker: errors and empty roots are visible and offer no manual field (mocked)', viewports: ['desktop'], allowResourceErrors: true, needs: ['project'], fn: async t => {
-    await t.page.route('**/api/fs/roots', r => json(r, [])); await t.open(); await t.openCreateForm(); await t.createForm().getByRole('button', {name: 'Enroll existing checkout'}).click(); await t.createForm().getByRole('button', {name: 'Browse...'}).click();
+    await fake(t.page).route(['GET /api/fs/roots'], r => json(r, [])); await t.open(); await t.openCreateForm(); await t.createForm().getByRole('button', {name: 'Enroll existing checkout'}).click(); await t.createForm().getByRole('button', {name: 'Browse...'}).click();
     const dlg = t.page.getByRole('dialog'); await dlg.getByText('The controller allows no browse roots.').waitFor(); assert.match(await dlg.innerText(), /ENTROPY_FS_ROOTS/); assert.equal(await dlg.locator('input, textarea').count(), 0); await t.page.keyboard.press('Escape');
-    await t.page.unroute('**/api/fs/roots'); await t.page.route('**/api/fs/roots', r => json(r, ['/srv/root'])); await t.page.route(/\/api\/fs\/browse/, r => json(r, {error: 'path escapes the allowed root: /srv/root'}, 400));
+    await fake(t.page).unroute(['GET /api/fs/roots']); await fake(t.page).route(['GET /api/fs/roots'], r => json(r, ['/srv/root'])); await fake(t.page).route(['GET /api/fs/browse'], r => json(r, {error: 'path escapes the allowed root: /srv/root'}, 400), {url: /\/api\/fs\/browse/});
     await t.createForm().getByRole('button', {name: 'Browse...'}).click(); await dlg.getByRole('button', {name: '/srv/root'}).click(); await dlg.getByRole('alert').waitFor(); assert.match(await dlg.getByRole('alert').innerText(), /path escapes the allowed root/); assert.ok(await dlg.getByRole('button', {name: 'Choose this directory'}).isDisabled());
-    await t.shot('ex-picker-error.png'); await t.page.keyboard.press('Escape'); await t.page.unroute('**/api/fs/roots'); await t.page.route('**/api/fs/roots', r => json(r, {error: 'down'}, 500)); await t.createForm().getByRole('button', {name: 'Browse...'}).click(); await dlg.getByRole('alert').waitFor(); assert.match(await dlg.getByRole('alert').innerText(), /roots could not be loaded/);
+    await t.shot('ex-picker-error.png'); await t.page.keyboard.press('Escape'); await fake(t.page).unroute(['GET /api/fs/roots']); await fake(t.page).route(['GET /api/fs/roots'], r => json(r, {error: 'down'}, 500)); await t.createForm().getByRole('button', {name: 'Browse...'}).click(); await dlg.getByRole('alert').waitFor(); assert.match(await dlg.getByRole('alert').innerText(), /roots could not be loaded/);
   }},
   {name: 'Control Center location uses the same picker and Enroll stays disabled until a directory is chosen', viewports: ['desktop'], needs: ['fs'], fn: async t => {
     await t.open({view: 'settings'}); await t.page.locator('.cc-nav').getByRole('button', {name: 'Project location'}).click(); assert.ok(await t.page.locator('form.narrow .btn.primary').isDisabled());
@@ -158,7 +160,7 @@ module.exports = suite('explorer', [
   }},
   {name: 'kanban: saved sections become the columns in position order; shared statuses and unmapped statuses are explained (mocked)', boardMode: 'kanban', needs: ['cards'], allowResourceErrors: true, fn: async t => {
     const P = t.data.projectId; const secs = [{id: 'sec-b', project_id: P, name: 'Doing', position: 2, status: 'running'}, {id: 'sec-a', project_id: P, name: 'Backlog', position: 1, status: 'ready'}, {id: 'sec-c', project_id: P, name: 'Also ready', position: 3, status: 'ready'}];
-    await t.page.route(/\/api\/projects\/[^/]+\/sections$/, r => r.request().method() === 'GET' ? json(r, secs) : r.continue()); await t.open(); await t.page.locator('.k-col').first().waitFor();
+    await fake(t.page).route(['GET /api/projects/{project}/sections'], r => r.request().method() === 'GET' ? json(r, secs) : r.continue()); await t.open(); await t.page.locator('.k-col').first().waitFor();
     assert.deepEqual(await t.page.locator('.k-col:not(.k-unmapped) .k-head .badge').evaluateAll(es => es.map(e => e.textContent.trim())), ['Backlog', 'Doing', 'Also ready']); assert.match(await t.page.locator('.k-col[data-section="sec-c"]').innerText(), /cards show in Backlog/);
     const now = (await getJson(`${BASE}api/projects/${encodeURIComponent(P)}/cards`)).filter(c => c.status !== 'archived'); const mapped = new Set(['ready', 'running']); const un = now.filter(c => !mapped.has(c.status));
     if (un.length) { assert.equal(await t.page.locator('.k-unmapped [data-card]').count(), un.length); assert.match(await t.page.locator('.k-unmapped').innerText(), /not a drop target/); }
@@ -267,7 +269,7 @@ module.exports = suite('explorer', [
     await t.page.mouse.move(box.x + box.width / 2, box.y + 60); await t.page.keyboard.down('Control'); await t.page.mouse.wheel(0, -200); await t.page.keyboard.up('Control'); assert.ok((await tf()).k > 1, 'Ctrl+wheel did not zoom');
   }},
   {name: 'graph: a cycle and a missing parent are drawn and explained (mocked board)', boardMode: 'graph', needs: ['cards'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    await t.page.route(/\/api\/board\?/, async r => { const resp = await r.fetch(); const b = await resp.json(); const [x, y] = b.cards; b.cards = [{...x, ...cardMoves.ready, dependencies: [y.id]}, {...y, ...cardMoves.ready, dependencies: [x.id, 'card-ghost-0000']}]; b.decisions = []; await json(r, b); });
+    await fake(t.page).route(['GET /api/board'], async r => { const resp = await r.fetch(); const b = await resp.json(); const [x, y] = b.cards; b.cards = [{...x, ...cardMoves.ready, dependencies: [y.id]}, {...y, ...cardMoves.ready, dependencies: [x.id, 'card-ghost-0000']}]; b.decisions = []; await json(r, b); }, {url: /\/api\/board\?/});
     await t.open(); await t.page.locator('.graph [data-node]').first().waitFor(); assert.match(await t.page.locator('[data-graph-note=cycle]').innerText(), /Dependency cycle/); assert.equal(await t.page.locator('.graph path.edge.cycle').count(), 1); assert.match(await t.page.locator('[data-graph-note=missing]').innerText(), /1 dependency target is not among the loaded cards/);
     assert.equal(await t.page.locator('.graph [data-node].missing').count(), 1); assert.equal(await t.page.locator('.graph [data-node]').count(), 3); assert.equal((await t.page.locator('.graph [data-node].missing').getAttribute('aria-disabled')), 'true');
     await t.page.getByText('Connectors as a list').click(); assert.match(await t.page.locator('.graph-list').innerText(), /cycle/); await t.shot('ex-graph-cycle.png');

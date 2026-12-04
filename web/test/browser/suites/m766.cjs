@@ -1,5 +1,7 @@
 const {suite, assert} = require('../lib.cjs');
-const {json} = require('./_shared.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm766');
+const {json, emptyCardRead} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 
 const session = 'ses-m766';
@@ -13,21 +15,21 @@ module.exports = suite('m766', [
     const calls = [];
     const rewind = reverted => { transcripts[session] = entries.map(e => ({...e, reverted, redoable: reverted})); };
     H.fakeChat(t, {sessions: [H.SESS(session, 'Rewind demo')], transcript: transcripts});
-    await t.page.route(/\/api\/checkpoints\?session=/, r => json(r, [checkpoint]));
-    await t.page.route('**/api/checkpoints/cp-m766/diff', r => {
+    await fake(t.page).route(['GET /api/checkpoints'], r => json(r, [checkpoint]), {url: /\/api\/checkpoints\?session=/});
+    await fake(t.page).route(['GET /api/checkpoints/{id}/diff'], r => {
       calls.push('diff');
       return json(r, {diff: '-edited\n+original\n', restored: ['notes.txt'], kept: ['manual.txt'], conflicts: ['manual.txt']});
-    });
-    await t.page.route('**/api/checkpoints/cp-m766/restore', r => {
+    }, {url: '**/api/checkpoints/cp-m766/diff'});
+    await fake(t.page).route(['POST /api/checkpoints/{id}/restore'], r => {
       calls.push(r.request().postDataJSON());
       rewind(true);
       return json(r, {restored: ['notes.txt'], kept: ['manual.txt'], conflicts: ['manual.txt']});
-    });
-    await t.page.route(/\/api\/sessions\/ses-m766\/(undo|redo)$/, r => {
+    }, {url: '**/api/checkpoints/cp-m766/restore'});
+    await fake(t.page).route(['POST /api/sessions/{id}/redo', 'POST /api/sessions/{id}/undo'], r => {
       const verb = r.request().url().split('/').at(-1);
       calls.push(verb); rewind(verb === 'undo');
       return json(r, {restored: ['notes.txt'], kept: [], conflicts: []});
-    });
+    }, {url: /\/api\/sessions\/ses-m766\/(undo|redo)$/});
     await H.chatOpen(t); await H.pick(t, 'Record in session', /Rewind demo/);
     await t.page.getByRole('button', {name: 'Restore to before this'}).click();
     const dialog = t.page.getByRole('dialog', {name: 'Restore to before this'});
@@ -51,19 +53,19 @@ module.exports = suite('m766', [
   }},
   {name: 'm766 viewer chat cannot access the restore action', needs: ['project'], noWaitRows: true, fn: async t => {
     H.fakeChat(t, {sessions: [H.SESS(session, 'Rewind demo')], transcript: {[session]: entries}});
-    await t.page.route('**/api/auth/state', r => json(r, {required: true, has_users: true, principal: {id: 'viewer', name: 'Viewer', role: 'viewer'}}));
-    await t.page.route(/\/api\/checkpoints\?session=/, () => { throw new Error('Viewer requested operator checkpoints'); });
+    await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required: true, env_forced: false, has_users: true, principal: {id: 'viewer', name: 'Viewer', role: 'viewer'}}));
+    await fake(t.page).route(['GET /api/checkpoints'], () => { throw new Error('Viewer requested operator checkpoints'); }, {url: /\/api\/checkpoints\?session=/});
     await H.chatOpen(t); await H.pick(t, 'Record in session', /Rewind demo/);
     await H.conv(t).getByText('Notes updated.').waitFor();
     assert.equal(await t.page.getByRole('button', {name: 'Restore to before this'}).count(), 0);
   }},
   {name: 'm766 card attempt: restore and redo from a Zen tool group', needs: ['project'], fn: async t => {
     const project = t.data.projectId;
-    const card = {id: 'card-m766', project_id: project, title: 'Card rewind demo', status: 'review', priority: 1, dependencies: [], created_at: at};
+    const card = {id: 'card-m766', project_id: project, title: 'Card rewind demo', body: '', status: 'review', priority: 1, dependencies: [], created_at: at};
     const result = {restored: ['notes.txt'], kept: [], conflicts: []};
-    await t.page.route(/\/api\/board\?/, r => json(r, {cards: [card], decisions: []}));
-    await t.page.route(new RegExp(`/api/projects/${project}/cards(\\?.*)?$`), r => json(r, [card]));
-    await t.page.route(/\/api\/cards\/card-m766(\/[a-z-]+)?$/, r => {
+    await fake(t.page).route(['GET /api/board'], r => json(r, {cards: [card], decisions: []}), {url: /\/api\/board\?/});
+    await fake(t.page).route(['GET /api/projects/{project}/cards'], r => json(r, [card]), {url: new RegExp(`/api/projects/${project}/cards(\\?.*)?$`)});
+    await fake(t.page).route(['GET /api/cards/{card}', 'GET /api/cards/{card}/attempts', 'GET /api/cards/{card}/best-of', 'GET /api/cards/{card}/budget', 'GET /api/cards/{card}/children', 'GET /api/cards/{card}/events', 'GET /api/cards/{card}/patch', 'GET /api/cards/{card}/transcript', 'GET /api/cards/{card}/workspace', 'GET /api/cards/{id}/spending'], r => { const empty = emptyCardRead(r); if (empty) return empty;
       const path = new URL(r.request().url()).pathname;
       if (path.endsWith('/transcript')) return json(r, {
         session: H.SESS(session, 'Attempt', 'completed'), runs: [session], entries: [
@@ -71,12 +73,12 @@ module.exports = suite('m766', [
         ],
       });
       return json(r, path.endsWith('/card-m766') ? card : /\/(events|patch|attempts)$/.test(path) ? [] : path.endsWith('/best-of') ? null : {}); // a card with no best-of batch reads null, as the controller answers
-    });
-    await t.page.route('**/api/checks/card-m766', r => json(r, []));
-    await t.page.route('**/api/checkpoints?card=card-m766', r => json(r, [{...checkpoint, card_id: card.id, attempt_id: 'attempt-m766', message_index: null}]));
-    await t.page.route('**/api/checkpoints/cp-m766/diff', r => json(r, {...result, diff: '-edited\n+original\n'}));
-    await t.page.route('**/api/checkpoints/cp-m766/restore', r => json(r, result));
-    await t.page.route('**/api/sessions/ses-m766/redo', r => json(r, result));
+    }, {url: /\/api\/cards\/card-m766(\/[a-z-]+)?$/});
+    await fake(t.page).route(['GET /api/checks/{card}'], r => json(r, []), {url: '**/api/checks/card-m766'});
+    await fake(t.page).route(['GET /api/checkpoints'], r => json(r, [{...checkpoint, card_id: card.id, attempt_id: 'attempt-m766', message_index: null}]), {url: '**/api/checkpoints?card=card-m766'});
+    await fake(t.page).route(['GET /api/checkpoints/{id}/diff'], r => json(r, {...result, diff: '-edited\n+original\n'}), {url: '**/api/checkpoints/cp-m766/diff'});
+    await fake(t.page).route(['POST /api/checkpoints/{id}/restore'], r => json(r, result), {url: '**/api/checkpoints/cp-m766/restore'});
+    await fake(t.page).route(['POST /api/sessions/{id}/redo'], r => json(r, result), {url: '**/api/sessions/ses-m766/redo'});
     await t.open({view: 'board'}); await t.openDrawer(card.title);
     const transcript = t.page.locator('[data-card-transcript]');
     const zen = transcript.getByRole('button', {name: 'Zen'});

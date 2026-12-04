@@ -4,6 +4,8 @@
 // (scratch.sh sets ENTROPY_GITLAB_API to it; the fake is started inside the test).
 const http = require('node:http');
 const {suite, assert, BASE} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'forge');
 const {json} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 const {pick} = H;
@@ -28,7 +30,7 @@ function fakeForge(t, {settings = null, token = null, issues = [], mrs = [], lin
   const err = r => json(r, {error: st.token}, 400);
   const paged = (list, pg) => { const p = Number(pg || 1), s = (p - 1) * perPage, items = list.slice(s, s + perPage); return {items, next: s + perPage < list.length ? p + 1 : null}; };
   const mkLink = (card_id, kind, gitlab_project, iid) => { const src = (kind === 'issue' ? st.issues : st.mrs).find(x => x.iid === iid); const l = {id: 'flnk-' + (++st.n), card_id, project_id: P(t), kind, gitlab_project, iid, web_url: src?.web_url ?? '', title: src?.title ?? '', state: src?.merged ? 'merged' : src?.state ?? 'opened', created_at: new Date().toISOString(), updated_at: new Date().toISOString()}; st.links.push(l); return l; };
-  t.page.route(/\/api\/(projects\/[^/]+\/forge(\/links|\/sync)?|forge\/.*|cards\/[^/]+\/forge(\/link|\/import)?)(\?.*)?$/, async r => {
+  fake(t.page).route(['POST /api/cards/{card}/forge/import', 'POST /api/cards/{card}/forge/link', 'GET /api/forge/branches', 'GET /api/forge/comments', 'GET /api/forge/issues', 'DELETE /api/forge/links/{id}', 'GET /api/forge/merge_requests', 'GET /api/forge/projects', 'GET /api/forge/whoami', 'GET /api/projects/{project}/forge', 'PUT /api/projects/{project}/forge', 'GET /api/projects/{project}/forge/links', 'POST /api/projects/{project}/forge/sync'], async r => {
     const req = r.request(), m = req.method(), u = new URL(req.url()), p = u.pathname.replace('/api', ''), q = u.searchParams, body = req.postData() ? JSON.parse(req.postData()) : null;
     if (m === 'GET') st.gets.push(p + u.search); else st.calls.push({m, path: p, body});
     let x;
@@ -57,7 +59,7 @@ function fakeForge(t, {settings = null, token = null, issues = [], mrs = [], lin
     }
     if ((x = /^\/cards\/([^/]+)\/forge$/.exec(p))) return json(r, st.links.filter(l => l.card_id === x[1]));
     return r.continue();
-  });
+  }, {url: /\/api\/(projects\/[^/]+\/forge(\/links|\/sync)?|forge\/.*|cards\/[^/]+\/forge(\/link|\/import)?)(\?.*)?$/});
   return st;
 }
 const OK_TOKEN = {username: 'ana', name: 'Ana Admin'};

@@ -5,12 +5,14 @@
 // end (first owner, switch on, viewer, 403, sign out, last owner refused, switch off). Never run the WRITE test against a controller you keep:
 // it creates the first owner, which closes POST /api/auth/setup for good.
 const {suite, assert, BASE} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm730');
 const {json} = require('./_shared.cjs');
 
 const noOverflow = async t => { const w = await t.page.evaluate(() => document.documentElement.scrollWidth); assert.ok(w <= t.vp.width, 'page overflows horizontally: ' + w + ' > ' + t.vp.width); };
 const call = async (method, path, body, cookie) => { const r = await fetch(BASE + 'api' + path, {method, headers: {'Content-Type': 'application/json', ...(cookie ? {Cookie: cookie} : {})}, body: body ? JSON.stringify(body) : undefined}); const x = await r.text(); let j; try { j = JSON.parse(x); } catch { j = x; } return {status: r.status, body: j}; };
-const STATE = (o = {}) => ({required: true, env_forced: false, has_users: true, principal: null, ...o});
-const mockState = (t, get) => t.page.route(/\/api\/auth\/state$/, r => json(r, typeof get === 'function' ? get() : get));
+const STATE = (o = {}) => ({required: true, env_forced: false, has_users: true, principal: null, route_hints: null, ...o});
+const mockState = (t, get) => fake(t.page).route(['GET /api/auth/state'], r => json(r, typeof get === 'function' ? get() : get));
 const gate = t => t.page.locator('[data-signin]');
 const signinForm = t => gate(t).getByRole('form', {name: /Sign in|Create the first owner/});
 // The Control Center section by keyboard-free click, after the view is open.
@@ -32,7 +34,7 @@ module.exports = suite('m730', [
   {name: 'm730 gate: sign-in on and nobody signed in shows only the sign-in screen; it fits 360px; keyboard; a wrong password shows the controller refusal inline', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     let signedIn = false; const logins = [];
     await mockState(t, () => STATE({principal: signedIn ? {id: 'p1', name: 'ana', role: 'admin'} : null}));
-    await t.page.route(/\/api\/auth\/login$/, r => { const b = JSON.parse(r.request().postData() || '{}'); logins.push(b.name); if (b.password !== 'right-pass') return json(r, {error: 'invalid credentials'}, 401); signedIn = true; return json(r, {token: 'tok', principal: {id: 'p1', name: 'ana', role: 'admin'}, created_at: 'now'}); });
+    await fake(t.page).route(['POST /api/auth/login'], r => { const b = JSON.parse(r.request().postData() || '{}'); logins.push(b.name); if (b.password !== 'right-pass') return json(r, {error: 'invalid credentials'}, 401); signedIn = true; return json(r, {token: 'tok', principal: {id: 'p1', name: 'ana', role: 'admin'}, created_at: '2026-12-01T10:00:00Z'}); });
     await openApp(t, 'queue'); await gate(t).waitFor();
     assert.equal(await t.page.locator('.topbar, .rail, .foot, #view-panel').count(), 0, 'the app shows behind the sign-in screen');
     assert.equal(await t.page.getByRole('heading', {level: 1}).innerText(), 'Sign in');
@@ -52,8 +54,8 @@ module.exports = suite('m730', [
   {name: 'm730 expired: a 401 from any call returns to sign-in with the view kept; signing in lands back on that view', viewports: ['desktop'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     let phase = 'in';
     await mockState(t, () => STATE({principal: phase === 'in' ? {id: 'p1', name: 'ana', role: 'operator'} : null}));
-    await t.page.route(/\/api\/auth\/login$/, r => { phase = 'in'; return json(r, {token: 'x', principal: {id: 'p1', name: 'ana', role: 'operator'}, created_at: 'now'}); });
-    await t.page.route(/\/api\/sessions(\?.*)?$/, r => (phase === 'out' ? json(r, {error: 'sign in required'}, 401) : r.continue()));
+    await fake(t.page).route(['POST /api/auth/login'], r => { phase = 'in'; return json(r, {token: 'x', principal: {id: 'p1', name: 'ana', role: 'operator'}, created_at: '2026-12-01T10:00:00Z'}); });
+    await fake(t.page).route(['GET /api/sessions'], r => (phase === 'out' ? json(r, {error: 'sign in required'}, 401) : r.continue()));
     await openApp(t, 'sessions'); await t.page.locator('[data-user-btn]').waitFor();
     assert.match(await t.page.locator('[data-user-btn]').getAttribute('aria-label'), /Signed in as ana, operator/);
     phase = 'out'; await gate(t).waitFor({timeout: 12000});
@@ -65,8 +67,8 @@ module.exports = suite('m730', [
   {name: 'm730 roles: a viewer sees admin and operator actions disabled with a reason; the header menu works by keyboard; a 403 that still reaches a component shows the controller text', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     let out = false;
     await mockState(t, () => STATE({principal: out ? null : {id: 'v', name: 'vera', role: 'viewer'}}));
-    await t.page.route(/\/api\/auth\/logout$/, r => { out = true; return json(r, {signed_out: true}); });
-    await t.page.route(/\/api\/projects$/, r => (r.request().method() === 'POST' ? json(r, {error: 'the operator role is required', required: 'operator', role: 'viewer'}, 403) : r.continue()));
+    await fake(t.page).route(['POST /api/auth/logout'], r => { out = true; return json(r, {signed_out: true}); });
+    await fake(t.page).route(['GET /api/projects', 'POST /api/projects'], r => (r.request().method() === 'POST' ? json(r, {error: 'the operator role is required', required: 'operator', role: 'viewer'}, 403) : r.continue()));
     await openApp(t, 'settings'); await t.page.locator('.cc-nav').getByRole('button', {name: 'Providers', exact: true}).click();
     const add = t.page.getByRole('button', {name: 'Add provider', exact: true}); await add.waitFor(); assert.ok(await add.isDisabled(), 'Add provider is enabled for a viewer');
     const why = t.page.locator('[data-role-need=admin]').first(); assert.match(await why.textContent(), /Needs the admin role[\s\S]*vera[\s\S]*viewer/);
@@ -93,7 +95,7 @@ module.exports = suite('m730', [
   {name: 'm730 access: no user yet shows the first-owner form; an owner sees the switch with its reason, the user list and the add form; env_forced disables turning it off; a non-owner sees only the account; 360px', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     let st = STATE({required: false, has_users: false});
     await mockState(t, () => st);
-    await t.page.route(/\/api\/auth\/users$/, r => json(r, [{id: 'o', name: 'ana', role: 'owner'}, {id: 'v', name: 'a-very-long-viewer-name-that-must-wrap-at-360px', role: 'viewer'}]));
+    await fake(t.page).route(['GET /api/auth/users'], r => json(r, [{id: 'o', name: 'ana', role: 'owner'}, {id: 'v', name: 'a-very-long-viewer-name-that-must-wrap-at-360px', role: 'viewer'}]));
     await openApp(t, 'settings'); await access(t);
     assert.equal(await gate(t).count(), 0, 'sign-in off must not show the gate');
     assert.equal(await t.page.locator('[data-user-btn]').count(), 0, 'nobody is signed in, so the header shows no user');

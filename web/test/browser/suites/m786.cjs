@@ -1,4 +1,6 @@
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm786');
 const {json} = require('./_shared.cjs');
 
 module.exports = suite('m786', [
@@ -9,8 +11,8 @@ module.exports = suite('m786', [
       let goal;
       const detail = () => t.page.locator('[data-goal-detail]');
       const goals = t.page.locator('[data-goals]');
-      await t.page.route(`**/api/projects/${projectId}/agents`, r => json(r, [{name: 'Release keeper'}]));
-      await t.page.route(`**/api/projects/${projectId}/goals`, r => {
+      await fake(t.page).route(['GET /api/projects/{project}/agents'], r => json(r, [{name: 'Release keeper'}]), {url: `**/api/projects/${projectId}/agents`});
+      await fake(t.page).route(['GET /api/projects/{project}/goals', 'POST /api/projects/{project}/goals'], r => {
         const req = r.request();
         if (req.method() === 'GET') return json(r, goal ? [goal] : []);
         assert.equal(req.method(), 'POST');
@@ -24,16 +26,16 @@ module.exports = suite('m786', [
           cards: [{id: linked.id, title: linked.title, status: linked.status}],
           spend: {known_usd: 0, priced_calls: 0, unpriced_calls: 0}};
         return json(r, goal, 201);
-      });
-      await t.page.route('**/api/goals/goal-m786*', r => {
+      }, {url: `**/api/projects/${projectId}/goals`});
+      await fake(t.page).route(['PUT /api/goals/{id}'], r => {
         const req = r.request();
         assert.equal(req.method(), 'PUT');
         const body = req.postDataJSON();
         assert.equal(body.objective, 'Ship the demo and check logs.');
         goal.objective = body.objective;
         return json(r, goal);
-      });
-      await t.page.route('**/api/goals/goal-m786/*', r => {
+      }, {url: '**/api/goals/goal-m786*'});
+      await fake(t.page).route(['POST /api/goals/{id}/complete', 'POST /api/goals/{id}/pause', 'POST /api/goals/{id}/run'], r => {
         const req = r.request();
         assert.equal(req.method(), 'POST');
         switch (new URL(req.url()).pathname.split('/').at(-1)) {
@@ -49,7 +51,7 @@ module.exports = suite('m786', [
           default: throw new Error('unexpected goal action');
         }
         return json(r, goal);
-      });
+      }, {url: '**/api/goals/goal-m786/*'});
       await t.open();
       await goals.getByText('No standing goals').waitFor();
       await goals.getByRole('button', {name: 'New goal'}).click();
@@ -90,20 +92,20 @@ module.exports = suite('m786', [
     }},
   {name: 'm786 board shows a missing goals endpoint honestly', needs: ['project'],
     allowResourceErrors: true, fn: async t => {
-      await t.page.route(`**/api/projects/${t.data.projectId}/goals`, r => json(r, {error: 'not found'}, 404));
+      await fake(t.page).route(['GET /api/projects/{project}/goals'], r => json(r, {error: 'not found'}, 404), {url: `**/api/projects/${t.data.projectId}/goals`});
       await t.open();
       await t.page.locator('[data-goals]').getByRole('status').getByText('This controller does not provide standing goals.').waitFor();
     }},
   {name: 'm786 viewer can read a budget-paused goal but cannot change it', needs: ['project'], fn: async t => {
-    await t.page.route('**/api/auth/state', r => json(r, {required: true, has_users: true,
+    await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required: true, env_forced: false, has_users: true,
       principal: {id: 'viewer', name: 'Viewer', role: 'viewer'}}));
-    await t.page.route(`**/api/projects/${t.data.projectId}/goals`, r => json(r, [{
+    await fake(t.page).route(['GET /api/projects/{project}/goals'], r => json(r, [{
       id: 'goal-paused', title: 'Budget pause', objective: 'Review the release.', owner: 'keeper',
       status: 'active', criteria: [{id: 1, text: 'Review accepted', checked: false}],
       notes: [], cards: [], schedule: {enabled: true, next_at: '2026-12-03T10:00:00Z'},
       limit_usd: 1, spend: {known_usd: 1, priced_calls: 1, unpriced_calls: 0},
       budget_pause: 'Goal limit reached.',
-    }]));
+    }]), {url: `**/api/projects/${t.data.projectId}/goals`});
     await t.open();
     const goals = t.page.locator('[data-goals]');
     await goals.getByText('Paused by spending limit').waitFor();

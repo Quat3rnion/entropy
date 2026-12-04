@@ -5,6 +5,8 @@
 // controller would answer is mocked with page.route (a real PNG made here), and the stream is fed through window.__sse as in m726/m731.
 const zlib = require('zlib');
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm732');
 const {json} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 const {conv, composer, chatOpen, noOverflow, SESS} = H;
@@ -50,7 +52,7 @@ const rec = (id, name, mime, size, kind = 'upload') => ({id, session_id: SID, na
 // A stateful fake of the attachment routes: upload list and POST, GET /api/attachments/:id and its /content. bytes: id -> Buffer | {status} | {delay, body}.
 function fakeAtt(t, {records = [], bytes = {}} = {}) {
   const st = {list: records.map(r => ({...r})), posts: [], recGets: [], contentGets: [], n: 0, bytes: {...bytes}};
-  t.page.route(/\/api\/chat\/attachments(\?.*)?$/, async r => {
+  fake(t.page).route(['GET /api/chat/attachments', 'POST /api/chat/attachments'], async r => {
     const req = r.request(), u = new URL(req.url());
     if (req.method() === 'GET') return json(r, st.list.filter(x => x.session_id === u.searchParams.get('session')));
     if (req.method() === 'POST') {
@@ -59,7 +61,7 @@ function fakeAtt(t, {records = [], bytes = {}} = {}) {
     }
     return r.continue();
   });
-  t.page.route(/\/api\/attachments\/([^/?]+)(\/content)?$/, async r => {
+  fake(t.page).route(['GET /api/attachments/{id}', 'GET /api/attachments/{id}/content'], async r => {
     const u = new URL(r.request().url()), parts = u.pathname.split('/'), id = parts[3], content = parts[4] === 'content';
     if (!content) { st.recGets.push(id); const x = st.list.find(a => a.id === id); return x ? json(r, x) : json(r, {error: `attachment ${id} not found`}, 404); }
     st.contentGets.push(id); const b = st.bytes[id];
@@ -68,7 +70,7 @@ function fakeAtt(t, {records = [], bytes = {}} = {}) {
     if (b.delay) await new Promise(res => setTimeout(res, b.delay));
     const x = st.list.find(a => a.id === id);
     return r.fulfill({status: 200, contentType: x?.mime || 'image/png', body: b.body ?? b});
-  });
+  }, {url: /\/api\/attachments\/([^/?]+)(\/content)?$/});
   return st;
 }
 const RECS = [rec('att-a', 'diagram.png', 'image/png', PNG_A.length), rec('att-b', 'portrait.png', 'image/png', PNG_B.length), rec('att-txt', 'notes.txt', 'text/plain', 1234),
@@ -136,7 +138,7 @@ module.exports = suite('m732', [
   {name: 'm732 answer images: attachment: and screenshot addresses draw; external images are never requested and show a muted line with the link', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const hits = []; t.page.on('request', r => { if (/tracker\.example|cdn\.example/.test(r.url())) hits.push(r.url()); });
     await t.page.addInitScript(STREAM); H.fakeChat(t, {}); fakeAtt(t, {records: RECS, bytes: BYTES});
-    t.page.route(new RegExp(`/api/screenshots/${SHOT}$`), r => r.fulfill({status: 200, contentType: 'image/png', body: PNG_B}));
+    fake(t.page).route(['GET /api/screenshots/{id}'], r => r.fulfill({status: 200, contentType: 'image/png', body: PNG_B}), {url: new RegExp(`/api/screenshots/${SHOT}$`)});
     await chatOpen(t); await ask(t, 'draw');
     const text = `Result:\n\n![Weekly chart](attachment:att-c)\n\n![page](/api/screenshots/${SHOT})\n\n![pixel](https://tracker.example/p.png?u=1)\n\n![inline](data:image/png;base64,iVBORw0KGgo=)\n\n![bad](attachment:../../etc/passwd)\n\nDone.`;
     await ev(t, 'delta', text); await ev(t, 'done', DONE(text)); await done(t);
@@ -155,7 +157,7 @@ module.exports = suite('m732', [
   {name: 'm732 tool rows: a generated image shows in the summary and the expanded row; a screenshot uses its attachment_id; both open the lightbox', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await t.page.addInitScript(STREAM); H.fakeChat(t, {});
     const st = fakeAtt(t, {records: [rec('att-gen1', 'fox.png', 'image/png', PNG_C.length, 'generated'), rec('att-shot1', 'screenshot.png', 'image/png', PNG_A.length, 'screenshot')], bytes: {'att-gen1': PNG_C, 'att-shot1': PNG_A}});
-    let legacyShot = 0; t.page.route(/\/api\/screenshots\//, r => { legacyShot++; return r.fulfill({status: 200, contentType: 'image/png', body: PNG_B}); });
+    let legacyShot = 0; fake(t.page).route(['GET /api/screenshots/{id}'], r => { legacyShot++; return r.fulfill({status: 200, contentType: 'image/png', body: PNG_B}); });
     await chatOpen(t); await ask(t, 'make a fox');
     await ev(t, 'tool_call', {id: 'g1', name: 'provider_image_generate', arguments: {prompt: 'a red fox in snow'}});
     await ev(t, 'tool_result', {id: 'g1', name: 'provider_image_generate', output: 'image generated via gemini (image/png, ~9000 bytes).\nattachment_id: att-gen1\nembed: ![A red fox in snow](attachment:att-gen1)'});
@@ -179,7 +181,7 @@ module.exports = suite('m732', [
   {name: 'm732 zen: the collapsed work line shows a strip of the images its steps made; answer images stay visible; a strip image opens the lightbox', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await t.page.addInitScript(STREAM); await t.page.addInitScript(ZEN_ON); H.fakeChat(t, {});
     fakeAtt(t, {records: [rec('att-gen1', 'fox.png', 'image/png', PNG_C.length, 'generated'), rec('att-c', 'chart.png', 'image/png', PNG_A.length, 'generated')], bytes: {'att-gen1': PNG_C, 'att-c': PNG_A}});
-    t.page.route(new RegExp(`/api/screenshots/${SHOT}$`), r => r.fulfill({status: 200, contentType: 'image/png', body: PNG_B}));
+    fake(t.page).route(['GET /api/screenshots/{id}'], r => r.fulfill({status: 200, contentType: 'image/png', body: PNG_B}), {url: new RegExp(`/api/screenshots/${SHOT}$`)});
     await chatOpen(t); await ask(t, 'images');
     await ev(t, 'tool_call', {id: 'g1', name: 'provider_image_generate', arguments: {prompt: 'fox'}}); await ev(t, 'tool_result', {id: 'g1', name: 'provider_image_generate', output: 'attachment_id: att-gen1\nembed: ![Fox](attachment:att-gen1)'});
     await ev(t, 'tool_call', {id: 'b1', name: 'browser', arguments: {action: 'screenshot'}}); await ev(t, 'tool_result', {id: 'b1', name: 'browser', output: JSON.stringify({id: SHOT, title: 'Example Domain'})});

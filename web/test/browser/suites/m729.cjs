@@ -3,7 +3,9 @@
 // transcripts follow the same setting. The stream is fed one event at a time through window.__sse (as in m726/m728); transcripts are mocked
 // with page.route. Writes stay blocked.
 const {suite, assert} = require('../lib.cjs');
-const {json} = require('./_shared.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm729');
+const {json, emptyCardRead} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 const {conv, composer, chatOpen, noOverflow} = H;
 
@@ -137,16 +139,16 @@ module.exports = suite('m729', [
     await t.page.addInitScript(ZEN_ON);
     const p = t.data.projectId, at = '2026-12-01T10:00:00Z';
     const cards = [{id: 'card-m729-ran', project_id: p, title: 'Card in zen', body: '', status: 'review', priority: 1, dependencies: [], created_at: at}];
-    const S = {id: 'ses-m729-run', agent: 'coder', project: p, goal: 'card run', status: 'completed', created_at: at, updated_at: at};
+    const S = {id: 'ses-m729-run', agent: 'coder', project: p, profile_id: 'general', goal: 'card run', status: 'completed', created_at: at, updated_at: at};
     const entries = [{at, role: 'user', text: 'Fix the login form.'}, {at, role: 'assistant', text: 'I will read the **form** first.'},
       {at, role: 'tool', text: JSON.stringify({name: 'read', arguments: {path: 'web/login.svelte'}, output: '     1\t<form>\n'})},
       {at, role: 'tool', text: JSON.stringify({name: 'managed_shell', arguments: {command: 'npm test'}, output: 'error: exit 1'})},
       {at, role: 'tool', text: 'legacy plain output'}, {at, role: 'assistant', text: 'Done.'}];
-    t.page.route(/\/api\/board\?/, r => json(r, {cards, decisions: []}));
-    t.page.route(new RegExp(`/api/projects/${p}/cards(\\?.*)?$`), r => json(r, cards));
-    t.page.route(/\/api\/cards\/card-m729-ran(\/[a-z-]+)?$/, r => { const u = r.request().url(); return json(r, /\/(events|patch|attempts)$/.test(u) ? [] : u.endsWith('card-m729-ran') ? cards[0] : u.endsWith('/best-of') ? null : {}); }); // a card with no best-of batch reads null, as the controller answers
-    t.page.route(/\/api\/checks\/card-m729-ran$/, r => json(r, []));
-    t.page.route(/\/api\/cards\/card-m729-ran\/transcript(\?.*)?$/, r => json(r, {session: S, runs: [S.id], entries}));
+    fake(t.page).route(['GET /api/board'], r => json(r, {cards, decisions: []}), {url: /\/api\/board\?/});
+    fake(t.page).route(['GET /api/projects/{project}/cards'], r => json(r, cards), {url: new RegExp(`/api/projects/${p}/cards(\\?.*)?$`)});
+    fake(t.page).route(['GET /api/cards/{card}', 'GET /api/cards/{card}/attempts', 'GET /api/cards/{card}/best-of', 'GET /api/cards/{card}/budget', 'GET /api/cards/{card}/children', 'GET /api/cards/{card}/events', 'GET /api/cards/{card}/patch', 'GET /api/cards/{card}/workspace', 'GET /api/cards/{id}/spending'], r => { const empty = emptyCardRead(r); if (empty) return empty; const u = r.request().url(); return json(r, /\/(events|patch|attempts)$/.test(u) ? [] : u.endsWith('card-m729-ran') ? cards[0] : u.endsWith('/best-of') ? null : {}); }, {url: /\/api\/cards\/card-m729-ran(\/[a-z-]+)?$/}); // a card with no best-of batch reads null, as the controller answers
+    fake(t.page).route(['GET /api/checks/{card}'], r => json(r, []), {url: /\/api\/checks\/card-m729-ran$/});
+    fake(t.page).route(['GET /api/cards/{card}/transcript'], r => json(r, {session: S, runs: [S.id], entries}), {url: /\/api\/cards\/card-m729-ran\/transcript(\?.*)?$/});
     await t.open({view: 'board'}); await t.openDrawer('Card in zen');
     const tr = t.page.locator('[data-card-transcript]'); await tr.locator('[data-transcript-count]').waitFor();
     if ((await tr.getAttribute('open')) === null) await tr.locator('summary').click();
@@ -161,7 +163,7 @@ module.exports = suite('m729', [
     // Sessions view, same setting.
     H.fakeChat(t, {sessions: [H.SESS('ses-m729s', 'Session in zen', 'completed')], transcript: {'ses-m729s': [{at, role: 'user', text: 'status?'},
       {at, role: 'tool', text: JSON.stringify({name: 'git_status', arguments: {}, output: ' M src/lib.rs\n'})}, {at, role: 'tool', text: 'old plain output'}, {at, role: 'assistant', text: 'One file changed.'}]}});
-    t.page.route(/\/api\/sessions\/ses-m729s\/injections$/, r => json(r, []));
+    fake(t.page).route(['GET /api/sessions/{session}/injections'], r => json(r, []), {url: /\/api\/sessions\/ses-m729s\/injections$/});
     if (t.vp.width <= 760) await t.page.getByRole('button', {name: 'Close inspector'}).click().catch(() => {});
     await t.go('sessions'); await t.page.getByRole('button', {name: /Session in zen/}).first().click();
     const list = t.page.locator('ol.transcript'); await list.locator('[data-zen-work]').waitFor();
@@ -175,22 +177,22 @@ module.exports = suite('m729', [
   {name: 'm729 queue: items are listed oldest first with kind, a resolved name, the project and a relative time; Cancel is two-step, calls DELETE /api/queue/:id and reloads', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const p = t.data.projectId, old = new Date(Date.now() - 3 * 3600e3).toISOString(), mid = new Date(Date.now() - 20 * 60e3).toISOString(), now = new Date(Date.now() - 30e3).toISOString();
     const P1 = {id: 'prv-q1', name: 'Main', kind: 'hosted', model: 'm', models: ['m'], endpoint: 'https://m.example/v1', protocol: 'openai', auth: {type: 'none'}, enabled: true};
-    t.page.route(/\/api\/providers(\/[^/]+\/auth)?$/, r => (r.request().url().endsWith('/auth') ? json(r, {status: 'present'}) : json(r, [P1, P2])));
+    fake(t.page).route(['GET /api/providers', 'GET /api/providers/{id}/auth'], r => (r.request().url().endsWith('/auth') ? json(r, {status: 'present'}) : json(r, [P1, P2])), {url: /\/api\/providers(\/[^/]+\/auth)?$/});
     const st = {deletes: [], gets: 0, items: [
       {id: 'q-1', provider_id: P1.id, kind: 'schedule', target_id: 'sch-prompt', project_id: p, enqueued_at: old},
       {id: 'q-2', provider_id: P1.id, kind: 'schedule', target_id: 'sch-card', project_id: p, enqueued_at: mid},
       {id: 'q-3', provider_id: P1.id, kind: 'schedule', target_id: 'sch-gone', project_id: 'prj-elsewhere99', enqueued_at: now}]};
     const P2 = {...P1, id: 'prv-q2', name: 'Spare'}, other = [{id: 'q-9', provider_id: P2.id, kind: 'card', target_id: 'card-far', project_id: 'prj-broken0001', enqueued_at: now}];
-    t.page.route(/\/api\/queue(\/[^/]+)?$/, r => {
+    fake(t.page).route(['GET /api/queue', 'DELETE /api/queue/{id}'], r => {
       const m = r.request().method(), u = new URL(r.request().url());
       if (m === 'DELETE') { const id = decodeURIComponent(u.pathname.split('/').pop()); st.deletes.push(id); if (id === 'q-3') return json(r, {error: 'queue store is locked'}, 500); st.items = st.items.filter(i => i.id !== id); return json(r, {id, removed: true}); }
       if (u.pathname.endsWith('/queue')) { st.gets++; return json(r, [{provider_id: P1.id, depth: st.items.length, items: st.items}, {provider_id: P2.id, depth: other.length, items: other}]); }
       return r.fallback();
     });
-    t.page.route(/\/api\/schedules(\?.*)?$/, r => json(r, [{id: 'sch-prompt', project_id: p, target: {type: 'prompt', text: 'Summarise the review lane for the standup'}, kind: {type: 'daily', time: '09:00'}, enabled: true},
+    fake(t.page).route(['GET /api/schedules'], r => json(r, [{id: 'sch-prompt', project_id: p, target: {type: 'prompt', text: 'Summarise the review lane for the standup'}, kind: {type: 'daily', time: '09:00'}, enabled: true},
       {id: 'sch-card', project_id: p, card_id: 'card-m729q', target: {type: 'card', id: 'card-m729q'}, kind: {type: 'daily', time: '10:00'}, enabled: true}]));
-    t.page.route(new RegExp(`/api/projects/${p}/cards$`), r => json(r, [{id: 'card-m729q', project_id: p, title: 'Nightly dependency audit', status: 'ready', priority: 1}]));
-    t.page.route(/\/api\/projects\/prj-broken0001\/cards$/, r => json(r, {error: 'card store is locked'}, 500));
+    fake(t.page).route(['GET /api/projects/{project}/cards'], r => json(r, [{id: 'card-m729q', project_id: p, title: 'Nightly dependency audit', body: '', status: 'ready', priority: 1, dependencies: [], created_at: '2026-12-01T10:00:00Z'}]), {url: new RegExp(`/api/projects/${p}/cards$`)});
+    fake(t.page).route(['GET /api/projects/{project}/cards'], r => json(r, {error: 'card store is locked'}, 500), {url: /\/api\/projects\/prj-broken0001\/cards$/});
     await H.cc(t, 'Providers'); const q = t.page.locator('[data-queued-work]'); await q.locator('[data-queue-item]').first().waitFor(); await q.locator('[data-queue-item="q-1"] [data-queue-name]:text("Summarise")').waitFor();
     assert.deepEqual(await q.locator('[data-queue-row="prv-q1"] [data-queue-item]').evaluateAll(es => es.map(e => e.dataset.queueItem)), ['q-1', 'q-2', 'q-3'], 'not in drain order');
     const it = id => q.locator(`[data-queue-item="${id}"]`), txt = (id, sel) => it(id).locator(sel).innerText().then(s => s.trim());

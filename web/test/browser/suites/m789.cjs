@@ -1,4 +1,6 @@
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm789');
 const {json} = require('./_shared.cjs');
 const {noOverflow} = require('./orchestrator.cjs').helpers;
 
@@ -8,43 +10,43 @@ const plans = [{phase:'planner', model:'planner-model', window:50000}, {phase:'e
 const at = '2026-12-02T12:00:00Z';
 
 async function mock(t, role = 'operator', running = false) {
-  const card = {...t.data.cards[0], title:'Planner and editor fixture', status:running ? 'running' : 'ready', plan:null};
+  const card = {...t.data.cards[0], title:'Planner and editor fixture', status:running ? 'running' : 'ready', plan:undefined}; // no plan: the controller omits the field (skip_serializing_if), it never sends null
   const path = `**/api/cards/${card.id}`;
   const profile = {name:'worker', scope:{project:card.project_id}, system_prompt:'Follow the task.', soul_md:'', tool_allow:[], model:''};
   const calls = [];
   let execution = {revision:1};
-  await t.page.route('**/api/auth/state', r => json(r, {required:true, has_users:true, principal:{id:role, name:role, role}}));
-  await t.page.route('**/api/board?*', r => json(r, {cards:[card], decisions:[]}));
-  await t.page.route(`**/api/projects/${card.project_id}/cards`, r => json(r, [card]));
-  await t.page.route(`**/api/projects/${card.project_id}/agents`, r => json(r, [profile]));
-  await t.page.route('**/api/providers', r => json(r, [{id:'fixture', name:'Fixture', enabled:true, model:'default', models:['editor-model']}]));
-  await t.page.route('**/api/providers/fixture/auth', r => json(r, {status:'not_required'}));
-  await t.page.route('**/api/model-routes', r => json(r, [
+  await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required:true, env_forced:false, has_users:true, principal:{id:role, name:role, role}}));
+  await fake(t.page).route(['GET /api/board'], r => json(r, {cards:[card], decisions:[]}), {url: '**/api/board?*'});
+  await fake(t.page).route(['GET /api/projects/{project}/cards'], r => json(r, [card]), {url: `**/api/projects/${card.project_id}/cards`});
+  await fake(t.page).route(['GET /api/projects/{project}/agents'], r => json(r, [profile]), {url: `**/api/projects/${card.project_id}/agents`});
+  await fake(t.page).route(['GET /api/providers'], r => json(r, [{id:'fixture', name:'Fixture', enabled:true, model:'default', models:['editor-model']}]));
+  await fake(t.page).route(['GET /api/providers/{id}/auth'], r => json(r, {status:'not_required'}), {url: '**/api/providers/fixture/auth'});
+  await fake(t.page).route(['GET /api/model-routes'], r => json(r, [
     {key:'architect', project_id:card.project_id, primary:{provider_id:'fixture', model:'planner-model'}, fallbacks:[]},
     {key:'foreign', project_id:'another-project', primary:{provider_id:'fixture', model:'hidden'}, fallbacks:[]},
   ]));
-  await t.page.route('**/api/agents/phase-models', r => {
+  await fake(t.page).route(['PATCH /api/agents/phase-models'], r => {
     const patch = r.request().postDataJSON();
     calls.push(patch); Object.assign(profile, patch);
     return json(r, profile);
   });
-  await t.page.route(path, r => json(r, card));
-  await t.page.route(`${path}/execution`, r => {
+  await fake(t.page).route(['GET /api/cards/{card}'], r => json(r, card), {url: path});
+  await fake(t.page).route(['GET /api/cards/{card}/execution', 'PUT /api/cards/{card}/execution'], r => {
     if (r.request().method() === 'PUT') {
       const patch = r.request().postDataJSON();
       calls.push(patch); execution = {...patch, revision:2};
     }
     return json(r, execution);
-  });
+  }, {url: `${path}/execution`});
   if (running) {
-    await t.page.route(`${path}/transcript`, r => json(r, {
+    await fake(t.page).route(['GET /api/cards/{card}/transcript'], r => json(r, {
       session:{id:'session-phase', status:'running'},
       runs:['session-phase'],
       entries:plans.flatMap((model, i) => [
         {at, role:'run_model', text:JSON.stringify(model)}, {at, role:'assistant', text:i === 0 ? 'Change the sum.' : 'Changed the sum.'},
       ]),
-    }));
-    await t.page.route(`${path}/run-stream`, r => {
+    }), {url: `${path}/transcript`});
+    await fake(t.page).route(['GET /api/cards/{card}/run-stream'], r => {
       const event = (kind, data) => `event: ${kind}\ndata: ${JSON.stringify(data)}\n\n`;
       return r.fulfill({status:200, contentType:'text/event-stream', body:
         event('session_started', {session_id:'session-phase'})
@@ -54,7 +56,7 @@ async function mock(t, role = 'operator', running = false) {
         + event('context', {tokens:1500, window:12000})
         + event('done', {status:'review'}),
       });
-    });
+    }, {url: `${path}/run-stream`});
   }
   return {card, calls};
 }

@@ -1,4 +1,6 @@
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm782');
 const {json} = require('./_shared.cjs');
 const {noOverflow} = require('./orchestrator.cjs').helpers;
 
@@ -7,14 +9,14 @@ module.exports = suite('m782', [
     const card = t.data.cards.find(c => c.status === 'draft') ?? {...t.data.cards[0], status: 'draft'};
     const path = `**/api/cards/${card.id}/children`;
     let rows = [], sent;
-    await t.page.route(`**/api/cards/${card.id}`, r => json(r, card));
-    await t.page.route('**/api/agents?project=*', r => json(r, {agents: [{name: 'writer'}, {name: 'reviewer'}]}));
-    await t.page.route(path, r => {
+    await fake(t.page).route(['GET /api/cards/{card}'], r => json(r, card), {url: `**/api/cards/${card.id}`});
+    await fake(t.page).route(['GET /api/agents'], r => json(r, {agents: [{name: 'writer'}, {name: 'reviewer'}]}), {url: '**/api/agents?project=*'});
+    await fake(t.page).route(['GET /api/cards/{card}/children', 'POST /api/cards/{card}/children'], r => {
       if (r.request().method() !== 'POST') return json(r, rows);
       sent = r.request().postDataJSON().children;
       rows = sent.map((spec, i) => ({card_id: `child-${i}`, ...spec, status: i === 0 ? 'draft' : 'review'}));
       return json(r, rows, 201);
-    });
+    }, {url: path});
     await t.open();
     await t.openDrawer(card.title);
     await t.page.getByRole('button', {name: 'Split into child cards'}).click();
@@ -43,9 +45,9 @@ module.exports = suite('m782', [
   }},
   {name: 'm782 empty owner list does not accept a typed ID', viewports: ['desktop'], needs: ['cards'], fn: async t => {
     const card = {...t.data.cards[0], status: 'draft'};
-    await t.page.route(`**/api/cards/${card.id}`, r => json(r, card));
-    await t.page.route(`**/api/cards/${card.id}/children`, r => json(r, []));
-    await t.page.route('**/api/agents?project=*', r => json(r, {agents: []}));
+    await fake(t.page).route(['GET /api/cards/{card}'], r => json(r, card), {url: `**/api/cards/${card.id}`});
+    await fake(t.page).route(['GET /api/cards/{card}/children'], r => json(r, []), {url: `**/api/cards/${card.id}/children`});
+    await fake(t.page).route(['GET /api/agents'], r => json(r, {agents: []}), {url: '**/api/agents?project=*'});
     await t.open();
     await t.openDrawer(card.title);
     await t.page.getByRole('button', {name: 'Split into child cards'}).click();

@@ -2,6 +2,8 @@
 // writes are mocked with page.route, so the read-only pass writes nothing to the controller. The chat test uses a recorded session from the
 // fakeChat helper (suites/orchestrator.cjs).
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm770');
 const {json} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 const {conv, chatOpen, noOverflow} = H;
@@ -18,12 +20,12 @@ const WS = P => ({workstations: [
     {session: '', name: 'default', cwd: '/home/agent/a-very-long-folder-name-that-must-wrap-on-a-phone-screen/and/more/levels/below/it', env_count: null, venv: '', last_command: '', exit_code: null, recent_commands: []}
   ]}
 ]});
-const VIEWER = {required: true, has_users: true, principal: {id: 'viewer', name: 'Viewer', role: 'viewer'}};
+const VIEWER = {required: true, env_forced: false, has_users: true, principal: {id: 'viewer', name: 'Viewer', role: 'viewer'}};
 const card = (t, agent) => t.page.locator(`[data-workstation="${agent}"]`);
 
 async function mockList(t, answer) {
   const gets = [];
-  await t.page.route(/\/api\/workstations\?project=/, r => { gets.push(r.request().url()); return typeof answer === 'function' ? answer(r) : json(r, answer); });
+  await fake(t.page).route(['GET /api/workstations'], r => { gets.push(r.request().url()); return typeof answer === 'function' ? answer(r) : json(r, answer); }, {url: /\/api\/workstations\?project=/});
   return gets;
 }
 async function openView(t) { await t.open({view: 'workstations'}); await t.page.getByRole('heading', {name: 'Agent workstations'}).waitFor(); }
@@ -76,13 +78,13 @@ module.exports = suite('m770', [
   {name: 'm770 reset: part select, explanation, two-step confirm by keyboard, POST body; snapshot shows the id; a refused reset shows the error', viewports: ['desktop', 'mobile'], needs: ['project'], noWaitRows: true, allowResourceErrors: true, fn: async t => {
     const P = t.data.projectId, posts = [];
     await mockList(t, WS(P));
-    await t.page.route(/\/api\/workstations\/[^/?]+\/[^/?]+\/(reset|snapshot)$/, r => {
+    await fake(t.page).route(['POST /api/workstations/{project}/{agent}/reset', 'POST /api/workstations/{project}/{agent}/snapshot'], r => {
       const u = new URL(r.request().url()), body = r.request().postData();
       posts.push({method: r.request().method(), path: u.pathname, body: body ? JSON.parse(body) : null});
       if (u.pathname.endsWith('/snapshot')) return json(r, {id: 'snap-m770-0001'});
       if (posts.filter(p => p.path.endsWith('/reset')).length > 1) return json(r, {error: 'workstation is in use by a running command'}, 409);
       return json(r, {});
-    });
+    }, {url: /\/api\/workstations\/[^/?]+\/[^/?]+\/(reset|snapshot)$/});
     await openView(t);
     const b = card(t, 'builder'), sel = b.getByLabel('Part to reset');
     assert.deepEqual(await sel.locator('option').allInnerTexts(), ['Overlay', 'Home', 'Everything']);
@@ -112,9 +114,9 @@ module.exports = suite('m770', [
     await noOverflow(t); await t.shot(`m770-actions-${t.vpName}.png`);
   }},
   {name: 'm770 viewer: reset and snapshot are disabled with the role reason, the list still reads', needs: ['project'], noWaitRows: true, fn: async t => {
-    await t.page.route('**/api/auth/state', r => json(r, VIEWER));
+    await fake(t.page).route(['GET /api/auth/state'], r => json(r, VIEWER));
     await mockList(t, WS(t.data.projectId));
-    await t.page.route(/\/api\/workstations\/.*\/(reset|snapshot)$/, () => { throw new Error('a viewer sent a workstation write'); });
+    await fake(t.page).route(['POST /api/workstations/{project}/{agent}/reset', 'POST /api/workstations/{project}/{agent}/snapshot'], () => { throw new Error('a viewer sent a workstation write'); });
     await openView(t);
     const b = card(t, 'builder');
     assert.ok(await b.getByRole('button', {name: 'Reset overlay'}).isDisabled());

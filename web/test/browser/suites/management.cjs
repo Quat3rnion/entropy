@@ -2,6 +2,8 @@
 // focus when the project list is absent). The controller is MOCKED in the browser with page.route (a small stateful fake) so the
 // read-only pass writes nothing. Tests named WRITE use a SCRATCH controller (ALLOW_WRITES=1) and the real endpoints.
 const {suite, assert, Skip, BASE, VIEWS} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'management');
 const {json, explanation} = require('./_shared.cjs');
 const H = {addProvider: (...a) => require('./orchestrator.cjs').helpers.addProvider(...a)};
 
@@ -18,7 +20,7 @@ const stamp = '2026-11-29T10:00:00Z';
 // ---- fake provider API ----
 function fakeProviders(t, seed, {authFor = {}, failAuth = false, status = 200} = {}) {
   const st = {list: seed.map(p => ({...p})), calls: []};
-  t.page.route(/\/api\/providers(\/[^/?]+)?(\/(auth|test))?$/, async r => {
+  fake(t.page).route(['GET /api/providers', 'POST /api/providers', 'DELETE /api/providers/{id}', 'PUT /api/providers/{id}', 'GET /api/providers/{id}/auth', 'POST /api/providers/{id}/test'], async r => {
     const req = r.request(), m = req.method(), u = new URL(req.url()), parts = u.pathname.split('/').filter(Boolean).slice(2), id = parts[0], sub = parts[1];
     const body = req.postData() ? JSON.parse(req.postData()) : null; if (m !== 'GET') st.calls.push({m, path: u.pathname.replace('/api', ''), body});
     if (status !== 200) return json(r, {error: 'boom'}, status);
@@ -30,7 +32,7 @@ function fakeProviders(t, seed, {authFor = {}, failAuth = false, status = 200} =
     if (m === 'DELETE') { st.list = st.list.filter(p => p.id !== id); return json(r, {id, deleted: true}); }
     return r.continue();
   });
-  t.page.route(/\/api\/providers\/presets(\/oauth)?$/, r => json(r, /oauth$/.test(r.request().url()) ? PRESETS.filter(p => typeof p.auth === 'object' && !p.auth.api_key) : PRESETS));
+  fake(t.page).route(['GET /api/providers/presets'], r => json(r, /oauth$/.test(r.request().url()) ? PRESETS.filter(p => typeof p.auth === 'object' && !p.auth.api_key) : PRESETS), {url: /\/api\/providers\/presets(\/oauth)?$/});
   return st;
 }
 const PRESETS = [
@@ -53,7 +55,7 @@ const PV_AUTH = {'prv-1111-aaaa': {status: 'present'}, 'prv-2222-bbbb': {status:
 const SPACE = '[report](<https://ci.example/Run notes.txt>) and [q](https://a.example/?a=1&amp;b=2&#38;c=3) and [bad](<java script:alert(1)>) and [bad2](java&#10;script:alert(1))';
 const mockTranscript = async (t, entries) => {
   if (!t.data.sessions.length) throw new Skip('needs sessions');
-  await t.page.route('**/api/sessions/*/transcript', r => json(r, entries)); await t.page.route('**/api/sessions/*/injections', r => json(r, []));
+  await fake(t.page).route(['GET /api/sessions/{session}/transcript'], r => json(r, entries), {url: '**/api/sessions/*/transcript'}); await fake(t.page).route(['GET /api/sessions/{session}/injections'], r => json(r, []), {url: '**/api/sessions/*/injections'});
   await t.open({view: 'sessions'}); await t.page.locator('ul[aria-label=Sessions] .rowbtn').first().click(); await t.page.getByRole('list', {name: 'Transcript'}).waitFor();
 };
 const at = new Date().toISOString();
@@ -96,11 +98,11 @@ module.exports = suite('management', [
   }},
   {name: 'Providers: states are visible: loading, empty, failed read, 404 from an older controller, failed auth probe (mocked)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const refresh = t.page.locator('section[aria-labelledby=pv-h]').getByRole('button', {name: 'Refresh', exact: true});
-    let release; const gate = new Promise(r => { release = r; }); await t.page.route('**/api/providers', async r => { await gate; return json(r, []); });
+    let release; const gate = new Promise(r => { release = r; }); await fake(t.page).route(['GET /api/providers'], async r => { await gate; return json(r, []); });
     await t.open({view: 'settings'}); await t.page.locator('.cc-nav').getByRole('button', {name: 'Providers', exact: true}).click(); assert.match(await panel(t).innerText(), /Loading providers/); release(); await t.page.getByRole('heading', {name: 'No providers'}).waitFor();
-    await t.page.unroute('**/api/providers'); await t.page.route('**/api/providers', r => json(r, {error: 'not found'}, 404)); await refresh.click(); const absent = t.page.locator('#cc-panel [data-providers-absent][role=status]'); await absent.waitFor(); assert.match(await absent.innerText(), /This controller cannot manage providers/); assert.match(await absent.locator('details').textContent(), /\/providers answered HTTP 404/);
-    await t.page.unroute('**/api/providers'); await t.page.route('**/api/providers', r => json(r, {error: 'database is locked'}, 500)); await refresh.click(); await t.page.waitForTimeout(200); assert.match(await t.page.locator('#cc-panel .note.bad[role=alert]').innerText(), /Could not read the providers\.[\s\S]*database is locked/); await t.shot('mg-provider-error.png');
-    await t.page.unroute('**/api/providers'); fakeProviders(t, PV, {failAuth: true}); await refresh.click(); await t.page.locator('[data-provider]').first().waitFor(); await t.page.waitForTimeout(300);
+    await fake(t.page).unroute(['GET /api/providers']); await fake(t.page).route(['GET /api/providers'], r => json(r, {error: 'not found'}, 404)); await refresh.click(); const absent = t.page.locator('#cc-panel [data-providers-absent][role=status]'); await absent.waitFor(); assert.match(await absent.innerText(), /This controller cannot manage providers/); assert.match(await absent.locator('details').textContent(), /\/providers answered HTTP 404/);
+    await fake(t.page).unroute(['GET /api/providers']); await fake(t.page).route(['GET /api/providers'], r => json(r, {error: 'database is locked'}, 500)); await refresh.click(); await t.page.waitForTimeout(200); assert.match(await t.page.locator('#cc-panel .note.bad[role=alert]').innerText(), /Could not read the providers\.[\s\S]*database is locked/); await t.shot('mg-provider-error.png');
+    await fake(t.page).unroute(['GET /api/providers']); fakeProviders(t, PV, {failAuth: true}); await refresh.click(); await t.page.locator('[data-provider]').first().waitFor(); await t.page.waitForTimeout(300);
     assert.equal(await t.page.locator('[data-auth]', {hasText: 'credential state unavailable'}).count(), 3); assert.equal(await t.page.locator('[data-auth][data-tone=ok]').count(), 0, 'a failed probe looked healthy');
   }},
   {name: 'Control Center lists Providers and Agents in Models and agents; Extensions is gone from the page', viewports: ['mobile'], allowResourceErrors: true, needs: ['project'], fn: async t => {
@@ -135,7 +137,7 @@ module.exports = suite('management', [
     await rows.nth(1).locator('summary').click(); assert.equal((await rows.nth(1).locator('[data-tool-result] pre').innerText()).trim(), JSON.stringify(JSON.parse(small), null, 2), 'small JSON keeps the pretty view in Rendered mode'); await t.shot(`mg-sessions-source-${t.vpName}.png`);
   }},
   {name: 'first install: with no project, Go to the project list and both skip links move focus to the always-present All projects link, which opens the Projects page with the create form open', viewports: ['desktop', 'mobile'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    await t.page.route('**/api/projects', r => r.request().method() === 'GET' ? json(r, []) : r.continue()); await t.page.route('**/api/projects/summary', r => json(r, [])); await t.open({project: ''}); const focusId = () => t.page.evaluate(() => document.activeElement?.id ?? '');
+    await fake(t.page).route(['GET /api/projects'], r => r.request().method() === 'GET' ? json(r, []) : r.continue()); await fake(t.page).route(['GET /api/projects/summary'], r => json(r, [])); await t.open({project: ''}); const focusId = () => t.page.evaluate(() => document.activeElement?.id ?? '');
     assert.equal(await t.page.locator('#rail-project-search').count(), 0, 'no project list was expected'); await t.page.getByRole('button', {name: 'Go to the project list', exact: true}).click(); await t.page.waitForTimeout(450); assert.equal(await focusId(), 'rail-all-projects');
     assert.ok(await t.page.evaluate(() => { const r = document.querySelector('.rail').getBoundingClientRect(); return r.left >= 0 && r.right > 100; }), 'the rail is not on screen');
     await t.page.keyboard.press('Escape'); await t.page.waitForTimeout(300); await t.page.evaluate(() => document.activeElement.blur()); await t.page.locator('.proj-now').click(); await t.page.waitForTimeout(450); assert.equal(await focusId(), 'rail-all-projects', 'header button');
@@ -143,7 +145,7 @@ module.exports = suite('management', [
     assert.equal(await t.page.locator('[data-pj-create] details').getAttribute('open') !== null, true, 'the create form did not open on first install'); await t.shot(`mg-first-install-${t.vpName}.png`);
   }},
   {name: 'projects still loading: the same controls focus the All projects link instead of doing nothing (delayed list)', viewports: ['desktop'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    let release; const gate = new Promise(r => { release = r; }); await t.page.route('**/api/projects', async r => { if (r.request().method() !== 'GET') return r.continue(); await gate; return json(r, []); });
+    let release; const gate = new Promise(r => { release = r; }); await fake(t.page).route(['GET /api/projects'], async r => { if (r.request().method() !== 'GET') return r.continue(); await gate; return json(r, []); });
     await t.page.goto(t.BASE); await t.page.locator('.topbar').waitFor(); assert.equal(await t.page.locator('#rail-project-search').count(), 0); await t.page.locator('a.skip2').focus(); await t.page.keyboard.press('Enter'); await t.page.waitForTimeout(150); assert.equal(await t.page.evaluate(() => document.activeElement.id), 'rail-all-projects'); release();
     
   }},

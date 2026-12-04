@@ -1,4 +1,6 @@
 const {suite, assert, getJson} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm791');
 const {json} = require('./_shared.cjs');
 const {noOverflow} = require('./orchestrator.cjs').helpers;
 
@@ -13,24 +15,24 @@ async function mock(t, role = 'operator') {
     name: recipe.name, version: recipe.version, hash, parameters: {item: 'report', target: 'test.internal', key: 'ops-key'}
   }};
   const base = `**/api/projects/${card.project_id}/recipes`, calls = [];
-  await t.page.route('**/api/auth/state', r => json(r, {required:true, has_users:true, principal:{id:role, name:role, role}}));
-  await t.page.route(base, r => json(r, {recipes:[{...recipe, origin:'library'}]}));
-  await t.page.route(`${base}/schedules`, r => json(r, []));
-  await t.page.route(`${base}/references`, r => {
+  await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required:true, env_forced:false, has_users:true, principal:{id:role, name:role, role}}));
+  await fake(t.page).route(['GET /api/projects/{project}/recipes'], r => json(r, {recipes:[{...recipe, origin:'library'}]}), {url: base});
+  await fake(t.page).route(['GET /api/projects/{project}/recipes/schedules'], r => json(r, []), {url: `${base}/schedules`});
+  await fake(t.page).route(['GET /api/projects/{project}/recipes/references'], r => {
     calls.push('references');
     return json(r, {hosts:['test.internal'], secrets:['ops-key']});
-  });
-  await t.page.route(`${base}/inspect`, r => json(r, {recipe, origin:'library', hash, source:'version = 2'}));
-  await t.page.route(`${base}/inspect/run`, r => {
+  }, {url: `${base}/references`});
+  await fake(t.page).route(['GET /api/projects/{project}/recipes/{name}'], r => json(r, {recipe, origin:'library', hash, source:'version = 2'}), {url: `${base}/inspect`});
+  await fake(t.page).route(['POST /api/projects/{project}/recipes/{name}/run'], r => {
     calls.push(r.request().postDataJSON());
     return json(r, {card, outcome:{status:'review'}}, 201);
-  });
-  await t.page.route(`**/api/cards/${card.id}`, r => json(r, card));
-  await t.page.route(`**/api/cards/${card.id}/recipe`, r => json(r, {pin:card.recipe, progress:[
+  }, {url: `${base}/inspect/run`});
+  await fake(t.page).route(['GET /api/cards/{card}'], r => json(r, card), {url: `**/api/cards/${card.id}`});
+  await fake(t.page).route(['GET /api/cards/{card}/recipe'], r => json(r, {pin:card.recipe, progress:[
     {id:'prompt', kind:'step', evidence:{state:'passed', output:'Fixture result'}},
     {id:'check:missing', kind:'check', evidence:{state:'not_run'}},
     {id:'check:print', kind:'check', evidence:{state:'passed', exit_code:0, output:'check output'}}
-  ]}));
+  ]}), {url: `**/api/cards/${card.id}/recipe`});
   return {card, calls};
 }
 

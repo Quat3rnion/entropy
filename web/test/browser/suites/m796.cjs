@@ -1,4 +1,6 @@
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm796');
 const {json} = require('./_shared.cjs');
 
 async function mount(t, role = 'admin') {
@@ -18,27 +20,27 @@ async function mount(t, role = 'admin') {
   };
   const records = role === 'viewer' ? [proposal] : [];
   const write = (route, op) => calls.push([op, route.request().postDataJSON()]);
-  await t.page.route('**/api/auth/state', r => json(r, {required: true, principal: {id: role, name: role, role}}));
-  await t.page.route('**/api/plugins', r => json(r, records));
-  await t.page.route('**/api/plugins/**/receipts?limit=*', r => json(r, [{id: 'receipt-1', event: 'session_start', ok: true,
-    plugin_id: 'sample', at: '2026-12-02T00:00:00Z', detail: 'stored the sample session'}]));
-  await t.page.route('**/api/plugins/receipts?limit=*', r => json(r, []));
-  await t.page.route('**/api/plugins/install', r => { write(r, 'install'); records.push(proposal); return json(r, proposal, 201); });
-  await t.page.route('**/api/plugins/sample/enable', r => {
+  await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required: true, env_forced: false, has_users: true, principal: {id: role, name: role, role}}));
+  await fake(t.page).route(['GET /api/plugins'], r => json(r, records));
+  await fake(t.page).route(['GET /api/plugins/{id}/receipts'], r => json(r, [{id: 'receipt-1', event: 'session_start', ok: true,
+    plugin_id: 'sample', at: '2026-12-02T00:00:00Z', detail: 'stored the sample session'}]), {url: '**/api/plugins/**/receipts?limit=*'});
+  await fake(t.page).route(['GET /api/plugins/receipts'], r => json(r, []), {url: '**/api/plugins/receipts?limit=*'});
+  await fake(t.page).route(['POST /api/plugins/install'], r => { write(r, 'install'); records.push(proposal); return json(r, proposal, 201); });
+  await fake(t.page).route(['POST /api/plugins/{id}/enable'], r => {
     write(r, 'enable');
     Object.assign(proposal, {enabled: true, trusted: true, status: 'enabled'});
     for (const panel of proposal.panels) panel.html = source;
     return json(r, proposal);
-  });
-  await t.page.route('**/api/plugins/sample/disable', r => {
+  }, {url: '**/api/plugins/sample/enable'});
+  await fake(t.page).route(['POST /api/plugins/{id}/disable'], r => {
     write(r, 'disable');
     Object.assign(proposal, {enabled: false, status: 'disabled'});
     return json(r, proposal);
-  });
-  await t.page.route('**/api/plugins/sample/ui', r => {
+  }, {url: '**/api/plugins/sample/disable'});
+  await fake(t.page).route(['POST /api/plugins/{id}/ui'], r => {
     write(r, 'panel');
     return json(r, {result: 'stored session'});
-  });
+  }, {url: '**/api/plugins/sample/ui'});
   await t.open({view: 'settings'});
   await t.page.getByRole('navigation', {name: 'Control Center sections'}).getByRole('button', {name: 'Plugins', exact: true}).click();
   return calls;

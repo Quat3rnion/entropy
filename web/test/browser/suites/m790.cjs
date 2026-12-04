@@ -1,4 +1,6 @@
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm790');
 const {json} = require('./_shared.cjs');
 const {noOverflow} = require('./orchestrator.cjs').helpers;
 
@@ -10,33 +12,33 @@ async function mock(t, role = 'operator', errorStatus) {
   const calls = [];
   let rows = [{id:'env-1', name:'Rust toolchain', image:'alpine:3.23', setup:'true', build, last_used:'2026-12-02T12:00:00Z'}];
   let project = null, selection = null;
-  await t.page.route('**/api/auth/state', r => json(r, {required:true, has_users:true, principal:{id:role, name:role, role}}));
-  await t.page.route('**/api/board?*', r => json(r, {cards:[card], decisions:[]}));
-  await t.page.route(`**/api/projects/${card.project_id}/cards`, r => json(r, [card]));
-  await t.page.route(route, r => json(r, card));
-  await t.page.route(`${base}s`, r => {
+  await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required:true, env_forced:false, has_users:true, principal:{id:role, name:role, role}}));
+  await fake(t.page).route(['GET /api/board'], r => json(r, {cards:[card], decisions:[]}), {url: '**/api/board?*'});
+  await fake(t.page).route(['GET /api/projects/{project}/cards'], r => json(r, [card]), {url: `**/api/projects/${card.project_id}/cards`});
+  await fake(t.page).route(['GET /api/cards/{card}'], r => json(r, card), {url: route});
+  await fake(t.page).route(['GET /api/projects/{project}/environments', 'POST /api/projects/{project}/environments'], r => {
     if (errorStatus) return r.fulfill({status:errorStatus, contentType:'application/json', body:JSON.stringify({error:'Fixture refused the read.'})});
     if (r.request().method() === 'POST') {
       const data = r.request().postDataJSON(); calls.push(['create', data]);
       const row = {id:'env-2', ...data}; rows.push(row); return json(r, row);
     }
     return json(r, rows);
-  });
-  await t.page.route(`${base}s/secret-refs`, r => json(r, ['stored-token']));
-  await t.page.route(`${base}s/env-2`, r => {
+  }, {url: `${base}s`});
+  await fake(t.page).route(['GET /api/projects/{project}/environments/secret-refs'], r => json(r, ['stored-token']), {url: `${base}s/secret-refs`});
+  await fake(t.page).route(['PUT /api/projects/{project}/environments/{id}'], r => {
     const data = r.request().postDataJSON(); calls.push(['edit', data]); Object.assign(rows[1], data);
     return json(r, rows[1]);
-  });
-  await t.page.route(`${base}s/env-2/rebuild`, r => {
+  }, {url: `${base}s/env-2`});
+  await fake(t.page).route(['POST /api/projects/{project}/environments/{id}/rebuild'], r => {
     calls.push(['rebuild']); rows[1].build = build; return json(r, {built:true});
-  });
-  await t.page.route(base, r => {
+  }, {url: `${base}s/env-2/rebuild`});
+  await fake(t.page).route(['GET /api/projects/{project}/environment', 'PUT /api/projects/{project}/environment'], r => {
     if (r.request().method() === 'PUT') {
       project = r.request().postDataJSON().environment_id; calls.push(['project', project]);
     }
     return json(r, {environment_id:project});
-  });
-  await t.page.route(`${route}/environment`, r => {
+  }, {url: base});
+  await fake(t.page).route(['GET /api/cards/{card}/environment', 'PUT /api/cards/{card}/environment'], r => {
     if (r.request().method() === 'PUT') {
       selection = r.request().postDataJSON().environment_id; calls.push(['card', selection]);
     }
@@ -44,7 +46,7 @@ async function mock(t, role = 'operator', errorStatus) {
       environment_id:selection, project_environment_id:project,
       last_run:{backend:'docker', id:'env-1', name:'Rust toolchain', revision:build.revision},
     });
-  });
+  }, {url: `${route}/environment`});
   return {card, calls};
 }
 

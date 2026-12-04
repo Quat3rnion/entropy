@@ -5,6 +5,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm734');
 const H = require('./orchestrator.cjs').helpers;
 const {conv, composer, chatOpen, noOverflow} = H;
 
@@ -29,9 +31,9 @@ const ev = (t, name, data) => t.page.evaluate(([n, d]) => window.__sse.send(n, d
 async function open(t, {zen = false} = {}) {
   await t.page.addInitScript(STREAM); if (zen) await t.page.addInitScript(ZEN_ON);
   const editId = /^attachment_id: (\S+)$/m.exec(FX('provider_image_edit-ok').output)[1];
-  await t.page.route(/\/api\/(attachments\/[^/]+\/content|screenshots\/shot-[^/]+)$/, r =>
-    r.fulfill({status: 200, contentType: 'image/png', body: r.request().url().endsWith(`/attachments/${editId}/content`) ? EDITED_PNG : PNG}));
-  await t.page.route(/\/api\/attachments\/[^/]+$/, r => r.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({id: 'att', name: 'x.png', mime: 'image/png', size: PNG.length, kind: 'generated'})}));
+  await fake(t.page).route(['GET /api/attachments/{id}/content'], r =>
+    r.fulfill({status: 200, contentType: 'image/png', body: r.request().url().endsWith(`/attachments/${editId}/content`) ? EDITED_PNG : PNG}), {url: /\/api\/(attachments\/[^/]+\/content|screenshots\/shot-[^/]+)$/});
+  await fake(t.page).route(['GET /api/attachments/{id}'], r => r.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({id: 'att', name: 'x.png', mime: 'image/png', size: PNG.length, kind: 'generated'})}));
   H.fakeChat(t, {}); await chatOpen(t);
 }
 async function ask(t, text) {

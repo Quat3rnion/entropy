@@ -1,4 +1,6 @@
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm797');
 const {json} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 
@@ -18,39 +20,39 @@ async function mount(t, role = 'admin') {
     auth: {type: 'oauth', preset: 'openrouter'}}];
   await t.page.route('https://openrouter.ai/**', route => route.abort());
   await t.page.route('https://huggingface.co/**', route => route.abort());
-  await t.page.route('**/api/auth/state', route => json(route, {required: true, principal: {id: role, name: role, role}}));
-  await t.page.route('**/api/providers', route => json(route, list));
-  await t.page.route('**/api/providers/prv-router/auth', route => json(route, {status: state}));
-  await t.page.route('**/api/providers/presets', route => json(route, PRESETS));
-  await t.page.route('**/api/providers/presets/oauth', route => json(route, PRESETS));
-  await t.page.route('**/api/providers/oauth/settings', route => json(route, settings));
-  await t.page.route('**/api/providers/oauth/settings/claude', route => {
+  await fake(t.page).route(['GET /api/auth/state'], route => json(route, {required: true, env_forced: false, has_users: true, principal: {id: role, name: role, role}}));
+  await fake(t.page).route(['GET /api/providers'], route => json(route, list));
+  await fake(t.page).route(['GET /api/providers/{id}/auth'], route => json(route, {status: state}), {url: '**/api/providers/prv-router/auth'});
+  await fake(t.page).route(['GET /api/providers/presets'], route => json(route, PRESETS));
+  await fake(t.page).route(['GET /api/providers/presets/oauth'], route => json(route, PRESETS));
+  await fake(t.page).route(['GET /api/providers/oauth/settings'], route => json(route, settings));
+  await fake(t.page).route(['PUT /api/providers/oauth/settings/claude'], route => {
     const body = route.request().postDataJSON();
     calls.push(['claude', body]); settings = {...settings, allow_claude: body.enabled};
     return json(route, body);
   });
-  await t.page.route('**/api/providers/oauth/apps/hugging_face', route => {
+  await fake(t.page).route(['PUT /api/providers/oauth/apps/{preset}'], route => {
     const body = route.request().postDataJSON();
     calls.push(['app', body]); settings = {...settings, apps: {hugging_face: true}};
     return json(route, {configured: true});
-  });
-  await t.page.route('**/api/providers/oauth/start', route => {
+  }, {url: '**/api/providers/oauth/apps/hugging_face'});
+  await fake(t.page).route(['POST /api/providers/oauth/start'], route => {
     const body = route.request().postDataJSON();
     calls.push(['start', body]);
     return json(route, body.preset === 'hugging_face'
       ? {id: 'device', status: 'pending', method: 'device', user_code: 'ABCD-1234', verification_url: 'https://huggingface.co/device', interval: 5}
       : {id: 'pkce', status: 'pending', method: 'pkce', authorize_url: 'https://openrouter.ai/auth?mock=1'});
   });
-  await t.page.route('**/api/providers/oauth/attempts/*', route => json(route, {status: 'pending'}));
-  await t.page.route('**/api/providers/oauth/attempts/pkce/paste', route => {
+  await fake(t.page).route(['GET /api/providers/oauth/attempts/{id}'], route => json(route, {id: route.params.id, status: 'pending'}));
+  await fake(t.page).route(['POST /api/providers/oauth/attempts/{id}/paste'], route => {
     calls.push(['paste', route.request().postDataJSON()]); state = 'present';
     return json(route, {id: 'pkce', status: 'complete', provider_id: 'prv-router'});
-  });
-  await t.page.route('**/api/providers/prv-router/oauth', route => {
+  }, {url: '**/api/providers/oauth/attempts/pkce/paste'});
+  await fake(t.page).route(['DELETE /api/providers/{id}/oauth'], route => {
     assert.equal(route.request().method(), 'DELETE');
     calls.push(['out']); state = 'signed_out';
     return json(route, {signed_out: true, vendor_revocation: 'not_supported'});
-  });
+  }, {url: '**/api/providers/prv-router/oauth'});
   await t.open({view: 'settings'});
   await t.page.getByRole('navigation', {name: 'Control Center sections'}).getByRole('button', {name: 'Providers', exact: true}).click();
   return {calls, panel: t.page.locator('#provider-sign-in')};

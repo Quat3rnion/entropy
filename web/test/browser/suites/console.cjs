@@ -2,6 +2,8 @@
 // and token generation speed (output tok/s) in Chat, Usage and the footer. Controller answers are MOCKED with page.route so the read-only pass writes
 // nothing; tests that need real data say so (needs tools) and one WRITE test uses the scratch controller built from 5938ccc or later.
 const {suite, assert, Skip, BASE, getJson, coveredShare} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'console');
 const {json} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 const {fakeChat, SESS, SK, TOOLS, composer, conv, chatOpen, send, sugg, call} = H;
@@ -73,7 +75,7 @@ module.exports = suite('console', [
   }},
   // ================= @tool autocomplete =================
   {name: '@tool: the catalog is read from GET /api/tools when the view opens (no POST); typing @ lists the tools; Enter inserts the name with an empty JSON object and the caret inside', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
-    await t.page.route(/\/api\/agents(?:\?.*)?$/, r => json(r, {agents: []}));
+    await fake(t.page).route(['GET /api/agents'], r => json(r, {agents: []}), {url: /\/api\/agents(?:\?.*)?$/});
     const st = fakeChat(t, {respond: {'@read {"path":"/a"}': ok('x', 'hi')}}); await chatOpen(t); assert.ok(st.gets.includes('tools')); assert.equal(st.calls.length, 0); const box = composer(t); await box.fill('run @'); const list = sugg(t, 'Tools'); await list.waitFor();
     assert.deepEqual(await list.locator('[role=option][data-sug-kind=tool]').evaluateAll(es => es.map(e => e.querySelector('b').textContent)), TOOLS.map(x => '@' + x)); assert.match(await list.locator('[role=option][data-sug-kind=tool]').first().innerText(), /built-in tool/); await t.shot(`co-tools-suggest-${t.vpName}.png`);
     const cov = await t.page.evaluate(coveredShare, '.suggest'); assert.equal(cov.ok, cov.total, 'covered by ' + cov.bad.join(', ')); await box.fill('run @re'); assert.deepEqual(await list.locator('[role=option][data-sug-kind=tool]').evaluateAll(es => es.map(e => e.querySelector('b').textContent)), ['@read', '@grep']);
@@ -85,7 +87,7 @@ module.exports = suite('console', [
   {name: '@tool: an @ inside a word is not a tool; Escape closes the list; a failed or missing tool catalog is said so', needs: ['project'], allowResourceErrors: true, fn: async t => {
     fakeChat(t, {toolsStatus: 404}); await chatOpen(t); assert.match(await t.page.locator('.composer').innerText(), /Tools could not be loaded, so they are not suggested: .*not found \(404\)/); await composer(t).fill('@'); assert.equal(await t.page.locator('[role=option][data-sug-kind=tool]').count(), 0); // Agents may still be listed.
     assert.doesNotMatch(await t.page.locator('[data-catalog]').textContent().catch(() => ''), /tools/, 'a tool count was shown without a catalog');
-    await t.page.unroute(/\/api\/tools$/); await t.page.route(/\/api\/tools$/, r => json(r, TOOLS)); await t.page.reload(); await t.page.locator('#view-chat').waitFor({state: 'attached'}); await t.go('chat'); await composer(t).waitFor(); await t.page.waitForTimeout(300);
+    await fake(t.page).unroute(['GET /api/tools']); await fake(t.page).route(['GET /api/tools'], r => json(r, TOOLS)); await t.page.reload(); await t.page.locator('#view-chat').waitFor({state: 'attached'}); await t.go('chat'); await composer(t).waitFor(); await t.page.waitForTimeout(300);
     await composer(t).fill('mail@re'); assert.equal(await sugg(t, 'Tools').count(), 0); await composer(t).fill('@gl'); await sugg(t, 'Tools').waitFor(); await t.page.keyboard.press('Escape'); assert.equal(await t.page.getByRole('listbox').count(), 0); assert.equal(await composer(t).inputValue(), '@gl');
   }},
   {name: '@tool on the real controller: the header count and the suggestions equal GET /api/tools', needs: ['tools', 'project'], allowResourceErrors: true, fn: async t => {
@@ -106,7 +108,7 @@ module.exports = suite('console', [
     await chatOpen(t); const f = t.page.locator('[data-speed]'); await t.page.waitForFunction(() => document.querySelector('[data-speed]')?.dataset.state === 'unknown'); assert.equal((await f.innerText()).replace(/\s+/g, ' ').replace(' details', '').toLowerCase(), 'decode unknown tok/s all sessions'); assert.match(await f.getAttribute('title'), /reports no timing for these records/); assert.equal(await f.locator('.sf-v').evaluate(e => e.classList.contains('unk')), true);
     mode = 'none'; await composer(t).fill('hi'); await t.page.keyboard.press('Enter'); await t.page.waitForFunction(() => /No usage has been recorded yet/.test(document.querySelector('[data-speed]')?.title ?? ''), null, {timeout: 5000}); assert.match(await f.innerText(), /unknown/);
     mode = 'derived'; await composer(t).fill('again'); await t.page.keyboard.press('Enter'); await t.page.waitForFunction(() => document.querySelector('[data-speed]')?.dataset.source === 'derived', null, {timeout: 5000}); assert.match(await f.innerText(), /50\.0\s*tok\/s/); assert.match(await f.getAttribute('title'), /Derived in this page/);
-    await t.page.unroute(/\/api\/usage(\?.*)?$/); await t.page.route(/\/api\/usage(\?.*)?$/, r => json(r, {error: 'usage ledger is locked'}, 500)); await composer(t).fill('x'); await t.page.keyboard.press('Enter'); await t.page.waitForFunction(() => /unavailable/.test(document.querySelector('[data-speed]')?.textContent ?? '')); assert.match(await f.getAttribute('title'), /usage ledger is locked/); await t.shot('co-speed-unknown.png');
+    await fake(t.page).unroute(['GET /api/usage']); await fake(t.page).route(['GET /api/usage'], r => json(r, {error: 'usage ledger is locked'}, 500)); await composer(t).fill('x'); await t.page.keyboard.press('Enter'); await t.page.waitForFunction(() => /unavailable/.test(document.querySelector('[data-speed]')?.textContent ?? '')); assert.match(await f.getAttribute('title'), /usage ledger is locked/); await t.shot('co-speed-unknown.png');
   }},
   {name: 'speed: with a recorded session the indicator reads ?session= and says "this session"; without one it reads all sessions', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
     const st = fakeChat(t, {sessions: [SESS('ses-s1', 'Session one')], usage: q => (q ? U({output_tokens_per_second: 12.5, output_tokens: 100, records: 1}) : U({output_tokens_per_second: 80}))}); await chatOpen(t); await t.page.waitForFunction(() => /80\.0/.test(document.querySelector('[data-speed]')?.textContent ?? '')); assert.match(await t.page.locator('[data-speed]').innerText(), /all sessions/);
@@ -132,7 +134,7 @@ module.exports = suite('console', [
     await t.page.locator('.composer').scrollIntoViewIfNeeded(); const r = await t.page.evaluate(() => { const c = document.querySelector('.composer').getBoundingClientRect(), f = document.querySelector('.foot').getBoundingClientRect(); return c.bottom <= f.top + 1; }); assert.ok(r, 'the composer sits under the footer'); await t.shot('co-mobile.png');
   }},
   {name: 'permissions: a policy wrapped in {"Ok": ...} (the old controller shape) is reported as an unexpected shape, not unwrapped', needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    H.fakePerm(t); await t.page.route(/\/api\/permissions\/reviewer$/, r => json(r, {Ok: {default: 'allow', rules: []}})); await H.cc(t, 'Tool permissions'); await H.pick(t, 'Agent', /reviewer/); await t.page.waitForTimeout(300); assert.match(await H.panel(t).innerText(), /Could not read the policy for reviewer: The controller answered with an unexpected permission shape/);
+    H.fakePerm(t); await fake(t.page).route(['GET /api/permissions/{agent}'], r => json(r, {Ok: {default: 'allow', rules: []}}), {url: /\/api\/permissions\/reviewer$/}); await H.cc(t, 'Tool permissions'); await H.pick(t, 'Agent', /reviewer/); await t.page.waitForTimeout(300); assert.match(await H.panel(t).innerText(), /Could not read the policy for reviewer: The controller answered with an unexpected permission shape/);
   }},
   {name: 'WRITE console on the real controller: a real @read succeeds with its output previewed, a missing file fails, the rail and the speed strip follow, and the session records "controller handled N chat actions"', writes: true, needs: ['project', 'directory', 'tools'], allowResourceErrors: true, fn: async t => {
     await chatOpen(t); const sess = await H.startRecorded(t); await t.page.getByRole('button', {name: /^Session: Operator chat/}).waitFor(); assert.match(await t.page.locator('[data-context=session]').innerText(), /^session/);

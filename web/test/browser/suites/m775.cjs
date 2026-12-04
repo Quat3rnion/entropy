@@ -3,7 +3,9 @@
 // mocked too, and the test reads its multipart body. Nothing reaches the controller's messaging. read_by lists only the recipients who read a
 // message (read_at null: a legacy read, time unknown); the recipients are the denominator of the read state.
 const {suite, assert} = require('../lib.cjs');
-const {json} = require('./_shared.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm775');
+const {json, emptyCardRead} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 const {conv, composer, chatOpen, noOverflow} = H;
 
@@ -39,7 +41,7 @@ const ROW = (m, o = {}) => ({id: m.id, project: 'P', sender: m.sender, recipient
 // Stateful messaging mock: threads, rows per thread, agents, and the POST bodies.
 function fakeMessages(t, {threads = [], rows = [], byThread = {}, agents = ['reader', 'tester'], threadsStatus = 200, postStatus = 200} = {}) {
   const st = {gets: [], posts: []};
-  t.page.route(/\/api\/messages(\/threads)?(\?.*)?$/, async r => {
+  fake(t.page).route(['GET /api/messages', 'POST /api/messages', 'GET /api/messages/threads'], async r => {
     const u = new URL(r.request().url());
     if (r.request().method() === 'POST') {
       st.posts.push({type: r.request().headers()['content-type'] || '', body: (r.request().postDataBuffer() || Buffer.alloc(0)).toString('latin1')});
@@ -49,8 +51,8 @@ function fakeMessages(t, {threads = [], rows = [], byThread = {}, agents = ['rea
     if (u.pathname.endsWith('/threads')) return threadsStatus === 200 ? json(r, threads) : json(r, {error: 'not found'}, threadsStatus);
     const th = u.searchParams.get('thread');
     return json(r, th ? (byThread[th] ?? []) : rows);
-  });
-  t.page.route(/\/api\/agents\?project=/, r => json(r, {agents: agents.map(name => ({name, model: 'm', tool_allow: [], scope: 'global'})), global: {name: 'orchestrator', model: 'm', tool_allow: []}}));
+  }, {url: /\/api\/messages(\/threads)?(\?.*)?$/});
+  fake(t.page).route(['GET /api/agents'], r => json(r, {agents: agents.map(name => ({name, model: 'm', tool_allow: [], scope: 'global'})), global: {name: 'orchestrator', model: 'm', tool_allow: []}}), {url: /\/api\/agents\?project=/});
   return st;
 }
 
@@ -154,9 +156,9 @@ module.exports = suite('m775', [
       {at: A, role: 'message', text: JSON.stringify(SENT)}, {at: A, role: 'child_card', text: JSON.stringify(child)}, {at: A, role: 'assistant', text: 'Waiting for the child.'}];
     const cards = [{id: 'card-m775', project_id: p, title: 'Parent with messages', body: '', status: 'running', priority: 1, dependencies: [], created_at: A},
       {id: 'card-m775c', project_id: p, title: 'Child: run the tests', body: '', status: 'review', priority: 1, dependencies: [], created_at: A}];
-    t.page.route(/\/api\/board\?/, r => json(r, {cards, decisions: []})); t.page.route(new RegExp(`/api/projects/${p}/cards(\\?.*)?$`), r => json(r, cards));
-    t.page.route(/\/api\/cards\/card-m775c?(\/[a-z-]+)?(\?.*)?$/, r => { const u = r.request().url(); if (/\/transcript/.test(u)) return /card-m775c\//.test(u) ? json(r, null) : json(r, {session: {id: 'ses-m775r', status: 'running', created_at: A}, runs: ['ses-m775r'], entries}); if (/\/best-of$/.test(u)) return json(r, null); if (/\/(events|patch|attempts)$/.test(u)) return json(r, []); return json(r, cards.find(c => u.includes(c.id + '?') || u.endsWith(c.id)) ?? {}); });
-    t.page.route(/\/api\/checks\/card-m775c?$/, r => json(r, []));
+    fake(t.page).route(['GET /api/board'], r => json(r, {cards, decisions: []}), {url: /\/api\/board\?/}); fake(t.page).route(['GET /api/projects/{project}/cards'], r => json(r, cards), {url: new RegExp(`/api/projects/${p}/cards(\\?.*)?$`)});
+    fake(t.page).route(['GET /api/cards/{card}', 'GET /api/cards/{card}/attempts', 'GET /api/cards/{card}/best-of', 'GET /api/cards/{card}/budget', 'GET /api/cards/{card}/children', 'GET /api/cards/{card}/events', 'GET /api/cards/{card}/patch', 'GET /api/cards/{card}/run-stream', 'GET /api/cards/{card}/transcript', 'GET /api/cards/{card}/workspace', 'GET /api/cards/{id}/spending'], r => { const empty = emptyCardRead(r); if (empty) return empty; const u = r.request().url(); if (/\/transcript/.test(u)) return /card-m775c\//.test(u) ? json(r, null) : json(r, {session: {id: 'ses-m775r', status: 'running', created_at: A}, runs: ['ses-m775r'], entries}); if (/\/best-of$/.test(u)) return json(r, null); if (/\/(events|patch|attempts)$/.test(u)) return json(r, []); return json(r, cards.find(c => u.includes(c.id + '?') || u.endsWith(c.id)) ?? {}); }, {url: /\/api\/cards\/card-m775c?(\/[a-z-]+)?(\?.*)?$/});
+    fake(t.page).route(['GET /api/checks/{card}'], r => json(r, []), {url: /\/api\/checks\/card-m775c?$/});
     const st = fakeMessages(t, {threads: [THREADS[0]], byThread: {40: T40}, rows: [ROW(SENT, {read_by: [{address: 'reader', read_at: at(4)}]})]});
     await t.open({view: 'board'}); await t.openDrawer('Parent with messages'); const tr = t.page.locator('[data-card-transcript]');
     const s = tr.locator('.msgl[data-msg-id="41"]'); await s.waitFor(); assert.equal(await tr.locator('[data-tool-call=agent_message]').count(), 0);
@@ -236,11 +238,11 @@ module.exports = suite('m775', [
     assert.equal(await cv.locator('[data-thread="40"] [data-unread]').innerText(), '1 unread', 'operator is a recipient of #42 and missing from its read_by');
     await cv.locator('[data-thread="40"]').click(); assert.equal(await cv.locator('[data-thread-messages] > li').count(), 3);
     await t.page.unrouteAll({behavior: 'ignoreErrors'}).catch(() => {});
-    await t.page.route(/\/api\/messages(\/threads)?(\?.*)?$/, r => json(r, {error: 'database is locked'}, 500));
+    await fake(t.page).route(['GET /api/messages', 'POST /api/messages', 'GET /api/messages/threads'], r => json(r, {error: 'database is locked'}, 500), {url: /\/api\/messages(\/threads)?(\?.*)?$/});
     await cv.getByRole('button', {name: 'Refresh'}).click(); await cv.locator('[data-cv-error]').waitFor(); assert.match(await cv.locator('[data-cv-error]').innerText(), /database is locked/);
   }},
   {name: 'm775 roles: a viewer reads conversations; New message and Reply are disabled with the reason', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    await t.page.route(/\/api\/auth\/state$/, r => json(r, {required: true, env_forced: false, has_users: true, principal: {id: 'v', name: 'vera', role: 'viewer'}}));
+    await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required: true, env_forced: false, has_users: true, principal: {id: 'v', name: 'vera', role: 'viewer'}}));
     fakeMessages(t, {threads: THREADS, byThread: {40: T40}});
     await t.open({view: 'conversations'}); const cv = t.page.locator('[data-conversations="cv"]'); await cv.locator('[data-thread="40"]').click(); await cv.locator('.msgl[data-msg-id="42"]').waitFor();
     assert.ok(await cv.locator('[data-new-message]').isDisabled()); assert.equal(await cv.locator('[data-role-need]').count(), 1);
@@ -248,7 +250,7 @@ module.exports = suite('m775', [
   }},
   {name: 'm775 sessions view: message lines in the transcript and a Conversations tab in the session detail', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const A = at(0), tr = [{at: A, role: 'message', text: JSON.stringify(RECV)}, {at: A, role: 'assistant', text: 'Read it.'}];
-    H.fakeChat(t, {sessions: [H.SESS('ses-m775s', 'Reader session', 'completed')], transcript: {'ses-m775s': tr}}); t.page.route(/\/api\/sessions\/[^/]+\/injections$/, r => json(r, []));
+    H.fakeChat(t, {sessions: [H.SESS('ses-m775s', 'Reader session', 'completed')], transcript: {'ses-m775s': tr}}); fake(t.page).route(['GET /api/sessions/{session}/injections'], r => json(r, []));
     const st = fakeMessages(t, {threads: [THREADS[0]], byThread: {40: T40}, rows: [ROW(RECV)]});
     await t.open({view: 'sessions'}); await t.page.locator('.rowbtn', {hasText: 'Reader session'}).click();
     const row = t.page.locator('ol.transcript .msgl[data-msg-id="42"]'); await row.waitFor(); assert.equal(await row.locator('[data-inbox-path]').innerText(), '~/inbox/42/notes.md');

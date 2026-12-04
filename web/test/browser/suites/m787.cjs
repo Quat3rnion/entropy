@@ -1,11 +1,13 @@
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm787');
 const {json} = require('./_shared.cjs');
 const {noOverflow} = require('./orchestrator.cjs').helpers;
 
 const patch = (model) => `diff --git a/calc.txt b/calc.txt\n--- a/calc.txt\n+++ b/calc.txt\n@@ -1 +1 @@\n-base\n+${model}\n`;
 
 async function mock(t, role, state, edits = false) {
-  const card = {...t.data.cards[0], title:'Best-of fixture', status:edits ? 'blocked' : state ? 'paused' : 'ready', plan:null};
+  const card = {...t.data.cards[0], title:'Best-of fixture', status:edits ? 'blocked' : state ? 'paused' : 'ready', plan:undefined}; // no plan: the controller omits the field (skip_serializing_if), it never sends null
   const path = `**/api/cards/${card.id}`;
   const calls = [];
   const verified = [
@@ -16,39 +18,39 @@ async function mock(t, role, state, edits = false) {
   ];
   const group = {id:'batch-1', state:'awaiting_pick', attempts:verified};
   let batch = state ? group : null;
-  await t.page.route('**/api/auth/state', r => json(r, {required:true, has_users:true, principal:{id:role, name:role, role}}));
-  await t.page.route('**/api/board?*', r => json(r, {cards:[card], decisions:[]}));
-  await t.page.route(`**/api/projects/${card.project_id}/cards`, r => json(r, [card]));
-  await t.page.route(`**/api/projects/${card.project_id}/agents`, r => json(r, [{name:'Builder', model:'model-b'}]));
-  await t.page.route(`**/api/projects/${card.project_id}/spending/cards`, r => json(r,
-    edits ? {[card.id]:{paused:'Card limit reached.', paused_attempts_with_edits:1}} : {}));
-  await t.page.route('**/api/providers', r => json(r, [{id:'p1', name:'Mock', enabled:true, model:'model-a'}]));
-  await t.page.route('**/api/model-routes', r => json(r, [{key:'alternate', primary:{provider_id:'p1', model:'model-b'}}]));
-  await t.page.route(path, r => json(r, card));
-  await t.page.route(`${path}/children`, r => json(r, {children:[]}));
-  await t.page.route(`${path}/spending`, r => {
+  await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required:true, env_forced:false, has_users:true, principal:{id:role, name:role, role}}));
+  await fake(t.page).route(['GET /api/board'], r => json(r, {cards:[card], decisions:[]}), {url: '**/api/board?*'});
+  await fake(t.page).route(['GET /api/projects/{project}/cards'], r => json(r, [card]), {url: `**/api/projects/${card.project_id}/cards`});
+  await fake(t.page).route(['GET /api/projects/{project}/agents'], r => json(r, [{name:'Builder', model:'model-b'}]), {url: `**/api/projects/${card.project_id}/agents`});
+  await fake(t.page).route(['GET /api/projects/{id}/spending/cards'], r => json(r,
+    edits ? {[card.id]:{paused:'Card limit reached.', paused_attempts_with_edits:1}} : {}), {url: `**/api/projects/${card.project_id}/spending/cards`});
+  await fake(t.page).route(['GET /api/providers'], r => json(r, [{id:'p1', name:'Mock', enabled:true, model:'model-a'}]));
+  await fake(t.page).route(['GET /api/model-routes'], r => json(r, [{key:'alternate', primary:{provider_id:'p1', model:'model-b'}}]));
+  await fake(t.page).route(['GET /api/cards/{card}'], r => json(r, card), {url: path});
+  await fake(t.page).route(['GET /api/cards/{card}/children'], r => json(r, {children:[]}), {url: `${path}/children`});
+  await fake(t.page).route(['GET /api/cards/{id}/spending'], r => {
     const paused = edits ? {paused:'Card limit reached.', paused_attempts_with_edits:1} : {};
     return json(r, {limits:{limit_usd:10}, spend:{known_usd:3, priced_calls:1, unpriced_calls:0}, ...paused});
-  });
-  await t.page.route(`${path}/spending/resume`, r => {
+  }, {url: `${path}/spending`});
+  await fake(t.page).route(['POST /api/cards/{id}/spending/resume'], r => {
     calls.push('resumed');
     return json(r, {resumed:true});
-  });
-  await t.page.route(`${path}/best-of`, r => {
+  }, {url: `${path}/spending/resume`});
+  await fake(t.page).route(['GET /api/cards/{card}/best-of', 'POST /api/cards/{card}/best-of'], r => {
     if (r.request().method() === 'POST') {
       calls.push(r.request().postDataJSON());
       batch = group; card.status = 'paused';
     }
     return json(r, batch);
-  });
-  await t.page.route(`${path}/best-of/pick`, r => {
+  }, {url: `${path}/best-of`});
+  await fake(t.page).route(['POST /api/cards/{card}/best-of/pick'], r => {
     const data = r.request().postDataJSON();
     calls.push(data);
     if (!data.confirmation) return json(r, {confirmation:'pick-token'});
     card.status = 'review';
     batch = {...group, state:'selected', attempts:verified.map((a, i) => ({...a, status:i ? 'archived' : 'selected'}))};
     return json(r, batch);
-  });
+  }, {url: `${path}/best-of/pick`});
   await t.open();
   await t.openDrawer(card.title);
   return {calls, dialog:() => t.page.getByRole('dialog')};

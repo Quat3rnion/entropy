@@ -2,6 +2,8 @@
 // tools in Chat's @ list, the GitLab lists' Retry and the Language servers empty state. The controller is MOCKED with page.route: no test
 // reaches a model endpoint, and the read-only pass writes nothing.
 const {suite, assert, BASE} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'capabilities');
 const {json} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 
@@ -19,7 +21,7 @@ const AGP = {id: 'prv-ag-1', name: 'Antigravity (Google)', kind: 'hosted', model
 // PUT replaces the record; a model refresh can drop capability markers.
 function fakeProv(t, seed, {putFail = ''} = {}) {
   const st = {list: seed.map(p => JSON.parse(JSON.stringify(p))), calls: [], putFail};
-  t.page.route(/\/api\/providers(\/.*)?(\?.*)?$/, async r => {
+  fake(t.page).route(['GET /api/providers', 'GET /api/providers/presets', 'PUT /api/providers/{id}', 'GET /api/providers/{id}/auth', 'POST /api/providers/{id}/models/refresh'], async r => {
     const req = r.request(), m = req.method(), u = new URL(req.url()), parts = u.pathname.split('/').filter(Boolean).slice(2), body = req.postData() ? JSON.parse(req.postData()) : null;
     if (m !== 'GET') st.calls.push({m, path: u.pathname.replace('/api', ''), body});
     if (!parts.length) return json(r, st.list);
@@ -81,13 +83,13 @@ module.exports = suite('capabilities', [
 
   // ================= small fixes =================
   {name: 'gitlab: a failed settings read is an alert with Retry, both in the connection panel and where the lists would be; Retry reads again', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    let n = 0; await t.page.route(/\/api\/projects\/[^/]+\/forge$/, r => { n++; return n < 3 ? json(r, {error: 'forge store is locked'}, 500) : json(r, {project_id: t.data.projectId, gitlab_project: null, token_var: null, account: null, default_branch: null, updated_at: new Date().toISOString()}); });
-    await t.page.route(/\/api\/projects\/[^/]+\/forge\/links$/, r => json(r, [])); await t.open({view: 'gitlab'}); const e = t.page.locator('[data-gl-lists-error]'); await e.waitFor();
+    let n = 0; await fake(t.page).route(['GET /api/projects/{project}/forge'], r => { n++; return n < 3 ? json(r, {error: 'forge store is locked'}, 500) : json(r, {project_id: t.data.projectId, gitlab_project: null, token_var: null, account: null, default_branch: null, updated_at: new Date().toISOString()}); });
+    await fake(t.page).route(['GET /api/projects/{project}/forge/links'], r => json(r, [])); await t.open({view: 'gitlab'}); const e = t.page.locator('[data-gl-lists-error]'); await e.waitFor();
     assert.equal(await e.getAttribute('role'), 'alert'); assert.ok(await e.evaluate(x => x.classList.contains('bad'))); assert.match(await e.innerText(), /need the GitLab settings[\s\S]*forge store is locked \(500\)/); assert.equal(await t.page.locator('[data-settings-error]').getAttribute('role'), 'alert');
     await t.shot(`cap-gitlab-retry-${t.vpName}.png`); await noOverflow(t); await e.getByRole('button', {name: 'Retry'}).click(); await t.page.waitForTimeout(300); await t.page.locator('[data-settings-retry]').click(); await t.page.locator('[data-forge-empty]').waitFor(); assert.equal(await e.count(), 0);
   }},
   {name: 'lsp: an empty language list says what to do next (install a server, for example rustup component add rust-analyzer, then Refresh); the 404 note stays separate', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    await t.page.route(/\/api\/lsp$/, r => json(r, {servers: [], overrides: []})); await cc(t, 'Language servers'); const e = t.page.locator('[data-lsp-empty]'); await e.waitFor();
+    await fake(t.page).route(['GET /api/lsp'], r => json(r, {servers: [], overrides: []})); await cc(t, 'Language servers'); const e = t.page.locator('[data-lsp-empty]'); await e.waitFor();
     assert.match(await e.innerText(), /No language servers are configured for this controller[\s\S]*rustup component add rust-analyzer[\s\S]*Refresh/); assert.equal(await t.page.locator('[data-lsp-error]').count(), 0); await t.shot(`cap-lsp-empty-${t.vpName}.png`); await noOverflow(t);
   }}
 ]);

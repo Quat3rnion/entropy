@@ -2,6 +2,8 @@
 // rules and history) and the attachment endpoints. The attachment API is MOCKED with a small stateful fake (page.route) so the read-only pass writes nothing and
 // the suite does not need the new endpoints; one WRITE test uses the real endpoints of a scratch controller built from 2e58c9a or later.
 const {suite, assert, Skip, BASE, getJson, coveredShare} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'uploads');
 const {json, explanation} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 const {fakeChat, SESS, composer, conv, chatOpen, sugg, SK} = H;
@@ -13,7 +15,7 @@ const SID = 'ses-up-1';
 
 function fakeAtt(t, {seed = [], failPost = '', hideList = false, failDelete = ''} = {}) {
   const st = {list: seed.map(x => ({...x})), posts: [], gets: 0, deletes: [], n: 0, failPost};
-  t.page.route(/\/api\/chat\/attachments(\/[^/?]+)?(\?.*)?$/, async r => {
+  fake(t.page).route(['GET /api/chat/attachments', 'POST /api/chat/attachments', 'DELETE /api/chat/attachments/{id}'], async r => {
     const req = r.request(), m = req.method(), u = new URL(req.url()), id = u.pathname.split('/')[4];
     if (m === 'GET') { st.gets++; if (st.listError) return json(r, {error: 'attachment index is locked'}, 500); return json(r, hideList ? [] : st.list.filter(x => x.session_id === u.searchParams.get('session'))); }
     if (m === 'POST') {
@@ -50,7 +52,7 @@ module.exports = suite('uploads', [
   {name: 'slim header: Dispatch and Commands are in the left sidebar; Dispatch still works; Ctrl+K still opens the palette', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, allowErrors: true, fn: async t => {
     await t.open(); await t.openRail(); const rail = t.rail(); assert.equal(await rail.getByRole('button', {name: 'Dispatch', exact: true}).count(), 1); assert.equal(await rail.getByRole('button', {name: /^Commands/}).count(), 1);
     await rail.getByRole('button', {name: /^Commands/}).click(); await t.page.locator('.palette').waitFor(); await t.page.keyboard.press('Escape'); await t.page.locator('.palette').waitFor({state: 'detached'}); await t.page.keyboard.press('Control+k'); await t.page.locator('.palette').waitFor(); await t.page.keyboard.press('Escape');
-    let hit = 0; await t.page.route('**/api/tick*', r => { hit++; return json(r, {reserved: []}); }); await rail.getByRole('button', {name: 'Dispatch', exact: true}).click(); await t.page.waitForTimeout(500); assert.equal(hit, 1, 'Dispatch in the sidebar did not call the controller');
+    let hit = 0; await fake(t.page).route(['POST /api/tick'], r => { hit++; return json(r, {reserved: []}); }, {url: '**/api/tick*'}); await rail.getByRole('button', {name: 'Dispatch', exact: true}).click(); await t.page.waitForTimeout(500); assert.equal(hit, 1, 'Dispatch in the sidebar did not call the controller');
   }},
   {name: 'slim header at 360px: brand mark, project and the menu button fit in at most two short rows; the sidebar holds Dispatch and Commands', viewports: ['mobile'], needs: ['project'], fn: async t => {
     await t.open(); const h = await t.page.evaluate(() => document.querySelector('.topbar').getBoundingClientRect().height); assert.ok(h <= 120, 'the header is ' + h + 'px'); await noOverflow(t); await t.openRail(); assert.equal(await t.rail().getByRole('button', {name: 'Dispatch', exact: true}).count(), 1); assert.equal(await t.rail().getByRole('button', {name: /^Commands/}).count(), 1); await t.shot('up-header-mobile-rail.png');
@@ -138,16 +140,16 @@ module.exports = suite('uploads', [
   }},
   // ================= References from loaded data =================
   {name: 'reference a project file: the picker lists the project root from GET /api/fs/project and inserts the absolute path from the enrolled directory; a card reference inserts title and short id', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], allowResourceErrors: true, fn: async t => {
-    await t.page.route('**/api/projects', r => r.request().method() === 'GET' ? json(r, t.data.projects.map(p => p.id === t.data.projectId ? {...p, directory: '/srv/proj/'} : p)) : r.continue());
-    await t.page.route(/\/api\/fs\/project\?/, r => json(r, [{name: 'src', path: 'src', kind: 'directory', size: 0}, {name: 'README.md', path: 'README.md', kind: 'file', size: 1234}])); await open(t, {session: false});
+    await fake(t.page).route(['GET /api/projects'], r => r.request().method() === 'GET' ? json(r, t.data.projects.map(p => p.id === t.data.projectId ? {...p, directory: '/srv/proj/'} : p)) : r.continue());
+    await fake(t.page).route(['GET /api/fs/project'], r => json(r, [{name: 'src', path: 'src', kind: 'directory', size: 0}, {name: 'README.md', path: 'README.md', kind: 'file', size: 1234}]), {url: /\/api\/fs\/project\?/}); await open(t, {session: false});
     await plus(t).click(); await menu(t).getByRole('menuitem', {name: /Reference a project file/}).click(); const dlg = t.page.getByRole('dialog'); await dlg.waitFor(); await explanation(dlg, 'About references', /absolute path on the controller host/); await dlg.getByRole('list', {name: 'Project files'}).waitFor(); assert.equal(await dlg.getByRole('list', {name: 'Project files'}).getByRole('button').count(), 2); const cv = await t.page.evaluate(coveredShare, '.dialog'); assert.ok(cv.ok >= cv.total - 1, 'the dialog is covered by ' + cv.bad.join(', ') + ' ' + JSON.stringify(await t.page.evaluate(() => { const d = document.querySelector('.dialog').getBoundingClientRect(); return [0.1, 0.5, 0.9].map(fx => [0.15, 0.5, 0.85].map(fy => { const e = document.elementFromPoint(d.left + d.width * fx, d.top + d.height * fy); return String(e.className || e.tagName) + '@' + Math.round(d.top + d.height * fy) + ':' + getComputedStyle(document.querySelector('.chrome')).zIndex + '/' + getComputedStyle(document.querySelector('.dialog')).zIndex + '/' + getComputedStyle(document.querySelector('.dialog')).position; }).join(' ')); })));
     await dlg.getByLabel(/Search the project root/).fill('read'); assert.equal(await dlg.locator('[data-ref]').count(), 1); await t.shot(`up-ref-${t.vpName}.png`); await dlg.locator('[data-ref="README.md"]').click(); await dlg.waitFor({state: 'detached'}); assert.equal((await composer(t).inputValue()).trim(), '/srv/proj/README.md');
     await composer(t).fill('see '); await plus(t).click(); await menu(t).getByRole('menuitem', {name: /Reference a card/}).click(); const d2 = t.page.getByRole('dialog'); await d2.waitFor(); const card = t.data.cards[0]; await d2.getByLabel('Search cards').fill(card.title.slice(0, 12)); await d2.locator('[data-ref]').first().click(); assert.match(await composer(t).inputValue(), new RegExp('^see \\[card: .+ \\(' + card.id.replace(/^card-/, '').slice(0, 8) + '\\)\\]'));
   }},
   {name: 'reference a project file: a failed listing is shown and nothing is inserted; a project without a directory disables the item', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, fn: async t => {
-    await t.page.route('**/api/projects', r => r.request().method() === 'GET' ? json(r, t.data.projects.map(p => p.id === t.data.projectId ? {...p, directory: '/srv/proj'} : p)) : r.continue()); await t.page.route(/\/api\/fs\/project\?/, r => json(r, {error: 'path escapes the allowed root'}, 400)); await open(t, {session: false});
+    await fake(t.page).route(['GET /api/projects'], r => r.request().method() === 'GET' ? json(r, t.data.projects.map(p => p.id === t.data.projectId ? {...p, directory: '/srv/proj'} : p)) : r.continue()); await fake(t.page).route(['GET /api/fs/project'], r => json(r, {error: 'path escapes the allowed root'}, 400), {url: /\/api\/fs\/project\?/}); await open(t, {session: false});
     await plus(t).click(); await menu(t).getByRole('menuitem', {name: /Reference a project file/}).click(); const dlg = t.page.getByRole('dialog'); await dlg.locator('.note.bad').waitFor(); assert.match(await dlg.locator('.note.bad').innerText(), /could not be listed: .*path escapes the allowed root/); await t.page.keyboard.press('Escape'); assert.equal(await composer(t).inputValue(), '');
-    await t.page.unroute('**/api/projects'); await t.page.route('**/api/projects', r => r.request().method() === 'GET' ? json(r, t.data.projects.map(p => ({...p, directory: null}))) : r.continue()); await t.page.reload(); await composer(t).waitFor(); await t.page.waitForTimeout(400); await plus(t).click(); const it = menu(t).getByRole('menuitem', {name: /Reference a project file/}); assert.equal(await it.getAttribute('aria-disabled'), 'true'); assert.match(await it.innerText(), /no directory/);
+    await fake(t.page).unroute(['GET /api/projects']); await fake(t.page).route(['GET /api/projects'], r => r.request().method() === 'GET' ? json(r, t.data.projects.map(p => ({...p, directory: null}))) : r.continue()); await t.page.reload(); await composer(t).waitFor(); await t.page.waitForTimeout(400); await plus(t).click(); const it = menu(t).getByRole('menuitem', {name: /Reference a project file/}); assert.equal(await it.getAttribute('aria-disabled'), 'true'); assert.match(await it.innerText(), /no directory/);
   }},
   // ================= Keyboard =================
   {name: 'keys: Enter, Ctrl+Enter and Cmd+Enter send; Shift+Enter adds a line', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, fn: async t => {

@@ -4,7 +4,9 @@
 // transcript whose child is read only when expanded, a read-only child session, the card transcript, the Sessions view, @agent completion,
 // keyboard and 360px. Every write is mocked with page.route; nothing reaches the controller.
 const {suite, assert} = require('../lib.cjs');
-const {json} = require('./_shared.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm773');
+const {json, emptyCardRead} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 const {conv, composer, chatOpen, noOverflow} = H;
 
@@ -51,6 +53,9 @@ async function fanOut(t, parent = 'ses-m773p') {
   await nest(t, 'c-grep', 'tool_call', {id: 'g1', name: 'grep', arguments: {pattern: 'TODO'}});
 }
 
+// The controller answers an injection with the stored Injection (crates/harness/src/server/openapi.json, schema Injection).
+const injected = r => { const b = r.request().postDataJSON() ?? {}; return {id: 'inj-m773', session_id: r.params.session, kind: b.kind ?? 'stop', text: b.text ?? '', state: 'delivered', created_at: '2026-12-01T10:00:00Z'}; };
+
 module.exports = suite('m773', [
   {name: 'm773 stream: two parallel subagents and a nested one render as blocks with live status; the task call is the block, not a tool row; done collapses with result, usage and Open session', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await open(t); await ask(t, 'split the work'); const a = asst(t); await a.waitFor(); await fanOut(t);
@@ -77,7 +82,7 @@ module.exports = suite('m773', [
     await noOverflow(t); await view(t); await t.shot(`m773-done-${t.vpName}.png`);
   }},
   {name: 'm773 approval: an approval inside a nested child stays visible and actionable when its block is collapsed; Approve calls the endpoint', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const posted = []; await t.page.route(/\/api\/permissions\/approvals\/[^/]+\/(approve|deny)$/, r => { posted.push(new URL(r.request().url()).pathname); return json(r, {state: 'ok'}); });
+    const posted = []; await fake(t.page).route(['POST /api/permissions/approvals/{id}/approve'], r => { posted.push(new URL(r.request().url()).pathname); return json(r, {id: r.params.id, state: r.op.key.endsWith('/approve') ? 'approved' : 'denied'}); }, {url: /\/api\/permissions\/approvals\/[^/]+\/(approve|deny)$/});
     await open(t); await ask(t, 'split'); const a = asst(t); await a.waitFor(); await fanOut(t);
     await nest(t, 'c-grep', 'approval', {id: 'x1', name: 'managed_shell', request_id: 'req-m773', arguments: {command: 'rm -rf build'}});
     const r = sub(a, 'c-read'); await r.locator('[data-chat-approval=req-m773]').waitFor();
@@ -103,7 +108,7 @@ module.exports = suite('m773', [
     assert.match((await line.locator('[data-zen-label]').innerText()).replace(/\s+/g, ' '), /^Worked · 2 subagents/);
   }},
   {name: 'm773 stop: with a recorded session Stop injects into the parent, keeps reading, and the children end as stopped', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const stops = []; await t.page.route(/\/api\/sessions\/[^/]+\/inject$/, r => { stops.push([new URL(r.request().url()).pathname, r.request().postDataJSON()]); return json(r, {state: 'delivered'}, 201); });
+    const stops = []; await fake(t.page).route(['POST /api/sessions/{session}/inject'], r => { stops.push([new URL(r.request().url()).pathname, r.request().postDataJSON()]); return json(r, injected(r), 201); });
     await open(t, {chat: {sessions: [H.SESS('ses-m773p', 'Parent chat')], transcript: {'ses-m773p': []}}}); await H.pick(t, 'Record in session', /Parent chat/);
     await ask(t, 'split'); const a = asst(t); await a.waitFor(); await fanOut(t);
     assert.equal((await t.page.evaluate(() => window.__sse.calls))[0].session_id, 'ses-m773p');
@@ -120,7 +125,7 @@ module.exports = suite('m773', [
     assert.ok(await t.page.getByRole('button', {name: 'Send', exact: true}).isVisible()); await view(t); await t.shot('m773-stopped.png');
   }},
   {name: 'm773 sessionless: the parent session from subagent_started is adopted once, noted, and used by the next turn and by Stop', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const stops = []; await t.page.route(/\/api\/sessions\/[^/]+\/inject$/, r => { stops.push(new URL(r.request().url()).pathname); return json(r, {state: 'delivered'}, 201); });
+    const stops = []; await fake(t.page).route(['POST /api/sessions/{session}/inject'], r => { stops.push(new URL(r.request().url()).pathname); return json(r, injected(r), 201); });
     await open(t); await ask(t, 'split'); const a = asst(t); await a.waitFor();
     assert.equal((await t.page.evaluate(() => window.__sse.calls))[0].session_id, undefined);
     await task(t, 'c1', 'reader', 'Read'); await started(t, 'c1', 'reader', 'Read', 'ses-m773new'); await a.locator('[data-recording-started]').waitFor();
@@ -163,11 +168,11 @@ module.exports = suite('m773', [
     const entry = {id: 'c9', session_id: 'ses-m773k', agent: 'tester', description: 'Run the tests', status: 'stopped', result_excerpt: '', usage: {tokens: 900, cost: null}};
     const entries = [{at, role: 'user', text: 'Fix it.'}, {at, role: 'subagent', text: JSON.stringify(entry)}, {at, role: 'assistant', text: 'Stopped.'}];
     const cards = [{id: 'card-m773', project_id: p, title: 'Card with a subagent', body: '', status: 'review', priority: 1, dependencies: [], created_at: at}];
-    t.page.route(/\/api\/board\?/, r => json(r, {cards, decisions: []})); t.page.route(new RegExp(`/api/projects/${p}/cards(\\?.*)?$`), r => json(r, cards));
-    t.page.route(/\/api\/cards\/card-m773(\/[a-z-]+)?(\?.*)?$/, r => { const u = r.request().url(); if (/\/transcript/.test(u)) return json(r, {session: {id: 'ses-m773r', status: 'stopped', created_at: at}, runs: ['ses-m773r'], entries}); if (/\/(events|patch|attempts)$/.test(u)) return json(r, []); if (/\/best-of$/.test(u)) return json(r, null); return json(r, /card-m773$/.test(u) ? cards[0] : {}); });
-    t.page.route(/\/api\/checks\/card-m773$/, r => json(r, []));
+    fake(t.page).route(['GET /api/board'], r => json(r, {cards, decisions: []}), {url: /\/api\/board\?/}); fake(t.page).route(['GET /api/projects/{project}/cards'], r => json(r, cards), {url: new RegExp(`/api/projects/${p}/cards(\\?.*)?$`)});
+    fake(t.page).route(['GET /api/cards/{card}', 'GET /api/cards/{card}/attempts', 'GET /api/cards/{card}/best-of', 'GET /api/cards/{card}/budget', 'GET /api/cards/{card}/children', 'GET /api/cards/{card}/events', 'GET /api/cards/{card}/patch', 'GET /api/cards/{card}/transcript', 'GET /api/cards/{card}/workspace', 'GET /api/cards/{id}/spending'], r => { const empty = emptyCardRead(r); if (empty) return empty; const u = r.request().url(); if (/\/transcript/.test(u)) return json(r, {session: {id: 'ses-m773r', status: 'stopped', created_at: at}, runs: ['ses-m773r'], entries}); if (/\/(events|patch|attempts)$/.test(u)) return json(r, []); if (/\/best-of$/.test(u)) return json(r, null); return json(r, /card-m773$/.test(u) ? cards[0] : {}); }, {url: /\/api\/cards\/card-m773(\/[a-z-]+)?(\?.*)?$/});
+    fake(t.page).route(['GET /api/checks/{card}'], r => json(r, []), {url: /\/api\/checks\/card-m773$/});
     H.fakeChat(t, {sessions: [{...H.SESS('ses-m773k', 'Run the tests', 'stopped'), agent: 'tester', parent_id: 'ses-m773r'}, H.SESS('ses-m773r', 'card run', 'stopped')], transcript: {'ses-m773k': [{at, role: 'assistant', text: 'Running.'}], 'ses-m773r': entries}});
-    t.page.route(/\/api\/sessions\/[^/]+\/injections$/, r => json(r, []));
+    fake(t.page).route(['GET /api/sessions/{session}/injections'], r => json(r, []));
     await t.open({view: 'board'}); await t.openDrawer('Card with a subagent'); const tr = t.page.locator('[data-card-transcript]'); const s = sub(tr, 'c9'); await s.waitFor();
     assert.equal(await s.getAttribute('data-status'), 'stopped'); assert.equal(await s.locator('[data-sub-usage]').innerText(), '900 tokens · cost unknown');
     await s.locator('.sub-t').click(); await s.locator('[data-sub-transcript]').getByText('Running.').waitFor(); await tr.scrollIntoViewIfNeeded(); await noOverflow(t); await t.shot(`m773-card-${t.vpName}.png`);

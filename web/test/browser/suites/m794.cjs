@@ -1,4 +1,6 @@
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm794');
 const {json} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 
@@ -23,36 +25,36 @@ async function mock(t, role = 'operator') {
     calls.push([path, body]);
     return body;
   };
-  await t.page.route('**/api/auth/state', route => json(route, {required: true, has_users: true, principal: {id: role, name: role, role}}));
-  await t.page.route(`**${path}`, route => {
+  await fake(t.page).route(['GET /api/auth/state'], route => json(route, {required: true, env_forced: false, has_users: true, principal: {id: role, name: role, role}}));
+  await fake(t.page).route(['GET /api/projects/{project}/profiles', 'POST /api/projects/{project}/profiles'], route => {
     if (route.request().method() === 'GET') return json(route, {profiles: rows, schedules: []});
     const row = {...baseProfile, ...record(route, 'create'), id: 'prof-new'};
     rows.push(row);
     return json(route, row, 201);
-  });
-  await t.page.route(`**${path}/choices`, route => json(route, {agents: [], orchestrator: 'orchestrator', skills: [{id: 'skill-build', name: 'Build checklist'}], secret_refs: ['registry']}));
-  await t.page.route(`**${path}/prof-new`, route => {
+  }, {url: `**${path}`});
+  await fake(t.page).route(['GET /api/projects/{project}/profiles/choices'], route => json(route, {agents: [], orchestrator: 'orchestrator', skills: [{id: 'skill-build', name: 'Build checklist'}], secret_refs: ['registry']}), {url: `**${path}/choices`});
+  await fake(t.page).route(['PUT /api/projects/{project}/profiles/{id}'], route => {
     Object.assign(rows.find(row => row.id === 'prof-new'), record(route, 'edit'));
     return json(route, rows.find(row => row.id === 'prof-new'));
-  });
-  await t.page.route(`**${path}/prof-new/clone`, route => {
+  }, {url: `**${path}/prof-new`});
+  await fake(t.page).route(['POST /api/projects/{project}/profiles/{id}/clone'], route => {
     const clone = {...rows.find(row => row.id === 'prof-new'), id: 'prof-copy', ...record(route, 'clone')};
     rows.push(clone);
     return json(route, clone, 201);
-  });
-  await t.page.route(`**${path}/prof-copy/archive`, route => {
+  }, {url: `**${path}/prof-new/clone`});
+  await fake(t.page).route(['POST /api/projects/{project}/profiles/{id}/archive'], route => {
     record(route, 'archive');
     const copy = rows.find(row => row.id === 'prof-copy');
     copy.archived = true;
     return json(route, copy);
-  });
-  await t.page.route('**/api/board?*', route => json(route, {cards: [card], decisions: []}));
-  await t.page.route(`**/api/projects/${project}/cards`, route => json(route, [card]));
-  await t.page.route(`**/api/cards/${card.id}`, route => json(route, card));
-  await t.page.route(`**/api/cards/${card.id}/profile`, route => {
+  }, {url: `**${path}/prof-copy/archive`});
+  await fake(t.page).route(['GET /api/board'], route => json(route, {cards: [card], decisions: []}), {url: '**/api/board?*'});
+  await fake(t.page).route(['GET /api/projects/{project}/cards'], route => json(route, [card]), {url: `**/api/projects/${project}/cards`});
+  await fake(t.page).route(['GET /api/cards/{card}'], route => json(route, card), {url: `**/api/cards/${card.id}`});
+  await fake(t.page).route(['PUT /api/cards/{card}/profile'], route => {
     card.owner_profile = record(route, 'card').profile_id;
     return json(route, card);
-  });
+  }, {url: `**/api/cards/${card.id}/profile`});
   return {card, calls};
 }
 
@@ -103,15 +105,15 @@ module.exports = suite('m794', [
     const id = 'ses-profile-fixture';
     const session = {...H.SESS(id, 'Profile chat'), profile_id: 'general'};
     const calls = [];
-    await t.page.route('**/api/sessions?project=*', route => json(route, [session]));
-    await t.page.route(`**/api/sessions/${id}/transcript`, route => json(route, [{role: 'assistant', at: new Date().toISOString(), text: 'Earlier reply stays.'}]));
-    await t.page.route(`**/api/sessions/${id}/profile`, route => {
+    await fake(t.page).route(['GET /api/sessions'], route => json(route, [session]), {url: '**/api/sessions?project=*'});
+    await fake(t.page).route(['GET /api/sessions/{session}/transcript'], route => json(route, [{role: 'assistant', at: new Date().toISOString(), text: 'Earlier reply stays.'}]), {url: `**/api/sessions/${id}/transcript`});
+    await fake(t.page).route(['PUT /api/sessions/{id}/profile'], route => {
       const body = route.request().postDataJSON();
       calls.push(['switch', body]);
       session.profile_id = body.profile_id;
       return json(route, session);
-    });
-    await t.page.route('**/api/chat/stream', route => {
+    }, {url: `**/api/sessions/${id}/profile`});
+    await fake(t.page).route(['POST /api/chat/stream'], route => {
       calls.push(['chat', route.request().postDataJSON()]);
       return route.fulfill({contentType: 'text/event-stream', body: 'event: done\ndata: {"text":"New specialist reply.","tool_calls":[],"actions":[]}\n\n'});
     });

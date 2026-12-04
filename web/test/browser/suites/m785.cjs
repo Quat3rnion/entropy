@@ -1,4 +1,6 @@
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm785');
 const {json} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 
@@ -12,13 +14,13 @@ module.exports = suite('m785', [
   {name: 'm785 Projects opens a read-only map for the selected checkout and retries a cold index',
     viewports: ['desktop', 'mobile'], noWaitRows: true, allowResourceErrors: true, fn: async t => {
       const project = 'prj-m785';
-      await t.page.route('**/api/projects/summary', r => json(r, [{id: project, name: 'Map fixture', directory: '/srv/map', cards: {by_status: {}}}]));
-      await t.page.route('**/api/stats?*', r => json(r, {totals: {cost: 0, requests: 0}}));
+      await fake(t.page).route(['GET /api/projects/summary'], r => json(r, [{id: project, name: 'Map fixture', directory: '/srv/map', cards: {by_status: {}}}]));
+      await fake(t.page).route(['GET /api/stats'], r => json(r, {totals: {cost: 0, requests: 0}}), {url: '**/api/stats?*'});
       let requests = 0;
-      await t.page.route(`**/api/projects/${project}/repo-map`, r => {
+      await fake(t.page).route(['GET /api/projects/{project}/repo-map'], r => {
         assert.equal(r.request().method(), 'GET');
         return json(r, ++requests === 1 ? {status: 'building', reason: 'Repository map is not ready.'} : map);
-      });
+      }, {url: `**/api/projects/${project}/repo-map`});
       await t.open({view: 'projects'});
       const open = t.page.locator(`[data-project-row="${project}"]`).getByRole('button', {name: 'Repository map'});
       await open.waitFor();
@@ -69,7 +71,7 @@ module.exports = suite('m785', [
       const patches = [];
       let received;
       const reverted = new Promise(resolve => { received = resolve; });
-      await t.page.route(`**/api/projects/${t.data.projectId}/settings`, r => {
+      await fake(t.page).route(['GET /api/projects/{project}/settings', 'PATCH /api/projects/{project}/settings'], r => {
         if (r.request().method() === 'PATCH') {
           const data = r.request().postDataJSON();
           patches.push(data);
@@ -77,7 +79,7 @@ module.exports = suite('m785', [
           if (patches.length === 2) received();
         }
         return json(r, settings);
-      });
+      }, {url: `**/api/projects/${t.data.projectId}/settings`});
       await t.open({view: 'settings'});
       await t.page.getByRole('button', {name: 'Publication policy', exact: true}).click();
       const region = t.page.getByRole('region', {name: 'Repository map', exact: true});

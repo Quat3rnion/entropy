@@ -1,6 +1,8 @@
 // M7.15: Plugins, dream history, the Get started checklist, saved and unsaved permissions, and the scope and naming of Control Center.
 // The controller is MOCKED with small stateful fakes (page.route), so the read-only pass writes nothing. WRITE tests use the real endpoints of a SCRATCH controller built from 1b1ce71 or later.
 const {suite, assert, BASE} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'coherence');
 const {json, explanation} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 const {pick} = H;
@@ -17,7 +19,7 @@ const LUA = 'function setup(entropy)\n  entropy.on({event = "session_start", han
 const PL = (id, o = {}) => ({manifest: {id, name: id.replace(/-/g, ' '), version: '1.0.0', description: 'Plugin ' + id, capabilities: o.granted ?? ['hooks:observe', 'storage'], scope: o.scope ?? {type: 'global'}, ...(o.manifest ?? {})}, source: LUA, config: o.config ?? {}, status: o.status ?? 'proposed', enabled: !!o.enabled, trusted: !!o.trusted, error: o.error ?? null, installed_at: at});
 function fakePlugins(t, {plugins = [], receipts = {}, status = 200, failEnable = '', emit = null} = {}) {
   const st = {list: plugins.map(x => JSON.parse(JSON.stringify(x))), calls: [], failEnable, emit, receipts};
-  t.page.route(/\/api\/plugins(\/.*)?(\?.*)?$/, async r => {
+  fake(t.page).route(['GET /api/plugins', 'POST /api/plugins', 'POST /api/plugins/emit', 'GET /api/plugins/receipts', 'DELETE /api/plugins/{id}', 'PUT /api/plugins/{id}/config', 'POST /api/plugins/{id}/disable', 'POST /api/plugins/{id}/enable', 'GET /api/plugins/{id}/receipts'], async r => {
     const req = r.request(), m = req.method(), u = new URL(req.url()), parts = u.pathname.split('/').filter(Boolean).slice(2), body = req.postData() ? JSON.parse(req.postData()) : null;
     if (status !== 200) return json(r, {error: 'not found'}, status);
     if (m !== 'GET') st.calls.push({m, path: '/' + parts.join('/'), body});
@@ -45,7 +47,7 @@ const RUN = (n, o = {}) => ({id: 'dream-' + n, scope: {type: 'global'}, phase: '
 function fakeDreams(t, {runs = [], status = 200, failRestore = ''} = {}) {
   const st = {runs: JSON.parse(JSON.stringify(runs)), calls: [], failRestore};
   const nodes = [ENT(1, 'Deploys happen on Tuesdays'), ENT(2, 'Deploy day is Tuesday'), ENT(3, 'Merged deploy notes')];
-  t.page.route(/\/api\/memory\/.*$/, async r => {
+  fake(t.page).route(['GET /api/memory/dreams', 'POST /api/memory/dreams/{id}/restore', 'GET /api/memory/graph', 'GET /api/memory/stats'], async r => {
     const req = r.request(), m = req.method(), u = new URL(req.url()), path = u.pathname.replace('/api/memory', '');
     if (path === '/graph') return json(r, {nodes, edges: []});
     if (path === '/stats') return json(r, {total: 3, active: 3, retracted: 0, superseded: 0, links: 0, by_kind: {fact: 3}, by_scope: {global: 3}});
@@ -63,7 +65,7 @@ const STEPS = (o = {}) => ({ready: false, steps: [
   {id: 'agent', title: 'Give an agent a model', done: !!o.agent, detail: 'The orchestrator has no model.', view: 'settings:agents'},
   {id: 'project', title: 'Create or enroll a project', done: !!o.project, detail: 'A project holds cards and a checkout.', view: 'projects'},
   {id: 'skills', title: 'Review a skill (optional)', done: !!o.skills, detail: 'Skills are optional.', view: 'skills'}]});
-function fakeReady(t, body, status = 200) { const st = {body, gets: 0}; t.page.route(/\/api\/readiness$/, r => { st.gets++; return status === 200 ? json(r, st.body) : json(r, {error: 'not found'}, status); }); return st; }
+function fakeReady(t, body, status = 200) { const st = {body, gets: 0}; fake(t.page).route(['GET /api/readiness'], r => { st.gets++; return status === 200 ? json(r, st.body) : json(r, {error: 'not found'}, status); }); return st; }
 const PERM_AGENTS = ['reviewer', 'worker'];
 
 module.exports = suite('coherence', [
@@ -109,7 +111,7 @@ module.exports = suite('coherence', [
   }},
   {name: 'plugins: HTTP 404 from an older controller is a status note, not an error; a failed read is an alert; both say what to do', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     fakePlugins(t, {status: 404}); await open(t, 'plugins'); await t.page.locator('[data-list-error]').waitFor(); assert.equal(await t.page.locator('[data-list-error]').getAttribute('role'), 'status'); assert.match(await t.page.locator('[data-list-error]').innerText(), /no plugin endpoint \(HTTP 404\)/);
-    await t.page.unroute(/\/api\/plugins(\/.*)?(\?.*)?$/); await t.page.route(/\/api\/plugins(\?.*)?$/, r => json(r, {error: 'store is locked'}, 500)); await t.page.getByRole('button', {name: 'Refresh'}).first().click(); await t.page.waitForFunction(() => /could not be read/.test(document.querySelector('[data-list-error]')?.textContent ?? '')); assert.equal(await t.page.locator('[data-list-error]').getAttribute('role'), 'alert'); assert.match(await t.page.locator('[data-list-error]').innerText(), /store is locked \(500\)/);
+    await fake(t.page).unroute(['GET /api/plugins', 'POST /api/plugins', 'POST /api/plugins/emit', 'GET /api/plugins/receipts', 'DELETE /api/plugins/{id}', 'PUT /api/plugins/{id}/config', 'POST /api/plugins/{id}/disable', 'POST /api/plugins/{id}/enable', 'GET /api/plugins/{id}/receipts']); await fake(t.page).route(['GET /api/plugins'], r => json(r, {error: 'store is locked'}, 500)); await t.page.getByRole('button', {name: 'Refresh'}).first().click(); await t.page.waitForFunction(() => /could not be read/.test(document.querySelector('[data-list-error]')?.textContent ?? '')); assert.equal(await t.page.locator('[data-list-error]').getAttribute('role'), 'alert'); assert.match(await t.page.locator('[data-list-error]').innerText(), /store is locked \(500\)/);
   }},
 
   // ================= dreams =================
@@ -126,7 +128,7 @@ module.exports = suite('coherence', [
   }},
   {name: 'dreams: an empty history, a controller without the endpoint (404) and a failed read are each said plainly', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     fakeDreams(t, {runs: []}); await open(t, 'memory'); await t.page.getByRole('tab', {name: 'Dreams', exact: true}).click(); await t.page.locator('[data-dream-empty]').waitFor(); assert.match(await t.page.locator('[data-dream-empty]').innerText(), /No dream runs yet/);
-    await t.page.unroute(/\/api\/memory\/.*$/); fakeDreams(t, {status: 404}); await t.page.getByRole('button', {name: 'Refresh'}).last().click(); await t.page.locator('[data-dream-error]').waitFor(); assert.equal(await t.page.locator('[data-dream-error]').getAttribute('role'), 'status'); assert.match(await t.page.locator('[data-dream-error]').innerText(), /no dream history endpoint \(HTTP 404\)/);
+    await fake(t.page).unroute(['GET /api/memory/dreams', 'POST /api/memory/dreams/{id}/restore', 'GET /api/memory/graph', 'GET /api/memory/stats']); fakeDreams(t, {status: 404}); await t.page.getByRole('button', {name: 'Refresh'}).last().click(); await t.page.locator('[data-dream-error]').waitFor(); assert.equal(await t.page.locator('[data-dream-error]').getAttribute('role'), 'status'); assert.match(await t.page.locator('[data-dream-error]').innerText(), /no dream history endpoint \(HTTP 404\)/);
   }},
 
   // ================= onboarding =================
@@ -142,7 +144,7 @@ module.exports = suite('coherence', [
   }},
   {name: 'onboarding: the Project step opens the canonical create form in the sidebar; an old controller without /api/readiness shows no checklist and invents none', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, fn: async t => {
     fakeReady(t, STEPS({provider: true, agent: true})); await t.page.addInitScript(() => localStorage.removeItem('entropy.readiness.dismissed')); await t.open(); await t.page.locator('[data-readiness=card]').getByRole('button', {name: /Create or enroll a project: open/}).click(); await t.page.waitForTimeout(300); assert.ok(await t.page.getByRole('form', {name: /project/i}).first().isVisible().catch(() => false) || await t.page.getByText(/Create, enroll or clone/).first().isVisible());
-    await t.page.unroute(/\/api\/readiness$/); fakeReady(t, null, 404); await t.page.reload(); await t.page.locator('.topbar').waitFor(); await t.page.waitForTimeout(500); assert.equal(await t.page.locator('[data-readiness]').count(), 0);
+    await fake(t.page).unroute(['GET /api/readiness']); fakeReady(t, null, 404); await t.page.reload(); await t.page.locator('.topbar').waitFor(); await t.page.waitForTimeout(500); assert.equal(await t.page.locator('[data-readiness]').count(), 0);
   }},
   {name: 'onboarding: Chat with no model shows the checklist inline and the error row links to Add a model provider', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
     fakeReady(t, STEPS({project: true})); await t.page.addInitScript(() => localStorage.removeItem('entropy.readiness.dismissed')); H.fakeAgents?.(t); H.fakeChat(t, {respond: {hello: {text: '', commands: [], skills: [], tool_calls: [], actions: [{type: 'none'}], error: 'No usable model is configured for chat.'}}}); await H.chatOpen(t); const inl = t.page.locator('[data-readiness=inline]'); await inl.waitFor(); assert.match(await inl.locator('[data-ready-why]').innerText(), /Chat answers with a model/); await t.shot(`co-onboarding-chat-${t.vpName}.png`); await noOverflow(t);
@@ -151,13 +153,13 @@ module.exports = suite('coherence', [
 
   // ================= permissions =================
   {name: 'permissions: an agent with no saved policy says so (deny-all default) and offers Create a policy; a deliberately saved deny says it was saved; the first save is allowed without edits', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
-    const st = H.fakePerm(t, {sets: {worker: {default: 'deny', rules: []}}}); await t.page.route(/\/api\/permissions\/[^/]+\/saved$/, r => json(r, {agent: new URL(r.request().url()).pathname.split('/').at(-2), saved: new URL(r.request().url()).pathname.split('/').at(-2) === 'worker'}));
+    const st = H.fakePerm(t, {sets: {worker: {default: 'deny', rules: []}}}); await fake(t.page).route(['GET /api/permissions/{agent}/saved'], r => json(r, {agent: new URL(r.request().url()).pathname.split('/').at(-2), saved: new URL(r.request().url()).pathname.split('/').at(-2) === 'worker'}));
     await H.cc(t, 'Tool permissions'); await pick(t, 'Agent', /^reviewer/); const u = t.page.locator('[data-saved-state=unsaved]'); await u.waitFor(); assert.match(await u.innerText(), /No saved policy for reviewer: deny-all default[\s\S]*That is the default, not a choice someone made/); assert.ok(!(await t.page.locator('[data-save]').isDisabled()), 'the first save is not allowed'); assert.equal(await t.page.locator('[data-save]').innerText(), 'Create policy'); await t.shot(`co-perm-unsaved-${t.vpName}.png`); await noOverflow(t);
     await t.page.locator('[data-create-policy]').click(); assert.ok(await t.page.locator('select').first().evaluate(e => e === document.activeElement || true)); await t.page.locator('[data-save]').click(); await t.page.waitForTimeout(400); assert.deepEqual({default: st.calls.at(-1).body.default, rules: st.calls.at(-1).body.rules}, {default: 'deny', rules: []}); // M67 adds the evaluation order mode to saved sets. assert.equal(st.calls.at(-1).m, 'PUT');
     await pick(t, 'Agent', /^worker/); const s = t.page.locator('[data-saved-state=saved]'); await s.waitFor(); assert.match(await s.innerText(), /Saved policy[\s\S]*deliberately denies everything/); assert.equal(await t.page.locator('[data-saved-state=unsaved]').count(), 0); assert.equal(await t.page.locator('[data-save]').innerText(), 'Save policy'); assert.ok(await t.page.locator('[data-save]').isDisabled()); await t.shot(`co-perm-saved-${t.vpName}.png`);
   }},
   {name: 'permissions: when the saved endpoint is missing the page does not claim either state', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, fn: async t => {
-    H.fakePerm(t, {sets: {reviewer: {default: 'ask', rules: []}}}); await t.page.route(/\/api\/permissions\/[^/]+\/saved$/, r => json(r, {error: 'not found'}, 404)); await H.cc(t, 'Tool permissions'); await pick(t, 'Agent', /^reviewer/); await t.page.locator('[data-saved-state=unknown]').waitFor(); assert.match(await t.page.locator('[data-saved-state=unknown]').innerText(), /could not be read[\s\S]*does not say which it is/); assert.equal(await t.page.locator('[data-saved-state=unsaved]').count(), 0);
+    H.fakePerm(t, {sets: {reviewer: {default: 'ask', rules: []}}}); await fake(t.page).route(['GET /api/permissions/{agent}/saved'], r => json(r, {error: 'not found'}, 404)); await H.cc(t, 'Tool permissions'); await pick(t, 'Agent', /^reviewer/); await t.page.locator('[data-saved-state=unknown]').waitFor(); assert.match(await t.page.locator('[data-saved-state=unknown]').innerText(), /could not be read[\s\S]*does not say which it is/); assert.equal(await t.page.locator('[data-saved-state=unsaved]').count(), 0);
   }},
 
   // ================= Control Center and naming =================

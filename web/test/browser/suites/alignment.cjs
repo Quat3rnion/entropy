@@ -1,6 +1,8 @@
 // M7.14: control alignment on every page at desktop, tablet and 360px. Controls that share a row take the same height (one token set per breakpoint), responsive table cells carry
 // a label on every page, the Control Center nav keeps its groups, rule rows keep a column grid, and nothing overflows sideways.
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'alignment');
 const {json} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 const {fakeChat, SESS, chatOpen} = H;
@@ -87,7 +89,7 @@ module.exports = suite('alignment', [
     await t.shot(`nav-rail-keyboard-${t.vpName}.png`);
   }},
   {name: 'layout: on every page and Control Center panel no control sticks out of its card, no box scrolls sideways by accident, badges in a row share a baseline, and the Get started steps share one column', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    await t.page.route(/\/api\/readiness$/, r => json(r, READY)); await t.page.addInitScript(() => localStorage.removeItem('entropy.readiness.dismissed')); await t.open(); if (t.vp.width <= 760) { await t.page.getByRole('button', {name: 'Open navigation'}).click(); await t.page.waitForTimeout(350); await layoutOk(t, 'rail'); await t.page.keyboard.press('Escape'); }
+    await fake(t.page).route(['GET /api/readiness'], r => json(r, READY)); await t.page.addInitScript(() => localStorage.removeItem('entropy.readiness.dismissed')); await t.open(); if (t.vp.width <= 760) { await t.page.getByRole('button', {name: 'Open navigation'}).click(); await t.page.waitForTimeout(350); await layoutOk(t, 'rail'); await t.page.keyboard.press('Escape'); }
     for (const v of ['board', 'chat', 'queue', 'activity', 'projects', 'recipes', 'hosts', 'files', 'git', 'gitlab', 'knowledge', 'memory', 'skills', 'mcp', 'plugins', 'sessions', 'conversations', 'workstations', 'stats']) { await t.go(v); await t.page.waitForTimeout(450); await layoutOk(t, v); await noOverflow(t); }
     await t.go('memory'); await t.page.locator('#mp-dreams').click(); await t.page.waitForTimeout(350); await layoutOk(t, 'memory/dreams');
     await t.go('git'); await t.page.waitForTimeout(500); const gc = t.page.locator('[data-git-timeline] .git-open').first(); if (await gc.count()) { await gc.click(); await t.page.locator('[data-git-commit] .udiff, [data-git-commit] [data-commit-error], [data-git-commit] [data-diff-empty]').first().waitFor({timeout: 15000}); await layoutOk(t, 'git/commit'); await noOverflow(t); }

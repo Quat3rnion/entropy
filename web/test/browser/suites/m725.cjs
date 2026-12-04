@@ -1,8 +1,10 @@
 // M7.25: popup notes (InfoNote) and the misleading-UI audit. The popup is checked by mouse hover, click, touch tap and keyboard, Escape,
 // outside press and blur, and it must stay inside the viewport at 360px. A sample of converted views must carry notes with an
 // "About ..." name and a role=tooltip popup. The job strip test mocks a running card without a run; everything else only reads.
-const {suite, assert, BASE, VIEWS} = require('../lib.cjs');
-const {json} = require('./_shared.cjs');
+const {suite, assert, BASE, VIEWS, blockWrites} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm725');
+const {json, emptyCardRead} = require('./_shared.cjs');
 
 const noOverflow = async t => { const w = await t.page.evaluate(() => document.documentElement.scrollWidth); assert.ok(w <= t.vp.width, 'page overflows horizontally: ' + w); };
 const trig = (t, topic) => t.page.getByRole('button', {name: `About ${topic}`, exact: true}).first();
@@ -54,7 +56,7 @@ module.exports = suite('m725', [
   }},
   {name: 'm725 tap: on a touch screen at 360px a tap opens the note inside the viewport, a tap outside closes it', viewports: ['mobile'], needs: ['project'], fn: async t => {
     const ctx = await t.browser.newContext({viewport: t.vp, hasTouch: true, isMobile: true});
-    await ctx.route('**/api/**', r => (r.request().method() === 'GET' ? r.continue() : r.abort('blockedbyclient')));
+    await blockWrites(ctx, t.writes);
     const page = await ctx.newPage();
     try {
       await page.goto(`${BASE}?project=${encodeURIComponent(t.data.projectId)}`); await page.locator('.topbar').waitFor(); await page.waitForLoadState('networkidle').catch(() => {});
@@ -99,13 +101,13 @@ module.exports = suite('m725', [
     const p = t.data.projectId, at = '2026-11-28T23:25:47Z';
     const cards = [{id: 'card-m725-orphan', project_id: p, title: 'Orphaned running card', body: '', status: 'running', priority: 1, dependencies: [], created_at: at},
       {id: 'card-m725-live', project_id: p, title: 'Card with a worker', body: '', status: 'running', priority: 0, dependencies: [], created_at: at}];
-    t.page.route(new RegExp(`/api/projects/${p}/cards(\\?.*)?$`), r => json(r, cards));
-    t.page.route(/\/api\/board\?/, r => json(r, {cards, decisions: []}));
-    t.page.route(/\/api\/projects\/[^/]+\/stalled(\?.*)?$/, r => json(r, [{card_id: 'card-m725-orphan', title: 'Orphaned running card', attempt_id: 'attempt-o', last_seen: at, reason: 'no worker picked up the reserved attempt'}]));
-    t.page.route(/\/api\/cards\/card-m725-[a-z]+(\/.*)?$/, r => json(r, /\/(attempts|events)$/.test(r.request().url()) ? [] : {}));
-    t.page.route(/\/api\/board\?/, r => json(r, {cards, decisions: []}));
-    t.page.route(/\/api\/cards\/card-m725-[a-z]+(\/.*)?$/, r => json(r, r.request().url().includes('/attempts') ? [] : r.request().url().match(/\/events$/) ? [] : {}));
-    t.page.route(/\/api\/runs(\?.*)?$/, r => json(r, [{id: 'run-m725', card_id: 'card-m725-live', attempt_id: 'attempt-x', worker: 'w1', state: 'active', terminal: null, failures: 0, last_heartbeat: new Date().toISOString()}]));
+    fake(t.page).route(['GET /api/projects/{project}/cards'], r => json(r, cards), {url: new RegExp(`/api/projects/${p}/cards(\\?.*)?$`)});
+    fake(t.page).route(['GET /api/board'], r => json(r, {cards, decisions: []}), {url: /\/api\/board\?/});
+    fake(t.page).route(['GET /api/projects/{project}/stalled'], r => json(r, [{card_id: 'card-m725-orphan', title: 'Orphaned running card', attempt_id: 'attempt-o', last_seen: at, reason: 'no worker picked up the reserved attempt'}]));
+    fake(t.page).route(['GET /api/cards/{card}/attempts', 'GET /api/cards/{card}/workspace'], r => json(r, /\/(attempts|events)$/.test(r.request().url()) ? [] : {}), {url: /\/api\/cards\/card-m725-[a-z]+(\/.*)?$/});
+    fake(t.page).route(['GET /api/board'], r => json(r, {cards, decisions: []}), {url: /\/api\/board\?/});
+    fake(t.page).route(['GET /api/cards/{card}/attempts', 'GET /api/cards/{card}/workspace'], r => json(r, r.request().url().includes('/attempts') ? [] : r.request().url().match(/\/events$/) ? [] : {}), {url: /\/api\/cards\/card-m725-[a-z]+(\/.*)?$/});
+    fake(t.page).route(['GET /api/runs'], r => json(r, [{id: 'run-m725', card_id: 'card-m725-live', attempt_id: 'attempt-x', worker: 'w1', state: 'active', terminal: null, failures: 0, last_heartbeat: new Date().toISOString()}]));
     await t.open({view: 'board'}); await t.page.waitForTimeout(300);
     const orphan = t.page.locator('.jobs .chip', {hasText: 'Orphaned running card'}); await orphan.waitFor();
     assert.equal(await orphan.getAttribute('data-tone'), 'warn'); assert.match(await orphan.innerText(), /stalled: no worker picked up the reserved attempt/);
@@ -125,18 +127,18 @@ module.exports = suite('m725', [
   {name: 'm725 release: the inspector shows a stalled card with its reason and a two-step Release that posts once and shows the card the controller returns', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
     const p = t.data.projectId, at = '2026-11-28T23:25:47Z'; let card = {id: 'card-m725-st', project_id: p, title: 'Stalled seed card', body: '', status: 'running', priority: 1, dependencies: [], created_at: at};
     const posts = []; let stalled = [{card_id: card.id, title: card.title, attempt_id: 'attempt-st', last_seen: at, reason: 'no worker picked up the reserved attempt'}];
-    t.page.route(/\/api\/board\?/, r => json(r, {cards: [card], decisions: []}));
-    t.page.route(new RegExp(`/api/projects/${p}/cards(\\?.*)?$`), r => json(r, [card]));
-    t.page.route(/\/api\/projects\/[^/]+\/stalled(\?.*)?$/, r => json(r, stalled));
-    t.page.route(/\/api\/runs(\?.*)?$/, r => json(r, []));
-    t.page.route(/\/api\/cards\/card-m725-st(\/[a-z-]+)?$/, r => {
+    fake(t.page).route(['GET /api/board'], r => json(r, {cards: [card], decisions: []}), {url: /\/api\/board\?/});
+    fake(t.page).route(['GET /api/projects/{project}/cards'], r => json(r, [card]), {url: new RegExp(`/api/projects/${p}/cards(\\?.*)?$`)});
+    fake(t.page).route(['GET /api/projects/{project}/stalled'], r => json(r, stalled));
+    fake(t.page).route(['GET /api/runs'], r => json(r, []));
+    fake(t.page).route(['GET /api/cards/{card}', 'GET /api/cards/{card}/attempts', 'GET /api/cards/{card}/best-of', 'GET /api/cards/{card}/budget', 'GET /api/cards/{card}/children', 'GET /api/cards/{card}/events', 'GET /api/cards/{card}/patch', 'POST /api/cards/{card}/release', 'GET /api/cards/{card}/run-stream', 'GET /api/cards/{card}/transcript', 'GET /api/cards/{card}/workspace', 'GET /api/cards/{id}/spending'], r => { const empty = emptyCardRead(r); if (empty) return empty;
       const u = r.request().url();
       if (r.request().method() === 'POST' && u.endsWith('/release')) { posts.push(u); card = {...card, status: 'ready'}; stalled = []; return json(r, card); }
       if (u.endsWith('/attempts')) return json(r, [{id: 'attempt-st', card_id: card.id, reserved_at: at, finished_at: card.status === 'running' ? null : at}]);
       if (/\/(events|patch)$/.test(u)) return json(r, []);
       return json(r, u.endsWith('card-m725-st') ? card : u.endsWith('/best-of') ? null : {}); // a card with no best-of batch reads null, as the controller answers
-    });
-    t.page.route(/\/api\/checks\/card-m725-st$/, r => json(r, []));
+    }, {url: /\/api\/cards\/card-m725-st(\/[a-z-]+)?$/});
+    fake(t.page).route(['GET /api/checks/{card}'], r => json(r, []), {url: /\/api\/checks\/card-m725-st$/});
     await t.open({view: 'board'}); await t.page.locator('tr', {hasText: 'Stalled seed card'}).locator('.cell-title').click();
     const note = t.page.locator('[data-stalled-card]'); await note.waitFor();
     assert.match(await note.innerText(), /Stalled\.[\s\S]*no worker picked up the reserved attempt; last seen/); assert.ok(await note.evaluate(e => e.classList.contains('warn')));

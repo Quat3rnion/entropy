@@ -2,6 +2,8 @@
 // read-only pass writes nothing. The live test reads whatever the real controller answers (the registry with rust-analyzer and clangd installed
 // on the current host, or HTTP 404 from an older controller) and compares the page with it.
 const {suite, assert, BASE} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'lsp');
 const {json} = require('./_shared.cjs');
 
 const noOverflow = async t => { const w = await t.page.evaluate(() => document.documentElement.scrollWidth); assert.ok(w <= t.vp.width, 'page overflows horizontally: ' + w); };
@@ -32,7 +34,7 @@ function fakeLsp(t, {overrides = [], failPut = '', status = 200} = {}) {
   const st = {overrides: overrides.map(o => ({...o})), puts: [], failPut};
   const view = () => ({servers: REG.map(([language, command, hint, prerequisite]) => { const o = st.overrides.find(x => x.language === language); const cmd = o?.command ?? command; const path = o && !o.enabled ? null : HOST[cmd];
     return {language, command, installed: !!path, resolved_path: path ?? '', install_hint: path ? null : hint, prerequisite}; }), overrides: st.overrides});
-  t.page.route(/\/api\/lsp(\/[^/?]+)?$/, r => {
+  fake(t.page).route(['GET /api/lsp', 'PUT /api/lsp/{language}'], r => {
     const req = r.request(), lang = new URL(req.url()).pathname.split('/')[3];
     if (status !== 200) return json(r, {error: 'not found'}, status);
     if (req.method() === 'GET') return json(r, view());
@@ -76,9 +78,9 @@ module.exports = suite('lsp', [
   {name: 'lsp: a refused PUT shows the controller error in its row and changes nothing; HTTP 404 from an older controller is a status note, a failed read an alert', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeLsp(t, {failPut: "unknown language 'rust'"}); await panel(t); const r = row(t, 'rust'); await r.locator('[data-lsp-toggle]').click(); await r.locator('[data-lsp-row-error]').waitFor();
     assert.match(await r.locator('[data-lsp-row-error]').innerText(), /unknown language 'rust' \(400\)/); assert.equal(await r.getAttribute('data-state'), 'installed'); assert.equal(st.puts.length, 1);
-    await t.page.unroute(/\/api\/lsp(\/[^/?]+)?$/); fakeLsp(t, {status: 404}); await t.page.getByRole('button', {name: 'Refresh'}).click(); await t.page.locator('[data-lsp-error]').waitFor();
+    await fake(t.page).unroute(['GET /api/lsp', 'PUT /api/lsp/{language}']); fakeLsp(t, {status: 404}); await t.page.getByRole('button', {name: 'Refresh'}).click(); await t.page.locator('[data-lsp-error]').waitFor();
     assert.equal(await t.page.locator('[data-lsp-error]').getAttribute('role'), 'status'); assert.match(await t.page.locator('[data-lsp-error]').innerText(), /no language server endpoint \(HTTP 404\)/);
-    await t.page.unroute(/\/api\/lsp(\/[^/?]+)?$/); fakeLsp(t, {status: 500}); await t.page.getByRole('button', {name: 'Refresh'}).click(); await t.page.waitForFunction(() => document.querySelector('[data-lsp-error]')?.getAttribute('role') === 'alert');
+    await fake(t.page).unroute(['GET /api/lsp', 'PUT /api/lsp/{language}']); fakeLsp(t, {status: 500}); await t.page.getByRole('button', {name: 'Refresh'}).click(); await t.page.waitForFunction(() => document.querySelector('[data-lsp-error]')?.getAttribute('role') === 'alert');
   }},
   {name: 'lsp: the panel is operable by keyboard alone: Tab reaches a row toggle and the command field, Enter saves', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeLsp(t); await panel(t); await row(t, 'go').locator('[data-lsp-toggle]').focus(); await t.page.keyboard.press('Enter'); await t.page.waitForFunction(() => document.querySelector('[data-lsp-row="go"]')?.dataset.state === 'disabled');

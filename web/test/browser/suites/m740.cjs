@@ -2,6 +2,8 @@
 // allowlists, and plain operator copy on the Providers page. Catalogue, permissions, agents, profiles and providers are mocked.
 // M740_BEFORE=1 runs only the Providers screenshot test and skips its assertions, to record the page before the copy change.
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm740');
 const {json} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 const BEFORE = process.env.M740_BEFORE === '1';
@@ -20,13 +22,13 @@ const EXT = [
 ];
 function catalog(t, {toolsStatus = 200} = {}) {
   const st = {toolGets: 0, toolsStatus, scopes: []};
-  t.page.route(/\/api\/tools\/catalogue(?:\?|$)/, r => {
+  fake(t.page).route(['GET /api/tools/catalogue'], r => {
     const params = Object.fromEntries(new URL(r.request().url()).searchParams);
     st.scopes.push(params);
     st.toolGets++;
     const tools = params.profile === 'prof-build' ? TOOLS.filter(x => ['read', 'grep'].includes(x.name)) : TOOLS;
-    return st.toolsStatus === 200 ? json(r, [...tools.map(x => ({...x, source:{kind:'builtin'}})), ...(!params.profile ? EXT : [])]) : json(r, {error: st.toolsStatus === 404 ? 'not found' : 'tool registry is locked'}, st.toolsStatus);
-  });
+    return st.toolsStatus === 200 ? json(r, [...tools.map(x => ({...x, input_schema: {type: 'object'}, source:{kind:'builtin'}})), ...(!params.profile ? EXT.map(x => ({description: '', input_schema: {type: 'object'}, ...x})) : [])]) : json(r, {error: st.toolsStatus === 404 ? 'not found' : 'tool registry is locked'}, st.toolsStatus);
+  }, {url: /\/api\/tools\/catalogue(?:\?|$)/});
   return st;
 }
 const panel = H.panel;
@@ -102,7 +104,7 @@ module.exports = suite('m740', [
   }},
   {name: 'm740 agents: the tool allowlist uses the same picker; Enter adds the first match as a chip, a name the controller does not list is flagged, Backspace removes, typed names without Enter are saved too, Save sends the exact list', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     if (BEFORE) return;
-    catalog(t); const st = H.fakeAgents(t); st.orch = {...st.orch, tool_allow: ['read', 'goal_update']}; await t.page.route('**/api/providers', r => json(r, []));
+    catalog(t); const st = H.fakeAgents(t); st.orch = {...st.orch, tool_allow: ['read', 'goal_update']}; await fake(t.page).route(['GET /api/providers'], r => json(r, []));
     await H.cc(t, 'Agents'); const form = t.page.getByRole('form', {name: 'Orchestrator'}); await form.waitFor();
     const chips = form.getByRole('list', {name: 'Selected Tool allowlist'}); await chips.waitFor();
     assert.deepEqual(await chips.locator('li > .truncate').allInnerTexts(), ['read', 'goal_update']); assert.deepEqual(await chips.locator('li[data-unknown] > .truncate').allInnerTexts(), ['goal_update']); assert.equal(await chips.locator('li[data-unknown] .rp-unknown').innerText(), 'not listed');
@@ -126,9 +128,9 @@ module.exports = suite('m740', [
     const rules = [{tool: 'read', path: 'src/**', permission: 'allow'}, {pattern: 'grep*', permission: 'ask'}];
     const base = {archived: false, description: '', avatar: '', agent: null, skill_ids: [], secret_refs: [], schedules: []};
     const rows = [{...base, id: 'general', name: 'general', permissions: {default: 'deny', rules: [], order: 'last_match'}}, {...base, id: 'prof-build', name: 'Build', permissions: {default: 'deny', rules, order: 'last_match'}}];
-    await t.page.route(`**${path}`, r => json(r, {profiles: rows, schedules: []}));
-    await t.page.route(`**${path}/choices`, r => json(r, {agents: [], orchestrator: 'orchestrator', skills: [], secret_refs: []}));
-    await t.page.route(`**${path}/prof-build`, r => { const b = r.request().postDataJSON(); calls.push(b); Object.assign(rows[1], b); return json(r, rows[1]); });
+    await fake(t.page).route(['GET /api/projects/{project}/profiles'], r => json(r, {profiles: rows, schedules: []}), {url: `**${path}`});
+    await fake(t.page).route(['GET /api/projects/{project}/profiles/choices'], r => json(r, {agents: [], orchestrator: 'orchestrator', skills: [], secret_refs: []}), {url: `**${path}/choices`});
+    await fake(t.page).route(['PUT /api/projects/{project}/profiles/{id}'], r => { const b = r.request().postDataJSON(); calls.push(b); Object.assign(rows[1], b); return json(r, rows[1]); }, {url: `**${path}/prof-build`});
     await t.open({view: 'settings'}); await t.page.getByRole('navigation', {name: 'Control Center sections'}).getByRole('button', {name: 'Profiles', exact: true}).click();
     await t.page.locator('[data-profile=prof-build]').getByRole('button', {name: 'Edit'}).click(); const ed = t.page.locator('[data-profile-rules]'); await ed.waitFor();
     assert.deepEqual(await ed.locator('[role=combobox]').evaluateAll(es => es.map(e => e.value)), ['read', 'grep*']);
@@ -156,12 +158,12 @@ module.exports = suite('m740', [
       {id: 'prv-2222-bbbb', name: 'Backup', kind: 'hosted', model: 'b-1', endpoint: 'https://backup.example/v1', auth: {type: 'env', var: 'BACKUP_KEY'}, enabled: true, models: []},
       {id: 'prv-3333-cccc', name: 'Local llama', kind: 'local', model: 'llama', endpoint: null, auth: {type: 'none'}, enabled: true, models: []}
     ];
-    t.page.route(/\/api\/providers$/, r => json(r, PVS));
-    t.page.route(/\/api\/providers\/[^/]+\/auth$/, r => { const id = r.request().url().split('/').slice(-2)[0]; return id === 'prv-3333-cccc' ? json(r, {error: 'credential store is busy'}, 503) : json(r, id === 'prv-2222-bbbb' ? {status: 'missing', source: 'env:BACKUP_KEY'} : {status: 'present'}); });
-    t.page.route(/\/api\/providers\/[^/]+\/test$/, r => { const id = r.request().url().split('/').slice(-2)[0]; return json(r, id === 'prv-1111-aaaa' ? {id, ok: true, status: 200, auth: {status: 'present'}, models: ['big-1', 'big-2'], error: null} : {id, ok: false, status: 401, auth: {status: 'present'}, models: [], error: 'the key was refused'}); });
-    t.page.route(/\/api\/providers\/[^/]+\/models\/refresh$/, r => json(r, {ok: false, status: 404, models: [], error: 'the endpoint does not list models'}));
-    t.page.route(/\/api\/concurrency$/, r => json(r, {error: 'not found'}, 404)); t.page.route(/\/api\/queue$/, r => json(r, {error: 'not found'}, 404));
-    t.page.route(/\/api\/providers\/presets(\/oauth)?$/, r => json(r, []));
+    fake(t.page).route(['GET /api/providers'], r => json(r, PVS));
+    fake(t.page).route(['GET /api/providers/{id}/auth'], r => { const id = r.request().url().split('/').slice(-2)[0]; return id === 'prv-3333-cccc' ? json(r, {error: 'credential store is busy'}, 503) : json(r, id === 'prv-2222-bbbb' ? {status: 'missing', source: 'env:BACKUP_KEY'} : {status: 'present'}); });
+    fake(t.page).route(['POST /api/providers/{id}/test'], r => { const id = r.request().url().split('/').slice(-2)[0]; return json(r, id === 'prv-1111-aaaa' ? {id, ok: true, status: 200, auth: {status: 'present'}, models: ['big-1', 'big-2'], error: null} : {id, ok: false, status: 401, auth: {status: 'present'}, models: [], error: 'the key was refused'}); });
+    fake(t.page).route(['POST /api/providers/{id}/models/refresh'], r => json(r, {ok: false, status: 404, models: [], error: 'the endpoint does not list models'}));
+    fake(t.page).route(['GET /api/concurrency'], r => json(r, {error: 'not found'}, 404)); fake(t.page).route(['GET /api/queue'], r => json(r, {error: 'not found'}, 404));
+    fake(t.page).route(['GET /api/providers/presets'], r => json(r, []), {url: /\/api\/providers\/presets(\/oauth)?$/});
     await H.cc(t, 'Providers'); await t.page.locator('[data-provider]').nth(2).waitFor(); await t.page.waitForTimeout(400);
     const card = id => t.page.locator(`[data-provider="${id}"]`);
     await card('prv-1111-aaaa').getByRole('button', {name: /^Test provider/}).click(); await card('prv-1111-aaaa').locator('[data-test]').waitFor();
@@ -187,7 +189,7 @@ module.exports = suite('m740', [
   }},
   {name: 'm740 providers: a controller without provider management is a status note in plain words; a failed read is an alert with Retry and the details on demand', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     if (BEFORE) return;
-    let status = 404; t.page.route(/\/api\/providers$/, r => json(r, {error: status === 404 ? 'not found' : 'database is locked'}, status));
+    let status = 404; fake(t.page).route(['GET /api/providers'], r => json(r, {error: status === 404 ? 'not found' : 'database is locked'}, status));
     await H.cc(t, 'Providers'); const n = t.page.locator('[data-providers-absent]'); await n.waitFor(); assert.equal(await n.getAttribute('role'), 'status');
     assert.match(await n.innerText(), /This controller cannot manage providers\./); assert.doesNotMatch(await n.innerText(), /404|\/api|\/providers/); assert.match(await n.locator('details').textContent(), /\/providers.*404/);
     status = 500; await t.page.getByRole('button', {name: 'Refresh'}).first().click(); const e = t.page.locator('[data-providers-error]'); await e.waitFor(); assert.equal(await e.getAttribute('role'), 'alert');
@@ -203,10 +205,10 @@ module.exports = suite('m740', [
       {id: 'local', name: 'Local server (custom URL)', kind: 'openai', base_url: '', auth: 'local', verified: true}
     ];
     let list = [];
-    t.page.route('**/api/auth/state', r => json(r, {required: true, has_users: true, principal: {id: 'admin', name: 'admin', role: 'admin'}}));
-    t.page.route(/\/api\/providers$/, r => json(r, list)); t.page.route(/\/api\/providers\/presets$/, r => json(r, PRESETS)); t.page.route(/\/api\/providers\/presets\/oauth$/, r => json(r, PRESETS.filter(p => p.sign_in)));
-    t.page.route(/\/api\/providers\/oauth\/settings$/, r => json(r, {apps: {}, allow_claude: false})); t.page.route(/\/api\/providers\/[^/]+\/auth$/, r => json(r, r.request().url().includes('prv-or') ? {status: 'present'} : {status: 'sign_in_expired'}));
-    t.page.route(/\/api\/(concurrency|queue)$/, r => json(r, {error: 'not found'}, 404));
+    fake(t.page).route(['GET /api/auth/state'], r => json(r, {required: true, env_forced: false, has_users: true, principal: {id: 'admin', name: 'admin', role: 'admin'}}));
+    fake(t.page).route(['GET /api/providers'], r => json(r, list)); fake(t.page).route(['GET /api/providers/presets'], r => json(r, PRESETS)); fake(t.page).route(['GET /api/providers/presets/oauth'], r => json(r, PRESETS.filter(p => p.sign_in)));
+    fake(t.page).route(['GET /api/providers/oauth/settings'], r => json(r, {apps: {}, allow_claude: false})); fake(t.page).route(['GET /api/providers/{id}/auth'], r => json(r, r.request().url().includes('prv-or') ? {status: 'present'} : {status: 'sign_in_expired'}));
+    fake(t.page).route(['GET /api/concurrency', 'GET /api/queue'], r => json(r, {error: 'not found'}, 404), {url: /\/api\/(concurrency|queue)$/});
     await H.cc(t, 'Providers'); const empty = t.page.locator('[data-providers-empty]'); await empty.waitFor(); assert.match(await empty.innerText(), /No providers yet[\s\S]*Press Add provider/);
     assert.equal(await t.page.locator('[data-provider-picker], #provider-sign-in, #pv-form').count(), 0, 'catalog or setup clutter on the main page');
     if (process.env.SHOT_DIR) await t.page.screenshot({path: require('path').join(process.env.SHOT_DIR, `m740-providers-empty-${t.vpName}.png`), fullPage: true});

@@ -1,6 +1,8 @@
 // M7.21: per-provider concurrency caps on the Providers page (GET /api/concurrency, PUT /api/concurrency/:provider_id {max}) and the chat
 // "Model busy" answer. The controller is MOCKED with page.route, so the read-only pass writes nothing; the last test reads the live list only.
 const {suite, assert, BASE} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'concurrency');
 const {json} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 
@@ -19,8 +21,8 @@ const ANT = {id: 'prv-ant-1', name: 'Claude', kind: 'hosted', model: 'claude', e
 // returns {provider_id, max}; a null max removes the row. `gone` holds ids the controller no longer knows (deleted in another tab).
 function fakeGate(t, provs, {limits = [], gone = [], getStatus = 200} = {}) {
   const st = {rows: limits.map(r => ({in_flight: 0, waiting: 0, ...r})), calls: [], gets: 0, gone: new Set(gone), counters: {}};
-  t.page.route(/\/api\/providers(\/[^/]+\/auth)?$/, r => r.request().url().endsWith('/auth') ? json(r, {status: 'present'}) : json(r, provs));
-  t.page.route(/\/api\/concurrency(\/[^/?]+)?$/, async r => {
+  fake(t.page).route(['GET /api/providers', 'GET /api/providers/{id}/auth'], r => r.request().url().endsWith('/auth') ? json(r, {status: 'present'}) : json(r, provs), {url: /\/api\/providers(\/[^/]+\/auth)?$/});
+  fake(t.page).route(['GET /api/concurrency', 'PUT /api/concurrency/{id}'], async r => {
     const req = r.request(), m = req.method(), id = decodeURIComponent(new URL(req.url()).pathname.split('/')[3] ?? '');
     if (m === 'GET') { st.gets++; if (getStatus !== 200) return json(r, {error: 'not found'}, getStatus); return json(r, st.rows.map(x => ({...x, ...(st.counters[x.provider_id] ?? {})}))); }
     const body = JSON.parse(req.postData() || '{}'); st.calls.push({m, id, body});
@@ -75,7 +77,7 @@ module.exports = suite('concurrency', [
   }},
   {name: 'concurrency: a failed cap read is an alert with Retry in each card; a controller without the endpoint (404) gets a status note, not an error', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     fakeGate(t, [OAI], {getStatus: 500}); await cc(t, 'Providers'); const o = conc(t, OAI.id), e = o.locator('[data-conc-read-error]'); await e.waitFor(); assert.equal(await e.getAttribute('role'), 'alert'); assert.equal(await o.locator('[data-conc-input]').count(), 0, 'a cap form is shown with no data');
-    await o.scrollIntoViewIfNeeded(); await t.shot('conc-read-error.png'); await t.page.unroute(/\/api\/concurrency(\/[^/?]+)?$/); await t.page.unroute(/\/api\/providers(\/[^/]+\/auth)?$/); fakeGate(t, [OAI], {getStatus: 404}); await e.getByRole('button', {name: 'Retry'}).click();
+    await o.scrollIntoViewIfNeeded(); await t.shot('conc-read-error.png'); await fake(t.page).unroute(['GET /api/concurrency', 'PUT /api/concurrency/{id}']); await fake(t.page).unroute(['GET /api/providers', 'GET /api/providers/{id}/auth']); fakeGate(t, [OAI], {getStatus: 404}); await e.getByRole('button', {name: 'Retry'}).click();
     const a = o.locator('[data-conc-absent]'); await a.waitFor(); assert.equal(await a.getAttribute('role'), 'status'); assert.match(await a.innerText(), /does not offer concurrency caps/);
   }},
   {name: 'concurrency: at 360px the field and the Save and Clear buttons wrap inside the card; the buttons are the field height; the controls are reachable by Tab', viewports: ['mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {

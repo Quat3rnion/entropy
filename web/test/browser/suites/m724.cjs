@@ -2,25 +2,27 @@
 // Reads and the reconcile POST are MOCKED with page.route, so the read-only pass sends nothing to the controller. The "live read-only" test reads
 // the real endpoints only.
 const {suite, assert, Skip} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm724');
 const {json} = require('./_shared.cjs');
 
 const MIN = 12; // --s-3, the M7.23 inset rule for empty states inside a panel
 const noOverflow = async t => { const w = await t.page.evaluate(() => document.documentElement.scrollWidth); assert.ok(w <= t.vp.width, 'page overflows horizontally: ' + w); };
 const at = '2026-12-01T10:00:00Z';
-const S = (id, goal, status, project) => ({id, agent: 'coder', project, goal, status, created_at: at, updated_at: at});
+const S = (id, goal, status, project) => ({id, agent: 'coder', project, profile_id: 'general', goal, status, created_at: at, updated_at: at});
 
 // Fake sessions controller. `search(q)` decides the search answer; `reconcile(id, body)` the reconcile answer.
 function fakeSessions(t, {search = null, reconcile = null} = {}) {
   const p = t.data.projectId;
   const st = {list: [S('ses-m724-run', 'Deploy the web build', 'running', p), S('ses-m724-unk', 'Rotate the backup keys', 'unknown', p), S('ses-m724-done', 'Write the release notes', 'completed', p)], searches: [], posts: []};
-  t.page.route(/\/api\/sessions(\?.*)?$/, r => json(r, st.list));
-  t.page.route(/\/api\/sessions\/search\?/, r => {
+  fake(t.page).route(['GET /api/sessions'], r => json(r, st.list));
+  fake(t.page).route(['GET /api/sessions/search'], r => {
     const q = new URL(r.request().url()).searchParams.get('q'); st.searches.push(r.request().url());
     if (search) return search(r, q, st);
     return json(r, st.list.filter(s => s.goal.toLowerCase().includes(q.toLowerCase()) || (q === 'tokenrotation' && s.id === 'ses-m724-unk')));
-  });
-  t.page.route(/\/api\/sessions\/[^/]+\/(transcript|injections)$/, r => json(r, []));
-  t.page.route(/\/api\/sessions\/[^/]+\/reconcile$/, r => {
+  }, {url: /\/api\/sessions\/search\?/});
+  fake(t.page).route(['GET /api/sessions/{session}/injections', 'GET /api/sessions/{session}/transcript'], r => json(r, []), {url: /\/api\/sessions\/[^/]+\/(transcript|injections)$/});
+  fake(t.page).route(['POST /api/sessions/{session}/reconcile'], r => {
     const id = decodeURIComponent(new URL(r.request().url()).pathname.split('/')[3]); const body = JSON.parse(r.request().postData() || '{}'); st.posts.push({id, body});
     if (reconcile) return reconcile(r, id, body, st);
     const Name = body.status[0].toUpperCase() + body.status.slice(1);
