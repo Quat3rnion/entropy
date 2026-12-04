@@ -5,6 +5,7 @@ use crate::chat_model::ChatEvent;
 use crate::chat_tools::{ContextSink, Failover, ProviderAdapter};
 use crate::controller::Controller;
 use crate::lifecycle::Lifecycle;
+use crate::run_context::RunContext;
 use crate::sessions::{Session, SessionRegistry};
 use crate::tools::{InteractionContext, ToolContext, ToolError, ToolRegistry, ToolResult};
 use crate::types::excerpt as bounded;
@@ -102,10 +103,7 @@ impl Cancellation {
 
 /// Restrictions carried forward at every delegation.
 pub struct SubagentRun<'a> {
-    pub(crate) ancestors: Vec<String>,
-    pub(crate) allowlists: Vec<Vec<String>>,
     pub(crate) parent_session_id: &'a str,
-    pub(crate) approval_session_id: &'a str,
     #[cfg(target_os = "linux")]
     pub(crate) workstation: Option<&'a crate::workstation::Run>,
 }
@@ -200,6 +198,7 @@ pub(crate) struct Tasks<'a> {
     pub ctx: &'a ToolContext<'a>,
     pub policy: ProjectPolicy,
     pub options: &'a RunOptions<'a>,
+    pub context: &'a RunContext<'a>,
     pub parent_agent: &'a str,
     pub observer: Option<Observer<'a>>,
     pub parent: &'a Mutex<Option<Session>>,
@@ -217,8 +216,7 @@ impl Tasks<'_> {
     pub(crate) fn call(&self, call: &ToolCall, goal: &str) -> Result<ToolResult, ToolError> {
         let err = ToolError::Workspace;
         let bad = ToolError::BadArguments;
-        let inherited = self.options.subagent.as_ref();
-        let depth = inherited.map_or(1, |run| run.ancestors.len() + 1);
+        let depth = self.context.ancestors().len() + 1;
         if depth > MAX_DEPTH {
             return Err(err(format!("subagent depth limit is {MAX_DEPTH}")));
         }
@@ -363,22 +361,25 @@ impl Tasks<'_> {
                 .providers
                 .resolve_secret(&provider.id)
                 .map_err(|err| err.to_string())?;
-            let inherited = self.options.subagent.as_ref();
-            let mut ancestors = inherited.map_or_else(Vec::new, |run| run.ancestors.clone());
-            let mut allowlists = inherited.map_or_else(Vec::new, |run| run.allowlists.clone());
-            ancestors.push(self.parent_agent.to_string());
-            if let Some(parent) = self.options.agent {
-                allowlists.push(parent.tool_allow.clone());
-            }
-            let mut advertised = allowlists.clone();
-            advertised.push(agent.tool_allow.clone());
+            let run_context = self.context.child(
+                &agent.name,
+                &child.id,
+                &parent.id,
+                &agent.tool_allow,
+                &self.controller.permissions,
+            );
             let mut schemas = schemas(
                 self.controller,
                 &parent.project,
                 &agent.name,
-                &advertised,
-                &ancestors,
+                &[],
+                run_context.ancestors(),
             )?;
+            schemas.retain(|schema| {
+                schema["name"]
+                    .as_str()
+                    .is_some_and(|name| run_context.allows(name))
+            });
             if let Some(profile) = &self.ctx.services.profile {
                 schemas.retain(|schema| {
                     schema["name"]
@@ -459,8 +460,6 @@ impl Tasks<'_> {
                         traces: Some(&self.controller.traces),
                         usage: Some(&self.controller.usage),
                         usage_kind: UsageKind::Subagent,
-                        permissions: Some(&self.controller.permissions),
-                        permission_ceilings: self.options.permission_ceilings,
                         system_extra: (!context.is_empty()).then_some(context.as_str()),
                         plugins: Some(&self.controller.plugins),
                         approval_wait: self.options.approval_wait,
@@ -482,11 +481,7 @@ impl Tasks<'_> {
                             },
                         ),
                         subagent: Some(SubagentRun {
-                            ancestors,
-                            allowlists,
                             parent_session_id: &parent.id,
-                            approval_session_id: inherited
-                                .map_or(&parent.id, |run| run.approval_session_id),
                             #[cfg(target_os = "linux")]
                             workstation: (agent.name == self.parent_agent)
                                 .then_some(self.workstation)
@@ -498,6 +493,7 @@ impl Tasks<'_> {
                         prompt,
                         policy,
                         &ctx,
+                        &run_context,
                         options,
                         Some(&mut instructions),
                     );

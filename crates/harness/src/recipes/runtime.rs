@@ -11,6 +11,7 @@ use crate::chat_model::ChatEvent;
 use crate::chat_tools::{Failover, ProviderAdapter};
 use crate::environments::Runtime as Environment;
 use crate::lifecycle::{TerminalKind, WorkerRun};
+use crate::run_context::{RunContext, RunIdentity};
 use crate::sandbox::Sandbox;
 use crate::subagents::Cancellation;
 use crate::tool_permissions::{ApprovalScope, CallAuthorization, CallPolicy};
@@ -606,6 +607,14 @@ impl Runtime<'_> {
             adapter = adapter.with_observer(Arc::new(move |event| stream.event(event)));
         }
         let ctx = self.with_owner(&agent.name);
+        let run_context = RunContext::recipe_step(
+            RunIdentity::of(&ctx, &agent.name, Some(&session.id)),
+            &self.c.permissions,
+            planning,
+            scope.ceilings,
+            &agent.tool_allow,
+            &node.recipe.tools,
+        );
         let loop_ = AgentLoop::new(
             InferenceRouter::new(vec![Box::new(adapter)]),
             ToolRegistry::for_platform(self.c.platform),
@@ -622,17 +631,13 @@ impl Runtime<'_> {
             effects: Some(&self.c.effects),
             providers: Some(self.c.providers.as_ref()),
             plugins: Some(&self.c.plugins),
-            permissions: Some(&self.c.permissions),
             interactions: Some(InteractionContext {
                 controller: self.c,
                 card_id: Some(&self.card.id),
                 session_id: Some(&session.id),
             }),
             observer: Some(&observer),
-            delegated_tools: Some(&node.recipe.tools),
-            permission_ceilings: scope.ceilings,
             environment: scope.environment,
-            plan_read_only: planning,
             phase: if planning {
                 Some(crate::model_routing::RunPhase::Planner)
             } else if target.is_some() {
@@ -652,6 +657,7 @@ impl Runtime<'_> {
                 local_only: settings.local_only,
             },
             &ctx,
+            &run_context,
             options,
             None,
         );

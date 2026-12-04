@@ -9,9 +9,10 @@ use crate::effect::{effect_key, EffectLedger, EffectStatus};
 use crate::lifecycle::{Lifecycle, TerminalKind};
 use crate::model_routing::{ModelRouteStore, ModelTarget};
 use crate::provider_config::{AuthStatus, ProviderKind, ProviderStore};
+use crate::run_context::{RunContext, RunIdentity};
 use crate::sessions::{InjectionKind, SessionRegistry, SessionStatus};
 use crate::subagents::{SubagentRun, Tasks};
-use crate::tool_permissions::{ApprovalScope, CallAuthorization, CallPolicy, PermissionStore};
+use crate::tool_permissions::{CallAuthorization, CallPolicy, PermissionStore};
 use crate::tools::{ToolContext, ToolEgress, ToolRegistry, ToolResult};
 use crate::traces::{TraceEvent, TraceOutcome, TraceStore};
 use crate::usage::{ToolCount, UsageDetails, UsageKind, UsageLedger, UsageRecord, UsageSample};
@@ -638,7 +639,34 @@ impl AgentLoop {
         ctx: &ToolContext,
         options: RunOptions<'a>,
     ) -> Result<Vec<Step>, AgentError> {
-        self.run_with_instructions(goal, policy, ctx, options, None)
+        // Keep the standalone loop's public options as an adapter. Controller
+        // runs supply authority through their run-kind constructor instead.
+        let agent = options
+            .agent
+            .map(|agent| agent.name.as_str())
+            .or(ctx.services.agent.as_deref())
+            .unwrap_or("worker");
+        let identity = RunIdentity::of(
+            ctx,
+            agent,
+            options
+                .session_id
+                .or_else(|| options.interactions.and_then(|scope| scope.session_id)),
+        );
+        let context = RunContext::chat(
+            identity,
+            options.permissions,
+            options.plan_read_only,
+            options.permission_ceilings,
+            options
+                .agent
+                .map_or(&[], |agent| agent.tool_allow.as_slice()),
+        );
+        let context = match options.delegated_tools {
+            Some(tools) => context.restrict_to(tools),
+            None => context,
+        };
+        self.run_with_instructions(goal, policy, ctx, &context, options, None)
     }
 
     pub(crate) fn run_with_instructions(
@@ -646,6 +674,7 @@ impl AgentLoop {
         goal: &str,
         policy: ProjectPolicy,
         ctx: &ToolContext,
+        context: &RunContext<'_>,
         options: RunOptions<'_>,
         mut instructions: Option<&mut crate::instructions::Instructions>,
     ) -> Result<Vec<Step>, AgentError> {
@@ -718,11 +747,8 @@ impl AgentLoop {
                 crate::tools::NetworkPolicy::Online
             },
         };
-        let agent_name = options
-            .agent
-            .map(|a| a.name.clone())
-            .or_else(|| ctx.services.agent.clone())
-            .unwrap_or_else(|| "worker".to_string());
+        let agent_name = context.agent().to_owned();
+        let plan_read_only = context.plan_read_only();
         #[cfg(target_os = "linux")]
         let mut terminal_brief = if options.environment.is_some() {
             "\n\nThis run uses a Docker environment. Commands start fresh; terminal state is not kept. The checkout is the working directory.\n".into()
@@ -736,9 +762,9 @@ impl AgentLoop {
             .and_then(|child| child.workstation);
         #[cfg(target_os = "linux")]
         let workstation = if let (false, Some(interactions), Some(project)) = (
-            options.plan_read_only || options.environment.is_some(),
+            plan_read_only || options.environment.is_some(),
             options.interactions,
-            ctx.services.project.as_deref(),
+            context.project(),
         ) {
             let controller = interactions.controller;
             // Join the controller's warmup if the first run arrives while
@@ -749,7 +775,7 @@ impl AgentLoop {
                     .board
                     .project_settings(project)
                     .map_err(|err| err.to_string())?;
-                if let Some(profile) = &ctx.services.profile {
+                if let Some(profile) = context.profile() {
                     profile.restrict_sandbox(&mut settings);
                 }
                 let sandbox = crate::sandbox::Sandbox {
@@ -822,7 +848,7 @@ impl AgentLoop {
             let store = options.plugins?;
             payload["project_id"] = serde_json::json!(ctx.services.project);
             let payload = crate::plugin_api::envelope(event, payload);
-            let http = !options.plan_read_only
+            let http = !plan_read_only
                 && egress.policy == crate::tools::NetworkPolicy::Online
                 && crate::tool_permissions::plugin_http_allowed(ctx);
             if control && crate::plugin_api::OBSERVER_EVENTS.contains(&event) {
@@ -841,7 +867,7 @@ impl AgentLoop {
             .map(|interaction| crate::tools::ToolRun {
                 interaction,
                 spending: None,
-                plan_read_only: options.plan_read_only,
+                plan_read_only,
                 agent: &agent_name,
                 tool_allow: options.agent.map_or(&[], |agent| &agent.tool_allow),
                 subagent: options.subagent.is_some(),
@@ -859,7 +885,7 @@ impl AgentLoop {
                     })
                 }),
                 observer: options.observer,
-                editor: options.editor.filter(|_| options.permissions.is_some()),
+                editor: options.editor.filter(|_| context.permissions().is_some()),
                 editor_turn: options.editor_turn,
                 cancellation: cancellation.as_ref(),
                 environment: options.environment,
@@ -881,35 +907,13 @@ impl AgentLoop {
                 str::to_owned,
             );
         let session_id = options.session_id.map(str::to_string);
-        let caller = options
-            .session_id
-            .filter(|_| options.subagent.is_some())
-            .unwrap_or(&ctx.card_id);
-        let caller = ctx
-            .services
-            .profile
-            .as_deref()
-            .filter(|p| p.specialist())
-            .map_or_else(
-                || std::borrow::Cow::Borrowed(caller),
-                |p| format!("{}:{caller}", p.id).into(),
-            );
-        let call_policy = options.permissions.map(|store| CallPolicy {
+        let call_policy = context.permissions().map(|store| CallPolicy {
             store,
-            scope: ApprovalScope {
-                project: ctx.services.project.as_deref(),
-                session: options
-                    .subagent
-                    .as_ref()
-                    .map(|child| child.approval_session_id)
-                    .or(options.session_id)
-                    .or_else(|| options.interactions.and_then(|scope| scope.session_id)),
-                caller: &caller,
-            },
+            scope: context.approval_scope(),
             agent: &agent_name,
             ctx,
-            plan_read_only: options.plan_read_only,
-            ceilings: options.permission_ceilings,
+            plan_read_only,
+            ceilings: context.ceilings(),
         });
         let controller_session = options.interactions.and_then(|scope| {
             options
@@ -927,31 +931,18 @@ impl AgentLoop {
             ctx,
             policy,
             options: &options,
+            context,
             parent_agent: &agent_name,
             observer: options.observer,
             parent,
             #[cfg(target_os = "linux")]
             workstation: work,
         });
-        let ancestors = options
-            .subagent
-            .as_ref()
-            .map_or(&[][..], |child| &child.ancestors);
+        let ancestors = context.ancestors();
         let allows = |name: &String| {
             (!crate::editor_chat::TOOLS.contains(&name.as_str())
                 || options.editor.is_some_and(|editor| editor.supports(name)))
-                && options
-                    .delegated_tools
-                    .is_none_or(|tools| tools.contains(name))
-                && options.agent.is_none_or(|agent| {
-                    agent.tool_allow.is_empty() || agent.tool_allow.contains(name)
-                })
-                && options.subagent.as_ref().is_none_or(|child| {
-                    child
-                        .allowlists
-                        .iter()
-                        .all(|allow| allow.is_empty() || allow.contains(name))
-                })
+                && context.allows(name)
         };
         let cancelled = || {
             cancellation.as_ref().is_some_and(|token| token.stopped())
@@ -977,7 +968,7 @@ impl AgentLoop {
             Some(agent) => format!("{}\n\n{}", agent.soul_md, agent.system_prompt),
             None => "You are a harness worker. Use tools, then finish with text.".to_string(),
         };
-        if options.plan_read_only {
+        if plan_read_only {
             system.push_str("\n\nPlan mode: read only. Investigate without making changes. Your final answer must be only a JSON object with three arrays of strings: \"steps\", \"files\", and \"checks\". Include at least one step. List the files you expect to change and the checks you would run after approval. Do not run checks that write or execute project code.");
         } else {
             #[cfg(target_os = "linux")]
@@ -1290,7 +1281,7 @@ impl AgentLoop {
                         }
                     }
                     if turn_complete {
-                        if options.plan_read_only {
+                        if plan_read_only {
                             let text = match messages.last() {
                                 Some(ModelMessage::Assistant { text, tool_calls })
                                     if tool_calls.is_empty() =>
@@ -1619,9 +1610,7 @@ impl AgentLoop {
                                 turn_complete = true;
                                 continue;
                             }
-                            if !options.plan_read_only
-                                && calls.iter().any(|call| call.name == "task")
-                            {
+                            if !plan_read_only && calls.iter().any(|call| call.name == "task") {
                                 adapter.yield_provider();
                             }
                             for call in calls.iter_mut().filter(|call| call.name == "task") {
@@ -1654,7 +1643,7 @@ impl AgentLoop {
                             // serialize naturally). Results keep call order.
                             // Without a permission store, tools are ungated and
                             // parallel is safe.
-                            let parallel = !options.plan_read_only
+                            let parallel = !plan_read_only
                                 && calls.len() > 1
                                 && options
                                     .plugins
@@ -1925,9 +1914,9 @@ impl AgentLoop {
                                 // Before plugin hooks, forge argument binding, or
                                 // approvals. Return the refusal to the planner.
                                 if let Err(error) =
-                                    ctx.services.platform.check_tool(&call.name).and_then(|_| {
+                                    context.platform().check_tool(&call.name).and_then(|_| {
                                         CallPolicy::check_plan(
-                                            options.plan_read_only,
+                                            plan_read_only,
                                             &call.name,
                                             &call.arguments,
                                         )

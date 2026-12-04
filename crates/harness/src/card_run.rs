@@ -13,6 +13,7 @@ use crate::board::{Card, CardStatus};
 use crate::chat_model::ChatEvent;
 use crate::model_routing::{ModelTarget, PhaseTarget, RunPhase};
 use crate::provider_queue::QueuedItem;
+use crate::run_context::{RunContext, RunIdentity};
 use crate::tools::{ToolContext, ToolRegistry, ToolServices};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1003,10 +1004,7 @@ fn run_card_inner(
     } else {
         String::new()
     };
-    let mut ceilings = assignment
-        .as_ref()
-        .map_or_else(Vec::new, |child| child.ceilings.clone());
-    ceilings.extend(controller.specialist_ceilings(&specialist, true)?);
+    let ceilings = controller.specialist_ceilings(&specialist, true)?;
     // Readied then reserved through the same dispatch path a worker uses.
     // A card already Ready (or triaged back and re-promoted) stays as is.
     let wait = if comparing {
@@ -1249,8 +1247,9 @@ fn run_card_inner(
     // Without an injected router the run uses the configured provider, the
     // same model chat uses, and holds a concurrency permit for its duration.
     let mut model_loop = |phase: Option<&PhaseRequest<'_>>,
-                          read_only: bool|
+                          context: &RunContext<'_>|
      -> Result<(AgentLoop, ProjectPolicy), PhaseError> {
+        let read_only = context.plan_read_only();
         let mut policy = policy;
         let provider = if let Some(queued) = queued.take() {
             let target = PhaseTarget::Direct {
@@ -1366,7 +1365,8 @@ fn run_card_inner(
                     schemas.retain(|schema| {
                         schema["name"].as_str().is_some_and(|name| {
                             specialist.tool_available(name)
-                                && ceilings
+                                && context
+                                    .ceilings()
                                     .iter()
                                     .all(|set| set.advertises(&card.project_id, name))
                         })
@@ -1567,12 +1567,10 @@ fn run_card_inner(
             ),
             ..Default::default()
         }),
-        plan_read_only: read_only,
         tool_errors_to_model: read_only || controller.on_phone(),
         phase,
         continue_run: continue_run || docker_handoff,
         providers: Some(controller.providers.as_ref()),
-        permissions: Some(&controller.permissions),
         approval_wait: run.approval_wait,
         interaction_wait: run.approval_wait,
         interactions: Some(crate::tools::InteractionContext {
@@ -1596,8 +1594,6 @@ fn run_card_inner(
         traces: Some(controller.traces.as_ref()),
         usage: Some(controller.usage.as_ref()),
         usage_kind: crate::usage::UsageKind::Card,
-        delegated_tools: assignment.as_ref().map(|child| child.tools.as_slice()),
-        permission_ceilings: &ceilings,
         card_budget: assignment.as_ref().map(|_| (&controller.budgets, card_id)),
         deadline,
         defer_terminal_handoff: comparing,
@@ -1613,12 +1609,24 @@ fn run_card_inner(
     );
     let mut run_phase =
         |goal: &str, phase: Option<PhaseRequest<'_>>, read_only, focus: &BTreeSet<String>| {
-            let (loop_, policy) = model_loop(phase.as_ref(), read_only)?;
+            let context = RunContext::card(
+                RunIdentity::of(&ctx, &agent_name, Some(&session.id)),
+                Some(&controller.permissions),
+                read_only,
+                &ceilings,
+                agent.map_or(&[], |agent| agent.tool_allow.as_slice()),
+            );
+            let context = match &assignment {
+                Some(child) => context.delegated_card(child),
+                None => context,
+            };
+            let (loop_, policy) = model_loop(phase.as_ref(), &context)?;
             loop_
                 .run_with_instructions(
                     goal,
                     policy,
                     &ctx,
+                    &context,
                     options(
                         read_only,
                         phase.as_ref().map(|p| p.role),

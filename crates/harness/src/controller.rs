@@ -33,6 +33,7 @@ use crate::overrides::OverrideStore;
 use crate::plugin_api::PluginStore;
 use crate::provider_config::{AuthStatus, ProviderConfig, ProviderStore};
 use crate::registry_index::{RegistryEndpoints, RegistryIndex};
+use crate::run_context::{RunContext, RunIdentity};
 use crate::scheduler::{ScheduleStore, ScheduleTarget};
 use crate::secret_store::SecretStore;
 use crate::sections::SectionStore;
@@ -926,6 +927,13 @@ impl Controller {
             .iter()
             .map(|record| record.id.as_str())
             .collect();
+        let run_context = RunContext::chat(
+            RunIdentity::of(&ctx, &agent.name, session_id),
+            Some(&self.permissions),
+            false,
+            &ceilings,
+            &agent.tool_allow,
+        );
 
         let direct = first_task.is_some();
         let (result, steps) = std::thread::scope(|scope| {
@@ -940,8 +948,6 @@ impl Controller {
                     usage: Some(self.usage.as_ref()),
                     usage_kind: kind,
                     usage_session_id: Some(&usage_session),
-                    permissions: Some(self.permissions.as_ref()),
-                    permission_ceilings: &ceilings,
                     plugins: Some(self.plugins.as_ref()),
                     history: Some(&earlier),
                     user_images: &images,
@@ -970,6 +976,7 @@ impl Controller {
                     &goal,
                     policy,
                     &ctx,
+                    &run_context,
                     options,
                     Some(&mut instructions),
                 );
