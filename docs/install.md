@@ -141,6 +141,8 @@ worker sandbox to work around an outer runtime denial.
 
 ## Package a tagged release
 
+For the GitHub mirror and its signing steps, see [Release Entropy on GitHub](release.md).
+
 The GitLab pipeline runs only for `vMAJOR.MINOR.PATCH` tags, with an
 optional prerelease suffix. It publishes the image to the project's
 GitLab container registry and links the tarball, AppImage, APK and Flatpak
