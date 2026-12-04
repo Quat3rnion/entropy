@@ -26,6 +26,10 @@
 - Browser suite is read-only by default: non-GET `/api` requests fail the test. `BASE_URL` selects the target; `test/browser/scratch.sh` builds, seeds and runs against a scratch controller. See `web/test/browser/README.md`.
 - Release install/backup/restore: `scripts/install.sh`, `scripts/backup.sh`, `scripts/restore.sh`. `ENTROPY_SKIP_SYSTEM=1` skips useradd/systemd when testing locally.
 
+### Reproduce GitHub CI locally
+
+- Run the [Ubuntu 24.04 Podman recipe](docs/evidence/t_20b2a5c0-ubuntu-ci.md#reproduce-github-ci-locally) before spending runner minutes on Rust CI failures. Use the format and Rust test commands from `.github/workflows/ci.yml`; keep Docker inside the disposable runner.
+
 ## Environment quirks
 
 - Keep all scratch builds, fixtures and worktrees under `/arboretum`, never `/tmp`. Set `TMPDIR=/arboretum`. Target directories are large; delete old `entropy-*-target` directories before a full suite if disk is tight.
