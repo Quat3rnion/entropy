@@ -3,7 +3,8 @@
 use crate::board::Board;
 use crate::controller::Controller;
 use crate::forge::{
-    ChangeState, ChangeStatus, Check, CheckState, Forge, ForgeError, Overall, Pull, Reader,
+    card_change, log_tail, CardChange, CardContext, ChangeStatus, Check, CheckState, Forge,
+    ForgeError, ForgeOutcome, Pull, Reader, WaitFor,
 };
 use crate::tools::{ToolContext, ToolError, ToolResult, ToolRun};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -13,7 +14,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const STREAM_CHARS: usize = 64_000;
-const MAX_TAIL: usize = 4096;
 
 fn pull(board: &Board, project: &str, input: &Value) -> Result<Pull, String> {
     Pull::from_project(
@@ -46,20 +46,12 @@ pub(crate) fn bind_arguments(ctx: &ToolContext<'_>, args: &Value) -> Result<Valu
     Ok(bound)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Condition {
-    Checks,
-    Merge,
-    Either,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Parked {
     #[serde(flatten)]
     pull: Pull,
     #[serde(rename = "for")]
-    condition: Condition,
+    condition: WaitFor,
     fail_fast: bool,
     deadline: DateTime<Utc>,
     next_poll: DateTime<Utc>,
@@ -80,7 +72,7 @@ impl Parked {
     ) -> Self {
         Self {
             pull,
-            condition: Condition::Checks,
+            condition: WaitFor::Checks,
             fail_fast: true,
             deadline,
             next_poll: Utc::now(),
@@ -112,9 +104,9 @@ impl Parked {
             "Waiting on PR #{} ({})",
             self.pull.pr,
             match self.condition {
-                Condition::Checks => "checks",
-                Condition::Merge => "merge",
-                Condition::Either => "checks or merge",
+                WaitFor::Checks => "checks",
+                WaitFor::Merge => "merge",
+                WaitFor::Either => "checks or merge",
             }
         )
     }
@@ -122,8 +114,7 @@ impl Parked {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Outcome {
-    Pending,
+enum ToolOutcome {
     Status,
     ChecksPassed,
     ChecksFailed,
@@ -132,25 +123,21 @@ enum Outcome {
     Timeout,
 }
 
-fn outcome(status: &ChangeStatus, condition: Condition, fail_fast: bool) -> Outcome {
-    if status.state == ChangeState::Closed {
-        return Outcome::Closed;
-    }
-    if status.state == ChangeState::Merged && condition != Condition::Checks {
-        return Outcome::Merged;
-    }
-    if condition != Condition::Merge {
-        match status.overall {
-            Overall::Success => return Outcome::ChecksPassed,
-            Overall::Failure
-                if fail_fast || !status.checks.iter().any(|check| check.status.pending()) =>
-            {
-                return Outcome::ChecksFailed;
-            }
-            _ => {}
+impl ToolOutcome {
+    fn from_forge(outcome: &ForgeOutcome) -> Option<Self> {
+        match outcome {
+            ForgeOutcome::ChecksPassed => Some(Self::ChecksPassed),
+            ForgeOutcome::ChecksFailed { .. } => Some(Self::ChecksFailed),
+            ForgeOutcome::Merged { .. } => Some(Self::Merged),
+            ForgeOutcome::Closed => Some(Self::Closed),
+            ForgeOutcome::ChecksPending
+            | ForgeOutcome::MergePending
+            | ForgeOutcome::ReviewPending
+            | ForgeOutcome::Approved { .. }
+            | ForgeOutcome::ChangesRequested
+            | ForgeOutcome::WaitingForMaintainer { .. } => None,
         }
     }
-    Outcome::Pending
 }
 
 fn counts(checks: &[Check]) -> Value {
@@ -169,32 +156,27 @@ fn progress(pull: &Pull, status: &ChangeStatus) -> Value {
     })
 }
 
-pub(crate) fn log_tail(log: &str) -> String {
-    let log = crate::traces::TraceStore::redact(log);
-    let mut start = log.len().saturating_sub(MAX_TAIL);
-    while !log.is_char_boundary(start) {
-        start += 1;
-    }
-    log[start..].to_owned()
-}
-
-fn result(reader: &Reader, pull: &Pull, status: Option<&ChangeStatus>, outcome: Outcome) -> Value {
+fn result(
+    reader: &Reader,
+    pull: &Pull,
+    status: Option<&ChangeStatus>,
+    outcome: ToolOutcome,
+    observation: Option<ForgeOutcome>,
+) -> Value {
     let mut output = status.map_or_else(|| json!({}), |status| json!(status));
     output["pr"] = json!(pull.pr);
     output["url"] = json!(pull.url);
     output["outcome"] = json!(outcome);
-    let mut logs_limited = outcome == Outcome::Timeout;
-    output["failing_checks"] = json!(status.into_iter().flat_map(|status| &status.checks)
-        .filter(|check| check.status.failed())
-        .map(|check| {
-            let log = if logs_limited { Err(ForgeError::Read("log not requested after wait timeout or forge rate limit".into())) }
-                else { reader.failed_log(pull, check) };
-            logs_limited |= matches!(log, Err(ForgeError::RateLimited(_)));
-            match log {
-                Ok(log) => json!({"name": check.name, "url": check.url, "log_tail": log.as_deref().map(log_tail)}),
-                Err(error) => json!({"name": check.name, "url": check.url, "log_error": error.to_string()}),
-            }
-        }).collect::<Vec<_>>());
+    let failed = match observation {
+        Some(ForgeOutcome::ChecksFailed { checks }) => checks,
+        _ => status.map_or_else(Vec::new, |status| {
+            reader.failing_checks(pull, status, outcome == ToolOutcome::Timeout)
+        }),
+    };
+    output["failing_checks"] = json!(failed.into_iter().map(|check| match check.log {
+        Ok(log) => json!({"name": check.name, "url": check.url, "log_tail": log.as_deref().map(log_tail)}),
+        Err(error) => json!({"name": check.name, "url": check.url, "log_error": error.to_string()}),
+    }).collect::<Vec<_>>());
     output
 }
 
@@ -228,9 +210,9 @@ pub(crate) fn call(
     }
     let value = if tool == "forge_status" {
         let status = reader.status(&pull).map_err(convert)?;
-        result(&reader, &pull, Some(&status), Outcome::Status)
+        result(&reader, &pull, Some(&status), ToolOutcome::Status, None)
     } else {
-        let condition: Condition = serde_json::from_value(args["for"].clone())
+        let condition: WaitFor = serde_json::from_value(args["for"].clone())
             .map_err(|_| ToolError::BadArguments("for must be checks, merge or either".into()))?;
         let minutes = if let Some(value) = args.get("timeout_minutes") {
             value
@@ -286,9 +268,9 @@ pub(crate) fn call(
                             progress: progress(&pull, &status),
                         });
                     }
-                    let resolved = outcome(&status, condition, fail_fast);
-                    if resolved != Outcome::Pending {
-                        break result(&reader, &pull, Some(&status), resolved);
+                    let observation = reader.wait(&pull, &status, condition, fail_fast);
+                    if let Some(resolved) = ToolOutcome::from_forge(&observation) {
+                        break result(&reader, &pull, Some(&status), resolved, Some(observation));
                     }
                     latest = Some(status);
                     delay
@@ -326,7 +308,7 @@ pub(crate) fn call(
                 );
             }
             if started.elapsed() >= window {
-                break result(&reader, &pull, latest.as_ref(), Outcome::Timeout);
+                break result(&reader, &pull, latest.as_ref(), ToolOutcome::Timeout, None);
             }
             delay = (delay * 2).min(Duration::from_secs(120));
         }
@@ -465,9 +447,10 @@ impl Controller {
             };
             match reader.status(&parked.pull) {
                 Ok(status) => {
-                    let resolved = outcome(&status, parked.condition, parked.fail_fast);
-                    let headline = match resolved {
-                        Outcome::Pending => {
+                    let observation =
+                        reader.wait(&parked.pull, &status, parked.condition, parked.fail_fast);
+                    let headline = match card_change(CardContext::Wait, &observation) {
+                        CardChange::KeepWaiting => {
                             baseline.latest = Some(status);
                             let updated = serde_json::to_string(&baseline)
                                 .map_err(|error| error.to_string())?;
@@ -476,16 +459,22 @@ impl Controller {
                                 .map_err(|error| error.to_string())?;
                             continue;
                         }
-                        Outcome::Closed => {
+                        CardChange::NeedsInput => {
                             blocked(&format!("PR #{}: closed without merge", parked.pull.pr))?;
                             continue;
                         }
-                        Outcome::ChecksPassed => "checks passed",
-                        Outcome::ChecksFailed => "checks failed",
-                        Outcome::Merged => "merged",
-                        _ => unreachable!(),
+                        CardChange::Resume(headline) => headline,
+                        change => unreachable!("invalid wait disposition: {change:?}"),
                     };
-                    let details = result(&reader, &parked.pull, Some(&status), resolved);
+                    let resolved =
+                        ToolOutcome::from_forge(&observation).expect("terminal wait outcome");
+                    let details = result(
+                        &reader,
+                        &parked.pull,
+                        Some(&status),
+                        resolved,
+                        Some(observation),
+                    );
                     let context = format!("PR #{}: {headline}\n{details}", parked.pull.pr);
                     self.board
                         .resolve_forge_wait(&card_id, &claimed, &context, false)

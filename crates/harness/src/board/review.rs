@@ -580,7 +580,7 @@ impl Board {
     ) -> Result<Card, BoardError> {
         let note = check_text(note, false)?;
         let project = self.project(&self.card(id)?.project_id)?;
-        let destination = crate::publish_worker::Destination::from_project(&project);
+        let destination = crate::forge::Destination::from_project(&project);
         let mut db = self.lock()?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -629,7 +629,7 @@ fn route_approved(
     detail: &Value,
     note: &str,
     snapshot: &Snapshot,
-    destination: Option<crate::publish_worker::Destination>,
+    destination: Option<crate::forge::Destination>,
 ) -> Result<(), BoardError> {
     if policy == Policy::PatchOnly || crate::delegation::is_delegated(card) {
         let passed: Vec<_> = ["regression", "base"]

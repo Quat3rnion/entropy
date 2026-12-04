@@ -2,7 +2,10 @@
 
 use crate::board::{Board, CardStatus, Project};
 use crate::controller::Controller;
-use crate::forge::{feed_reader, github_item, github_items, github_remote, safe_part, ForgeError};
+use crate::forge::{
+    card_change, feed_reader, github_item, github_items, github_remote, log_tail, safe_part,
+    CardChange, CardContext, ForgeError,
+};
 pub use crate::forge::{EventKind, FeedForge, Item, Observation, RemoteEvent};
 use crate::forge_store::{ForgeLink, ForgeLinkKind};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -344,7 +347,7 @@ impl Controller {
                                 body = format!(
                                     "{}\n\n{}",
                                     body.chars().take(2_048).collect::<String>(),
-                                    crate::forge_wait::log_tail(&log)
+                                    log_tail(&log)
                                 )
                             }
                             Err(ForgeError::RateLimited(retry)) => {
@@ -455,10 +458,9 @@ impl Controller {
                     // Keep the intent until the queue opens or the card is idle.
                     continue;
                 } else if event.item.kind == ForgeLinkKind::MergeRequest
-                    && matches!(
-                        event.kind,
-                        EventKind::ChangesRequested | EventKind::CheckFailed
-                    )
+                    && event.kind.outcome().is_some_and(|outcome| {
+                        card_change(CardContext::Activity, &outcome) == CardChange::Rework
+                    })
                 {
                     self.board
                         .forge_rework(&card_id, &event, &quoted)

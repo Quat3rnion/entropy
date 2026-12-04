@@ -1,13 +1,17 @@
 //! Forge references, operations and deterministic in-process adapters.
 
 mod activity;
+mod disposition;
+mod outcomes;
 mod publication;
 mod reading;
 mod remote;
 
 pub(crate) use activity::{feed_reader, github_item, github_items};
 pub use activity::{EventKind, FeedForge, Observation, RemoteEvent};
-pub(crate) use publication::publisher;
+pub(crate) use disposition::{card_change, CardChange, Context as CardContext};
+pub(crate) use outcomes::{log_tail, WaitFor};
+pub(crate) use publication::{publisher, MergeIntent};
 pub use publication::{PublishForge, PublishedPr};
 pub(crate) use reading::Reader;
 pub(crate) use remote::{github_remote, safe_part, Pull};
@@ -186,6 +190,7 @@ pub enum ForgeOutcome {
     ChecksPending,
     ChecksPassed,
     ChecksFailed { checks: Vec<FailedCheck> },
+    MergePending,
     ReviewPending,
     Approved { head: Revision },
     ChangesRequested,

@@ -1,6 +1,6 @@
 //! Read-only forge activity interface and adapter selection.
 
-use super::{ForgeError, Item};
+use super::{ForgeError, ForgeOutcome, Item};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +26,25 @@ pub enum EventKind {
 }
 
 impl EventKind {
+    pub(crate) fn outcome(self) -> Option<ForgeOutcome> {
+        match self {
+            // Activity has event evidence, not a verified head or check rollup.
+            Self::CheckFailed => Some(ForgeOutcome::ChecksFailed { checks: vec![] }),
+            Self::ChangesRequested => Some(ForgeOutcome::ChangesRequested),
+            Self::Merged => Some(ForgeOutcome::Merged { commit: None }),
+            Self::Closed => Some(ForgeOutcome::Closed),
+            Self::Comment
+            | Self::Approved
+            | Self::ReviewComment
+            | Self::Opened
+            | Self::Reopened
+            | Self::Labels
+            | Self::Assignees
+            | Self::CheckFinished
+            | Self::Push => None,
+        }
+    }
+
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Comment => "Comment",

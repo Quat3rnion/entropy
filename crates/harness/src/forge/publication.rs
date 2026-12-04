@@ -1,6 +1,6 @@
 //! Publisher-only forge interface and adapter selection.
 
-use super::{ChangeStatus, Check, Destination, ForgeError, ForgeKind};
+use super::{ChangeState, ChangeStatus, Check, Destination, ForgeError, ForgeKind, ForgeOutcome};
 use crate::controller::Controller;
 use crate::forge_cli::{GhCli, GlabCli};
 use std::{path::Path, sync::Arc};
@@ -40,10 +40,16 @@ pub trait PublishForge: Send + Sync {
         _number: u64,
         status: &ChangeStatus,
     ) -> Result<bool, ForgeError> {
-        Ok(matches!(
-            status.review_decision.as_deref(),
-            Some("APPROVED" | "approved")
-        ))
+        Ok(reported_approval(status))
+    }
+    /// Report an approval only when it applies to the observed head.
+    fn head_review(
+        &self,
+        dest: &Destination,
+        number: u64,
+        status: &ChangeStatus,
+    ) -> Result<ForgeOutcome, ForgeError> {
+        Ok(review_outcome(status, self.approved(dest, number, status)?))
     }
     fn update_body(
         &self,
@@ -89,4 +95,80 @@ pub(crate) fn publisher(
         return Err(ForgeError::Denied);
     }
     Ok(forge)
+}
+
+pub(super) fn reported_approval(status: &ChangeStatus) -> bool {
+    matches!(
+        status.review_decision.as_deref(),
+        Some("APPROVED" | "approved")
+    )
+}
+
+pub(super) fn review_outcome(status: &ChangeStatus, approved: bool) -> ForgeOutcome {
+    if approved {
+        ForgeOutcome::Approved {
+            head: status.head_sha.clone(),
+        }
+    } else if status.review_decision.as_deref() == Some("CHANGES_REQUESTED") {
+        ForgeOutcome::ChangesRequested
+    } else {
+        ForgeOutcome::ReviewPending
+    }
+}
+
+pub(crate) enum MergeIntent {
+    AfterApproval,
+    WhenReady,
+}
+
+const MAINTAINER_REASON: &str =
+    "Waiting for a maintainer to merge on GitLab (Entropy can't confirm which revision was approved)";
+
+/// Return the review outcome if a gate applies. An automatic merge of a
+/// non-draft has no review gate. Call only after checks and the base guard.
+pub(super) fn review_gate(
+    kind: ForgeKind,
+    intent: MergeIntent,
+    status: &ChangeStatus,
+    review: impl FnOnce() -> Result<ForgeOutcome, ForgeError>,
+) -> Result<Option<ForgeOutcome>, ForgeError> {
+    if matches!(intent, MergeIntent::AfterApproval) && kind == ForgeKind::GitLab {
+        return Ok(Some(ForgeOutcome::WaitingForMaintainer {
+            reason: MAINTAINER_REASON,
+        }));
+    }
+    if status.state == ChangeState::Draft {
+        return Ok(Some(ForgeOutcome::ReviewPending));
+    }
+    match intent {
+        MergeIntent::AfterApproval => review().map(Some),
+        MergeIntent::WhenReady => Ok(None),
+    }
+}
+
+impl dyn PublishForge + '_ {
+    pub(crate) fn checks(
+        &self,
+        dest: &Destination,
+        number: u64,
+        status: &ChangeStatus,
+    ) -> ForgeOutcome {
+        status.check_outcome(
+            true,
+            |check| self.failed_log(dest, number, check),
+            || Ok(None),
+        )
+    }
+
+    pub(crate) fn review_gate(
+        &self,
+        dest: &Destination,
+        number: u64,
+        status: &ChangeStatus,
+        intent: MergeIntent,
+    ) -> Result<Option<ForgeOutcome>, ForgeError> {
+        review_gate(dest.kind, intent, status, || {
+            self.head_review(dest, number, status)
+        })
+    }
 }

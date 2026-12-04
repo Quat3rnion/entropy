@@ -1,8 +1,10 @@
 //! Read-only change adapter selection. Keep the scoped credentials here.
 
+use super::outcomes::unavailable_wait_log;
 use super::{
     Change, ChangeStatus, Check, Forge, ForgeError, ForgeKind, Pull, Scope, ScopedToken, Target,
 };
+use super::{FailedCheck, ForgeOutcome, WaitFor};
 use crate::controller::Controller;
 use crate::forge_cli::{GhCli, GlabCli};
 use std::sync::Arc;
@@ -84,11 +86,30 @@ impl Reader {
         }
     }
 
-    pub(crate) fn failed_log(
+    pub(crate) fn wait(
         &self,
         pull: &Pull,
-        check: &Check,
-    ) -> Result<Option<String>, ForgeError> {
+        status: &ChangeStatus,
+        intent: WaitFor,
+        fail_fast: bool,
+    ) -> ForgeOutcome {
+        status.wait_outcome(intent, fail_fast, |check| self.failed_log(pull, check))
+    }
+
+    pub(crate) fn failing_checks(
+        &self,
+        pull: &Pull,
+        status: &ChangeStatus,
+        timed_out: bool,
+    ) -> Vec<FailedCheck> {
+        status.failed_checks(
+            timed_out,
+            |check| self.failed_log(pull, check),
+            unavailable_wait_log,
+        )
+    }
+
+    fn failed_log(&self, pull: &Pull, check: &Check) -> Result<Option<String>, ForgeError> {
         match self {
             Self::Forge(forge) => {
                 let (token, change) = Self::scoped(pull);
