@@ -1,7 +1,23 @@
 # R1: Release preparation checks
 
-These checks used the release worktree before the final event-log merge.
-They do not qualify the tagged GitHub artifacts.
+These local checks do not qualify the tagged GitHub artifacts. The
+earlier checks below used the release worktree before the event-log merge.
+
+## Checks after rebase onto `a4782de`
+
+- The offline pricing wrapper ran
+  `cargo test --workspace --no-fail-fast --locked` in a regular transient
+  service with a 65,536-file limit. The 158 top-level test targets
+  reported 723 passed, 0 failed, and 17 ignored. The wrapper reported
+  zero unexpected pricing requests.
+- `npm --prefix web ci`, `npm --prefix web test` (526 passed), and
+  `npm --prefix web run build` passed. `web/dist` matches `a4782de`.
+- The license notice regeneration produced identical bytes. The license
+  check, actionlint with ShellCheck, and the browser runner guard passed.
+  The inverse dependency check found no SurrealDB in the release builds.
+- The browser fixes on main have a separate
+  [72-suite local report](t_aa7e1b91-browser.md). It records no failures.
+  The browser battery was not repeated on the rebased release branch.
 
 ## Browser and web checks
 
