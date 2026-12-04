@@ -1,6 +1,6 @@
 # Built-in orchestrator prompt
 
-The system prompt and SOUL together use **919 tokens** with the
+The system prompt and SOUL together use **922 tokens** with the
 Qwen2.5-0.5B-Instruct tokenizer. This count includes the two separating
 newlines used by the agent loop. It excludes special tokens and runtime
 context. The Rust regression uses Entropy's estimate and caps it at 1,200
@@ -26,12 +26,14 @@ PY
 
 - The agent loop joins the SOUL and system prompt. It appends the terminal
   brief when available, tool usage hints, and guidance for memory, schedules
-  and skills when those services exist. A read-only planning run gets the
-  plan format instead. General chat does not set that read-only flag from
-  the project setting.
+  and skills when those services exist. In plan mode, chat gets a read-only
+  notice and can only write unlinked proposals or proposal comments to the
+  board. Card planning also gets the required JSON reply format.
 - The chat controller adds interaction and attachment guidance, skill names,
   and bodies of eligible, trusted skills named by the operator. It includes
-  up to five recalled profile memories and their bounded links as data.
+  up to five recalled profile memories and their bounded links as data in
+  classic mode. Event-log mode does not inject recalled content. It exposes
+  scoped read-only memory tools and adds guidance for their use.
   The loop includes controller-loaded project guidance, transcript, deferred
   answers, current input, and supported images. It does not give the model
   a separate live board snapshot.
@@ -40,9 +42,10 @@ PY
   come from the project registry. The controller processes native slash
   commands separately. Offline and local-only restrictions apply to model
   selection and tool egress; chat does not add a mode notice for either.
-- The board tool can inspect cards, but no general card-create or update
-  tool is available to chat. The prompt tells the orchestrator to direct the
-  operator to the board when it cannot perform the action itself.
+- The board tools cover same-project inspection, creation, editing, comments,
+  dependencies, and permitted moves of idle cards. Readying, canceling, and
+  archiving need approval by default. Board moves cannot complete an attempt
+  or authorize publication.
 
 ## Halogen behavior check
 

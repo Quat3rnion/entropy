@@ -3,6 +3,7 @@
 use harness::agents::{AgentDefinition, AgentRegistry, AgentScope};
 use harness::board::CardStatus;
 use harness::compaction::estimate_tokens;
+use harness::profiles::MemoryMode;
 use harness::sandbox::ProjectSettings;
 use harness::tool_permissions::ToolPermission;
 use harness::types::scratch_root;
@@ -146,7 +147,8 @@ fn orchestrator_prompt_names_only_catalogued_identifiers() {
             tools.iter().any(|tool| tool["name"] == name)
                 || commands.iter().any(|(command, _)| *command == id)
                 || serde_json::from_value::<CardStatus>(name.clone()).is_ok()
-                || serde_json::from_value::<ToolPermission>(name).is_ok()
+                || serde_json::from_value::<ToolPermission>(name.clone()).is_ok()
+                || serde_json::from_value::<MemoryMode>(name).is_ok()
                 || settings.get(id).is_some()
                 || id == harness::server::check_display(Some(CheckOutcome::NotRun)),
             "unknown orchestrator prompt identifier `{id}`"
