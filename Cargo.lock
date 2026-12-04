@@ -3185,6 +3185,7 @@ dependencies = [
  "sha2 0.11.2",
  "shlex",
  "surrealdb",
+ "syn 3.0.10",
  "thiserror 2.0.21",
  "tiny_http",
  "tokio",
