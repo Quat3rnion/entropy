@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 impl Api {
     pub(super) fn handle_profiles(
         &self,
-        operation: Option<crate::server::routes::Profiles>,
+        operation: crate::server::routes::Profiles,
         project: &str,
         rest: &[&str],
         body: &str,
@@ -15,7 +15,7 @@ impl Api {
             return bad(&err.to_string());
         }
         let result: Result<(u16, Value), String> = (|| match operation {
-            Some(GetProjectsProjectProfilesIdUserModel) => {
+            GetProjectsProjectProfilesIdUserModel => {
                 let id = &rest[0];
                 let p = c.profiles.get(project, id)?;
                 let mut model = c.upkeep.model(&p)?;
@@ -27,7 +27,7 @@ impl Api {
                     .collect::<Vec<_>>());
                 Ok((200, model))
             }
-            Some(PutProjectsProjectProfilesIdUserModel) => {
+            PutProjectsProjectProfilesIdUserModel => {
                 let id = &rest[0];
                 let p = c.active_profile(project, id)?;
                 let data: Value = serde_json::from_str(body).map_err(crate::user_model::error)?;
@@ -39,7 +39,7 @@ impl Api {
                 )?;
                 Ok((200, c.upkeep.model(&p)?))
             }
-            Some(PostProjectsProjectProfilesIdUserModelExtract) => {
+            PostProjectsProjectProfilesIdUserModelExtract => {
                 let id = &rest[0];
                 let p = c.active_profile(project, id)?;
                 let data: Value = serde_json::from_str(body).map_err(crate::user_model::error)?;
@@ -52,7 +52,7 @@ impl Api {
                     )?),
                 ))
             }
-            Some(PutProjectsProjectProfilesIdUserModelFactsFact) => {
+            PutProjectsProjectProfilesIdUserModelFactsFact => {
                 let fact = &rest[3];
                 let id = &rest[0];
                 let p = c.active_profile(project, id)?;
@@ -65,19 +65,19 @@ impl Api {
                     )?,
                 ))
             }
-            Some(DeleteProjectsProjectProfilesIdUserModelFactsFact) => {
+            DeleteProjectsProjectProfilesIdUserModelFactsFact => {
                 let fact = &rest[3];
                 let id = &rest[0];
                 let p = c.profiles.get(project, id)?;
                 c.upkeep.delete(&p, fact)?;
                 Ok((200, json!({"deleted":fact})))
             }
-            Some(GetProjectsProjectProfiles) => {
+            GetProjectsProjectProfiles => {
                 let profiles = c.profiles.list(project)?;
                 let schedules = c.schedules.list(Some(project))?;
                 Ok((200, json!({"profiles": profiles, "schedules": schedules})))
             }
-            Some(GetProjectsProjectProfilesChoices) => Ok((
+            GetProjectsProjectProfilesChoices => Ok((
                 200,
                 json!({
                     "agents": c.agents.list_for_project(project)?,
@@ -88,12 +88,12 @@ impl Api {
                     "secret_refs": c.secrets.named_refs(project)?,
                 }),
             )),
-            Some(PostProjectsProjectProfiles) => {
+            PostProjectsProjectProfiles => {
                 let config = serde_json::from_str(body).map_err(|err| err.to_string())?;
                 let profile = c.save_profile(project, rest.first().copied(), config)?;
                 Ok((if rest.is_empty() { 201 } else { 200 }, json!(profile)))
             }
-            Some(PostProjectsProjectProfilesIdClone) => {
+            PostProjectsProjectProfilesIdClone => {
                 let id = &rest[0];
                 let value: Value = serde_json::from_str(body).map_err(|err| err.to_string())?;
                 let profile = c.profiles.get(project, id)?;
@@ -104,18 +104,18 @@ impl Api {
                 config.name = value["name"].as_str().unwrap_or("").into();
                 Ok((201, json!(c.save_profile(project, None, config)?)))
             }
-            Some(PostProjectsProjectProfilesIdArchive) => {
+            PostProjectsProjectProfilesIdArchive => {
                 let id = &rest[0];
                 Ok((200, json!(c.profiles.archive(project, id)?)))
             }
-            Some(GetProjectsProjectProfilesIdMemory) => {
+            GetProjectsProjectProfilesIdMemory => {
                 let id = &rest[0];
                 let profile = c.profiles.get(project, id)?;
                 let store = c.profile_memory(&profile)?;
                 let entries = store.list(&Default::default()).map_err(|e| e.to_string())?;
                 Ok((200, json!(entries)))
             }
-            Some(PostProjectsProjectProfilesIdMemory) => {
+            PostProjectsProjectProfilesIdMemory => {
                 let id = &rest[0];
                 let profile = c.active_profile(project, id)?;
                 let store = c.profile_memory(&profile)?;
@@ -125,7 +125,6 @@ impl Api {
                 entry.scope = crate::memory_graph::MemoryScope::Project { id: project.into() };
                 Ok((201, json!(store.upsert(&entry).map_err(|e| e.to_string())?)))
             }
-            None => Ok((404, json!({"error":"not found"}))),
         })();
         match result {
             Ok((200, value)) => ok(value),

@@ -8,6 +8,7 @@ use crate::auth::Role;
 pub(super) enum RequestShape {
     None,
     Json(&'static str),
+    JsonOrMultipart,
 }
 
 #[derive(Clone, Copy)]
@@ -27,11 +28,13 @@ pub(super) struct Call<'a> {
 pub(super) struct Route {
     pub method: &'static str,
     pub path: &'static str,
-    pub role: Role,
+    pub access: Access,
     pub request: RequestShape,
     pub response: ResponseShape,
     pub socket: Option<Socket>,
-    handler: Handler,
+    pub query: &'static [&'static str],
+    native: Option<NativeControl>,
+    handler: fn(&Api, &Call<'_>) -> (u16, String),
 }
 
 #[derive(Clone, Copy)]
@@ -45,20 +48,64 @@ pub(super) enum Socket {
     PhonePatch,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Access {
+    Public(PublicPath),
+    Role(Role),
+    NativeLaunchCredential,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PublicPath {
+    Exact,
+    Redirect,
+}
+
 #[derive(Clone, Copy)]
-enum Handler {
-    Function(fn(&Api, &Call<'_>) -> (u16, String)),
-    Inner(Inner),
+pub(super) enum NativeControl {
+    Status,
+    Pause,
+    Resume,
+}
+
+impl NativeControl {
+    pub(super) fn desired_state(self) -> Option<bool> {
+        match self {
+            Self::Status => None,
+            Self::Pause => Some(false),
+            Self::Resume => Some(true),
+        }
+    }
 }
 
 impl Route {
-    pub(super) fn dispatch(&self, api: &Api, call: &Call<'_>) -> (u16, String) {
-        match self.handler {
-            Handler::Function(handle) => handle(api, call),
-            Handler::Inner(op) => {
-                api.dispatch_json(op, call.method, call.parts, call.path, call.body)
-            }
+    pub(super) fn is_public(&self) -> bool {
+        matches!(self.access, Access::Public(_))
+    }
+
+    pub(super) fn allows_anonymous(&self, path: &str) -> bool {
+        match self.access {
+            Access::Public(PublicPath::Exact) => path == self.path,
+            Access::Public(PublicPath::Redirect) => true,
+            _ => false,
         }
+    }
+
+    pub(super) fn required_role(&self) -> Option<Role> {
+        match self.access {
+            Access::Role(role) => Some(role),
+            Access::Public(_) => Some(Role::Viewer),
+            Access::NativeLaunchCredential => None,
+        }
+    }
+
+    const fn query(mut self, names: &'static [&'static str]) -> Self {
+        self.query = names;
+        self
+    }
+
+    pub(super) fn dispatch(&self, api: &Api, call: &Call<'_>) -> (u16, String) {
+        (self.handler)(api, call)
     }
 
     pub fn matches(&self, method: &str, parts: &[&str]) -> bool {
@@ -79,7 +126,7 @@ impl Route {
 }
 
 use RequestShape::{Json, None as NoBody};
-use Role::Operator;
+use Role::{Operator, Viewer};
 
 macro_rules! request_shape {
     ("GET") => {
@@ -93,8 +140,24 @@ macro_rules! request_shape {
     };
 }
 
+// An omitted access policy is not a valid catalogue entry.
+macro_rules! route_access {
+    (Public) => {
+        Access::Public(PublicPath::Exact)
+    };
+    (PublicRedirect) => {
+        Access::Public(PublicPath::Redirect)
+    };
+    (NativeLaunchCredential) => {
+        Access::NativeLaunchCredential
+    };
+    ($role:ident) => {
+        Access::Role($role)
+    };
+}
+
 macro_rules! route {
-    ($method:tt, $path:literal, $role:expr, $handler:expr) => {
+    ($method:tt, $path:literal, $role:ident, $handler:expr) => {
         route!(
             $method,
             $path,
@@ -105,19 +168,38 @@ macro_rules! route {
             $handler
         )
     };
-    ($method:literal, $path:literal, $role:expr, $input:expr, $status:literal, $output:literal, $handler:expr) => {
+    ($method:literal, $path:literal, $role:ident, $input:expr, $status:literal, $output:literal, $handler:expr) => {
         Route {
             method: $method,
             path: $path,
-            role: $role,
+            access: route_access!($role),
             request: $input,
             response: ResponseShape {
                 status: $status,
                 schema: $output,
             },
             socket: Option::None,
-            handler: Handler::Function($handler),
+            query: &[],
+            native: None,
+            handler: $handler,
         }
+    };
+}
+
+// Optional request metadata stays beside each route declaration.
+macro_rules! metadata {
+    ($route:expr) => { $route };
+    ($route:expr; query [$($name:literal),*] $($rest:tt)*) => {
+        metadata!($route.query(&[$($name),*]) $($rest)*)
+    };
+}
+
+macro_rules! json_route {
+    ($handler:expr; $method:tt, $path:literal, $role:ident $(; $($meta:tt)*)?) => {
+        metadata!(route!($method, $path, $role, $handler) $(; $($meta)*)?)
+    };
+    ($handler:expr; $method:tt, $path:literal, $role:ident, $request:expr, $status:literal, $output:literal $(; $($meta:tt)*)?) => {
+        metadata!(route!($method, $path, $role, $request, $status, $output, $handler) $(; $($meta)*)?)
     };
 }
 
@@ -128,13 +210,21 @@ macro_rules! socket {
 }
 
 static SOCKET_ROUTES: &[Route] = &[
-    socket!(Message, "POST", "/api/messages", Operator, |api, call| api
-        .send_json_message(call.body, call.token)),
+    socket!(
+        Message,
+        "POST",
+        "/api/messages",
+        Operator,
+        RequestShape::JsonOrMultipart,
+        "2XX",
+        "",
+        |api, call| api.send_json_message(call.body, call.token)
+    ),
     socket!(
         Transfer,
         "GET",
         "/api/transfers/{id}/content",
-        Role::Viewer,
+        Viewer,
         NoBody,
         "200",
         "#binary",
@@ -144,7 +234,7 @@ static SOCKET_ROUTES: &[Route] = &[
         RunStream,
         "GET",
         "/api/cards/{card}/run-stream",
-        Role::Viewer,
+        Viewer,
         NoBody,
         "200",
         "#stream",
@@ -164,7 +254,7 @@ static SOCKET_ROUTES: &[Route] = &[
         Attachment,
         "GET",
         "/api/attachments/{id}/content",
-        Role::Viewer,
+        Viewer,
         NoBody,
         "200",
         "#binary",
@@ -174,7 +264,7 @@ static SOCKET_ROUTES: &[Route] = &[
         Screenshot,
         "GET",
         "/api/screenshots/{id}",
-        Role::Viewer,
+        Viewer,
         NoBody,
         "200",
         "#png",
@@ -184,7 +274,7 @@ static SOCKET_ROUTES: &[Route] = &[
         PhonePatch,
         "GET",
         "/api/cards/{card}/review/patch",
-        Role::Viewer,
+        Viewer,
         socket_only
     ),
 ];
@@ -278,11 +368,62 @@ pub(super) fn find(method: &str, path: &str, parts: &[&str]) -> Option<&'static 
     };
     auth.iter()
         .chain(ordinary())
+        .chain(NATIVE_ROUTES)
         .find(|route| route.matches(method, parts))
 }
 
 pub(super) fn operations() -> impl Iterator<Item = &'static Route> {
-    Auth::ROUTES.iter().chain(ordinary())
+    Auth::ROUTES.iter().chain(ordinary()).chain(NATIVE_ROUTES)
+}
+
+pub(super) fn panel_operations() -> impl Iterator<Item = &'static Route> {
+    operations().filter(|route| route.access != Access::NativeLaunchCredential)
+}
+
+static NATIVE_ROUTES: &[Route] = &[
+    Route {
+        native: Some(NativeControl::Status),
+        ..route!(
+            "GET",
+            "/api/phone/status",
+            NativeLaunchCredential,
+            NoBody,
+            "200",
+            "",
+            socket_only
+        )
+    },
+    Route {
+        native: Some(NativeControl::Pause),
+        ..route!(
+            "POST",
+            "/api/phone/pause",
+            NativeLaunchCredential,
+            NoBody,
+            "200",
+            "",
+            socket_only
+        )
+    },
+    Route {
+        native: Some(NativeControl::Resume),
+        ..route!(
+            "POST",
+            "/api/phone/resume",
+            NativeLaunchCredential,
+            NoBody,
+            "200",
+            "",
+            socket_only
+        )
+    },
+];
+
+pub(super) fn phone_control(method: &str, path: &str) -> Option<NativeControl> {
+    NATIVE_ROUTES
+        .iter()
+        .find(|route| route.method == method && route.path == path)
+        .and_then(|route| route.native)
 }
 
 fn ordinary() -> impl Iterator<Item = &'static Route> {
@@ -311,18 +452,41 @@ mod tests {
     #[test]
     fn catalogue_entries_have_unique_methods_and_paths_and_declare_shapes() {
         let mut seen = HashSet::new();
+        let mut prior: Vec<&Route> = Vec::new();
         for route in operations() {
             assert!(route.path.starts_with("/api/"));
-            assert!(seen.insert((route.method, route.path)));
+            // A template's parameter name is not part of its match.
+            let parts: Vec<_> = route.path[1..].split('/').collect();
+            let pattern: Vec<_> = parts
+                .iter()
+                .map(|p| if p.starts_with('{') { "{}" } else { p })
+                .collect();
+            assert!(
+                seen.insert((route.method, pattern)),
+                "duplicate {} {}",
+                route.method,
+                route.path
+            );
+            assert!(
+                prior
+                    .iter()
+                    .all(|earlier| !earlier.matches(route.method, &parts)),
+                "shadowed {} {}",
+                route.method,
+                route.path
+            );
+            prior.push(route);
             assert_eq!(
-                route.role,
-                super::super::minimum_role(route.method, route.path)
+                route.native.is_some(),
+                route.access == Access::NativeLaunchCredential
             );
             if let Json(schema) = route.request {
                 assert!(!schema.is_empty());
             }
             assert!(!route.response.status.is_empty());
         }
-        assert!(seen.contains(&("PUT", "/api/messaging/{platform}")));
+        assert!(prior
+            .iter()
+            .any(|r| r.method == "PUT" && r.path == "/api/messaging/{platform}"));
     }
 }

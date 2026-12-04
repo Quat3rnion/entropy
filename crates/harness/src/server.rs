@@ -13,6 +13,7 @@ use tiny_http::{Header, Method, Response, StatusCode};
 
 mod hosts;
 mod messaging_gateway;
+mod openapi;
 mod panel;
 mod profiles;
 mod recipes;
@@ -25,11 +26,8 @@ mod transfers;
 use routes::Inner;
 use routes::Socket;
 
-// Temporary bridge for the router inventory while areas move into the catalogue.
 #[doc(hidden)]
-pub fn catalogue_operations() -> impl Iterator<Item = (&'static str, &'static str)> {
-    routes::operations().map(|route| (route.method, route.path))
-}
+pub use openapi::{document as openapi_document, excluded_operations as openapi_exclusions};
 
 pub struct Api {
     pub controller: Arc<Controller>,
@@ -85,43 +83,6 @@ impl Api {
     pub fn with_provider_oauth_mock(self, origin: &str) -> Self {
         crate::provider_oauth::use_mock(&self.controller.providers, origin);
         self
-    }
-
-    /// Handle one API call. Returns (status, JSON body).
-    fn unknown_route(&self, call: &routes::Call<'_>) -> (u16, String) {
-        let routes::Call {
-            method,
-            parts,
-            path,
-            body,
-            token,
-        } = *call;
-        match parts {
-            ["api", "hosts" | "runbooks", rest @ ..] => self.handle_hosts(None, body, rest),
-            ["api", "projects", project, "recipes", rest @ ..] => {
-                self.handle_recipes(None, project, rest, body)
-            }
-            ["api", "projects", project, "environments" | "environment", rest @ ..] => {
-                self.environment_route(None, method, project, rest, body)
-            }
-            ["api", "projects", project, "profiles", rest @ ..] => {
-                self.handle_profiles(None, project, rest, body)
-            }
-            ["api", "projects", project, "skills-hub", rest @ ..] => {
-                self.handle_skills_hub(None, project, rest, body)
-            }
-            ["api", "cards", card, "best-of", rest @ ..] => self.handle_best_of(
-                None,
-                card,
-                rest,
-                query_param(path, "batch").as_deref(),
-                body,
-            ),
-            ["api", "cards", card, "review", action, rest @ ..] => {
-                self.handle_review(None, card, action, rest, body, token)
-            }
-            _ => not_found("not found"),
-        }
     }
 
     fn dispatch_json(
@@ -3940,12 +3901,9 @@ impl Api {
         if self.controller.on_phone() && phone_endpoint_forbidden(method, &parts) {
             return bad(crate::platform::PHONE_REFUSAL);
         }
-        let callback =
-            method == "GET" && parts.as_slice() == ["api", "providers", "oauth", "callback"];
-        if !callback {
-            if let Err(refusal) = self.authorize(method, route, token) {
-                return refusal;
-            }
+        let entry = routes::find(method, route, &parts);
+        if let Err(refusal) = self.authorize_route(entry, route, token) {
+            return refusal;
         }
         let call = routes::Call {
             method,
@@ -3954,9 +3912,9 @@ impl Api {
             body,
             token,
         };
-        match routes::find(method, route, &parts) {
+        match entry {
             Some(entry) => entry.dispatch(self, &call),
-            None => self.unknown_route(&call),
+            None => not_found("not found"),
         }
     }
 
@@ -4056,7 +4014,7 @@ impl Api {
                 oauth_result(oauth.sign_out(providers, id))
             }
             PutPhoneGitCredential => {
-                if !(self.controller.on_phone()) {
+                if !self.controller.on_phone() {
                     return not_found("not found");
                 }
                 let value = parse_json(body);
@@ -4065,7 +4023,7 @@ impl Api {
                     .map_or_else(|err| bad(&err), |()| ok(json!({"stored":true})))
             }
             PostCardsCardPublishBranch => {
-                if !(self.controller.on_phone()) {
+                if !self.controller.on_phone() {
                     return not_found("not found");
                 }
                 let card = &parts[2];
@@ -4202,9 +4160,8 @@ impl Api {
 
     fn handle_best_of(
         &self,
-        operation: Option<crate::server::routes::BestOf>,
+        operation: crate::server::routes::BestOf,
         card: &str,
-        rest: &[&str],
         batch: Option<&str>,
         body: &str,
     ) -> (u16, String) {
@@ -4212,17 +4169,15 @@ impl Api {
         use crate::server::routes::BestOf::*;
         let controller = &self.controller;
         let result = match operation {
-            Some(GetCardsCardBestOf) => {
-                crate::best_of::view(controller, card, batch).map(|v| (200, v))
-            }
-            Some(PostCardsCardBestOf) => {
+            GetCardsCardBestOf => crate::best_of::view(controller, card, batch).map(|v| (200, v)),
+            PostCardsCardBestOf => {
                 let input = match serde_json::from_str(body) {
                     Ok(input) => input,
                     Err(e) => return bad(&e.to_string()),
                 };
                 crate::best_of::start(controller, card, input).map(|v| (202, v))
             }
-            Some(PostCardsCardBestOfPick) => {
+            PostCardsCardBestOfPick => {
                 #[derive(serde::Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct Pick {
@@ -4242,7 +4197,6 @@ impl Api {
                     })
                     .map(|v| (200, v))
             }
-            None => return not_found("not found"),
         };
         match result {
             Ok((code, v)) => (code, v.to_string()),
@@ -4254,7 +4208,7 @@ impl Api {
 
     fn handle_review(
         &self,
-        operation: Option<crate::server::routes::Review>,
+        operation: crate::server::routes::Review,
         card: &str,
         action: &str,
         rest: &[&str],
@@ -4284,14 +4238,14 @@ impl Api {
             None => return (401, json!({"error": "sign in required"}).to_string()),
         };
         let result = match operation {
-            Some(GetCardsCardReviewComments) => board.review_state(card).map(|mut state| {
+            GetCardsCardReviewComments => board.review_state(card).map(|mut state| {
                 if self.controller.on_phone() {
                     state["phone_branch"] =
                         json!(self.controller.phone_branch_status(card, &state));
                 }
                 ok(state)
             }),
-            Some(PostCardsCardReviewComments) => {
+            PostCardsCardReviewComments => {
                 let new = match serde_json::from_str(body) {
                     Ok(new) => new,
                     Err(err) => return bad(&err.to_string()),
@@ -4300,7 +4254,7 @@ impl Api {
                     .add_review_comment(card, new, actor)
                     .map(|row| (201, json!(row).to_string()))
             }
-            Some(PatchCardsCardReviewCommentsId) => {
+            PatchCardsCardReviewCommentsId => {
                 let id = &rest[0];
                 let patch = match serde_json::from_str(body) {
                     Ok(patch) => patch,
@@ -4310,13 +4264,13 @@ impl Api {
                     .update_review_comment(card, id, patch, actor)
                     .map(|row| ok(json!(row)))
             }
-            Some(DeleteCardsCardReviewCommentsId) => {
+            DeleteCardsCardReviewCommentsId => {
                 let id = &rest[0];
                 board
                     .delete_review_comment(card, id, actor)
                     .map(|()| ok(json!({"deleted": true})))
             }
-            Some(PostCardsCardReviewRequestChanges) => {
+            PostCardsCardReviewRequestChanges => {
                 #[derive(serde::Deserialize)]
                 struct Decision {
                     attempt_id: Option<String>,
@@ -4366,7 +4320,6 @@ impl Api {
                 }
                 .map(|card| ok(json!(card)))
             }
-            None => return not_found("not found"),
         };
         result.unwrap_or_else(|err| match err {
             BoardError::NotFound(_) => not_found(&err.to_string()),
@@ -4393,7 +4346,7 @@ impl Api {
 
     fn environment_route(
         &self,
-        operation: Option<crate::server::routes::Environment>,
+        operation: crate::server::routes::Environment,
         method: &str,
         project: &str,
         rest: &[&str],
@@ -4407,15 +4360,15 @@ impl Api {
         };
         let store = &controller.environments;
         let result = match operation {
-            Some(GetProjectsProjectEnvironment) => {
+            GetProjectsProjectEnvironment => {
                 return self.environment_selection(method, project, project, body);
             }
-            Some(GetProjectsProjectEnvironments) => store.list(project).map(|rows| json!(rows)),
-            Some(GetProjectsProjectEnvironmentsSecretRefs) => controller
+            GetProjectsProjectEnvironments => store.list(project).map(|rows| json!(rows)),
+            GetProjectsProjectEnvironmentsSecretRefs => controller
                 .secrets
                 .named_refs(project)
                 .map(|refs| json!(refs)),
-            Some(PostProjectsProjectEnvironments) => {
+            PostProjectsProjectEnvironments => {
                 let definition = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(error) => return bad(&error.to_string()),
@@ -4426,7 +4379,7 @@ impl Api {
                     Err(error) => bad(&error),
                 };
             }
-            Some(PostProjectsProjectEnvironmentsIdRebuild) => {
+            PostProjectsProjectEnvironmentsIdRebuild => {
                 let id = &rest[0];
                 let Some(directory) = row.directory else {
                     return bad("Enroll a project checkout before you build an environment.");
@@ -4447,7 +4400,6 @@ impl Api {
                             .map(|()| json!({"built":true}))
                     })
             }
-            None => return not_found("not found"),
         };
         match result {
             Ok(value) => ok(value),
@@ -4525,21 +4477,32 @@ impl Api {
         route: &str,
         token: Option<&str>,
     ) -> Result<(), (u16, String)> {
-        let public = matches!(
-            route,
-            "/api/health"
-                | "/api/auth/login"
-                | "/api/auth/session"
-                | "/api/auth/state"
-                | "/api/auth/setup"
-        );
-        if public {
+        let parts: Vec<_> = route.trim_matches('/').split('/').collect();
+        self.authorize_route(routes::find(method, route, &parts), route, token)
+    }
+
+    fn authorize_route(
+        &self,
+        entry: Option<&routes::Route>,
+        path: &str,
+        token: Option<&str>,
+    ) -> Result<(), (u16, String)> {
+        if entry.is_some_and(|entry| entry.allows_anonymous(path)) {
             return Ok(());
         }
+        // Native control is only dispatched through the launch-header gate.
+        if entry.is_some_and(|route| route.access == routes::Access::NativeLaunchCredential) {
+            return Err((
+                403,
+                json!({"error":"native launch credential required"}).to_string(),
+            ));
+        }
         if !self.auth_required() {
-            let area = route.trim_matches('/').split('/').nth(1);
+            let area = entry.and_then(|route| route.path.split('/').nth(2));
             if matches!(area, Some("hosts" | "runbooks" | "export"))
-                && minimum_role(method, route) >= crate::auth::Role::Operator
+                && entry
+                    .and_then(routes::Route::required_role)
+                    .is_some_and(|role| role >= crate::auth::Role::Operator)
             {
                 if area == Some("export") {
                     return Err((
@@ -4563,7 +4526,9 @@ impl Api {
         let Some(principal) = principal else {
             return Err((401, json!({"error": "sign in required"}).to_string()));
         };
-        let needed = minimum_role(method, route);
+        let Some(needed) = entry.and_then(routes::Route::required_role) else {
+            return Ok(());
+        };
         if principal.role < needed {
             return Err((
                 403,
@@ -4956,18 +4921,16 @@ impl Api {
                             .is_some_and(equal)
                     })
                 });
-            let control = match (method.as_str(), path.as_str()) {
-                ("GET", "/api/phone/status") => Some(None),
-                ("POST", "/api/phone/pause") => Some(Some(false)),
-                ("POST", "/api/phone/resume") => Some(Some(true)),
-                _ => None,
-            };
+            let control = routes::phone_control(&method, &path);
             if (control.is_some() || (!cookie && !phone_oauth_callback)) && !native {
                 let _ = request.respond(Response::empty(403));
                 return;
             }
             if let Some(accepting) = control {
-                let active = self.controller.phone_runs.activity(accepting);
+                let active = self
+                    .controller
+                    .phone_runs
+                    .activity(accepting.desired_state());
                 let _ = request.respond(
                     json_response(
                         200,
@@ -5339,71 +5302,6 @@ fn apply_project_settings(
 /// Least role a request needs when sign-in is on. Reads are for viewers;
 /// work (cards, chat, runs, approvals, queue) for operators; configuration
 /// for admins; users and the sign-in switch for owners.
-fn minimum_role(method: &str, route: &str) -> crate::auth::Role {
-    use crate::auth::Role;
-    let segments: Vec<&str> = route.trim_matches('/').split('/').collect();
-    let area = segments.get(1).copied().unwrap_or("");
-    if area == "hosts" && segments.get(2) == Some(&"keys") {
-        return Role::Operator;
-    }
-    if matches!(area, "checkpoints" | "export") {
-        return Role::Operator;
-    }
-    if area == "projects"
-        && (segments.get(3) == Some(&"skills-hub")
-            || (segments.get(3) == Some(&"profiles") && segments.get(5) == Some(&"user-model")))
-    {
-        return Role::Operator;
-    }
-    if area == "messaging" {
-        return Role::Operator;
-    }
-    if area == "providers"
-        && ((segments.get(2) == Some(&"oauth") && segments.get(3) != Some(&"settings"))
-            || (method == "PUT" && segments.get(2..5) == Some(&["oauth", "settings", "claude"]))
-            || (method == "DELETE" && segments.get(3) == Some(&"oauth")))
-    {
-        return Role::Operator;
-    }
-    if area == "plugins" && segments.get(3) == Some(&"storage") {
-        return Role::Admin;
-    }
-    if method == "GET"
-        && area == "projects"
-        && segments.get(3..5) == Some(&["recipes", "references"])
-    {
-        return Role::Operator;
-    }
-    if area == "auth" {
-        return match segments.get(2).copied().unwrap_or("") {
-            "password" | "settings" | "users" => Role::Owner,
-            _ => Role::Viewer,
-        };
-    }
-    if method == "GET" || method == "HEAD" {
-        return Role::Viewer;
-    }
-    // Deciding an approval is operating work, not configuration.
-    if area == "permissions" && segments.get(2) == Some(&"approvals") {
-        return Role::Operator;
-    }
-    if method == "PATCH" && segments.as_slice() == ["api", "agents", "phase-models"] {
-        return Role::Operator;
-    }
-    if area == "projects" && segments.get(3) == Some(&"settings") {
-        return Role::Admin;
-    }
-    if area == "phone" && segments.get(2) == Some(&"git-credential") {
-        return Role::Admin;
-    }
-    match area {
-        "providers" | "permissions" | "plugins" | "mcp" | "extensions" | "registry" | "skills"
-        | "schedules" | "model-routes" | "concurrency" | "lsp" | "agents" | "otlp"
-        | "maintenance" | "settings" | "sections" | "pricing" | "workstations" => Role::Admin,
-        _ => Role::Operator,
-    }
-}
-
 fn record_json(record: crate::plugin_api::PluginRecord) -> String {
     serde_json::to_string(&record.public()).unwrap_or_default()
 }

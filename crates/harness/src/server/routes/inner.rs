@@ -1,45 +1,13 @@
 use super::*;
 use crate::auth::Role::{Admin, Owner, Viewer};
 
-macro_rules! shape {
-    ("GET") => {
-        NoBody
-    };
-    ("DELETE") => {
-        NoBody
-    };
-    ($method:tt) => {
-        Json("*")
-    };
-}
-
-macro_rules! row {
-    ($op:ident, $method:tt, $path:literal, $role:ident) => {
-        row!($op, $method, $path, $role, shape!($method), "2XX", "")
-    };
-    ($op:ident, $method:tt, $path:literal, $role:ident, $request:expr, $status:literal, $output:literal) => {
-        Route {
-            method: $method,
-            path: $path,
-            role: $role,
-            request: $request,
-            response: ResponseShape {
-                status: $status,
-                schema: $output,
-            },
-            socket: None,
-            handler: Handler::Inner(Inner::$op),
-        }
-    };
-}
-
 macro_rules! operations {
     ($( $op:ident { $( ($($entry:tt)*) ),+ $(,)? } )+) => {
         #[derive(Clone, Copy)]
         pub(in crate::server) enum Inner { $( $op, )+ }
 
         pub(super) static ROUTES: &[Route] = &[
-            $( $( row!($op, $($entry)*), )+ )+
+            $( $( json_route!(|api, call| api.dispatch_json(Inner::$op, call.method, call.parts, call.path, call.body); $($entry)*), )+ )+
         ];
     };
 }
@@ -301,7 +269,7 @@ operations! {
 
     // health
     GetHealth {
-        ("GET", "/api/health", Viewer, NoBody, "200", "Health"),
+        ("GET", "/api/health", Public, NoBody, "200", "Health"),
     }
 
     // openapi.json
@@ -341,7 +309,7 @@ operations! {
         ("POST", "/api/sessions", Operator, Json("NewSession"), "201", "Session"),
     }
     GetSessions {
-        ("GET", "/api/sessions", Viewer, NoBody, "200", "Session[]"),
+        ("GET", "/api/sessions", Viewer, NoBody, "200", "Session[]" ; query ["project"]),
     }
     GetSessionsSearch {
         ("GET", "/api/sessions/search", Viewer),
@@ -397,10 +365,10 @@ operations! {
         ("POST", "/api/auth/password", Owner),
     }
     PostAuthLogin {
-        ("POST", "/api/auth/login", Viewer, Json("Credentials"), "200", "AuthSession"),
+        ("POST", "/api/auth/login", Public, Json("Credentials"), "200", "AuthSession"),
     }
     GetAuthSession {
-        ("GET", "/api/auth/session", Viewer),
+        ("GET", "/api/auth/session", Public),
     }
     PostAuthRevoke {
         ("POST", "/api/auth/revoke", Viewer),
@@ -573,9 +541,11 @@ operations! {
         ("GET", "/api/permissions/{agent}", Viewer),
     }
     PutPermissionsAgent {
+        ("PUT", "/api/permissions/approvals", Operator),
         ("PUT", "/api/permissions/{agent}", Admin),
     }
     PostPermissionsAgentRequest {
+        ("POST", "/api/permissions/approvals/request", Operator),
         ("POST", "/api/permissions/{agent}/request", Admin),
     }
     PostPermissionsApprovalsIdApprove {
@@ -750,30 +720,36 @@ operations! {
         ("POST", "/api/providers", Admin),
     }
     PutProvidersId {
+        ("PUT", "/api/providers/oauth", Operator),
         ("PUT", "/api/providers/{id}", Admin),
     }
     DeleteProvidersId {
+        ("DELETE", "/api/providers/oauth", Operator),
         ("DELETE", "/api/providers/{id}", Admin),
     }
     GetProvidersIdAuth {
+        ("GET", "/api/providers/oauth/auth", Operator),
         ("GET", "/api/providers/{id}/auth", Viewer),
     }
     GetProvidersIdModels {
+        ("GET", "/api/providers/oauth/models", Operator),
         ("GET", "/api/providers/{id}/models", Viewer),
     }
     PostProvidersIdModelsRefresh {
+        ("POST", "/api/providers/oauth/models/refresh", Operator),
         ("POST", "/api/providers/{id}/models/refresh", Admin),
     }
     PostProvidersIdTest {
+        ("POST", "/api/providers/oauth/test", Operator),
         ("POST", "/api/providers/{id}/test", Admin),
     }
 
     // tools
     GetToolsCatalogue {
-        ("GET", "/api/tools/catalogue", Viewer, NoBody, "200", "CatalogueTool[]"),
+        ("GET", "/api/tools/catalogue", Viewer, NoBody, "200", "CatalogueTool[]" ; query ["project", "profile"]),
     }
     GetTools {
-        ("GET", "/api/tools", Viewer),
+        ("GET", "/api/tools", Viewer ; query ["project"]),
     }
 
     // agents
@@ -851,7 +827,7 @@ operations! {
 
     // board
     GetBoard {
-        ("GET", "/api/board", Viewer),
+        ("GET", "/api/board", Viewer ; query ["project"]),
     }
 
     // checks
@@ -942,7 +918,7 @@ operations! {
 
     // interactions
     GetInteractions {
-        ("GET", "/api/interactions", Viewer, NoBody, "200", "Interaction[]"),
+        ("GET", "/api/interactions", Viewer, NoBody, "200", "Interaction[]" ; query ["project", "card", "session", "state"]),
     }
     GetInteractionsId {
         ("GET", "/api/interactions/{id}", Viewer, NoBody, "200", "Interaction"),

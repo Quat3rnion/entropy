@@ -10,17 +10,17 @@ macro_rules! group {
 
         impl $kind {
             pub(super) const ROUTES: &[Route] = &[
-                $( $( route!($($entry)*, |$api, $call| {
+                $( $( json_route!(|$api, $call| {
                     let $operation = $kind::$op;
                     $handle
-                }), )+ )+
+                }; $($entry)*), )+ )+
             ];
         }
     };
 }
 
 group! {
-    Hosts, |api, call, op| api.handle_hosts(Some(op), call.body, &call.parts[2..]),
+    Hosts, |api, call, op| api.handle_hosts(op, call.body, &call.parts[2..]),
     GetHosts {
         ("GET", "/api/hosts", Viewer),
     }
@@ -66,7 +66,7 @@ group! {
 }
 
 group! {
-    Recipes, |api, call, op| api.handle_recipes(Some(op), call.parts[2], &call.parts[4..], call.body),
+    Recipes, |api, call, op| api.handle_recipes(op, call.parts[2], &call.parts[4..], call.body),
     GetProjectsProjectRecipes {
         ("GET", "/api/projects/{project}/recipes", Viewer),
     }
@@ -102,7 +102,7 @@ group! {
 }
 
 group! {
-    Profiles, |api, call, op| api.handle_profiles(Some(op), call.parts[2], &call.parts[4..], call.body),
+    Profiles, |api, call, op| api.handle_profiles(op, call.parts[2], &call.parts[4..], call.body),
     GetProjectsProjectProfilesIdUserModel {
         ("GET", "/api/projects/{project}/profiles/{id}/user-model", Operator),
     }
@@ -143,7 +143,7 @@ group! {
 }
 
 group! {
-    SkillsHub, |api, call, op| api.handle_skills_hub(Some(op), call.parts[2], &call.parts[4..], call.body),
+    SkillsHub, |api, call, op| api.handle_skills_hub(op, call.parts[2], &call.parts[4..], call.body),
     GetProjectsProjectSkillsHub {
         ("GET", "/api/projects/{project}/skills-hub", Operator),
     }
@@ -180,7 +180,7 @@ group! {
 }
 
 group! {
-    BestOf, |api, call, op| api.handle_best_of(Some(op), call.parts[2], &call.parts[4..], query_param(call.path, "batch").as_deref(), call.body),
+    BestOf, |api, call, op| api.handle_best_of(op, call.parts[2], query_param(call.path, "batch").as_deref(), call.body),
     GetCardsCardBestOf {
         ("GET", "/api/cards/{card}/best-of", Viewer),
     }
@@ -193,7 +193,7 @@ group! {
 }
 
 group! {
-    Review, |api, call, op| api.handle_review(Some(op), call.parts[2], call.parts[4], &call.parts[5..], call.body, call.token),
+    Review, |api, call, op| api.handle_review(op, call.parts[2], call.parts[4], &call.parts[5..], call.body, call.token),
     GetCardsCardReviewComments {
         ("GET", "/api/cards/{card}/review/comments", Viewer),
     }
@@ -213,7 +213,7 @@ group! {
 }
 
 group! {
-    Environment, |api, call, op| api.environment_route(Some(op), call.method, call.parts[2], &call.parts[4..], call.body),
+    Environment, |api, call, op| api.environment_route(op, call.method, call.parts[2], &call.parts[4..], call.body),
     GetProjectsProjectEnvironment {
         ("GET", "/api/projects/{project}/environment", Viewer),
         ("PUT", "/api/projects/{project}/environment", Operator),
@@ -236,10 +236,10 @@ group! {
 group! {
     Auth, |api, call, op| api.handle_auth(op, call.parts, call.body, call.token),
     GetAuthState {
-        ("GET", "/api/auth/state", Viewer),
+        ("GET", "/api/auth/state", Public),
     }
     PostAuthSetup {
-        ("POST", "/api/auth/setup", Viewer, Json("Credentials"), "200", "AuthSession"),
+        ("POST", "/api/auth/setup", Public, Json("Credentials"), "200", "AuthSession"),
     }
     PostAuthLogout {
         ("POST", "/api/auth/logout", Viewer),
@@ -261,7 +261,7 @@ group! {
         ("POST", "/api/providers/oauth/start", Operator, Json("ProviderSignInStart"), "200", "ProviderSignIn"),
     }
     GetProvidersOauthCallback {
-        ("GET", "/api/providers/oauth/callback", Operator, NoBody, "200", "ProviderSignInCallback"),
+        ("GET", "/api/providers/oauth/callback", PublicRedirect, NoBody, "200", "ProviderSignInCallback" ; query ["state", "code", "error"]),
     }
     GetProvidersOauthAttemptsId {
         ("GET", "/api/providers/oauth/attempts/{id}", Operator, NoBody, "200", "ProviderSignIn"),

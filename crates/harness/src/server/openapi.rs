@@ -1,0 +1,116 @@
+//! OpenAPI projection of the controller route catalogue.
+use serde_json::{json, Map, Value};
+
+pub fn excluded_operations() -> impl Iterator<Item = (&'static str, &'static str)> {
+    super::routes::operations()
+        .filter(|entry| entry.access == super::routes::Access::NativeLaunchCredential)
+        .map(|entry| (entry.method, entry.path))
+}
+
+pub fn document() -> Value {
+    let schemas: Value = serde_json::from_str(include_str!("openapi_schemas.json")).unwrap();
+    let mut paths = Map::new();
+    for route in super::routes::panel_operations() {
+        let verb = route.method.to_ascii_lowercase();
+        let path = route.path;
+        let current = paths.entry(path.to_owned()).or_insert_with(|| json!({}));
+        let fields = path
+            .split('/')
+            .filter_map(|segment| segment.strip_prefix('{')?.strip_suffix('}'));
+        let mut params: Vec<Value> = fields
+            .map(|name| json!({"name":name,"in":"path","required":true,"schema":{"type":"string"}}))
+            .collect();
+        for name in route.query {
+            params.push(json!({"name":name,"in":"query","schema":{"type":"string"}}));
+        }
+        let status = route.response.status;
+        let output = route.response.schema;
+        // A description and media types for every router operation; declarations
+        // that lack a precise wire model deliberately generate `unknown`.
+        let media = match output {
+            "#stream" => "text/event-stream",
+            "#ndjson" => "application/x-ndjson",
+            "#binary" => "application/octet-stream",
+            "#png" => "image/png",
+            _ => "application/json",
+        };
+        let mut operation = json!({
+            "summary":format!("{} {}", verb.to_uppercase(), path.trim_start_matches("/api/")),
+            "tags":[path.split('/').nth(2).unwrap()],
+            "parameters":params,
+            "responses":{
+                status:{"description":if media == "text/event-stream" {
+                    "Server-sent events: named events carry JSON data. Chat ends with done or error."
+                } else { "Successful controller response." },
+                "content":{media:{"schema":if output.starts_with('#') { json!({"type":"string"}) } else { reference(output, &schemas) }}}},
+                "default":{"description":"Controller rejected the request.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}}
+            }
+        });
+        if route.is_public() {
+            operation["security"] = json!([]);
+        }
+        if output == "#ndjson" {
+            operation["description"] = json!("Sign-in and the operator role are required. Exports one redacted trajectory per session with a transcript. Linked card runs carry a card ID and recorded verification. Date filters apply to the UTC session creation date and include both endpoints. A dry run returns counts only.");
+            operation["responses"]["200"]["content"]["application/json"] = json!({
+                "schema":reference("TrajectorySummary", &schemas)
+            });
+        }
+        if matches!(
+            output,
+            "ProviderSignIn" | "ClaudeSignInSwitch" | "ProviderAppSaved" | "ProviderSignOut"
+        ) {
+            operation["security"] = json!([{"bearerAuth":[]},{"sessionCookie":[]}]);
+            operation["description"] = json!(
+                "Requires an authenticated operator. Credentials are never part of the response."
+            );
+        }
+        if path == "/api/providers/oauth/callback" {
+            operation["description"] = json!("Consumes an unexpired, single-use state from an authenticated operator's sign-in attempt. A cross-site redirect does not need a session cookie.");
+        }
+        if path == "/api/tools/catalogue" {
+            operation["description"] = json!("Lists tool schemas and their sources. Select a project to include its plugins and MCP servers; select a profile within that project to apply profile restrictions. MCP names are resources of the mcp tool. The inventory does not authorize tool calls.");
+        }
+        if path.contains("/user-model") || path.contains("/skills-hub") {
+            operation["description"] = json!("Requires the operator role when sign-in is enabled.");
+        }
+        if path.starts_with("/api/messaging") {
+            operation["description"] = json!("Requires the operator role when sign-in is enabled. Platform credentials can only be stored on the controller host.");
+        }
+        if path.ends_with("/run-stream") {
+            operation["responses"]["204"] = json!({"description":"No active run."});
+        }
+        if let super::routes::RequestShape::Json(input) = route.request {
+            operation["requestBody"] = json!({"required": !matches!(input,"*" | "Approve" | "StopSession"),
+                "content":{"application/json":{"schema":reference(if input == "*" {""} else {input}, &schemas)}}});
+        }
+        if matches!(route.request, super::routes::RequestShape::JsonOrMultipart) {
+            operation["requestBody"] = json!({"required":false,"content":{
+                "application/json":{"schema":{}},
+                "multipart/form-data":{"schema":{"type":"object","additionalProperties":true}}
+            }});
+        }
+        current[verb] = operation;
+    }
+    json!({
+        "openapi":"3.1.0",
+        "info":{"title":"Entropy Controller API","version":env!("CARGO_PKG_VERSION"),
+            "description":"Sign-in, when enabled, uses a bearer session token or the entropy_session cookie. The controller enforces roles. Operations without a specific wire schema use generic JSON."},
+        "security":[{"bearerAuth":[]},{"sessionCookie":[]},{}],
+        "paths":paths,
+        "components":{"schemas":schemas,"securitySchemes":{
+            "bearerAuth":{"type":"http","scheme":"bearer"},
+            "sessionCookie":{"type":"apiKey","in":"cookie","name":"entropy_session"}
+        }}
+    })
+}
+
+fn reference(name: &str, schemas: &Value) -> Value {
+    if name.is_empty() {
+        return json!({});
+    }
+    if let Some(item) = name.strip_suffix("[]") {
+        return json!({"type":"array","items":reference(item, schemas)});
+    }
+    assert!(schemas.get(name).is_some(), "missing schema {name}");
+    json!({"$ref":format!("#/components/schemas/{name}")})
+}
