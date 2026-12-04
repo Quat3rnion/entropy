@@ -91,7 +91,7 @@ pub fn document() -> Value {
         }
         current[verb] = operation;
     }
-    json!({
+    let mut document = json!({
         "openapi":"3.1.0",
         "info":{"title":"Entropy Controller API","version":env!("CARGO_PKG_VERSION"),
             "description":"Sign-in, when enabled, uses a bearer session token or the entropy_session cookie. The controller enforces roles. Operations without a specific wire schema use generic JSON."},
@@ -101,7 +101,11 @@ pub fn document() -> Value {
             "bearerAuth":{"type":"http","scheme":"bearer"},
             "sessionCookie":{"type":"apiKey","in":"cookie","name":"entropy_session"}
         }}
-    })
+    });
+    // Keep the artifact stable when another workspace crate enables
+    // serde_json's preserve_order feature.
+    document.sort_all_objects();
+    document
 }
 
 fn reference(name: &str, schemas: &Value) -> Value {

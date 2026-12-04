@@ -249,6 +249,8 @@ mod move_hint_tests {
             "status": Todo, "allowed_moves": report["allowed_moves"], "allowed_actions": report["allowed_actions"],
         }));
 
+        let mut fixture = Value::Object(fixture);
+        fixture.sort_all_objects();
         let expected = format!("{}\n", serde_json::to_string_pretty(&fixture).unwrap());
         let file = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../web/test/fixtures/controller-card-moves.json");

@@ -597,10 +597,9 @@ mod tests {
             }
             fixtures.insert(name.into(), json!({"hints":hint_list, "cases":rows}));
         }
-        let expected = format!(
-            "{}\n",
-            serde_json::to_string(&json!({"roles":fixtures})).unwrap()
-        );
+        let mut fixture = json!({"roles":fixtures});
+        fixture.sort_all_objects();
+        let expected = format!("{fixture}\n");
         let file = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../web/test/fixtures/controller-route-hints.json");
         if std::env::var("ENTROPY_UPDATE_PANEL_FIXTURES").as_deref() == Ok("1") {

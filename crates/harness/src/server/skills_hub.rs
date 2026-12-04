@@ -1,6 +1,6 @@
 use super::{bad, Api};
 use crate::user_model::error;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 impl Api {
     pub(super) fn handle_skills_hub(
