@@ -49,7 +49,7 @@ env:
 jobs:
   checks:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -67,6 +67,13 @@ jobs:
           npm ci
           npm test
           npm run build
+      - name: Free runner disk space
+        run: |
+          # The workspace links about 150 test binaries. Remove preinstalled
+          # toolchains that the tests do not use, so the linker has room.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / /arboretum 2>/dev/null || df -h /
       - name: Set up Rust tests
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,rust-analyzer,rust-src
@@ -114,7 +121,11 @@ jobs:
         env:
           TMPDIR: /arboretum/ci-tmp
           CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_STRIP: debuginfo
+          CARGO_PROFILE_DEV_STRIP: debuginfo
           CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
         run: |
           cargo fmt --all -- --check
           # m58 opens a real browser and takes screenshots.
@@ -127,3 +138,6 @@ jobs:
             --skip screenshot_is_a_scoped_attachment_and_legacy_png_route_still_works \
             --skip browser_allowlist_does_not_authorize_a_redirect \
             --skip remote_panel_has_no_ipc_and_refuses_cross_origin_access
+      - name: Show disk use after tests
+        if: always()
+        run: df -h /
