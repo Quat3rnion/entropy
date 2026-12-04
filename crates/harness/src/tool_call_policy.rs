@@ -171,6 +171,7 @@ impl Question<'_> {
 
 fn planning_tool(name: &str) -> bool {
     crate::event_memory::is_tool(name)
+        || crate::board_tools::WriteTool::find(name).is_some_and(|tool| tool.proposal())
         || matches!(
             name,
             "read"
@@ -205,6 +206,7 @@ fn check_plan(read_only: bool, name: &str, args: &Value) -> Result<(), String> {
         "board_inspect" => args["card_id"]
             .as_str()
             .is_none_or(|id| id.trim().is_empty()),
+        "board_create_card" => args.get("parent_id").is_none(),
         _ => planning_tool(name),
     };
     if read_only && !query {
@@ -235,6 +237,8 @@ pub(crate) fn visible_tools(
         };
         let project = run.project().unwrap_or_default();
         if !run.platform().allows_tool(name)
+            || (crate::board_tools::WriteTool::find(name).is_some()
+                && (run.permissions().is_none() || run.project().is_none()))
             || !crate::profiles::memory_tool_available(run.profile(), name)
             || (run.workspace_read_only() && !planning_tool(name))
             || run
@@ -251,13 +255,22 @@ pub(crate) fn visible_tools(
         {
             continue;
         }
-        if run.workspace_read_only() && narrow_plan_schemas {
+        if run.workspace_read_only() {
             match name {
-                "board_inspect" => {
+                "board_inspect" if narrow_plan_schemas => {
                     schema["input_schema"] = json!({"type":"object","properties":{}})
                 }
-                "diagnostics" => schema["input_schema"]["required"] = json!(["path"]),
-                "ast" => schema["input_schema"]["properties"]["action"]["enum"] = json!(["search"]),
+                "diagnostics" if narrow_plan_schemas => {
+                    schema["input_schema"]["required"] = json!(["path"])
+                }
+                "ast" if narrow_plan_schemas => {
+                    schema["input_schema"]["properties"]["action"]["enum"] = json!(["search"])
+                }
+                "board_create_card" => {
+                    if let Some(fields) = schema["input_schema"]["properties"].as_object_mut() {
+                        fields.remove("parent_id");
+                    }
+                }
                 _ => {}
             }
         }
@@ -328,7 +341,27 @@ fn check_resources(
         ToolCheck::evaluate(set, tool, args, ctx)
             .map_err(|err| Denial::Rule(format!("invalid permission resource for {tool}: {err}")))
     };
-    let mut effective = evaluate(&store.get(run.agent()).map_err(Denial::Rule)?)?;
+    let set = store.get(run.agent()).map_err(Denial::Rule)?;
+    let mut effective = evaluate(&set)?;
+    if crate::board_tools::WriteTool::find(tool)
+        .is_some_and(|tool| tool.requires_ask_by_default(args))
+    {
+        for resource in &effective.resources {
+            let explicit = |set: &crate::tool_permissions::PermissionSet| {
+                set.matching_permission(run.project(), tool, resource, None)
+                    == Some(crate::tool_permissions::ToolPermission::Allow)
+            };
+            if !effective.ask.contains(resource)
+                && !explicit(&set)
+                && !run
+                    .profile()
+                    .filter(|p| p.specialist())
+                    .is_some_and(|p| explicit(&p.config.permissions))
+            {
+                effective.ask.push(resource.clone());
+            }
+        }
+    }
     let inherited = run
         .ceilings()
         .iter()
@@ -527,6 +560,42 @@ fn decide_inner<'a>(
         allowlist(run, tool, None)?;
     }
     preflight(run, tool, args)?;
+    let needs_effect = if let Some(write) = crate::board_tools::WriteTool::find(tool) {
+        if run.permissions().is_none() {
+            return Err(Denial::Rule(
+                "board writes require a permission-checked run".into(),
+            ));
+        }
+        let project = run
+            .project()
+            .ok_or_else(|| Denial::Early("board writes require a project scope".into()))?;
+        if ctx.services.project.as_deref() != Some(project) {
+            return Err(Denial::Early(
+                "board write project context does not match".into(),
+            ));
+        }
+        let board = ctx
+            .board
+            .as_ref()
+            .ok_or_else(|| Denial::Early("board writes require a controller board".into()))?;
+        let command = crate::board_tools::Command::parse(write, args).map_err(Denial::Early)?;
+        board
+            .agent_write_will_mutate(
+                &crate::board::agent_writes::Actor {
+                    project,
+                    agent: run.agent(),
+                    session: run.session().unwrap_or_default(),
+                    proposal: run.workspace_read_only(),
+                },
+                &command,
+                tool,
+                call.id,
+                args,
+            )
+            .map_err(|e| Denial::Early(e.to_string()))?
+    } else {
+        true
+    };
     let Some(store) = run.permissions() else {
         if answer.is_some() {
             return Err(changed());
@@ -582,6 +651,9 @@ fn decide_inner<'a>(
         }
         Ok(())
     })?;
+    if !needs_effect {
+        return allow(bound, false);
+    }
     let remembered = || {
         if check.ask.is_empty() {
             Ok(true)

@@ -957,10 +957,11 @@ impl AgentLoop {
             Some(agent) => format!("{}\n\n{}", agent.soul_md, agent.system_prompt),
             None => "You are a harness worker. Use tools, then finish with text.".to_string(),
         };
-        if context.plan_output() {
-            system.push_str("\n\nPlan mode: read only. Investigate without making changes. Your final answer must be only a JSON object with three arrays of strings: \"steps\", \"files\", and \"checks\". Include at least one step. List the files you expect to change and the checks you would run after approval. Do not run checks that write or execute project code.");
-        } else if plan_read_only {
-            system.push_str("\n\nPlan mode: the workspace is read only.");
+        if plan_read_only {
+            system.push_str("\n\nPlan mode: the workspace is read only. On the board, you can only create an unlinked proposal or add a proposal comment.");
+            if context.plan_output() {
+                system.push_str(" Your final answer must be only a JSON object with three arrays of strings: \"steps\", \"files\", and \"checks\". Include at least one step. List the files you expect to change and the checks you would run after approval. Do not run checks that write or execute project code.");
+            }
         } else {
             #[cfg(target_os = "linux")]
             system.push_str(&terminal_brief);
@@ -1655,7 +1656,9 @@ impl AgentLoop {
                                     .plugins
                                     .is_none_or(|store| !store.has_control_hooks())
                                 && calls.iter().all(|call| {
-                                    if call.name.starts_with("plugin_") {
+                                    if call.name.starts_with("plugin_")
+                                        || crate::board_tools::WriteTool::find(&call.name).is_some()
+                                    {
                                         return false;
                                     }
                                     if options.checkpoint.is_some()
@@ -2102,7 +2105,11 @@ impl AgentLoop {
                                     dispatch_id.as_ref(),
                                 ];
                                 let key = effect_key(&fields[..if metered { 5 } else { 4 }]);
-                                let previously_done = match wiring.effects {
+                                // Board mutations own their atomic replay receipt.
+                                let ledger = wiring.effects.filter(|_| {
+                                    crate::board_tools::WriteTool::find(&call.name).is_none()
+                                });
+                                let previously_done = match ledger {
                                     Some(ledger) => match ledger.begin(&key, &attempt_id) {
                                         Ok(record) if record.status != EffectStatus::Pending => {
                                             Some(record.status)
@@ -2209,17 +2216,25 @@ impl AgentLoop {
                                             );
                                             return Err(AgentError::ForgePending(wait));
                                         }
-                                        Err(error) if options.tool_errors_to_model => ToolResult {
-                                            output: format!("error: {error}"),
-                                            log_handle: None,
-                                            revision: None,
-                                        },
+                                        Err(error)
+                                            if options.tool_errors_to_model
+                                                || crate::board_tools::WriteTool::find(
+                                                    &call.name,
+                                                )
+                                                .is_some() =>
+                                        {
+                                            ToolResult {
+                                                output: format!("error: {error}"),
+                                                log_handle: None,
+                                                revision: None,
+                                            }
+                                        }
                                         Err(error) => {
                                             count.errors += 1;
                                             return Err(AgentError::Tool(error.to_string()));
                                         }
                                     };
-                                    if let Some(ledger) = wiring.effects {
+                                    if let Some(ledger) = ledger {
                                         let reference = executed
                                             .revision
                                             .clone()

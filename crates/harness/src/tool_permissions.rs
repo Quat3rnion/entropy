@@ -258,21 +258,27 @@ impl PermissionSet {
         resource: &PermissionResource,
         normalized_command: Option<&str>,
     ) -> ToolPermission {
+        self.matching_permission(project, tool, resource, normalized_command)
+            .unwrap_or(self.default)
+    }
+
+    pub(crate) fn matching_permission(
+        &self,
+        project: Option<&str>,
+        tool: &str,
+        resource: &PermissionResource,
+        normalized_command: Option<&str>,
+    ) -> Option<ToolPermission> {
         let ordered = |rule: &ToolRule| {
             matches!(rule, ToolRule::Ordered(r)
             if r.matches_tool(project, tool) && r.resource.matches(resource, r.literal, normalized_command))
         };
         if self.order() == RuleOrder::LastMatch {
-            return self
-                .rules
-                .iter()
-                .rev()
-                .find_map(|rule| match rule {
-                    ToolRule::Legacy(r) if r.matches(tool) => Some(r.permission),
-                    ToolRule::Ordered(r) if ordered(rule) => Some(r.permission),
-                    _ => None,
-                })
-                .unwrap_or(self.default);
+            return self.rules.iter().rev().find_map(|rule| match rule {
+                ToolRule::Legacy(r) if r.matches(tool) => Some(r.permission),
+                ToolRule::Ordered(r) if ordered(rule) => Some(r.permission),
+                _ => None,
+            });
         }
         let mut best_prefix = None;
         for rule in &self.rules {
@@ -285,10 +291,10 @@ impl PermissionSet {
                     best_prefix = Some((prefix.len(), rule.permission));
                 }
             } else if rule.pattern == tool {
-                return rule.permission;
+                return Some(rule.permission);
             }
         }
-        best_prefix.map_or(self.default, |(_, permission)| permission)
+        best_prefix.map(|(_, permission)| permission)
     }
 
     /// A resource exception can make a tool usable despite an otherwise
@@ -438,6 +444,8 @@ impl ToolCheck {
             resources
         } else {
             match name {
+                "board_move_card" => resource.name = arg("status"),
+                "board_ready_card" | "board_archive_card" => resource.name = arg("card_id"),
                 "editor_read" | "editor_write" => {
                     resource.path = Some(crate::editor_chat::relative_path(
                         args["path"]

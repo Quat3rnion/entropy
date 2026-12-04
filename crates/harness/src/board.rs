@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, Weak};
 use uuid::Uuid;
 
+pub(crate) mod agent_writes;
 pub(crate) mod best_of;
 mod delegation;
 pub mod plan;
@@ -58,7 +59,7 @@ impl CardStatus {
         matches!(self, Self::Done | Self::Archived)
     }
 
-    fn move_targets(self) -> &'static [Self] {
+    pub(crate) fn move_targets(self) -> &'static [Self] {
         use CardStatus::*;
         match self {
             Draft | Paused => &[Ready],
@@ -447,6 +448,7 @@ impl Board {
         )
         .map_err(|e| BoardError::Io(e.to_string()))?;
         review::initialize(&conn)?;
+        agent_writes::initialize(&conn)?;
         best_of::initialize(&conn)?;
         publication::initialize(&conn)?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS forge_rework_events (id TEXT PRIMARY KEY);")
@@ -979,21 +981,50 @@ impl Board {
         status: CardStatus,
     ) -> Result<Card, BoardError> {
         let mut conn = self.lock()?;
-        let exists: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM projects WHERE id = ?1",
-                params![project_id],
-                |row| row.get(0),
-            )
-            .map_err(|e| BoardError::Io(e.to_string()))?;
-        if exists == 0 {
-            return Err(BoardError::NotFound(project_id.to_string()));
-        }
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
+        let card = Self::insert_card_in(
+            &tx,
+            id,
+            recipe,
+            project_id,
+            title,
+            body,
+            priority,
+            dependencies,
+            status,
+            title,
+        )?;
+        tx.commit().map_err(board_io)?;
+        Ok(card)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_card_in(
+        conn: &Connection,
+        id: Option<&str>,
+        recipe: Option<&crate::recipes::Snapshot>,
+        project_id: &str,
+        title: &str,
+        body: &str,
+        priority: i32,
+        dependencies: &[&str],
+        status: CardStatus,
+        detail: &str,
+    ) -> Result<Card, BoardError> {
+        let exists = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+                [project_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(board_io)?;
+        if !exists {
+            return Err(BoardError::NotFound(project_id.into()));
+        }
         if let Some(id) = id {
-            match Self::card_in(&tx, id) {
+            match Self::card_in(conn, id) {
                 Ok(card)
                     if card.project_id == project_id
                         && card.recipe.as_ref() == recipe.map(|r| &r.pin) =>
@@ -1026,7 +1057,7 @@ impl Board {
         };
         let payload =
             serde_json::to_string(&card).map_err(|e| BoardError::Corrupt(e.to_string()))?;
-        tx.execute(
+        conn.execute(
             "INSERT INTO cards (id, project_id, status, priority, created_at, payload)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
@@ -1040,17 +1071,16 @@ impl Board {
         )
         .map_err(|e| BoardError::Io(format!("insert card: {e}")))?;
         if let Some(snapshot) = recipe {
-            recipe_runs::insert(&tx, &card.id, snapshot)?;
+            recipe_runs::insert(conn, &card.id, snapshot)?;
         }
         for dep in dependencies {
-            tx.execute(
+            conn.execute(
                 "INSERT INTO deps (card_id, dep_id) VALUES (?1, ?2)",
                 params![card.id, dep],
             )
             .map_err(|e| BoardError::Io(format!("insert dep: {e}")))?;
         }
-        Self::event(&tx, &card.id, "card.created", &card.title)?;
-        tx.commit().map_err(|e| BoardError::Io(e.to_string()))?;
+        Self::event(conn, &card.id, "card.created", detail)?;
         Ok(card)
     }
 
@@ -1230,7 +1260,22 @@ impl Board {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
         let mut card = Self::card_in(&tx, id)?;
-        best_of::require_idle(&tx, id)?;
+        Self::transition_in(&tx, &mut card, to, kind, require_idle, None)?;
+        tx.commit().map_err(board_io)?;
+        Ok(card)
+    }
+
+    fn transition_in(
+        conn: &Connection,
+        card: &mut Card,
+        to: CardStatus,
+        kind: &str,
+        require_idle: bool,
+        actor: Option<&agent_writes::Actor<'_>>,
+    ) -> Result<(), BoardError> {
+        let id = card.id.clone();
+        let id = id.as_str();
+        best_of::require_idle(conn, id)?;
         if require_idle && card.status == CardStatus::Running {
             return Err(BoardError::InvalidTransition {
                 from: card.status,
@@ -1238,13 +1283,13 @@ impl Board {
             });
         }
         if require_idle && card.status == to {
-            return Ok(card);
+            return Ok(());
         }
-        publication::require_idle(&tx, id)?;
+        publication::require_idle(conn, id)?;
         let manual_rework = card.status == CardStatus::Todo
             && to == CardStatus::Ready
-            && review::held_for_manual_rework(&tx, id)?
-            && !Self::has_open_parent(&tx, id)?;
+            && review::held_for_manual_rework(conn, id)?
+            && !Self::has_open_parent(conn, id)?;
         let allowed = manual_rework || card.status.move_targets().contains(&to);
         if !allowed {
             return Err(BoardError::InvalidTransition {
@@ -1253,28 +1298,41 @@ impl Board {
             });
         }
         let source = if card.status == CardStatus::Blocked && to == CardStatus::Ready {
-            Self::reject_spending_unblock(&tx, id)?;
-            let source = Self::active_block_source(&tx, id)?;
-            Self::reject_queued_model(&tx, id)?;
+            Self::reject_spending_unblock(conn, id)?;
+            let source = Self::active_block_source(conn, id)?;
+            Self::reject_queued_model(conn, id)?;
             source
         } else {
             None
         };
         if let Some(source) = source {
-            Self::unblock_in(&tx, &mut card, Some(&source), kind)?;
+            if actor.is_some() && Self::unblocked_target(conn, id, Some(&source))? != to {
+                return Err(BoardError::Io(
+                    "This card cannot move to ready while its review or dependency blocks it."
+                        .into(),
+                ));
+            }
+            Self::unblock_in(conn, card, Some(&source), kind)?;
         } else {
-            Self::move_card(&tx, &mut card, to, kind, to.as_str())?;
+            Self::move_card(conn, card, to, kind, to.as_str())?;
+        }
+        if let Some(actor) = actor {
+            Self::event(
+                conn,
+                id,
+                "board.agent_move",
+                &actor.detail(&format!("Moved to {}", card.status.as_str())),
+            )?;
         }
         if manual_rework {
-            tx.execute("DELETE FROM review_manual_queue WHERE card_id = ?1", [id])
+            conn.execute("DELETE FROM review_manual_queue WHERE card_id = ?1", [id])
                 .map_err(board_io)?;
         }
         if to == CardStatus::Archived {
-            Self::clear_active_block(&tx, id)?;
-            Self::release_children(&tx, id)?;
+            Self::clear_active_block(conn, id)?;
+            Self::release_children_in(conn, id, actor)?;
         }
-        tx.commit().map_err(board_io)?;
-        Ok(card)
+        Ok(())
     }
 
     pub fn ready(&self, id: &str) -> Result<Card, BoardError> {
@@ -1507,15 +1565,23 @@ impl Board {
         source: Option<&str>,
         event: &str,
     ) -> Result<(), BoardError> {
-        let to = if source == Some(CardStatus::Review.as_str()) {
+        let to = Self::unblocked_target(conn, &card.id, source)?;
+        Self::clear_active_block(conn, &card.id)?;
+        Self::move_card(conn, card, to, event, to.as_str())
+    }
+
+    fn unblocked_target(
+        conn: &Connection,
+        id: &str,
+        source: Option<&str>,
+    ) -> Result<CardStatus, BoardError> {
+        Ok(if source == Some(CardStatus::Review.as_str()) {
             CardStatus::Review
-        } else if Self::has_open_parent(conn, &card.id)? {
+        } else if Self::has_open_parent(conn, id)? {
             CardStatus::Todo
         } else {
             CardStatus::Ready
-        };
-        Self::clear_active_block(conn, &card.id)?;
-        Self::move_card(conn, card, to, event, to.as_str())
+        })
     }
 
     pub fn pause(&self, id: &str) -> Result<Card, BoardError> {
@@ -1821,14 +1887,30 @@ impl Board {
             .map_err(board_io)?;
         let parent_card = Self::card_in(&tx, parent)?;
         let mut card = Self::card_in(&tx, child)?;
-        best_of::require_idle(&tx, child)?;
+        Self::link_child_in(&tx, &parent_card, &mut card, decomposition, None)?;
+        tx.commit().map_err(board_io)
+    }
+
+    fn link_child_in(
+        conn: &Connection,
+        parent_card: &Card,
+        card: &mut Card,
+        decomposition: bool,
+        actor: Option<&agent_writes::Actor<'_>>,
+    ) -> Result<(), BoardError> {
+        let parent = parent_card.id.as_str();
+        let child = card.id.clone();
+        let child = child.as_str();
+        best_of::require_idle(conn, child)?;
         if card.status == CardStatus::Running {
             return Err(BoardError::RunningChild(child.to_string()));
         }
-        if Self::reaches(&tx, parent, child, &mut Vec::new()) {
+        if Self::reaches(conn, parent, child, &mut Vec::new()) {
             return Err(BoardError::Cycle(format!("{child} -> {parent}")));
         }
-        let inserted = tx
+        let detail = actor.map(|a| a.detail(&format!("dependency {parent}")));
+        let detail = detail.as_deref().unwrap_or(parent);
+        let inserted = conn
             .execute(
                 "INSERT OR IGNORE INTO deps (card_id, dep_id) VALUES (?1, ?2)",
                 params![child, parent],
@@ -1837,23 +1919,23 @@ impl Board {
             != 0;
         if inserted {
             card.dependencies.push(parent.to_string());
-            Self::event(&tx, child, "dependency.added", parent)?;
+            Self::event(conn, child, "dependency.added", detail)?;
         }
         if decomposition {
-            Self::event(&tx, child, "dependency.decomposed", parent)?;
+            Self::event(conn, child, "dependency.decomposed", detail)?;
         }
         let waits = !parent_card.status.satisfies_dependency();
         let demote =
             card.status == CardStatus::Ready || (decomposition && card.status == CardStatus::Draft);
         if waits && demote {
-            Self::move_card(&tx, &mut card, CardStatus::Todo, "dependency_wait", parent)?;
+            Self::move_card(conn, card, CardStatus::Todo, "dependency_wait", detail)?;
         } else if inserted {
-            Self::save(&tx, &card)?;
+            Self::save(conn, card)?;
             if waits {
-                Self::event(&tx, child, "dependency_wait", parent)?;
+                Self::event(conn, child, "dependency_wait", detail)?;
             }
         }
-        tx.commit().map_err(board_io)
+        Ok(())
     }
 
     pub fn unlink(&self, parent: &str, child: &str) -> Result<(), BoardError> {
@@ -1862,7 +1944,18 @@ impl Board {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(board_io)?;
         let mut card = Self::card_in(&tx, child)?;
-        let removed = tx
+        Self::unlink_in(&tx, parent, &mut card, None)?;
+        tx.commit().map_err(board_io)
+    }
+
+    fn unlink_in(
+        conn: &Connection,
+        parent: &str,
+        card: &mut Card,
+        actor: Option<&agent_writes::Actor<'_>>,
+    ) -> Result<(), BoardError> {
+        let child = card.id.clone();
+        let removed = conn
             .execute(
                 "DELETE FROM deps WHERE card_id = ?1 AND dep_id = ?2",
                 params![child, parent],
@@ -1870,15 +1963,29 @@ impl Board {
             .map_err(board_io)?;
         if removed != 0 {
             card.dependencies.retain(|dep| dep != parent);
-            Self::event(&tx, child, "dependency.removed", parent)?;
-            if !Self::promote_if_clear(&tx, &mut card)? {
-                Self::save(&tx, &card)?;
+            let detail = actor.map(|a| a.detail(&format!("dependency {parent}")));
+            Self::event(
+                conn,
+                &child,
+                "dependency.removed",
+                detail.as_deref().unwrap_or(parent),
+            )?;
+            if !Self::promote_if_clear(conn, card)? {
+                Self::save(conn, card)?;
             }
         }
-        tx.commit().map_err(board_io)
+        Ok(())
     }
 
     fn release_children(conn: &Connection, parent: &str) -> Result<(), BoardError> {
+        Self::release_children_in(conn, parent, None)
+    }
+
+    fn release_children_in(
+        conn: &Connection,
+        parent: &str,
+        actor: Option<&agent_writes::Actor<'_>>,
+    ) -> Result<(), BoardError> {
         let ids = {
             let mut stmt = conn
                 .prepare(
@@ -1894,7 +2001,22 @@ impl Board {
         };
         for id in ids {
             let mut child = Self::card_in(conn, &id)?;
-            Self::promote_if_clear(conn, &mut child)?;
+            if let Some(actor) = actor {
+                if child.project_id != actor.project {
+                    continue;
+                }
+                agent_writes::require_idle(conn, &child)?;
+            }
+            if Self::promote_if_clear(conn, &mut child)? {
+                if let Some(actor) = actor {
+                    Self::event(
+                        conn,
+                        &id,
+                        "board.agent_move",
+                        &actor.detail(&format!("promoted after archiving dependency {parent}")),
+                    )?;
+                }
+            }
         }
         Ok(())
     }

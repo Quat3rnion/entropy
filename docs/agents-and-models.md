@@ -99,6 +99,16 @@ A project approval adds an Allow rule to the agent's policy for that project.
 Remove or reorder the rule in Tool permissions. These decisions do not replace
 the agent's `tool_allow` list or the project's sandbox rules.
 
+When board tools are permitted, create, update, comment, link, and ordinary
+moves follow the profile's tool permissions. In the default Allow policy,
+`board_ready_card`, `board_archive_card`, and `board_move_card` with
+`status: "canceled"` require approval unless a matching rule explicitly
+allows them. An ordered rule can match cancellation with
+`{"tool":"board_move_card","name":"canceled","permission":"ask"}`.
+An explicit denial or a stricter inherited policy still applies.
+Plan mode limits board writes to proposals. See
+[Agent board tools](kanban-workflow.md#agent-board-tools).
+
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/permissions/:agent` | Read the policy. |

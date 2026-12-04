@@ -2976,6 +2976,7 @@ impl Controller {
                 });
             }
         }
+        let inline_session = std::sync::Mutex::new(parent);
         for action in &response.actions {
             match action {
                 OrchestratorAction::SetGoal(goal) => {
@@ -3145,7 +3146,9 @@ impl Controller {
                         editor_turn: None,
                         cancellation: cancellation.as_ref(),
                         environment: None,
-                        chat_session: None,
+                        chat_session: crate::board_tools::WriteTool::find(name)
+                            .is_some()
+                            .then_some(&inline_session),
                         chat_input: input,
                         chat_attachments: &[],
                         context_budget: None,
@@ -3161,20 +3164,21 @@ impl Controller {
                             authorized_args,
                             &ctx,
                             &egress,
-                            matches!(
-                                name.as_str(),
-                                "web_fetch"
-                                    | "web_lookup"
-                                    | "browser"
-                                    | "forge_status"
-                                    | "forge_wait"
-                                    | "delegate"
-                                    | "repo_map"
-                                    | "runbook"
-                                    | "provider_web_search"
-                                    | "provider_image_generate"
-                                    | "provider_image_edit"
-                            )
+                            (crate::board_tools::WriteTool::find(name).is_some()
+                                || matches!(
+                                    name.as_str(),
+                                    "web_fetch"
+                                        | "web_lookup"
+                                        | "browser"
+                                        | "forge_status"
+                                        | "forge_wait"
+                                        | "delegate"
+                                        | "repo_map"
+                                        | "runbook"
+                                        | "provider_web_search"
+                                        | "provider_image_generate"
+                                        | "provider_image_edit"
+                                ))
                             .then_some(run),
                             None,
                             Some(&redirect_policy),
@@ -3242,9 +3246,25 @@ impl Controller {
                             output: output.clone(),
                         });
                     }
-                    if let Some(id) = session_id {
+                    let recorded = inline_session
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.as_ref().map(|s| s.id.clone()));
+                    if let Some(id) = session_id.or(recorded.as_deref()) {
                         let entry = json!({"name":name, "arguments":display, "output":output});
                         let _ = self.sessions.append(id, "tool", &entry.to_string());
+                        if session_id.is_none() && response.session_id.is_none() {
+                            response.session_id = Some(id.to_owned());
+                            let _ = self
+                                .sessions
+                                .set_status(id, crate::sessions::SessionStatus::Completed);
+                            response.message_index =
+                                self.sessions.transcript(id).ok().and_then(|rows| {
+                                    rows.into_iter()
+                                        .find(|row| row.role == "user")
+                                        .map(|row| row.index)
+                                });
+                        }
                     }
                     match outcome {
                         Ok(result) => {
