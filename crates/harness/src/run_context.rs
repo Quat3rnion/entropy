@@ -302,6 +302,12 @@ impl<'a> RunContext<'a> {
         ApprovalScope {
             project: self.project(),
             session: self.approval_session.as_deref(),
+            profile: self.profile().map(|p| p.id.as_str()),
+            card: matches!(
+                self.kind,
+                RunKind::Card | RunKind::DelegatedCard | RunKind::RecipeStep
+            )
+            .then_some(self.identity.caller.as_str()),
             caller: &self.approval_caller,
         }
     }

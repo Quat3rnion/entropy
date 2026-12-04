@@ -123,11 +123,13 @@ type PrepareAnswer<'a> = Box<dyn FnOnce(&Interaction) -> Result<Option<Value>, S
 
 crate::store_facade::store_facade! {
 InteractionStore(InteractionStorage, SqliteInteractionStore) -> String;
-    []
-    pub(crate) fn create(&self, kind: Kind, project: &str, card: Option<&str>, session: Option<&str>, agent: &str, payload: Value) -> Result<Interaction, String>;
+    [field event_sink: Option<(std::sync::Arc<crate::event_memory::EventLog>, std::sync::Weak<crate::sessions::SessionRegistry>)>;]
+    @storage [
+        fn create(&self, kind: Kind, project: &str, card: Option<&str>, session: Option<&str>, agent: &str, payload: Value) -> Result<Interaction, String>;
+        fn resolve(&self, id: &str, state: State, summary: Option<&str>, prepare: PrepareAnswer<'_>) -> Result<Interaction, String>;
+    ]
     pub fn get(&self, id: &str) -> Result<Option<Interaction>, String>;
     pub fn list(&self, filter: Filter<'_>) -> Result<Vec<Interaction>, String>;
-    fn resolve(&self, id: &str, state: State, summary: Option<&str>, prepare: PrepareAnswer<'_>) -> Result<Interaction, String>;
     pub(crate) fn wait_in_run(&self, id: &str, timeout: Duration, cancel: Option<&crate::subagents::Cancellation>) -> Result<Interaction, String>;
     pub(crate) fn deferred_answers(&self, project: &str, card: Option<&str>, session: Option<&str>) -> Result<Vec<Interaction>, String>;
     pub(crate) fn mark_delivered(&self, items: &[Interaction]) -> Result<(), String>;
@@ -404,6 +406,74 @@ impl SqliteInteractionStore {
 }
 
 impl InteractionStore {
+    pub(crate) fn with_event_log(
+        mut self,
+        log: std::sync::Arc<crate::event_memory::EventLog>,
+        sessions: &std::sync::Arc<crate::sessions::SessionRegistry>,
+    ) -> Self {
+        if log.enabled() {
+            self.event_sink = Some((log, std::sync::Arc::downgrade(sessions)));
+        }
+        self
+    }
+
+    pub(crate) fn create(
+        &self,
+        kind: Kind,
+        project: &str,
+        card: Option<&str>,
+        session: Option<&str>,
+        agent: &str,
+        payload: Value,
+    ) -> Result<Interaction, String> {
+        let item = self
+            .storage
+            .create(kind, project, card, session, agent, payload)?;
+        if let Some((log, sessions)) = &self.event_sink {
+            let persisted = session
+                .and_then(|id| sessions.upgrade()?.get(id).ok().flatten())
+                .filter(|s| s.project == project);
+            let scope = persisted.as_ref().map_or(
+                crate::event_memory::Scope {
+                    project,
+                    profile: "",
+                    session: None,
+                    card,
+                },
+                crate::event_memory::Scope::from,
+            );
+            log.record(
+                scope, "interaction.request",
+                json!({"id":item.id,"kind":item.kind,"payload": if kind == Kind::Secret { Value::Null } else { item.payload.clone() }}),
+                Some(&format!("interaction:{}", item.id)),
+            );
+        }
+        Ok(item)
+    }
+
+    fn resolve(
+        &self,
+        id: &str,
+        state: State,
+        summary: Option<&str>,
+        prepare: PrepareAnswer<'_>,
+    ) -> Result<Interaction, String> {
+        let item = self.storage.resolve(id, state, summary, prepare)?;
+        if let Some((log, _)) = &self.event_sink {
+            log.record_decision(
+                &format!("interaction:{id}"),
+                Some(&item.project_id),
+                item.card_id.as_deref(),
+                "interaction.decision",
+                json!({"id":item.id,"kind":item.kind,"state":item.state,
+                    "answer": if item.kind == Kind::Secret { None } else {item.answer.clone()},
+                    "summary": if item.kind == Kind::Secret { None } else {item.summary.clone()},
+                }),
+            );
+        }
+        Ok(item)
+    }
+
     pub fn answer(
         &self,
         id: &str,

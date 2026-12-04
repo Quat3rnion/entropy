@@ -170,25 +170,26 @@ impl Question<'_> {
 }
 
 fn planning_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "read"
-            | "editor_read"
-            | "update_plan"
-            | "glob"
-            | "grep"
-            | "symbol_navigation"
-            | "repo_map"
-            | "diagnostics"
-            | "ast"
-            | "board_inspect"
-            | "skills_list"
-            | "skill_view"
-            | "web_fetch"
-            | "web_search"
-            | "provider_web_search"
-            | "web_lookup"
-    )
+    crate::event_memory::is_tool(name)
+        || matches!(
+            name,
+            "read"
+                | "editor_read"
+                | "update_plan"
+                | "glob"
+                | "grep"
+                | "symbol_navigation"
+                | "repo_map"
+                | "diagnostics"
+                | "ast"
+                | "board_inspect"
+                | "skills_list"
+                | "skill_view"
+                | "web_fetch"
+                | "web_search"
+                | "provider_web_search"
+                | "web_lookup"
+        )
 }
 
 fn check_plan(read_only: bool, name: &str, args: &Value) -> Result<(), String> {
@@ -234,6 +235,7 @@ pub(crate) fn visible_tools(
         };
         let project = run.project().unwrap_or_default();
         if !run.platform().allows_tool(name)
+            || !crate::profiles::memory_tool_available(run.profile(), name)
             || (run.plan_read_only() && !planning_tool(name))
             || run
                 .profile()
@@ -286,6 +288,11 @@ pub(crate) fn plugin_http_allowed(
 }
 
 fn preflight(run: &RunContext<'_>, tool: &str, args: &Value) -> Result<(), Denial> {
+    if !crate::profiles::memory_tool_available(run.profile(), tool) {
+        return Err(Denial::Early(format!(
+            "tool {tool} is unavailable in this memory mode"
+        )));
+    }
     run.platform().check_tool(tool).map_err(Denial::Early)?;
     check_plan(run.plan_read_only(), tool, args).map_err(Denial::Early)
 }
@@ -727,6 +734,11 @@ pub(crate) fn registry_gate(
     run: Option<&crate::tools::ToolRun<'_>>,
 ) -> Result<(), crate::tools::ToolError> {
     use crate::tools::ToolError;
+    if !crate::profiles::memory_tool_available(ctx.services.profile.as_deref(), name) {
+        return Err(ToolError::EgressDenied(format!(
+            "{name} is unavailable in this memory mode"
+        )));
+    }
     ctx.services
         .platform
         .check_tool(name)

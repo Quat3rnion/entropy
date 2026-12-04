@@ -119,6 +119,7 @@ pub struct Controller {
     pub checkpoints: crate::checkpoints::Checkpoints,
     pub routes: Arc<ModelRouteStore>,
     pub memory: Arc<MemoryGraphStore>,
+    pub(crate) event_log: Arc<crate::event_memory::EventLog>,
     pub profiles: crate::profiles::ProfileStore,
     pub(crate) upkeep: crate::user_model::Upkeep,
     pub plugins: Arc<PluginStore>,
@@ -139,6 +140,10 @@ pub struct Controller {
     pub memory_catalog: crate::memory::MemoryStore,
 }
 
+fn event_recording() -> bool {
+    std::env::var("ENTROPY_EVENT_LOG").as_deref() == Ok("1")
+}
+
 impl Drop for Controller {
     fn drop(&mut self) {
         self.pricing.shutdown();
@@ -157,7 +162,7 @@ impl Controller {
         capacity: usize,
         platform: crate::platform::PlatformCapabilities,
     ) -> Result<Self, String> {
-        Self::open_inner(dir, capacity, false, platform)
+        Self::open_inner(dir, capacity, false, platform, event_recording())
     }
 
     /// Integration-test fixture: preserve custom local catalogs but never
@@ -165,7 +170,14 @@ impl Controller {
     #[doc(hidden)]
     pub fn open_fixture(dir: &Path, capacity: usize) -> Result<Self, String> {
         Self::seed_fixture_catalog(dir)?;
-        Self::open_inner(dir, capacity, true, Default::default())
+        Self::open_inner(dir, capacity, true, Default::default(), false)
+    }
+
+    #[cfg(feature = "test-platform")]
+    #[doc(hidden)]
+    pub fn open_event_memory_fixture(dir: &Path, capacity: usize) -> Result<Self, String> {
+        Self::seed_fixture_catalog(dir)?;
+        Self::open_inner(dir, capacity, true, Default::default(), true)
     }
 
     #[cfg(feature = "test-platform")]
@@ -176,7 +188,7 @@ impl Controller {
         platform: crate::platform::Platform,
     ) -> Result<Self, String> {
         Self::seed_fixture_catalog(dir)?;
-        Self::open_inner(dir, capacity, true, platform.into())
+        Self::open_inner(dir, capacity, true, platform.into(), false)
     }
 
     /// Seed a local catalog before spawning a controller process in a test.
@@ -203,6 +215,7 @@ impl Controller {
         capacity: usize,
         fixture: bool,
         platform: crate::platform::PlatformCapabilities,
+        event_recording: bool,
     ) -> Result<Self, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let phone = platform.app_private();
@@ -215,6 +228,28 @@ impl Controller {
         let secrets = Arc::new(SecretStore::open(dir).map_err(|e| e.to_string())?);
         let storage = crate::storage::Storage::open(dir, &secrets)?;
         let board = Arc::new(Board::open(&dir.join("board.db")).map_err(|e| e.to_string())?);
+        let providers = Arc::new(
+            ProviderStore::open(&dir.join("providers.db"))
+                .map_err(|e| e.to_string())?
+                .with_secrets(secrets.clone()),
+        );
+        let event_log = Arc::new(crate::event_memory::EventLog::open(
+            dir,
+            &board,
+            event_recording,
+            secrets.clone(),
+            providers.clone(),
+        ));
+        let sessions = Arc::new(
+            SessionRegistry::open_selected(&dir.join("sessions.db"), &storage)
+                .map_err(|e| e.to_string())?
+                .with_event_log(event_log.clone()),
+        );
+        let interactions = crate::interactions::InteractionStore::open_selected(
+            &dir.join("interactions.db"),
+            &storage,
+        )?
+        .with_event_log(event_log.clone(), &sessions);
         let hosts = crate::hosts::Store::open(dir)?;
         // Built-in plugin pack: registered as untrusted proposals so the
         // operator grants capabilities deliberately.
@@ -229,15 +264,13 @@ impl Controller {
             card_streams: Default::default(),
             phone_runs: Default::default(),
             journal: Journal::open_selected(&dir.join("journal.db"), &storage)
-                .map_err(|e| e.to_string())?,
+                .map_err(|e| e.to_string())?
+                .with_event_log(event_log.clone(), &board),
             budgets: BudgetLedger::open(&dir.join("budget.db")).map_err(|e| e.to_string())?,
             agents: Arc::new(
                 AgentRegistry::open(&dir.join("agents.db")).map_err(|e| e.to_string())?,
             ),
-            sessions: Arc::new(
-                SessionRegistry::open_selected(&dir.join("sessions.db"), &storage)
-                    .map_err(|e| e.to_string())?,
-            ),
+            sessions,
             traces: Arc::new(TraceStore::open_selected(&dir.join("traces.db"), &storage)?),
             usage: Arc::new(UsageLedger::open_selected(&dir.join("usage.db"), &storage)?),
             pricing: if fixture {
@@ -265,10 +298,7 @@ impl Controller {
                 &dir.join("notifications.db"),
                 &storage,
             )?),
-            interactions: crate::interactions::InteractionStore::open_selected(
-                &dir.join("interactions.db"),
-                &storage,
-            )?,
+            interactions,
             discord: crate::discord::Bridge::new(),
             browser: crate::browser::Browser::new(dir),
             interaction_wait: None,
@@ -276,11 +306,7 @@ impl Controller {
             sections: Arc::new(
                 SectionStore::open(&dir.join("sections.db")).map_err(|e| e.to_string())?,
             ),
-            providers: Arc::new(
-                ProviderStore::open(&dir.join("providers.db"))
-                    .map_err(|e| e.to_string())?
-                    .with_secrets(secrets.clone()),
-            ),
+            providers,
             secrets,
             environments: Arc::new(crate::environments::Store::open(dir)?),
             hosts,
@@ -293,7 +319,9 @@ impl Controller {
                 ScheduleStore::open(&dir.join("schedules.db")).map_err(|e| e.to_string())?,
             ),
             permissions: Arc::new(
-                PermissionStore::open(&dir.join("permissions.db")).map_err(|e| e.to_string())?,
+                PermissionStore::open(&dir.join("permissions.db"))
+                    .map_err(|e| e.to_string())?
+                    .with_event_log(event_log.clone()),
             ),
             attachments: Arc::new(AttachmentStore::open(dir).map_err(|e| e.to_string())?),
             checkpoints: crate::checkpoints::Checkpoints::open(dir)?,
@@ -304,6 +332,7 @@ impl Controller {
                 MemoryGraphStore::open_selected(&dir.join("memory.db"), &storage)
                     .map_err(|e| e.to_string())?,
             ),
+            event_log,
             memory_catalog: crate::memory::MemoryStore::open_selected(
                 &dir.join("memory-catalog.db"),
                 &storage,
@@ -2794,8 +2823,13 @@ impl Controller {
                     }
                     // The loop prefixes the orchestrator prompt and supplies
                     // the tool schemas. Add chat-specific guidance and context.
+                    let memory_tip = if profile.event_memory() {
+                        "Use the event-log memory tools to retrieve earlier work."
+                    } else {
+                        "Use the memory tool for durable preferences, corrections and lessons;"
+                    };
                     let system = format!(
-                        "You are answering the operator in Entropy chat. Be concise and concrete. Call the tools you were given to inspect and change the project; never claim a tool result you did not receive. Never invent project state; say plainly when information is missing. Use the memory tool for durable preferences, corrections and lessons; skills you create need operator approval. Skills available: {}.\nShow an image in your answer with ![alt](attachment:ID) using an attachment ID from a tool result or the user's message. Never invent an attachment ID.\n{CHAT_INTERACTIONS}\n{memory_context}{skill_context}",
+                        "You are answering the operator in Entropy chat. Be concise and concrete. Call the tools you were given to inspect and change the project; never claim a tool result you did not receive. Never invent project state; say plainly when information is missing. {memory_tip} skills you create need operator approval. Skills available: {}.\nShow an image in your answer with ![alt](attachment:ID) using an attachment ID from a tool result or the user's message. Never invent an attachment ID.\n{CHAT_INTERACTIONS}\n{memory_context}{skill_context}",
                         skills.join(", ")
                     );
                     match self.providers.resolve_secret(&provider.id) {

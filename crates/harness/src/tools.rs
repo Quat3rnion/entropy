@@ -107,6 +107,8 @@ pub struct ToolServices<'a> {
     pub platform: crate::platform::PlatformCapabilities,
     pub profile: Option<Arc<crate::profiles::Profile>>,
     pub memory: Option<Arc<MemoryGraphStore>>,
+    #[doc(hidden)]
+    pub event_memory: Option<crate::event_memory::View>,
     pub extensions: Option<Arc<ExtensionManager>>,
     pub schedules: Option<Arc<crate::scheduler::ScheduleStore>>,
     pub messaging: Option<Arc<crate::messaging::Messaging>>,
@@ -268,6 +270,10 @@ pub enum Builtin {
     AgentMessage,
     Memory,
     Dream,
+    EventMemoryDescribe,
+    EventMemorySearch,
+    EventMemoryRead,
+    EventMemoryQuery,
     SkillManage,
     SkillsList,
     SkillView,
@@ -313,6 +319,10 @@ impl Builtin {
             Self::AgentMessage => "agent_message",
             Self::Memory => "memory",
             Self::Dream => "dream",
+            Self::EventMemoryDescribe => "event_memory_describe",
+            Self::EventMemorySearch => "event_memory_search",
+            Self::EventMemoryRead => "event_memory_read",
+            Self::EventMemoryQuery => "event_memory_query",
             Self::SkillManage => "skill_manage",
             Self::SkillsList => "skills_list",
             Self::SkillView => "skill_view",
@@ -358,6 +368,10 @@ impl Builtin {
             Self::AgentMessage,
             Self::Memory,
             Self::Dream,
+            Self::EventMemoryDescribe,
+            Self::EventMemorySearch,
+            Self::EventMemoryRead,
+            Self::EventMemoryQuery,
             Self::SkillManage,
             Self::SkillsList,
             Self::SkillView,
@@ -1795,6 +1809,10 @@ impl Builtin {
             }
             Self::Memory => call_memory(args, ctx),
             Self::Dream => call_dream(args, ctx),
+            Self::EventMemoryDescribe
+            | Self::EventMemorySearch
+            | Self::EventMemoryRead
+            | Self::EventMemoryQuery => call_event_memory(self, args, ctx),
             Self::SkillManage => call_skill_manage(args, ctx),
             Self::SkillsList => call_skills_list(ctx),
             Self::SkillView => call_skill_view(args, ctx),
@@ -2026,6 +2044,65 @@ pub(crate) fn scan_content(text: &str) -> Result<(), ToolError> {
         ));
     }
     Ok(())
+}
+
+fn call_event_memory(
+    tool: Builtin,
+    args: &Value,
+    ctx: &ToolContext,
+) -> Result<ToolResult, ToolError> {
+    let view = ctx.services.event_memory.as_ref().ok_or_else(|| {
+        ToolError::Workspace("Event-log memory needs an active controller scope.".into())
+    })?;
+    let keys = match tool {
+        Builtin::EventMemoryDescribe => &[][..],
+        Builtin::EventMemorySearch => &["query", "limit"],
+        Builtin::EventMemoryRead => &["from_seq", "to_seq", "limit"],
+        Builtin::EventMemoryQuery => &["sql"],
+        _ => unreachable!("not an event memory tool"),
+    };
+    if args
+        .as_object()
+        .is_none_or(|args| args.keys().any(|key| !keys.contains(&key.as_str())))
+    {
+        return Err(ToolError::BadArguments(
+            "Unexpected event memory argument.".into(),
+        ));
+    }
+    let limit = match args.get("limit") {
+        None => 20,
+        Some(value) => value
+            .as_u64()
+            .filter(|n| (1..=100).contains(n))
+            .ok_or_else(|| ToolError::BadArguments("Limit must be from 1 to 100.".into()))?
+            as u32,
+    };
+    let output = match tool {
+        Builtin::EventMemoryDescribe => Ok(view.describe()),
+        Builtin::EventMemorySearch => view.search(Builtin::arg_str(args, "query")?, limit),
+        Builtin::EventMemoryRead => {
+            let from = args["from_seq"]
+                .as_i64()
+                .ok_or_else(|| ToolError::BadArguments("Enter a starting sequence.".into()))?;
+            let to = args
+                .get("to_seq")
+                .map(|v| {
+                    v.as_i64()
+                        .ok_or_else(|| ToolError::BadArguments("Enter an ending sequence.".into()))
+                })
+                .transpose()?
+                .unwrap_or(i64::MAX);
+            view.read(from, to, limit)
+        }
+        Builtin::EventMemoryQuery => view.query(Builtin::arg_str(args, "sql")?),
+        _ => unreachable!("not an event memory tool"),
+    }
+    .map_err(ToolError::Workspace)?;
+    Ok(ToolResult {
+        output: output.to_string(),
+        log_handle: None,
+        revision: None,
+    })
 }
 
 fn call_memory(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
@@ -3517,6 +3594,22 @@ impl ToolRegistry {
 /// dispatcher still validates the arguments it reads.
 pub fn schema(name: &str) -> Option<Value> {
     let (description, properties, required) = match name {
+        "event_memory_describe" => (
+            "Describe the event log for this run's project and profile, including tables, limits and recording state.",
+            json!({}), json!([]),
+        ),
+        "event_memory_search" => (
+            "Search event-log memory in this run's project and profile. Use a literal term or phrase. Results include matching snippets and sequence numbers.",
+            json!({"query":{"type":"string","maxLength":500},"limit":{"type":"integer","minimum":1,"maximum":100}}), json!(["query"]),
+        ),
+        "event_memory_read" => (
+            "Read an inclusive event-log sequence window in this run's project and profile.",
+            json!({"from_seq":{"type":"integer","minimum":1},"to_seq":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1,"maximum":100}}), json!(["from_seq"]),
+        ),
+        "event_memory_query" => (
+            "Run one read-only SQL SELECT against a bounded snapshot. Use event_memory_describe for tables. No files, changes or unscoped data are available.",
+            json!({"sql":{"type":"string","maxLength":4096}}), json!(["sql"]),
+        ),
         "editor_read" => (
             "Read text from an editor buffer (including unsaved changes), not from the controller checkout. Use read for the controller checkout.",
             json!({"path":{"type":"string","description":"Path relative to the editor workspace folder"},"line":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1,"maximum":2000}}),

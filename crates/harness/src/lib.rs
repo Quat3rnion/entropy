@@ -35,6 +35,8 @@ pub mod editor_chat;
 pub mod effect;
 #[doc(hidden)]
 pub mod environments;
+#[doc(hidden)]
+pub mod event_memory;
 pub mod execution;
 pub mod extension_catalog;
 pub mod fixture;

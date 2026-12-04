@@ -143,6 +143,43 @@ group! {
 }
 
 group! {
+    EventMemory, |api, call, op| api.handle_event_memory(op, call),
+    Status {
+        ("GET", "/api/projects/{project}/profiles/{profile}/event-memory", Viewer, NoBody, "200", "EventMemoryStatus"),
+    }
+    Mode {
+        ("PUT", "/api/projects/{project}/profiles/{profile}/event-memory/mode", Operator, Json("EventMemoryMode"), "200", "EventMemoryStatus"),
+    }
+    Events {
+        ("GET", "/api/projects/{project}/profiles/{profile}/event-memory/events", Viewer, NoBody, "200", "EventMemoryHits"; query ["q","from","to","limit"]),
+    }
+    BoardEvents {
+        ("GET", "/api/projects/{project}/event-memory/events", Operator, NoBody, "200", "EventMemoryHits"; query ["q","from","to","limit"]),
+    }
+    Facts {
+        ("GET", "/api/projects/{project}/profiles/{profile}/event-memory/facts", Viewer, NoBody, "200", "EventMemoryFact[]"),
+    }
+    CreateFact {
+        ("POST", "/api/projects/{project}/profiles/{profile}/event-memory/facts", Operator, Json("EventMemoryFactInput"), "201", "EventMemoryFact"),
+    }
+    EditFact {
+        ("PUT", "/api/projects/{project}/profiles/{profile}/event-memory/facts/{fact}", Operator, Json("EventMemoryFactEdit"), "200", "EventMemoryFact"),
+    }
+    DeleteFact {
+        ("DELETE", "/api/projects/{project}/profiles/{profile}/event-memory/facts/{fact}", Operator, NoBody, "200", ""),
+    }
+    Episodes {
+        ("GET", "/api/projects/{project}/profiles/{profile}/event-memory/episodes", Viewer, NoBody, "200", "EventMemoryEpisode[]"),
+    }
+    Purge {
+        ("DELETE", "/api/projects/{project}/profiles/{profile}/event-memory/events/{seq}", Admin, NoBody, "200", ""),
+    }
+    PurgeBoard {
+        ("DELETE", "/api/projects/{project}/event-memory/events/{seq}", Admin, NoBody, "200", ""),
+    }
+}
+
+group! {
     SkillsHub, |api, call, op| api.handle_skills_hub(op, call.parts[2], &call.parts[4..], call.body),
     GetProjectsProjectSkillsHub {
         ("GET", "/api/projects/{project}/skills-hub", Operator),
