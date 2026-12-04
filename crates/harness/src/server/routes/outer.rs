@@ -1,0 +1,298 @@
+use super::*;
+use crate::auth::Role::{Admin, Owner, Viewer};
+use crate::server::query_param;
+
+macro_rules! group {
+    ($kind:ident, |$api:ident, $call:ident, $operation:ident| $handle:expr,
+        $( $op:ident { $( ($($entry:tt)*) ),+ $(,)? } )+) => {
+        #[derive(Clone, Copy)]
+        pub(in crate::server) enum $kind { $( $op, )+ }
+
+        impl $kind {
+            pub(super) const ROUTES: &[Route] = &[
+                $( $( route!($($entry)*, |$api, $call| {
+                    let $operation = $kind::$op;
+                    $handle
+                }), )+ )+
+            ];
+        }
+    };
+}
+
+group! {
+    Hosts, |api, call, op| api.handle_hosts(Some(op), call.body, &call.parts[2..]),
+    GetHosts {
+        ("GET", "/api/hosts", Viewer),
+    }
+    GetHostsKeys {
+        ("GET", "/api/hosts/keys", Operator),
+    }
+    GetHostsId {
+        ("GET", "/api/hosts/{id}", Viewer),
+    }
+    PostHosts {
+        ("POST", "/api/hosts", Operator),
+    }
+    PostHostsIdScanKey {
+        ("POST", "/api/hosts/{id}/scan-key", Operator),
+    }
+    PostHostsIdConfirmKey {
+        ("POST", "/api/hosts/{id}/confirm-key", Operator),
+    }
+    PostHostsIdProbes {
+        ("POST", "/api/hosts/{id}/probes", Operator),
+    }
+    PostHostsHostProbesProbeRun {
+        ("POST", "/api/hosts/{host}/probes/{probe}/run", Operator),
+    }
+    GetRunbooksCard {
+        ("GET", "/api/runbooks/{card}", Viewer),
+    }
+    PostRunbooksDryRun {
+        ("POST", "/api/runbooks/dry-run", Operator),
+    }
+    PostRunbooksCardApprove {
+        ("POST", "/api/runbooks/{card}/approve", Operator),
+    }
+    PostRunbooksCardApply {
+        ("POST", "/api/runbooks/{card}/apply", Operator),
+    }
+    PostRunbooksCardRollbackPrepare {
+        ("POST", "/api/runbooks/{card}/rollback/prepare", Operator),
+    }
+    PostRunbooksCardRollbackConfirm {
+        ("POST", "/api/runbooks/{card}/rollback/confirm", Operator),
+    }
+}
+
+group! {
+    Recipes, |api, call, op| api.handle_recipes(Some(op), call.parts[2], &call.parts[4..], call.body),
+    GetProjectsProjectRecipes {
+        ("GET", "/api/projects/{project}/recipes", Viewer),
+    }
+    GetProjectsProjectRecipesReferences {
+        ("GET", "/api/projects/{project}/recipes/references", Operator),
+    }
+    GetProjectsProjectRecipesSchedules {
+        ("GET", "/api/projects/{project}/recipes/schedules", Viewer),
+    }
+    PostProjectsProjectRecipesSchedulesIdRun {
+        ("POST", "/api/projects/{project}/recipes/schedules/{id}/run", Operator),
+        ("POST", "/api/projects/{project}/recipes/schedules/{id}/enable", Operator),
+        ("DELETE", "/api/projects/{project}/recipes/schedules/{id}/delete", Operator),
+    }
+    GetProjectsProjectRecipesName {
+        ("GET", "/api/projects/{project}/recipes/{name}", Viewer),
+    }
+    PostProjectsProjectRecipesValidate {
+        ("POST", "/api/projects/{project}/recipes/validate", Operator),
+    }
+    PutProjectsProjectRecipesName {
+        ("PUT", "/api/projects/{project}/recipes/{name}", Operator),
+    }
+    PostProjectsProjectRecipes {
+        ("POST", "/api/projects/{project}/recipes", Operator),
+    }
+    PostProjectsProjectRecipesNameRun {
+        ("POST", "/api/projects/{project}/recipes/{name}/run", Operator),
+    }
+    PostProjectsProjectRecipesNameSchedule {
+        ("POST", "/api/projects/{project}/recipes/{name}/schedule", Operator),
+    }
+}
+
+group! {
+    Profiles, |api, call, op| api.handle_profiles(Some(op), call.parts[2], &call.parts[4..], call.body),
+    GetProjectsProjectProfilesIdUserModel {
+        ("GET", "/api/projects/{project}/profiles/{id}/user-model", Operator),
+    }
+    PutProjectsProjectProfilesIdUserModel {
+        ("PUT", "/api/projects/{project}/profiles/{id}/user-model", Operator),
+    }
+    PostProjectsProjectProfilesIdUserModelExtract {
+        ("POST", "/api/projects/{project}/profiles/{id}/user-model/extract", Operator, Json("*"), "202", ""),
+    }
+    PutProjectsProjectProfilesIdUserModelFactsFact {
+        ("PUT", "/api/projects/{project}/profiles/{id}/user-model/facts/{fact}", Operator),
+    }
+    DeleteProjectsProjectProfilesIdUserModelFactsFact {
+        ("DELETE", "/api/projects/{project}/profiles/{id}/user-model/facts/{fact}", Operator),
+    }
+    GetProjectsProjectProfiles {
+        ("GET", "/api/projects/{project}/profiles", Viewer),
+    }
+    GetProjectsProjectProfilesChoices {
+        ("GET", "/api/projects/{project}/profiles/choices", Viewer),
+    }
+    PostProjectsProjectProfiles {
+        ("POST", "/api/projects/{project}/profiles", Operator),
+        ("PUT", "/api/projects/{project}/profiles/{id}", Operator),
+    }
+    PostProjectsProjectProfilesIdClone {
+        ("POST", "/api/projects/{project}/profiles/{id}/clone", Operator),
+    }
+    PostProjectsProjectProfilesIdArchive {
+        ("POST", "/api/projects/{project}/profiles/{id}/archive", Operator),
+    }
+    GetProjectsProjectProfilesIdMemory {
+        ("GET", "/api/projects/{project}/profiles/{id}/memory", Viewer),
+    }
+    PostProjectsProjectProfilesIdMemory {
+        ("POST", "/api/projects/{project}/profiles/{id}/memory", Operator),
+    }
+}
+
+group! {
+    SkillsHub, |api, call, op| api.handle_skills_hub(Some(op), call.parts[2], &call.parts[4..], call.body),
+    GetProjectsProjectSkillsHub {
+        ("GET", "/api/projects/{project}/skills-hub", Operator),
+    }
+    PostProjectsProjectSkillsHubSources {
+        ("POST", "/api/projects/{project}/skills-hub/sources", Operator, Json("*"), "201", ""),
+    }
+    PostProjectsProjectSkillsHubSourcesIdRefresh {
+        ("POST", "/api/projects/{project}/skills-hub/sources/{id}/refresh", Operator),
+    }
+    DeleteProjectsProjectSkillsHubSourcesId {
+        ("DELETE", "/api/projects/{project}/skills-hub/sources/{id}", Operator),
+    }
+    PostProjectsProjectSkillsHubCatalogueEntryPreview {
+        ("POST", "/api/projects/{project}/skills-hub/catalogue/{entry}/preview", Operator),
+    }
+    PostProjectsProjectSkillsHubCatalogueEntryInstall {
+        ("POST", "/api/projects/{project}/skills-hub/catalogue/{entry}/install", Operator, Json("*"), "201", ""),
+    }
+    PostProjectsProjectSkillsHubInstalledIdUpdatePreview {
+        ("POST", "/api/projects/{project}/skills-hub/installed/{id}/update-preview", Operator),
+    }
+    PostProjectsProjectSkillsHubInstalledIdUpdate {
+        ("POST", "/api/projects/{project}/skills-hub/installed/{id}/update", Operator),
+    }
+    PostProjectsProjectSkillsHubInstalledIdGrant {
+        ("POST", "/api/projects/{project}/skills-hub/installed/{id}/grant", Operator),
+    }
+    DeleteProjectsProjectSkillsHubInstalledId {
+        ("DELETE", "/api/projects/{project}/skills-hub/installed/{id}", Operator),
+    }
+    PostProjectsProjectSkillsHubProposalsId {
+        ("POST", "/api/projects/{project}/skills-hub/proposals/{id}", Operator),
+    }
+}
+
+group! {
+    BestOf, |api, call, op| api.handle_best_of(Some(op), call.parts[2], &call.parts[4..], query_param(call.path, "batch").as_deref(), call.body),
+    GetCardsCardBestOf {
+        ("GET", "/api/cards/{card}/best-of", Viewer),
+    }
+    PostCardsCardBestOf {
+        ("POST", "/api/cards/{card}/best-of", Operator),
+    }
+    PostCardsCardBestOfPick {
+        ("POST", "/api/cards/{card}/best-of/pick", Operator),
+    }
+}
+
+group! {
+    Review, |api, call, op| api.handle_review(Some(op), call.parts[2], call.parts[4], &call.parts[5..], call.body, call.token),
+    GetCardsCardReviewComments {
+        ("GET", "/api/cards/{card}/review/comments", Viewer),
+    }
+    PostCardsCardReviewComments {
+        ("POST", "/api/cards/{card}/review/comments", Operator),
+    }
+    PatchCardsCardReviewCommentsId {
+        ("PATCH", "/api/cards/{card}/review/comments/{id}", Operator),
+    }
+    DeleteCardsCardReviewCommentsId {
+        ("DELETE", "/api/cards/{card}/review/comments/{id}", Operator),
+    }
+    PostCardsCardReviewRequestChanges {
+        ("POST", "/api/cards/{card}/review/request-changes", Operator),
+        ("POST", "/api/cards/{card}/review/approve", Operator),
+    }
+}
+
+group! {
+    Environment, |api, call, op| api.environment_route(Some(op), call.method, call.parts[2], &call.parts[4..], call.body),
+    GetProjectsProjectEnvironment {
+        ("GET", "/api/projects/{project}/environment", Viewer),
+        ("PUT", "/api/projects/{project}/environment", Operator),
+    }
+    GetProjectsProjectEnvironments {
+        ("GET", "/api/projects/{project}/environments", Viewer),
+    }
+    GetProjectsProjectEnvironmentsSecretRefs {
+        ("GET", "/api/projects/{project}/environments/secret-refs", Viewer),
+    }
+    PostProjectsProjectEnvironments {
+        ("POST", "/api/projects/{project}/environments", Operator),
+        ("PUT", "/api/projects/{project}/environments/{id}", Operator),
+    }
+    PostProjectsProjectEnvironmentsIdRebuild {
+        ("POST", "/api/projects/{project}/environments/{id}/rebuild", Operator),
+    }
+}
+
+group! {
+    Auth, |api, call, op| api.handle_auth(op, call.parts, call.body, call.token),
+    GetAuthState {
+        ("GET", "/api/auth/state", Viewer),
+    }
+    PostAuthSetup {
+        ("POST", "/api/auth/setup", Viewer, Json("Credentials"), "200", "AuthSession"),
+    }
+    PostAuthLogout {
+        ("POST", "/api/auth/logout", Viewer),
+    }
+    PutAuthSettings {
+        ("PUT", "/api/auth/settings", Owner),
+    }
+    GetAuthUsers {
+        ("GET", "/api/auth/users", Owner),
+    }
+    DeleteAuthUsersName {
+        ("DELETE", "/api/auth/users/{name}", Owner),
+    }
+}
+
+group! {
+    Authenticated, |api, call, op| api.handle_authenticated(op, call),
+    PostProvidersOauthStart {
+        ("POST", "/api/providers/oauth/start", Operator, Json("ProviderSignInStart"), "200", "ProviderSignIn"),
+    }
+    GetProvidersOauthCallback {
+        ("GET", "/api/providers/oauth/callback", Operator, NoBody, "200", "ProviderSignInCallback"),
+    }
+    GetProvidersOauthAttemptsId {
+        ("GET", "/api/providers/oauth/attempts/{id}", Operator, NoBody, "200", "ProviderSignIn"),
+    }
+    PostProvidersOauthAttemptsIdPaste {
+        ("POST", "/api/providers/oauth/attempts/{id}/paste", Operator, Json("ProviderSignInPaste"), "200", "ProviderSignIn"),
+    }
+    GetProvidersOauthSettings {
+        ("GET", "/api/providers/oauth/settings", Viewer, NoBody, "200", "ProviderSignInSettings"),
+    }
+    PutProvidersOauthSettingsClaude {
+        ("PUT", "/api/providers/oauth/settings/claude", Operator, Json("ClaudeSignInSwitch"), "200", "ClaudeSignInSwitch"),
+    }
+    PutProvidersOauthAppsPreset {
+        ("PUT", "/api/providers/oauth/apps/{preset}", Operator, Json("ProviderAppRegistration"), "200", "ProviderAppSaved"),
+    }
+    DeleteProvidersIdOauth {
+        ("DELETE", "/api/providers/{id}/oauth", Operator, NoBody, "200", "ProviderSignOut"),
+    }
+    PutPhoneGitCredential {
+        ("PUT", "/api/phone/git-credential", Admin),
+    }
+    PostCardsCardPublishBranch {
+        ("POST", "/api/cards/{card}/publish/branch", Operator),
+    }
+    PostGoalsIdRun {
+        ("POST", "/api/goals/{id}/run", Operator),
+        ("POST", "/api/goals/{id}/note", Operator),
+        ("POST", "/api/goals/{id}/pause", Operator),
+        ("POST", "/api/goals/{id}/resume", Operator),
+        ("POST", "/api/goals/{id}/complete", Operator),
+        ("POST", "/api/goals/{id}/abandon", Operator),
+    }
+}

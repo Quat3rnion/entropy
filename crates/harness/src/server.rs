@@ -23,6 +23,7 @@ mod trajectories;
 mod transfers;
 
 use routes::Inner;
+use routes::Socket;
 
 // Temporary bridge for the router inventory while areas move into the catalogue.
 #[doc(hidden)]
@@ -87,59 +88,39 @@ impl Api {
     }
 
     /// Handle one API call. Returns (status, JSON body).
-    fn handle_inner(&self, method: &str, path: &str, body: &str) -> (u16, String) {
-        let route = path.split('?').next().unwrap_or(path);
-        let parts: Vec<&str> = route.trim_matches('/').split('/').collect();
-        if let Some(entry) = routes::MESSAGING
-            .iter()
-            .find(|entry| entry.matches(method, &parts))
-        {
-            return entry.dispatch(
-                self,
-                &routes::Call {
-                    parts: &parts,
-                    method,
-                    path,
-                    body,
-                },
-            );
-        }
-        if let Some(entry) = routes::inner(method, &parts) {
-            return entry.dispatch(
-                self,
-                &routes::Call {
-                    method,
-                    parts: &parts,
-                    path,
-                    body,
-                },
-            );
-        }
-        match (method, parts.as_slice()) {
-            (method, ["api", area @ ("hosts" | "runbooks"), rest @ ..]) => {
-                self.handle_hosts(method, area, rest, body)
+    fn unknown_route(&self, call: &routes::Call<'_>) -> (u16, String) {
+        let routes::Call {
+            method,
+            parts,
+            path,
+            body,
+            token,
+        } = *call;
+        match parts {
+            ["api", "hosts" | "runbooks", rest @ ..] => self.handle_hosts(None, body, rest),
+            ["api", "projects", project, "recipes", rest @ ..] => {
+                self.handle_recipes(None, project, rest, body)
             }
-            (method, ["api", "projects", project, "recipes", rest @ ..]) => {
-                self.handle_recipes(method, project, rest, body)
+            ["api", "projects", project, "environments" | "environment", rest @ ..] => {
+                self.environment_route(None, method, project, rest, body)
             }
-            (
-                method,
-                ["api", "projects", project, area @ ("environments" | "environment"), rest @ ..],
-            ) => self.environment_route(method, project, area, rest, body),
-            (method, ["api", "projects", project, "profiles", rest @ ..]) => {
-                self.handle_profiles(method, project, rest, body)
+            ["api", "projects", project, "profiles", rest @ ..] => {
+                self.handle_profiles(None, project, rest, body)
             }
-            (method, ["api", "projects", project, "skills-hub", rest @ ..]) => {
-                self.handle_skills_hub(method, project, rest, body)
+            ["api", "projects", project, "skills-hub", rest @ ..] => {
+                self.handle_skills_hub(None, project, rest, body)
             }
-            (method, ["api", "cards", card, "best-of", rest @ ..]) => self.handle_best_of(
-                method,
+            ["api", "cards", card, "best-of", rest @ ..] => self.handle_best_of(
+                None,
                 card,
                 rest,
                 query_param(path, "batch").as_deref(),
                 body,
             ),
-            _ => (404, json!({"error": "not found"}).to_string()),
+            ["api", "cards", card, "review", action, rest @ ..] => {
+                self.handle_review(None, card, action, rest, body, token)
+            }
+            _ => not_found("not found"),
         }
     }
 
@@ -3966,15 +3947,38 @@ impl Api {
                 return refusal;
             }
         }
-        if let Some(answer) = self.handle_auth(method, route, body, token) {
-            return answer;
+        let call = routes::Call {
+            method,
+            parts: &parts,
+            path,
+            body,
+            token,
+        };
+        match routes::find(method, route, &parts) {
+            Some(entry) => entry.dispatch(self, &call),
+            None => self.unknown_route(&call),
         }
+    }
+
+    fn handle_authenticated(
+        &self,
+        operation: routes::Authenticated,
+        call: &routes::Call<'_>,
+    ) -> (u16, String) {
+        use routes::Authenticated::*;
+        let routes::Call {
+            parts,
+            path,
+            body,
+            token,
+            ..
+        } = *call;
         let oauth = &self.provider_sign_ins;
         let providers = &self.controller.providers;
         let caller = || self.provider_oauth_caller(token);
         use crate::provider_oauth;
-        match (method, parts.as_slice()) {
-            ("POST", ["api", "providers", "oauth", "start"]) => {
+        match operation {
+            PostProvidersOauthStart => {
                 let caller = match caller() {
                     Ok(c) => c,
                     Err(refusal) => return refusal,
@@ -3984,7 +3988,7 @@ impl Api {
                 };
                 oauth_result(oauth.start(providers.clone(), caller, input))
             }
-            ("GET", ["api", "providers", "oauth", "callback"]) => {
+            GetProvidersOauthCallback => {
                 // A cross-site redirect cannot carry the Strict panel cookie.
                 // The one-time state identifies an attempt initiated by a
                 // still-authorized operator, and its verifier never leaves us.
@@ -3998,14 +4002,16 @@ impl Api {
                     Err(_) => bad("This sign-in callback is not valid or has expired."),
                 }
             }
-            ("GET", ["api", "providers", "oauth", "attempts", id]) => {
+            GetProvidersOauthAttemptsId => {
+                let id = &parts[4];
                 let caller = match caller() {
                     Ok(c) => c,
                     Err(refusal) => return refusal,
                 };
                 oauth_result(oauth.status(id, &caller.principal))
             }
-            ("POST", ["api", "providers", "oauth", "attempts", id, "paste"]) => {
+            PostProvidersOauthAttemptsIdPaste => {
+                let id = &parts[4];
                 let caller = match caller() {
                     Ok(c) => c,
                     Err(refusal) => return refusal,
@@ -4018,10 +4024,8 @@ impl Api {
                     payload["redirect"].as_str().unwrap_or(""),
                 ))
             }
-            ("GET", ["api", "providers", "oauth", "settings"]) => {
-                oauth_result(provider_oauth::settings(providers))
-            }
-            ("PUT", ["api", "providers", "oauth", "settings", "claude"]) => {
+            GetProvidersOauthSettings => oauth_result(provider_oauth::settings(providers)),
+            PutProvidersOauthSettingsClaude => {
                 if let Err(refusal) = caller() {
                     return refusal;
                 }
@@ -4034,7 +4038,8 @@ impl Api {
                         .map(|_| json!({"enabled":allowed})),
                 )
             }
-            ("PUT", ["api", "providers", "oauth", "apps", preset]) => {
+            PutProvidersOauthAppsPreset => {
+                let preset = &parts[4];
                 if let Err(refusal) = caller() {
                     return refusal;
                 }
@@ -4043,28 +4048,34 @@ impl Api {
                 };
                 oauth_result(provider_oauth::configure(providers, preset, input))
             }
-            ("DELETE", ["api", "providers", id, "oauth"]) => {
+            DeleteProvidersIdOauth => {
+                let id = &parts[2];
                 if let Err(refusal) = caller() {
                     return refusal;
                 }
                 oauth_result(oauth.sign_out(providers, id))
             }
-            ("POST", ["api", "messages"]) => self.send_json_message(body, token),
-            ("PUT", ["api", "phone", "git-credential"]) if self.controller.on_phone() => {
+            PutPhoneGitCredential => {
+                if !(self.controller.on_phone()) {
+                    return not_found("not found");
+                }
                 let value = parse_json(body);
                 self.controller
                     .save_phone_git_credential(&value)
                     .map_or_else(|err| bad(&err), |()| ok(json!({"stored":true})))
             }
-            ("POST", ["api", "cards", card, "publish", "branch"]) if self.controller.on_phone() => {
+            PostCardsCardPublishBranch => {
+                if !(self.controller.on_phone()) {
+                    return not_found("not found");
+                }
+                let card = &parts[2];
                 self.controller
                     .publish_phone_branch(card, &parse_json(body))
                     .map_or_else(|err| bad(&err), ok)
             }
-            (
-                "POST",
-                ["api", "goals", id, action @ ("run" | "note" | "pause" | "resume" | "complete" | "abandon")],
-            ) => {
+            PostGoalsIdRun => {
+                let action = &parts[3];
+                let id = &parts[2];
                 let principal =
                     token.and_then(|token| self.controller.auth.session(token).ok().flatten());
                 let author = principal
@@ -4076,10 +4087,6 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            (method, ["api", "cards", card, "review", action, rest @ ..]) => {
-                self.handle_review(method, card, action, rest, body, token)
-            }
-            _ => self.handle_inner(method, path, body),
         }
     }
 
@@ -4195,24 +4202,27 @@ impl Api {
 
     fn handle_best_of(
         &self,
-        method: &str,
+        operation: Option<crate::server::routes::BestOf>,
         card: &str,
         rest: &[&str],
         batch: Option<&str>,
         body: &str,
     ) -> (u16, String) {
         use crate::board::BoardError;
+        use crate::server::routes::BestOf::*;
         let controller = &self.controller;
-        let result = match (method, rest) {
-            ("GET", []) => crate::best_of::view(controller, card, batch).map(|v| (200, v)),
-            ("POST", []) => {
+        let result = match operation {
+            Some(GetCardsCardBestOf) => {
+                crate::best_of::view(controller, card, batch).map(|v| (200, v))
+            }
+            Some(PostCardsCardBestOf) => {
                 let input = match serde_json::from_str(body) {
                     Ok(input) => input,
                     Err(e) => return bad(&e.to_string()),
                 };
                 crate::best_of::start(controller, card, input).map(|v| (202, v))
             }
-            ("POST", ["pick"]) => {
+            Some(PostCardsCardBestOfPick) => {
                 #[derive(serde::Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct Pick {
@@ -4232,7 +4242,7 @@ impl Api {
                     })
                     .map(|v| (200, v))
             }
-            _ => return not_found("not found"),
+            None => return not_found("not found"),
         };
         match result {
             Ok((code, v)) => (code, v.to_string()),
@@ -4244,7 +4254,7 @@ impl Api {
 
     fn handle_review(
         &self,
-        method: &str,
+        operation: Option<crate::server::routes::Review>,
         card: &str,
         action: &str,
         rest: &[&str],
@@ -4253,6 +4263,7 @@ impl Api {
     ) -> (u16, String) {
         use crate::board::{review::Reviewer, BoardError};
         use crate::policy::Policy;
+        use crate::server::routes::Review::*;
         let board = &self.controller.board;
         let actor = match token
             .map(|token| self.controller.auth.session(token))
@@ -4272,15 +4283,15 @@ impl Api {
             },
             None => return (401, json!({"error": "sign in required"}).to_string()),
         };
-        let result = match (method, action, rest) {
-            ("GET", "comments", []) => board.review_state(card).map(|mut state| {
+        let result = match operation {
+            Some(GetCardsCardReviewComments) => board.review_state(card).map(|mut state| {
                 if self.controller.on_phone() {
                     state["phone_branch"] =
                         json!(self.controller.phone_branch_status(card, &state));
                 }
                 ok(state)
             }),
-            ("POST", "comments", []) => {
+            Some(PostCardsCardReviewComments) => {
                 let new = match serde_json::from_str(body) {
                     Ok(new) => new,
                     Err(err) => return bad(&err.to_string()),
@@ -4289,7 +4300,8 @@ impl Api {
                     .add_review_comment(card, new, actor)
                     .map(|row| (201, json!(row).to_string()))
             }
-            ("PATCH", "comments", [id]) => {
+            Some(PatchCardsCardReviewCommentsId) => {
+                let id = &rest[0];
                 let patch = match serde_json::from_str(body) {
                     Ok(patch) => patch,
                     Err(err) => return bad(&err.to_string()),
@@ -4298,10 +4310,13 @@ impl Api {
                     .update_review_comment(card, id, patch, actor)
                     .map(|row| ok(json!(row)))
             }
-            ("DELETE", "comments", [id]) => board
-                .delete_review_comment(card, id, actor)
-                .map(|()| ok(json!({"deleted": true}))),
-            ("POST", action @ ("request-changes" | "approve"), []) => {
+            Some(DeleteCardsCardReviewCommentsId) => {
+                let id = &rest[0];
+                board
+                    .delete_review_comment(card, id, actor)
+                    .map(|()| ok(json!({"deleted": true})))
+            }
+            Some(PostCardsCardReviewRequestChanges) => {
                 #[derive(serde::Deserialize)]
                 struct Decision {
                     attempt_id: Option<String>,
@@ -4351,7 +4366,7 @@ impl Api {
                 }
                 .map(|card| ok(json!(card)))
             }
-            _ => return not_found("not found"),
+            None => return not_found("not found"),
         };
         result.unwrap_or_else(|err| match err {
             BoardError::NotFound(_) => not_found(&err.to_string()),
@@ -4378,28 +4393,29 @@ impl Api {
 
     fn environment_route(
         &self,
+        operation: Option<crate::server::routes::Environment>,
         method: &str,
         project: &str,
-        area: &str,
         rest: &[&str],
         body: &str,
     ) -> (u16, String) {
+        use crate::server::routes::Environment::*;
         let controller = &self.controller;
         let row = match controller.board.project(project) {
             Ok(row) => row,
             Err(error) => return not_found(&error.to_string()),
         };
         let store = &controller.environments;
-        let result = match (area, method, rest) {
-            ("environment", "GET" | "PUT", []) => {
+        let result = match operation {
+            Some(GetProjectsProjectEnvironment) => {
                 return self.environment_selection(method, project, project, body);
             }
-            ("environments", "GET", []) => store.list(project).map(|rows| json!(rows)),
-            ("environments", "GET", ["secret-refs"]) => controller
+            Some(GetProjectsProjectEnvironments) => store.list(project).map(|rows| json!(rows)),
+            Some(GetProjectsProjectEnvironmentsSecretRefs) => controller
                 .secrets
                 .named_refs(project)
                 .map(|refs| json!(refs)),
-            ("environments", "POST", []) | ("environments", "PUT", [_]) => {
+            Some(PostProjectsProjectEnvironments) => {
                 let definition = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(error) => return bad(&error.to_string()),
@@ -4410,7 +4426,8 @@ impl Api {
                     Err(error) => bad(&error),
                 };
             }
-            ("environments", "POST", [id, "rebuild"]) => {
+            Some(PostProjectsProjectEnvironmentsIdRebuild) => {
+                let id = &rest[0];
                 let Some(directory) = row.directory else {
                     return bad("Enroll a project checkout before you build an environment.");
                 };
@@ -4430,7 +4447,7 @@ impl Api {
                             .map(|()| json!({"built":true}))
                     })
             }
-            _ => return not_found("not found"),
+            None => return not_found("not found"),
         };
         match result {
             Ok(value) => ok(value),
@@ -4564,23 +4581,23 @@ impl Api {
     /// Auth routes that need the caller's session token.
     fn handle_auth(
         &self,
-        method: &str,
-        route: &str,
+        operation: routes::Auth,
+        parts: &[&str],
         body: &str,
         token: Option<&str>,
-    ) -> Option<(u16, String)> {
+    ) -> (u16, String) {
+        use routes::Auth::*;
         let auth = &self.controller.auth;
         let me = token.and_then(|token| auth.session(token).ok().flatten());
         let payload = || serde_json::from_str::<Value>(body).unwrap_or(json!({}));
-        let parts: Vec<_> = route.split('/').skip(1).collect();
-        let result = match (method, parts.as_slice()) {
-            ("GET", ["api", "auth", "state"]) => ok(json!({
+        match operation {
+            GetAuthState => ok(json!({
                 "required": self.auth_required(),
                 "env_forced": self.require_auth,
                 "has_users": auth.has_users().unwrap_or(false),
                 "principal": me,
             })),
-            ("POST", ["api", "auth", "setup"]) => {
+            PostAuthSetup => {
                 let payload = payload();
                 match auth.setup_owner(
                     payload["name"].as_str().unwrap_or(""),
@@ -4594,36 +4611,37 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "auth", "logout"]) => {
+            PostAuthLogout => {
                 if let Some(token) = token {
                     let _ = auth.revoke(token);
                 }
                 ok(json!({"signed_out": true}))
             }
-            ("PUT", ["api", "auth", "settings"]) => {
+            PutAuthSettings => {
                 let required = payload()["required"].as_bool().unwrap_or(false);
                 if !required && self.require_auth {
-                    return Some((
+                    return (
                         409,
                         json!({"error": "ENTROPY_REQUIRE_AUTH forces sign-in on"}).to_string(),
-                    ));
+                    );
                 }
                 if !required && self.controller.hosts.enrolled().unwrap_or(true) {
-                    return Some((
+                    return (
                         409,
                         json!({"error":"Sign-in stays on while hosts are enrolled."}).to_string(),
-                    ));
+                    );
                 }
                 match auth.set_required(required) {
                     Ok(()) => ok(json!({"required": self.auth_required()})),
                     Err(err) => (409, json!({"error": err}).to_string()),
                 }
             }
-            ("GET", ["api", "auth", "users"]) => match auth.principals() {
+            GetAuthUsers => match auth.principals() {
                 Ok(users) => ok(json!(users)),
                 Err(err) => bad(&err),
             },
-            ("DELETE", ["api", "auth", "users", name]) => {
+            DeleteAuthUsersName => {
+                let name = &parts[3];
                 let name = percent_decode(name);
                 match auth.remove_principal(&name) {
                     Ok(true) => ok(json!({"removed": name})),
@@ -4631,9 +4649,7 @@ impl Api {
                     Err(err) => (409, json!({"error": err}).to_string()),
                 }
             }
-            _ => return None,
-        };
-        Some(result)
+        }
     }
 
     pub fn handle(&self, method: &str, path: &str, body: &str) -> (u16, String) {
@@ -5014,8 +5030,9 @@ impl Api {
             });
         let route = path.split('?').next().unwrap_or(&path).to_string();
         let parts: Vec<_> = route.split('/').skip(1).collect();
-        let lane = http_lane(&method, &parts);
-        if let HttpLane::PhonePatch(card) = lane {
+        let lane = routes::socket(&method, &parts);
+        if let Some(Socket::PhonePatch) = lane {
+            let card = parts[2];
             if !self.controller.on_phone() {
                 let (status, text) = not_found("not found");
                 let _ = request.respond(json_response(status, text));
@@ -5037,17 +5054,19 @@ impl Api {
             let _ = request.respond(response);
             return;
         }
-        if matches!(lane, HttpLane::Message) {
+        if matches!(lane, Some(Socket::Message)) {
             self.respond_to_message(request, token.as_deref());
             return;
         }
-        if let HttpLane::Transfer(id) = lane {
+        if let Some(Socket::Transfer) = lane {
+            let id = parts[2];
             self.respond_with_transfer(request, &route, id, token.as_deref());
             return;
         }
         let mut body = String::new();
         let _ = request.as_reader().read_to_string(&mut body);
-        if let HttpLane::RunStream(card) = lane {
+        if let Some(Socket::RunStream) = lane {
+            let card = parts[2];
             if let Err((status, text)) = self.authorize("GET", &route, token.as_deref()) {
                 let _ = request.respond(json_response(status, text));
             } else if let Some(stream) = self.controller.card_streams.active(card) {
@@ -5057,7 +5076,7 @@ impl Api {
             }
             return;
         }
-        if matches!(lane, HttpLane::ChatStream) {
+        if matches!(lane, Some(Socket::ChatStream)) {
             // Authorize exactly like any other route before streaming.
             if let Err((status, text)) = self.authorize("POST", &route, token.as_deref()) {
                 let _ = request.respond(json_response(status, text));
@@ -5099,7 +5118,8 @@ impl Api {
         }
         // Browser screenshots are PNG files, served by id only after the
         // same sign-in and role check as every other read.
-        if let HttpLane::Attachment(id) = lane {
+        if let Some(Socket::Attachment) = lane {
+            let id = parts[2];
             let response = match self.authorize("GET", &route, token.as_deref()) {
                 Ok(()) => self.attachment_content(id),
                 Err((status, text)) => json_response(status, text),
@@ -5114,7 +5134,8 @@ impl Api {
             let _ = request.respond(response);
             return;
         }
-        if let HttpLane::Screenshot(id) = lane {
+        if let Some(Socket::Screenshot) = lane {
+            let id = parts[2];
             if let Err((status, text)) = self.authorize("GET", &route, token.as_deref()) {
                 let _ = request.respond(json_response(status, text));
                 return;
@@ -5246,35 +5267,6 @@ fn phone_endpoint_forbidden(method: &str, parts: &[&str]) -> bool {
         ["api", "plugins", id, ..] if method != "GET" => *id != crate::web_search::bundled::ID,
         ["api", "plugins"] => method != "GET",
         _ => false,
-    }
-}
-
-#[derive(Clone, Copy)]
-enum HttpLane<'a> {
-    Message,
-    Transfer(&'a str),
-    RunStream(&'a str),
-    ChatStream,
-    Attachment(&'a str),
-    Screenshot(&'a str),
-    PhonePatch(&'a str),
-    Json,
-}
-
-fn http_lane<'a>(method: &str, parts: &[&'a str]) -> HttpLane<'a> {
-    match (method, parts) {
-        ("POST", ["api", "messages"]) => HttpLane::Message,
-        ("GET", ["api", "transfers", id, "content"]) if !id.is_empty() => HttpLane::Transfer(id),
-        ("GET", ["api", "cards", card, "run-stream"]) if !card.is_empty() => {
-            HttpLane::RunStream(card)
-        }
-        ("POST", ["api", "chat", "stream"]) => HttpLane::ChatStream,
-        ("GET", ["api", "attachments", id, "content"]) if !id.is_empty() => {
-            HttpLane::Attachment(id)
-        }
-        ("GET", ["api", "screenshots", id]) => HttpLane::Screenshot(id),
-        ("GET", ["api", "cards", card, "review", "patch"]) => HttpLane::PhonePatch(card),
-        _ => HttpLane::Json,
     }
 }
 

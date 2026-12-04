@@ -4,47 +4,74 @@ use crate::hosts;
 impl Api {
     pub(super) fn handle_hosts(
         &self,
-        method: &str,
-        area: &str,
-        rest: &[&str],
+        operation: Option<crate::server::routes::Hosts>,
         body: &str,
+        rest: &[&str],
     ) -> (u16, String) {
+        use crate::server::routes::Hosts::*;
         let c = &self.controller;
-        let result = match (method, area, rest) {
-            ("GET", "hosts", []) => hosts::list(c),
-            ("GET", "hosts", ["keys"]) => hosts::keys(c),
-            ("GET", "hosts", [id]) => hosts::get(c, id),
-            ("POST", "hosts", []) => {
+        let result = match operation {
+            Some(GetHosts) => hosts::list(c),
+            Some(GetHostsKeys) => hosts::keys(c),
+            Some(GetHostsId) => {
+                let id = &rest[0];
+                hosts::get(c, id)
+            }
+            Some(PostHosts) => {
                 return respond(
                     input(body).and_then(|request| hosts::create(c, request)),
                     201,
                 )
             }
-            ("POST", "hosts", [id, "scan-key"]) => hosts::scan(c, id),
-            ("POST", "hosts", [id, "confirm-key"]) => input::<ConfirmKey>(body)
-                .and_then(|request| hosts::confirm(c, id, &request.fingerprint)),
-            ("POST", "hosts", [id, "probes"]) => {
+            Some(PostHostsIdScanKey) => {
+                let id = &rest[0];
+                hosts::scan(c, id)
+            }
+            Some(PostHostsIdConfirmKey) => {
+                let id = &rest[0];
+                input::<ConfirmKey>(body)
+                    .and_then(|request| hosts::confirm(c, id, &request.fingerprint))
+            }
+            Some(PostHostsIdProbes) => {
+                let id = &rest[0];
                 return respond(
                     input(body).and_then(|request| hosts::add_probe(c, id, request)),
                     201,
-                )
+                );
             }
-            ("POST", "hosts", [host, "probes", probe, "run"]) => hosts::run_probe(c, host, probe),
-            ("GET", "runbooks", [card]) => hosts::get_run(c, card),
-            ("POST", "runbooks", ["dry-run"]) => {
+            Some(PostHostsHostProbesProbeRun) => {
+                let probe = &rest[2];
+                let host = &rest[0];
+                hosts::run_probe(c, host, probe)
+            }
+            Some(GetRunbooksCard) => {
+                let card = &rest[0];
+                hosts::get_run(c, card)
+            }
+            Some(PostRunbooksDryRun) => {
                 return respond(
                     input(body).and_then(|request| hosts::start_recipe(c, request)),
                     201,
                 )
             }
-            ("POST", "runbooks", [card, "approve"]) => {
+            Some(PostRunbooksCardApprove) => {
+                let card = &rest[0];
                 input(body).and_then(|request| hosts::approve(c, card, request))
             }
-            ("POST", "runbooks", [card, "apply"]) => hosts::apply(c, card),
-            ("POST", "runbooks", [card, "rollback", "prepare"]) => hosts::prepare_rollback(c, card),
-            ("POST", "runbooks", [card, "rollback", "confirm"]) => input::<ConfirmRollback>(body)
-                .and_then(|request| hosts::rollback(c, card, &request.challenge)),
-            _ => return not_found("Unknown host or runbook route."),
+            Some(PostRunbooksCardApply) => {
+                let card = &rest[0];
+                hosts::apply(c, card)
+            }
+            Some(PostRunbooksCardRollbackPrepare) => {
+                let card = &rest[0];
+                hosts::prepare_rollback(c, card)
+            }
+            Some(PostRunbooksCardRollbackConfirm) => {
+                let card = &rest[0];
+                input::<ConfirmRollback>(body)
+                    .and_then(|request| hosts::rollback(c, card, &request.challenge))
+            }
+            None => return not_found("Unknown host or runbook route."),
         };
         respond(result, 200)
     }

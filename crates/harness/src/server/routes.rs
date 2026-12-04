@@ -1,7 +1,7 @@
 //! One declaration per operation. The catalogue owns route matching; the
 //! handler owns the operation and its business rules.
 
-use super::Api;
+use super::{not_found, Api};
 use crate::auth::Role;
 
 #[derive(Clone, Copy)]
@@ -21,6 +21,7 @@ pub(super) struct Call<'a> {
     pub method: &'a str,
     pub path: &'a str,
     pub body: &'a str,
+    pub token: Option<&'a str>,
 }
 
 pub(super) struct Route {
@@ -29,7 +30,19 @@ pub(super) struct Route {
     pub role: Role,
     pub request: RequestShape,
     pub response: ResponseShape,
+    pub socket: Option<Socket>,
     handler: Handler,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Socket {
+    Message,
+    Transfer,
+    RunStream,
+    ChatStream,
+    Attachment,
+    Screenshot,
+    PhonePatch,
 }
 
 #[derive(Clone, Copy)]
@@ -65,10 +78,33 @@ impl Route {
     }
 }
 
-use RequestShape::{Json, None};
+use RequestShape::{Json, None as NoBody};
 use Role::Operator;
 
+macro_rules! request_shape {
+    ("GET") => {
+        NoBody
+    };
+    ("DELETE") => {
+        NoBody
+    };
+    ($method:tt) => {
+        Json("*")
+    };
+}
+
 macro_rules! route {
+    ($method:tt, $path:literal, $role:expr, $handler:expr) => {
+        route!(
+            $method,
+            $path,
+            $role,
+            request_shape!($method),
+            "2XX",
+            "",
+            $handler
+        )
+    };
     ($method:literal, $path:literal, $role:expr, $input:expr, $status:literal, $output:literal, $handler:expr) => {
         Route {
             method: $method,
@@ -79,9 +115,93 @@ macro_rules! route {
                 status: $status,
                 schema: $output,
             },
+            socket: Option::None,
             handler: Handler::Function($handler),
         }
     };
+}
+
+macro_rules! socket {
+    ($lane:ident, $($route:tt)*) => {
+        Route { socket: Some(Socket::$lane), ..route!($($route)*) }
+    };
+}
+
+static SOCKET_ROUTES: &[Route] = &[
+    socket!(Message, "POST", "/api/messages", Operator, |api, call| api
+        .send_json_message(call.body, call.token)),
+    socket!(
+        Transfer,
+        "GET",
+        "/api/transfers/{id}/content",
+        Role::Viewer,
+        NoBody,
+        "200",
+        "#binary",
+        socket_only
+    ),
+    socket!(
+        RunStream,
+        "GET",
+        "/api/cards/{card}/run-stream",
+        Role::Viewer,
+        NoBody,
+        "200",
+        "#stream",
+        socket_only
+    ),
+    socket!(
+        ChatStream,
+        "POST",
+        "/api/chat/stream",
+        Operator,
+        Json("ChatRequest"),
+        "200",
+        "#stream",
+        socket_only
+    ),
+    socket!(
+        Attachment,
+        "GET",
+        "/api/attachments/{id}/content",
+        Role::Viewer,
+        NoBody,
+        "200",
+        "#binary",
+        socket_only
+    ),
+    socket!(
+        Screenshot,
+        "GET",
+        "/api/screenshots/{id}",
+        Role::Viewer,
+        NoBody,
+        "200",
+        "#png",
+        socket_only
+    ),
+    socket!(
+        PhonePatch,
+        "GET",
+        "/api/cards/{card}/review/patch",
+        Role::Viewer,
+        socket_only
+    ),
+];
+
+fn socket_only(_: &Api, _: &Call<'_>) -> (u16, String) {
+    not_found("not found")
+}
+
+pub(super) fn socket(method: &str, parts: &[&str]) -> Option<Socket> {
+    SOCKET_ROUTES.iter().find_map(|route| {
+        let socket = route.socket?;
+        let nonempty_id = matches!(
+            socket,
+            Socket::Transfer | Socket::RunStream | Socket::Attachment
+        );
+        (route.matches(method, parts) && (!nonempty_id || !parts[2].is_empty())).then_some(socket)
+    })
 }
 
 pub(super) static MESSAGING: &[Route] = &[
@@ -89,7 +209,7 @@ pub(super) static MESSAGING: &[Route] = &[
         "GET",
         "/api/messaging",
         Operator,
-        None,
+        NoBody,
         "200",
         "MessagingStatus",
         |api, _| api.messaging_status()
@@ -107,7 +227,7 @@ pub(super) static MESSAGING: &[Route] = &[
         "DELETE",
         "/api/messaging/{platform}",
         Operator,
-        None,
+        NoBody,
         "200",
         "MessagingConnection",
         |api, req| api.messaging_disconnect(req.parts[2])
@@ -142,16 +262,45 @@ pub(super) static MESSAGING: &[Route] = &[
 ];
 
 mod inner;
+mod outer;
 pub(super) use inner::Inner;
+pub(super) use outer::{
+    Auth, Authenticated, BestOf, Environment, Hosts, Profiles, Recipes, Review, SkillsHub,
+};
 
-pub(super) fn operations() -> impl Iterator<Item = &'static Route> {
-    MESSAGING.iter().chain(inner::ROUTES)
+// The Strict-cookie auth helpers used the raw path; normal JSON routes
+// accept a trailing slash. Keep those two matching rules at this seam.
+pub(super) fn find(method: &str, path: &str, parts: &[&str]) -> Option<&'static Route> {
+    let auth = if path.strip_prefix('/').is_some_and(|p| !p.ends_with('/')) {
+        Auth::ROUTES
+    } else {
+        &[]
+    };
+    auth.iter()
+        .chain(ordinary())
+        .find(|route| route.matches(method, parts))
 }
 
-pub(super) fn inner(method: &str, parts: &[&str]) -> Option<&'static Route> {
-    inner::ROUTES
-        .iter()
-        .find(|route| route.matches(method, parts))
+pub(super) fn operations() -> impl Iterator<Item = &'static Route> {
+    Auth::ROUTES.iter().chain(ordinary())
+}
+
+fn ordinary() -> impl Iterator<Item = &'static Route> {
+    [
+        Authenticated::ROUTES,
+        Review::ROUTES,
+        SOCKET_ROUTES,
+        MESSAGING,
+        inner::ROUTES,
+        Hosts::ROUTES,
+        Recipes::ROUTES,
+        Profiles::ROUTES,
+        SkillsHub::ROUTES,
+        BestOf::ROUTES,
+        Environment::ROUTES,
+    ]
+    .into_iter()
+    .flatten()
 }
 
 #[cfg(test)]

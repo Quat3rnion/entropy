@@ -4,11 +4,12 @@ use crate::{recipes, scheduler::ScheduleTarget};
 impl Api {
     pub(super) fn handle_recipes(
         &self,
-        method: &str,
+        operation: Option<crate::server::routes::Recipes>,
         project: &str,
         rest: &[&str],
         body: &str,
     ) -> (u16, String) {
+        use crate::server::routes::Recipes::*;
         let c = &self.controller;
         let request = || {
             if body.trim().is_empty() {
@@ -18,12 +19,14 @@ impl Api {
             }
         };
         let result = (|| -> Result<(u16, Value), String> {
-            match (method, rest) {
-                ("GET", []) => recipes::list(c, project).map(|value| (200, value)),
-                ("GET", ["references"]) => {
+            match operation {
+                Some(GetProjectsProjectRecipes) => {
+                    recipes::list(c, project).map(|value| (200, value))
+                }
+                Some(GetProjectsProjectRecipesReferences) => {
                     recipes::reference_view(c, project).map(|value| (200, value))
                 }
-                ("GET", ["schedules"]) => {
+                Some(GetProjectsProjectRecipesSchedules) => {
                     let rows: Vec<_> = c
                         .schedules
                         .list(Some(project))?
@@ -32,8 +35,9 @@ impl Api {
                         .collect();
                     Ok((200, json!(rows)))
                 }
-                ("POST", ["schedules", id, action @ ("run" | "enable")])
-                | ("DELETE", ["schedules", id, action @ "delete"]) => {
+                Some(PostProjectsProjectRecipesSchedulesIdRun) => {
+                    let action = &rest[2];
+                    let id = &rest[1];
                     let Some(schedule) = c.schedules.get(id)?.filter(|s| {
                         s.project_id == project && matches!(s.target, ScheduleTarget::Recipe { .. })
                     }) else {
@@ -57,29 +61,34 @@ impl Api {
                         }
                     }
                 }
-                ("GET", [name]) => recipes::detail(c, project, name).map(|value| (200, value)),
-                ("POST", ["validate"]) => {
+                Some(GetProjectsProjectRecipesName) => {
+                    let name = &rest[0];
+                    recipes::detail(c, project, name).map(|value| (200, value))
+                }
+                Some(PostProjectsProjectRecipesValidate) => {
                     let payload = request()?;
                     let source = payload["source"]
                         .as_str()
                         .ok_or("source must be TOML text")?;
                     recipes::validate(c, project, source).map(|value| (200, value))
                 }
-                ("PUT", [name]) => {
+                Some(PutProjectsProjectRecipesName) => {
+                    let name = &rest[0];
                     let payload = request()?;
                     let source = payload["source"]
                         .as_str()
                         .ok_or("source must be TOML text")?;
                     recipes::save(c, project, name, source).map(|value| (200, value))
                 }
-                ("POST", []) => {
+                Some(PostProjectsProjectRecipes) => {
                     let payload = request()?;
                     let source = payload["source"]
                         .as_str()
                         .ok_or("source must be TOML text")?;
                     recipes::create(c, project, source).map(|value| (201, value))
                 }
-                ("POST", [name, "run"]) => {
+                Some(PostProjectsProjectRecipesNameRun) => {
+                    let name = &rest[0];
                     let mut payload = request()?;
                     let input = recipes::parameters(
                         payload
@@ -108,7 +117,8 @@ impl Api {
                     let card = c.board.card(&card.id).map_err(|e| e.to_string())?;
                     Ok((201, json!({"card":card,"outcome":outcome})))
                 }
-                ("POST", [name, "schedule"]) => {
+                Some(PostProjectsProjectRecipesNameSchedule) => {
+                    let name = &rest[0];
                     let mut payload = request()?;
                     let input = recipes::parameters(
                         payload
@@ -120,7 +130,7 @@ impl Api {
                     recipes::schedule(c, project, name, input, kind)
                         .map(|schedule| (201, json!(schedule)))
                 }
-                _ => Ok((404, json!({"error":"not found"}))),
+                None => Ok((404, json!({"error":"not found"}))),
             }
         })();
         result.map_or_else(

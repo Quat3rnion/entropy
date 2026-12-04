@@ -3,10 +3,10 @@ use crate::auth::Role::{Admin, Owner, Viewer};
 
 macro_rules! shape {
     ("GET") => {
-        None
+        NoBody
     };
     ("DELETE") => {
-        None
+        NoBody
     };
     ($method:tt) => {
         Json("*")
@@ -27,6 +27,7 @@ macro_rules! row {
                 status: $status,
                 schema: $output,
             },
+            socket: None,
             handler: Handler::Inner(Inner::$op),
         }
     };
@@ -76,7 +77,7 @@ operations! {
         ("GET", "/api/projects/{project}/repo-map", Viewer),
     }
     GetProjects {
-        ("GET", "/api/projects", Viewer, None, "200", "Project[]"),
+        ("GET", "/api/projects", Viewer, NoBody, "200", "Project[]"),
     }
     GetProjectsProjectContext {
         ("GET", "/api/projects/{project}/context", Viewer),
@@ -134,7 +135,7 @@ operations! {
         ("POST", "/api/projects/{project}/location", Operator),
     }
     GetProjectsProjectCards {
-        ("GET", "/api/projects/{project}/cards", Viewer, None, "200", "Card[]"),
+        ("GET", "/api/projects/{project}/cards", Viewer, NoBody, "200", "Card[]"),
     }
     PostProjectsProjectCards {
         ("POST", "/api/projects/{project}/cards", Operator, Json("NewCard"), "201", "Card"),
@@ -207,7 +208,7 @@ operations! {
         ("POST", "/api/cards/{card}/move", Operator),
     }
     GetCardsCard {
-        ("GET", "/api/cards/{card}", Viewer, None, "200", "Card"),
+        ("GET", "/api/cards/{card}", Viewer, NoBody, "200", "Card"),
     }
     PutCardsCardProfile {
         ("PUT", "/api/cards/{card}/profile", Operator),
@@ -241,7 +242,7 @@ operations! {
         ("GET", "/api/cards/{card}/budget", Viewer),
     }
     GetCardsIdSpending {
-        ("GET", "/api/cards/{id}/spending", Viewer, None, "200", "SpendingView"),
+        ("GET", "/api/cards/{id}/spending", Viewer, NoBody, "200", "SpendingView"),
         ("PUT", "/api/cards/{id}/spending", Operator),
     }
     PostCardsIdSpendingResume {
@@ -300,7 +301,7 @@ operations! {
 
     // health
     GetHealth {
-        ("GET", "/api/health", Viewer, None, "200", "Health"),
+        ("GET", "/api/health", Viewer, NoBody, "200", "Health"),
     }
 
     // openapi.json
@@ -334,19 +335,19 @@ operations! {
         ("PUT", "/api/sessions/{id}/profile", Operator),
     }
     GetSessionsIdSpending {
-        ("GET", "/api/sessions/{id}/spending", Viewer, None, "200", "SpendingView"),
+        ("GET", "/api/sessions/{id}/spending", Viewer, NoBody, "200", "SpendingView"),
     }
     PostSessions {
         ("POST", "/api/sessions", Operator, Json("NewSession"), "201", "Session"),
     }
     GetSessions {
-        ("GET", "/api/sessions", Viewer, None, "200", "Session[]"),
+        ("GET", "/api/sessions", Viewer, NoBody, "200", "Session[]"),
     }
     GetSessionsSearch {
         ("GET", "/api/sessions/search", Viewer),
     }
     GetSessionsSession {
-        ("GET", "/api/sessions/{session}", Viewer, None, "200", "Session"),
+        ("GET", "/api/sessions/{session}", Viewer, NoBody, "200", "Session"),
     }
     GetSessionsSessionTranscript {
         ("GET", "/api/sessions/{session}/transcript", Viewer),
@@ -362,7 +363,7 @@ operations! {
         ("POST", "/api/sessions/{session}/stop", Operator, Json("StopSession"), "200", "StoppedSession"),
     }
     GetSessionsSessionInjections {
-        ("GET", "/api/sessions/{session}/injections", Viewer, None, "200", "Injection[]"),
+        ("GET", "/api/sessions/{session}/injections", Viewer, NoBody, "200", "Injection[]"),
     }
     PostSessionsSessionReconcile {
         ("POST", "/api/sessions/{session}/reconcile", Operator),
@@ -581,7 +582,7 @@ operations! {
         ("POST", "/api/permissions/approvals/{id}/approve", Operator, Json("Approve"), "200", "ApprovalDecision"),
     }
     PostPermissionsApprovalsIdDeny {
-        ("POST", "/api/permissions/approvals/{id}/deny", Operator, None, "200", "ApprovalDecision"),
+        ("POST", "/api/permissions/approvals/{id}/deny", Operator, NoBody, "200", "ApprovalDecision"),
     }
 
     // skills
@@ -769,7 +770,7 @@ operations! {
 
     // tools
     GetToolsCatalogue {
-        ("GET", "/api/tools/catalogue", Viewer, None, "200", "CatalogueTool[]"),
+        ("GET", "/api/tools/catalogue", Viewer, NoBody, "200", "CatalogueTool[]"),
     }
     GetTools {
         ("GET", "/api/tools", Viewer),
@@ -941,14 +942,14 @@ operations! {
 
     // interactions
     GetInteractions {
-        ("GET", "/api/interactions", Viewer, None, "200", "Interaction[]"),
+        ("GET", "/api/interactions", Viewer, NoBody, "200", "Interaction[]"),
     }
     GetInteractionsId {
-        ("GET", "/api/interactions/{id}", Viewer, None, "200", "Interaction"),
+        ("GET", "/api/interactions/{id}", Viewer, NoBody, "200", "Interaction"),
     }
     PostInteractionsIdAnswer {
         ("POST", "/api/interactions/{id}/answer", Operator, Json("InteractionAnswer"), "200", "Interaction"),
-        ("POST", "/api/interactions/{id}/decline", Operator, None, "200", "Interaction"),
+        ("POST", "/api/interactions/{id}/decline", Operator, NoBody, "200", "Interaction"),
         ("POST", "/api/interactions/{id}/secret", Operator),
     }
 
