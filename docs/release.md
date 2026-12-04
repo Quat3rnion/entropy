@@ -34,6 +34,9 @@ repository and container package public.
    zero unexpected requests. Run all 72 browser suites locally and
    record failures and skips. Keep M8.4 open. GitHub CI does not run
    browser suites and is not a substitute for the local release gate.
+   CI also omits Clippy: `cargo clippy --workspace --locked -- -D warnings`
+   fails on existing harness lints, including an unused argument and a
+   redundant closure.
 
 ## 2. Create the signing keys
 
