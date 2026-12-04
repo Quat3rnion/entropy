@@ -4818,6 +4818,14 @@ impl Api {
 
     fn card_payload(&self, card: &crate::board::Card) -> Value {
         let mut view = json!(card);
+        if let Ok(fields) = self.controller.board.agent_card_fields(&card.id) {
+            if !fields.labels.is_empty() {
+                view["labels"] = json!(fields.labels);
+            }
+            if !fields.acceptance_checks.is_empty() {
+                view["acceptance_checks"] = json!(fields.acceptance_checks);
+            }
+        }
         if let Ok(moves) = self.controller.board.card_moves(card) {
             view["allowed_moves"] = json!(moves.allowed_moves);
             view["allowed_actions"] = json!(moves.allowed_actions);

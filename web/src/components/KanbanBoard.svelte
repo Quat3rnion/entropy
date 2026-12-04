@@ -63,7 +63,7 @@
             <li><button class="k-card" class:grabbed={grab?.id === card.id} class:dragging={drag?.id === card.id} class:secondary={card.status === 'archived'} draggable="true" data-card={card.id} data-status={card.status}
               aria-selected={ui.selected === card.id} aria-roledescription="draggable card" aria-keyshortcuts="Space" aria-label="{card.title}, status {card.status}{stallOf(card.id, ui.stalled) ? ', stalled' : ''}, priority {card.priority}{card.forge_unread ? `, ${card.forge_unread} unread forge events` : ''}{ui.moving[card.id] ? ', moving' : ''}"
               ondragstart={e => dragStart(e, card)} ondragend={dragEnd} onclick={() => selectCard(card.id)} onkeydown={e => cardKey(e, card, ci)}>
-              <span class="k-title">{card.title}</span>
+              <span class="k-title">{card.title} {#if card.labels?.includes('proposal')}<span class="badge plain">Proposal</span>{/if}</span>
               <span class="k-meta"><span class="prio" class:hi={card.priority > 0} class:lo={card.priority < 0}>P{card.priority > 0 ? '+' : ''}{card.priority}</span><code class="xs">{shortId(card.id)}</code>
                 <ForgeBadges id={card.id} /><ForgeUnreadBadge count={card.forge_unread} /><StalledMark id={card.id} plain /><ContextMeter compact snap={cardContextOf(card.id)} name="Card context" /><SpendMark row={cardSpendingOf(card.id)} badge />
                 {#if openDeps(card)}<span class="badge warn xs">{openDeps(card)} open dep{openDeps(card) === 1 ? '' : 's'}</span>{/if}
@@ -80,7 +80,7 @@
         <p class="k-map xs faint">no section maps to these statuses; not a drop target</p>
         <ul class="k-cards plain">
           {#each built.unmapped as card (card.id)}
-            <li><button class="k-card" data-card={card.id} data-status={card.status} onclick={() => selectCard(card.id)} aria-label="{card.title}, status {card.status}, unmapped"><span class="k-title">{card.title}</span><span class="k-meta"><StatusMark status={card.status} /></span></button>{#if mergingPublication(card.publish) || card.waiting_on_forge}<div class="forge-wait-link">{#if mergingPublication(card.publish)}<PublishBadge publication={card.publish} />{:else}<ForgeWaitBadge wait={card.waiting_on_forge} />{/if}</div>{/if}</li>
+            <li><button class="k-card" data-card={card.id} data-status={card.status} onclick={() => selectCard(card.id)} aria-label="{card.title}, status {card.status}, unmapped"><span class="k-title">{card.title} {#if card.labels?.includes('proposal')}<span class="badge plain">Proposal</span>{/if}</span><span class="k-meta"><StatusMark status={card.status} /></span></button>{#if mergingPublication(card.publish) || card.waiting_on_forge}<div class="forge-wait-link">{#if mergingPublication(card.publish)}<PublishBadge publication={card.publish} />{:else}<ForgeWaitBadge wait={card.waiting_on_forge} />{/if}</div>{/if}</li>
           {/each}
         </ul>
       </section>

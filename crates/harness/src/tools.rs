@@ -265,6 +265,7 @@ pub enum Builtin {
     Notify,
     Browser,
     BoardInspect,
+    BoardWrite(crate::board_tools::WriteTool),
     Delegate,
     SessionRecover,
     AgentMessage,
@@ -314,6 +315,7 @@ impl Builtin {
             Self::Notify => "notify",
             Self::Browser => "browser",
             Self::BoardInspect => "board_inspect",
+            Self::BoardWrite(tool) => tool.name(),
             Self::Delegate => "delegate",
             Self::SessionRecover => "session_recover",
             Self::AgentMessage => "agent_message",
@@ -339,7 +341,7 @@ impl Builtin {
     }
 
     pub fn all() -> Vec<Self> {
-        vec![
+        let mut tools = vec![
             Self::Read,
             Self::Glob,
             Self::Grep,
@@ -384,7 +386,13 @@ impl Builtin {
             Self::ProviderImageEdit,
             Self::Task,
             Self::Runbook,
-        ]
+        ];
+        tools.extend(
+            crate::board_tools::WRITE_TOOLS
+                .into_iter()
+                .map(Self::BoardWrite),
+        );
+        tools
     }
 
     pub fn needs_network(self) -> bool {
@@ -756,7 +764,11 @@ impl Builtin {
             }
         }
         match self {
-            Self::ForgeStatus | Self::ForgeWait | Self::Delegate | Self::Runbook => {
+            Self::ForgeStatus
+            | Self::ForgeWait
+            | Self::Delegate
+            | Self::Runbook
+            | Self::BoardWrite(_) => {
                 unreachable!("called through registry")
             }
             Self::Task => Err(ToolError::Workspace(
@@ -1572,11 +1584,14 @@ impl Builtin {
                         revision: None,
                     });
                 }
+                let project = ctx.services.project.as_deref().ok_or_else(|| {
+                    ToolError::EgressDenied("board_inspect requires a project scope".into())
+                })?;
                 let card = board
-                    .inspect(card_id)
+                    .inspect_for_agent(project, card_id)
                     .map_err(|e| ToolError::Workspace(e.to_string()))?;
                 Ok(ToolResult {
-                    output: format!("{} {:?} priority {}", card.id, card.status, card.priority),
+                    output: card.to_string(),
                     log_handle: None,
                     revision: None,
                 })
@@ -3410,6 +3425,9 @@ impl ToolRegistry {
             return crate::delegation::call(ctx, run, args);
         }
         policy::check_assignment(run, name, args, builtin.may_write_workspace(args), false)?;
+        if let Builtin::BoardWrite(tool) = builtin {
+            return crate::board_tools::call(tool, args, ctx, run, call_id);
+        }
         if builtin == Builtin::Runbook {
             let run = run.ok_or_else(|| {
                 ToolError::EgressDenied("runbook requires the permission-checked tool loop".into())
@@ -3593,6 +3611,9 @@ impl ToolRegistry {
 /// bounded inputs, and expected output. Schemas are additive metadata; the
 /// dispatcher still validates the arguments it reads.
 pub fn schema(name: &str) -> Option<Value> {
+    if let Some(tool) = crate::board_tools::WriteTool::find(name) {
+        return Some(tool.schema());
+    }
     let (description, properties, required) = match name {
         "event_memory_describe" => (
             "Describe the event log for this run's project and profile, including tables, limits and recording state.",
@@ -3783,7 +3804,7 @@ pub fn schema(name: &str) -> Option<Value> {
             json!(["action"]),
         ),
         "board_inspect" => (
-            "List the current project's cards (id, status, priority, title), or read one card's status and priority when card_id is given.",
+            "List the current project's cards (id, status, priority, title), or read one card with its details and allowed_moves when card_id is given.",
             json!({"card_id": {"type": "string", "description": "Card id; omit to list every card in the project"}}),
             json!([]),
         ),

@@ -176,6 +176,12 @@
       },
       "Card": {
         "properties": {
+          "acceptance_checks": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "allowed_actions": {
             "items": {
               "type": "string"
@@ -217,6 +223,12 @@
           },
           "id": {
             "type": "string"
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "owner_profile": {
             "type": "string"

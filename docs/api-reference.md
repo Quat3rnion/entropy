@@ -108,7 +108,29 @@ does not discard the edit. The tool reports its failure or a missing program.
 | POST | `/api/permissions/:agent/request` | Create an approval request. |
 | GET | `/api/permissions/pending?agent=` | Pending approvals. |
 | POST | `/api/permissions/approvals/:id/{approve,deny}` | Decide. Approval accepts `{"remember":"once"}` (default), `session`, or `project`, as listed in `remember_options`. |
-| GET | `/api/tools` | Built-in tool names. |
+| GET | `/api/tools` | Tool names and input schemas. |
+| GET | `/api/tools/catalogue?project=&profile=` | Tool inventory for the selected project and profile. The inventory does not authorize calls. |
+
+### Board tool catalogue
+
+`board_inspect {card_id?}` lists the run's project cards or reads one card.
+The model can pass IDs from these results to the board tools:
+
+| Name | JSON arguments |
+| --- | --- |
+| `board_create_card` | `{title, goal?, acceptance_checks?, priority?, labels?, parent_id?}` |
+| `board_update_card` | `{card_id, title?, goal?, acceptance_checks?, priority?, labels?}` |
+| `board_comment` | `{card_id, text}` |
+| `board_move_card` | `{card_id, status}`; use the dedicated tools for Ready and Archived. |
+| `board_ready_card` | `{card_id}` |
+| `board_link` | `{card_id, dependency_id, action}`; action is `add` or `remove`. |
+| `board_archive_card` | `{card_id}` |
+
+Priority is a signed 32-bit integer. Acceptance checks and labels are arrays of
+strings. The normal card endpoints include those fields when present.
+Successful writes return `{id, status, allowed_moves}`. Move hints do not
+override a permission rule or a dependency. Card history is available at
+`GET /api/cards/:id/events`.
 
 ## Providers
 

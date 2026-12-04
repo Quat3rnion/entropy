@@ -154,6 +154,9 @@
             </details>
           {/if}
           {#if preview}<p class="note {tone(preview.permission) === 'ok' ? 'ok' : tone(preview.permission) === 'bad' ? 'bad' : 'warn'}" role="status" data-verdict><b>{preview.permission}</b>: {preview.why}. This uses the draft policy and the current project.</p>{/if}
+          {#if ['board_ready_card', 'board_archive_card', 'board_move_card'].includes(probe.trim())}
+            <p class="hint">The controller also checks card state. Ready, archive and cancel require approval unless a matching rule explicitly allows them.</p>
+          {/if}
         </div>
       {/if}
     </div>

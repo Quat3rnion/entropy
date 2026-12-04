@@ -11,6 +11,7 @@ pub mod attribution;
 pub mod auth;
 mod best_of;
 pub mod board;
+mod board_tools;
 pub mod boards;
 pub mod browser;
 mod browser_proxy;

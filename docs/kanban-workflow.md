@@ -78,6 +78,34 @@ runs and attachments, plus bulk complete/block/unblock/archive/reopen-review.
 Archive is the recoverable path; dashboard hard delete is a separate
 destructive API.
 
+## Agent board tools
+
+Chat and card agents can use `board_inspect` to find cards in their project.
+The tools use card IDs returned by the controller. The panel does not ask
+the operator to type an ID.
+
+| Tool | Operation |
+| --- | --- |
+| `board_create_card` | Create a draft. Give `parent_id` to file a child that waits on its parent. |
+| `board_update_card` | Change the title, goal, acceptance checks, priority, or labels. Omit a field to keep it. |
+| `board_comment` | Add a comment to card history. This is not a review decision. |
+| `board_link` | Add or remove a dependency. Existing dependency gates still apply. |
+| `board_move_card` | Move to a status listed in `allowed_moves`. Cancel requires approval by default. |
+| `board_ready_card` | Move to Ready when allowed. This makes the card eligible for dispatch and requires approval by default. |
+| `board_archive_card` | Archive a card when allowed. This requires approval by default. |
+
+The controller refuses changes to a card with an active attempt. A worker
+can file a new child under its own card without changing the parent. Agents
+cannot start an attempt, complete a card, or approve a review with these
+tools. The controller checks that every card in a call belongs to the run's
+project. Cross-project grants are not available.
+
+In plan mode, the only board writes are an unlinked draft and a proposal
+comment. Drafts have the `proposal` label and do not dispatch. The Events tab
+shows the agent name and session ID on each change. It identifies proposals
+as such. A retried call returns its first result without repeating the
+change. Read the card again before acting on the state of an earlier result.
+
 ## Entropy status
 
 Board, dispatch, delegation and lifecycle already cover parts of this. The

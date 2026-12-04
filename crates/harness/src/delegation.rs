@@ -18,7 +18,11 @@ const ASSIGNED_MARKER: &str = "entropy:assigned-child:v1\n";
 /// Identify a delegated card without opening delegation metadata.
 /// The caller must supply a card loaded from the trusted board.
 pub fn is_delegated(card: &Card) -> bool {
-    card.body.starts_with(CHILD_MARKER) || card.body.starts_with(ASSIGNED_MARKER)
+    has_card_marker(&card.body)
+}
+
+pub(crate) fn has_card_marker(body: &str) -> bool {
+    body.starts_with(CHILD_MARKER) || body.starts_with(ASSIGNED_MARKER)
 }
 
 pub(crate) fn card_description(card: &Card) -> &str {

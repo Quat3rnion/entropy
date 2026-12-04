@@ -96,6 +96,7 @@
         <h2 id="insp-title" style="font-size:var(--fs-lg)">{card.title}</h2>
         <div class="cluster">
           <StatusMark status={card.status} /><StalledMark id={card.id} />
+          {#if card.labels?.includes('proposal')}<span class="badge plain">Proposal</span>{/if}
           {#each (bestOfActive ? [] : QUICK[card.status] ?? []) as a (a)}<button class="btn" class:primary={a === QUICK[card.status][0]} disabled={ui.busy} onclick={() => cardAction(a)}>{label(a)}</button>{/each}
           {#if NEEDS_WORKFLOW.has(card.status)}<button class="btn primary" onclick={() => (ui.tab = 'workflow')}>Workflow actions</button>{/if}
           {#if !bestOfActive && CANCELLABLE.has(card.status)}<ConfirmButton label="Cancel card" confirmLabel="Confirm cancel" disabled={ui.busy} onconfirm={() => cardAction('cancel')} />{/if}
@@ -125,9 +126,14 @@
       <section class="panel"><div class="body insp-body" id="insp-panel" role="tabpanel" aria-labelledby="insp-{ui.tab}" tabindex="-1">
         {#if ui.tab === 'overview'}
           <p class="desc">{card.body || 'No description.'}</p>
+          {#if card.acceptance_checks?.length}
+            <h3>Acceptance checks</h3>
+            <ul>{#each card.acceptance_checks as check}<li>{check}</li>{/each}</ul>
+          {/if}
           <dl class="kv">
             <dt>ID</dt><dd><code>{card.id}</code></dd>
             <dt>Priority</dt><dd>{card.priority}</dd>
+            {#if card.labels?.length}<dt>Labels</dt><dd>{card.labels.join(', ')}</dd>{/if}
             <dt>Created</dt><dd><time datetime={card.created_at} title={clock(card.created_at)}>{relTime(card.created_at)}</time></dd>
             <dt>Context</dt><dd data-card-context><span class="cluster">{#if ui.cardCtxError && !ui.cardCtx}<span class="bad-t" role="alert">Could not be read: {ui.cardCtxError}</span>{:else if ui.cardCtx === null}<span class="faint">loading...</span>{:else}<ContextMeter snap={cardContextOf(card.id)} empty="text" name="Card context" />{/if}<SpendMark row={cardSpendingOf(card.id)} badge /></span></dd>
           </dl>

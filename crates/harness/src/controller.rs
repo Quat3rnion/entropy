@@ -710,6 +710,10 @@ impl Controller {
         }
         let registry = ToolRegistry::for_platform(self.platform);
         let ceilings = self.specialist_ceilings(profile, false)?;
+        let project_settings = self
+            .board
+            .project_settings(project_id)
+            .map_err(|err| err.to_string())?;
         let run_context = RunContext::chat(
             RunIdentity {
                 project: Some(project_id.into()),
@@ -720,11 +724,11 @@ impl Controller {
                 caller: session_id.unwrap_or("chat").into(),
             },
             Some(&self.permissions),
-            false,
+            project_settings.plan_mode,
             &ceilings,
             &agent.tool_allow,
         );
-        let schemas = crate::subagents::schemas(self, &run_context, editor, true, false)?;
+        let schemas = crate::subagents::schemas(self, &run_context, editor, true, true)?;
 
         let (sender, receiver) = std::sync::mpsc::channel::<chat_model::ChatEvent>();
         let adapter = crate::chat_tools::ProviderAdapter::new(
@@ -744,10 +748,6 @@ impl Controller {
             scope_id: scope_id.clone(),
         });
         let record = adapter.record();
-        let project_settings = self
-            .board
-            .project_settings(project_id)
-            .map_err(|err| err.to_string())?;
         let policy = crate::agent::ProjectPolicy {
             inference: crate::chat_tools::ProviderAdapter::route_for(provider),
             local_only: project_settings.local_only,
@@ -851,7 +851,12 @@ impl Controller {
             .map(|(command, args)| {
                 command.expand(args, project_root, |shell| {
                     custom_commands::run_shell(
-                        self, agent, &registry, &ctx, session_id, shell, &mut sink, checkpoint,
+                        &run_context,
+                        &registry,
+                        &ctx,
+                        shell,
+                        &mut sink,
+                        checkpoint,
                     )
                 })
             })
@@ -2971,6 +2976,7 @@ impl Controller {
                 });
             }
         }
+        let inline_session = std::sync::Mutex::new(parent);
         for action in &response.actions {
             match action {
                 OrchestratorAction::SetGoal(goal) => {
@@ -3028,6 +3034,10 @@ impl Controller {
                         .cloned()
                         .unwrap_or_else(|| scratch_root().join("chat"));
                     let workspace = Workspace::new(root);
+                    let settings = self
+                        .board
+                        .project_settings(project_id)
+                        .map_err(|err| err.to_string())?;
                     let context = RunContext::chat(
                         RunIdentity::new(
                             self.platform,
@@ -3037,7 +3047,7 @@ impl Controller {
                             session_id.unwrap_or("chat"),
                         ),
                         Some(&self.permissions),
-                        false,
+                        settings.plan_mode,
                         &[],
                         &agent.tool_allow,
                     );
@@ -3118,7 +3128,7 @@ impl Controller {
                         },
                     };
                     let run = crate::tools::ToolRun {
-                        plan_read_only: false,
+                        plan_read_only: context.workspace_read_only(),
                         spending: Some(&spending),
                         interaction: crate::tools::InteractionContext {
                             controller: self,
@@ -3136,7 +3146,9 @@ impl Controller {
                         editor_turn: None,
                         cancellation: cancellation.as_ref(),
                         environment: None,
-                        chat_session: None,
+                        chat_session: crate::board_tools::WriteTool::find(name)
+                            .is_some()
+                            .then_some(&inline_session),
                         chat_input: input,
                         chat_attachments: &[],
                         context_budget: None,
@@ -3152,20 +3164,21 @@ impl Controller {
                             authorized_args,
                             &ctx,
                             &egress,
-                            matches!(
-                                name.as_str(),
-                                "web_fetch"
-                                    | "web_lookup"
-                                    | "browser"
-                                    | "forge_status"
-                                    | "forge_wait"
-                                    | "delegate"
-                                    | "repo_map"
-                                    | "runbook"
-                                    | "provider_web_search"
-                                    | "provider_image_generate"
-                                    | "provider_image_edit"
-                            )
+                            (crate::board_tools::WriteTool::find(name).is_some()
+                                || matches!(
+                                    name.as_str(),
+                                    "web_fetch"
+                                        | "web_lookup"
+                                        | "browser"
+                                        | "forge_status"
+                                        | "forge_wait"
+                                        | "delegate"
+                                        | "repo_map"
+                                        | "runbook"
+                                        | "provider_web_search"
+                                        | "provider_image_generate"
+                                        | "provider_image_edit"
+                                ))
                             .then_some(run),
                             None,
                             Some(&redirect_policy),
@@ -3233,9 +3246,25 @@ impl Controller {
                             output: output.clone(),
                         });
                     }
-                    if let Some(id) = session_id {
+                    let recorded = inline_session
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.as_ref().map(|s| s.id.clone()));
+                    if let Some(id) = session_id.or(recorded.as_deref()) {
                         let entry = json!({"name":name, "arguments":display, "output":output});
                         let _ = self.sessions.append(id, "tool", &entry.to_string());
+                        if session_id.is_none() && response.session_id.is_none() {
+                            response.session_id = Some(id.to_owned());
+                            let _ = self
+                                .sessions
+                                .set_status(id, crate::sessions::SessionStatus::Completed);
+                            response.message_index =
+                                self.sessions.transcript(id).ok().and_then(|rows| {
+                                    rows.into_iter()
+                                        .find(|row| row.role == "user")
+                                        .map(|row| row.index)
+                                });
+                        }
                     }
                     match outcome {
                         Ok(result) => {

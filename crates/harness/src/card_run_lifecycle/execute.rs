@@ -1452,6 +1452,12 @@ fn run_card_inner(
         card.title,
         crate::delegation::card_description(&card)
     );
+    if let Ok(fields) = controller.board.agent_card_fields(card_id) {
+        if !fields.acceptance_checks.is_empty() {
+            goal.push_str("\n\nCard acceptance checks (requested checks, not verified results):\n");
+            goal.push_str(&json!(fields.acceptance_checks).to_string());
+        }
+    }
     if let Some(plan) = &active_plan {
         if planning {
             if let Some(comment) = &plan.comment {

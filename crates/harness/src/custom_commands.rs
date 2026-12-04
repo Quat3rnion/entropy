@@ -1,9 +1,8 @@
 //! Discover file-backed slash commands on demand. Preview never expands a template.
 
-use crate::agents::AgentDefinition;
 use crate::chat_model::ChatEvent;
 use crate::controller::Controller;
-use crate::run_context::{RunContext, RunIdentity};
+use crate::run_context::RunContext;
 use crate::tool_call_policy::{Call, Dispatch};
 use crate::tools::{NetworkPolicy, ToolContext, ToolEgress, ToolRegistry};
 use serde::Serialize;
@@ -363,27 +362,18 @@ fn valid_part(part: &str) -> bool {
 }
 
 pub(crate) fn run_shell(
-    controller: &Controller,
-    agent: &AgentDefinition,
+    context: &RunContext<'_>,
     registry: &ToolRegistry,
     ctx: &ToolContext<'_>,
-    session: Option<&str>,
     shell: &str,
     sink: &mut Option<&mut dyn FnMut(ChatEvent)>,
     checkpoint: Option<crate::checkpoints::RunScope<'_>>,
 ) -> Result<String, String> {
     const TOOL: &str = "managed_shell";
     let args = json!({ "command": shell });
-    let context = RunContext::chat(
-        RunIdentity::of(ctx, &agent.name, session),
-        Some(&controller.permissions),
-        false,
-        &[],
-        &agent.tool_allow,
-    );
     let call_id = uuid::Uuid::new_v4().to_string();
     let decision = crate::tools::authorize(
-        &context,
+        context,
         ctx,
         Call {
             id: &call_id,
