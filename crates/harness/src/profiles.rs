@@ -25,6 +25,21 @@ pub enum MemoryMode {
     EventLog,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextMode {
+    #[default]
+    Compaction,
+    SelfManaged,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HarnessOptions {
+    pub context_mode: ContextMode,
+    pub turn_meter: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
     pub id: String,
@@ -46,6 +61,8 @@ pub struct ProfileConfig {
     pub editor_model: Option<PhaseTarget>,
     pub summary_model: Option<PhaseTarget>,
     pub memory_mode: MemoryMode,
+    pub context_mode: ContextMode,
+    pub turn_meter: bool,
     pub permissions: PermissionSet,
     pub skill_ids: Vec<String>,
     pub secret_refs: Vec<String>,
@@ -63,6 +80,8 @@ impl Default for ProfileConfig {
             editor_model: None,
             summary_model: None,
             memory_mode: MemoryMode::Classic,
+            context_mode: ContextMode::Compaction,
+            turn_meter: false,
             permissions: PermissionSet::new(ToolPermission::Deny),
             skill_ids: Vec::new(),
             secret_refs: Vec::new(),
@@ -84,6 +103,9 @@ impl ProfileStore {
               );
               CREATE TABLE IF NOT EXISTS general_memory_mode (
                   project TEXT PRIMARY KEY, mode TEXT NOT NULL
+              );
+              CREATE TABLE IF NOT EXISTS general_harness_options (
+                  project TEXT PRIMARY KEY, options TEXT NOT NULL
               );",
         )
         .map_err(db_error)?;
@@ -169,6 +191,21 @@ impl ProfileStore {
         }
     }
 
+    pub(crate) fn set_general_harness_options(
+        &self,
+        project: &str,
+        options: HarnessOptions,
+    ) -> Result<(), String> {
+        self.db()?
+            .execute(
+                "INSERT INTO general_harness_options(project,options) VALUES(?1,?2)
+             ON CONFLICT(project) DO UPDATE SET options=excluded.options",
+                params![project, serde_json::to_string(&options).map_err(db_error)?],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
     pub(crate) fn archive(&self, project: &str, id: &str) -> Result<Profile, String> {
         let mut profile = self.get(project, id)?;
         if id == GENERAL {
@@ -191,6 +228,19 @@ fn general(db: &Connection, project: &str) -> Result<Profile, String> {
         )
         .optional()
         .map_err(db_error)?;
+    let options: Option<String> = db
+        .query_row(
+            "SELECT options FROM general_harness_options WHERE project=?1",
+            [project],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let options: HarnessOptions = options
+        .map(|text| serde_json::from_str(&text))
+        .transpose()
+        .map_err(db_error)?
+        .unwrap_or_default();
     Ok(Profile {
         id: general_id(),
         project_id: project.into(),
@@ -199,6 +249,8 @@ fn general(db: &Connection, project: &str) -> Result<Profile, String> {
             name: GENERAL.into(),
             description: "Uses the existing project settings and memory.".into(),
             permissions: PermissionSet::new(ToolPermission::Allow),
+            context_mode: options.context_mode,
+            turn_meter: options.turn_meter,
             memory_mode: mode
                 .map(|text| serde_json::from_str(&text))
                 .transpose()
@@ -329,6 +381,10 @@ pub(crate) fn memory_tool_available(profile: Option<&Profile>, name: &str) -> bo
     } else {
         !event || !matches!(name, "memory" | "dream")
     }
+}
+
+pub(crate) fn self_managed_context(profile: Option<&Profile>) -> bool {
+    profile.is_some_and(|profile| profile.config.context_mode == ContextMode::SelfManaged)
 }
 
 impl Controller {

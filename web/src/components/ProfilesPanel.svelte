@@ -61,6 +61,7 @@
       name: clone ? '' : row?.name ?? '', description: row?.description ?? '', avatar: row?.avatar ?? '',
       agent: row?.agent ?? '', model: row?.model ?? null, planner_model: row?.planner_model ?? null, editor_model: row?.editor_model ?? null,
       memory_mode: row?.memory_mode ?? 'classic', summary_model: row?.summary_model ?? null,
+      context_mode: row?.context_mode ?? 'compaction', turn_meter: row?.turn_meter ?? false,
       skill_ids: [...(row?.skill_ids ?? [])], secret_refs: [...(row?.secret_refs ?? [])],
       permissions: {default: row?.permissions?.default ?? 'deny', order: row?.permissions?.order ?? 'last_match'}
     };
@@ -77,6 +78,10 @@
     if (required || nameProblem || permissionProblem) return;
     const name = draft.name.trim();
     const body = {...$state.snapshot(draft), name, agent: draft.agent || null, permissions: {...draft.permissions, rules: cloning ? [] : currentRules()}};
+    if (!data?.profiles[0]?.context_mode) {
+      delete body.context_mode;
+      delete body.turn_meter;
+    }
     if (await write(() => cloning ? post(`${path}/${enc(editing)}/clone`, {name}) :
       editing ? put(`${path}/${enc(editing)}`, body) : post(path, body), 'Profile saved.', name)) draft = null;
   }
@@ -106,6 +111,10 @@
             {#if row.description}<p class="wrap-any">{row.description}</p>{/if}
             <dl class="kv small-kv">
               <dt>Memory</dt><dd>{row.memory_mode === 'event_log' ? 'Event log' : 'Classic'}</dd>
+              {#if row.context_mode}
+                <dt>Context</dt><dd>{row.context_mode === 'self_managed' ? 'Self-managed' : 'Compaction'}</dd>
+                <dt>Turn meter</dt><dd>{row.turn_meter ? 'On' : 'Off'}</dd>
+              {/if}
               <dt>Agent</dt><dd>{row.agent || choices?.orchestrator || 'Project default'}</dd>
               <dt>Models</dt><dd>{targetLabel(row.model) || 'Default'}{row.planner_model ? ` · Planner: ${targetLabel(row.planner_model)}` : ''}{row.editor_model ? ` · Editor: ${targetLabel(row.editor_model)}` : ''}</dd>
               <dt>Tools</dt><dd>{row.id === 'general' ? 'Existing tool policy' : `${row.permissions.default} by default · ${row.permissions.rules.length} rules`}</dd>
@@ -130,6 +139,23 @@
                   <option value="classic">Classic</option><option value="event_log">Event log</option>
                 </select>
               </label>
+            {/if}
+            {#if row.id === 'general' && row.context_mode}
+              {@const harnessPath = `${path}/general/harness`}
+              {@const harnessRole = need('PUT', harnessPath)}
+              <label class="field"><span>Context mode</span>
+                <select value={row.context_mode} disabled={ui.busy || !!harnessRole} onchange={async event => {
+                  const control = event.currentTarget;
+                  if (!await write(() => put(harnessPath, {context_mode: control.value, turn_meter: row.turn_meter}), 'Harness settings saved.', row.name)) control.value = row.context_mode;
+                }}>
+                  <option value="compaction">Compaction</option><option value="self_managed">Self-managed</option>
+                </select>
+              </label>
+              <label class="check"><input type="checkbox" checked={row.turn_meter} disabled={ui.busy || !!harnessRole} onchange={async event => {
+                const control = event.currentTarget;
+                if (!await write(() => put(harnessPath, {context_mode: row.context_mode, turn_meter: control.checked}), 'Harness settings saved.', row.name)) control.checked = row.turn_meter;
+              }} /> Show turn meter to the model</label>
+              <RoleNeed need={harnessRole} what="change harness settings" />
             {/if}
             {#if row.id !== 'general'}
               <div class="cluster row-acts">
@@ -160,6 +186,12 @@
         <label class="field"><span>Memory mode</span>
           <select bind:value={draft.memory_mode}><option value="classic">Classic</option><option value="event_log">Event log</option></select>
         </label>
+        {#if data?.profiles[0]?.context_mode}
+          <label class="field"><span>Context mode</span>
+            <select bind:value={draft.context_mode}><option value="compaction">Compaction</option><option value="self_managed">Self-managed</option></select>
+          </label>
+          <label class="check"><input type="checkbox" bind:checked={draft.turn_meter} /> Show turn meter to the model</label>
+        {/if}
         <PhaseModelFields {project} bind:model={draft.model} bind:planner={draft.planner_model} bind:editor={draft.editor_model} bind:summary={draft.summary_model} summaryField={draft.memory_mode === 'event_log'} defaultField disabled={!!required} />
         <label class="field"><span>Default tool permission <InfoNote topic="profile tool permissions">These rules can only restrict the existing project and agent policy. Commands require isolation and cannot use host networking.</InfoNote></span>
           <select bind:value={draft.permissions.default}><option value="deny">Deny</option><option value="ask">Ask</option><option value="allow">Allow</option></select>

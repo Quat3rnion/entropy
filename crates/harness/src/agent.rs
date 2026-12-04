@@ -214,6 +214,10 @@ pub trait ModelAdapter: Send {
     fn phase_model(&self) -> Option<(String, Option<u64>, usize)> {
         None
     }
+    #[doc(hidden)]
+    fn meter_reading(&self) -> crate::turn_meter::Reading {
+        crate::turn_meter::Reading::default()
+    }
 }
 
 /// Deterministic model used by tests. Each call consumes one scripted reply.
@@ -540,6 +544,13 @@ pub(crate) fn display_tool_arguments(
     name: &str,
     arguments: &serde_json::Value,
 ) -> serde_json::Value {
+    if crate::working_context::is_tool(name) {
+        return if name == "context_edit" {
+            crate::working_context::display_args(arguments)
+        } else {
+            serde_json::json!({})
+        };
+    }
     let mut arguments = arguments.clone();
     #[cfg(target_os = "linux")]
     if name == "managed_shell" {
@@ -752,6 +763,10 @@ impl AgentLoop {
             },
         };
         let agent_name = context.agent().to_owned();
+        let mut meter = context
+            .profile()
+            .is_some_and(|profile| profile.config.turn_meter)
+            .then(crate::turn_meter::Meter::new);
         let plan_read_only = context.workspace_read_only();
         #[cfg(target_os = "linux")]
         let mut terminal_brief = if options.environment.is_some() {
@@ -1017,6 +1032,39 @@ impl AgentLoop {
             .traces
             .and_then(|store| store.start(&agent_name, audit_goal).ok());
         let trace_id = trace_session.as_ref().map(|trace| trace.id.clone());
+        let audit_context_edit = |edit: crate::working_context::EditRecord<'_>| {
+            use crate::tools::ToolError;
+            let (traces, trace) = wiring.traces.zip(trace_id.as_deref()).ok_or_else(|| {
+                ToolError::Workspace("Context edits require a session trace.".into())
+            })?;
+            let detail = serde_json::json!(edit);
+            traces
+                .append(&trace_event(
+                    trace,
+                    &attempt_id,
+                    edit.agent,
+                    "context.edited",
+                    &detail.to_string(),
+                    None,
+                ))
+                .map_err(ToolError::Workspace)?;
+            if let (Some(interactions), Some(profile), Some(project)) =
+                (wiring.interactions, context.profile(), context.project())
+            {
+                interactions.controller.event_log.record(
+                    crate::event_memory::Scope {
+                        project,
+                        profile: &profile.id,
+                        session: edit.session,
+                        card: interactions.card_id,
+                    },
+                    "context.edited",
+                    detail,
+                    None,
+                );
+            }
+            Ok::<_, ToolError>(())
+        };
         if let Some(target) = &selected_model {
             emit_trace(
                 wiring.traces,
@@ -1182,6 +1230,14 @@ impl AgentLoop {
                     messages.extend(history.iter().cloned());
                 }
                 // Repo text is context data, not part of the system prompt.
+                let initial_user = messages.len();
+                let mut working = context.self_managed_context().then(|| {
+                    crate::working_context::WorkingContext::new(
+                        initial_user,
+                        options.subagent.is_some()
+                            || matches!(context.kind(), crate::run_context::RunKind::DelegatedCard),
+                    )
+                });
                 let mut goal_text = goal.to_owned();
                 let mut mapped_goal = repo_map.map(|map| {
                     goal_text.push_str(&map);
@@ -1266,6 +1322,12 @@ impl AgentLoop {
                             }
                             // Queued forge quotes reach the model as data. Do
                             // not route them through the chat intent parsers.
+                            if let Some(working) = &mut working {
+                                working.user_added(messages.len());
+                            }
+                            if let Some(meter) = &mut meter {
+                                meter.user_turn();
+                            }
                             messages.push(ModelMessage::User(injection.text.clone()));
                             if let Some(scope) =
                                 checkpoint.as_mut().filter(|scope| scope.card.is_none())
@@ -1306,9 +1368,10 @@ impl AgentLoop {
                     // the budget, compact mechanically before the next inference.
                     // The system prompt and the recent window survive; the elided
                     // middle is summarized so constraints and open work survive.
-                    let phase_model = wiring
-                        .phase
-                        .and_then(|phase| adapter.phase_model().map(|model| (phase, model)));
+                    let model = (wiring.phase.is_some() || working.is_some())
+                        .then(|| adapter.phase_model())
+                        .flatten();
+                    let phase_model = wiring.phase.zip(model.as_ref());
                     // Reload on every inference, never persist operator facts to
                     // history or summaries, and give this optional block the
                     // lowest priority if the prompt needs to shrink.
@@ -1335,7 +1398,38 @@ impl AgentLoop {
                     let overhead = phase_model
                         .as_ref()
                         .map_or(0, |(_, (_, _, size))| *size + 8 * messages.len());
-                    if let Some(budget) = adapter.context_budget().or(options.context_budget) {
+                    let footer = meter.as_ref().and_then(crate::turn_meter::Meter::footer);
+                    if let Some(working) = &mut working {
+                        working.sync(&messages, messages.len());
+                        working.injected(facts.as_ref(), skill_block.as_ref());
+                        let window = model.as_ref().and_then(|(_, window, _)| *window);
+                        if let Some(budget) = window
+                            .map(|n| n.saturating_sub(4096) as usize)
+                            .or_else(|| adapter.context_budget().or(options.context_budget))
+                        {
+                            let extra = model.as_ref().map_or(0, |(_, _, size)| *size)
+                                + skill_block.as_ref().map_or(0, |block| crate::chat_tools::message_tokens(block) + 8)
+                                + facts.as_ref().map_or(0, |block| crate::chat_tools::message_tokens(block) + 8)
+                                // Reserve the maximum footer size, including
+                                // an additional message if there is no target.
+                                + footer.as_ref().map_or(0, |line| crate::compaction::estimate_tokens(line) + 12);
+                            if let Some((before, after)) = working
+                                .compact_to(&messages, budget.saturating_sub(extra))
+                                .map_err(|reason| AgentError::Tool(reason.into()))?
+                            {
+                                emit_trace(
+                                    wiring.traces,
+                                    &trace_id,
+                                    &attempt_id,
+                                    &agent_name,
+                                    "context.compacted",
+                                    &format!("{before} -> {after} tokens"),
+                                    None,
+                                );
+                            }
+                        }
+                    } else if let Some(budget) = adapter.context_budget().or(options.context_budget)
+                    {
                         // The provider request allows up to 4096 output tokens.
                         let budget = match phase_model.as_ref() {
                             Some((_, (_, Some(window), _))) => {
@@ -1505,15 +1599,20 @@ impl AgentLoop {
                             ledger.charge_model_call(card).map_err(AgentError::Tool)?;
                         }
                         requests += 1;
-                        let mut injected = 0;
-                        if let Some(block) = skill_block {
-                            messages.insert(1, block);
-                            injected += 1;
+                        let extras =
+                            usize::from(skill_block.is_some()) + usize::from(facts.is_some());
+                        let mut projected = if let Some(working) = &working {
+                            Some(working.project(&messages))
+                        } else if footer.is_some() {
+                            Some(messages.clone())
+                        } else {
+                            None
+                        };
+                        let input = projected.as_mut().unwrap_or(&mut messages);
+                        if let (Some(meter), Some(footer)) = (&meter, &footer) {
+                            meter.append(input, footer);
                         }
-                        if let Some(block) = facts {
-                            messages.insert(1, block);
-                            injected += 1;
-                        }
+                        input.splice(1..1, facts.into_iter().chain(skill_block));
                         if !skill_versions.is_empty() {
                             if let Some((scope, p)) = upkeep_scope {
                                 scope
@@ -1524,9 +1623,9 @@ impl AgentLoop {
                         if let Some((phase, (model, window, _))) = phase_model {
                             let event = crate::chat_model::ChatEvent::RunModel {
                                 phase,
-                                model,
-                                window,
-                                estimated_input: messages
+                                model: model.clone(),
+                                window: *window,
+                                estimated_input: input
                                     .iter()
                                     .map(crate::chat_tools::message_tokens)
                                     .sum::<usize>()
@@ -1540,11 +1639,11 @@ impl AgentLoop {
                             notify(options.observer, event);
                         }
                         let result = adapter
-                            .infer_with_spending(&messages, spending.as_ref())
+                            .infer_with_spending(input, spending.as_ref())
                             .inspect_err(|_| {
                                 inference_errors += 1;
                             });
-                        messages.drain(1..1 + injected);
+                        input.drain(1..1 + extras);
                         if cancelled() {
                             return Ok(steps);
                         }
@@ -1553,6 +1652,14 @@ impl AgentLoop {
                         }
                         result?
                     };
+                    if !direct && !matches!(response, ModelResponse::ModelSwitched { .. }) {
+                        if let Some(meter) = &mut meter {
+                            meter.observe(
+                                adapter.meter_reading(),
+                                matches!(response, ModelResponse::ToolCalls(_)),
+                            );
+                        }
+                    }
                     match response {
                         ModelResponse::ModelSwitched { from, to, reason } => {
                             let detail = format!("model switched from {from} to {to}: {reason}");
@@ -1626,9 +1733,16 @@ impl AgentLoop {
                                     task_ids.insert(call.id.clone());
                                 }
                             }
+                            let mut working_calls = calls.clone();
+                            for call in &mut working_calls {
+                                if crate::working_context::is_tool(&call.name) {
+                                    call.arguments =
+                                        display_tool_arguments(&call.name, &call.arguments);
+                                }
+                            }
                             messages.push(ModelMessage::Assistant {
                                 text: String::new(),
-                                tool_calls: calls.clone(),
+                                tool_calls: working_calls,
                             });
                             let mut feedback = Vec::new();
                             for call in &calls {
@@ -1658,6 +1772,7 @@ impl AgentLoop {
                                 && calls.iter().all(|call| {
                                     if call.name.starts_with("plugin_")
                                         || crate::board_tools::WriteTool::find(&call.name).is_some()
+                                        || crate::working_context::is_tool(&call.name)
                                     {
                                         return false;
                                     }
@@ -1908,6 +2023,9 @@ impl AgentLoop {
                                     &mut tool_image_positions,
                                     feedback,
                                 );
+                                if let Some(working) = &mut working {
+                                    working.complete_tools(messages.len());
+                                }
                                 continue;
                             }
                             for (ordinal, call) in calls.into_iter().enumerate() {
@@ -1968,7 +2086,16 @@ impl AgentLoop {
                                                 id: call.id.clone(),
                                                 name: call.name.clone(),
                                                 request_id: request.id.clone(),
-                                                arguments: call.arguments.clone(),
+                                                arguments: if crate::working_context::is_tool(
+                                                    &call.name,
+                                                ) {
+                                                    display_tool_arguments(
+                                                        &call.name,
+                                                        &call.arguments,
+                                                    )
+                                                } else {
+                                                    call.arguments.clone()
+                                                },
                                                 resources: request.resources.clone(),
                                                 remember_options: request.remember_options.clone(),
                                             },
@@ -2108,6 +2235,7 @@ impl AgentLoop {
                                 // Board mutations own their atomic replay receipt.
                                 let ledger = wiring.effects.filter(|_| {
                                     crate::board_tools::WriteTool::find(&call.name).is_none()
+                                        && !crate::working_context::is_tool(&call.name)
                                 });
                                 let previously_done = match ledger {
                                     Some(ledger) => match ledger.begin(&key, &attempt_id) {
@@ -2144,6 +2272,27 @@ impl AgentLoop {
                                         }
                                         if call.name == "task" {
                                             return task(&call);
+                                        }
+                                        if crate::working_context::is_tool(&call.name) {
+                                            let working =
+                                                working.as_mut().expect("context tool authorized");
+                                            let active_session = session_scope
+                                                .map(|(_, id)| id)
+                                                .or(context.session());
+                                            return working.call(
+                                                &messages,
+                                                &call.name,
+                                                authorized_args,
+                                                &agent_name,
+                                                active_session,
+                                                |edit| {
+                                                    audit_context_edit(edit)?;
+                                                    if let Some(meter) = &mut meter {
+                                                        meter.reset_cache();
+                                                    }
+                                                    Ok(())
+                                                },
+                                            );
                                         }
                                         tool_call_policy::check_forge_dispatch(
                                             context, &call.name,
@@ -2218,6 +2367,7 @@ impl AgentLoop {
                                         }
                                         Err(error)
                                             if options.tool_errors_to_model
+                                                || crate::working_context::is_tool(&call.name)
                                                 || crate::board_tools::WriteTool::find(
                                                     &call.name,
                                                 )
@@ -2339,6 +2489,9 @@ impl AgentLoop {
                                 turn_complete = interrupt().is_none();
                             }
                             append_tool_images(&mut messages, &mut tool_image_positions, feedback);
+                            if let Some(working) = &mut working {
+                                working.complete_tools(messages.len());
+                            }
                         }
                     }
                 }

@@ -275,6 +275,8 @@ pub enum Builtin {
     EventMemorySearch,
     EventMemoryRead,
     EventMemoryQuery,
+    ContextView,
+    ContextEdit,
     SkillManage,
     SkillsList,
     SkillView,
@@ -325,6 +327,8 @@ impl Builtin {
             Self::EventMemorySearch => "event_memory_search",
             Self::EventMemoryRead => "event_memory_read",
             Self::EventMemoryQuery => "event_memory_query",
+            Self::ContextView => "context_view",
+            Self::ContextEdit => "context_edit",
             Self::SkillManage => "skill_manage",
             Self::SkillsList => "skills_list",
             Self::SkillView => "skill_view",
@@ -374,6 +378,8 @@ impl Builtin {
             Self::EventMemorySearch,
             Self::EventMemoryRead,
             Self::EventMemoryQuery,
+            Self::ContextView,
+            Self::ContextEdit,
             Self::SkillManage,
             Self::SkillsList,
             Self::SkillView,
@@ -1828,6 +1834,9 @@ impl Builtin {
             | Self::EventMemorySearch
             | Self::EventMemoryRead
             | Self::EventMemoryQuery => call_event_memory(self, args, ctx),
+            Self::ContextView | Self::ContextEdit => Err(ToolError::EgressDenied(
+                "Context tools need an active model loop.".into(),
+            )),
             Self::SkillManage => call_skill_manage(args, ctx),
             Self::SkillsList => call_skills_list(ctx),
             Self::SkillView => call_skill_view(args, ctx),
@@ -3435,7 +3444,11 @@ impl ToolRegistry {
             }
             return Err(ToolError::Missing(format!(
                 "{name} (available: {})",
-                self.names().join(", ")
+                self.names()
+                    .into_iter()
+                    .filter(|name| !crate::working_context::is_tool(name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )));
         };
         policy::check_builtin_egress(name, builtin.needs_network(), plan_read_only, &settings)?;
@@ -3632,6 +3645,9 @@ impl ToolRegistry {
 /// bounded inputs, and expected output. Schemas are additive metadata; the
 /// dispatcher still validates the arguments it reads.
 pub fn schema(name: &str) -> Option<Value> {
+    if crate::working_context::is_tool(name) {
+        return crate::working_context::schema(name);
+    }
     if let Some(tool) = crate::board_tools::WriteTool::find(name) {
         return Some(tool.schema());
     }

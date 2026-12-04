@@ -77,6 +77,11 @@ impl Api {
                 let schedules = c.schedules.list(Some(project))?;
                 Ok((200, json!({"profiles": profiles, "schedules": schedules})))
             }
+            PutProjectsProjectProfilesGeneralHarness => {
+                let options = serde_json::from_str(body).map_err(|err| err.to_string())?;
+                c.profiles.set_general_harness_options(project, options)?;
+                Ok((200, json!(options)))
+            }
             GetProjectsProjectProfilesChoices => Ok((
                 200,
                 json!({

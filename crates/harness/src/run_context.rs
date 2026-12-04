@@ -301,6 +301,11 @@ impl<'a> RunContext<'a> {
         self.identity.profile.as_deref()
     }
 
+    pub(crate) fn self_managed_context(&self) -> bool {
+        !matches!(self.kind, RunKind::Heartbeat | RunKind::PermissionProbe)
+            && crate::profiles::self_managed_context(self.profile())
+    }
+
     pub(crate) fn platform(&self) -> PlatformCapabilities {
         self.identity.platform
     }
