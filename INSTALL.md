@@ -6,10 +6,32 @@ GitHub AppImage and tarball builds target glibc 2.39 or later. Use Android
 release files. If the repository is private, the operator must give you
 access and you must sign in with `gh auth login`.
 
+## Verify the release tag
+
+For a public release, use Git 2.34 or later and OpenSSH 8.8 or later.
+Clone the default branch. Do not check out the tag.
+
+```sh
+git clone --branch main https://github.com/Quat3rnion/entropy.git entropy-tag-check
+```
+
+Compare the key line in `entropy-tag-check/.github/allowed_signers` with
+[the SSH signing key](SECURITY.md#ssh-tag-key). Stop if they do not match.
+
+```sh
+export TAG=v0.1.0
+git -C entropy-tag-check -c gpg.ssh.allowedSignersFile=.github/allowed_signers \
+  verify-tag "refs/tags/$TAG"
+```
+
+Expected: Git reports a good SSH signature for `quaternion@lumina.software`.
+Stop if verification fails. For an authorized private rehearsal only,
+record the tag signature status in the release notes. The tag can be unsigned.
+
 ## Verify a release file
 
 Do these steps for the AppImage, Flatpak, tarball, and APK. For the container,
-use the separate Cosign steps.
+use the separate Cosign steps. Check the tag first.
 
 1. Get the minisign **public** key. It is `minisign.pub` at the root of the
    repository. Its key ID is `B9355460B493E6AF`. The key line is:
@@ -47,6 +69,23 @@ use the separate Cosign steps.
    The checksum check reports `<asset name>: OK`. Use this directory for
    the install step. Move it aside before you repeat a download.
 
+3. For a public release, verify the build provenance with GitHub CLI.
+   Sign in with `gh auth login` if GitHub CLI asks you to sign in.
+
+   ```sh
+   (
+     for file in "$ASSET" SHA256SUMS SHA256SUMS.minisig; do
+       gh attestation verify "$file" --repo Quat3rnion/entropy \
+         --signer-workflow Quat3rnion/entropy/.github/workflows/release.yml \
+         --source-ref "refs/tags/$TAG" || exit 1
+     done
+   )
+   ```
+
+   Expected: all three checks pass. Stop if any check fails. For an
+   authorized private rehearsal only, record that there is no build
+   provenance for the release files.
+
 ## 1. Container image
 
 1. Install Docker, Cosign, and `jq`. If the registry package is private,
@@ -54,9 +93,9 @@ use the separate Cosign steps.
    access to the package. Use `docker login ghcr.io --username YOUR_GITHUB_LOGIN`;
    enter the token at the password prompt. Omit login for a public package.
 
-2. Verify the tag. Cosign verification applies to public releases and
-   to rehearsal images that the maintainer signed after the repository
-   became public. Check the signature status in the GitHub release notes.
+2. [Verify the release tag](#verify-the-release-tag). For a public release,
+   verify the image signature with Cosign. Check the signature status in
+   the GitHub release notes.
    If it says `unsigned (private rehearsal)`, do not use that image as a
    verified public artifact. In an authorized private rehearsal only, use
    the exact digest from the notes and record that it was not signed:
@@ -89,6 +128,17 @@ use the separate Cosign steps.
 
    Expected: Cosign verifies the certificate and signature.
    `ENTROPY_IMAGE` contains the signed `sha256:` digest.
+
+   Verify the build provenance for that same digest:
+
+   ```sh
+   gh attestation verify "oci://$ENTROPY_IMAGE" --repo Quat3rnion/entropy \
+     --signer-workflow Quat3rnion/entropy/.github/workflows/release.yml \
+     --source-ref "refs/tags/$TAG"
+   ```
+
+   Expected: GitHub CLI verifies the attestation for the image digest.
+   Stop if verification fails.
 
 3. Start the image with a persistent named volume. The internal HTTP port
    is `8080`. Publish it on loopback only.
@@ -330,19 +380,26 @@ use the separate Cosign steps.
 
    Expected: this selects the APK in [the verification procedure](#verify-a-release-file).
 
-2. Check the APK signature and install the app on the one connected device.
-   Set `ANDROID_HOME` to the Android SDK path before these commands.
+2. Check the APK signature.
+   Set `ANDROID_HOME` to the Android SDK path before you run this command.
 
    ```sh
    "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs entropy-android.apk
+   ```
+
+   Expected: the verifier prints the signing certificate. Compare its
+   SHA-256 digest with the fingerprint in the [GitHub release notes](https://github.com/Quat3rnion/entropy/releases/tag/v0.1.0).
+   Stop if the signature is not valid or the fingerprints do not agree.
+   Then install the app on the one connected device.
+
+   ```sh
    "$ANDROID_HOME/platform-tools/adb" devices
    "$ANDROID_HOME/platform-tools/adb" install -r entropy-android.apk
    "$ANDROID_HOME/platform-tools/adb" shell am start -W -n software.lumina.entropy/.MainActivity
    ```
 
-   Expected: the verifier prints the signing certificate. `adb devices`
-   lists one authorized `device`. The install prints `Success`, and the
-   start prints `Status: ok`. Select **Run on this phone** or
+   Expected: `adb devices` lists one authorized `device`. The install
+   prints `Success`, and the start prints `Status: ok`. Select **Run on this phone** or
    **Connect to a controller**. For remote mode, the operator supplies
    a trusted HTTPS URL. Follow [the sign-in and provider procedure](#health-and-first-sign-in).
 
