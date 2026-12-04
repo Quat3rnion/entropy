@@ -94,15 +94,15 @@ const PV = [
 ];
 
 const defOrch = {name: 'orchestrator', soul_md: '# Orchestrator', system_prompt: 'You coordinate.', model: '', tool_allow: [], scope: 'global'};
-function fakeAgents(t, {globals = [], projects = {}, failGlobalPost = ''} = {}) {
-  const st = {globals: globals.map(x => ({...x})), projects: JSON.parse(JSON.stringify(projects)), calls: [], orch: {...defOrch}};
+function fakeAgents(t, {globals = [], projects = {}, failGlobalPost = '', orch = null} = {}) {
+  const st = {globals: globals.map(x => ({...x})), projects: JSON.parse(JSON.stringify(projects)), calls: [], orch};
   const merged = pid => { const own = st.projects[pid] ?? [], out = st.globals.map(g => own.find(o => o.name === g.name) ?? g); return [...out, ...own.filter(o => !st.globals.some(g => g.name === o.name))]; };
   const all = () => [...st.globals, ...Object.values(st.projects).flat()];
   fake(t.page).route(['GET /api/agents', 'GET /api/agents/definitions/global', 'POST /api/agents/definitions/global', 'GET /api/agents/global', 'PUT /api/agents/global', 'DELETE /api/agents/{name}'], async r => {
     const req = r.request(), m = req.method(), u = new URL(req.url()), path = u.pathname.replace('/api', ''), body = req.postData() ? JSON.parse(req.postData()) : null;
     if (m !== 'GET') st.calls.push({m, path: path + u.search, body});
-    if (path === '/agents' && m === 'GET') return json(r, {agents: all(), global: st.orch});
-    if (path === '/agents/global') { if (m === 'PUT') { st.orch = body; return json(r, body); } return json(r, st.orch); }
+    if (path === '/agents' && m === 'GET') return json(r, {agents: all(), global: st.orch ?? defOrch});
+    if (path === '/agents/global') { if (m === 'PUT') { st.orch = body; return json(r, body); } return json(r, {...(st.orch ?? defOrch), is_default: st.orch === null}); }
     if (path === '/agents/definitions/global') {
       if (m === 'GET') return json(r, st.globals);
       if (failGlobalPost) return json(r, {error: failGlobalPost}, 400);
@@ -468,6 +468,24 @@ const SUITE = suite('orchestrator', [
     const P = t.data.projectId, st = fakeAgents(t, {globals: [], projects: {[P]: [AG('local-helper', 'old', [], {project: P})]}}); await cc(t, 'Agents'); const proj = panel(t).locator('section[aria-labelledby=ap-h]'); await proj.locator('[data-agent=local-helper]').waitFor();
     await proj.getByRole('button', {name: 'Edit project agent local-helper'}).click(); const f = t.page.getByRole('form', {name: 'Agent definition'}); assert.equal(await t.combo('Agent model').inputValue(), 'old'); await pick(t, 'Agent model', /^new\b/); await f.getByRole('button', {name: 'Save changes'}).click(); await t.page.locator('.note.ok', {hasText: 'Project agent local-helper saved.'}).waitFor(); assert.equal(st.projects[P][0].model, 'new'); assert.equal(st.calls.filter(c => c.m === 'DELETE').length, 0);
     const o = panel(t).getByRole('form', {name: 'Orchestrator'}); await pick(t, 'Orchestrator model', /^orch-model\b/); await o.getByRole('button', {name: 'Save orchestrator'}).click(); await t.page.locator('.note.ok', {hasText: 'Orchestrator saved.'}).waitFor(); assert.deepEqual(st.calls.at(-1), {m: 'PUT', path: '/agents/global', body: {...defOrch, model: 'orch-model', tool_allow: []}});
+  }},
+  {name: 'agents: orchestrator reset requires confirmation and reloads the built-in prompt', allowResourceErrors: true, noWaitRows: true, needs: ['project'], fn: async t => {
+    const st = fakeAgents(t, {orch: {...defOrch, system_prompt: 'Saved custom prompt.'}});
+    await fake(t.page).route(['POST /api/agents/global/reset'], r => {
+      st.calls.push({m: r.request().method(), path: '/agents/global/reset'});
+      st.orch = null;
+      return json(r, {...defOrch, is_default: true});
+    });
+    await cc(t, 'Agents');
+    const o = panel(t).getByRole('form', {name: 'Orchestrator'});
+    assert.equal(await o.getByLabel('System prompt').inputValue(), 'Saved custom prompt.');
+    await o.getByRole('button', {name: 'Reset to default'}).click();
+    assert.deepEqual(st.calls, []);
+    await o.getByRole('button', {name: 'Confirm reset'}).click();
+    await t.page.locator('.note.ok', {hasText: 'Orchestrator reset to default.'}).waitFor();
+    assert.deepEqual(st.calls, [{m: 'POST', path: '/agents/global/reset'}]);
+    assert.equal(await o.getByLabel('System prompt').inputValue(), defOrch.system_prompt);
+    assert.equal(await o.getByRole('button', {name: 'Reset to default'}).count(), 0);
   }},
   {name: 'agents: failed reads are visible per section; an old controller (404) is named (mocked)', allowResourceErrors: true, noWaitRows: true, needs: ['project'], fn: async t => {
     await fake(t.page).route(['GET /api/agents/definitions/global', 'POST /api/agents/definitions/global'], r => json(r, {error: 'not found'}, 404)); await fake(t.page).route(['GET /api/projects/{project}/agents', 'POST /api/projects/{project}/agents'], r => json(r, {error: 'database is locked'}, 500)); await cc(t, 'Agents');
