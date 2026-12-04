@@ -46,3 +46,24 @@ tarball checksum; this did not test the operator's release key.
 Strict Clippy failed on 81 existing harness lints. The CI workflow does
 not run Clippy. No GitHub runner, release signing job, or mirror push
 ran during these checks.
+
+## Default and opt-in storage
+
+All runs used the offline pricing wrapper. It recorded zero unexpected
+requests.
+
+- `cargo test --locked -p harness --test m105_storage`: 3 passed;
+  the soak test was ignored. Both SurrealDB modes refused to start
+  without changing the state, and the SQLite matrix passed.
+- `cargo test --locked -p harness --lib storage::tests::commit_acknowledgments_survive_kill_but_open_transaction_does_not`:
+  the SQLite crash recovery check passed.
+- `cargo test --locked -p harness --features surrealdb --lib storage --test m105_storage`:
+  4 unit tests passed. The `storage` name filter matched no integration tests.
+- `cargo test --locked -p harness --features surrealdb --test m105_storage`:
+  5 tests reported success and the soak test was ignored. Embedded
+  SurrealDB and refusal of an unreachable external server ran. The
+  live external matrix did not run because the external fixture was
+  not configured.
+
+The rebuilt tarball contained the exact committed third-party notices.
+The install and recovery check passed again.
