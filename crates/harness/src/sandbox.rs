@@ -169,6 +169,51 @@ const RUSTUP_HOME: &str = "/tmp/rustup";
 const CARGO_HOME: &str = "/tmp/cargo";
 
 #[cfg(target_os = "linux")]
+const SYSTEM_MOUNTS: &[&str] = &[
+    "/usr",
+    "/bin",
+    "/lib",
+    "/lib64",
+    "/etc/ld.so.cache",
+    "/etc/hosts",
+    "/etc/nsswitch.conf",
+    "/etc/passwd",
+    "/etc/group",
+    // Debian-family packages resolve tools such as cc through this directory.
+    "/etc/alternatives",
+    "/etc/ssl/certs",
+    "/etc/ca-certificates/extracted",
+    "/etc/pki/tls/certs",
+];
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn system_mounts_cover_the_debian_cc_symlink_chain() {
+    use std::os::unix::fs::symlink;
+
+    let repo = crate::fixture::DisposableRepo::new("sandbox-alternatives");
+    repo.write("usr/bin/gcc", "compiler");
+    std::fs::create_dir_all(repo.path("etc/alternatives")).unwrap();
+    symlink("/etc/alternatives/cc", repo.path("usr/bin/cc")).unwrap();
+    symlink("/usr/bin/gcc", repo.path("etc/alternatives/cc")).unwrap();
+
+    let mut path = PathBuf::from("/usr/bin/cc");
+    loop {
+        assert!(
+            SYSTEM_MOUNTS.iter().any(|mount| path.starts_with(mount)),
+            "{} is outside the read-only system mounts",
+            path.display()
+        );
+        let file = repo.root.join(path.strip_prefix("/").unwrap());
+        if !file.is_symlink() {
+            assert!(file.is_file());
+            break;
+        }
+        path = std::fs::read_link(file).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn landlock(command: &mut Command, paths: &[&Path]) {
     // Run the Landlock launcher inside the new mount namespace, immediately
     // before the worker exec. Restricting bwrap itself would prevent it from
@@ -428,7 +473,15 @@ impl Sandbox {
     ) -> Command {
         let mut cmd = Command::new(program);
         cmd.args(args).current_dir(root).env_clear();
-        for key in ["PATH", "HOME", "LANG", "TERM", "CARGO_HOME", "RUSTUP_HOME"] {
+        for key in [
+            "PATH",
+            "HOME",
+            "LANG",
+            "TERM",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "RUSTUP_TOOLCHAIN",
+        ] {
             if let Some(value) = std::env::var_os(key) {
                 cmd.env(key, value);
             }
@@ -760,20 +813,7 @@ impl Sandbox {
             }
             Ok(())
         };
-        for path in [
-            "/usr",
-            "/bin",
-            "/lib",
-            "/lib64",
-            "/etc/ld.so.cache",
-            "/etc/hosts",
-            "/etc/nsswitch.conf",
-            "/etc/passwd",
-            "/etc/group",
-            "/etc/ssl/certs",
-            "/etc/ca-certificates/extracted",
-            "/etc/pki/tls/certs",
-        ] {
+        for path in SYSTEM_MOUNTS {
             bind_ro(Path::new(path), Path::new(path))?;
         }
         if network {
@@ -920,7 +960,9 @@ impl Sandbox {
                 .arg("CARGO_HOME")
                 .arg(workstation.home_mount().join(".cargo"));
         }
-        for name in ["LANG", "TERM"] {
+        // The home variables above point at the sandbox's copies of the
+        // controller's configured toolchain paths, never at its real home.
+        for name in ["LANG", "TERM", "RUSTUP_TOOLCHAIN"] {
             if let Some(value) = std::env::var_os(name) {
                 command.arg("--setenv").arg(name).arg(value);
             }

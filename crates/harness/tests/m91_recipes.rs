@@ -1,3 +1,6 @@
+#[path = "support/docker.rs"]
+mod docker_fixture;
+
 use harness::{controller::Controller, fixture::DisposableRepo, server::Api};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -488,7 +491,7 @@ fn a_named_environment_overrides_the_project_default_for_steps_and_checks() {
         let (status, env) = f.call(
             "POST",
             &collection,
-            json!({"name":name,"image":"alpine:3.23","variables":{"RECIPE_BACKEND":value}}),
+            json!({"name":name,"image":docker_fixture::ALPINE,"variables":{"RECIPE_BACKEND":value}}),
         );
         assert_eq!(status, 201, "{env}");
         env

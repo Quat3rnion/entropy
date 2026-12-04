@@ -1,3 +1,7 @@
+#[path = "support/docker.rs"]
+mod docker_fixture;
+use docker_fixture::ALPINE;
+
 use harness::agent::{
     AgentLoop, InferenceRouter, ModelResponse, ProjectPolicy, RunOptions, ScriptedModel, ToolCall,
 };
@@ -292,6 +296,25 @@ fn docker_ready() -> bool {
     }
 }
 
+#[test]
+fn offline_rebuild_names_the_missing_base_image() {
+    if !docker_ready() {
+        return;
+    }
+    let f = Fixture::new();
+    let image = format!("entropy-fixture-missing:{}", uuid::Uuid::new_v4());
+    let (_, path) = f.setup(
+        json!({"name":"Missing image", "image":image}),
+        json!({"offline":true}),
+    );
+    let failure = f.request("POST", &format!("{path}/rebuild"), json!({}), 400);
+    let error = failure["error"].as_str().unwrap();
+    assert!(
+        error.contains(&image) && error.contains("does not allow pulls"),
+        "{error}"
+    );
+}
+
 fn policy(command: &str, edit: bool) -> CardRunPolicy {
     let command = command.to_owned();
     CardRunPolicy {
@@ -327,7 +350,7 @@ fn setup_image_runs_the_shell_and_verifier() {
     }
     let f = Fixture::new();
     let (id, path) = f.setup(
-        json!({"name":"Test", "image":"alpine:3.23", "caches":["npm","pip","cargo"],
+        json!({"name":"Test", "image":ALPINE, "caches":["npm","pip","cargo"],
             "variables":{"M90_VALUE":"one"},
             "setup":"set -e; test \"$(id -u)\" != 0; echo setup-once >> \"$NPM_CONFIG_CACHE/count\"; echo registry > \"$CARGO_HOME/registry/check\"; echo wheel > \"$PIP_CACHE_DIR/check\"; echo \"ready-$M90_VALUE\" > \"$ENTROPY_ENV_HOME/marker\""}),
         json!({"offline":true, "verification_command":
@@ -372,7 +395,7 @@ fn setup_image_runs_the_shell_and_verifier() {
         200,
     );
     assert_eq!(recorded["last_run"]["revision"], build["revision"]);
-    f.request("PUT", &path, json!({"name":"Test", "image":"alpine:3.23", "caches":["npm"],
+    f.request("PUT", &path, json!({"name":"Test", "image":ALPINE, "caches":["npm"],
         "setup":"echo setup-once >> \"$NPM_CONFIG_CACHE/count\"; echo ready-updated > \"$ENTROPY_ENV_HOME/marker\""}), 200);
     let card3 = f.card();
     f.request(
@@ -404,7 +427,7 @@ fn offline_runtime_is_non_root_limited_and_stop_removes_the_container() {
     }
     let f = Fixture::new();
     let (_, path) = f.setup(
-        json!({"name":"Locked", "image":"alpine:3.23"}),
+        json!({"name":"Locked", "image":ALPINE}),
         json!({"offline":true,"sandbox":{"network":"host"}}),
     );
     f.request("POST", &format!("{path}/rebuild"), json!({}), 200);
@@ -472,7 +495,7 @@ fn stop_interrupts_the_verifier_before_worker_handoff() {
     }
     let f = Fixture::new();
     let (_, path) = f.setup(
-        json!({"name":"Slow candidate", "image":"alpine:3.23"}),
+        json!({"name":"Slow candidate", "image":ALPINE}),
         json!({"verification_command":"if grep -qx after answer.txt; then touch /tmp/ready; sleep 90; else exit 1; fi"}),
     );
     f.request("POST", &format!("{path}/rebuild"), json!({}), 200);
@@ -541,7 +564,7 @@ fn stored_secrets_are_runtime_only_and_redacted() {
     let secret = "m90-private-line-9fe72\nlast-line-with-trailing-newline\n";
     f.secret(secret);
     f.setup(
-        json!({"name":"With secret","image":"alpine:3.23",
+        json!({"name":"With secret","image":ALPINE,
         "secrets":{"TEST_SECRET":"m90-token"},
         "setup":"test -z \"${TEST_SECRET+x}\"; echo no-secret-during-setup"}),
         json!({"local_only":true,"sandbox":{"network":"host"}}),
@@ -593,7 +616,7 @@ fn restart_reaps_containers_after_controller_dies() {
         return;
     }
     let mut f = Fixture::new();
-    let (_, path) = f.setup(json!({"name":"Crash","image":"alpine:3.23"}), json!({}));
+    let (_, path) = f.setup(json!({"name":"Crash","image":ALPINE}), json!({}));
     f.request("POST", &format!("{path}/rebuild"), json!({}), 200);
     let state = f.state.clone();
     let card = f.card();
@@ -626,7 +649,7 @@ fn tracked_dockerfile_builds_only_when_network_policy_allows_it() {
     let f = Fixture::new();
     f.repo.write(
         "Dockerfile",
-        "FROM alpine:3.23\nCOPY answer.txt /from-dockerfile\n",
+        &format!("FROM {ALPINE}\nCOPY answer.txt /from-dockerfile\n"),
     );
     f.repo.git_ok(&["add", "Dockerfile"]);
     f.repo.git_ok(&["commit", "-qm", "add Dockerfile"]);

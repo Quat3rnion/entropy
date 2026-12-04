@@ -68,12 +68,11 @@ fn filesystem_endpoints_expose_the_explorer() {
 
     let (status, body) = api.handle("GET", "/api/fs/roots", "");
     assert_eq!(status, 200);
-    let roots: Value = serde_json::from_str(&body).unwrap();
-    assert!(roots
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| r.as_str().unwrap().contains("Projects")));
+    let roots: Vec<String> = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        roots,
+        FileExplorer::new(FileExplorer::default_roots()).roots()
+    );
 
     let (status, body) = api.handle(
         "GET",

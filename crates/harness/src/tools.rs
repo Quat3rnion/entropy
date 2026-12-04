@@ -3050,6 +3050,31 @@ fn string_arg<'a>(value: &'a Value, key: &str) -> Result<&'a str, ToolError> {
         .ok_or_else(|| ToolError::BadArguments(format!("missing string '{key}'")))
 }
 
+fn run_ast(
+    sandbox: &Sandbox,
+    root: &Path,
+    args: Vec<&str>,
+) -> Result<crate::sandbox::WorkerOutput, ToolError> {
+    // Check the worker's PATH, not the controller's. Pass all patterns and
+    // paths as arguments; none become part of the script.
+    let worker = sandbox
+        .output(
+            root,
+            "/bin/sh",
+            ["-c", "exec ast-grep \"$@\"", "entropy-ast"]
+                .into_iter()
+                .chain(args),
+        )
+        .map_err(ToolError::Workspace)?;
+    if worker.output.status.code() == Some(127) {
+        return Err(ToolError::Workspace(format!(
+            "{}ast-grep is not installed or cannot be started in the worker",
+            worker.notice()
+        )));
+    }
+    Ok(worker)
+}
+
 /// Structural code search and rewrite via ast-grep. Search is read-only;
 /// rewrite is two-phase (preview with a token, then apply) so a stale file
 /// cannot be rewritten blindly.
@@ -3093,9 +3118,7 @@ fn call_ast(args: &Value, ctx: &ToolContext, sandbox: &Sandbox) -> Result<ToolRe
                 command.extend(["--globs", glob]);
             }
             command.extend(paths.iter().map(String::as_str));
-            let worker = sandbox
-                .output(&ctx.root, "ast-grep", command)
-                .map_err(ToolError::Workspace)?;
+            let worker = run_ast(sandbox, &ctx.root, command)?;
             let notice = worker.notice();
             let out = worker.output;
             if !out.status.success() {
@@ -3146,9 +3169,7 @@ fn call_ast(args: &Value, ctx: &ToolContext, sandbox: &Sandbox) -> Result<ToolRe
                 command.push("-U");
             }
             command.extend(paths.iter().map(String::as_str));
-            let worker = sandbox
-                .output(&ctx.root, "ast-grep", command)
-                .map_err(ToolError::Workspace)?;
+            let worker = run_ast(sandbox, &ctx.root, command)?;
             let notice = worker.notice();
             let out = worker.output;
             if !out.status.success() && out.stdout.is_empty() {
