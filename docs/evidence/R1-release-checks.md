@@ -19,6 +19,21 @@ earlier checks below used the release worktree before the event-log merge.
   [72-suite local report](t_aa7e1b91-browser.md). It records no failures.
   The browser battery was not repeated on the rebased release branch.
 
+The main baseline log has 725 top-level passes, or 730 if it also counts
+the five passes printed by nested test processes. The release log has
+723 top-level passes, or 728 with those same nested passes. The only
+tests that are not compiled in the default release build are the
+following in `m105_storage`:
+
+- `embedded_matrix`
+- `external_matrix`
+- `unreachable_external_refuses_startup`
+
+The default build adds
+`sqlite_only_build_refuses_surreal_backends_without_persisting_selection`.
+This accounts for the net difference of two passes. The opt-in command
+below compiles all three SurrealDB tests.
+
 ## Browser and web checks
 
 `npm --prefix web ci`, `npm --prefix web test`, and
