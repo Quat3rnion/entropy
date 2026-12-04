@@ -385,6 +385,9 @@ and enabled, so capability grants control network access, not just intent.
 `POST /api/plugins/emit` rejects unknown event names with HTTP 400. For
 events with both hook kinds, pass `"control":false` to exercise observers.
 The route runs real hooks, including any effects their grants permit.
+If `data.project_id` names a project, the tool call policy disables plugin
+HTTP when the project is offline or local-only. Without a project ID, the
+plugin's own grants determine whether the hook can use HTTP.
 
 ## Plugins, skills and MCP servers
 
