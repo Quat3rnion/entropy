@@ -204,6 +204,34 @@ fn tests_can_use_shared_toolchain_without_host_environment() {
 }
 
 #[test]
+fn worker_preserves_the_selected_rustup_toolchain() {
+    const SELECTION: &str = "m61-test-toolchain";
+    if std::env::var("RUSTUP_TOOLCHAIN").as_deref() != Ok(SELECTION) {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "worker_preserves_the_selected_rustup_toolchain"])
+            .env("RUSTUP_TOOLCHAIN", SELECTION)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let repo = DisposableRepo::new("m61-toolchain");
+    let output = ToolRegistry::builtins()
+        .call(
+            "tests",
+            &json!({"command": "printf '%s\\n' \"$RUSTUP_TOOLCHAIN\" \"$RUSTUP_HOME\" \"$CARGO_HOME\""}),
+            &context(&repo),
+            &ToolEgress { policy: NetworkPolicy::Online },
+        )
+        .unwrap()
+        .output;
+    assert!(
+        output.contains("m61-test-toolchain\n/tmp/rustup\n/tmp/cargo"),
+        "{output}"
+    );
+}
+
+#[test]
 fn isolated_worktree_git_reads_but_provisioning_runs_no_callbacks() {
     let repo = DisposableRepo::new("m61-linked");
     let host = DisposableRepo::new("m61-git-host");
