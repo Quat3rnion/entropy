@@ -670,11 +670,12 @@ impl Repo {
         let mut cmd = crate::execution::controller_git();
         // Do not inherit GIT_CONFIG_COUNT, GIT_COMMON_DIR, alternate objects,
         // external diff drivers, or user/system filter and hook definitions.
-        #[cfg(not(target_os = "android"))]
-        cmd.env_clear().env(
-            "PATH",
-            std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
-        );
+        if crate::platform::PlatformCapabilities::detect().git() == crate::platform::Git::System {
+            cmd.env_clear().env(
+                "PATH",
+                std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+            );
+        }
         cmd.env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_ATTR_NOSYSTEM", "1")

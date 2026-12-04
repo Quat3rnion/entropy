@@ -15,6 +15,11 @@ _Avoid_: sandbox (the sandbox confines execution after a call is allowed)
 
 ## Workstations
 
+**Platform capabilities**:
+The features a controller or launcher can use on its platform, such as a
+worker sandbox, shell tools, Git, and Docker workers. A supported feature can
+still be unavailable if a required program or service is not ready.
+
 **Workstation**:
 The persistent, isolated computer an agent sees: its own root filesystem layer, its home, and its terminals. There is one workstation per agent per project, and it lasts across sessions and card runs.
 _Avoid_: container, VM, box, sandbox (the sandbox is how the controller confines a command, not what the agent sees)

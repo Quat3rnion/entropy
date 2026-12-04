@@ -2267,6 +2267,7 @@ version = "0.1.0"
 dependencies = [
  "entropy-client",
  "gtk",
+ "harness",
  "sha2 0.11.2",
  "tauri",
  "tauri-build",
@@ -3163,6 +3164,7 @@ dependencies = [
  "futures-executor",
  "futures-util",
  "glob",
+ "harness",
  "httpdate",
  "imap",
  "lettre",

@@ -635,8 +635,8 @@ fn run_card_stream(
     run: &CardRunPolicy,
     queued: Option<QueuedPhase>,
 ) -> Result<CardRunOutcome, String> {
-    if std::path::Path::new("/.flatpak-info").is_file() {
-        return Err(crate::sandbox::FLATPAK_REFUSAL.into());
+    if let Some(reason) = controller.platform.remote_worker_refusal() {
+        return Err(reason.into());
     }
     let _phone_run = controller
         .on_phone()

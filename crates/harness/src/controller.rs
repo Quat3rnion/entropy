@@ -80,7 +80,7 @@ pub struct ScheduleRun {
 }
 
 pub struct Controller {
-    pub platform: crate::platform::Platform,
+    pub(crate) platform: crate::platform::PlatformCapabilities,
     sandbox_warmup: std::sync::OnceLock<bool>,
     pub board: Arc<Board>,
     pub dispatcher: Dispatcher,
@@ -156,7 +156,7 @@ impl Controller {
     pub fn open_for_platform(
         dir: &Path,
         capacity: usize,
-        platform: crate::platform::Platform,
+        platform: crate::platform::PlatformCapabilities,
     ) -> Result<Self, String> {
         Self::open_inner(dir, capacity, false, platform)
     }
@@ -165,9 +165,11 @@ impl Controller {
     /// contact the public pricing service.
     #[doc(hidden)]
     pub fn open_fixture(dir: &Path, capacity: usize) -> Result<Self, String> {
-        Self::open_fixture_for_platform(dir, capacity, Default::default())
+        Self::seed_fixture_catalog(dir)?;
+        Self::open_inner(dir, capacity, true, Default::default())
     }
 
+    #[cfg(feature = "test-platform")]
     #[doc(hidden)]
     pub fn open_fixture_for_platform(
         dir: &Path,
@@ -175,7 +177,7 @@ impl Controller {
         platform: crate::platform::Platform,
     ) -> Result<Self, String> {
         Self::seed_fixture_catalog(dir)?;
-        Self::open_inner(dir, capacity, true, platform)
+        Self::open_inner(dir, capacity, true, platform.into())
     }
 
     /// Seed a local catalog before spawning a controller process in a test.
@@ -201,10 +203,10 @@ impl Controller {
         dir: &Path,
         capacity: usize,
         fixture: bool,
-        platform: crate::platform::Platform,
+        platform: crate::platform::PlatformCapabilities,
     ) -> Result<Self, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let phone = platform == crate::platform::Platform::AndroidLocal;
+        let phone = platform.app_private();
         let roots = if phone {
             crate::platform::private_dir(dir, "scratch", true)?;
             vec![crate::platform::private_dir(dir, "workspace", true)?]
@@ -370,7 +372,7 @@ impl Controller {
             return;
         }
         self.sandbox_warmup.get_or_init(|| {
-            let available = crate::sandbox::runtime().available;
+            let available = crate::sandbox::runtime_for(self.platform).available;
             #[cfg(target_os = "linux")]
             if available {
                 let _ = crate::sandbox::Sandbox::default().overlay_available(&self.dir);
@@ -391,7 +393,11 @@ impl Controller {
     }
 
     pub(crate) fn on_phone(&self) -> bool {
-        self.platform == crate::platform::Platform::AndroidLocal
+        self.platform.app_private()
+    }
+
+    pub fn platform_capabilities(&self) -> crate::platform::PlatformCapabilities {
+        self.platform
     }
 
     pub(crate) fn phone_workspace(&self, project: &str, create: bool) -> Result<PathBuf, String> {

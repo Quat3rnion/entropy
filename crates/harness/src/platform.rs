@@ -11,6 +11,8 @@ pub const PHONE_REFUSAL: &str =
     "Not available on this phone. Connect to a controller for this tool.";
 pub const PHONE_WORKSPACE_NOTICE: &str =
     "Checks cannot run on this phone. Edits stay in the app workspace, and checks show not run.";
+pub(crate) const FLATPAK_REFUSAL: &str =
+    "The Flatpak cannot start a worker sandbox. Connect to a remote controller for agent runs.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -129,22 +131,27 @@ impl PlatformCapabilities {
         self.0 == Kind::Flatpak
     }
 
+    pub(crate) fn remote_worker_refusal(self) -> Option<&'static str> {
+        (self.worker_sandbox() == WorkerSandbox::RemoteController).then_some(FLATPAK_REFUSAL)
+    }
+
     #[cfg(test)]
     const fn for_test(kind: Kind) -> Self {
         Self(kind)
     }
-}
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Platform {
-    #[default]
-    Host,
-    AndroidLocal,
-}
+    #[cfg(test)]
+    pub(crate) const fn linux_for_test() -> Self {
+        Self::for_test(Kind::Linux)
+    }
 
-impl Platform {
+    #[cfg(test)]
+    pub(crate) const fn android_for_test() -> Self {
+        Self::for_test(Kind::Android)
+    }
+
     pub(crate) fn allows_tool(self, name: &str) -> bool {
-        self == Self::Host
+        self.shell_family() == ShellFamily::Managed
             || matches!(
                 name,
                 "read"
@@ -179,6 +186,22 @@ impl Platform {
         self.allows_tool(name)
             .then_some(())
             .ok_or_else(|| PHONE_REFUSAL.into())
+    }
+}
+
+/// Selector for integration tests. Normal builds cannot construct a platform.
+#[cfg(feature = "test-platform")]
+#[doc(hidden)]
+pub enum Platform {
+    AndroidLocal,
+}
+
+#[cfg(feature = "test-platform")]
+impl From<Platform> for PlatformCapabilities {
+    fn from(platform: Platform) -> Self {
+        match platform {
+            Platform::AndroidLocal => Self(Kind::Android),
+        }
     }
 }
 

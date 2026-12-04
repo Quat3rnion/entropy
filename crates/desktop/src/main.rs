@@ -21,6 +21,7 @@ mod linux {
     use entropy_client::{Auth, Client};
     use entropy_desktop::{Config, NotificationBackoff};
     use gtk::prelude::*;
+    use harness::platform::{PlatformCapabilities, WorkerSandbox};
     use std::{
         collections::HashSet,
         error::Error,
@@ -120,7 +121,8 @@ mod linux {
     }
 
     pub fn run() -> Result<(), Box<dyn Error>> {
-        let flatpak = Path::new("/.flatpak-info").is_file();
+        let platform = PlatformCapabilities::detect();
+        let portals = platform.desktop_portals();
         let args = std::env::args().skip(1).collect::<Vec<_>>();
         let supplied = match args.as_slice() {
             [] => None,
@@ -145,7 +147,7 @@ mod linux {
                     match fs::read_to_string(&path) {
                         Ok(value) if value.trim() == "local" => Some(Choice::Local),
                         Ok(value) => Some(Choice::Remote(Config::parse(&value)?)),
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => choose(bundled, flatpak),
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => choose(bundled, platform.worker_sandbox()),
                         Err(err) => return Err(err.into()),
                     }
                 };
@@ -218,14 +220,14 @@ mod linux {
                 window.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
-                        if local || flatpak {
+                        if local || portals {
                             handle.exit(0);
                         } else {
                             let _ = hide.hide();
                         }
                     }
                 });
-                let tray = if flatpak {
+                let tray = if portals {
                     None
                 } else {
                     let open = MenuItem::with_id(app, "open", "Open Entropy", true, None::<&str>)?;
@@ -341,7 +343,7 @@ mod linux {
                                         let _ = tray.set_icon(Some(icon(unread != 0)));
                                     }
                                     for notice in new {
-                                        if flatpak {
+                                        if portals {
                                             portal_notification(&notice);
                                         } else {
                                             let _ = app.notification().builder()
@@ -407,7 +409,7 @@ mod linux {
         );
     }
 
-    fn choose(bundled: bool, flatpak: bool) -> Option<Choice> {
+    fn choose(bundled: bool, sandbox: WorkerSandbox) -> Option<Choice> {
         let dialog = gtk::Dialog::builder()
             .title("Set up Entropy")
             .modal(true)
@@ -425,7 +427,7 @@ mod linux {
         error.set_line_wrap(true);
         form.pack_start(&label, false, false, 0);
         form.pack_start(&url, false, false, 0);
-        if flatpak {
+        if sandbox == WorkerSandbox::RemoteController {
             let note = gtk::Label::new(Some("Use a remote controller for agent runs. The Flatpak cannot start a worker sandbox."));
             note.set_line_wrap(true);
             note.set_xalign(0.0);

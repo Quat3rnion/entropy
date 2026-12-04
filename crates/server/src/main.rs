@@ -1,6 +1,7 @@
 //! Single-host controller HTTP service.
 
 use harness::controller::Controller;
+use harness::platform::{PlatformCapabilities, WorkerSandbox};
 use harness::server::Api;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -80,8 +81,9 @@ fn run(
     addr: &str,
     capacity: usize,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let platform = PlatformCapabilities::detect();
     let local = std::env::var("ENTROPY_LOCAL_APP").as_deref() == Ok("1");
-    let phone_token = if cfg!(target_os = "android") {
+    let phone_token = if platform.app_private() {
         Some(
             std::env::var("ENTROPY_ANDROID_TOKEN")
                 .ok()
@@ -120,11 +122,6 @@ fn run(
         signal_hook::consts::SIGTERM,
         signal_hook::consts::SIGINT,
     ])?;
-    let platform = if phone_token.is_some() {
-        harness::platform::Platform::AndroidLocal
-    } else {
-        harness::platform::Platform::Host
-    };
     let controller = Controller::open_for_platform(&dir, capacity, platform)
         .map_err(|err| format!("Cannot open controller state {}: {err}", dir.display()))?;
     let pricing = controller.pricing.clone();
@@ -166,10 +163,10 @@ fn run(
     );
     io::stdout().flush()?;
     if local {
-        let sandbox = harness::sandbox::runtime();
-        if platform == harness::platform::Platform::Host && !sandbox.available {
+        let sandbox = harness::sandbox::runtime_for(platform);
+        if !platform.app_private() && !sandbox.available {
             let reason = sandbox.reason.as_deref().unwrap_or("bwrap unavailable");
-            if std::path::Path::new("/.flatpak-info").is_file() {
+            if platform.worker_sandbox() == WorkerSandbox::RemoteController {
                 println!("Sandboxed runs are unavailable: {reason}");
             } else {
                 println!(

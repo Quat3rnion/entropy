@@ -2,7 +2,7 @@
 
 use crate::delegation::AssignmentRecord;
 use crate::memory_graph::MemoryGraphStore;
-use crate::platform::Platform;
+use crate::platform::PlatformCapabilities;
 use crate::profiles::Profile;
 use crate::run_wiring::RunWiring;
 use crate::tool_permissions::{ApprovalScope, PermissionSet, PermissionStore};
@@ -14,14 +14,14 @@ pub(crate) struct RunIdentity {
     pub project: Option<String>,
     pub session: Option<String>,
     pub profile: Option<Arc<Profile>>,
-    pub platform: Platform,
+    pub platform: PlatformCapabilities,
     pub agent: String,
     pub caller: String,
 }
 
 impl RunIdentity {
     pub(crate) fn new(
-        platform: Platform,
+        platform: PlatformCapabilities,
         project: &str,
         agent: &str,
         session: Option<&str>,
@@ -179,10 +179,11 @@ impl<'a> RunContext<'a> {
         )
     }
 
-    pub(crate) fn permission_probe(project: &str) -> Self {
+    pub(crate) fn permission_probe(platform: PlatformCapabilities, project: &str) -> Self {
         Self::new(
             RunKind::PermissionProbe,
             RunIdentity {
+                platform,
                 project: Some(project.into()),
                 ..RunIdentity::default()
             },
@@ -285,7 +286,7 @@ impl<'a> RunContext<'a> {
         self.identity.profile.as_deref()
     }
 
-    pub(crate) fn platform(&self) -> Platform {
+    pub(crate) fn platform(&self) -> PlatformCapabilities {
         self.identity.platform
     }
 
@@ -331,7 +332,7 @@ mod tests {
         let parent = RunContext::card(
             RunIdentity {
                 project: Some("project".into()),
-                platform: Platform::AndroidLocal,
+                platform: PlatformCapabilities::android_for_test(),
                 agent: "parent".into(),
                 session: Some("root-session".into()),
                 caller: "card".into(),
@@ -359,7 +360,7 @@ mod tests {
         for run in [&child, &grandchild] {
             assert!(run.plan_read_only());
             assert_eq!(run.project(), Some("project"));
-            assert_eq!(run.platform(), Platform::AndroidLocal);
+            assert_eq!(run.platform(), PlatformCapabilities::android_for_test());
             assert_eq!(run.approval_scope().session, Some("root-session"));
             assert!(run.permissions().is_some());
             assert_eq!(run.ceilings().len(), 1);

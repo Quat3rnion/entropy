@@ -1,6 +1,9 @@
 //! Process isolation for worker commands. Workspace layout and attribution
 //! are independent: bubblewrap does not decide which deltas are accepted.
 
+#[cfg(target_os = "linux")]
+use crate::platform::WorkerSandbox;
+use crate::platform::{PlatformCapabilities, ShellFamily, PHONE_REFUSAL};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -120,7 +123,29 @@ pub struct Runtime {
 }
 
 pub fn runtime() -> Runtime {
-    detect().1
+    runtime_for(PlatformCapabilities::detect())
+}
+
+pub fn runtime_for(platform: PlatformCapabilities) -> Runtime {
+    detect_for(platform, bwrap_path()).1
+}
+
+fn detect() -> (PathBuf, Runtime) {
+    detect_for(PlatformCapabilities::detect(), bwrap_path())
+}
+
+fn detect_for(platform: PlatformCapabilities, path: PathBuf) -> (PathBuf, Runtime) {
+    if let Some(reason) = platform.remote_worker_refusal() {
+        return (path, unavailable(None, reason.into()));
+    }
+    #[cfg(target_os = "linux")]
+    if platform.worker_sandbox() == WorkerSandbox::Bubblewrap {
+        return probe_bwrap(path);
+    }
+    (
+        path,
+        unavailable(None, "worker sandbox requires Linux".into()),
+    )
 }
 
 fn bwrap_path() -> PathBuf {
@@ -142,8 +167,6 @@ fn unavailable(version: Option<String>, reason: String) -> Runtime {
 const WRITES: &str = "write-file,remove-dir,remove-file,make-char,make-dir,make-reg,make-sock,make-fifo,make-block,make-sym,refer,truncate,ioctl-dev";
 const RUSTUP_HOME: &str = "/tmp/rustup";
 const CARGO_HOME: &str = "/tmp/cargo";
-pub(crate) const FLATPAK_REFUSAL: &str =
-    "The Flatpak cannot start a worker sandbox. Connect to a remote controller for agent runs.";
 
 #[cfg(target_os = "linux")]
 fn landlock(command: &mut Command, paths: &[&Path]) {
@@ -219,13 +242,9 @@ pub(crate) fn plugin_command() -> Result<Command, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn detect() -> (PathBuf, Runtime) {
+fn probe_bwrap(path: PathBuf) -> (PathBuf, Runtime) {
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<Option<(PathBuf, Runtime)>>> = OnceLock::new();
-    let path = bwrap_path();
-    if Path::new("/.flatpak-info").is_file() {
-        return (path, unavailable(None, FLATPAK_REFUSAL.into()));
-    }
     let mut cached = CACHE
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -282,14 +301,6 @@ fn detect() -> (PathBuf, Runtime) {
     (path, result)
 }
 
-#[cfg(not(target_os = "linux"))]
-fn detect() -> (PathBuf, Runtime) {
-    (
-        bwrap_path(),
-        unavailable(None, "worker sandbox requires Linux".into()),
-    )
-}
-
 fn diagnostic(out: &Output) -> String {
     let stderr = String::from_utf8_lossy(&out.stderr);
     if stderr.trim().is_empty() {
@@ -297,6 +308,27 @@ fn diagnostic(out: &Output) -> String {
     } else {
         stderr.trim().chars().take(500).collect()
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn platform_eligibility_does_not_make_a_failed_probe_available() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = crate::fixture::DisposableRepo::new("platform-probe");
+    repo.write(
+        "bwrap",
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'bwrap fixture'; exit 0; fi\nexit 23\n",
+    );
+    let path = repo.path("bwrap");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let platform = PlatformCapabilities::linux_for_test();
+    assert_eq!(platform.worker_sandbox(), WorkerSandbox::Bubblewrap);
+    let (_, status) = detect_for(platform, path);
+    assert!(!status.available);
+    assert_eq!(status.mechanism, "none");
+    assert_eq!(status.version.as_deref(), Some("bwrap fixture"));
+    assert!(status.reason.unwrap().starts_with("bwrap cannot start:"));
 }
 
 /// Do not let a secret mapping replace sandbox control variables or the
@@ -366,8 +398,8 @@ impl Sandbox {
     }
 
     fn fallback_reason(&self, reason: String) -> Result<String, String> {
-        if Path::new("/.flatpak-info").is_file() {
-            return Err(FLATPAK_REFUSAL.into());
+        if let Some(reason) = PlatformCapabilities::detect().remote_worker_refusal() {
+            return Err(reason.into());
         }
         if self
             .state_dir
@@ -412,8 +444,8 @@ impl Sandbox {
         args: &[String],
         secrets: &[(&str, &str)],
     ) -> Result<(Child, Option<String>), String> {
-        if cfg!(target_os = "android") {
-            return Err(crate::platform::PHONE_REFUSAL.into());
+        if PlatformCapabilities::detect().shell_family() == ShellFamily::Unavailable {
+            return Err(PHONE_REFUSAL.into());
         }
         if self.environment.is_some() {
             return Err("Streaming subprocesses are not available in Docker environments.".into());
@@ -495,14 +527,18 @@ impl Sandbox {
         target: &str,
         cancellation: Option<&crate::subagents::Cancellation>,
     ) -> Result<WorkerOutput, String> {
-        if cfg!(target_os = "android") {
-            return Err(crate::platform::PHONE_REFUSAL.into());
+        let platform = PlatformCapabilities::detect();
+        if platform.shell_family() == ShellFamily::Unavailable {
+            return Err(PHONE_REFUSAL.into());
         }
-        if Path::new("/.flatpak-info").is_file() {
-            return Err(FLATPAK_REFUSAL.into());
+        if let Some(reason) = platform.remote_worker_refusal() {
+            return Err(reason.into());
         }
         let (root, protected) = self.mount_paths(root)?;
         if let Some(environment) = &self.environment {
+            if !platform.docker_workers() {
+                return Err("Docker workers are unavailable on this platform.".into());
+            }
             let mut settings = self.settings.clone();
             if self.holds_profile_state() {
                 settings.sandbox.network = Network::None;

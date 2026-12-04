@@ -1167,7 +1167,7 @@ mod platform_tests {
     use crate::run_context::{RunContext, RunIdentity};
     use crate::tool_call_policy::{decide, Call, Decision, Dispatch};
     use crate::{
-        platform::Platform,
+        platform::PlatformCapabilities,
         tools::{ToolContext, ToolServices},
         workspace::Workspace,
     };
@@ -1185,7 +1185,7 @@ mod platform_tests {
             card_id: "phone".into(),
             owner: "worker".into(),
             services: ToolServices {
-                platform: Platform::AndroidLocal,
+                platform: PlatformCapabilities::android_for_test(),
                 ..Default::default()
             },
             board: None,

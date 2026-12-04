@@ -181,10 +181,9 @@ static EXCLUSIVE: Mutex<()> = Mutex::new(());
 /// Git tools run inside the sandbox; these commands provision or tear down
 /// the filesystem that those tools will see.
 pub(crate) fn controller_git() -> Command {
-    #[cfg(not(target_os = "android"))]
-    let mut command = Command::new("git");
-    #[cfg(target_os = "android")]
-    let mut command = {
+    use crate::platform::{Git, PlatformCapabilities};
+
+    let mut command = if PlatformCapabilities::detect().git() == Git::Bundled {
         let mut cmd = Command::new(
             std::env::var_os("ENTROPY_ANDROID_GIT").unwrap_or_else(|| "/nonexistent/git".into()),
         );
@@ -243,9 +242,11 @@ pub(crate) fn controller_git() -> Command {
             "maintenance.auto=false",
         ]);
         cmd
+    } else {
+        let mut cmd = Command::new("git");
+        cmd.args(["-c", "core.hooksPath=/dev/null"]);
+        cmd
     };
-    #[cfg(not(target_os = "android"))]
-    command.args(["-c", "core.hooksPath=/dev/null"]);
     command.args(["-c", "core.fsmonitor=false"]);
     command
 }

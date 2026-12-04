@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+test-platform = []
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
@@ -61,4 +64,6 @@ libc = "0.2.191"
 rustix.workspace = true
 
 [dev-dependencies]
+# Integration tests link the library without cfg(test).
+harness = { path = ".", features = ["test-platform"] }
 syn = { version = "3.0.10", features = ["full", "visit"] }
