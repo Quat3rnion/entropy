@@ -34,6 +34,19 @@ the supplied binaries and does not build them again.
 
 ### Select the storage backend
 
+Release packages support only SQLite. A default source build also supports
+only SQLite. To use SurrealDB on Linux, build from source:
+
+```sh
+cargo build --release --locked -p entropy-server -p entropy-cli --features harness/surrealdb
+```
+
+This enables the `surrealdb` feature of the `harness` crate. It adds
+SurrealDB under its Business Source License 1.1 terms. Read that licence
+before deployment. A source install with `--store-backend surreal-embedded`
+or `--store-backend surreal-external` also enables the feature. If the
+controller lacks the feature, it refuses any SurrealDB backend.
+
 For a **new** installation, use `--store-backend surreal-embedded` to store
 high-volume data in SurrealKV on the controller host. No SurrealDB server is
 necessary. The store is in `surreal/` in the state directory and syncs each

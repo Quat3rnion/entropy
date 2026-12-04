@@ -10,10 +10,10 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(feature = "surrealdb", not(target_os = "android")))]
 #[path = "storage/traces.rs"]
 mod adapter;
-#[cfg(not(target_os = "android"))]
+#[cfg(all(feature = "surrealdb", not(target_os = "android")))]
 use adapter::SurrealStorage;
 
 const DETAIL_LIMIT: usize = 4096;

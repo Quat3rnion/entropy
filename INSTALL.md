@@ -442,8 +442,12 @@ use the separate Cosign steps.
   Base64. If unset, the controller generates `secret.key` in the state
   directory. Back up the key privately; changing it can make credentials
   unreadable.
-- `ENTROPY_STORE_BACKEND` selects SQLite or embedded SurrealKV before first
-  start. For external SurrealDB, see [storage setup](docs/install.md#select-the-storage-backend).
+- Release packages support only SQLite. To use SurrealDB on a Linux
+  controller, build from source with `--features harness/surrealdb`.
+  This adds SurrealDB under its Business Source License 1.1 terms.
+  See [storage setup](docs/install.md#select-the-storage-backend).
+  On a source build with this feature, `ENTROPY_STORE_BACKEND` can select
+  SQLite or embedded SurrealKV before first start.
   The installer reads `ENTROPY_SURREAL_URL`, `ENTROPY_SURREAL_NAMESPACE`,
   `ENTROPY_SURREAL_DATABASE`, and optionally `ENTROPY_SURREAL_DECLARED_SYNC`.
 - `ENTROPY_FS_ROOTS` limits file selection to colon-separated roots.

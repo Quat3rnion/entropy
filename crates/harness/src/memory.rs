@@ -12,10 +12,10 @@ use std::{
 };
 use uuid::Uuid;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(feature = "surrealdb", not(target_os = "android")))]
 #[path = "storage/memory.rs"]
 mod adapter;
-#[cfg(not(target_os = "android"))]
+#[cfg(all(feature = "surrealdb", not(target_os = "android")))]
 use adapter::SurrealStorage;
 
 /// Visibility of a memory item. A private preference belongs to a user in

@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [features]
 test-platform = []
+surrealdb = ["dep:surrealdb", "tokio/rt-multi-thread"]
 
 [dependencies]
 serde.workspace = true
@@ -49,8 +50,7 @@ wasmtime = { version = "51.0.0", default-features = false, features = ["anyhow",
 wasmtime-wasi = { version = "51.0.0", default-features = false, features = ["p2"] }
 [target.'cfg(not(target_os = "android"))'.dependencies]
 reqwest = { workspace = true, features = ["rustls"] }
-surrealdb = { version = "4.0.2", default-features = false, features = ["kv-surrealkv", "protocol-ws", "rustls"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
+surrealdb = { version = "4.0.2", optional = true, default-features = false, features = ["kv-surrealkv", "protocol-ws", "rustls"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # The APK runs the controller as a native executable without a JVM. Use
