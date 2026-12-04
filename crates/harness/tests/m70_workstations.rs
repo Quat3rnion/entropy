@@ -2,6 +2,35 @@
 #[path = "support/workstation.rs"]
 mod fixture;
 
+fn overlay_available(f: &fixture::TerminalFixture) -> bool {
+    let probe = f.shell("true");
+    assert!(probe.starts_with("exit 0 "), "{probe}");
+    let api = harness::server::Api::new(f.controller.clone());
+    let project = f.ctx.services.project.as_deref().unwrap();
+    let (status, body) = api.handle("GET", &format!("/api/workstations?project={project}"), "");
+    assert_eq!(status, 200, "{body}");
+    let rows: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let available = rows["workstations"][0]["overlay_available"]
+        .as_bool()
+        .expect("workstation overlay capability is reported");
+    assert_eq!(
+        probe.contains("workstation overlay unavailable; home only"),
+        !available,
+        "{probe}"
+    );
+    available
+}
+
+fn report_overlay_not_run(test: &str) {
+    use std::io::Write;
+    // Write directly to stderr so libtest does not hide this result.
+    writeln!(
+        std::io::stderr().lock(),
+        "{test}: not_run (needs bubblewrap >= 0.11 with unprivileged overlay support)"
+    )
+    .unwrap();
+}
+
 #[test]
 fn workstations_are_visible_to_the_operator() {
     let f = fixture::TerminalFixture::new();
@@ -17,19 +46,30 @@ fn workstations_are_visible_to_the_operator() {
 #[test]
 fn workstation_home_and_installs_persist_only_for_the_same_agent() {
     let mut f = fixture::TerminalFixture::new();
+    let overlay = overlay_available(&f);
     let state_canary = f.controller.dir.join("must-stay-hidden");
     std::fs::write(&state_canary, "controller canary").unwrap();
     let install = format!("/usr/local/bin/m70-{}", uuid::Uuid::new_v4());
+    let install_command = if overlay {
+        format!("printf 'install' > {install}")
+    } else {
+        report_overlay_not_run(
+            "workstation_home_and_installs_persist_only_for_the_same_agent: system install",
+        );
+        "test ! -w /usr/local/bin".to_string()
+    };
     let command = format!(
-        "test ! -e '{}' && printf 'home' > \"$HOME/example\" && printf 'install' > {install}",
+        "test ! -e '{}' && printf 'home' > \"$HOME/example\" && {install_command}",
         state_canary.display()
     );
     let output = f.shell(&command);
     assert!(output.starts_with("exit 0 "), "{output}");
     assert!(!std::path::Path::new(&install).exists());
     f.ctx.card_id = "second-session".into();
-    let output = f.shell(&format!("cat \"$HOME/example\" {install}"));
-    assert!(output.contains("homeinstall"), "{output}");
+    let extra = if overlay { install.as_str() } else { "" };
+    let output = f.shell(&format!("cat \"$HOME/example\" {extra}"));
+    let expected = if overlay { "homeinstall" } else { "home" };
+    assert!(output.contains(&format!("\n{expected}\n")), "{output}");
     f.ctx.owner = "another-worker".into();
     let output = f.shell(&format!(
         "test ! -e \"$HOME/example\" && test ! -e {install}"
@@ -40,6 +80,10 @@ fn workstation_home_and_installs_persist_only_for_the_same_agent() {
 #[test]
 fn deleting_a_lower_file_persists_a_private_whiteout() {
     let mut f = fixture::TerminalFixture::new();
+    if !overlay_available(&f) {
+        report_overlay_not_run("deleting_a_lower_file_persists_a_private_whiteout");
+        return;
+    }
     let name = std::fs::read_dir("/usr/local/bin")
         .unwrap()
         .flatten()
@@ -70,6 +114,13 @@ fn quota_reset_snapshot_prune_and_api_roles() {
     use harness::auth::Role;
     use serde_json::{json, Value};
     let f = fixture::TerminalFixture::new();
+    let overlay = overlay_available(&f);
+    let (install, part) = if overlay {
+        ("/opt/workstation-item", "overlay")
+    } else {
+        report_overlay_not_run("quota_reset_snapshot_prune_and_api_roles: overlay reset");
+        ("\"$HOME/workstation-item\"", "home")
+    };
     let api = harness::server::Api::new(f.controller.clone());
     let project = f.ctx.services.project.as_deref().unwrap();
     let route = format!("/api/workstations/{project}/worker");
@@ -79,7 +130,7 @@ fn quota_reset_snapshot_prune_and_api_roles() {
         r#"{"workstation":{"quota_bytes":65536}}"#,
     );
     assert_eq!(configured.0, 200, "{configured:?}");
-    let result = f.shell("mkdir -p \"$HOME/.cache/pip\"; truncate -s 90000 \"$HOME/.cache/pip/item\"; echo install > /opt/workstation-item");
+    let result = f.shell(&format!("mkdir -p \"$HOME/.cache/pip\"; truncate -s 90000 \"$HOME/.cache/pip/item\"; echo install > {install}"));
     assert!(result.contains("quota exceeded"), "{result}");
     assert!(f
         .call(
@@ -89,7 +140,9 @@ fn quota_reset_snapshot_prune_and_api_roles() {
         .unwrap_err()
         .contains("quota exceeded"));
     assert_eq!(api.handle("POST", &format!("{route}/prune"), "{}").0, 200);
-    let result = f.shell("test ! -e \"$HOME/refused\"; echo install > /opt/workstation-item");
+    let result = f.shell(&format!(
+        "test ! -e \"$HOME/refused\" && echo install > {install}"
+    ));
     assert!(result.starts_with("exit 0 "), "{result}");
     let auth = &f.controller.auth;
     auth.set_password("owner", Role::Owner, "test-password")
@@ -129,7 +182,7 @@ fn quota_reset_snapshot_prune_and_api_roles() {
         api.handle_with_auth(
             "POST",
             &format!("{route}/reset"),
-            r#"{"part":"overlay"}"#,
+            &json!({"part":part}).to_string(),
             Some(&viewer)
         )
         .0,
@@ -150,13 +203,13 @@ fn quota_reset_snapshot_prune_and_api_roles() {
         api.handle_with_auth(
             "POST",
             &format!("{route}/reset"),
-            r#"{"part":"overlay"}"#,
+            &json!({"part":part}).to_string(),
             Some(&admin)
         )
         .0,
         200
     );
-    let output = f.shell("test ! -e /opt/workstation-item");
+    let output = f.shell(&format!("test ! -e {install}"));
     assert!(output.starts_with("exit 0 "), "{output}");
 }
 
@@ -280,6 +333,12 @@ fn parallel_card_runs_merge_disjoint_installs_and_preserve_the_first_conflicting
     }
 
     let f = fixture::TerminalFixture::with_capacity(2);
+    if !overlay_available(&f) {
+        report_overlay_not_run(
+            "parallel_card_runs_merge_disjoint_installs_and_preserve_the_first_conflicting_change",
+        );
+        return;
+    }
     let project = f.ctx.services.project.as_deref().unwrap();
     harness::git_projects::locate(&f.controller.board, project, f.repo.root.to_str().unwrap())
         .unwrap();

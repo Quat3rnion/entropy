@@ -464,8 +464,11 @@ use the separate Cosign steps.
   `ENTROPY_SURREAL_DATABASE`, and optionally `ENTROPY_SURREAL_DECLARED_SYNC`.
 - `ENTROPY_FS_ROOTS` limits file selection to colon-separated roots.
   `ENTROPY_BWRAP` and `ENTROPY_CHROMIUM` override executable paths for the
-  respective worker tools. `ENTROPY_DISABLE_WORKSTATION_OVERLAY`, when set,
-  disables the workstation overlay. These are not needed to start the panel.
+  respective worker tools. Workstation overlays need bubblewrap 0.11 or later
+  and kernel support for unprivileged overlays. Without that support, only the
+  workstation home is writable outside the checkout and temporary directories.
+  `ENTROPY_DISABLE_WORKSTATION_OVERLAY`, when set, also selects home-only mode.
+  These settings are not needed to start the panel.
 - `ENTROPY_OTLP_ENDPOINT` enables trace export. `ENTROPY_OTLP_TOKEN_ENV`
   names the variable that contains its token. `ENTROPY_MODELS_DEV_URL`
   overrides the pricing URL. `ENTROPY_PUBLIC_URL` sets the base for
