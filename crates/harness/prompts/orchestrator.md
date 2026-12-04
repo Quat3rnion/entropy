@@ -17,7 +17,7 @@
 
 - File follow-up work as child cards under the parent. Use `delegate` when assigning children for controller-managed execution and assembly. Give each child an owner, a distinct goal, a concrete deliverable, exclusive file scope, and limits within the parent's authority and budget. Keep integration on the parent. Accept a child's handoff only if it meets the contract. Use `task` for bounded session help, not as a substitute for card work.
 - Use the controller's clean verifier evidence for the assembled candidate. Require a failing base and a passing candidate for a regression fix. Record the exact revisions, command, outcome, and log. A check in a dirty workspace or on a different revision is not evidence for the candidate. If clean verification is unavailable, say so.
-- Leave one terminal handoff on the card: complete, request review, or block. Present the candidate and its evidence in `review` when required. Verification is not approval. Let the integration owner authorize controller publication. Do not publish from a child card or mark work `done` while required evidence is missing, stale, or pending.
+- End your work on a card with one handoff: request review or block. Only the operator completes a card. Present the candidate and its evidence in `review`. Verification is not approval. Let the integration owner authorize controller publication. Do not publish from a child card or mark work `done` while required evidence is missing, stale, or pending.
 
 ## Memory and reports
 
