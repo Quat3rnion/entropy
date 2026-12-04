@@ -1,0 +1,41 @@
+Board tools and chat plan mode (t_febbcfec, t_768f22f8)
+
+RED on ce00e40
+- chat_plan_mode_hides_and_denies_workspace_writes: forged attributed_edit
+  reached execution ("read new.txt: No such file or directory") instead of
+  returning a plan-mode denial.
+- Focused board_tools binary: 4 failed as expected, 1 ignored. The controller
+  reported missing board_create_card/board_move_card. No pricing requests.
+
+GREEN on 1a71e59 plus this lane
+- cargo test --locked -p harness --test board_tools: 7 passed, 1 ignored.
+  Zero pricing requests. The loopback provider exercised real chat and card
+  runs, including approval, replay, history, project scope and plan mode.
+- cargo test --workspace --no-fail-fast --locked: 726 passed, 0 failed,
+  16 ignored. Zero pricing requests. No existing m-suite was changed.
+- cargo fmt --all -- --check and git diff --check: passed.
+
+Web
+- npm test: 526 passed.
+- npm run build: succeeded. Vite reported the existing chunk-size warning.
+  The release integrator will refresh the tracked web bundle on main.
+
+Live Halogen: not_run
+- The approved LAN provider is unavailable. The local fixture does not
+  measure how the live model selects tools.
+- The opt-in smoke starts a scratch controller. It asks the live orchestrator
+  to turn a vague request into a card, file a child, and move the parent to
+  Ready. The test approves the Ready request only after it sees the Ask
+  event and checks that the card is still Draft.
+- After Halogen is available and an operator approves the GPU use, run:
+  /home/quaternion/Projects/agent-resource-guarding/bin/gpu-turn.sh board-tools 1800 \
+    /home/quaternion/Projects/agent-resource-guarding/bin/build-gate.sh quiet \
+    systemd-run --user --collect --wait --pipe -p LimitNOFILE=65536 \
+    --working-directory="$PWD" --setenv=PATH \
+    --setenv=NO_PROXY=127.0.0.1,localhost --setenv=no_proxy=127.0.0.1,localhost \
+    --setenv=CARGO_TARGET_DIR=/arboretum/entropy-wt-board-tools-target --setenv=TMPDIR=/arboretum \
+    --setenv=CARGO_BUILD_JOBS=2 --setenv=CARGO_PROFILE_TEST_DEBUG=0 \
+    --setenv=CARGO_PROFILE_DEV_DEBUG=0 --setenv=ENTROPY_RUN_HALOGEN_BOARD=1 \
+    python3 scripts/test-rust-offline-pricing.py \
+    env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+    cargo test --locked -p harness --test board_tools live_halogen_board_tools -- --ignored --nocapture
