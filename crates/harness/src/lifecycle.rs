@@ -6,9 +6,9 @@
 //! it. Repeated failures park the card instead of respawning into a loop.
 //!
 //! A standalone dispatch stores its claim and run in one board transaction.
-//! The controller uses a separate lifecycle database. It starts the run while
-//! the board reservation is locked, but a crash before the board commit can
-//! leave a lifecycle run without a matching board attempt.
+//! The controller uses a separate lifecycle database. Tracked card attempts
+//! commit the reservation first, then project it here; generic dispatch
+//! still starts its worker while the board reservation is locked.
 
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -269,6 +269,22 @@ impl Lifecycle {
         )
         .map_err(|e| LifecycleError::Io(format!("start: {e}")))?;
         Ok(run)
+    }
+
+    pub(crate) fn ensure_reserved(&self, card: &str, attempt: &str) -> Result<(), LifecycleError> {
+        let mut conn = self.lock()?;
+        let io = |error: rusqlite::Error| LifecycleError::Io(error.to_string());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io)?;
+        let exists = tx
+            .prepare("SELECT 1 FROM worker_runs WHERE attempt_id=?1")
+            .and_then(|mut stmt| stmt.exists([attempt]))
+            .map_err(io)?;
+        if !exists {
+            Self::start_in(&tx, card, attempt, &format!("worker-{card}"))?;
+        }
+        tx.commit().map_err(io)
     }
 
     fn get_in(conn: &Connection, id: &str) -> Result<Option<WorkerRun>, LifecycleError> {

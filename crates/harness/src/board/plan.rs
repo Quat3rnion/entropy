@@ -209,12 +209,14 @@ impl Board {
         Self::event(&tx, &card.id, "attempt.run_outcome", outcome)?;
         card.status = CardStatus::PlanReady;
         Self::save(&tx, &card)?;
-        crate::card_run_lifecycle::close_in(
-            &tx,
-            attempt_id,
-            crate::card_run_lifecycle::Exit::PlanReady,
-            card.status,
-        )?;
+        if gate.is_none() {
+            crate::card_run_lifecycle::close_in(
+                &tx,
+                attempt_id,
+                crate::card_run_lifecycle::Exit::PlanReady,
+                card.status,
+            )?;
+        }
         tx.commit().map_err(board_io)?;
         Ok(card.status)
     }

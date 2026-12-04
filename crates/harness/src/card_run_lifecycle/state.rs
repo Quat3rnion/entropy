@@ -13,7 +13,6 @@ pub(super) enum Stage {
     Setup,
     Planner,
     Editor,
-    Assemble,
     Verify,
     Handoff,
 }
@@ -25,7 +24,6 @@ impl Stage {
             Self::Setup => "setup",
             Self::Planner => "planner",
             Self::Editor => "editor",
-            Self::Assemble => "assemble",
             Self::Verify => "verify",
             Self::Handoff => "handoff",
         }
@@ -36,9 +34,9 @@ impl Stage {
         matches!(
             (self, next),
             (Reserved, Setup)
-                | (Setup, Planner | Editor | Assemble)
+                | (Setup, Planner | Editor | Handoff)
                 | (Planner, Editor | Handoff)
-                | (Editor | Assemble, Verify | Handoff)
+                | (Editor, Verify | Handoff)
                 | (Verify, Handoff)
         )
     }
@@ -64,6 +62,7 @@ pub(crate) enum Exit {
 enum Progress {
     Prepared,
     Started,
+    Observed,
     Closed(Exit, CardStatus),
 }
 
@@ -110,12 +109,12 @@ fn load(db: &Connection, attempt: &str) -> Result<Option<State>, BoardError> {
 pub(crate) fn start_in(db: &Connection, attempt: &str) -> Result<(), BoardError> {
     let state = State {
         stage: Stage::Reserved,
-        progress: Progress::Started,
+        progress: Progress::Observed,
         key: stage_key(attempt, Stage::Reserved),
         projection: Projection::default(),
     };
     db.execute(
-        "INSERT INTO card_run_states (attempt_id,state) VALUES (?1,?2)",
+        "INSERT INTO card_run_states (attempt_id,state,needs_projection) VALUES (?1,?2,1)",
         params![attempt, serde_json::to_string(&state).map_err(io)?],
     )
     .map_err(io)?;
@@ -128,13 +127,8 @@ fn stage_key(attempt: &str, stage: Stage) -> String {
 
 fn save(db: &Connection, attempt: &str, state: &State) -> Result<(), BoardError> {
     db.execute(
-        "UPDATE card_run_states SET state=?2,needs_projection=?3 WHERE attempt_id=?1",
-        params![
-            attempt,
-            serde_json::to_string(state).map_err(io)?,
-            matches!(state.progress, Progress::Closed(..))
-                && (state.projection.session.is_some() || state.projection.worker.is_some()),
-        ],
+        "UPDATE card_run_states SET state=?2 WHERE attempt_id=?1",
+        params![attempt, serde_json::to_string(state).map_err(io)?],
     )
     .map_err(io)?;
     Ok(())
@@ -150,8 +144,26 @@ pub(crate) fn close_in(
 ) -> Result<(), BoardError> {
     if let Some(mut state) = load(db, attempt)? {
         if !matches!(state.progress, Progress::Closed(..)) {
+            if exit == Exit::Released {
+                state.projection = Projection::default();
+            }
+            let exit = if exit == Exit::Failed
+                && matches!(state.projection.session, Some((_, SessionStatus::Unknown)))
+            {
+                Exit::Unknown
+            } else {
+                exit
+            };
             state.progress = Progress::Closed(exit, card);
             save(db, attempt, &state)?;
+            db.execute(
+                "UPDATE card_run_states SET needs_projection=?2 WHERE attempt_id=?1",
+                params![
+                    attempt,
+                    state.projection.session.is_some() || state.projection.worker.is_some()
+                ],
+            )
+            .map_err(io)?;
         }
     }
     Ok(())
@@ -177,7 +189,7 @@ impl<'a> Run<'a> {
             if state.stage == stage && state.progress == Progress::Prepared {
                 return Ok(());
             }
-            if state.progress != Progress::Started
+            if state.progress != Progress::Observed
                 || self.observed.get() != Some(state.stage)
                 || !state.stage.allows(stage)
             {
@@ -201,10 +213,18 @@ impl<'a> Run<'a> {
         stage: Stage,
         effect: impl FnOnce(&str) -> T,
     ) -> Result<T, BoardError> {
-        let key = self.claim(stage)?;
-        let result = effect(&key);
-        self.observed.set(Some(stage));
+        let claimed = self.begin(stage)?;
+        let result = effect(&claimed.key);
+        claimed.observed()?;
         Ok(result)
+    }
+
+    pub(super) fn begin(&self, stage: Stage) -> Result<Claimed<'_>, BoardError> {
+        Ok(Claimed {
+            key: self.claim(stage)?,
+            stage,
+            run: self,
+        })
     }
 
     fn claim(&self, stage: Stage) -> Result<String, BoardError> {
@@ -225,8 +245,19 @@ impl<'a> Run<'a> {
                 state.projection.session = Some(session);
             }
             if let Some(worker) = projection.worker {
-                state.projection.worker = Some(worker);
+                state.projection.worker.get_or_insert(worker);
             }
+            Ok(())
+        })
+        .map(|_| ())
+    }
+
+    pub(super) fn project_failed_session(&self, id: &str) -> Result<(), BoardError> {
+        self.update(|state| {
+            state
+                .projection
+                .session
+                .get_or_insert_with(|| (id.into(), SessionStatus::Failed));
             Ok(())
         })
         .map(|_| ())
@@ -243,14 +274,7 @@ impl<'a> Run<'a> {
         let mut state = load(&tx, self.attempt)?.ok_or_else(|| {
             io("This attempt has no card run lifecycle state; its effects cannot be resumed.")
         })?;
-        if !tx
-            .prepare(
-                "SELECT 1 FROM attempts a JOIN cards c ON c.id=a.card_id
-                 WHERE a.id=?1 AND a.status='reserved' AND c.status='running'",
-            )
-            .and_then(|mut stmt| stmt.exists([self.attempt]))
-            .map_err(io)?
-        {
+        if !board_owns(&tx, self.attempt)? {
             return Err(io("The card run no longer owns its reservation."));
         }
         change(&mut state)?;
@@ -260,13 +284,60 @@ impl<'a> Run<'a> {
     }
 }
 
+pub(super) fn project_worker(
+    board: &Board,
+    attempt: &str,
+    kind: TerminalKind,
+) -> Result<bool, BoardError> {
+    let mut db = board.conn_for_events()?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(io)?;
+    let Some(mut state) = load(&tx, attempt)? else {
+        return Ok(false);
+    };
+    if !matches!(state.progress, Progress::Closed(..)) {
+        state.projection.worker.get_or_insert(kind);
+        save(&tx, attempt, &state)?;
+        tx.commit().map_err(io)?;
+    }
+    Ok(true)
+}
+
+pub(super) struct Claimed<'a> {
+    key: String,
+    stage: Stage,
+    run: &'a Run<'a>,
+}
+
+impl Claimed<'_> {
+    pub(super) fn observed(self) -> Result<(), BoardError> {
+        let mut db = self.run.board.conn_for_events()?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io)?;
+        let mut state = load(&tx, self.run.attempt)?
+            .ok_or_else(|| io("The card run claim no longer exists."))?;
+        if state.key != self.key {
+            return Err(io("The card run no longer owns the effect."));
+        }
+        if state.progress == Progress::Started {
+            state.progress = Progress::Observed;
+            save(&tx, self.run.attempt, &state)?;
+        }
+        tx.commit().map_err(io)?;
+        self.run.observed.set(Some(self.stage));
+        Ok(())
+    }
+}
+
 pub(super) fn reconcile(
     board: &Board,
     sessions: &SessionRegistry,
     workers: &Lifecycle,
 ) -> Result<(), BoardError> {
+    let db = board.conn_for_events()?;
     let pending = {
-        let db = board.conn_for_events()?;
         let mut stmt = db
             .prepare("SELECT attempt_id,state FROM card_run_states WHERE needs_projection ORDER BY rowid")
             .map_err(io)?;
@@ -277,10 +348,25 @@ pub(super) fn reconcile(
     };
     for (attempt, raw) in pending {
         let state: State = serde_json::from_str(&raw).map_err(io)?;
+        if state.stage == Stage::Reserved && state.progress == Progress::Observed {
+            let card: String = db
+                .query_row(
+                    "SELECT card_id FROM attempts WHERE id=?1",
+                    [&attempt],
+                    |r| r.get(0),
+                )
+                .map_err(io)?;
+            if board_owns(&db, &attempt)? {
+                workers.ensure_reserved(&card, &attempt).map_err(io)?;
+            }
+        }
         if let Some(kind) = state.projection.worker {
             if let Some(worker) = workers.run_for_attempt(&attempt).map_err(io)? {
                 if workers.needs_terminal(&worker.id).map_err(io)? {
-                    workers.terminal(&worker.id, kind).map_err(io)?;
+                    match workers.terminal(&worker.id, kind) {
+                        Ok(_) | Err(crate::lifecycle::LifecycleError::InvalidHandoff { .. }) => {}
+                        Err(error) => return Err(io(error)),
+                    }
                 }
             }
         }
@@ -292,15 +378,22 @@ pub(super) fn reconcile(
                 sessions.set_status(&id, status).map_err(io)?;
             }
         }
-        board
-            .conn_for_events()?
-            .execute(
-                "UPDATE card_run_states SET needs_projection=0 WHERE attempt_id=?1 AND state=?2",
-                params![attempt, raw],
-            )
-            .map_err(io)?;
+        db.execute(
+            "UPDATE card_run_states SET needs_projection=0 WHERE attempt_id=?1 AND state=?2",
+            params![attempt, raw],
+        )
+        .map_err(io)?;
     }
     Ok(())
+}
+
+fn board_owns(db: &Connection, attempt: &str) -> Result<bool, BoardError> {
+    db.prepare(
+        "SELECT 1 FROM attempts a JOIN cards c ON c.id=a.card_id
+         WHERE a.id=?1 AND a.status='reserved' AND c.status='running'",
+    )
+    .and_then(|mut stmt| stmt.exists([attempt]))
+    .map_err(io)
 }
 
 fn io(error: impl std::fmt::Display) -> BoardError {

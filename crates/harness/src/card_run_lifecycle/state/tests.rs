@@ -72,6 +72,9 @@ impl Fixture {
             call(key);
         })
         .unwrap();
+        if stage != Stage::Handoff {
+            self.assert_projection(stage, Progress::Observed);
+        }
     }
 }
 
@@ -85,7 +88,7 @@ impl Drop for Fixture {
 fn planner_editor_verifier_and_handoff_advance_the_owning_attempt() {
     let fixture = Fixture::new();
     let run = fixture.run();
-    fixture.assert_projection(Stage::Reserved, Progress::Started);
+    fixture.assert_projection(Stage::Reserved, Progress::Observed);
     assert!(run.prepare(Stage::Verify).is_err());
     let mut calls = Vec::new();
     for (stage, name) in [
@@ -265,4 +268,91 @@ fn restart_repairs_worker_and_session_after_the_atomic_board_handoff() {
     assert!(Run::new(&board, &fixture.attempt)
         .invoke(Stage::Handoff, |_| panic!("would replay"))
         .is_err());
+}
+
+#[test]
+fn every_park_closes_the_attempt_with_its_existing_board_status() {
+    use crate::board::plan::Draft;
+    for exit in [
+        Exit::Model,
+        Exit::Spend,
+        Exit::Forge,
+        Exit::Operator,
+        Exit::Children,
+        Exit::PlanReady,
+        Exit::Failed,
+        Exit::Released,
+    ] {
+        let fixture = Fixture::new();
+        let run = fixture.run();
+        fixture.stage(&run, Stage::Setup, |_| {});
+        if exit == Exit::PlanReady {
+            fixture.board.begin_plan(&fixture.attempt).unwrap();
+        }
+        fixture.stage(
+            &run,
+            if exit == Exit::PlanReady {
+                Stage::Planner
+            } else {
+                Stage::Editor
+            },
+            |_| {},
+        );
+        fixture.stage(&run, Stage::Handoff, |_| {
+            let board = &fixture.board;
+            let attempt = &fixture.attempt;
+            match exit {
+                Exit::Model => assert!(board
+                    .release_for_model_phase(attempt, "{\"queue_id\":\"fixture\"}")
+                    .unwrap()),
+                Exit::Spend => assert!(board
+                    .release_for_spending_with_checkout(attempt, "limit", None)
+                    .unwrap()),
+                Exit::Forge => {
+                    let pull = crate::forge::Pull {
+                        pr: 1,
+                        url: "https://github.com/acme/fixture/pull/1".into(),
+                        host: "github.com".into(),
+                        path: "acme/fixture".into(),
+                        branch: "main".into(),
+                        kind: crate::forge::ForgeKind::GitHub,
+                    };
+                    let parked =
+                        crate::forge_wait::Parked::publication(pull, chrono::Utc::now(), None);
+                    assert!(board.release_for_forge(attempt, &parked).unwrap());
+                }
+                Exit::Operator => {
+                    assert!(board.release_for_interaction(attempt, "answer").unwrap())
+                }
+                Exit::Children => assert!(board.park_for_children(attempt).unwrap()),
+                Exit::PlanReady => {
+                    board
+                        .finish_plan(
+                            attempt,
+                            "session",
+                            Draft {
+                                steps: vec!["check".into()],
+                                files: vec![],
+                                checks: vec![],
+                            },
+                            "{}",
+                        )
+                        .unwrap();
+                }
+                Exit::Failed => {
+                    board
+                        .finish_card_run(attempt, "{}", Some("failed"), None)
+                        .unwrap();
+                }
+                Exit::Released => assert!(board.retry_attempt(attempt).unwrap()),
+                _ => unreachable!(),
+            }
+        });
+        let card = match exit {
+            Exit::PlanReady => CardStatus::PlanReady,
+            Exit::Released => CardStatus::Ready,
+            _ => CardStatus::Blocked,
+        };
+        fixture.assert_projection(Stage::Handoff, Progress::Closed(exit, card));
+    }
 }

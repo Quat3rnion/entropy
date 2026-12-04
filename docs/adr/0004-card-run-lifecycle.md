@@ -22,12 +22,15 @@ inputs. If the claim committed, the effect is unknown until observed. This
 includes a stop immediately after the claim and before dispatch. Do not
 repeat it or advance it on the assumption that it ran. A live caller can
 advance after it observes the result; a restart cannot infer that result.
+An interrupted model or verifier can have in-memory inputs that the
+controller cannot reconstruct. The controller reports the stalled run
+instead of attempting to reconstruct and retry it.
 
 The board transaction cannot also commit the worker and session stores.
-Record their required terminal status before closing the attempt. Apply
-those records after the commit. Startup and sweeps reconcile a lagging
-projection without running an adapter, moving the lifecycle backward, or
-overriding an operator stop.
+Record the worker reservation in the board first. Record the required
+terminal status before closing the attempt. Apply those records after the
+commit. Startup and sweeps reconcile a lagging projection without running
+an adapter, moving the lifecycle backward, or overriding an operator stop.
 
 Keep worker heartbeats and the terminal handoff. Keep the existing board
 block, queue, grant, and unblock paths. A resumed queued model phase has a
@@ -38,6 +41,17 @@ through the existing recovery paths; never adopt them to repeat an effect.
 Persistent card worktree enrollment is card-keyed and precedes reservation.
 Setup covers only attempt-owned work such as the child checkout, session,
 and environment. A running attempt does not invoke enrollment on restart.
+
+Spend admission stays at the model request or paid capability, not at card
+reservation. The board owns the durable block and single-request grant.
+Before a paid call, the usage store records a request intent. The existing
+checkpoint store records the pre-tool snapshot for a workspace write.
+Neither an incomplete usage intent nor an incomplete checkpoint authorizes
+a replay.
+The grant and usage intent are in separate stores. An interruption after
+consuming a Resume Once grant and before recording the request can use up
+the grant without sending the request. The operator can grant it again
+(t_9225c2d6).
 
 ## Scope
 

@@ -2322,8 +2322,10 @@ impl AgentLoop {
         })) {
             Ok(result) => result,
             Err(panic) => {
-                if let (Some(sessions), Some(id)) = panic_session {
-                    let _ = sessions.set_status(&id, SessionStatus::Unknown);
+                if wiring.phase_status.is_none() {
+                    if let (Some(sessions), Some(id)) = panic_session {
+                        let _ = sessions.set_status(&id, SessionStatus::Unknown);
+                    }
                 }
                 final_event(
                     "run.panicked",
@@ -2410,7 +2412,11 @@ impl AgentLoop {
             } else {
                 TerminalKind::Completed
             };
-            let _ = lifecycle.terminal(run_id, kind);
+            if let Some(status) = wiring.phase_status {
+                status.lock().expect("phase status lock").worker = Some(kind);
+            } else {
+                let _ = lifecycle.terminal(run_id, kind);
+            }
         }
         if let (Some(store), Some(trace)) = (wiring.traces, &trace_session) {
             let _ = store.finish_with_events(&trace.id, outcome, &final_events);
@@ -2432,7 +2438,11 @@ impl AgentLoop {
                 SessionStatus::Failed
             };
             if !(sessions.is_stopped(id) || options.continue_run && result.is_ok()) {
-                let _ = sessions.set_status(id, status);
+                if let Some(projection) = wiring.phase_status {
+                    projection.lock().expect("phase status lock").session = Some(status);
+                } else {
+                    let _ = sessions.set_status(id, status);
+                }
             }
         }
         if let Some((scope, p)) = upkeep_scope {

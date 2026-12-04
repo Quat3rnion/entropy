@@ -569,14 +569,6 @@ pub(super) fn finish_in(
         &json!({"attempt_id":id,"status":status}).to_string(),
     )?;
     settle(db, &mut card, &batch)?;
-    use crate::card_run_lifecycle::Exit;
-    let exit = match status {
-        "verified" => Exit::Review,
-        "spending_paused" => Exit::Spend,
-        "unknown" => Exit::Unknown,
-        _ => Exit::Failed,
-    };
-    crate::card_run_lifecycle::close_in(db, id, exit, card.status)?;
     Ok(Some(card.status))
 }
 

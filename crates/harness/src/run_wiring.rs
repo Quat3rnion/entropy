@@ -13,6 +13,13 @@ use crate::traces::TraceStore;
 use crate::usage::{UsageKind, UsageLedger};
 use std::time::Duration;
 
+/// Terminal status proposed by the agent adapter, not an effect or receipt.
+#[derive(Default)]
+pub(crate) struct PhaseStatus {
+    pub session: Option<crate::sessions::SessionStatus>,
+    pub worker: Option<crate::lifecycle::TerminalKind>,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RunWiring<'a> {
     pub sessions: Option<&'a SessionRegistry>,
@@ -32,6 +39,7 @@ pub(crate) struct RunWiring<'a> {
     pub interaction_wait: Option<Duration>,
     pub phase: Option<RunPhase>,
     pub defer_terminal_handoff: bool,
+    pub(crate) phase_status: Option<&'a std::sync::Mutex<PhaseStatus>>,
 }
 
 impl<'a> RunWiring<'a> {
@@ -77,6 +85,7 @@ impl<'a> RunWiring<'a> {
         phase: Option<RunPhase>,
         wait: Option<Duration>,
         comparing: bool,
+        phase_status: Option<&'a std::sync::Mutex<PhaseStatus>>,
     ) -> Self {
         Self {
             lifecycle: Some(&c.lifecycle),
@@ -89,6 +98,7 @@ impl<'a> RunWiring<'a> {
             approval_wait: wait,
             interaction_wait: wait,
             defer_terminal_handoff: comparing,
+            phase_status,
             ..Self::controller(c, Some(card_id), Some(session_id))
         }
     }
@@ -149,6 +159,7 @@ impl<'a> RunWiring<'a> {
             interaction_wait: options.interaction_wait,
             phase: options.phase,
             defer_terminal_handoff: options.defer_terminal_handoff,
+            phase_status: None,
         }
     }
 }

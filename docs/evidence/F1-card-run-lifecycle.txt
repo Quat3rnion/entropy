@@ -16,6 +16,8 @@ Follow-up t_0eb212ae covers the entry paths outside this lane:
   assembly reservation, and the existing stalled-attempt release path.
 
 The tool ledger's pre-existing Pending-key behavior is t_affa2859.
+Grant consumption and provider request intent still use separate stores
+(t_9225c2d6). A stop between those writes does not authorize a replay.
 
 Verification
 
@@ -36,3 +38,8 @@ interface was not wired. The pricing tripwire recorded zero requests.
 
 Step 1: 77 passed, 2 ignored, and no failures or pricing requests.
 The count excludes nested subprocess summaries.
+
+Step 2: 88 passed, 2 ignored, and no failures or pricing requests.
+Added m89_planner_editor to the focused command. The new restart test
+reopens a committed reservation without a worker record; startup
+creates the worker record and does not re-enroll the card worktree.
