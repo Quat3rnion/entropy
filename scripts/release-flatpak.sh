@@ -31,7 +31,7 @@ if [ "${ENTROPY_FLATPAK_NO_FUSE:-0}" = 1 ]; then options+=(--disable-rofiles-fus
 # "flatpak run org.flatpak.Builder" on hosts with an old flatpak-builder.
 # A sandboxed builder has a private /tmp; it cannot read a build directory there.
 read -r -a builder <<< "${ENTROPY_FLATPAK_BUILDER:-flatpak-builder}"
-if [ "${builder[0]}" = flatpak ] && [[ "$scratch" == /tmp/* ]]; then
+if [[ " ${builder[*]} " == *" flatpak run "* ]] && [[ "$scratch" == /tmp/* ]]; then
   echo "Set ENTROPY_FLATPAK_BUILD_DIR outside /tmp when the builder runs in a Flatpak sandbox." >&2
   exit 2
 fi

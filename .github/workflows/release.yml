@@ -181,7 +181,9 @@ jobs:
           ENTROPY_FLATPAK_NO_FUSE: '1'
           # Ubuntu's flatpak-builder ships AppStream 1.0, whose compose step
           # rejects the metainfo. Flathub's builder has a current AppStream.
-          ENTROPY_FLATPAK_BUILDER: flatpak run org.flatpak.Builder
+          # The sandboxed builder asks the host Flatpak for the SDK over the
+          # session bus, and a runner has none, so start one.
+          ENTROPY_FLATPAK_BUILDER: dbus-run-session -- flatpak run org.flatpak.Builder
         # The builder's sandbox has a private /tmp, so build under the
         # workspace's temporary directory, which the sandbox can read.
         run: ENTROPY_FLATPAK_BUILD_DIR="$RUNNER_TEMP/flatpak-build" bash scripts/release-flatpak.sh out
