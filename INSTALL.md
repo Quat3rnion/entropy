@@ -52,7 +52,20 @@ use the separate Cosign steps.
    became public. Check the signature status in the GitHub release notes.
    If it says `unsigned (private rehearsal)`, do not use that image as a
    verified public artifact. In an authorized private rehearsal only, use
-   the exact digest from the notes and record that it was not signed.
+   the exact digest from the notes and record that it was not signed:
+
+   ```sh
+   export TAG=v0.1.0
+   notes="$(gh release view "$TAG" --repo Quat3rnion/entropy --json body --jq .body)" &&
+     grep -Fxq 'Container image signature: unsigned (private rehearsal).' <<< "$notes" &&
+     ref="$(sed -n 's/^Container image digest: \([^ ]*\)[.]$/\1/p' <<< "$notes")" &&
+     [[ "$ref" =~ ^ghcr\.io/quat3rnion/entropy@sha256:[0-9a-f]{64}$ ]] &&
+     export ENTROPY_IMAGE="$ref"
+   ```
+
+   Expected: `ENTROPY_IMAGE` contains the rehearsal digest. This checks
+   the format and status, not the signature. Continue to step 3.
+
    For a signed image, use the digest that Cosign verifies to start the
    controller.
 
