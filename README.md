@@ -1,64 +1,34 @@
 # Entropy
 
-Entropy runs agents for software development and system administration.
-The unit of work is a kanban card. The controller records dependencies,
-run attempts, tool results and review evidence in SQLite. The web panel
-lets an operator dispatch work, monitor sessions, review changes and
-configure providers.
+Entropy is a self-hosted system for running agents on software development
+and system administration tasks. The controller schedules work from a
+kanban board and records run attempts, tool results, and review evidence.
+Use the web panel or CLI to manage work. You can configure model providers,
+set project limits, and review a patch before publication.
 
-## Install and start
+## Install
 
-On Linux, use Git, Rust/Cargo and Node.js with npm. From the repository root:
+The v0.1.0 pre-release has five distribution formats:
 
-```sh
-(cd web && npm ci && npm run build)
-sudo ./scripts/install.sh
-sudo systemctl enable --now entropy
-curl --fail http://127.0.0.1:8080/api/health
-```
+- Container image for a Linux controller: `ghcr.io/quat3rnion/entropy`.
+- AppImage for a Linux desktop.
+- Flatpak bundle for a Linux desktop.
+- Linux tarball with the controller, CLI, web panel, and install scripts.
+- Android APK for a local controller or a connection to a remote controller.
 
-The default install puts the service and CLI in `/opt/entropy/bin`, the
-web files in `/opt/entropy/web` and the controller state in `/var/lib/entropy`.
-See [Install Entropy](docs/install.md) for a manual start, backup, restore
-and rollback.
-
-## Open the web panel
-
-Serve `/opt/entropy/web` with a static web server. Proxy `/api/` on the
-same origin to `http://127.0.0.1:8080`. The controller does not serve the
-panel files. To preview the panel locally from the checkout:
-
-```sh
-cd web
-ENTROPY_CONTROLLER=http://127.0.0.1:8080 npm run preview -- --host 127.0.0.1 --port 18091
-```
-
-Open `http://127.0.0.1:18091`. Enroll a checkout and configure a provider
-in Control Center. Sign-in is off by default. Keep the controller on a
-private connection and see [Sign-in and roles](docs/settings.md#sign-in-and-roles)
-before you give other users access.
-
-## Use the CLI
-
-```sh
-/opt/entropy/bin/entropy --help
-/opt/entropy/bin/entropy version
-/opt/entropy/bin/entropy sessions --dir /var/lib/entropy
-```
-
-Commands with `--dir` use the local state directory. Run them as a user
-with access to that directory.
+See [INSTALL.md](INSTALL.md) for verification, installation, and first sign-in.
+The [release notes](docs/release-notes/v0.1.0.md) list the limits of this
+pre-release. In particular, the [M8.4 release gate](docs/evidence/M8.4-release.md)
+is still open: a live Discord bot has not driven the two-agent feature on the
+installed candidate.
 
 ## Documentation
 
-- [Product scope](docs/product-scope.md) and [milestone plan](docs/plan.md)
-- [Settings](docs/settings.md), [providers](docs/providers.md) and
-  [agents and models](docs/agents-and-models.md)
-- [Kanban workflow](docs/kanban-workflow.md), [chat](docs/chat.md) and
-  [Git and GitLab](docs/git-and-gitlab.md)
+- [Product scope](docs/product-scope.md) and [milestones](docs/plan.md)
+- [Kanban workflow](docs/kanban-workflow.md) and [controller settings](docs/settings.md)
+- [Model providers](docs/providers.md) and [agents and models](docs/agents-and-models.md)
 - [HTTP API](docs/api-reference.md) and [plugin API](docs/plugin-api.md)
-- [Browser tests](web/test/browser/README.md)
 
-## License
-
-The workspace manifest declares the MIT license.
+Entropy uses the [Apache License 2.0](LICENSE). Follow the
+[security reporting instructions](SECURITY.md) to report a vulnerability.
+See [Third-party notices](THIRD_PARTY_NOTICES.md) for the release dependencies.

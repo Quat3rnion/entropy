@@ -8,10 +8,10 @@ use std::ops::{Add, AddAssign};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(feature = "surrealdb", not(target_os = "android")))]
 #[path = "storage/usage.rs"]
 mod adapter;
-#[cfg(not(target_os = "android"))]
+#[cfg(all(feature = "surrealdb", not(target_os = "android")))]
 use adapter::SurrealStorage;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

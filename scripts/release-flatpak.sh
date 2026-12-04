@@ -17,7 +17,7 @@ cp "packaging/flatpak/$manifest" "$scratch/$manifest"
 # flatpak-builder, whose compile step has no network permission.
 tar --exclude='web/dist' --exclude='web/node_modules' \
     --exclude='crates/desktop/bundle-input' --exclude='crates/desktop/gen/android' \
-    -cf - Cargo.toml Cargo.lock crates docs clients/ts/src sdk web packaging/flatpak |
+    -cf - Cargo.toml Cargo.lock LICENSE THIRD_PARTY_NOTICES.md crates docs clients/ts/src sdk web packaging/flatpak |
   tar -xf - -C "$scratch/source"
 cd "$scratch/source"
 mkdir -p .cargo
@@ -25,6 +25,8 @@ cargo vendor --locked --versioned-dirs vendor > .cargo/config.toml
 npm --prefix web ci --cache "$PWD/npm-cache" --ignore-scripts
 rm -rf web/node_modules
 cd "$scratch"
-flatpak-builder --user --force-clean --state-dir="$scratch/state" \
+options=()
+if [ "${ENTROPY_FLATPAK_NO_FUSE:-0}" = 1 ]; then options+=(--disable-rofiles-fuse); fi
+flatpak-builder --user --force-clean "${options[@]}" --state-dir="$scratch/state" \
   --repo="$scratch/repo" "$scratch/build" "$manifest"
 flatpak build-bundle "$scratch/repo" "$output/entropy-linux-$(uname -m).flatpak" software.lumina.Entropy

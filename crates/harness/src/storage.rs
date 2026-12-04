@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::Path;
 use uuid::Uuid;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(feature = "surrealdb", not(target_os = "android")))]
 pub(crate) mod surreal;
 
 #[cfg(all(test, not(target_os = "android")))]
@@ -92,12 +92,15 @@ pub(crate) struct Health {
 #[derive(Debug)]
 pub(crate) struct Storage {
     pub health: Health,
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(feature = "surrealdb", not(target_os = "android")))]
     pub surreal: Option<surreal::Db>,
 }
 
 impl Config {
     fn validate(mut self) -> Result<Self, String> {
+        if self.backend != Backend::Sqlite {
+            require_surrealdb()?;
+        }
         match self.backend {
             Backend::Sqlite | Backend::SurrealEmbedded => {
                 if self.url.is_some()
@@ -146,10 +149,6 @@ impl Config {
                     }
                 }
             }
-        }
-        #[cfg(target_os = "android")]
-        if self.backend != Backend::Sqlite {
-            return Err("This controller build supports only SQLite.".into());
         }
         Ok(self)
     }
@@ -222,7 +221,7 @@ impl Storage {
         if !dir.join(SELECTION).try_exists().map_err(io_error)? {
             write(dir, SELECTION, &selection)?;
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(all(feature = "surrealdb", not(target_os = "android")))]
         let surreal = match config.backend {
             Backend::Sqlite => None,
             _ => Some(surreal::Db::open(
@@ -232,7 +231,7 @@ impl Storage {
                 secrets,
             )?),
         };
-        #[cfg(target_os = "android")]
+        #[cfg(not(all(feature = "surrealdb", not(target_os = "android"))))]
         let _ = secrets;
         let health = config.health();
         if let Some(warning) = health.warning {
@@ -240,7 +239,7 @@ impl Storage {
         }
         Ok(Self {
             health,
-            #[cfg(not(target_os = "android"))]
+            #[cfg(all(feature = "surrealdb", not(target_os = "android")))]
             surreal,
         })
     }
@@ -331,6 +330,7 @@ pub fn configure(dir: &Path, mode: &str, external: &[String]) -> Result<(), Stri
 /// Store a database user's credentials in the encrypted local secret store.
 #[doc(hidden)]
 pub fn save_credentials(dir: &Path, username: &str, password: &str) -> Result<(), String> {
+    require_surrealdb()?;
     fs::create_dir_all(dir).map_err(io_error)?;
     if username.is_empty() || password.is_empty() {
         return Err("SurrealDB username and password must be nonempty.".into());
@@ -341,6 +341,16 @@ pub fn save_credentials(dir: &Path, username: &str, password: &str) -> Result<()
     })
     .map_err(|e| e.to_string())?;
     SecretStore::open(dir)?.save_named(SECRET_SCOPE, CREDENTIAL, &value)
+}
+
+fn require_surrealdb() -> Result<(), String> {
+    if cfg!(target_os = "android") {
+        Err("The Android controller supports only SQLite.".into())
+    } else if !cfg!(feature = "surrealdb") {
+        Err("This controller build supports only SQLite. Build from source with --features harness/surrealdb to use SurrealDB.".into())
+    } else {
+        Ok(())
+    }
 }
 
 fn config_lock(dir: &Path) -> Result<File, String> {

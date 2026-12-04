@@ -12,10 +12,10 @@ use std::path::Path;
 use std::sync::Mutex;
 use uuid::Uuid;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(feature = "surrealdb", not(target_os = "android")))]
 #[path = "storage/memory_graph.rs"]
 mod adapter;
-#[cfg(not(target_os = "android"))]
+#[cfg(all(feature = "surrealdb", not(target_os = "android")))]
 use adapter::SurrealStorage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

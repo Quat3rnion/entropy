@@ -35,7 +35,11 @@ if [ -x "$ROOT/bin/entropy-server" ] && [ -x "$ROOT/bin/entropy" ]; then
   CLI="$ROOT/bin/entropy"
 else
   echo "building release binaries"
-  TMPDIR="${TMPDIR:-/arboretum}" cargo build --locked --release -p entropy-server -p entropy-cli
+  features=()
+  case "$BACKEND" in
+    surreal-embedded|surreal-external) features+=(--features harness/surrealdb) ;;
+  esac
+  TMPDIR="${TMPDIR:-/arboretum}" cargo build --locked --release -p entropy-server -p entropy-cli "${features[@]}"
   SERVER="${CARGO_TARGET_DIR:-target}/release/entropy-server"
   CLI="${CARGO_TARGET_DIR:-target}/release/entropy-cli"
 fi

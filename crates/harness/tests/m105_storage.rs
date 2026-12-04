@@ -16,7 +16,7 @@ use harness::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(feature = "surrealdb", not(target_os = "android")))]
 #[path = "support/surreal.rs"]
 mod surreal;
 
@@ -446,7 +446,7 @@ fn sqlite_matrix() {
     matrix(&state, "sqlite");
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(feature = "surrealdb", not(target_os = "android")))]
 #[test]
 fn embedded_matrix() {
     let state = State::new();
@@ -458,7 +458,7 @@ fn embedded_matrix() {
     matrix(&state, "surreal-embedded");
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(feature = "surrealdb", not(target_os = "android")))]
 #[test]
 fn external_matrix() {
     let state = State::new();
@@ -467,7 +467,7 @@ fn external_matrix() {
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(feature = "surrealdb", not(target_os = "android")))]
 #[test]
 fn unreachable_external_refuses_startup() {
     let state = State::new();
@@ -497,6 +497,32 @@ fn unreachable_external_refuses_startup() {
     );
     assert!(!error.contains("test-must-not-leak"));
     assert!(!state.0.join("usage.db").exists());
+}
+
+#[cfg(all(not(feature = "surrealdb"), not(target_os = "android")))]
+#[test]
+fn sqlite_only_build_refuses_surreal_backends_without_persisting_selection() {
+    for backend in ["surreal-embedded", "surreal-external"] {
+        let state = State::new();
+        let err = harness::storage::configure(&state.0, backend, &[]).unwrap_err();
+        assert!(err.contains("--features harness/surrealdb"), "{err}");
+        assert!(!state.0.join("storage-selection.toml").exists());
+        let config = state.0.join("storage.toml");
+        std::fs::write(&config, format!("backend = '{backend}'\n")).unwrap();
+        let err = match Controller::open_fixture(&state.0, 1) {
+            Ok(_) => panic!("opened an unavailable backend"),
+            Err(err) => err,
+        };
+        assert!(err.contains("supports only SQLite"), "{err}");
+        assert!(!state.0.join("storage-selection.toml").exists());
+        assert!(!state.0.join("board.db").exists());
+        std::fs::remove_file(config).unwrap();
+        let api = Api::new(Arc::new(Controller::open_fixture(&state.0, 1).unwrap()));
+        let (status, body) = api.handle("GET", "/api/health", "");
+        assert_eq!(status, 200);
+        let health: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(health["storage"]["backend"], "sqlite");
+    }
 }
 
 #[test]
@@ -568,10 +594,19 @@ fn soak_stats_and_transcript_search() {
     }
 
     let mode = std::env::var("ENTROPY_SOAK_BACKEND").ok();
+    #[cfg(not(all(feature = "surrealdb", not(target_os = "android"))))]
+    assert!(
+        mode.as_deref().is_none_or(|mode| mode == "sqlite"),
+        "This build can only run the SQLite soak."
+    );
     assert!(mode
         .as_deref()
         .is_none_or(|mode| { matches!(mode, "sqlite" | "surreal-embedded" | "surreal-external") }));
-    for backend in ["sqlite", "surreal-embedded"] {
+    for backend in [
+        "sqlite",
+        #[cfg(all(feature = "surrealdb", not(target_os = "android")))]
+        "surreal-embedded",
+    ] {
         if mode.as_deref().is_some_and(|mode| mode != backend) {
             continue;
         }
@@ -579,7 +614,7 @@ fn soak_stats_and_transcript_search() {
         harness::storage::configure(&state.0, backend, &[]).unwrap();
         soak(&state, backend);
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(feature = "surrealdb", not(target_os = "android")))]
     if mode
         .as_deref()
         .is_none_or(|mode| mode == "surreal-external")

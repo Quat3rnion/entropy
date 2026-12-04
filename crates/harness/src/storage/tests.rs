@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+#[cfg(feature = "surrealdb")]
 mod external {
     use crate as harness;
     include!("../../tests/support/surreal.rs");
@@ -32,7 +33,13 @@ impl Drop for StateDir {
 
 #[test]
 fn commit_acknowledgments_survive_kill_but_open_transaction_does_not() {
-    let modes = ["sqlite", "surreal-embedded", "surreal-external"];
+    let modes = [
+        "sqlite",
+        #[cfg(feature = "surrealdb")]
+        "surreal-embedded",
+        #[cfg(feature = "surrealdb")]
+        "surreal-external",
+    ];
     let mut count = 0;
     for mode in modes {
         if std::env::var("ENTROPY_STORE_BACKEND").is_ok() {
@@ -40,6 +47,7 @@ fn commit_acknowledgments_survive_kill_but_open_transaction_does_not() {
             return;
         }
         let dir = StateDir::new();
+        #[cfg(feature = "surrealdb")]
         let _external = if mode == "surreal-external" {
             let Some(fixture) = external::Fixture::prepare(&dir.0) else {
                 continue;
@@ -49,6 +57,8 @@ fn commit_acknowledgments_survive_kill_but_open_transaction_does_not() {
             super::configure(&dir.0, mode, &[]).unwrap();
             None
         };
+        #[cfg(not(feature = "surrealdb"))]
+        super::configure(&dir.0, mode, &[]).unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "storage::tests::crash_writer", "--nocapture"])
             .env("ENTROPY_M105_CRASH_DIR", &dir.0)
@@ -100,7 +110,7 @@ fn commit_acknowledgments_survive_kill_but_open_transaction_does_not() {
         println!("verified crash recovery for {mode}");
         count += 1;
     }
-    assert!(count >= 2);
+    assert!(count >= if cfg!(feature = "surrealdb") { 2 } else { 1 });
 }
 
 #[test]
@@ -148,22 +158,25 @@ fn crash_writer() {
             std::thread::park();
         }
     };
-    let secrets = super::SecretStore::open(&dir).unwrap();
-    let storage = super::Storage::open(&dir, &secrets).unwrap();
-    if let Some(db) = storage.surreal {
-        db.transaction::<(), String>(|tx| {
+    #[cfg(feature = "surrealdb")]
+    {
+        let secrets = super::SecretStore::open(&dir).unwrap();
+        let storage = super::Storage::open(&dir, &secrets).unwrap();
+        if let Some(db) = storage.surreal {
+            db.transaction::<(), String>(|tx| {
             tx.exec("UPDATE ONLY type::record('entropy_intent', $id) SET data.state='Observed' RETURN NONE",
                 json!({"id":intent.id}))?;
             hold()
-        }).unwrap();
-    } else {
-        let db = rusqlite::Connection::open(dir.join("journal.db")).unwrap();
-        let tx = db.unchecked_transaction().unwrap();
-        tx.execute(
-            "UPDATE intents SET state='observed' WHERE id=?1",
-            [&intent.id],
-        )
-        .unwrap();
-        hold();
+            }).unwrap();
+            return;
+        }
     }
+    let db = rusqlite::Connection::open(dir.join("journal.db")).unwrap();
+    let tx = db.unchecked_transaction().unwrap();
+    tx.execute(
+        "UPDATE intents SET state='observed' WHERE id=?1",
+        [&intent.id],
+    )
+    .unwrap();
+    hold();
 }

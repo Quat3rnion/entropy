@@ -109,7 +109,10 @@ def main():
         try:
             url = until(local_url)
             window = until(lambda: find_window("Entropy"))
-            assert json.loads(read("api/health")) == {"status": "ok"}
+            health = json.loads(read("api/health"))
+            assert health["status"] == "ok", health
+            assert health["storage"]["backend"] == "sqlite", health
+            assert health["sandbox_warmup"] in {"preparing", "ready", "failed", "not_required"}, health
             assert b"<title>Entropy operator</title>" in read("")
             if args.flatpak:
                 def api(path, body=None, token=None):

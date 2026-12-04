@@ -5,7 +5,8 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 output="$(realpath -m "${1:?Usage: release-appimage.sh OUTPUT_DIRECTORY}")"
 cli="${ENTROPY_TAURI_CLI:?Set ENTROPY_TAURI_CLI to the Tauri 2.13 CLI script.}"
 cd "$root"
-export CARGO_TARGET_DIR="$(realpath -m "${CARGO_TARGET_DIR:-target}")"
+CARGO_TARGET_DIR="$(realpath -m "${CARGO_TARGET_DIR:-target}")"
+export CARGO_TARGET_DIR
 input=crates/desktop/bundle-input
 test ! -e "$input"
 mkdir "$input"
@@ -17,8 +18,9 @@ npm --prefix web ci
 npm --prefix web run build
 cd crates/desktop
 config=(--config tauri.appimage.conf.json)
-if [ -n "${CI_COMMIT_TAG:-}" ]; then
-  config+=(--config "$(node -p 'JSON.stringify({version: process.argv[1]})' "${CI_COMMIT_TAG#v}")")
+tag="${ENTROPY_RELEASE_TAG:-${CI_COMMIT_TAG:-}}"
+if [ -n "$tag" ]; then
+  config+=(--config "$(node -p 'JSON.stringify({version: process.argv[1]})' "${tag#v}")")
 fi
 XDG_CACHE_HOME="${XDG_CACHE_HOME:-$(dirname "$cli")/.cache}" \
   node "$cli" build --ci --no-sign --features native,tauri/tray-icon "${config[@]}" -- --locked

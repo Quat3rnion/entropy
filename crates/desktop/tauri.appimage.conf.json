@@ -6,6 +6,8 @@
     "icon": ["icons/128x128.png"],
     "externalBin": ["bundle-input/entropy-server"],
     "resources": {
+      "../../LICENSE": "LICENSE",
+      "../../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
       "../../web/dist/": "controller/web/"
     }
   }
