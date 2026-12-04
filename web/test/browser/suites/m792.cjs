@@ -27,7 +27,7 @@ async function mock(t, role = 'operator') {
   await fake(t.page).route(['POST /api/cards/{card}/forge/activity/{event}/read'], r => {
     calls.push(['read', r.request().method()]);
     note.read = true;
-    card.forge_unread = 0;
+    delete card.forge_unread;
     return json(r, {read: true});
   }, {url: `**${activity}/${note.id}/read`});
   await fake(t.page).route(['GET /api/notifications'], r => json(r, [{id: 'forge-notification', at: note.at, kind: 'info',

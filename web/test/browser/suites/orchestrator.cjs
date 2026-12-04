@@ -184,7 +184,7 @@ const composer = t => t.page.getByRole('combobox', {name: 'Message to the orches
 const conv = t => t.page.getByRole('list', {name: 'Conversation'});
 const chatOpen = async t => { await t.open({view: 'chat'}); await composer(t).waitFor(); await t.page.waitForTimeout(200); };
 // Enter while the previous request is still in flight is ignored by design, so wait until the composer has been cleared (the turn was accepted).
-const send = async (t, text) => { await composer(t).fill(text); await t.page.keyboard.press('Enter'); await t.page.waitForFunction(() => document.querySelector('textarea[role=combobox]')?.value === '', null, {timeout: 8000}); };
+const send = async (t, text) => { await composer(t).fill(text); await t.page.getByRole('form', {name: 'Message composer'}).getByRole('button', {name: 'Send', exact: true}).click(); await t.page.waitForFunction(() => document.querySelector('textarea[role=combobox]')?.value === '', null, {timeout: 8000}); };
 const sugg = (t, name) => t.page.getByRole('listbox', {name});
 
 // The chat request body as the UI sends it now. A turn without a session asks the controller to record one (record_session, the steer

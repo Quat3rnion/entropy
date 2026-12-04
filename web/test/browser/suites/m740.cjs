@@ -104,7 +104,7 @@ module.exports = suite('m740', [
   }},
   {name: 'm740 agents: the tool allowlist uses the same picker; Enter adds the first match as a chip, a name the controller does not list is flagged, Backspace removes, typed names without Enter are saved too, Save sends the exact list', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     if (BEFORE) return;
-    catalog(t); const st = H.fakeAgents(t); st.orch = {...st.orch, tool_allow: ['read', 'goal_update']}; await fake(t.page).route(['GET /api/providers'], r => json(r, []));
+    catalog(t); const st = H.fakeAgents(t, {orch: {...H.defOrch, tool_allow: ['read', 'goal_update']}}); await fake(t.page).route(['GET /api/providers'], r => json(r, []));
     await H.cc(t, 'Agents'); const form = t.page.getByRole('form', {name: 'Orchestrator'}); await form.waitFor();
     const chips = form.getByRole('list', {name: 'Selected Tool allowlist'}); await chips.waitFor();
     assert.deepEqual(await chips.locator('li > .truncate').allInnerTexts(), ['read', 'goal_update']); assert.deepEqual(await chips.locator('li[data-unknown] > .truncate').allInnerTexts(), ['goal_update']); assert.equal(await chips.locator('li[data-unknown] .rp-unknown').innerText(), 'not listed');

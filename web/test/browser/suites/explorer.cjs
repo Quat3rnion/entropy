@@ -231,7 +231,13 @@ module.exports = suite('explorer', [
     await dragTo(t, a, 'paused'); await t.page.locator('.note.ok', {hasText: 'to paused.'}).waitFor(); assert.equal((await api('GET', `/cards/${a}`)).status, 'paused'); assert.equal(await col(t, 'paused').locator(`[data-card="${a}"]`).count(), 1);
     await t.page.getByRole('button', {name: 'Dismiss'}).first().click(); await dragTo(t, a, 'review'); await t.page.locator('.note.bad[role=alert]').waitFor(); assert.match(await t.page.locator('.note.bad').innerText(), /invalid transition Paused -> Review/); assert.equal((await api('GET', `/cards/${a}`)).status, 'paused');
     await t.page.waitForFunction(id => !!document.querySelector(`.k-col[data-status="paused"] [data-card="${id}"]`), a, {timeout: 5000}); await t.page.getByRole('button', {name: 'Dismiss'}).first().click();
-    const kb = card(t, b); await kb.focus(); await t.page.keyboard.press('Space'); await t.page.keyboard.press('ArrowRight'); await t.page.keyboard.press('ArrowRight'); await t.page.keyboard.press('Space'); await t.page.locator('.note.ok', {hasText: 'to paused.'}).waitFor();
+    const kb = card(t, b); await kb.focus(); await t.page.keyboard.press('Space');
+    const statuses = await t.page.locator('.k-col').evaluateAll(cols => cols.map(col => col.dataset.status));
+    const steps = statuses.indexOf('paused') - statuses.indexOf('ready');
+    assert.ok(steps > 0, 'Paused follows Ready');
+    for (let i = 0; i < steps; i++) await t.page.keyboard.press('ArrowRight');
+    assert.match(await t.page.locator('.k-wrap [role=status]').innerText(), /status paused/);
+    await t.page.keyboard.press('Space'); await t.page.locator('.note.ok', {hasText: 'to paused.'}).waitFor();
     assert.equal((await api('GET', `/cards/${b}`)).status, 'paused'); assert.deepEqual(reqs.map(r => r.b.status), ['paused', 'review', 'paused']); await t.shot('ex-kanban-moved.png');
   }},
   // ================= Graph =================
