@@ -30,6 +30,13 @@ on a free loopback port. Owner setup, the local fixture provider probe,
 SQLite backup and restore, reinstall, and uninstall passed. A SurrealDB
 selection was refused before the controller wrote a selection file.
 
+`bash scripts/release-appimage.sh` built the AppImage through
+`build-gate.sh quiet`. The local `scripts/test-release-desktop.py` smoke
+passed under a virtual display. First launch offered a connection
+choice. Local mode served the panel and health and stopped its controller
+on window close. Remote mode did not start a local controller. Extraction
+confirmed `usr/lib/Entropy/THIRD_PARTY_NOTICES.md` in the AppImage.
+
 Actionlint and ShellCheck passed. A local sign-only fixture refused a
 private dispatch, a branch ref, a missing release, and a digest mismatch.
 It signed only the expected digest and changed only the signature status
