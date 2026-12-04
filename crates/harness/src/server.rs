@@ -182,9 +182,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            GetSandbox => ok(json!(crate::sandbox::runtime_for(
-                self.controller.platform
-            ))),
+            GetSandbox => ok(json!(crate::sandbox::runtime_for(self.controller.platform))),
             #[cfg(target_os = "linux")]
             GetWorkstations => {
                 let Some(project) = query_param_text(path, "project") else {
