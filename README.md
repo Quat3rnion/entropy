@@ -6,6 +6,23 @@ kanban board and records run attempts, tool results, and review evidence.
 Use the web panel or CLI to manage work. You can configure model providers,
 set project limits, and review a patch before publication.
 
+## Screenshots
+
+![Entropy web panel with the kanban board of a demo project. Columns show cards in the triage, draft, ready, running and blocked states.](docs/images/board.png)
+
+The kanban board. Each column is a project section for one card status.
+
+| Screenshot | Caption |
+| --- | --- |
+| [![Card inspector with the Checks tab open. Two required checks show the not_run status.](docs/images/card-checks.png)](docs/images/card-checks.png) | Card evidence: a required check that has no record shows `not_run`, not passed. |
+| [![Card inspector with the Activity tab open. The list shows the created, ready, blocked and commented events of a card.](docs/images/card-history.png)](docs/images/card-history.png) | Card history: every state change and comment is an event in the card log. |
+| [![Chat view. The orchestrator calls the board_create_card tool and adds a draft card with the proposal label.](docs/images/orchestrator-chat.png)](docs/images/orchestrator-chat.png) | Orchestrator chat in plan mode creates a proposal card. A local fixture model gives the reply. |
+| [![Control Center with the Agents page open. The page shows the orchestrator model route and two global agents.](docs/images/agents.png)](docs/images/agents.png) | Agent settings: model routes, global agents, and their tool allowlists. |
+| [![Kanban board on a phone screen. The Triage column is open and the next column shows at the edge.](docs/images/mobile-board.png)](docs/images/mobile-board.png) | The board on a phone. Scroll sideways to see the next column. |
+
+The screenshots come from a scratch controller with demo data. A local
+fixture model gives the chat reply; no hosted model produced it.
+
 ## Install
 
 The v0.1.0 pre-release has five distribution formats:
