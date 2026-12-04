@@ -655,7 +655,7 @@ impl AgentLoop {
                 .session_id
                 .or_else(|| options.interactions.and_then(|scope| scope.session_id)),
         );
-        let context = RunContext::chat(
+        let context = RunContext::standalone(
             identity,
             options.permissions,
             options.plan_read_only,
@@ -752,7 +752,7 @@ impl AgentLoop {
             },
         };
         let agent_name = context.agent().to_owned();
-        let plan_read_only = context.plan_read_only();
+        let plan_read_only = context.workspace_read_only();
         #[cfg(target_os = "linux")]
         let mut terminal_brief = if options.environment.is_some() {
             "\n\nThis run uses a Docker environment. Commands start fresh; terminal state is not kept. The checkout is the working directory.\n".into()
@@ -957,8 +957,10 @@ impl AgentLoop {
             Some(agent) => format!("{}\n\n{}", agent.soul_md, agent.system_prompt),
             None => "You are a harness worker. Use tools, then finish with text.".to_string(),
         };
-        if plan_read_only {
+        if context.plan_output() {
             system.push_str("\n\nPlan mode: read only. Investigate without making changes. Your final answer must be only a JSON object with three arrays of strings: \"steps\", \"files\", and \"checks\". Include at least one step. List the files you expect to change and the checks you would run after approval. Do not run checks that write or execute project code.");
+        } else if plan_read_only {
+            system.push_str("\n\nPlan mode: the workspace is read only.");
         } else {
             #[cfg(target_os = "linux")]
             system.push_str(&terminal_brief);
@@ -1281,7 +1283,7 @@ impl AgentLoop {
                         }
                     }
                     if turn_complete {
-                        if plan_read_only {
+                        if context.plan_output() {
                             let text = match messages.last() {
                                 Some(ModelMessage::Assistant { text, tool_calls })
                                     if tool_calls.is_empty() =>

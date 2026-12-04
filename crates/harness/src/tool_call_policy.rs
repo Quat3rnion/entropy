@@ -236,7 +236,7 @@ pub(crate) fn visible_tools(
         let project = run.project().unwrap_or_default();
         if !run.platform().allows_tool(name)
             || !crate::profiles::memory_tool_available(run.profile(), name)
-            || (run.plan_read_only() && !planning_tool(name))
+            || (run.workspace_read_only() && !planning_tool(name))
             || run
                 .profile()
                 .is_some_and(|profile| !profile.tool_available(name))
@@ -251,7 +251,7 @@ pub(crate) fn visible_tools(
         {
             continue;
         }
-        if run.plan_read_only() && narrow_plan_schemas {
+        if run.workspace_read_only() && narrow_plan_schemas {
             match name {
                 "board_inspect" => {
                     schema["input_schema"] = json!({"type":"object","properties":{}})
@@ -271,7 +271,7 @@ pub(crate) fn plugin_http_allowed(
     board: Option<&Board>,
     egress: &ToolEgress,
 ) -> bool {
-    if run.plan_read_only() || egress.policy != NetworkPolicy::Online {
+    if run.workspace_read_only() || egress.policy != NetworkPolicy::Online {
         return false;
     }
     let mut settings = match (board, run.project()) {
@@ -294,7 +294,7 @@ fn preflight(run: &RunContext<'_>, tool: &str, args: &Value) -> Result<(), Denia
         )));
     }
     run.platform().check_tool(tool).map_err(Denial::Early)?;
-    check_plan(run.plan_read_only(), tool, args).map_err(Denial::Early)
+    check_plan(run.workspace_read_only(), tool, args).map_err(Denial::Early)
 }
 
 fn allowlist(run: &RunContext<'_>, tool: &str, editor: Option<&Editor<'_>>) -> Result<(), Denial> {

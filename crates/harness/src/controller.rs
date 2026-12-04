@@ -710,6 +710,10 @@ impl Controller {
         }
         let registry = ToolRegistry::for_platform(self.platform);
         let ceilings = self.specialist_ceilings(profile, false)?;
+        let project_settings = self
+            .board
+            .project_settings(project_id)
+            .map_err(|err| err.to_string())?;
         let run_context = RunContext::chat(
             RunIdentity {
                 project: Some(project_id.into()),
@@ -720,11 +724,11 @@ impl Controller {
                 caller: session_id.unwrap_or("chat").into(),
             },
             Some(&self.permissions),
-            false,
+            project_settings.plan_mode,
             &ceilings,
             &agent.tool_allow,
         );
-        let schemas = crate::subagents::schemas(self, &run_context, editor, true, false)?;
+        let schemas = crate::subagents::schemas(self, &run_context, editor, true, true)?;
 
         let (sender, receiver) = std::sync::mpsc::channel::<chat_model::ChatEvent>();
         let adapter = crate::chat_tools::ProviderAdapter::new(
@@ -744,10 +748,6 @@ impl Controller {
             scope_id: scope_id.clone(),
         });
         let record = adapter.record();
-        let project_settings = self
-            .board
-            .project_settings(project_id)
-            .map_err(|err| err.to_string())?;
         let policy = crate::agent::ProjectPolicy {
             inference: crate::chat_tools::ProviderAdapter::route_for(provider),
             local_only: project_settings.local_only,
@@ -851,7 +851,12 @@ impl Controller {
             .map(|(command, args)| {
                 command.expand(args, project_root, |shell| {
                     custom_commands::run_shell(
-                        self, agent, &registry, &ctx, session_id, shell, &mut sink, checkpoint,
+                        &run_context,
+                        &registry,
+                        &ctx,
+                        shell,
+                        &mut sink,
+                        checkpoint,
                     )
                 })
             })
@@ -3028,6 +3033,10 @@ impl Controller {
                         .cloned()
                         .unwrap_or_else(|| scratch_root().join("chat"));
                     let workspace = Workspace::new(root);
+                    let settings = self
+                        .board
+                        .project_settings(project_id)
+                        .map_err(|err| err.to_string())?;
                     let context = RunContext::chat(
                         RunIdentity::new(
                             self.platform,
@@ -3037,7 +3046,7 @@ impl Controller {
                             session_id.unwrap_or("chat"),
                         ),
                         Some(&self.permissions),
-                        false,
+                        settings.plan_mode,
                         &[],
                         &agent.tool_allow,
                     );
@@ -3118,7 +3127,7 @@ impl Controller {
                         },
                     };
                     let run = crate::tools::ToolRun {
-                        plan_read_only: false,
+                        plan_read_only: context.workspace_read_only(),
                         spending: Some(&spending),
                         interaction: crate::tools::InteractionContext {
                             controller: self,

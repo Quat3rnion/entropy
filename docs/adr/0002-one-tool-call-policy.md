@@ -12,6 +12,11 @@ about, or deny a call. A run context is fixed for one phase. A child keeps
 the parent's limits and can add stricter limits. A new phase gets a new
 context.
 
+A read-only workspace limits tool calls. It does not specify the answer
+format. Card and recipe planning phases also require a structured plan.
+Chat in a plan-mode project uses the same read-only policy but can answer
+in plain text. The run context sets these properties separately.
+
 The dispatcher presents the question and waits. The policy checks the answer
 against the call ID, tool, resolved arguments, and resources. It then makes
 a fresh decision before the dispatcher can run the tool. The sandbox still

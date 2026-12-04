@@ -67,7 +67,8 @@ pub(crate) struct RunContext<'a> {
     permissions: Option<&'a PermissionStore>,
     approval_session: Option<String>,
     approval_caller: String,
-    plan_read_only: bool,
+    workspace_read_only: bool,
+    plan_output: bool,
     ceilings: Vec<PermissionSet>,
     ancestors: Vec<String>,
     allowlists: Vec<Vec<String>>,
@@ -81,7 +82,7 @@ impl<'a> RunContext<'a> {
         kind: RunKind,
         identity: RunIdentity,
         permissions: Option<&'a PermissionStore>,
-        plan_read_only: bool,
+        workspace_read_only: bool,
         ceilings: &[PermissionSet],
         tools: &[String],
     ) -> Self {
@@ -91,7 +92,8 @@ impl<'a> RunContext<'a> {
             approval_caller: Self::approval_caller(&identity),
             identity,
             permissions,
-            plan_read_only,
+            workspace_read_only,
+            plan_output: workspace_read_only && matches!(kind, RunKind::Card | RunKind::RecipeStep),
             ceilings: ceilings.to_vec(),
             ancestors: Vec::new(),
             allowlists: (!tools.is_empty())
@@ -114,7 +116,7 @@ impl<'a> RunContext<'a> {
     pub(crate) fn chat(
         identity: RunIdentity,
         permissions: Option<&'a PermissionStore>,
-        plan_read_only: bool,
+        workspace_read_only: bool,
         ceilings: &[PermissionSet],
         tools: &[String],
     ) -> Self {
@@ -122,10 +124,23 @@ impl<'a> RunContext<'a> {
             RunKind::Chat,
             identity,
             permissions,
-            plan_read_only,
+            workspace_read_only,
             ceilings,
             tools,
         )
+    }
+
+    // Preserve the plan-output contract for callers of the standalone loop.
+    pub(crate) fn standalone(
+        identity: RunIdentity,
+        permissions: Option<&'a PermissionStore>,
+        planning: bool,
+        ceilings: &[PermissionSet],
+        tools: &[String],
+    ) -> Self {
+        let mut run = Self::chat(identity, permissions, planning, ceilings, tools);
+        run.plan_output = planning;
+        run
     }
 
     pub(crate) fn card(
@@ -290,8 +305,12 @@ impl<'a> RunContext<'a> {
         self.identity.platform
     }
 
-    pub(crate) fn plan_read_only(&self) -> bool {
-        self.plan_read_only
+    pub(crate) fn workspace_read_only(&self) -> bool {
+        self.workspace_read_only
+    }
+
+    pub(crate) fn plan_output(&self) -> bool {
+        self.plan_output
     }
 
     pub(crate) fn permissions(&self) -> Option<&'a PermissionStore> {
@@ -364,7 +383,7 @@ mod tests {
             &store,
         );
         for run in [&child, &grandchild] {
-            assert!(run.plan_read_only());
+            assert!(run.workspace_read_only());
             assert_eq!(run.project(), Some("project"));
             assert_eq!(run.platform(), PlatformCapabilities::android_for_test());
             assert_eq!(run.approval_scope().session, Some("root-session"));
