@@ -1,0 +1,59 @@
+B1: Forge seam
+Worktree: lane/arch-b, base 13adca4
+
+The forge module validates remote references and selects adapters. Wait,
+publication and activity code use normalized outcomes. One disposition
+table maps an outcome and context to a card change. The existing wait,
+publication and activity transactions still enforce ownership.
+
+Compatibility
+
+- No change to stored wait, publication or activity data, tool result keys,
+  review policy, check handling, credentials or merge guards.
+- The GitHub approval check verifies the approved head. Under GitLab's
+  approval policy the publisher still waits for a maintainer's merge.
+- Production ForgeKind:: references outside forge.rs, forge_cli.rs,
+  forge_transport.rs and forge/ fell from 28 to 1 to 0. The original 28
+  were in forge_wait.rs (6), publish_worker.rs (8), forge_feed.rs (12)
+  and forge_feed/transport.rs (2).
+- No existing test changed. No live forge calls.
+
+Checks
+
+All Rust tests ran through build-gate.sh quiet and regular systemd user
+services (LimitNOFILE=65536, PATH and both loopback proxy exceptions).
+Target: /arboretum/entropy-wt-arch-b-target. TMPDIR=/arboretum,
+CARGO_BUILD_JOBS=2, CARGO_PROFILE_TEST_DEBUG=0, CARGO_PROFILE_DEV_DEBUG=0.
+The offline pricing tripwire wrapped every cargo test command.
+
+After each step:
+  cargo test --locked -p harness --test m49_forge_cli --test m78_forge_wait
+    --test m80_publish --test m92_forge_feed --test m45_card_run
+
+- Step 1 (9ef0a0f): M49 4 passed; M78 9 passed, 1 ignored;
+  M80 6 passed, 1 ignored; M92 8 passed; M45 10 passed.
+- Step 2 (247dc5b): M49 4 passed; M78 9 passed, 1 ignored;
+  M80 6 passed, 1 ignored; M92 8 passed; M45 10 passed.
+- Step 3: M49 4 passed; M78 9 passed, 1 ignored; M80 6 passed,
+  1 ignored; M92 8 passed; M45 10 passed. The harness library tests
+  also passed (8 tests, including the new matrix).
+
+Outcome matrix:
+- The test forge exercises GitHub and GitLab semantics across all 30
+  outcome/context cells. It also checks the failed log, verified head,
+  merge commit and the GitLab maintainer wait reason.
+- RED: temporarily dropping the maintainer reason produced
+  WaitOnReview(None) instead of WaitOnReview(Some(reason)). Reverted
+  the probe before the final run.
+- GREEN: forge::outcome_tests::card_changes_from_github_and_gitlab_test_forges
+  passed in both the focused and workspace runs.
+
+Workspace:
+  cargo test --workspace --no-fail-fast --locked
+  cargo fmt --all -- --check
+  git diff --check
+
+Workspace result: 676 passed, 0 failed, 14 ignored. This count does not
+count fixture subprocesses again. The pricing tripwire recorded zero
+requests on every run. Formatting and whitespace checks passed.
+Restored M1.5, M2.5 and M7.4 evidence after the workspace run.

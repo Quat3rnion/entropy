@@ -2,6 +2,8 @@
 
 mod activity;
 mod disposition;
+#[cfg(test)]
+mod outcome_tests;
 mod outcomes;
 mod publication;
 mod reading;
