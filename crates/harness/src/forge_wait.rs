@@ -3,93 +3,23 @@
 use crate::board::Board;
 use crate::controller::Controller;
 use crate::forge::{
-    Change, ChangeState, ChangeStatus, Check, CheckState, Forge, ForgeError, ForgeKind, Overall,
-    Scope, ScopedToken, Target,
+    card_change, log_tail, CardChange, CardContext, ChangeStatus, Check, CheckState, Forge,
+    ForgeError, ForgeOutcome, Pull, Reader, WaitFor,
 };
-use crate::forge_cli::{GhCli, GlabCli};
 use crate::tools::{ToolContext, ToolError, ToolResult, ToolRun};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const STREAM_CHARS: usize = 64_000;
-const MAX_TAIL: usize = 4096;
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Pull {
-    pub pr: u64,
-    pub url: String,
-    pub host: String,
-    pub path: String,
-    pub branch: String,
-    pub kind: ForgeKind,
-}
-
-fn safe_part(part: &str) -> bool {
-    !part.is_empty()
-        && part != "."
-        && part != ".."
-        && part
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-pub(crate) fn project_remote(project: &crate::board::Project) -> Result<(String, String), String> {
-    let origin = if let Some(url) = &project.git_url {
-        crate::gitlab::parse_gitlab_url(url)
-            .ok()
-            .map(|(host, path, _)| (host, path))
-    } else {
-        project
-            .directory
-            .as_deref()
-            .and_then(|dir| crate::gitlab::origin_of(Path::new(dir)))
-    };
-    let (host, path) = origin.ok_or("project has no supported forge remote")?;
-    let host = host.trim_start_matches("git@").to_ascii_lowercase();
-    if !host.split('.').all(safe_part) || !path.split('/').all(safe_part) {
-        return Err("invalid forge remote".into());
-    }
-    Ok((host, path))
-}
 
 fn pull(board: &Board, project: &str, input: &Value) -> Result<Pull, String> {
-    let project = board.project(project).map_err(|error| error.to_string())?;
-    let (host, path) = project_remote(&project)?;
-    let (kind, marker) = if host == "github.com" {
-        (ForgeKind::GitHub, "pull")
-    } else {
-        (ForgeKind::GitLab, "-/merge_requests")
-    };
-    let base = format!("https://{host}/{path}/{marker}/");
-    let number = input
-        .as_u64()
-        .or_else(|| input.as_str().and_then(|text| text.parse().ok()))
-        .or_else(|| {
-            let input = input.as_str()?;
-            let (prefix, number) = input.trim_end_matches('/').rsplit_once('/')?;
-            let prefix = format!("{prefix}/");
-            if (kind == ForgeKind::GitHub && prefix.eq_ignore_ascii_case(&base))
-                || (kind == ForgeKind::GitLab && prefix == base)
-            {
-                number.parse().ok()
-            } else {
-                None
-            }
-        })
-        .filter(|number| *number > 0)
-        .ok_or("pr must be a positive number or a PR/MR URL on the project's own remote")?;
-    Ok(Pull {
-        pr: number,
-        url: format!("{base}{number}"),
-        host,
-        path,
-        branch: project.default_branch.unwrap_or_else(|| "main".into()),
-        kind,
-    })
+    Pull::from_project(
+        &board.project(project).map_err(|error| error.to_string())?,
+        input,
+    )
 }
 
 pub(crate) fn permission_host(ctx: &ToolContext<'_>, args: &Value) -> Result<String, String> {
@@ -116,104 +46,12 @@ pub(crate) fn bind_arguments(ctx: &ToolContext<'_>, args: &Value) -> Result<Valu
     Ok(bound)
 }
 
-enum Reader {
-    Forge(Arc<dyn Forge>),
-    Rest(crate::gitlab::GitLab),
-}
-
-impl Reader {
-    fn new(controller: &Controller, project: &str, pull: &Pull) -> Result<Self, ForgeError> {
-        if let Some(reader) = &controller.forge_reader {
-            if reader.kind() != pull.kind {
-                return Err(ForgeError::Denied);
-            }
-            return Ok(Self::Forge(reader.clone()));
-        }
-        match pull.kind {
-            ForgeKind::GitHub => Ok(Self::Forge(Arc::new(GhCli {
-                host: Some(pull.host.clone()),
-            }))),
-            ForgeKind::GitLab => {
-                let settings = controller
-                    .forge
-                    .settings(project)
-                    .map_err(ForgeError::Read)?;
-                let var = settings.token_var.as_deref().unwrap_or("GITLAB_TOKEN");
-                let configured_host = crate::gitlab::host_of(settings.gitlab_project.as_deref());
-                // Don't send a host-wide environment token to an unrelated origin.
-                if pull.host != "gitlab.com"
-                    && (settings.token_var.is_none()
-                        || configured_host.as_deref() != Some(pull.host.as_str()))
-                {
-                    return Ok(Self::Forge(Arc::new(GlabCli {
-                        host: pull.host.clone(),
-                    })));
-                }
-                let origin = format!("https://{}", pull.host);
-                let endpoints = crate::gitlab::GitLabEndpoints {
-                    api: format!("{origin}/api/v4"),
-                    web: origin,
-                };
-                match crate::gitlab::GitLab::from_env(var, endpoints) {
-                    Ok(client) => Ok(Self::Rest(client)),
-                    Err(crate::gitlab::ForgeApiError::NoToken(_)) => {
-                        Ok(Self::Forge(Arc::new(GlabCli {
-                            host: pull.host.clone(),
-                        })))
-                    }
-                    Err(error) => Err(ForgeError::Read(error.to_string())),
-                }
-            }
-        }
-    }
-
-    fn scoped(pull: &Pull) -> (ScopedToken, Change) {
-        let target = Target::new(&pull.path, &pull.branch);
-        let token = ScopedToken::new(pull.kind, target.clone(), Scope::Draft);
-        let change = Change {
-            target,
-            base: String::new(),
-            candidate_id: pull.pr.to_string(),
-            files: Default::default(),
-        };
-        (token, change)
-    }
-
-    fn status(&self, pull: &Pull) -> Result<ChangeStatus, ForgeError> {
-        match self {
-            Self::Forge(forge) => {
-                let (token, change) = Self::scoped(pull);
-                forge.status(&token, &change)
-            }
-            Self::Rest(rest) => rest.status(&pull.path, pull.pr),
-        }
-    }
-
-    fn failed_log(&self, pull: &Pull, check: &Check) -> Result<Option<String>, ForgeError> {
-        match self {
-            Self::Forge(forge) => {
-                let (token, change) = Self::scoped(pull);
-                forge.failed_log(&token, &change, check)
-            }
-            Self::Rest(rest) => rest.failed_log(&pull.path, check),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Condition {
-    Checks,
-    Merge,
-    Either,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Parked {
     #[serde(flatten)]
     pull: Pull,
     #[serde(rename = "for")]
-    condition: Condition,
+    condition: WaitFor,
     fail_fast: bool,
     deadline: DateTime<Utc>,
     next_poll: DateTime<Utc>,
@@ -234,7 +72,7 @@ impl Parked {
     ) -> Self {
         Self {
             pull,
-            condition: Condition::Checks,
+            condition: WaitFor::Checks,
             fail_fast: true,
             deadline,
             next_poll: Utc::now(),
@@ -266,9 +104,9 @@ impl Parked {
             "Waiting on PR #{} ({})",
             self.pull.pr,
             match self.condition {
-                Condition::Checks => "checks",
-                Condition::Merge => "merge",
-                Condition::Either => "checks or merge",
+                WaitFor::Checks => "checks",
+                WaitFor::Merge => "merge",
+                WaitFor::Either => "checks or merge",
             }
         )
     }
@@ -276,8 +114,7 @@ impl Parked {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Outcome {
-    Pending,
+enum ToolOutcome {
     Status,
     ChecksPassed,
     ChecksFailed,
@@ -286,25 +123,21 @@ enum Outcome {
     Timeout,
 }
 
-fn outcome(status: &ChangeStatus, condition: Condition, fail_fast: bool) -> Outcome {
-    if status.state == ChangeState::Closed {
-        return Outcome::Closed;
-    }
-    if status.state == ChangeState::Merged && condition != Condition::Checks {
-        return Outcome::Merged;
-    }
-    if condition != Condition::Merge {
-        match status.overall {
-            Overall::Success => return Outcome::ChecksPassed,
-            Overall::Failure
-                if fail_fast || !status.checks.iter().any(|check| check.status.pending()) =>
-            {
-                return Outcome::ChecksFailed;
-            }
-            _ => {}
+impl ToolOutcome {
+    fn from_forge(outcome: &ForgeOutcome) -> Option<Self> {
+        match outcome {
+            ForgeOutcome::ChecksPassed => Some(Self::ChecksPassed),
+            ForgeOutcome::ChecksFailed { .. } => Some(Self::ChecksFailed),
+            ForgeOutcome::Merged { .. } => Some(Self::Merged),
+            ForgeOutcome::Closed => Some(Self::Closed),
+            ForgeOutcome::ChecksPending
+            | ForgeOutcome::MergePending
+            | ForgeOutcome::ReviewPending
+            | ForgeOutcome::Approved { .. }
+            | ForgeOutcome::ChangesRequested
+            | ForgeOutcome::WaitingForMaintainer { .. } => None,
         }
     }
-    Outcome::Pending
 }
 
 fn counts(checks: &[Check]) -> Value {
@@ -323,32 +156,27 @@ fn progress(pull: &Pull, status: &ChangeStatus) -> Value {
     })
 }
 
-pub(crate) fn log_tail(log: &str) -> String {
-    let log = crate::traces::TraceStore::redact(log);
-    let mut start = log.len().saturating_sub(MAX_TAIL);
-    while !log.is_char_boundary(start) {
-        start += 1;
-    }
-    log[start..].to_owned()
-}
-
-fn result(reader: &Reader, pull: &Pull, status: Option<&ChangeStatus>, outcome: Outcome) -> Value {
+fn result(
+    reader: &Reader,
+    pull: &Pull,
+    status: Option<&ChangeStatus>,
+    outcome: ToolOutcome,
+    observation: Option<ForgeOutcome>,
+) -> Value {
     let mut output = status.map_or_else(|| json!({}), |status| json!(status));
     output["pr"] = json!(pull.pr);
     output["url"] = json!(pull.url);
     output["outcome"] = json!(outcome);
-    let mut logs_limited = outcome == Outcome::Timeout;
-    output["failing_checks"] = json!(status.into_iter().flat_map(|status| &status.checks)
-        .filter(|check| check.status.failed())
-        .map(|check| {
-            let log = if logs_limited { Err(ForgeError::Read("log not requested after wait timeout or forge rate limit".into())) }
-                else { reader.failed_log(pull, check) };
-            logs_limited |= matches!(log, Err(ForgeError::RateLimited(_)));
-            match log {
-                Ok(log) => json!({"name": check.name, "url": check.url, "log_tail": log.as_deref().map(log_tail)}),
-                Err(error) => json!({"name": check.name, "url": check.url, "log_error": error.to_string()}),
-            }
-        }).collect::<Vec<_>>());
+    let failed = match observation {
+        Some(ForgeOutcome::ChecksFailed { checks }) => checks,
+        _ => status.map_or_else(Vec::new, |status| {
+            reader.failing_checks(pull, status, outcome == ToolOutcome::Timeout)
+        }),
+    };
+    output["failing_checks"] = json!(failed.into_iter().map(|check| match check.log {
+        Ok(log) => json!({"name": check.name, "url": check.url, "log_tail": log.as_deref().map(log_tail)}),
+        Err(error) => json!({"name": check.name, "url": check.url, "log_error": error.to_string()}),
+    }).collect::<Vec<_>>());
     output
 }
 
@@ -382,9 +210,9 @@ pub(crate) fn call(
     }
     let value = if tool == "forge_status" {
         let status = reader.status(&pull).map_err(convert)?;
-        result(&reader, &pull, Some(&status), Outcome::Status)
+        result(&reader, &pull, Some(&status), ToolOutcome::Status, None)
     } else {
-        let condition: Condition = serde_json::from_value(args["for"].clone())
+        let condition: WaitFor = serde_json::from_value(args["for"].clone())
             .map_err(|_| ToolError::BadArguments("for must be checks, merge or either".into()))?;
         let minutes = if let Some(value) = args.get("timeout_minutes") {
             value
@@ -440,9 +268,9 @@ pub(crate) fn call(
                             progress: progress(&pull, &status),
                         });
                     }
-                    let resolved = outcome(&status, condition, fail_fast);
-                    if resolved != Outcome::Pending {
-                        break result(&reader, &pull, Some(&status), resolved);
+                    let observation = reader.wait(&pull, &status, condition, fail_fast);
+                    if let Some(resolved) = ToolOutcome::from_forge(&observation) {
+                        break result(&reader, &pull, Some(&status), resolved, Some(observation));
                     }
                     latest = Some(status);
                     delay
@@ -480,7 +308,7 @@ pub(crate) fn call(
                 );
             }
             if started.elapsed() >= window {
-                break result(&reader, &pull, latest.as_ref(), Outcome::Timeout);
+                break result(&reader, &pull, latest.as_ref(), ToolOutcome::Timeout, None);
             }
             delay = (delay * 2).min(Duration::from_secs(120));
         }
@@ -619,9 +447,10 @@ impl Controller {
             };
             match reader.status(&parked.pull) {
                 Ok(status) => {
-                    let resolved = outcome(&status, parked.condition, parked.fail_fast);
-                    let headline = match resolved {
-                        Outcome::Pending => {
+                    let observation =
+                        reader.wait(&parked.pull, &status, parked.condition, parked.fail_fast);
+                    let headline = match card_change(CardContext::Wait, &observation) {
+                        CardChange::KeepWaiting => {
                             baseline.latest = Some(status);
                             let updated = serde_json::to_string(&baseline)
                                 .map_err(|error| error.to_string())?;
@@ -630,16 +459,22 @@ impl Controller {
                                 .map_err(|error| error.to_string())?;
                             continue;
                         }
-                        Outcome::Closed => {
+                        CardChange::NeedsInput => {
                             blocked(&format!("PR #{}: closed without merge", parked.pull.pr))?;
                             continue;
                         }
-                        Outcome::ChecksPassed => "checks passed",
-                        Outcome::ChecksFailed => "checks failed",
-                        Outcome::Merged => "merged",
-                        _ => unreachable!(),
+                        CardChange::Resume(headline) => headline,
+                        change => unreachable!("invalid wait disposition: {change:?}"),
                     };
-                    let details = result(&reader, &parked.pull, Some(&status), resolved);
+                    let resolved =
+                        ToolOutcome::from_forge(&observation).expect("terminal wait outcome");
+                    let details = result(
+                        &reader,
+                        &parked.pull,
+                        Some(&status),
+                        resolved,
+                        Some(observation),
+                    );
                     let context = format!("PR #{}: {headline}\n{details}", parked.pull.pr);
                     self.board
                         .resolve_forge_wait(&card_id, &claimed, &context, false)

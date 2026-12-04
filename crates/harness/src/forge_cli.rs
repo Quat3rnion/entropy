@@ -13,10 +13,10 @@
 //! is reported as keyring-blocked, with the fix in the message.
 
 use crate::forge::{
-    Change, ChangeState, ChangeStatus, Check, CheckState, Forge, ForgeError, ForgeKind, Review,
-    ReviewState, Scope, ScopedToken, Target,
+    Change, ChangeState, ChangeStatus, Check, CheckState, Destination, Forge, ForgeError,
+    ForgeKind, ForgeOutcome, PublishForge, PublishedPr, Review, ReviewState, Scope, ScopedToken,
+    Target,
 };
-use crate::publish_worker::{Destination, PublishForge, PublishedPr};
 use crate::types::Revision;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -1076,11 +1076,20 @@ impl PublishForge for GhCli {
         number: u64,
         status: &ChangeStatus,
     ) -> Result<bool, ForgeError> {
-        if matches!(
-            status.review_decision.as_deref(),
-            Some("CHANGES_REQUESTED" | "REVIEW_REQUIRED")
-        ) {
-            return Ok(false);
+        self.head_review(dest, number, status)
+            .map(|outcome| matches!(outcome, ForgeOutcome::Approved { .. }))
+    }
+
+    fn head_review(
+        &self,
+        dest: &Destination,
+        number: u64,
+        status: &ChangeStatus,
+    ) -> Result<ForgeOutcome, ForgeError> {
+        match status.review_decision.as_deref() {
+            Some("CHANGES_REQUESTED") => return Ok(ForgeOutcome::ChangesRequested),
+            Some("REVIEW_REQUIRED") => return Ok(ForgeOutcome::ReviewPending),
+            _ => {}
         }
         // A branch without a required-review rule can report no overall
         // decision even when a maintainer approved it. In all cases require
@@ -1123,7 +1132,7 @@ impl PublishForge for GhCli {
             .values()
             .any(|(state, _)| *state == "CHANGES_REQUESTED")
         {
-            return Ok(false);
+            return Ok(ForgeOutcome::ChangesRequested);
         }
         for (login, (state, sha)) in latest {
             if state == "APPROVED" && sha == Some(status.head_sha.as_str()) {
@@ -1140,11 +1149,13 @@ impl PublishForge for GhCli {
                     permission["permission"].as_str(),
                     Some("admin" | "maintain" | "write")
                 ) {
-                    return Ok(true);
+                    return Ok(ForgeOutcome::Approved {
+                        head: status.head_sha.clone(),
+                    });
                 }
             }
         }
-        Ok(false)
+        Ok(ForgeOutcome::ReviewPending)
     }
 
     fn update_body(&self, dest: &Destination, number: u64, body: &str) -> Result<(), ForgeError> {

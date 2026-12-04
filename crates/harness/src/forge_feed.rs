@@ -1,10 +1,12 @@
 //! Controller-owned forge activity. Remote text is data, not operator guidance.
 
-mod transport;
-
 use crate::board::{Board, CardStatus, Project};
 use crate::controller::Controller;
-use crate::forge::{ForgeError, ForgeKind};
+use crate::forge::{
+    card_change, feed_reader, github_item, github_items, github_remote, log_tail, safe_part,
+    CardChange, CardContext, ForgeError,
+};
+pub use crate::forge::{EventKind, FeedForge, Item, Observation, RemoteEvent};
 use crate::forge_store::{ForgeLink, ForgeLinkKind};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
@@ -39,173 +41,6 @@ impl Default for FeedSettings {
             allowlist_enabled: false,
             people: vec![],
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Item {
-    pub forge: ForgeKind,
-    pub host: String,
-    pub repo: String,
-    pub kind: ForgeLinkKind,
-    pub number: u64,
-}
-
-impl Item {
-    fn from_link(link: &ForgeLink) -> Option<Self> {
-        let url = reqwest::Url::parse(&link.web_url).ok()?;
-        if url.scheme() != "https"
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.port().is_some()
-        {
-            return None;
-        }
-        let host = url.host_str()?.to_owned();
-        if !host.split('.').all(safe_segment) {
-            return None;
-        }
-        let forge = kind_for_host(&host);
-        let (prefix, number) = url.path().trim_matches('/').rsplit_once('/')?;
-        let number: u64 = number.parse().ok()?;
-        if number == 0 || number != link.iid {
-            return None;
-        }
-        let repo = prefix.strip_suffix(marker(forge, link.kind))?;
-        if repo.split('/').count() < 2
-            || (forge == ForgeKind::GitHub && repo.split('/').count() != 2)
-            || !repo.split('/').all(safe_segment)
-        {
-            return None;
-        }
-        Some(Self {
-            forge,
-            host,
-            repo: if forge == ForgeKind::GitHub {
-                repo.to_ascii_lowercase()
-            } else {
-                repo.into()
-            },
-            kind: link.kind,
-            number,
-        })
-    }
-
-    fn url(&self) -> String {
-        format!(
-            "https://{}/{}{}/{}",
-            self.host,
-            self.repo,
-            marker(self.forge, self.kind),
-            self.number
-        )
-    }
-
-    fn key(&self) -> String {
-        format!(
-            "{}:{}:{}:{}:{}",
-            match self.forge {
-                ForgeKind::GitHub => "github",
-                ForgeKind::GitLab => "gitlab",
-            },
-            self.host,
-            self.repo,
-            self.kind.as_str(),
-            self.number
-        )
-    }
-}
-
-fn safe_segment(text: &str) -> bool {
-    !matches!(text, "" | "." | "..")
-        && text
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-}
-
-fn kind_for_host(host: &str) -> ForgeKind {
-    if host == "github.com" {
-        ForgeKind::GitHub
-    } else {
-        ForgeKind::GitLab
-    }
-}
-
-fn marker(forge: ForgeKind, kind: ForgeLinkKind) -> &'static str {
-    match (forge, kind) {
-        (ForgeKind::GitHub, ForgeLinkKind::Issue) => "/issues",
-        (ForgeKind::GitHub, ForgeLinkKind::MergeRequest) => "/pull",
-        (ForgeKind::GitLab, ForgeLinkKind::Issue) => "/-/issues",
-        (ForgeKind::GitLab, ForgeLinkKind::MergeRequest) => "/-/merge_requests",
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EventKind {
-    Comment,
-    Approved,
-    ChangesRequested,
-    ReviewComment,
-    Opened,
-    Closed,
-    Merged,
-    Reopened,
-    Labels,
-    Assignees,
-    CheckFinished,
-    CheckFailed,
-    Push,
-}
-
-impl EventKind {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Comment => "Comment",
-            Self::Approved => "Review approved",
-            Self::ChangesRequested => "Changes requested",
-            Self::ReviewComment => "Review comment",
-            Self::Opened => "Opened",
-            Self::Closed => "Closed",
-            Self::Merged => "Merged",
-            Self::Reopened => "Reopened",
-            Self::Labels => "Labels changed",
-            Self::Assignees => "Assignees changed",
-            Self::CheckFinished => "Check finished",
-            Self::CheckFailed => "Check failed",
-            Self::Push => "PR head updated",
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct RemoteEvent {
-    pub id: String,
-    pub kind: EventKind,
-    pub author: Option<String>,
-    pub bot: bool,
-    pub url: String,
-    pub text: String,
-    pub at: DateTime<Utc>,
-}
-
-#[derive(Debug, Default)]
-pub struct Observation {
-    pub identity: String,
-    pub events: Vec<RemoteEvent>,
-    pub state: Option<String>,
-}
-
-/// Read-only transport seam. Neither workers nor CallPolicy have access to it.
-pub trait FeedForge: Send + Sync {
-    fn poll(&self, item: &Item, since: DateTime<Utc>) -> Result<Observation, ForgeError>;
-
-    fn people(&self, item: &Item) -> Result<Vec<String>, ForgeError>;
-
-    fn validate_user(&self, item: &Item, username: &str) -> Result<String, ForgeError>;
-
-    fn failed_log(&self, _item: &Item, _url: &str) -> Result<Option<String>, ForgeError> {
-        Ok(None)
     }
 }
 
@@ -253,24 +88,6 @@ impl Activity {
     }
 }
 
-fn clean_url(value: &str, item: &Item) -> String {
-    reqwest::Url::parse(value)
-        .ok()
-        .filter(|url| {
-            url.scheme() == "https"
-                && url.host_str() == Some(&item.host)
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.port().is_none()
-        })
-        .map(|mut url| {
-            // A link is location data, not a channel for query credentials.
-            url.set_query(None);
-            String::from(url)
-        })
-        .unwrap_or_else(|| item.url())
-}
-
 fn clean_text(text: &str) -> String {
     let limited: String = text.replace(['\u{85}', '\u{2028}', '\u{2029}'], "\n")
         .chars()
@@ -297,48 +114,15 @@ impl Controller {
         self
     }
 
-    fn feed_reader(
-        &self,
-        project: &Project,
-        item: &Item,
-    ) -> Result<Arc<dyn FeedForge>, ForgeError> {
-        if let Some(reader) = &self.feed_forge {
-            return Ok(reader.clone());
-        }
-        transport::reader(self, project, item)
-    }
-
-    fn github_item(
-        &self,
-        project: &str,
-        kind: ForgeLinkKind,
-        number: u64,
-    ) -> Result<(Project, Item), String> {
-        let project = self.board.project(project).map_err(|err| err.to_string())?;
-        let (host, repo) = crate::forge_wait::project_remote(&project)?;
-        if host != "github.com" || repo.split('/').count() != 2 {
-            return Err("The project does not have a GitHub remote.".into());
-        }
-        Ok((
-            project,
-            Item {
-                forge: ForgeKind::GitHub,
-                host,
-                repo: repo.to_ascii_lowercase(),
-                kind,
-                number,
-            },
-        ))
-    }
-
     pub(crate) fn github_feed_items(
         &self,
         project: &str,
         kind: ForgeLinkKind,
         page: u64,
     ) -> Result<serde_json::Value, String> {
-        let (_, item) = self.github_item(project, kind, 0)?;
-        transport::github_items(&item, page.max(1)).map_err(|err| err.to_string())
+        let project = self.board.project(project).map_err(|err| err.to_string())?;
+        let item = Item::github(&project, kind, 0)?;
+        github_items(&item, page.max(1)).map_err(|err| err.to_string())
     }
 
     pub(crate) fn link_github_feed_item(
@@ -351,8 +135,12 @@ impl Controller {
             return Err("Choose an issue or pull request.".into());
         }
         let card = self.board.card(card).map_err(|err| err.to_string())?;
-        let (_, item) = self.github_item(&card.project_id, kind, number)?;
-        let payload = transport::github_item(&item).map_err(|err| err.to_string())?;
+        let project = self
+            .board
+            .project(&card.project_id)
+            .map_err(|err| err.to_string())?;
+        let item = Item::github(&project, kind, number)?;
+        let payload = github_item(&item).map_err(|err| err.to_string())?;
         self.forge.link(&crate::forge_store::link_payload(
             &card.id,
             &card.project_id,
@@ -364,10 +152,7 @@ impl Controller {
 
     pub(crate) fn forge_feed_source(&self, project: &str) -> Result<serde_json::Value, String> {
         let project = self.board.project(project).map_err(|err| err.to_string())?;
-        let remote = crate::forge_wait::project_remote(&project).ok();
-        Ok(
-            serde_json::json!({"github": remote.filter(|(host, _)| host == "github.com").map(|(_, repo)| repo)}),
-        )
+        Ok(serde_json::json!({"github": github_remote(&project)}))
     }
 
     pub(crate) fn feed_settings(&self, project: &str) -> Result<FeedSettings, String> {
@@ -420,19 +205,11 @@ impl Controller {
             .iter()
             .filter_map(Item::from_link)
             .collect();
-        if let Ok((host, repo)) = crate::forge_wait::project_remote(project) {
-            let forge = kind_for_host(&host);
-            if !items
-                .iter()
-                .any(|item| item.host == host && item.repo.eq_ignore_ascii_case(&repo))
-            {
-                items.push(Item {
-                    forge,
-                    host,
-                    repo,
-                    kind: ForgeLinkKind::Issue,
-                    number: 0,
-                });
+        if let Some(origin) = Item::origin(project) {
+            if !items.iter().any(|item| {
+                item.host == origin.host && item.repo.eq_ignore_ascii_case(&origin.repo)
+            }) {
+                items.push(origin);
             }
         }
         let mut seen = std::collections::HashSet::new();
@@ -450,10 +227,7 @@ impl Controller {
             if !hosts.contains(&item.host) {
                 hosts.push(item.host.clone());
             }
-            match self
-                .feed_reader(&project, item)
-                .and_then(|reader| reader.people(item))
-            {
+            match feed_reader(self, &project, item).and_then(|reader| reader.people(item)) {
                 Ok(names) => people.extend(names.into_iter().map(|username| Person {
                     host: item.host.clone(),
                     username,
@@ -472,7 +246,7 @@ impl Controller {
         host: &str,
         name: &str,
     ) -> Result<Person, String> {
-        if name.len() > 100 || !safe_segment(name) {
+        if name.len() > 100 || !safe_part(name) {
             return Err("Enter an exact forge username.".into());
         }
         let project = self.board.project(project).map_err(|err| err.to_string())?;
@@ -481,11 +255,10 @@ impl Controller {
             .into_iter()
             .find(|item| item.host == host)
             .ok_or("Choose a forge from this project's remote or linked items.")?;
-        let username = self
-            .feed_reader(&project, &item)
+        let username = feed_reader(self, &project, &item)
             .and_then(|reader| reader.validate_user(&item, name))
             .map_err(|err| err.to_string())?;
-        if !safe_segment(&username) || !username.eq_ignore_ascii_case(name) {
+        if !safe_part(&username) || !username.eq_ignore_ascii_case(name) {
             return Err("The forge did not return that username.".into());
         }
         Ok(Person {
@@ -539,7 +312,7 @@ impl Controller {
         if now < row.next_at || self.forge.feed_rate_limited(&item.host, now)? {
             return Ok(());
         }
-        let observed = self.feed_reader(project, item).and_then(|reader| {
+        let observed = feed_reader(self, project, item).and_then(|reader| {
             reader
                 .poll(item, row.since)
                 .map(|observed| (reader, observed))
@@ -554,11 +327,7 @@ impl Controller {
                         || event.id.is_empty()
                         || event.bot
                         || event.author.as_ref().is_some_and(|name| {
-                            name.eq_ignore_ascii_case(&observed.identity)
-                                || (item.forge == ForgeKind::GitLab
-                                    && account
-                                        .as_ref()
-                                        .is_some_and(|account| name.eq_ignore_ascii_case(account)))
+                            item.is_controller_author(name, &observed.identity, account.as_deref())
                         })
                     {
                         continue;
@@ -578,7 +347,7 @@ impl Controller {
                                 body = format!(
                                     "{}\n\n{}",
                                     body.chars().take(2_048).collect::<String>(),
-                                    crate::forge_wait::log_tail(&log)
+                                    log_tail(&log)
                                 )
                             }
                             Err(ForgeError::RateLimited(retry)) => {
@@ -596,7 +365,7 @@ impl Controller {
                         kind: event.kind,
                         label: event.kind.label().into(),
                         author: event.author.as_deref().map(clean_text),
-                        url: clean_url(&event.url, item),
+                        url: item.activity_url(&event.url),
                         text: clean_text(&body),
                         at: event.at,
                         not_on_allowlist,
@@ -689,10 +458,9 @@ impl Controller {
                     // Keep the intent until the queue opens or the card is idle.
                     continue;
                 } else if event.item.kind == ForgeLinkKind::MergeRequest
-                    && matches!(
-                        event.kind,
-                        EventKind::ChangesRequested | EventKind::CheckFailed
-                    )
+                    && event.kind.outcome().is_some_and(|outcome| {
+                        card_change(CardContext::Activity, &outcome) == CardChange::Rework
+                    })
                 {
                     self.board
                         .forge_rework(&card_id, &event, &quoted)

@@ -1,143 +1,23 @@
 //! Controller-owned continuation of an approved, verified card attempt.
 
-use crate::board::{Card, Project};
+use crate::board::Card;
 use crate::controller::Controller;
 use crate::effect::{effect_key, EffectRecord};
 use crate::fixture::DisposableRepo;
-use crate::forge::{ChangeState, ChangeStatus, Check, ForgeError, ForgeKind, Overall, Target};
-use crate::forge_wait::{self, Parked, Pull};
+use crate::forge::{
+    card_change, log_tail, CardChange, CardContext, ChangeStatus, ForgeError, ForgeOutcome,
+    MergeIntent,
+};
+pub use crate::forge::{Destination, PublishForge, PublishedPr};
+use crate::forge_wait::Parked;
 use crate::policy::Policy;
 use crate::sandbox::Sandbox;
 use crate::verifier::{self, CheckOutcome};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct Destination {
-    pub host: String,
-    pub target: Target,
-    pub kind: ForgeKind,
-}
-
-impl Destination {
-    pub(crate) fn from_project(project: &Project) -> Option<Self> {
-        let (host, path) = forge_wait::project_remote(project).ok()?;
-        let kind = if host == "github.com" {
-            ForgeKind::GitHub
-        } else {
-            ForgeKind::GitLab
-        };
-        if kind == ForgeKind::GitHub && path.split('/').count() != 2 {
-            return None;
-        }
-        let branch = project.default_branch.clone()?;
-        // The branch becomes a ref and a gh argument, never an option.
-        if branch.starts_with('-')
-            || !branch.split('/').all(|part| {
-                !part.is_empty()
-                    && part
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                    && !part.starts_with('.')
-                    && !part.ends_with('.')
-                    && !part.contains("..")
-                    && !part.ends_with(".lock")
-            })
-        {
-            return None;
-        }
-        Some(Self {
-            host,
-            kind,
-            target: Target::new(path, branch),
-        })
-    }
-
-    fn pull(&self, number: u64) -> Pull {
-        let marker = match self.kind {
-            ForgeKind::GitHub => "pull",
-            ForgeKind::GitLab => "-/merge_requests",
-        };
-        let path = &self.target.project_id;
-        let host = &self.host;
-        Pull {
-            pr: number,
-            url: format!("https://{host}/{path}/{marker}/{number}"),
-            host: host.clone(),
-            path: path.clone(),
-            branch: self.target.branch.clone(),
-            kind: self.kind,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct PublishedPr {
-    pub number: u64,
-    pub head: String,
-}
-
-/// The worker owns this adapter. Card tools cannot call it or get its credentials.
-pub trait PublishForge: Send + Sync {
-    fn forge_kind(&self) -> ForgeKind;
-    fn base(&self, dest: &Destination) -> Result<String, ForgeError>;
-    fn find(&self, dest: &Destination, branch: &str) -> Result<Option<PublishedPr>, ForgeError>;
-    fn fetch_base(&self, dest: &Destination, repo: &Path) -> Result<(), ForgeError>;
-    fn push(
-        &self,
-        dest: &Destination,
-        repo: &Path,
-        branch: &str,
-        candidate: &str,
-        previous: Option<&str>,
-    ) -> Result<(), ForgeError>;
-    fn open(
-        &self,
-        dest: &Destination,
-        branch: &str,
-        title: &str,
-        body: &str,
-        draft: bool,
-    ) -> Result<PublishedPr, ForgeError>;
-    fn status(&self, dest: &Destination, number: u64) -> Result<ChangeStatus, ForgeError>;
-    fn approved(
-        &self,
-        _dest: &Destination,
-        _number: u64,
-        status: &ChangeStatus,
-    ) -> Result<bool, ForgeError> {
-        Ok(matches!(
-            status.review_decision.as_deref(),
-            Some("APPROVED" | "approved")
-        ))
-    }
-    fn update_body(
-        &self,
-        _dest: &Destination,
-        _number: u64,
-        _body: &str,
-    ) -> Result<(), ForgeError> {
-        Ok(())
-    }
-    fn merge(
-        &self,
-        dest: &Destination,
-        number: u64,
-        candidate: &str,
-        base: &str,
-    ) -> Result<(), ForgeError>;
-    fn failed_log(
-        &self,
-        _dest: &Destination,
-        _number: u64,
-        _check: &Check,
-    ) -> Result<Option<String>, ForgeError> {
-        Ok(None)
-    }
-}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -380,26 +260,28 @@ impl Controller {
         if !row.state.active() || row.poll_at > now {
             return Ok(());
         }
-        let result = self.advance_publication(&card, &mut row, now);
-        match result {
-            Ok(()) => {}
+        let disposition = match self.advance_publication(&card, &mut row, now) {
+            Ok(disposition) => disposition,
             Err(ForgeError::LostResponse) => {
                 // Stay at the persisted intent. The next poll reads the forge first.
                 row.poll_at = now + TimeDelta::seconds(5);
+                None
             }
             Err(ForgeError::RateLimited(delay)) => {
                 row.poll_at = now
                     + TimeDelta::from_std(delay.min(std::time::Duration::from_secs(3600)))
                         .unwrap_or(TimeDelta::minutes(1))
                         .max(TimeDelta::seconds(5));
+                None
             }
             Err(error) => {
                 row.state = State::Failed;
-                row.reason = Some(forge_wait::log_tail(&error.to_string()));
+                row.reason = Some(log_tail(&error.to_string()));
+                None
             }
-        }
+        };
         self.board
-            .save_publication(id, &row)
+            .save_publication(id, &row, disposition)
             .map_err(|e| e.to_string())?;
         if let Some(link) = row.forge_link(&card, Utc::now()) {
             self.forge.remember_published_link(&link)?;
@@ -448,7 +330,7 @@ impl Controller {
         card: &Card,
         row: &mut Publication,
         now: DateTime<Utc>,
-    ) -> Result<(), ForgeError> {
+    ) -> Result<Option<CardChange>, ForgeError> {
         if now >= row.deadline && row.state != State::DraftOpen {
             return Err(ForgeError::Read("Forge wait timed out.".into()));
         }
@@ -459,27 +341,16 @@ impl Controller {
             return Err(ForgeError::Read("This attempt has no publishable Git verification evidence. Abandon and run a new attempt.".into()));
         }
         let (dest, sandbox) = self.publish_context(card, row)?;
-        let github = crate::forge_cli::GhCli {
-            host: Some(dest.host.clone()),
-        };
-        let gitlab = crate::forge_cli::GlabCli {
-            host: dest.host.clone(),
-        };
-        let forge = self.publish_forge.as_deref().unwrap_or(match dest.kind {
-            ForgeKind::GitHub => &github,
-            ForgeKind::GitLab => &gitlab,
-        });
-        if forge.forge_kind() != dest.kind {
-            return Err(ForgeError::Denied);
-        }
+        let forge = crate::forge::publisher(self, &dest)?;
+        let forge = forge.as_ref();
         row.poll_at = now + TimeDelta::seconds(5);
         if matches!(row.state, State::Requested | State::Pushing) {
             // Reloads after a crash resume lookup and use the same source ref.
             row.state = State::Pushing;
             self.board
-                .save_publication(&card.id, row)
+                .save_publication(&card.id, row, None)
                 .map_err(board_error)?;
-            return self.push_and_open(card, row, &dest, forge);
+            return self.push_and_open(card, row, &dest, forge).map(|()| None);
         }
         let number = row
             .number
@@ -490,65 +361,87 @@ impl Controller {
                 "PR #{number} no longer points to the verified candidate."
             )));
         }
-        if status.state == ChangeState::Merged {
-            return self.observed_merge(card, row, status);
-        }
-        if status.state == ChangeState::Closed {
-            row.state = State::Closed;
-            row.reason = Some(format!("PR #{number} closed without merging."));
-            return Ok(());
+        if let Some(outcome) = status.terminal_outcome() {
+            let disposition = card_change(CardContext::Publication, &outcome);
+            match disposition {
+                CardChange::Complete => {
+                    let ForgeOutcome::Merged { commit } = outcome else {
+                        unreachable!("only a merge completes the publication");
+                    };
+                    self.observed_merge(card, row, status, commit)?;
+                }
+                CardChange::NeedsInput => {
+                    row.state = State::Closed;
+                    row.reason = Some(format!("PR #{number} closed without merging."));
+                }
+                _ => unreachable!("invalid terminal publication disposition: {disposition:?}"),
+            }
+            return Ok(Some(disposition));
         }
         row.reason = None;
         if row.state == State::DraftOpen {
             row.poll_at = now + TimeDelta::minutes(1);
             row.latest = Some(status);
-            return Ok(());
+            return Ok(None);
         }
         row.latest = Some(status.clone());
-        match status.overall {
-            Overall::Pending => {
+        let outcome = forge.checks(&dest, number, &status);
+        let disposition = card_change(CardContext::Publication, &outcome);
+        match disposition {
+            CardChange::WaitOnChecks => {
                 row.state = State::WaitingOnChecks;
-                return Ok(());
+                return Ok(None);
             }
-            Overall::Failure => {
+            CardChange::Requeue => {
+                let ForgeOutcome::ChecksFailed { checks } = outcome else {
+                    unreachable!("only check failure requeues a publication");
+                };
                 row.state = State::Failed;
                 row.reason = Some(format!("PR #{number}: checks failed."));
-                let mut limited = false;
-                let failing: Vec<_> = status.checks.iter().filter(|check| check.status.failed()).map(|check| {
-                    let log = if limited { Ok(None) } else { forge.failed_log(&dest, number, check) };
-                    limited |= matches!(log, Err(ForgeError::RateLimited(_)));
-                    match log {
-                        Ok(log) => json!({"name":check.name, "url":check.url, "log_tail":log.as_deref().map(forge_wait::log_tail)}),
-                        Err(error) => json!({"name":check.name, "url":check.url, "log_error":forge_wait::log_tail(&error.to_string())}),
-                    }
+                let failing: Vec<_> = checks.into_iter().map(|check| match check.log {
+                    Ok(log) => json!({"name":check.name, "url":check.url, "log_tail":log.as_deref().map(log_tail)}),
+                    Err(error) => json!({"name":check.name, "url":check.url, "log_error":log_tail(&error.to_string())}),
                 }).collect();
                 row.failure_context = Some(format!(
                     "PR #{number}: checks failed\n{}",
                     json!({"failing_checks":failing})
                 ));
-                return Ok(());
+                return Ok(Some(disposition));
             }
-            Overall::Success => {}
+            CardChange::CheckMergePolicy => {}
+            _ => unreachable!("invalid checks disposition: {disposition:?}"),
         }
         if row.policy == Policy::DraftPrMr {
             row.state = State::DraftOpen;
-            return Ok(());
+            return Ok(None);
         }
         let base = forge.base(&dest)?;
         if base != row.base_revision {
-            return self.rebuild_publication(card, row, &dest, forge, &sandbox, &base);
+            return self
+                .rebuild_publication(card, row, &dest, forge, &sandbox, &base)
+                .map(|()| None);
         }
-        let manual_gitlab = row.policy == Policy::HumanApproval && dest.kind == ForgeKind::GitLab;
-        if manual_gitlab
-            || status.state == ChangeState::Draft
-            || (row.policy == Policy::HumanApproval && !forge.approved(&dest, number, &status)?)
-        {
-            row.state = State::WaitingForReview;
-            if manual_gitlab {
-                row.reason = Some("Waiting for a maintainer to merge on GitLab (Entropy can't confirm which revision was approved)".into());
+        let intent = if row.policy == Policy::HumanApproval {
+            MergeIntent::AfterApproval
+        } else {
+            MergeIntent::WhenReady
+        };
+        if let Some(review) = forge.review_gate(&dest, number, &status, intent)? {
+            match card_change(CardContext::Publication, &review) {
+                CardChange::WaitOnReview(reason) => {
+                    row.state = State::WaitingForReview;
+                    row.reason = reason.map(str::to_owned);
+                    row.poll_at = now + TimeDelta::seconds(15);
+                    return Ok(None);
+                }
+                CardChange::TryMerge => {
+                    if !matches!(review, ForgeOutcome::Approved { head } if head == row.candidate_revision)
+                    {
+                        return Err(ForgeError::ReviewConflict);
+                    }
+                }
+                change => unreachable!("invalid review disposition: {change:?}"),
             }
-            row.poll_at = now + TimeDelta::seconds(15);
-            return Ok(());
         }
         self.merge_publication(card, row, &dest, forge, &sandbox, now)
     }
@@ -664,7 +557,7 @@ impl Controller {
             };
             row.operator_retry = false;
             self.board
-                .save_publication(&card.id, row)
+                .save_publication(&card.id, row, None)
                 .map_err(board_error)?;
             self.publish_context(card, row)?;
             let pr = forge.open(
@@ -830,7 +723,7 @@ impl Controller {
         forge: &dyn PublishForge,
         sandbox: &Sandbox,
         now: DateTime<Utc>,
-    ) -> Result<(), ForgeError> {
+    ) -> Result<Option<CardChange>, ForgeError> {
         let number = row.number.expect("PR already recorded");
         self.board
             .check_publication_contract(&card.id, row)
@@ -845,7 +738,7 @@ impl Controller {
                 row.state == State::Merging
                     && now.signed_duration_since(effect.created_at) < TimeDelta::seconds(45)
             }) {
-                return Ok(());
+                return Ok(None);
             }
             return Err(ForgeError::Read("The prior merge has no observable result yet. Check the forge before confirming a retry.".into()));
         }
@@ -856,30 +749,36 @@ impl Controller {
         row.operator_retry = false;
         row.state = State::Merging;
         self.board
-            .save_publication(&card.id, row)
+            .save_publication(&card.id, row, None)
             .map_err(board_error)?;
         self.publish_context(card, row)?;
         match forge.merge(dest, number, &row.candidate_revision, &row.base_revision) {
             Err(ForgeError::Stale { actual }) => {
-                return self.rebuild_publication(card, row, dest, forge, sandbox, &actual)
+                return self
+                    .rebuild_publication(card, row, dest, forge, sandbox, &actual)
+                    .map(|()| None)
             }
             Err(error) => return Err(error),
             Ok(()) => {}
         }
         let status = forge.status(dest, number)?;
-        if status.state == ChangeState::Merged && status.head_sha == row.candidate_revision {
-            self.observe_effect(
-                &effect,
-                status
-                    .merge_commit
-                    .as_deref()
-                    .unwrap_or(&row.candidate_revision),
-                &dest.pull(number).url,
-                false,
-            )?;
-            self.observed_merge(card, row, status)?;
+        if status.head_sha == row.candidate_revision {
+            if let Some(outcome @ ForgeOutcome::Merged { .. }) = status.terminal_outcome() {
+                let disposition = card_change(CardContext::Publication, &outcome);
+                let ForgeOutcome::Merged { commit } = outcome else {
+                    unreachable!()
+                };
+                self.observe_effect(
+                    &effect,
+                    commit.as_deref().unwrap_or(&row.candidate_revision),
+                    &dest.pull(number).url,
+                    false,
+                )?;
+                self.observed_merge(card, row, status, commit)?;
+                return Ok(Some(disposition));
+            }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn observed_merge(
@@ -887,14 +786,11 @@ impl Controller {
         card: &Card,
         row: &mut Publication,
         status: ChangeStatus,
+        commit: Option<String>,
     ) -> Result<(), ForgeError> {
-        let revision = status
-            .merge_commit
-            .clone()
-            .filter(|rev| valid_sha(rev))
-            .ok_or_else(|| {
-                ForgeError::Read("The forge has not reported the merge commit SHA.".into())
-            })?;
+        let revision = commit.filter(|rev| valid_sha(rev)).ok_or_else(|| {
+            ForgeError::Read("The forge has not reported the merge commit SHA.".into())
+        })?;
         if let Some(effect) = self
             .effects
             .get(&merge_key(card, row))

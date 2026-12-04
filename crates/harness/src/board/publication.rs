@@ -1,4 +1,5 @@
 use super::{board_io, review, BlockKind, Board, BoardError, Card, CardStatus};
+use crate::forge::CardChange;
 use crate::publish_worker::{Publication, State};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -179,7 +180,12 @@ impl Board {
 
     /// Publication state, the matching M78 block and the next card phase
     /// are committed together. A result cannot affect a successor attempt.
-    pub(crate) fn save_publication(&self, id: &str, row: &Publication) -> Result<(), BoardError> {
+    pub(crate) fn save_publication(
+        &self,
+        id: &str,
+        row: &Publication,
+        disposition: Option<CardChange>,
+    ) -> Result<(), BoardError> {
         let mut db = self.lock()?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -247,8 +253,8 @@ impl Board {
                     "Publish retry",
                 )?;
             }
-            match row.state {
-                State::Merged => {
+            match disposition {
+                Some(CardChange::Complete) => {
                     let meta =
                         json!({"checks_passed": row.passed_checks(), "publication": row.summary()});
                     Self::complete_in(
@@ -258,7 +264,7 @@ impl Board {
                         &meta.to_string(),
                     )?;
                 }
-                State::Failed if row.failure_context.is_some() => {
+                Some(CardChange::Requeue) => {
                     Self::event(
                         &tx,
                         id,
@@ -273,7 +279,7 @@ impl Board {
                         "Forge checks failed",
                     )?;
                 }
-                State::Closed => {
+                Some(CardChange::NeedsInput) => {
                     Self::block_in(
                         &tx,
                         id,
@@ -281,7 +287,7 @@ impl Board {
                         row.reason.as_deref().unwrap_or("PR closed"),
                     )?;
                 }
-                State::Abandoned => {
+                None if row.state == State::Abandoned => {
                     Self::move_card(
                         &tx,
                         &mut card,
@@ -290,7 +296,10 @@ impl Board {
                         "Publication abandoned",
                     )?;
                 }
-                _ => {}
+                None => {}
+                Some(change) => {
+                    unreachable!("invalid terminal publication disposition: {change:?}")
+                }
             }
         }
         write(&tx, &card, row)?;
@@ -316,7 +325,7 @@ impl Board {
             ));
         }
         row.operator_action(retry);
-        self.save_publication(id, &row)?;
+        self.save_publication(id, &row, None)?;
         Ok(row)
     }
 }
