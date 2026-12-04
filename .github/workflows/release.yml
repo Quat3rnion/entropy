@@ -1,0 +1,371 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      sign_only:
+        description: Sign the image from an existing tagged pre-release.
+        type: boolean
+        required: true
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUSTUP_TOOLCHAIN: 1.99.1
+  ENTROPY_RELEASE_TAG: ${{ github.ref_name }}
+  CARGO_BUILD_JOBS: '2'
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check tag, notes, and runner policy
+        env:
+          RELEASE_REF_TYPE: ${{ github.ref_type }}
+          PRIVATE_REPOSITORY: ${{ github.event.repository.private }}
+          SIGN_ONLY: ${{ inputs.sign_only }}
+        run: |
+          [[ "$RELEASE_REF_TYPE" == tag ]]
+          [[ "$ENTROPY_RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$SIGN_ONLY" == true && "$PRIVATE_REPOSITORY" == false ]] || {
+              echo 'Sign-only mode requires a public repository.' >&2
+              exit 1
+            }
+          fi
+          test -s "docs/release-notes/$ENTROPY_RELEASE_TAG.md"
+          bash scripts/check-github-workflows.sh
+
+  linux:
+    if: github.event_name == 'push'
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Set up native builds
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libssl-dev \
+            libxdo-dev librsvg2-dev file patchelf xdg-utils
+          npm install --prefix "$RUNNER_TEMP/tauri-cli" --no-save @tauri-apps/cli@2.13.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+      - name: Build the tarball and AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: |
+          export ENTROPY_TAURI_CLI="$RUNNER_TEMP/tauri-cli/node_modules/@tauri-apps/cli/tauri.js"
+          bash scripts/release-tarball.sh out
+          bash scripts/release-appimage.sh out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-linux
+          path: |
+            out/entropy-linux-x86_64.tar.gz
+            out/entropy-linux-x86_64.AppImage
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  flatpak:
+    if: github.event_name == 'push'
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Set up the Flatpak SDK
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder
+          if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive -y flathub \
+            org.gnome.Platform//50 org.gnome.Sdk//50 \
+            org.freedesktop.Sdk.Extension.rust-stable//25.08 \
+            org.freedesktop.Sdk.Extension.node24//25.08
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+      - name: Build the Flatpak bundle
+        env:
+          ENTROPY_FLATPAK_NO_FUSE: '1'
+        run: bash scripts/release-flatpak.sh out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-flatpak
+          path: out/entropy-linux-x86_64.flatpak
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  android:
+    if: github.event_name == 'push'
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Set up the Android SDK and NDK
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal \
+            --target aarch64-linux-android,x86_64-linux-android
+          sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;29.0.14206865'
+          npm install --prefix "$RUNNER_TEMP/tauri-cli" --no-save @tauri-apps/cli@2.13.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+      - name: Build the unsigned APK
+        run: |
+          export NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
+          export ENTROPY_TAURI_CLI="$RUNNER_TEMP/tauri-cli/node_modules/@tauri-apps/cli/tauri.js"
+          bash scripts/release-android.sh "$RUNNER_TEMP" unsigned
+      - name: Sign the APK
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          : "${ANDROID_KEYSTORE_B64:?}" "${ANDROID_KEYSTORE_PASSWORD:?}" "${ANDROID_KEY_ALIAS:?}" "${ANDROID_KEY_PASSWORD:?}"
+          umask 077
+          key="$(mktemp "$RUNNER_TEMP/android-release.XXXXXX")"
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "$key"
+          unset ANDROID_KEYSTORE_B64
+          signer="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          mkdir -p out
+          "$signer" sign --ks "$key" --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
+            --out out/entropy-android.apk "$RUNNER_TEMP/entropy-android-unsigned.apk"
+          "$signer" verify out/entropy-android.apk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-android
+          path: out/entropy-android.apk
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  image:
+    if: github.event_name == 'push'
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      ref: ${{ steps.push.outputs.ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and push the image
+        id: push
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          IMAGE_REPOSITORY: ${{ github.repository }}
+        run: |
+          image="ghcr.io/${IMAGE_REPOSITORY,,}"
+          tag="$image:$ENTROPY_RELEASE_TAG"
+          docker build --file Containerfile --tag "$tag" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$IMAGE_REPOSITORY" .
+          printf '%s' "$GITHUB_TOKEN" |
+            docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          unset GITHUB_TOKEN
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          docker push "$tag"
+          ref="$(docker image inspect --format '{{index .RepoDigests 0}}' "$tag")"
+          [[ "$ref" == "$image"@sha256:* ]]
+          printf 'ref=%s\n' "$ref" >> "$GITHUB_OUTPUT"
+      - name: Record the private rehearsal status
+        if: github.event.repository.private == true
+        run: |
+          echo 'Container image signature: unsigned (private rehearsal).' >> "$GITHUB_STEP_SUMMARY"
+
+  sign-image:
+    if: >-
+      ${{ !cancelled() && needs.prepare.result == 'success' &&
+          github.event.repository.private == false &&
+          (needs.image.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    needs: [prepare, image]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      ref: ${{ steps.sign.outputs.ref }}
+    steps:
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Verify the tag digest and sign it
+        id: sign
+        if: github.event.repository.private == false
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_REF: ${{ needs.image.outputs.ref }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            expected="$(gh release view "$ENTROPY_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body \
+              --jq '.body' | sed -n 's/^Container image digest: \([^ ]*\)[.]$/\1/p')"
+          else
+            expected="$EXPECTED_REF"
+          fi
+          [[ "${expected%@*}" == "$image" && "${expected#*@}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '%s' "$GH_TOKEN" |
+            docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          unset GH_TOKEN
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          docker pull "$image:$ENTROPY_RELEASE_TAG"
+          ref="$(docker image inspect --format '{{index .RepoDigests 0}}' "$image:$ENTROPY_RELEASE_TAG")"
+          [[ "$ref" == "$expected" ]] || { echo 'The tag digest does not match the release.' >&2; exit 1; }
+          cosign sign --yes "$ref"
+          printf 'ref=%s\n' "$ref" >> "$GITHUB_OUTPUT"
+          echo 'Container image signature: signed with Cosign.' >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' &&
+          needs.linux.result == 'success' && needs.flatpak.result == 'success' &&
+          needs.android.result == 'success' && needs.image.result == 'success' &&
+          (github.event.repository.private == true || needs.sign-image.result == 'success') }}
+    needs: [linux, flatpak, android, image, sign-image]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: packages-*
+          merge-multiple: true
+          path: out
+      - name: Install minisign
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+      - name: Sign the checksums
+        working-directory: out
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          : "${MINISIGN_SECRET_KEY:?}" "${MINISIGN_PASSWORD:?}"
+          umask 077
+          key="$(mktemp "$RUNNER_TEMP/minisign-release.XXXXXX")"
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
+          unset MINISIGN_SECRET_KEY
+          sha256sum entropy-linux-x86_64.tar.gz entropy-linux-x86_64.AppImage \
+            entropy-linux-x86_64.flatpak entropy-android.apk > SHA256SUMS
+          printf '%s\n' "$MINISIGN_PASSWORD" | minisign -Sm SHA256SUMS -s "$key"
+      - name: Create the GitHub pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_REF: ${{ needs.image.outputs.ref }}
+          PRIVATE_REPOSITORY: ${{ github.event.repository.private }}
+        run: |
+          notes="$RUNNER_TEMP/release-notes.md"
+          cp "docs/release-notes/$ENTROPY_RELEASE_TAG.md" "$notes"
+          printf '\nContainer image digest: %s.\n' "$IMAGE_REF" >> "$notes"
+          if [[ "$PRIVATE_REPOSITORY" == true ]]; then
+            echo 'Container image signature: unsigned (private rehearsal).' >> "$notes"
+          else
+            echo 'Container image signature: signed with Cosign.' >> "$notes"
+          fi
+          gh release create "$ENTROPY_RELEASE_TAG" --verify-tag --prerelease \
+            --title "Entropy $ENTROPY_RELEASE_TAG" \
+            --notes-file "$notes" \
+            out/entropy-linux-x86_64.tar.gz out/entropy-linux-x86_64.AppImage \
+            out/entropy-linux-x86_64.flatpak out/entropy-android.apk \
+            out/SHA256SUMS out/SHA256SUMS.minisig
+
+  update-signature-note:
+    if: github.event_name == 'workflow_dispatch' && github.event.repository.private == false
+    needs: sign-image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Update only the image signature status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_REF: ${{ needs.sign-image.outputs.ref }}
+        run: |
+          notes="$RUNNER_TEMP/release-notes.md"
+          gh release view "$ENTROPY_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body' > "$notes"
+          grep -Fxq "Container image digest: $IMAGE_REF." "$notes"
+          if grep -Fxq 'Container image signature: signed with Cosign.' "$notes"; then exit 0; fi
+          grep -Fxq 'Container image signature: unsigned (private rehearsal).' "$notes"
+          sed -i 's/^Container image signature: unsigned (private rehearsal)[.]$/Container image signature: signed with Cosign./' "$notes"
+          gh release edit "$ENTROPY_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$notes"

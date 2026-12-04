@@ -17,8 +17,9 @@ npm --prefix web ci
 npm --prefix web run build
 cd crates/desktop
 config=(--config tauri.appimage.conf.json)
-if [ -n "${CI_COMMIT_TAG:-}" ]; then
-  config+=(--config "$(node -p 'JSON.stringify({version: process.argv[1]})' "${CI_COMMIT_TAG#v}")")
+tag="${ENTROPY_RELEASE_TAG:-${CI_COMMIT_TAG:-}}"
+if [ -n "$tag" ]; then
+  config+=(--config "$(node -p 'JSON.stringify({version: process.argv[1]})' "${tag#v}")")
 fi
 XDG_CACHE_HOME="${XDG_CACHE_HOME:-$(dirname "$cli")/.cache}" \
   node "$cli" build --ci --no-sign --features native,tauri/tray-icon "${config[@]}" -- --locked

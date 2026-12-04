@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'Cargo.*'
+      - 'crates/**'
+      - 'sdk/**'
+      - 'clients/**'
+      - 'web/**'
+      - 'scripts/**'
+      - 'packaging/**'
+      - 'Containerfile'
+      - '.dockerignore'
+      - '.github/workflows/**'
+      - '!**/*.md'
+  pull_request:
+    paths:
+      - 'Cargo.*'
+      - 'crates/**'
+      - 'sdk/**'
+      - 'clients/**'
+      - 'web/**'
+      - 'scripts/**'
+      - 'packaging/**'
+      - 'Containerfile'
+      - '.dockerignore'
+      - '.github/workflows/**'
+      - '!**/*.md'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUSTUP_TOOLCHAIN: 1.99.1
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check browser runner policy
+        run: bash scripts/check-github-workflows.sh
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Check the web panel
+        working-directory: web
+        run: |
+          npm ci
+          npm test
+          npm run build
+      - name: Set up Rust tests
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,rust-analyzer,rust-src
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap pkg-config libssl-dev sqlite3
+          # The sandbox fixtures need user namespaces on this disposable runner.
+          if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          sudo install -d -o "$(id -u)" -g "$(id -g)" /arboretum/ci-tmp
+          sudo chown "$(id -u):$(id -g)" /arboretum
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+      - name: Check Rust format and run offline pricing tests
+        env:
+          TMPDIR: /arboretum/ci-tmp
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
+        run: |
+          cargo fmt --all -- --check
+          # m58 opens a real browser and takes screenshots.
+          # m59 takes a real screenshot to check attachment storage.
+          # m61 tests redirect confinement with a real browser.
+          # The native desktop test needs a graphical session and WebKit.
+          python3 scripts/test-rust-offline-pricing.py \
+            cargo test --workspace --locked --no-fail-fast -- \
+            --skip chromium_opens_reads_screenshots_and_closes \
+            --skip screenshot_is_a_scoped_attachment_and_legacy_png_route_still_works \
+            --skip browser_allowlist_does_not_authorize_a_redirect \
+            --skip remote_panel_has_no_ipc_and_refuses_cross_origin_access

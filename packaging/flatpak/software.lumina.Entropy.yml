@@ -27,6 +27,7 @@ modules:
       - npm --prefix web run build
       - install -Dm755 target/release/entropy-desktop /app/bin/entropy-desktop
       - install -Dm755 target/release/entropy-server /app/bin/entropy-server
+      - install -Dm644 LICENSE /app/share/licenses/Entropy/LICENSE
       - mkdir -p /app/lib/Entropy/controller
       - cp -a web/dist /app/lib/Entropy/controller/web
       - install -Dm644 packaging/flatpak/software.lumina.Entropy.desktop /app/share/applications/software.lumina.Entropy.desktop

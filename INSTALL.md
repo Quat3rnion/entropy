@@ -47,8 +47,14 @@ use the separate Cosign steps.
    access to the package. Use `docker login ghcr.io --username YOUR_GITHUB_LOGIN`;
    enter the token at the password prompt. Omit login for a public package.
 
-2. Verify the tag. Use the digest that Cosign verifies, not the tag, to
-   start the controller.
+2. Verify the tag. Cosign verification applies to public releases and
+   to rehearsal images that the maintainer signed after the repository
+   became public. Check the signature status in the GitHub release notes.
+   If it says `unsigned (private rehearsal)`, do not use that image as a
+   verified public artifact. In an authorized private rehearsal only, use
+   the exact digest from the notes and record that it was not signed.
+   For a signed image, use the digest that Cosign verifies to start the
+   controller.
 
    ```sh
    export TAG=v0.1.0
