@@ -13,11 +13,14 @@ gitleaks git --redact=100 --log-opts='--all --diff-merges=separate --root' \
 ```
 
 Git listed 335 reachable commits. Gitleaks reported 334 scanned commits
-and returned exit code 1 for 22 matches. The 22 matches resolve to these
-11 source lines. All are false positives. The repeated matches occur
-in merge diffs, including the stash. No credential was found in the
-matches. This result applies to the refs at the time of the scan.
-Scan the final refs again before the first mirror push.
+and returned exit code 1 for 22 matches. The stash index commit `db86b5e`
+has no added or changed lines. The 22 matches resolve to these 11 source
+lines. All are false positives. The repeated matches occur in merge diffs,
+including the stash. No credential was found in the matches.
+
+The second scan, after the release prep commits through `ea7c6cf`, found
+the same 22 matches across 343 scanned commits. Scan the final refs again
+before the first mirror push.
 
 | Commit | Path and line | Rule | Reason |
 | --- | --- | --- | --- |
