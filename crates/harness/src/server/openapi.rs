@@ -73,6 +73,12 @@ pub fn document() -> Value {
         if path.contains("/user-model") || path.contains("/skills-hub") {
             operation["description"] = json!("Requires the operator role when sign-in is enabled.");
         }
+        if path.contains("/event-memory") {
+            let role = route.required_role().unwrap().key();
+            operation["x-entropy-role"] = json!(role);
+            operation["description"] =
+                json!(format!("Requires the {role} role when sign-in is enabled."));
+        }
         if path.starts_with("/api/messaging") {
             operation["description"] = json!("Requires the operator role when sign-in is enabled. Platform credentials can only be stored on the controller host.");
         }

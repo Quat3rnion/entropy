@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tiny_http::{Header, Method, Response, StatusCode};
 
+mod event_memory;
 mod hosts;
 mod messaging_gateway;
 mod openapi;
@@ -113,6 +114,7 @@ impl Api {
                     "status": "ok",
                     "sandbox_warmup": self.controller.sandbox_warmup_status(),
                     "storage": self.controller.storage_health,
+                    "event_log": self.controller.event_log.health(),
                 });
                 if self.controller.on_phone() {
                     health["platform"] = json!("android_local");
@@ -4867,6 +4869,15 @@ impl Api {
             }
             std::thread::sleep(std::time::Duration::from_secs(5));
         });
+        if self.controller.event_log.enabled() {
+            let event_memory = self.controller.clone();
+            std::thread::spawn(move || loop {
+                if event_memory.sweep_event_memory().is_err() {
+                    eprintln!("Event memory could not process an episode.");
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            });
+        }
         std::thread::spawn(move || loop {
             let controller = &sweeper.controller;
             if controller.on_phone() && !controller.phone_runs.accepts() {

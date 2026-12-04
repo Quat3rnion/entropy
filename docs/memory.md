@@ -107,3 +107,58 @@ preview first.
 | POST | `/api/memory/links/remove` | Remove `{from,to,kind}`. |
 | GET | `/api/memory/dreams` | Dream runs. |
 | POST | `/api/memory/dreams/:id/restore` | Restore preimages. |
+
+## Opt in to event-log memory
+
+Classic memory remains the default. To start recording, set
+`ENTROPY_EVENT_LOG=1` in the controller's environment and restart the
+controller. `/api/health` reports `off`, `on`, or `degraded`. The controller
+records new events for all profiles while recording is on. It does not fill
+the log with old sessions. A recording error does not stop a run.
+
+Go to **Profiles**, select **Event log** as the memory mode, and save the
+profile. This applies to new run phases. An optional episode summary model
+uses the profile's normal model when you leave it empty. The summary request
+follows the project's provider and spending rules. If the model fails, the
+controller does not create a summary. A missing price shows as **Unknown**.
+Switching back to **Classic** does not erase either memory store.
+
+Go to **Memory → Event-log memory** and select a profile to search redacted
+events (L2), review cited facts (L0), or read episode summaries (L1). An
+operator can add, edit, accept, or delete cited facts. When the summary
+model finds a newer operator correction, the controller marks the earlier
+fact stale and removes it from run context. Select **Show board events
+with no recorded profile** to see those events. This needs the operator
+role when sign-in is on.
+
+Agents can use `event_memory_describe`, `event_memory_search`,
+`event_memory_read`, and `event_memory_query` only in event-log mode and
+only within their run's project and profile. These tools are read-only.
+Search takes a word or phrase, with recent matches first. SQL uses a new
+snapshot of at most 4,000 events or 4 MiB per call, plus up to 100 accepted
+facts and 100 summaries. It returns at most 100 rows. Search and read can
+reach older events. Event-log mode does not use classic memory or dream.
+
+Purge needs the administrator role when sign-in is on. Type **PURGE** to
+confirm. It removes the event and cited facts or summaries that depend on
+it, also from the search index.
+A content-free tombstone keeps the sequence number. Purge does not change
+the original stores or backups. Keep `event-memory.db` private along with
+the other controller files. Memory tool scope does not protect the file
+from an unconfined host shell. See [ADR 0005](adr/0005-event-log-memory.md).
+
+### Compare memory modes
+
+The ignored `event_memory_halogen` test writes training exchanges through
+Entropy chat in a new scratch controller. It compares recall and transfer
+on the same history, including an earlier preference and a corrected
+fact. It uses only the unauthenticated local Halogen provider. Run it only
+with permission to use that shared GPU, with one request at a time:
+
+```sh
+env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+  ENTROPY_RUN_HALOGEN_MEMORY=1 cargo test --locked -p harness \
+  --test event_memory_halogen event_memory_halogen_recall_and_transfer -- --ignored --nocapture
+```
+
+The score is a small comparison, not a change to the default.

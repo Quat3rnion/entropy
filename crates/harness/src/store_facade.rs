@@ -4,6 +4,7 @@ macro_rules! store_facade {
     (
         $(#[$doc:meta])* $name:ident($storage:ident, $sqlite:ident) -> $error:ty;
         [$(in_memory $in_memory:ident;)? $(field $field:ident: $field_type:ty;)*]
+        $(@storage [$(fn $raw:ident(&self $(, $input:ident: $input_type:ty)* $(,)?) -> $output:ty;)*])?
         $(
             $(#[$attribute:meta])*
             $visibility:vis fn $method:ident(&self $(, $arg:ident: $arg_type:ty)* $(,)?)
@@ -53,6 +54,7 @@ macro_rules! store_facade {
         }
 
         trait $storage: std::fmt::Debug + Send + Sync {
+            $($(fn $raw(&self $(, $input: $input_type)*) -> $output;)*)?
             $(
                 $(#[$attribute])*
                 fn $method(&self $(, $arg: $arg_type)*) -> $result;
@@ -60,6 +62,11 @@ macro_rules! store_facade {
         }
 
         impl $storage for $sqlite {
+            $($(
+                fn $raw(&self $(, $input: $input_type)*) -> $output {
+                    $sqlite::$raw(self $(, $input)*)
+                }
+            )*)?
             $(
                 $(#[$attribute])*
                 fn $method(&self $(, $arg: $arg_type)*) -> $result {

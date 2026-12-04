@@ -479,6 +479,17 @@ impl Controller {
                     &quoted,
                 )?;
             }
+            self.event_log.record(
+                crate::event_memory::Scope {
+                    project: &card.project_id,
+                    profile: "",
+                    session: None,
+                    card: Some(&card_id),
+                },
+                "forge.activity",
+                serde_json::json!({"id":event.id,"activity":quoted}),
+                Some(&format!("forge-activity:{}", event.id)),
+            );
             self.forge.finish_feed_delivery(&event.id)?;
         }
         Ok(())

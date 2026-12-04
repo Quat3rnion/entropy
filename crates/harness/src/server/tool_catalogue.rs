@@ -26,6 +26,7 @@ pub(super) fn catalogue(
         .collect();
     let available = |name: &str| {
         c.platform.allows_tool(name)
+            && crate::profiles::memory_tool_available(profile.as_ref(), name)
             && profile.as_ref().is_none_or(|p| p.tool_available(name))
             && (network || !network_tools.contains(name))
     };

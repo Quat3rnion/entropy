@@ -35,16 +35,23 @@ impl Controller {
         }
         services.agent = Some(run.agent().into());
         services.profile = run.profile_arc().cloned();
+        if let (Some(project), Some(profile)) = (run.project(), run.profile()) {
+            if profile.event_memory() && profile.project_id == project {
+                services.event_memory = Some(self.event_log.view(project, &profile.id));
+            }
+        }
         services.providers = Some(self.providers.as_ref());
         services.plugins = Some(self.plugins.clone());
         services.lsp = Some(self.lsp.clone());
         services.state_dir = Some(self.dir.clone());
         if run.kind() != RunKind::RecipeStep {
-            services.memory = Some(match (run.prepared_memory(), run.profile()) {
-                (Some(memory), _) => memory.clone(),
-                (None, Some(profile)) => self.profile_memory(profile)?,
-                (None, None) => self.memory.clone(),
-            });
+            if services.event_memory.is_none() {
+                services.memory = Some(match (run.prepared_memory(), run.profile()) {
+                    (Some(memory), _) => memory.clone(),
+                    (None, Some(profile)) => self.profile_memory(profile)?,
+                    (None, None) => self.memory.clone(),
+                });
+            }
             services.extensions = Some(self.extensions.clone());
             services.schedules = Some(self.schedules.clone());
             services.messaging = Some(self.messaging.clone());

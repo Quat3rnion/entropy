@@ -1,0 +1,64 @@
+G1: Opt-in event-log memory
+
+Worktree: /arboretum/entropy-wt/event-memory (lane/event-memory).
+Base: eb6d988 (after the card run lifecycle merge). Initial base: a4a58af.
+
+RED
+- The pre-change scratch controller returned HTTP 200 from GET /api/health
+  but did not report event recording. The recording-state assertion failed.
+- The Rust derived-memory regression did not compile before its store
+  interface existed.
+- The panel helper test failed before the scoped paths, citation choices,
+  and cost formatting existed.
+
+Web checks
+- npm ci after rebase: passed; installed the merged browser-fake dependencies.
+- npm test after rebase: 526 passed.
+- npm run build: passed. Existing Svelte and bundle-size warnings remained.
+- Restored tracked web/dist and removed generated untracked dist files.
+
+Rust and OpenAPI
+- cargo test --locked -p harness --lib --test event_memory --test
+  event_memory_halogen event_memory: 10 passed, 1 ignored (live Halogen).
+- cargo test --locked -p harness --test m94_profiles --test m95_openapi:
+  10 passed, 1 ignored (existing live Halogen test).
+- cargo run --locked -p harness --example generate_openapi: passed.
+- cargo fmt --all -- --check and git diff --check: passed.
+- Focused Rust checks ran in a regular transient service with the offline
+  pricing tripwire. Unexpected default pricing requests: 0.
+- The first full workspace build caught an explicit CLI ToolServices initializer.
+  The pre-existing `crates/cli/src/main.rs` smoke context now inherits
+  defaults for new fields. It has no profile and no event-memory view, so
+  the registry refuses event-memory tools there.
+- The first workspace run on eb6d988 found one stale panel role fixture.
+  Regenerated it with:
+  ENTROPY_UPDATE_PANEL_FIXTURES=1 cargo test --locked -p harness --lib panel_role_hints_match_authorization
+- cargo test --workspace --no-fail-fast --locked: 714 passed, 0 failed,
+  15 ignored. The regular transient service had LimitNOFILE=65536.
+  Unexpected default pricing requests: 0. The three gate evidence files
+  were restored after the workspace run.
+- The SQL tool reads a physically scoped, read-only snapshot. The authorizer
+  is defense in depth. Search orders only the scope's own matches by sequence
+  and does not expose global FTS rank or the internal sequence.
+
+Halogen
+- not_run: the approved Halogen listener refused the direct connection to
+  http://192.168.50.177:8731/v1/models (curl exit 7; proxy bypassed; under
+  a shared GPU ticket in a transient service). No paid provider was used.
+- The ignored harness compares 10 recall/transfer questions per mode
+  over the same recorded Entropy training exchanges.
+- Loopback plumbing only: both modes executed; the mock observed all ten
+  event-log searches and their real scoped results. No model score.
+- Rerun with the approved listener and a shared GPU ticket:
+  /home/quaternion/Projects/agent-resource-guarding/bin/gpu-turn.sh event-memory 1800 \
+    /home/quaternion/Projects/agent-resource-guarding/bin/build-gate.sh quiet \
+    systemd-run --user --collect --wait --pipe -p LimitNOFILE=65536 \
+    --working-directory=/arboretum/entropy-wt/event-memory --setenv=PATH \
+    --setenv=NO_PROXY=127.0.0.1,localhost --setenv=no_proxy=127.0.0.1,localhost \
+    --setenv=TMPDIR=/arboretum --setenv=CARGO_TARGET_DIR=/arboretum/entropy-wt-event-memory-target \
+    --setenv=CARGO_BUILD_JOBS=2 --setenv=CARGO_PROFILE_TEST_DEBUG=0 \
+    --setenv=CARGO_PROFILE_DEV_DEBUG=0 --setenv=ENTROPY_RUN_HALOGEN_MEMORY=1 \
+    python3 scripts/test-rust-offline-pricing.py \
+    env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+    cargo test --locked -p harness --test event_memory_halogen \
+    event_memory_halogen_recall_and_transfer -- --ignored --nocapture

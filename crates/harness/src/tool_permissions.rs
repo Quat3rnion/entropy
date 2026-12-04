@@ -700,6 +700,8 @@ pub struct ApprovalRequest {
 pub(crate) struct ApprovalScope<'a> {
     pub project: Option<&'a str>,
     pub session: Option<&'a str>,
+    pub profile: Option<&'a str>,
+    pub card: Option<&'a str>,
     pub caller: &'a str,
 }
 
@@ -713,6 +715,7 @@ impl ApprovalScope<'_> {
 #[derive(Debug)]
 pub struct PermissionStore {
     conn: Mutex<Connection>,
+    event_log: Option<std::sync::Arc<crate::event_memory::EventLog>>,
 }
 
 impl PermissionStore {
@@ -779,7 +782,18 @@ impl PermissionStore {
         tx.commit().map_err(db_error)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            event_log: None,
         })
+    }
+
+    pub(crate) fn with_event_log(
+        mut self,
+        log: std::sync::Arc<crate::event_memory::EventLog>,
+    ) -> Self {
+        if log.enabled() {
+            self.event_log = Some(log);
+        }
+        self
     }
 
     pub fn open_in_memory() -> Result<Self, String> {
@@ -856,6 +870,19 @@ impl PermissionStore {
             read_approval,
         ).map_err(db_error)?;
         tx.commit().map_err(db_error)?;
+        if let Some(log) = &self.event_log {
+            log.record(
+                crate::event_memory::Scope {
+                    project: scope.and_then(|s| s.project).unwrap_or_default(),
+                    profile: scope.and_then(|s| s.profile).unwrap_or_default(),
+                    session: scope.and_then(|s| s.session),
+                    card: scope.and_then(|s| s.card),
+                },
+                "approval.request",
+                serde_json::json!({"id":request.id,"tool":request.tool}),
+                Some(&format!("approval:{}", request.id)),
+            );
+        }
         Ok(request)
     }
 
@@ -949,6 +976,15 @@ impl PermissionStore {
             .map_err(db_error)?;
         }
         tx.commit().map_err(db_error)?;
+        if let Some(log) = &self.event_log {
+            log.record_decision(
+                &format!("approval:{id}"),
+                request.project.as_deref(),
+                None,
+                "approval.decision",
+                serde_json::json!({"id":id,"tool":request.tool,"state":request.state}),
+            );
+        }
         Ok(request)
     }
 

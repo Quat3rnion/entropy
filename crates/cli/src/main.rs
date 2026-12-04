@@ -951,6 +951,7 @@ fn bugfix(dir: &PathBuf, adapter: &str, offline: bool) -> Result<(), String> {
             project: Some(card.project_id.clone()),
             attachment_scope: None,
             state_dir: Some(controller.dir.clone()),
+            ..Default::default()
         },
         board: Some(controller.board.clone()),
         journal: Some(journal.clone()),

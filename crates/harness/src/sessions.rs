@@ -4,9 +4,11 @@
 //! explicit status and an injection queue. Stop is distinct from steer and
 //! queue; an injected message is acknowledged only when the worker takes it.
 
+use crate::event_memory::{parse_body, EventLog};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
@@ -112,28 +114,31 @@ impl std::error::Error for SessionError {}
 crate::store_facade::store_facade! {
 SessionRegistry(SessionStorage, SqliteSessionRegistry) -> SessionError;
     [in_memory open_in_memory;
-    field child_cards: std::sync::OnceLock<Mutex<crate::delegation::ChildTranscripts>>;]
-    pub(crate) fn switch_profile(&self, id: &str, agent: &str, profile: &str) -> Result<(), SessionError>;
+    field child_cards: std::sync::OnceLock<Mutex<crate::delegation::ChildTranscripts>>;
+    field event_log: Option<Arc<EventLog>>;
+    field event_order: Mutex<()>;]
+    @storage [
+        fn switch_profile(&self, id: &str, agent: &str, profile: &str) -> Result<(), SessionError>;
+        fn set_status(&self, id: &str, status: SessionStatus) -> Result<(), SessionError>;
+        fn fail_running(&self, id: &str) -> Result<(), SessionError>;
+        fn stop_with_injection(&self, id: &str, project: Option<&str>, injection: Option<&Injection>) -> Result<(), SessionError>;
+        fn append(&self, id: &str, role: &str, text: &str) -> Result<(), SessionError>;
+        fn append_chat_user(&self, id: &str, text: &str, ids: &[&str]) -> Result<i64, SessionError>;
+        fn deliver_injection(&self, id: &str, kind: Option<InjectionKind>, transcript: bool, close_if_empty: bool) -> Result<Option<Injection>, SessionError>;
+        fn finish_subagent(&self, parent: &str, index: i64, text: &str, child: &Session, thinking: &str, instructions: Option<&crate::instructions::Instructions>, failed: bool) -> Result<(), SessionError>;
+    ]
     pub(crate) fn operator_evidence(&self, project: &str, profile: &str, id: &str) -> Result<Vec<(i64, String)>, String>;
     fn create_session(&self, agent: &str, project: &str, goal: &str, parent: Option<(&str, &str, &str)>, card: Option<&str>, profile: &str) -> Result<(Session, Option<i64>), SessionError>;
     pub fn get(&self, id: &str) -> Result<Option<Session>, SessionError>;
     pub fn list(&self, project: Option<&str>) -> Result<Vec<Session>, SessionError>;
-    pub fn set_status(&self, id: &str, status: SessionStatus) -> Result<(), SessionError>;
-    pub(crate) fn fail_running(&self, id: &str) -> Result<(), SessionError>;
     /// A new, explicit operator message can reopen a stopped root chat.
     /// Neither cancelled tool calls nor child sessions are replayed.
     pub(crate) fn resume_stopped(&self, id: &str) -> Result<(), SessionError>;
-    pub(crate) fn stop_with_injection(&self, id: &str, project: Option<&str>, injection: Option<&Injection>) -> Result<(), SessionError>;
     pub(crate) fn cancellation(&self, id: &str) -> Arc<SessionSignals>;
-    pub fn append(&self, id: &str, role: &str, text: &str) -> Result<(), SessionError>;
     pub(crate) fn record_verification(&self, id: &str, payload: &serde_json::Value) -> Result<(), SessionError>;
     pub(crate) fn verification(&self, id: &str) -> Result<Option<serde_json::Value>, SessionError>;
-    pub(crate) fn finish_subagent(&self, parent: &str, index: i64, text: &str, child: &Session, thinking: &str, instructions: Option<&crate::instructions::Instructions>, failed: bool) -> Result<(), SessionError>;
     pub(crate) fn instructions(&self, id: &str) -> Result<Option<crate::instructions::Instructions>, String>;
     pub(crate) fn save_instructions(&self, id: &str, instructions: &crate::instructions::Instructions) -> Result<(), String>;
-    /// Keep a user's attachment references adjacent to their text even if
-    /// other turns or tools are writing to the same transcript.
-    pub(crate) fn append_chat_user(&self, id: &str, text: &str, ids: &[&str]) -> Result<i64, SessionError>;
     pub(crate) fn rewind(&self, session: &str) -> Result<Option<(String, Option<i64>, String)>, SessionError>;
     pub(crate) fn mark_reverted(&self, session: &str, id: &str, boundary: Option<i64>, plan: &str) -> Result<(), SessionError>;
     pub(crate) fn mark_redone(&self, session: &str, id: &str) -> Result<(), SessionError>;
@@ -159,13 +164,203 @@ SessionRegistry(SessionStorage, SqliteSessionRegistry) -> SessionError;
     /// Edit, move before another pending entry (or to the end), or cancel.
     /// All changes are serialized with delivery.
     pub(crate) fn update_queue(&self, session_id: &str, id: &str, text: Option<&str>, before: Option<Option<&str>>, cancel: bool) -> Result<(), SessionError>;
-    pub(crate) fn deliver_injection(&self, session_id: &str, kind: Option<InjectionKind>, transcript: bool, close_if_empty: bool) -> Result<Option<Injection>, SessionError>;
     /// Search goals and transcript text in one project. Results carry the
     /// session id so the operator can open the exact context.
     pub fn search(&self, project: &str, needle: &str) -> Result<Vec<Session>, SessionError>;
 }
 
 impl SessionRegistry {
+    pub(crate) fn with_event_log(mut self, log: Arc<EventLog>) -> Self {
+        if log.enabled() {
+            self.event_log = Some(log);
+        }
+        self
+    }
+
+    // Preserve commit order and the profile at the write only when recording.
+    fn event_guard(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        self.event_log
+            .as_ref()
+            .map(|_| self.event_order.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub(crate) fn switch_profile(
+        &self,
+        id: &str,
+        agent: &str,
+        profile: &str,
+    ) -> Result<(), SessionError> {
+        let _order = self.event_guard();
+        self.storage.switch_profile(id, agent, profile)
+    }
+
+    pub fn append(&self, id: &str, role: &str, text: &str) -> Result<(), SessionError> {
+        let _order = self.event_guard();
+        self.storage.append(id, role, text)?;
+        self.record_message(id, role, text, None);
+        Ok(())
+    }
+
+    pub(crate) fn append_chat_user(
+        &self,
+        id: &str,
+        text: &str,
+        ids: &[&str],
+    ) -> Result<i64, SessionError> {
+        let _order = self.event_guard();
+        let seq = self.storage.append_chat_user(id, text, ids)?;
+        self.record_message(id, "user", text, Some(seq));
+        if !ids.is_empty() {
+            self.record_message(id, "attachments", &json!({"ids":ids}).to_string(), None);
+        }
+        Ok(seq)
+    }
+
+    pub fn set_status(&self, id: &str, status: SessionStatus) -> Result<(), SessionError> {
+        if status == SessionStatus::Stopped {
+            return self.stop_with_injection(id, None, None);
+        }
+        let _order = self.event_guard();
+        self.storage.set_status(id, status)?;
+        self.record_terminal(id);
+        Ok(())
+    }
+
+    pub(crate) fn fail_running(&self, id: &str) -> Result<(), SessionError> {
+        let _order = self.event_guard();
+        self.storage.fail_running(id)?;
+        self.record_terminal(id);
+        Ok(())
+    }
+
+    pub(crate) fn stop_with_injection(
+        &self,
+        id: &str,
+        project: Option<&str>,
+        injection: Option<&Injection>,
+    ) -> Result<(), SessionError> {
+        let _order = self.event_guard();
+        self.storage.stop_with_injection(id, project, injection)?;
+        self.record_terminal(id);
+        Ok(())
+    }
+
+    pub(crate) fn deliver_injection(
+        &self,
+        id: &str,
+        kind: Option<InjectionKind>,
+        transcript: bool,
+        close_if_empty: bool,
+    ) -> Result<Option<Injection>, SessionError> {
+        let _order = self.event_guard();
+        let item = self
+            .storage
+            .deliver_injection(id, kind, transcript, close_if_empty)?;
+        if let Some(injection) = item.as_ref().filter(|i| i.message_index.is_some()) {
+            let role = if injection.source.is_some() {
+                "forge_event"
+            } else if injection.kind == InjectionKind::Steer {
+                "steer"
+            } else {
+                "queued"
+            };
+            self.record_message(id, role, &injection.text, injection.message_index);
+        } else if item.is_none() && close_if_empty {
+            self.record_terminal(id);
+        }
+        Ok(item)
+    }
+
+    pub(crate) fn finish_subagent(
+        &self,
+        parent: &str,
+        index: i64,
+        text: &str,
+        child: &Session,
+        thinking: &str,
+        instructions: Option<&crate::instructions::Instructions>,
+        failed: bool,
+    ) -> Result<(), SessionError> {
+        let _order = self.event_guard();
+        self.storage
+            .finish_subagent(parent, index, text, child, thinking, instructions, failed)?;
+        self.record_message(parent, "subagent", text, Some(index));
+        if failed {
+            self.record_terminal(&child.id);
+        }
+        Ok(())
+    }
+
+    fn record_message(&self, id: &str, role: &str, text: &str, index: Option<i64>) {
+        let Some(log) = &self.event_log else { return };
+        let Ok(Some(session)) = self.get(id) else {
+            log.degraded("A transcript event had no trusted session identity.");
+            return;
+        };
+        let source = index.map(|seq| format!("transcript:{id}:{seq}"));
+        match role {
+            "tool" => {
+                let Value::Object(mut body) = parse_body(text) else {
+                    log.record(
+                        (&session).into(),
+                        "tool.result",
+                        json!({"output":text}),
+                        source.as_deref(),
+                    );
+                    return;
+                };
+                let name = body.remove("name").unwrap_or_default();
+                // Do not keep credentials handled by a private interaction or
+                // recursive copies of earlier memory in the event log.
+                let omit = name.as_str().is_some_and(|name| {
+                    name == "secret_request" || name.starts_with("event_memory_")
+                });
+                log.record_batch((&session).into(), [("tool.call", json!({
+                         "name":name,"arguments": if omit { json!("[redacted]") } else {body.remove("arguments").unwrap_or_default()},
+                 }), None), ("tool.result", json!({
+                         "name":name,"output": if omit { json!("[redacted]") } else {body.remove("output").unwrap_or_default()},
+                 }), source.as_deref())]);
+            }
+            "forge_event" => log.record(
+                (&session).into(),
+                "forge.delivered",
+                json!({"text":text}),
+                source.as_deref(),
+            ),
+            "thinking" => {}
+            _ => log.record(
+                (&session).into(),
+                "message",
+                json!({"role":role,"text":text}),
+                source.as_deref(),
+            ),
+        }
+    }
+
+    fn record_terminal(&self, id: &str) {
+        let Some(log) = &self.event_log else { return };
+        let Ok(Some(session)) = self.get(id) else {
+            return;
+        };
+        if !matches!(
+            session.status,
+            SessionStatus::Running | SessionStatus::Waiting
+        ) {
+            let kind = if session.card_id.is_some() {
+                "card_run.ended"
+            } else {
+                "session.ended"
+            };
+            let key = format!("session-status:{id}:{}", session.updated_at.to_rfc3339());
+            log.record(
+                (&session).into(),
+                kind,
+                json!({"status":session.status}),
+                Some(&key),
+            );
+        }
+    }
+
     pub fn create(&self, agent: &str, project: &str, goal: &str) -> Result<Session, SessionError> {
         self.create_profile(agent, project, goal, crate::profiles::GENERAL)
     }

@@ -17,6 +17,14 @@ pub fn general_id() -> String {
     GENERAL.into()
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryMode {
+    #[default]
+    Classic,
+    EventLog,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
     pub id: String,
@@ -36,6 +44,8 @@ pub struct ProfileConfig {
     pub model: Option<PhaseTarget>,
     pub planner_model: Option<PhaseTarget>,
     pub editor_model: Option<PhaseTarget>,
+    pub summary_model: Option<PhaseTarget>,
+    pub memory_mode: MemoryMode,
     pub permissions: PermissionSet,
     pub skill_ids: Vec<String>,
     pub secret_refs: Vec<String>,
@@ -51,6 +61,8 @@ impl Default for ProfileConfig {
             model: None,
             planner_model: None,
             editor_model: None,
+            summary_model: None,
+            memory_mode: MemoryMode::Classic,
             permissions: PermissionSet::new(ToolPermission::Deny),
             skill_ids: Vec::new(),
             secret_refs: Vec::new(),
@@ -69,7 +81,10 @@ impl ProfileStore {
                  id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
                  name TEXT NOT NULL COLLATE NOCASE, config TEXT NOT NULL,
                  archived INTEGER NOT NULL DEFAULT 0, UNIQUE(project_id, name)
-             );",
+              );
+              CREATE TABLE IF NOT EXISTS general_memory_mode (
+                  project TEXT PRIMARY KEY, mode TEXT NOT NULL
+              );",
         )
         .map_err(db_error)?;
         Ok(Self(Mutex::new(db)))
@@ -84,7 +99,7 @@ impl ProfileStore {
         let mut query = db.prepare(
             "SELECT id, project_id, config, archived FROM profiles WHERE project_id=?1 ORDER BY name"
         ).map_err(db_error)?;
-        let mut rows = vec![general(project)];
+        let mut rows = vec![general(&db, project)?];
         for row in query.query_map([project], read).map_err(db_error)? {
             rows.push(row.map_err(db_error)?);
         }
@@ -93,12 +108,27 @@ impl ProfileStore {
 
     pub fn get(&self, project: &str, id: &str) -> Result<Profile, String> {
         if id == GENERAL {
-            return Ok(general(project));
+            return general(&*self.db()?, project);
         }
         self.db()?.query_row(
             "SELECT id, project_id, config, archived FROM profiles WHERE project_id=?1 AND id=?2",
             params![project, id], read,
         ).optional().map_err(db_error)?.ok_or_else(|| "Profile not found in this project.".into())
+    }
+
+    pub(crate) fn set_general_memory_mode(
+        &self,
+        project: &str,
+        mode: MemoryMode,
+    ) -> Result<Profile, String> {
+        let db = self.db()?;
+        db.execute(
+            "INSERT INTO general_memory_mode(project,mode) VALUES(?1,?2)
+             ON CONFLICT(project) DO UPDATE SET mode=excluded.mode",
+            params![project, serde_json::to_string(&mode).map_err(db_error)?],
+        )
+        .map_err(db_error)?;
+        general(&db, project)
     }
 
     pub(crate) fn save(
@@ -152,8 +182,16 @@ impl ProfileStore {
     }
 }
 
-fn general(project: &str) -> Profile {
-    Profile {
+fn general(db: &Connection, project: &str) -> Result<Profile, String> {
+    let mode: Option<String> = db
+        .query_row(
+            "SELECT mode FROM general_memory_mode WHERE project=?1",
+            [project],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    Ok(Profile {
         id: general_id(),
         project_id: project.into(),
         archived: false,
@@ -161,9 +199,14 @@ fn general(project: &str) -> Profile {
             name: GENERAL.into(),
             description: "Uses the existing project settings and memory.".into(),
             permissions: PermissionSet::new(ToolPermission::Allow),
+            memory_mode: mode
+                .map(|text| serde_json::from_str(&text))
+                .transpose()
+                .map_err(db_error)?
+                .unwrap_or_default(),
             ..Default::default()
         },
-    }
+    })
 }
 
 fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
@@ -191,6 +234,10 @@ fn save_error(err: rusqlite::Error) -> String {
 }
 
 impl Profile {
+    pub(crate) fn event_memory(&self) -> bool {
+        self.config.memory_mode == MemoryMode::EventLog
+    }
+
     pub fn specialist(&self) -> bool {
         self.id != GENERAL
     }
@@ -206,6 +253,9 @@ impl Profile {
     }
 
     pub(crate) fn tool_available(&self, name: &str) -> bool {
+        if !memory_tool_available(Some(self), name) {
+            return false;
+        }
         !self.specialist()
             || (!matches!(
                 name,
@@ -269,6 +319,15 @@ impl Profile {
                     crate::extension_catalog::ExtensionScope::User => true,
                     crate::extension_catalog::ExtensionScope::Project(id) => id == &self.project_id,
                 })
+    }
+}
+
+pub(crate) fn memory_tool_available(profile: Option<&Profile>, name: &str) -> bool {
+    let event = profile.is_some_and(Profile::event_memory);
+    if crate::event_memory::is_tool(name) {
+        event
+    } else {
+        !event || !matches!(name, "memory" | "dream")
     }
 }
 
@@ -388,7 +447,8 @@ impl Controller {
                 .model
                 .iter()
                 .chain(&config.planner_model)
-                .chain(&config.editor_model),
+                .chain(&config.editor_model)
+                .chain(&config.summary_model),
         )?;
         let skills = self.active_skills(project);
         if config
@@ -455,6 +515,9 @@ impl Controller {
     }
 
     pub(crate) fn profile_context(&self, profile: &Profile, text: &str) -> Result<String, String> {
+        if profile.event_memory() {
+            return Ok(String::new());
+        }
         let store = self.profile_memory(profile)?;
         let hits = store
             .recall(

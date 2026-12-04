@@ -24,6 +24,25 @@ _Avoid_: sandbox (the sandbox confines execution after a call is allowed)
 The authoritative list of controller HTTP operations, their access rules,
 and their request and response shapes.
 
+## Memory
+
+**Memory mode**:
+The profile setting that selects classic memory or event-log memory for a run.
+
+**Event log (L2)**:
+The ordered record of redacted events available to event-log memory. It is
+separate from the records that control work on a card.
+
+**Cited fact (L0)**:
+A short statement with references to events that support it. An accepted
+fact can enter run context; a stale fact cannot.
+
+**Episode summary (L1)**:
+A description of a completed run that points to its range in the event log.
+
+**Purge tombstone**:
+A record that an event was removed. It does not contain the event's content.
+
 ## Workstations
 
 **Platform capabilities**:

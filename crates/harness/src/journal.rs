@@ -108,11 +108,15 @@ crate::store_facade::store_facade! {
 /// Durable journal. A fresh instance over the same file is a controller
 /// restart: all state needed to recover an in-flight attempt is in the file.
 Journal(JournalStorage, SqliteJournal) -> JournalError;
-    [in_memory open_in_memory;]
-    /// Write the intent first. The tool may run only after this returns.
-    pub fn begin_intent(&self, card_id: &str, attempt_id: &str, tool: &str, args: &str, revision_before: &str) -> Result<Intent, JournalError>;
-    /// Write the observed outcome after the tool replies.
-    pub fn finish_intent(&self, intent_id: &str, exit_status: i32, revision_after: &str, log_handle: &str) -> Result<Outcome, JournalError>;
+    [in_memory open_in_memory;
+    field event_sink: Option<(std::sync::Arc<crate::event_memory::EventLog>,std::sync::Weak<crate::board::Board>)>;]
+    @storage [
+        fn begin_intent(&self, card_id: &str, attempt_id: &str, tool: &str, args: &str, revision_before: &str) -> Result<Intent, JournalError>;
+        fn finish_intent(&self, intent_id: &str, exit_status: i32, revision_after: &str, log_handle: &str) -> Result<Outcome, JournalError>;
+        fn record_check(&self, check: &Check) -> Result<(), JournalError>;
+        fn ask(&self, card_id: &str, prompt: &str) -> Result<Question, JournalError>;
+        fn answer(&self, id: &str, answer: &str) -> Result<(), JournalError>;
+    ]
     /// Intents with no reply. These are exactly the cases a crash can leave.
     pub fn unresolved(&self) -> Result<Vec<Intent>, JournalError>;
     /// Reconcile an unknown outcome against observed evidence. If the file
@@ -120,14 +124,126 @@ Journal(JournalStorage, SqliteJournal) -> JournalError;
     /// outcome and never retry. Otherwise mark it for retry.
     pub fn reconcile(&self, intent: &Intent, observed_revision: &str, log_exists: bool) -> Result<RecoveryAction, JournalError>;
     pub fn record_delta(&self, delta: &Delta) -> Result<(), JournalError>;
-    pub fn record_check(&self, check: &Check) -> Result<(), JournalError>;
-    pub fn ask(&self, card_id: &str, prompt: &str) -> Result<Question, JournalError>;
-    pub fn answer(&self, id: &str, answer: &str) -> Result<(), JournalError>;
     /// Everything a restarted controller needs to continue one card.
     pub fn recover(&self, card_id: &str) -> Result<RecoveryState, JournalError>;
 }
 
 impl Journal {
+    pub(crate) fn with_event_log(
+        mut self,
+        log: std::sync::Arc<crate::event_memory::EventLog>,
+        board: &std::sync::Arc<crate::board::Board>,
+    ) -> Self {
+        if log.enabled() {
+            self.event_sink = Some((log, std::sync::Arc::downgrade(board)));
+        }
+        self
+    }
+
+    fn record(&self, card: &str, kind: &str, body: serde_json::Value, key: Option<&str>) {
+        if let Some((log, board)) = &self.event_sink {
+            let card_row = board.upgrade().and_then(|board| board.card(card).ok());
+            let project = card_row
+                .as_ref()
+                .map(|card| card.project_id.as_str())
+                .unwrap_or_default();
+            log.record(
+                crate::event_memory::Scope {
+                    project,
+                    profile: "",
+                    session: None,
+                    card: Some(card),
+                },
+                kind,
+                body,
+                key,
+            );
+        }
+    }
+
+    /// Write the intent first. The tool may run only after this returns.
+    pub fn begin_intent(
+        &self,
+        card_id: &str,
+        attempt_id: &str,
+        tool: &str,
+        args: &str,
+        revision_before: &str,
+    ) -> Result<Intent, JournalError> {
+        let intent = self
+            .storage
+            .begin_intent(card_id, attempt_id, tool, args, revision_before)?;
+        self.record(
+            card_id,
+            "journal.intent",
+            serde_json::json!({
+                "id":intent.id,"attempt":intent.attempt_id,"tool":intent.tool,
+                "arguments":crate::event_memory::parse_body(&intent.args)
+            }),
+            Some(&format!("journal-intent:{}", intent.id)),
+        );
+        Ok(intent)
+    }
+
+    /// Write the observed outcome after the tool replies.
+    pub fn finish_intent(
+        &self,
+        intent_id: &str,
+        exit_status: i32,
+        revision_after: &str,
+        log_handle: &str,
+    ) -> Result<Outcome, JournalError> {
+        let outcome =
+            self.storage
+                .finish_intent(intent_id, exit_status, revision_after, log_handle)?;
+        if let Some((log, _)) = &self.event_sink {
+            log.record_decision(
+                &format!("journal-intent:{intent_id}"),
+                None,
+                None,
+                "journal.outcome",
+                serde_json::json!(outcome),
+            );
+        }
+        Ok(outcome)
+    }
+
+    pub fn record_check(&self, check: &Check) -> Result<(), JournalError> {
+        self.storage.record_check(check)?;
+        self.record(
+            &check.card_id,
+            "journal.check",
+            serde_json::json!(check),
+            None,
+        );
+        Ok(())
+    }
+
+    pub fn ask(&self, card_id: &str, prompt: &str) -> Result<Question, JournalError> {
+        let question = self.storage.ask(card_id, prompt)?;
+        self.record(
+            card_id,
+            "journal.question",
+            serde_json::json!(question),
+            Some(&format!("journal-question:{}", question.id)),
+        );
+        Ok(question)
+    }
+
+    pub fn answer(&self, id: &str, answer: &str) -> Result<(), JournalError> {
+        self.storage.answer(id, answer)?;
+        if let Some((log, _)) = &self.event_sink {
+            log.record_decision(
+                &format!("journal-question:{id}"),
+                None,
+                None,
+                "journal.answer",
+                serde_json::json!({"id":id,"answer":answer}),
+            );
+        }
+        Ok(())
+    }
+
     pub fn scratch(name: &str) -> std::path::PathBuf {
         let root = scratch_root();
         std::fs::create_dir_all(&root).ok();
