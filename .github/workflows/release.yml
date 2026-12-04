@@ -147,6 +147,13 @@ jobs:
           node-version: '24'
           cache: npm
           cache-dependency-path: web/package-lock.json
+      - name: Free runner disk space
+        run: |
+          # The Flatpak SDKs and a full release build in /run/build do not fit
+          # on a default runner. Remove preinstalled toolchains it does not use.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
       - name: Set up the Flatpak SDK
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
