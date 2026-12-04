@@ -1,4 +1,6 @@
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm781');
 const {json} = require('./_shared.cjs');
 const {chatOpen, composer, conv, fakeChat, noOverflow} = require('./orchestrator.cjs').helpers;
 
@@ -22,7 +24,7 @@ async function mockQueue(t) {
   let next = 0, rows = [];
   const calls = [];
   const at = '2026-12-02T12:00:00Z';
-  await t.page.route(/\/api\/sessions\/[^/]+\/(inject|injections)(\/[^/]+)?$/, route => {
+  await fake(t.page).route(['POST /api/sessions/{session}/inject', 'GET /api/sessions/{session}/injections', 'DELETE /api/sessions/{session}/injections/{id}', 'PATCH /api/sessions/{session}/injections/{id}'], route => {
     const req = route.request(), [, session, action, id] = /\/sessions\/([^/]+)\/([^/]+)(?:\/([^/]+))?$/.exec(new URL(req.url()).pathname);
     const method = req.method(), payload = req.postDataJSON();
     if (method === 'GET') return json(route, rows.filter(row => row.session_id === session));
@@ -42,7 +44,7 @@ async function mockQueue(t) {
       }
     }
     return json(route, {id});
-  });
+  }, {url: /\/api\/sessions\/[^/]+\/(inject|injections)(\/[^/]+)?$/});
   return {calls, deliver(text) {
     const row = rows.find(row => row.text === text);
     row.state = 'delivered'; row.delivered_at = at;
@@ -101,7 +103,7 @@ module.exports = suite('m781', [
     const card = {...seed, status: 'running'};
     await t.page.addInitScript(installStreams);
     const queue = await mockQueue(t);
-    await t.page.route(`**/api/cards/${card.id}`, r => json(r, card));
+    await fake(t.page).route(['GET /api/cards/{card}'], r => json(r, card), {url: `**/api/cards/${card.id}`});
     await t.open();
     await t.openDrawer(card.title);
     await streamReady(t, 'card');

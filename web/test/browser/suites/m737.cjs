@@ -8,7 +8,9 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 const {suite, assert} = require('../lib.cjs');
-const {json} = require('./_shared.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm737');
+const {json, emptyCardRead} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 const {conv, composer, chatOpen, noOverflow} = H;
 
@@ -104,7 +106,7 @@ function png(w, h) {
 const IMG = png(480, 240);
 function fakeImage(t) {
   const rec = {id: 'att-m737', session_id: 'ses-x', name: 'chart.png', mime: 'image/png', size: IMG.length, sha256: 'a'.repeat(64), path: '/state/attachments/ses-x/att-m737', created_at: REC_AT, kind: 'generated'};
-  t.page.route(/\/api\/attachments\/att-m737(\/content)?$/, r => (r.request().url().endsWith('/content') ? r.fulfill({status: 200, contentType: 'image/png', body: IMG}) : json(r, rec)));
+  fake(t.page).route(['GET /api/attachments/{id}', 'GET /api/attachments/{id}/content'], r => (r.request().url().endsWith('/content') ? r.fulfill({status: 200, contentType: 'image/png', body: IMG}) : json(r, rec)), {url: /\/api\/attachments\/att-m737(\/content)?$/});
 }
 const LONG = 'This answer is long on purpose, so that it wraps over several lines in the text column. Every wrapped line must start at the left edge of the text column, under the first word, and never under the nick or the time. '.repeat(2);
 const SENT = {id: 41, direction: 'sent', sender: 'orchestrator', recipients: ['reader'], channel: null, reply_to: null, body_excerpt: 'Please read **the report**.', files: []};
@@ -240,14 +242,14 @@ module.exports = suite('m737', [
     await t.page.addInitScript(() => { try { const k = 'entropy.operator.v2'; if (sessionStorage.getItem('m737c')) return; sessionStorage.setItem('m737c', '1'); const o = JSON.parse(localStorage.getItem(k) || '{}'); localStorage.setItem(k, JSON.stringify({...o, chatDensity: 'compact'})); } catch {} });
     const p = t.data.projectId, at = '2026-12-01T10:00:00Z';
     const cards = [{id: 'card-m737-ran', project_id: p, title: 'Card in compact', body: '', status: 'review', priority: 1, dependencies: [], created_at: at}];
-    const S = {id: 'ses-m737-run', agent: 'coder', project: p, goal: 'card run', status: 'completed', created_at: at, updated_at: at};
+    const S = {id: 'ses-m737-run', agent: 'coder', project: p, profile_id: 'general', goal: 'card run', status: 'completed', created_at: at, updated_at: at};
     const entries = [{at, role: 'user', text: 'Fix the login form.'}, {at, role: 'assistant', text: 'I will read the **form** first.'},
       {at, role: 'tool', text: JSON.stringify({name: 'read', arguments: {path: 'web/login.svelte'}, output: '     1\t<form>\n'})}, {at, role: 'assistant', text: 'Done.'}];
-    t.page.route(/\/api\/board\?/, r => json(r, {cards, decisions: []}));
-    t.page.route(new RegExp(`/api/projects/${p}/cards(\\?.*)?$`), r => json(r, cards));
-    t.page.route(/\/api\/cards\/card-m737-ran(\/[a-z-]+)?$/, r => { const u = r.request().url(); return json(r, /\/(events|patch|attempts)$/.test(u) ? [] : u.endsWith('card-m737-ran') ? cards[0] : u.endsWith('/best-of') ? null : {}); }); // a card with no best-of batch reads null, as the controller answers
-    t.page.route(/\/api\/checks\/card-m737-ran$/, r => json(r, []));
-    t.page.route(/\/api\/cards\/card-m737-ran\/transcript(\?.*)?$/, r => json(r, {session: S, runs: [S.id], entries}));
+    fake(t.page).route(['GET /api/board'], r => json(r, {cards, decisions: []}), {url: /\/api\/board\?/});
+    fake(t.page).route(['GET /api/projects/{project}/cards'], r => json(r, cards), {url: new RegExp(`/api/projects/${p}/cards(\\?.*)?$`)});
+    fake(t.page).route(['GET /api/cards/{card}', 'GET /api/cards/{card}/attempts', 'GET /api/cards/{card}/best-of', 'GET /api/cards/{card}/budget', 'GET /api/cards/{card}/children', 'GET /api/cards/{card}/events', 'GET /api/cards/{card}/patch', 'GET /api/cards/{card}/workspace', 'GET /api/cards/{id}/spending'], r => { const empty = emptyCardRead(r); if (empty) return empty; const u = r.request().url(); return json(r, /\/(events|patch|attempts)$/.test(u) ? [] : u.endsWith('card-m737-ran') ? cards[0] : u.endsWith('/best-of') ? null : {}); }, {url: /\/api\/cards\/card-m737-ran(\/[a-z-]+)?$/}); // a card with no best-of batch reads null, as the controller answers
+    fake(t.page).route(['GET /api/checks/{card}'], r => json(r, []), {url: /\/api\/checks\/card-m737-ran$/});
+    fake(t.page).route(['GET /api/cards/{card}/transcript'], r => json(r, {session: S, runs: [S.id], entries}), {url: /\/api\/cards\/card-m737-ran\/transcript(\?.*)?$/});
     await t.open({view: 'board'}); await t.openDrawer('Card in compact');
     const tr = t.page.locator('[data-card-transcript]'); await tr.locator('[data-transcript-count]').waitFor();
     if ((await tr.getAttribute('open')) === null) await tr.locator('summary').click();
@@ -262,7 +264,7 @@ module.exports = suite('m737', [
     // Sessions view, same setting.
     H.fakeChat(t, {sessions: [H.SESS('ses-m737s', 'Session in compact', 'completed')], transcript: {'ses-m737s': [{at, role: 'user', text: 'status?'},
       {at, role: 'tool', text: JSON.stringify({name: 'git_status', arguments: {}, output: ' M src/lib.rs\n'})}, {at, role: 'assistant', text: 'One file changed.'}]}});
-    t.page.route(/\/api\/sessions\/ses-m737s\/injections$/, r => json(r, []));
+    fake(t.page).route(['GET /api/sessions/{session}/injections'], r => json(r, []), {url: /\/api\/sessions\/ses-m737s\/injections$/});
     if (t.vp.width <= 760) await t.page.getByRole('button', {name: 'Close inspector'}).click().catch(() => {});
     await t.go('sessions'); await t.page.getByRole('button', {name: /Session in compact/}).first().click();
     const sl = t.page.locator('ol.transcript'); await sl.locator('[data-line-head]').first().waitFor();

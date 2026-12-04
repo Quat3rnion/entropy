@@ -1,4 +1,6 @@
 const {suite, assert, Skip} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm780');
 const {json} = require('./_shared.cjs');
 const {noOverflow} = require('./orchestrator.cjs').helpers;
 
@@ -11,16 +13,16 @@ async function mock(t, initial, role = 'operator') {
   const pub = {number: 17, url, policy: 'approval', forge: 'GitHub', state: initial, candidate_revision: sha};
   const card = {...seed, status: 'review', publish: pub};
   const calls = [], path = `/api/cards/${card.id}`;
-  await t.page.route('**/api/auth/state', r => json(r, {required: true, has_users: true, principal: {id: 'reviewer', name: 'Rae', role}}));
-  await t.page.route('**/api/board?*', r => json(r, {cards: t.data.cards.map(c => c.id === card.id ? card : c), decisions: []}));
-  await t.page.route(`**${path}`, r => json(r, card));
-  await t.page.route(`**${path}/publish/*`, r => {
+  await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required: true, env_forced: false, has_users: true, principal: {id: 'reviewer', name: 'Rae', role}}));
+  await fake(t.page).route(['GET /api/board'], r => json(r, {cards: t.data.cards.map(c => c.id === card.id ? card : c), decisions: []}), {url: '**/api/board?*'});
+  await fake(t.page).route(['GET /api/cards/{card}'], r => json(r, card), {url: `**${path}`});
+  await fake(t.page).route(['POST /api/cards/{card}/publish/abandon', 'POST /api/cards/{card}/publish/retry'], r => {
     const action = r.request().url().split('/').at(-1);
     calls.push({action, payload: r.request().postDataJSON()});
     pub.state = action === 'retry' ? 'requested' : 'abandoned';
     pub.reason = null;
     return json(r, pub);
-  });
+  }, {url: `**${path}/publish/*`});
   return {card, pub, calls};
 }
 

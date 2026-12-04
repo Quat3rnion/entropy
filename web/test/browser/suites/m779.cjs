@@ -1,5 +1,7 @@
 // Stateful review and settings mocks: all writes stay inside the browser route fixtures.
 const {suite, assert, Skip} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm779');
 const {json} = require('./_shared.cjs');
 const {noOverflow} = require('./orchestrator.cjs').helpers;
 
@@ -28,16 +30,16 @@ async function mock(t, {role = 'operator', policy = 'patch_only'} = {}) {
   if (!fixture) throw new Skip('needs a seeded review card');
   const card = {...fixture}, state = reviewOf(policy), calls = [], settingsWrites = [];
   const cardPath = `/api/cards/${card.id}`;
-  await t.page.route('**/api/auth/state', r => json(r, {required: true, has_users: true, principal: {id: 'rae', name: 'Rae', role}}));
-  await t.page.route('**/api/projects/*/settings', async r => {
+  await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required: true, env_forced: false, has_users: true, principal: {id: 'rae', name: 'Rae', role}}));
+  await fake(t.page).route(['GET /api/projects/{project}/settings', 'PATCH /api/projects/{project}/settings'], async r => {
     if (r.request().method() === 'PATCH') {
       settingsWrites.push(r.request().postDataJSON());
       state.publish_policy = settingsWrites.at(-1).publish_policy;
     }
     return json(r, {project_id: card.project_id, publish_policy: state.publish_policy, enforced_by: 'controller'});
-  });
-  await t.page.route(`**${cardPath}`, r => json(r, card));
-  await t.page.route(`**${cardPath}/review/**`, r => {
+  }, {url: '**/api/projects/*/settings'});
+  await fake(t.page).route(['GET /api/cards/{card}'], r => json(r, card), {url: `**${cardPath}`});
+  await fake(t.page).route(['POST /api/cards/{card}/review/approve', 'GET /api/cards/{card}/review/comments', 'POST /api/cards/{card}/review/comments', 'PATCH /api/cards/{card}/review/comments/{id}', 'POST /api/cards/{card}/review/request-changes'], r => {
     const method = r.request().method(), action = new URL(r.request().url()).pathname.slice(`${cardPath}/review/`.length);
     if (method === 'GET') return json(r, state);
     const payload = r.request().postDataJSON();
@@ -61,7 +63,7 @@ async function mock(t, {role = 'operator', policy = 'patch_only'} = {}) {
     state.publish_requested = {attempt_id: current, policy: state.publish_policy};
     for (const comment of state.comments) comment.resolved_at = at;
     return json(r, card);
-  });
+  }, {url: `**${cardPath}/review/**`});
   return {card, state, calls, settingsWrites};
 }
 

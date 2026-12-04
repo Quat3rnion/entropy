@@ -65,6 +65,18 @@ async function discover() {
   return d;
 }
 
+// The read-only rule: non-GET /api requests are aborted and recorded unless ALLOW_WRITES=1. Every context of a test needs it.
+// A request for an operation that is not in the controller's route catalogue fails the test too (fake-controller.cjs).
+function blockWrites(ctx, writes = []) {
+  const fc = require('./fake-controller.cjs');
+  return ctx.route('**/api/**', route => {
+    const m = route.request().method(), u = new URL(route.request().url());
+    if (u.pathname.startsWith('/api/') && !fc.resolve(m, u.pathname)) fc.state.current?.push(`${fc.state.suite}: ${m} ${u.pathname} is not in the controller's route catalogue`);
+    if (m !== 'GET' && !ALLOW_WRITES) { writes.push(`${m} ${route.request().url()}`); return route.abort('blockedbyclient'); }
+    return route.continue();
+  });
+}
+
 class Skip extends Error { constructor(why) { super(why); this.skip = true; } }
 const results = [];
 async function runTest(browser, data, def, vpName) {
@@ -93,11 +105,7 @@ async function runTest(browser, data, def, vpName) {
   const probe = m => /\/api\/(skills|mcp)(\?.*)?$/.test(m.location().url || '') || (/\/api\/(projects\/[^/]+\/(sections|stalled|goals|profiles(\/choices)?|spending(\/(cards|chat))?)|(cards|sessions)\/[^/]+\/spending|providers(\/[^/]+\/auth|\/presets(\/oauth)?)?|tools|chat\/attachments|model-routes|memory\/[a-z]+|schedules|notifications|extensions|lsp|concurrency|readiness|plugins(\/receipts)?|registry\/[a-z]+(\/[a-z]+)?|permissions\/pending|agents\/definitions\/global|interactions|workstations|messages(\/threads)?)(\?.*)?$/.test(m.location().url || '') && /status of 404/.test(m.text()));
   const upkeepProbe = m => /\/api\/projects\/[^/]+\/(skills-hub|profiles\/[^/]+\/user-model)$/.test(m.location().url || '') && /status of 404/.test(m.text());
   page.on('console', m => { if (m.type() === 'error' && !probe(m) && !upkeepProbe(m) && !(def.allowResourceErrors && /Failed to load resource|status of/.test(m.text()))) errors.push('console: ' + m.text() + (m.location().url ? ' @ ' + m.location().url : '')); });
-  await ctx.route('**/api/**', route => {
-    const m = route.request().method();
-    if (m !== 'GET' && !ALLOW_WRITES) { writes.push(`${m} ${route.request().url()}`); return route.abort('blockedbyclient'); }
-    return route.continue();
-  });
+  await blockWrites(ctx, writes);
   const t = {
     page, ctx, data, vp, vpName, browser, assert, BASE,
     async open({view, project = data.projectId, query = ''} = {}) {
@@ -122,9 +130,13 @@ async function runTest(browser, data, def, vpName) {
       const row = page.locator('table.data').getByRole('button', {name: title ?? data.cards.find(c => c.status !== 'archived').title, exact: true}).first();
       await row.click(); await page.getByRole('complementary', {name: 'Card inspector'}).waitFor(); await page.waitForTimeout(150);
     },
-    errors, writes
+    errors, writes,
+    // Contract failures of the shared fake controller (fake-controller.cjs). They fail the test even with allowErrors.
+    contract: []
   };
+  require('./fake-controller.cjs').state.current = t.contract;
   try { await def.fn(t); } catch (e) { if (e && e.skip) { rec.status = 'skip'; rec.note = e.message; } else { rec.status = 'fail'; rec.note = (e && e.message || String(e)).split('\n').slice(0, 6).join('\n    '); } }
+  if (t.contract.length) { rec.status = 'fail'; rec.note = 'route catalogue contract: ' + [...new Set(t.contract)].join(' | ') + (rec.note ? '\n    ' + rec.note : ''); }
   if (rec.status === 'pass' && writes.length) { rec.status = 'fail'; rec.note = 'blocked write request(s): ' + writes.join(', '); }
   if (rec.status === 'pass' && errors.length && !def.allowErrors) { rec.status = 'fail'; rec.note = 'console/page errors: ' + errors.join(' | '); }
   if (rec.status === 'fail' && SHOT_DIR) { try { fs.mkdirSync(SHOT_DIR, {recursive: true}); await page.screenshot({path: path.join(SHOT_DIR, 'FAIL-' + name.replace(/[^a-z0-9]+/gi, '-').slice(0, 80) + '.png')}); } catch { /* ignore */ } }
@@ -167,6 +179,7 @@ async function runAll(suites) {
   try {
     for (const s of suites) {
       console.log(`# suite ${s.name}`);
+      require('./fake-controller.cjs').state.suite = s.name;
       for (const def of s.tests) {
         const vps = def.viewports ?? [null];
         for (const vp of vps) {
@@ -186,4 +199,4 @@ async function runAll(suites) {
   return c.fail ? 1 : 0;
 }
 
-module.exports = {Skip, BASE, VIEWPORTS, VIEWS, ALLOW_WRITES, assert, suite, runAll, rectOf, overlapArea, coveredShare, getJson};
+module.exports = {blockWrites, Skip, BASE, VIEWPORTS, VIEWS, ALLOW_WRITES, assert, suite, runAll, rectOf, overlapArea, coveredShare, getJson};

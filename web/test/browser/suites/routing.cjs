@@ -2,6 +2,8 @@
 // The controller is MOCKED with small stateful fakes (page.route), so the read-only pass writes nothing and the suite also runs on a controller without
 // model routing. WRITE tests use the real endpoints on a SCRATCH controller that has /api/model-routes (skipped when it answers 404).
 const {suite, assert, BASE, getJson, coveredShare} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'routing');
 const {json} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 const {fakeAgents, fakeProviders, fakeChat, PV, PRESETS, SESS, composer, conv, chatOpen, send, cc, panel, pick, openCombo} = H;
@@ -18,7 +20,7 @@ const PROV = [
 
 function fakeRoutes(t, {seed = [], failPost = '', failDelete = '', status = 200} = {}) {
   const st = {list: seed.map(x => JSON.parse(JSON.stringify(x))), posts: [], deletes: [], gets: 0, failPost, failDelete};
-  t.page.route(/\/api\/model-routes(\/[^/?]+)?(\?.*)?$/, async r => {
+  fake(t.page).route(['GET /api/model-routes', 'POST /api/model-routes', 'DELETE /api/model-routes/{key}'], async r => {
     const req = r.request(), m = req.method(), key = decodeURIComponent(new URL(req.url()).pathname.split('/')[3] ?? '');
     if (status !== 200) return json(r, {error: 'not found'}, status);
     if (m === 'GET' && !key) { st.gets++; return json(r, st.list); }
@@ -29,7 +31,7 @@ function fakeRoutes(t, {seed = [], failPost = '', failDelete = '', status = 200}
   });
   return st;
 }
-const authFake = (t, seed) => t.page.route(/\/api\/providers(\/[^/?]+)?(\/(auth|test))?$/, async r => {
+const authFake = (t, seed) => fake(t.page).route(['GET /api/providers', 'GET /api/providers/{id}/auth'], async r => {
   const u = new URL(r.request().url()), parts = u.pathname.split('/').filter(Boolean).slice(2), id = parts[0], sub = parts[1];
   if (!id) return json(r, seed);
   const p = seed.find(x => x.id === id); if (sub === 'auth') return json(r, p?.auth.var === 'CL_KEY' ? {status: 'missing', source: 'env:CL_KEY'} : {status: 'present'});
@@ -48,7 +50,7 @@ const form = t => t.page.locator('#mr-form');
 // ---- chat ----
 function chatWith(t, handler, opts = {}) {
   const st = fakeChat(t, {sessions: [], ...opts});
-  t.page.route(/\/api\/chat$/, async r => {
+  fake(t.page).route(['POST /api/chat'], async r => {
     const body = JSON.parse(r.request().postData() || '{}'); if (body.input === '/help') return r.fallback();
     st.calls.push(body); const out = handler(body); return json(r, out.__status ? {error: out.error} : out, out.__status ?? 200);
   });

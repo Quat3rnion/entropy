@@ -1,4 +1,6 @@
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm778');
 const {json} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 
@@ -44,12 +46,12 @@ module.exports = suite('m778', [
     const id = t.data.cards.find(c => c.status !== 'archived').id;
     const wait = {pr: 12, url: PR, for: 'checks', checks: {passed: 3, total: 5, failed: 0, pending: 2}};
     const parked = c => ({...c, status: 'blocked', waiting_on_forge: wait});
-    await t.page.route(/\/api\/board\?/, async r => {
+    await fake(t.page).route(['GET /api/board'], async r => {
       const response = await r.fetch();
       const body = await response.json();
       return json(r, {...body, cards: body.cards.map(c => c.id === id ? parked(c) : c)});
-    });
-    await t.page.route(new RegExp(`/api/cards/${id}$`), async r => json(r, parked(await (await r.fetch()).json())));
+    }, {url: /\/api\/board\?/});
+    await fake(t.page).route(['GET /api/cards/{card}'], async r => json(r, parked(await (await r.fetch()).json())), {url: new RegExp(`/api/cards/${id}$`)});
     await t.open({view: 'board'});
     await t.page.getByRole('button', {name: 'Kanban', exact: true}).click();
     const tile = t.page.locator(`[data-card="${id}"]`);

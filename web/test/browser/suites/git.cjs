@@ -2,6 +2,8 @@
 // The read-only pass runs against the SCRATCH controller's real git checkout (scratch.sh builds a fixture history) and, where a state is impractical
 // to produce read-only (an unmerged refusal, a dirty worktree, a stash), against small page.route mocks. WRITE tests change the real scratch checkout.
 const {suite, assert, BASE} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'git');
 const {json} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 const {pick} = H;
@@ -16,27 +18,27 @@ const repo = async t => { const r = await call('GET', `/git/overview?project=${P
 const tab = (t, name) => t.page.locator('#git-' + name);
 // Mocked tests give the project a directory in the loaded project list, so the page asks the (mocked) git routes. Without it the page knows
 // there is no checkout and asks nothing, which is right on a host like the live one and is tested on its own below.
-const withDir = t => t.page.route(/\/api\/projects$/, async r => { const list = await (await r.fetch()).json(); return json(r, list.map(p => ({...p, directory: p.directory || '/srv/mock-checkout'}))); });
+const withDir = t => fake(t.page).route(['GET /api/projects'], async r => { const list = await (await r.fetch()).json(); return json(r, list.map(p => ({...p, directory: p.directory || '/srv/mock-checkout'}))); });
 const at = new Date(Date.now() - 3600e3).toISOString();
 const ROW = (sha, parents, o = {}) => ({sha: sha.padEnd(40, '0'), short_sha: sha.slice(0, 7), parents: parents.map(p => p.padEnd(40, '0')), subject: `Commit ${sha}`, author: 'Ana', email: 'ana@example.invalid', at, refs: [], files_changed: 1, insertions: 2, deletions: 1, ...o});
 
 module.exports = suite('git', [
   // ================= no directory =================
   {name: 'git: Git is a main view before GitLab; with no enrolled directory it says so, says what to do, and links to Project location', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => { await withDir(t);
-    await t.page.route(/\/api\/git\/.*$/, r => json(r, {error: 'the project has no enrolled directory'}, 400)); await git(t);
+    await fake(t.page).route(['GET /api/git/overview'], r => json(r, {error: 'the project has no enrolled directory'}, 400)); await git(t);
     const tabs = await t.page.locator('nav[aria-label=Views] [data-view]').evaluateAll(es => es.map(e => e.textContent.trim())); assert.equal(tabs[tabs.indexOf('Git') + 1], 'GitLab'); assert.equal(tabs[tabs.indexOf('Git') - 1], 'Files');
     const e = t.page.locator('[data-git-nodir]'); await e.waitFor(); assert.match(await e.innerText(), /No directory is enrolled[\s\S]*Project location[\s\S]*the project has no enrolled directory \(400\)/); assert.equal(await t.page.locator('#git-timeline').count(), 0, 'tabs shown with no checkout');
     await t.shot(`git-nodir-${t.vpName}.png`); await noOverflow(t); await e.getByRole('button', {name: 'Open Project location'}).click(); await t.page.waitForTimeout(300); assert.ok(await t.page.getByRole('heading', {name: /Project location|Creating a project/}).first().isVisible());
   }},
   {name: 'git: when the loaded project list says no directory is enrolled, no git request is made; Ask the controller again asks and shows its answer', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const gets = []; await t.page.route(/\/api\/projects$/, async r => { const res = await r.fetch(); const list = await res.json(); return json(r, list.map(p => ({...p, directory: null}))); });
-    await t.page.route(/\/api\/git\/.*$/, r => { gets.push(r.request().url()); return json(r, {error: 'the project has no enrolled directory'}, 400); });
+    const gets = []; await fake(t.page).route(['GET /api/projects'], async r => { const res = await r.fetch(); const list = await res.json(); return json(r, list.map(p => ({...p, directory: null}))); });
+    await fake(t.page).route(['GET /api/git/overview'], r => { gets.push(r.request().url()); return json(r, {error: 'the project has no enrolled directory'}, 400); });
     await t.open(); await t.page.waitForTimeout(600); await t.go('git'); await t.page.locator('[data-git-nodir]').waitFor(); assert.match(await t.page.locator('[data-git-error]').innerText(), /git was not asked/);
     await t.page.waitForTimeout(400); assert.equal(gets.length, 0, 'git was asked: ' + gets.join()); await t.shot(`git-nodir-list-${t.vpName}.png`); await noOverflow(t);
     await t.page.locator('[data-git-recheck]').click(); await t.page.waitForFunction(() => /The controller said/.test(document.querySelector('[data-git-error]')?.textContent ?? '')); assert.equal(gets.length, 1); assert.match(gets[0], /\/api\/git\/overview/);
   }},
   {name: 'git: a directory that is not a repository and any other git error are alerts with the controller text', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => { await withDir(t);
-    await t.page.route(/\/api\/git\/overview.*$/, r => json(r, {error: 'not a git repository: fatal: not a git repository (or any of the parent directories): .git'}, 400)); await git(t);
+    await fake(t.page).route(['GET /api/git/overview'], r => json(r, {error: 'not a git repository: fatal: not a git repository (or any of the parent directories): .git'}, 400)); await git(t);
     const e = t.page.locator('[data-git-error]'); await e.waitFor(); assert.equal(await e.getAttribute('role'), 'alert'); assert.match(await e.innerText(), /not a git repository\. [\s\S]*not a git repository: fatal/);
   }},
 
@@ -85,9 +87,9 @@ module.exports = suite('git', [
   {name: 'git commit: the commit diff is untrusted text (HTML in a patch never renders); a truncated patch says so; a controller error is an alert', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => { await withDir(t);
     const tl = {commits: [ROW('aaa1111', ['bbb2222'], {refs: [{name: 'main', kind: 'head'}, {name: 'v1', kind: 'tag'}]}), ROW('bbb2222', ['ccc3333']), ROW('ccc3333', [])], graph: [], has_more: false, branch: 'main'};
     tl.graph = tl.commits.map(c => ({sha: c.sha, parents: c.parents, refs: c.refs}));
-    await t.page.route(/\/api\/git\/overview.*$/, r => json(r, {status: {branch: 'main', upstream: null, ahead: 0, behind: 0, dirty_files: 0, head: 'aaa1111'}, timeline: tl, branches: [], stashes: []}));
-    await t.page.route(/\/api\/git\/timeline.*$/, r => json(r, tl)); await t.page.route(/\/api\/git\/branches.*$/, r => json(r, []));
-    await t.page.route(/\/api\/git\/commit.*$/, r => { const sha = new URL(r.request().url()).searchParams.get('sha'); return sha.startsWith('bbb') ? json(r, {error: 'git failed: fatal: bad object'}, 400) : json(r, {summary: {sha, files: [{path: 'web/x.html', insertions: 1, deletions: 0, binary: false}, {path: 'logo.png', insertions: 0, deletions: 0, binary: true}], truncated: true}, patch: 'diff --git a/web/x.html b/web/x.html\n--- a/web/x.html\n+++ b/web/x.html\n@@ -0,0 +1 @@\n+<script>window.__gitPwned=1</script><img src=x onerror="window.__gitPwned=2">\n'}); });
+    await fake(t.page).route(['GET /api/git/overview'], r => json(r, {status: {branch: 'main', upstream: null, ahead: 0, behind: 0, dirty_files: 0, head: 'aaa1111'}, timeline: tl, branches: [], stashes: []}));
+    await fake(t.page).route(['GET /api/git/timeline'], r => json(r, tl)); await fake(t.page).route(['GET /api/git/branches', 'POST /api/git/branches'], r => json(r, []));
+    await fake(t.page).route(['GET /api/git/commit'], r => { const sha = new URL(r.request().url()).searchParams.get('sha'); return sha.startsWith('bbb') ? json(r, {error: 'git failed: fatal: bad object'}, 400) : json(r, {summary: {sha, files: [{path: 'web/x.html', insertions: 1, deletions: 0, binary: false}, {path: 'logo.png', insertions: 0, deletions: 0, binary: true}], truncated: true}, patch: 'diff --git a/web/x.html b/web/x.html\n--- a/web/x.html\n+++ b/web/x.html\n@@ -0,0 +1 @@\n+<script>window.__gitPwned=1</script><img src=x onerror="window.__gitPwned=2">\n'}); });
     await git(t); await t.page.locator('[data-commit="aaa1111"] .git-open').click(); const d = t.page.locator('[data-git-commit]'); await d.locator('.udiff').waitFor();
     assert.match(await d.locator('.udiff').innerText(), /<script>window\.__gitPwned=1<\/script>/); assert.equal(await d.locator('.udiff script, .udiff img').count(), 0); assert.equal(await t.page.evaluate(() => window.__gitPwned ?? 0), 0);
     assert.match(await d.locator('[data-diff-truncated]').innerText(), /longer than 256 KB/); assert.match(await d.locator('[data-file="logo.png"]').innerText(), /binary/); assert.match(await d.innerText(), /HEAD -> main[\s\S]*tag v1/);
@@ -97,12 +99,12 @@ module.exports = suite('git', [
   // ================= branches =================
   {name: 'git branches: local and remote-tracking groups, current marker, upstream with ahead/behind, last commit and worktree path; the unavailable operations are named', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => { await withDir(t);
     const card = C(t);
-    await t.page.route(/\/api\/git\/branches.*$/, r => json(r, [
+    await fake(t.page).route(['GET /api/git/branches', 'POST /api/git/branches'], r => json(r, [
       {name: 'main', current: true, head: 'aaa1111', upstream: 'origin/main', ahead: 2, behind: 1, last_commit_subject: 'Ship it', last_commit_at: at, last_commit_author: 'Ana', worktree: '/srv/app'},
       {name: 'feature/x', current: false, head: 'bbb2222', upstream: null, ahead: 0, behind: 0, last_commit_subject: 'WIP', last_commit_at: at, last_commit_author: 'Bo', worktree: null},
       {name: `entropy/${card.id}`, current: false, head: 'ccc3333', upstream: null, ahead: 0, behind: 0, last_commit_subject: 'Card work', last_commit_at: at, last_commit_author: 'worker', worktree: '/arboretum/wt-x'},
       {name: 'origin/main', current: false, head: 'ddd4444', upstream: null, ahead: 0, behind: 0, last_commit_subject: 'Ship it', last_commit_at: at, last_commit_author: 'Ana', worktree: null}]));
-    await t.page.route(/\/api\/git\/overview.*$/, r => json(r, {status: {branch: 'main', upstream: 'origin/main', ahead: 2, behind: 1, dirty_files: 0, head: 'aaa1111'}, timeline: {commits: [], graph: [], has_more: false, branch: 'main'}, branches: [], stashes: []})); await t.page.route(/\/api\/git\/timeline.*$/, r => json(r, {commits: [], graph: [], has_more: false, branch: 'main'}));
+    await fake(t.page).route(['GET /api/git/overview'], r => json(r, {status: {branch: 'main', upstream: 'origin/main', ahead: 2, behind: 1, dirty_files: 0, head: 'aaa1111'}, timeline: {commits: [], graph: [], has_more: false, branch: 'main'}, branches: [], stashes: []})); await fake(t.page).route(['GET /api/git/timeline'], r => json(r, {commits: [], graph: [], has_more: false, branch: 'main'}));
     await git(t); await tab(t, 'branches').click(); const b = t.page.locator('[data-git-branches]'); await b.locator('[data-branch]').first().waitFor();
     assert.deepEqual(await b.locator('[aria-label="Local branches"] [data-branch]').evaluateAll(es => es.map(e => e.dataset.branch)), ['main', `entropy/${card.id}`, 'feature/x']); assert.deepEqual(await b.locator('[aria-label="Remote-tracking branches"] [data-branch]').evaluateAll(es => es.map(e => e.dataset.branch)), ['origin/main']);
     const m = b.locator('[data-branch="main"]'); assert.ok(await m.locator('[data-current-mark]').isVisible()); assert.match(await m.locator('[data-ab]').innerText(), /2 ahead, 1 behind/); assert.equal(await m.locator('[data-worktree-path]').innerText(), '/srv/app'); assert.equal(await m.locator('[data-checkout]').count(), 0);
@@ -111,9 +113,9 @@ module.exports = suite('git', [
   }},
   {name: 'git branches: the name is checked before any request; create, create-and-switch and the switch dialog warn about uncommitted changes; a refused delete shows git\'s words', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => { await withDir(t);
     const posts = []; const list = [{name: 'main', current: true, head: 'a', upstream: null, ahead: 0, behind: 0, last_commit_subject: 's', last_commit_at: at, last_commit_author: 'a', worktree: null}, {name: 'feature/x', current: false, head: 'b', upstream: null, ahead: 0, behind: 0, last_commit_subject: 's', last_commit_at: at, last_commit_author: 'a', worktree: null}];
-    await t.page.route(/\/api\/git\/overview.*$/, r => json(r, {status: {branch: 'main', upstream: null, ahead: 0, behind: 0, dirty_files: 3, head: 'a'}, timeline: {commits: [], graph: [], has_more: false, branch: 'main'}, branches: list, stashes: []}));
-    await t.page.route(/\/api\/git\/timeline.*$/, r => json(r, {commits: [], graph: [], has_more: false, branch: 'main'}));
-    await t.page.route(/\/api\/git\/branches.*$/, r => { if (r.request().method() === 'GET') return json(r, list); const b = JSON.parse(r.request().postData()); posts.push(b);
+    await fake(t.page).route(['GET /api/git/overview'], r => json(r, {status: {branch: 'main', upstream: null, ahead: 0, behind: 0, dirty_files: 3, head: 'a'}, timeline: {commits: [], graph: [], has_more: false, branch: 'main'}, branches: list, stashes: []}));
+    await fake(t.page).route(['GET /api/git/timeline'], r => json(r, {commits: [], graph: [], has_more: false, branch: 'main'}));
+    await fake(t.page).route(['GET /api/git/branches', 'POST /api/git/branches'], r => { if (r.request().method() === 'GET') return json(r, list); const b = JSON.parse(r.request().postData()); posts.push(b);
       if (b.action === 'delete') return json(r, {error: "git failed: error: the branch 'feature/x' is not fully merged.\nIf you are sure you want to delete it, run 'git branch -D feature/x'"}, 400);
       if (b.action === 'checkout') return json(r, {error: 'git failed: error: Your local changes to the following files would be overwritten by checkout:\n\tREADME.md'}, 400); list.push({...list[1], name: b.name}); return json(r, {action: b.action, branch: b.name, done: true}); });
     await git(t); await tab(t, 'branches').click(); const b = t.page.locator('[data-git-branches]'); await b.locator('[data-branch]').first().waitFor(); const n = b.locator('[data-branch-name]');
@@ -129,9 +131,9 @@ module.exports = suite('git', [
   // ================= stashes =================
   {name: 'git stashes: rows show ref, message, branch and date; Apply is direct, Pop asks first, Drop is two steps; a conflicted apply shows git\'s words and keeps the stash', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => { await withDir(t);
     const posts = []; let list = [{index: 0, message: 'try a faster parser', branch: 'main', at, sha: 'f'.repeat(40)}, {index: 1, message: 'old idea', branch: 'feature/x', at, sha: 'e'.repeat(40)}];
-    await t.page.route(/\/api\/git\/overview.*$/, r => json(r, {status: {branch: 'main', upstream: null, ahead: 0, behind: 0, dirty_files: 0, head: 'a'}, timeline: {commits: [], graph: [], has_more: false, branch: 'main'}, branches: [], stashes: list}));
-    await t.page.route(/\/api\/git\/timeline.*$/, r => json(r, {commits: [], graph: [], has_more: false, branch: 'main'}));
-    await t.page.route(/\/api\/git\/stashes.*$/, r => { if (r.request().method() === 'GET') return json(r, list); const b = JSON.parse(r.request().postData()); posts.push(b);
+    await fake(t.page).route(['GET /api/git/overview'], r => json(r, {status: {branch: 'main', upstream: null, ahead: 0, behind: 0, dirty_files: 0, head: 'a'}, timeline: {commits: [], graph: [], has_more: false, branch: 'main'}, branches: [], stashes: list}));
+    await fake(t.page).route(['GET /api/git/timeline'], r => json(r, {commits: [], graph: [], has_more: false, branch: 'main'}));
+    await fake(t.page).route(['GET /api/git/stashes', 'POST /api/git/stashes'], r => { if (r.request().method() === 'GET') return json(r, list); const b = JSON.parse(r.request().postData()); posts.push(b);
       if (b.action === 'apply' && b.index === 1) return json(r, {error: 'git failed: CONFLICT (content): Merge conflict in README.md'}, 400);
       if (b.action === 'pop' || b.action === 'drop') list = list.filter(s => s.index !== b.index).map((s, i) => ({...s, index: i})); return json(r, {action: b.action, index: b.index, done: true}); });
     await git(t); await tab(t, 'stashes').click(); const s = t.page.locator('[data-git-stashes]'); await s.locator('[data-stash]').first().waitFor(); assert.match(await s.locator('[data-stash="0"]').innerText(), /stash@\{0\}[\s\S]*try a faster parser[\s\S]*on main/);
@@ -156,11 +158,11 @@ module.exports = suite('git', [
   }},
   {name: 'card worktree: a dirty refusal says why and offers no forced removal; Remove is two steps; saving the run settings sends the other fields unchanged', viewports: ['desktop'], needs: ['project', 'cards'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const card = C(t), calls = []; const br = [{name: 'main', current: true, head: 'a', upstream: null, ahead: 0, behind: 0, last_commit_subject: 's', last_commit_at: at, last_commit_author: 'a', worktree: '/srv'}, {name: 'dev', current: false, head: 'b', upstream: null, ahead: 0, behind: 0, last_commit_subject: 's', last_commit_at: at, last_commit_author: 'a', worktree: null}, {name: `entropy/${card.id}`, current: false, head: 'c', upstream: null, ahead: 0, behind: 0, last_commit_subject: 's', last_commit_at: at, last_commit_author: 'w', worktree: '/arboretum/wt-card'}];
-    await t.page.route(/\/api\/git\/branches.*$/, r => json(r, br)); await withDir(t);
-    await t.page.route(new RegExp(`/api/cards/${card.id}/(worktree|execution)(\\?.*)?$`), r => { const req = r.request(), u = req.url(); calls.push({m: req.method(), u: u.split('/api')[1], body: req.postData() ? JSON.parse(req.postData()) : null});
+    await fake(t.page).route(['GET /api/git/branches', 'POST /api/git/branches'], r => json(r, br)); await withDir(t);
+    await fake(t.page).route(['GET /api/cards/{card}/execution', 'PUT /api/cards/{card}/execution', 'DELETE /api/cards/{card}/worktree', 'GET /api/cards/{card}/worktree'], r => { const req = r.request(), u = req.url(); calls.push({m: req.method(), u: u.split('/api')[1], body: req.postData() ? JSON.parse(req.postData()) : null});
       if (/execution/.test(u)) return req.method() === 'GET' ? json(r, {card_id: card.id, model: 'm-1', provider: null, skills: ['review'], tool_allow: ['read'], credential_scope: null, worktree: false, base_branch: null, revision: 4}) : json(r, {...JSON.parse(req.postData()), card_id: card.id, revision: 5});
       if (req.method() === 'DELETE') return json(r, {error: 'the worktree has 2 uncommitted file(s); commit or stash them, or pass force'}, 400);
-      return json(r, {card_id: card.id, path: '/arboretum/wt-card', branch: `entropy/${card.id}`, base_branch: 'main', existing: true}); });
+      return json(r, {card_id: card.id, path: '/arboretum/wt-card', branch: `entropy/${card.id}`, base_branch: 'main', existing: true}); }, {url: new RegExp(`/api/cards/${card.id}/(worktree|execution)(\\?.*)?$`)});
     await t.open(); await t.openDrawer(card.title); await t.page.locator('#insp-workspace').click(); const w = t.page.locator('[data-card-worktree]'); await w.locator('[data-worktree]').waitFor();
     assert.equal(await w.locator('[data-worktree-path]').innerText(), '/arboretum/wt-card'); assert.match(await w.locator('[data-worktree-state]').innerText(), /listed by git for this card's branch/); assert.equal(calls.filter(c => /worktree/.test(c.u)).length, 0);
     await w.locator('[data-worktree-show]').click(); await w.locator('[data-worktree-base]').waitFor(); assert.equal(await w.locator('[data-worktree-base]').innerText(), 'main');

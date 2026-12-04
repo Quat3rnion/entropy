@@ -1,4 +1,6 @@
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm784');
 const {json} = require('./_shared.cjs');
 const {noOverflow, composer} = require('./orchestrator.cjs').helpers;
 
@@ -8,17 +10,17 @@ const cardRoutes = async (t, extra = {}) => {
   const project = t.data.projectId;
   let row = {spend, limits: {limit_usd: 10}, warning: true, paused: 'Project limit reached ($10.00 USD).', ...extra};
   let allowed = 0;
-  await t.page.route(`**/api/projects/${project}/spending/cards`, r => json(r, {[card.id]: row}));
-  await t.page.route(`**/api/cards/${card.id}/spending`, r => {
+  await fake(t.page).route(['GET /api/projects/{id}/spending/cards'], r => json(r, {[card.id]: row}), {url: `**/api/projects/${project}/spending/cards`});
+  await fake(t.page).route(['GET /api/cards/{id}/spending', 'PUT /api/cards/{id}/spending'], r => {
     if (r.request().method() === 'PUT') row = {...row, limits: r.request().postDataJSON()};
     return json(r, row);
-  });
-  await t.page.route(`**/api/cards/${card.id}/spending/resume`, r => {
+  }, {url: `**/api/cards/${card.id}/spending`});
+  await fake(t.page).route(['POST /api/cards/{id}/spending/resume'], r => {
     assert.equal(r.request().method(), 'POST');
     allowed++;
     row = {...row, paused: null, unsaved_child_edits: false};
     return json(r, {resumed: true});
-  });
+  }, {url: `**/api/cards/${card.id}/spending/resume`});
   return {card, current: () => row, allowed: () => allowed};
 };
 
@@ -45,10 +47,10 @@ module.exports = suite('m784', [
   {name: 'm784 save lifetime and daily project limits and the unpriced policy', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
     const {projectId} = t.data;
     let limits = {limit_usd: null, daily_limit_usd: null, block_unpriced: false};
-    await t.page.route(`**/api/projects/${projectId}/spending`, r => {
+    await fake(t.page).route(['GET /api/projects/{id}/spending', 'PUT /api/projects/{id}/spending'], r => {
       if (r.request().method() === 'PUT') limits = r.request().postDataJSON();
       return json(r, {limits, spend, daily_spend: spend});
-    });
+    }, {url: `**/api/projects/${projectId}/spending`});
     await t.open({view: 'settings'});
     await t.page.getByRole('button', {name: 'Spending limits', exact: true}).click();
     const form = t.page.getByRole('form', {name: 'Project spending limits'});
@@ -63,7 +65,7 @@ module.exports = suite('m784', [
   }},
   {name: 'm784 viewer can read but cannot change limits or resume', viewports: ['desktop'], needs: ['cards'], fn: async t => {
     const {card} = await cardRoutes(t);
-    await t.page.route('**/api/auth/state', r => json(r, {required: true, has_users: true, principal: {id: 'viewer', name: 'Viewer', role: 'viewer'}}));
+    await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required: true, env_forced: false, has_users: true, principal: {id: 'viewer', name: 'Viewer', role: 'viewer'}}));
     await t.open();
     await t.openDrawer(card.title);
     const drawer = t.page.getByRole('complementary', {name: 'Card inspector'});
@@ -91,12 +93,12 @@ module.exports = suite('m784', [
   }},
   {name: 'm784 show chat spend beside context and display a project refusal', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
     const project = t.data.projectId;
-    await t.page.route(`**/api/context?project=${project}`, r => json(r, {
+    await fake(t.page).route(['GET /api/context'], r => json(r, {
       scope: 'chat', scope_id: project, model: 'Fixed rates', tokens: 800, window: 10000,
       recorded_at: '2026-01-01T00:00:00Z'
-    }));
-    await t.page.route(`**/api/projects/${project}/spending/chat`, r => json(r, {spend}));
-    await t.page.route('**/api/chat/stream', r => r.fulfill({
+    }), {url: `**/api/context?project=${project}`});
+    await fake(t.page).route(['GET /api/projects/{id}/spending/chat'], r => json(r, {spend}), {url: `**/api/projects/${project}/spending/chat`});
+    await fake(t.page).route(['POST /api/chat/stream'], r => r.fulfill({
       status: 200, contentType: 'text/event-stream',
       body: 'event: error\ndata: "Project limit ($8.00 USD): recorded spend is at least $8.00, 2 calls unpriced. An operator can raise the limit."\n\n'
     }));

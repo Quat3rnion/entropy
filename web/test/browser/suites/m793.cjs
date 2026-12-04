@@ -1,4 +1,6 @@
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm793');
 const {json} = require('./_shared.cjs');
 const {noOverflow} = require('./orchestrator.cjs').helpers;
 
@@ -11,16 +13,16 @@ async function mock(t, role = 'operator') {
   const run = {card_id: 'card-runbook-fixture', host_id: host.id, name: 'apt-upgrade', dry_run, state: 'awaiting_approval'};
   const calls = [];
   let current = host;
-  await t.page.route('**/api/auth/state', r => json(r, {required: true, has_users: true, principal: {id: role, name: role, role}}));
-  await t.page.route('**/api/hosts', r => json(r, current ? [current] : []));
-  await t.page.route('**/api/hosts/keys', r => { calls.push(['keys']); return json(r, ['ops-key']); });
-  await t.page.route('**/api/projects/*/runbooks', r => json(r, [{name: 'apt-upgrade', description: 'Upgrade packages'}]));
-  await t.page.route('**/api/runbooks/dry-run', r => {
+  await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required: true, env_forced: false, has_users: true, principal: {id: role, name: role, role}}));
+  await fake(t.page).route(['GET /api/hosts'], r => json(r, current ? [current] : []));
+  await fake(t.page).route(['GET /api/hosts/keys'], r => { calls.push(['keys']); return json(r, ['ops-key']); });
+  await fake(t.page).route(['GET /api/projects/{project}/runbooks'], r => json(r, [{name: 'apt-upgrade', description: 'Upgrade packages'}]), {url: '**/api/projects/*/runbooks'});
+  await fake(t.page).route(['POST /api/runbooks/dry-run'], r => {
     calls.push(['dry-run', r.request().postDataJSON()]);
     host.pending = [run];
     return json(r, run, 201);
   });
-  await t.page.route(`**/api/runbooks/${run.card_id}/**`, r => {
+  await fake(t.page).route(['POST /api/runbooks/{card}/apply', 'POST /api/runbooks/{card}/approve', 'POST /api/runbooks/{card}/rollback/confirm', 'POST /api/runbooks/{card}/rollback/prepare'], r => {
     const step = r.request().url().split(`${run.card_id}/`).at(-1);
     calls.push([step, r.request().postDataJSON()]);
     if (step === 'approve') run.state = 'approved';
@@ -28,7 +30,7 @@ async function mock(t, role = 'operator') {
     if (step === 'rollback/prepare') { run.state = 'rollback_armed'; return json(r, {run, challenge: 'one-use-fixture'}); }
     if (step === 'rollback/confirm') { run.state = 'rolled_back'; run.reason = null; host.pending = []; host.runs = [run]; }
     return json(r, run);
-  });
+  }, {url: `**/api/runbooks/${run.card_id}/**`});
   return {host, run, calls, empty: () => { current = null; }};
 }
 

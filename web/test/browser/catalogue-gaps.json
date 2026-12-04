@@ -1,0 +1,58 @@
+{
+  "about": "Fields and media types that the controller sends but crates/harness/src/server/openapi.json does not declare yet. fake-controller.cjs adds them before it validates a fixture. Every entry cites the Rust source that sends it. Remove an entry when the route catalogue declares it: test/fake-controller.test.js fails while an entry names a property that the schema already has.",
+  "properties": {
+    "Card": {
+      "publish": {"schema": {"type": "object"}, "source": "crates/harness/src/server.rs:4775 card_with_forge_wait: view[\"publish\"] = row.summary()"},
+      "waiting_on_model": {"schema": {"type": "object"}, "source": "crates/harness/src/server.rs:4781 card_with_forge_wait: view[\"waiting_on_model\"]"},
+      "waiting_on_forge": {"schema": {"type": "object"}, "source": "crates/harness/src/server.rs:4788 card_with_forge_wait: view[\"waiting_on_forge\"] = wait.tool_result()"},
+      "forge_block_reason": {"schema": {"type": "string"}, "source": "crates/harness/src/server.rs:4791 card_with_forge_wait: view[\"forge_block_reason\"]"},
+      "forge_unread": {"schema": {"type": "integer", "minimum": 1}, "source": "crates/harness/src/server.rs:4796 card_with_forge_wait: view[\"forge_unread\"] = count"},
+      "parent_id": {"schema": {"type": "string"}, "source": "crates/harness/src/server.rs:4770 card_with_forge_wait: view[\"parent_id\"]"},
+      "owner": {"schema": {"type": "string"}, "source": "crates/harness/src/server.rs:4771 card_with_forge_wait: view[\"owner\"] = assignment.spec.owner"},
+      "phone_workspace_notice": {"schema": {"type": "string"}, "source": "crates/harness/src/server.rs:4767 card_with_forge_wait: view[\"phone_workspace_notice\"]"}
+    },
+    "Interaction": {
+      "agent": {"schema": {"type": "string"}, "source": "crates/harness/src/interactions.rs:42 struct Interaction: pub agent: String"},
+      "created_at": {"schema": {"type": "string", "format": "date-time"}, "source": "crates/harness/src/interactions.rs:47 struct Interaction: pub created_at"},
+      "answered_at": {"schema": {"type": ["string", "null"], "format": "date-time"}, "source": "crates/harness/src/interactions.rs:48 struct Interaction: pub answered_at: Option<DateTime<Utc>>"}
+    },
+    "AuthSession": {
+      "created_at": {"schema": {"type": "string", "format": "date-time"}, "source": "crates/harness/src/auth.rs:45 struct Session: pub created_at (served by server.rs:390 PostAuthLogin, ok(json!(session)))"}
+    },
+    "AuthSession.principal": {
+      "id": {"schema": {"type": "string"}, "source": "crates/harness/src/auth.rs:36 struct Principal: pub id (inside Session, server.rs:390)"}
+    },
+    "ApprovalDecision": {
+      "agent": {"schema": {"type": "string"}, "source": "crates/harness/src/tool_permissions.rs:686 struct ApprovalRequest (served by server.rs:2015 and 2022, ok(json!(request)))"},
+      "tool": {"schema": {"type": "string"}, "source": "crates/harness/src/tool_permissions.rs:687 struct ApprovalRequest"},
+      "arguments_hash": {"schema": {"type": "string"}, "source": "crates/harness/src/tool_permissions.rs:688 struct ApprovalRequest"},
+      "created_at": {"schema": {"type": "string", "format": "date-time"}, "source": "crates/harness/src/tool_permissions.rs:690 struct ApprovalRequest"},
+      "project": {"schema": {"type": "string"}, "source": "crates/harness/src/tool_permissions.rs:692 struct ApprovalRequest (skipped when None)"},
+      "session": {"schema": {"type": "string"}, "source": "crates/harness/src/tool_permissions.rs:694 struct ApprovalRequest (skipped when None)"},
+      "resources": {"schema": {"type": "array", "items": {"type": "object"}}, "source": "crates/harness/src/tool_permissions.rs:696 struct ApprovalRequest (skipped when empty)"},
+      "remember_options": {"schema": {"type": "array", "items": {"type": "string"}}, "source": "crates/harness/src/tool_permissions.rs:697 struct ApprovalRequest"}
+    },
+    "PluginRecord": {
+      "source": {"schema": {"type": "string"}, "source": "crates/harness/src/plugin_api.rs:117 struct PluginRecord (served by server.rs:5320 record_json)"},
+      "config": {"schema": {}, "source": "crates/harness/src/plugin_api.rs:118 struct PluginRecord: pub config: Value"},
+      "error": {"schema": {"type": ["string", "null"]}, "source": "crates/harness/src/plugin_api.rs:122 struct PluginRecord: pub error: Option<String>"},
+      "installed_at": {"schema": {"type": "string", "format": "date-time"}, "source": "crates/harness/src/plugin_api.rs:123 struct PluginRecord: pub installed_at"},
+      "registrations": {"schema": {"type": "array"}, "source": "crates/harness/src/plugin_package.rs:49 struct PackageInfo, flattened into PluginRecord at plugin_api.rs:125"}
+    },
+    "PluginRecord.manifest": {
+      "description": {"schema": {"type": "string"}, "source": "crates/harness/src/plugin_api.rs:39 struct PluginManifest: pub description"},
+      "scope": {"schema": {"type": "object", "properties": {"type": {"enum": ["global", "project"]}, "id": {"type": "string"}}, "required": ["type"]}, "source": "crates/harness/src/plugin_api.rs:43 struct PluginManifest: pub scope: PluginScope (tag = type, lowercase)"},
+      "settings": {"schema": {"type": "array", "items": {"type": "object"}}, "source": "crates/harness/src/plugin_api.rs:48 struct PluginManifest: pub settings"}
+    }
+  },
+  "content": {
+    "GET /api/attachments/{id}/content": {
+      "200": {
+        "image/png": {"source": "crates/harness/src/server.rs:5210-5214 attachment content: an inline image is served with its own mime type"},
+        "image/jpeg": {"source": "crates/harness/src/server.rs:5210-5214 attachment content: an inline image is served with its own mime type"},
+        "image/gif": {"source": "crates/harness/src/server.rs:5210-5214 attachment content: an inline image is served with its own mime type"},
+        "image/webp": {"source": "crates/harness/src/server.rs:5210-5214 attachment content: an inline image is served with its own mime type"}
+      }
+    }
+  }
+}

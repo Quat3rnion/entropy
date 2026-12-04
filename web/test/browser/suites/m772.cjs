@@ -1,4 +1,6 @@
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm772');
 const {json} = require('./_shared.cjs');
 const {pick} = require('./orchestrator.cjs').helpers;
 
@@ -9,15 +11,15 @@ module.exports = suite('m772', [
   {name: 'm772 Sessions lists only scoped files and sends a multipart file to a selected agent', needs: ['project', 'sessions'], viewports: ['desktop', 'mobile'], fn: async t => {
     const session = t.data.sessions[0];
     let sent = false;
-    await t.page.route('**/api/agents?project=*', r => json(r, {agents: [{name: 'reviewer'}]}));
-    await t.page.route(/\/api\/messages\?/, r => {
+    await fake(t.page).route(['GET /api/agents'], r => json(r, {agents: [{name: 'reviewer'}]}), {url: '**/api/agents?project=*'});
+    await fake(t.page).route(['GET /api/messages'], r => {
       const q = new URL(r.request().url()).searchParams;
       assert.equal(q.get('project'), session.project);
       assert.equal(q.get('session'), session.id);
       assert.equal(q.has('card'), false);
       return json(r, sent ? [transfer('note.txt')] : []);
-    });
-    await t.page.route('**/api/messages', r => {
+    }, {url: /\/api\/messages\?/});
+    await fake(t.page).route(['POST /api/messages'], r => {
       assert.equal(r.request().method(), 'POST');
       assert.match(r.request().headers()['content-type'], /^multipart\/form-data; boundary=/);
       const raw = r.request().postData();
@@ -44,14 +46,14 @@ module.exports = suite('m772', [
   }},
   {name: 'm772 Card Files has card scope, a download, and no send form for a viewer', needs: ['project', 'cards'], fn: async t => {
     const card = t.data.cards.find(c => c.status !== 'archived');
-    await t.page.route('**/api/auth/state', r => json(r, {required: true, has_users: true, principal: {id: 'viewer', name: 'Viewer', role: 'viewer'}}));
-    await t.page.route(/\/api\/messages\?/, r => {
+    await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required: true, env_forced: false, has_users: true, principal: {id: 'viewer', name: 'Viewer', role: 'viewer'}}));
+    await fake(t.page).route(['GET /api/messages'], r => {
       const q = new URL(r.request().url()).searchParams;
       assert.equal(q.get('project'), t.data.projectId);
       assert.equal(q.get('card'), card.id);
       assert.equal(q.has('session'), false);
       return json(r, [transfer('card-result.txt')]);
-    });
+    }, {url: /\/api\/messages\?/});
     await t.open({view: 'board'});
     await t.openDrawer(card.title);
     await t.page.getByRole('tab', {name: 'Files', exact: true}).click();

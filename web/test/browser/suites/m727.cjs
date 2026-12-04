@@ -4,6 +4,8 @@
 // is fed one event at a time through window.__sse as in m726. The board reads GET /api/projects/:id/context once (mocked) and shows a
 // compact meter only on measured cards; the inspector shows a Context row. Writes stay blocked; nothing reaches the controller's chat.
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm727');
 const {json} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 const {conv, composer, chatOpen, noOverflow} = H;
@@ -29,10 +31,10 @@ const ROUTES = [{key: 'orchestrator', project_id: null, primary: {provider_id: '
 // The chat's reads: context snapshot (per scope), providers and routes. Returns the list of context paths read.
 function fakeCtx(t, {ctx = SNAP(4248), providers = [PROV], routes = ROUTES} = {}) {
   const st = {reads: []};
-  t.page.route(/\/api\/context\?/, r => { const q = new URL(r.request().url()).search; st.reads.push(q); return json(r, typeof ctx === 'function' ? ctx(q) : ctx); });
-  t.page.route(/\/api\/providers$/, r => json(r, providers));
-  t.page.route(/\/api\/model-routes$/, r => json(r, routes));
-  t.page.route(/\/api\/model-routes\/orchestrator$/, r => json(r, routes[0] ?? {}));
+  fake(t.page).route(['GET /api/context'], r => { const q = new URL(r.request().url()).search; st.reads.push(q); return json(r, typeof ctx === 'function' ? ctx(q) : ctx); }, {url: /\/api\/context\?/});
+  fake(t.page).route(['GET /api/providers'], r => json(r, providers));
+  fake(t.page).route(['GET /api/model-routes'], r => json(r, routes));
+  fake(t.page).route({op: 'GET /api/model-routes/{key}', params: {key: 'orchestrator'}}, r => json(r, routes[0] ?? {}));
   return st;
 }
 async function open(t, opts = {}) { await t.page.addInitScript(STREAM); H.fakeChat(t, opts.chat ?? {}); const st = fakeCtx(t, opts); await chatOpen(t); return st; }
@@ -110,8 +112,8 @@ module.exports = suite('m727', [
   {name: 'm727 board: one context read per board load; only measured cards carry a compact meter (kanban and list); the inspector has a Context row with the full meter or "not measured"', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], boardMode: 'kanban', allowResourceErrors: true, fn: async t => {
     const cards = t.data.cards.filter(c => c.status !== 'archived'); if (cards.length < 2) throw Object.assign(new Error('needs two cards'), {skip: true});
     const [a, b] = cards; let reads = 0;
-    await t.page.route(/\/api\/projects\/[^/]+\/context$/, r => { reads++; return json(r, {chat: null, cards: {[a.id]: SNAP(240000, 262144, {scope: 'card', scope_id: a.id})}}); });
-    await t.page.route(/\/api\/context\?card=/, r => json(r, null));
+    await fake(t.page).route(['GET /api/projects/{project}/context'], r => { reads++; return json(r, {chat: null, cards: {[a.id]: SNAP(240000, 262144, {scope: 'card', scope_id: a.id})}}); });
+    await fake(t.page).route(['GET /api/context'], r => json(r, null), {url: /\/api\/context\?card=/});
     await t.open(); const tileA = t.page.locator(`.k-card[data-card="${a.id}"]`), tileB = t.page.locator(`.k-card[data-card="${b.id}"]`); await tileA.locator('[data-context-meter]').waitFor();
     assert.equal(await tileA.locator('[data-context-meter]').getAttribute('data-tone'), 'bad'); assert.equal((await tileA.locator('.cm-l').innerText()).trim(), '92%');
     assert.equal(await tileB.locator('[data-context-meter]').count(), 0, 'an unmeasured card shows a meter'); assert.equal(await t.page.locator('.k-card [data-context-meter]').count(), 1);

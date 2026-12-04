@@ -2,6 +2,8 @@
 // Back and Escape behaviour, duplicate controls, 360px). Project lists are MOCKED in the browser where more than one project is
 // needed, so nothing is written to the controller.
 const {suite, assert, VIEWS, coveredShare, rectOf} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'navigation');
 const {json, rects, assertDisjoint} = require('./_shared.cjs');
 
 const stamp = '2026-01-01T00:00:00Z';
@@ -9,7 +11,7 @@ const extra = [
   {id: 'prj-aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa', name: 'Alpha service', created_at: stamp, directory: '/srv/checkouts/alpha-service', git_url: 'git@git.example:org/alpha.git', default_branch: 'main'},
   {id: 'prj-bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb', name: 'Beta docs', created_at: stamp, directory: null, git_url: null, default_branch: null}
 ];
-const mockProjects = (t, list = [...t.data.projects, ...extra]) => t.page.route('**/api/projects', r => r.request().method() === 'GET' ? json(r, list) : r.continue());
+const mockProjects = (t, list = [...t.data.projects, ...extra]) => fake(t.page).route(['GET /api/projects'], r => r.request().method() === 'GET' ? json(r, list) : r.continue());
 const items = t => t.rail().locator('.proj-item');
 const search = t => t.rail().getByRole('searchbox', {name: 'Search projects'});
 const active = t => t.page.evaluate(() => { const e = document.activeElement; return e ? (e.dataset?.project || e.id || e.tagName) : ''; });
@@ -65,11 +67,11 @@ module.exports = suite('navigation', [
     assert.deepEqual(await form.getByRole('group', {name: 'Project action'}).getByRole('button').allInnerTexts(), ['Create', 'Enroll', 'Clone']); await noOverflow(t); await t.shot(`sw-create-${t.vpName}.png`);
   }},
   {name: 'rail switcher states: empty controller, failed read and loading are visible and keep the create actions (mocked)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    await t.page.route('**/api/projects', r => r.request().method() === 'GET' ? json(r, []) : r.continue()); await t.open({project: ''});
+    await fake(t.page).route(['GET /api/projects'], r => r.request().method() === 'GET' ? json(r, []) : r.continue()); await t.open({project: ''});
     assert.match(await t.rail().innerText(), /The controller has no projects yet\. Create one on the Projects page/); assert.equal(await t.rail().locator('#rail-all-projects').count(), 1); assert.equal(await t.rail().locator('.proj-list').count(), 0);
-    await t.page.unroute('**/api/projects'); await t.page.route('**/api/projects', r => r.request().method() === 'GET' ? json(r, {error: 'database is locked'}, 500) : r.continue()); await t.open({project: ''});
+    await fake(t.page).unroute(['GET /api/projects']); await fake(t.page).route(['GET /api/projects'], r => r.request().method() === 'GET' ? json(r, {error: 'database is locked'}, 500) : r.continue()); await t.open({project: ''});
     assert.match(await t.rail().locator('.note.bad[role=alert]').innerText(), /Could not read projects from the controller: .*database is locked/); await t.shot('sw-error.png');
-    await t.page.unroute('**/api/projects'); let release; const gate = new Promise(r => { release = r; }); await t.page.route('**/api/projects', async r => { if (r.request().method() !== 'GET') return r.continue(); await gate; return r.continue(); });
+    await fake(t.page).unroute(['GET /api/projects']); let release; const gate = new Promise(r => { release = r; }); await fake(t.page).route(['GET /api/projects'], async r => { if (r.request().method() !== 'GET') return r.continue(); await gate; return r.continue(); });
     await t.page.goto(t.BASE); await t.page.locator('.topbar').waitFor(); assert.match(await t.rail().innerText(), /Loading projects/); release();
   }},
   {name: 'rail switcher: long names and paths truncate inside the rail, nothing overflows (mocked)', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {

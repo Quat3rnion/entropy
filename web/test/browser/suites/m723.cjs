@@ -2,6 +2,8 @@
 // border and bottom border because `.empty.left` has no side padding and `.mem-canvas` has none either. These tests measure the rendered text against
 // the panel that holds it, so any empty state or control row that sits flush against a panel edge fails. Reads are mocked or live GETs only.
 const {suite, assert, Skip} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm723');
 const {json} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 
@@ -24,7 +26,7 @@ const assertInset = (m, label, {bottom = false} = {}) => {
   if (bottom) assert.ok(m.bottom >= MIN, `${label}: text is ${m.bottom}px from the panel's bottom border (need ${MIN})`);
 };
 const noOverflow = async t => { const w = await t.page.evaluate(() => document.documentElement.scrollWidth); assert.ok(w <= t.vp.width, 'page overflows horizontally: ' + w); };
-const memEmpty = t => t.page.route(/\/api\/memory\/.*$/, r => {
+const memEmpty = t => fake(t.page).route(['GET /api/memory/graph', 'GET /api/memory/stats'], r => {
   const p = new URL(r.request().url()).pathname;
   if (p.endsWith('/graph')) return json(r, {nodes: [], edges: []});
   if (p.endsWith('/stats')) return json(r, {total: 0, active: 0, superseded: 0, retracted: 0, links: 0, by_kind: {}, by_scope: {}});
@@ -48,7 +50,7 @@ module.exports = suite('m723', [
     assertInset(await inset(t, '.panel > .empty.left p'), 'Select a session', {bottom: true}); await noOverflow(t);
   }},
   {name: 'm723 providers: the empty Queued work state and the Concurrency fieldset are inset from the panel borders', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    t.page.route(/\/api\/queue$/, r => json(r, [])); await H.cc(t, 'Providers');
+    fake(t.page).route(['GET /api/queue'], r => json(r, [])); await H.cc(t, 'Providers');
     const q = t.page.locator('[data-queue-empty]'); await q.waitFor(); assertInset(await inset(t, '[data-queue-empty] p'), 'No queued work', {bottom: true});
     await q.scrollIntoViewIfNeeded(); await t.shot(`m723-queue-empty-${t.vpName}.png`);
     if (await t.page.locator('[data-conc-warn]').count()) assertInset(await inset(t, '[data-conc-warn]'), 'Concurrency warning'); // the explanation is an InfoNote popup since M7.25

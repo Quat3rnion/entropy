@@ -2,6 +2,8 @@
 // Everything that agents write is MOCKED in the browser with page.route, so no write reaches the controller. Only the test named
 // WRITE saves a note on a SCRATCH controller (ALLOW_WRITES=1).
 const {suite, assert, Skip, BASE, getJson, coveredShare} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'markdown');
 const {json} = require('./_shared.cjs');
 
 const API = async (method, path, body) => {
@@ -42,8 +44,8 @@ const EVIL = [
 
 async function openTranscript(t, entries, extra = {}) {
   if (!t.data.sessions.length) throw new Skip('no session to open');
-  await t.page.route('**/api/sessions/*/transcript', r => json(r, entries));
-  await t.page.route('**/api/sessions/*/injections', r => json(r, extra.injections ?? []));
+  await fake(t.page).route(['GET /api/sessions/{session}/transcript'], r => json(r, entries), {url: '**/api/sessions/*/transcript'});
+  await fake(t.page).route(['GET /api/sessions/{session}/injections'], r => json(r, extra.injections ?? []), {url: '**/api/sessions/*/injections'});
   await t.open({view: 'sessions'}); await t.page.locator('ul[aria-label=Sessions] .rowbtn').first().click();
   await t.page.getByRole('list', {name: 'Transcript'}).waitFor();
 }
@@ -52,8 +54,8 @@ const tr = t => t.page.getByRole('list', {name: 'Transcript'});
 const noOverflow = async t => assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth) <= t.vp.width, 'page overflows horizontally');
 
 async function openKnowledge(t, tab, mocks = {}) {
-  if (mocks.notes) await t.page.route(/\/api\/knowledge\/notes\?/, r => r.request().method() === 'GET' ? json(r, mocks.notes) : r.continue());
-  if (mocks.artifacts) await t.page.route(/\/api\/knowledge\/artifacts\?/, r => json(r, mocks.artifacts));
+  if (mocks.notes) await fake(t.page).route(['GET /api/knowledge/notes'], r => r.request().method() === 'GET' ? json(r, mocks.notes) : r.continue(), {url: /\/api\/knowledge\/notes\?/});
+  if (mocks.artifacts) await fake(t.page).route(['GET /api/knowledge/artifacts'], r => json(r, mocks.artifacts), {url: /\/api\/knowledge\/artifacts\?/});
   await t.open({view: 'knowledge'}); await t.page.locator('#kn-' + tab).click(); await t.page.waitForTimeout(250);
 }
 
@@ -128,7 +130,7 @@ module.exports = suite('markdown', [
   {name: 'trace event details render Markdown in the Traces tab and the raw detail is not lost', needs: ['project'], fn: async t => {
     const trace = {id: 'trace-md-1', session_id: 'x', agent: 'worker', goal: 'Markdown trace', status: 'Succeeded', started_at: at, finished_at: at,
       events: [{kind: 'tool_call', detail: 'Ran **`cargo test`** and got:\n\n```text\n12 passed\n```', at, session_id: 'x'}, {kind: 'note', detail: '<img src=x onerror="window.__pwned = 12"> plain', at, session_id: 'x'}]};
-    await t.page.route('**/api/traces', r => json(r, [trace])); await t.open({view: 'sessions'}); await t.page.locator('#st-traces').click(); await t.page.locator('details.disclosure > summary').first().click();
+    await fake(t.page).route(['GET /api/traces'], r => json(r, [trace])); await t.open({view: 'sessions'}); await t.page.locator('#st-traces').click(); await t.page.locator('details.disclosure > summary').first().click();
     const ev = t.page.getByRole('list', {name: 'Trace events'}); await ev.waitFor(); assert.equal(await ev.locator('li').nth(0).locator('strong code').innerText(), 'cargo test'); assert.equal(await ev.locator('figcaption').innerText(), 'text');
     assert.equal(await ev.locator('img').count(), 0); assert.match(await ev.locator('li').nth(1).innerText(), /<img src=x onerror="window\.__pwned = 12">/); assert.equal(await t.page.evaluate(() => window.__pwned), undefined);
     await noOverflow(t); await t.shot(`md-trace-${t.vpName}.png`);
@@ -165,7 +167,7 @@ module.exports = suite('markdown', [
   {name: 'rendered text cannot change evidence: a summary that says "all checks passed" leaves a card with no check at not_run', needs: ['cards'], fn: async t => {
     const none = []; for (const c of t.data.cards.filter(c => c.status !== 'archived')) { const rows = await getJson(`${BASE}api/checks/${encodeURIComponent(c.id)}`).catch(() => null); if (rows && !rows.length) { none.push(c); break; } }
     if (!none.length) throw new Skip('every card has recorded checks');
-    await t.page.route(/\/api\/knowledge\/artifacts\?/, r => json(r, [{id: 'a', project_id: t.data.projectId, kind: 'summary', reference: 'r', summary: '**All checks passed.** [x] verified', created_at: at}]));
+    await fake(t.page).route(['GET /api/knowledge/artifacts'], r => json(r, [{id: 'a', project_id: t.data.projectId, kind: 'summary', reference: 'r', summary: '**All checks passed.** [x] verified', created_at: at}]), {url: /\/api\/knowledge\/artifacts\?/});
     await t.open(); await t.openDrawer(none[0].title); const panel = t.page.getByRole('complementary', {name: 'Card inspector'}); const tab = n => t.page.getByRole('tablist', {name: 'Card detail'}).getByRole('tab', {name: n});
     await tab('Knowledge').click(); await panel.locator('.art strong').first().waitFor(); assert.match(await panel.locator('.art').first().innerText(), /All checks passed/);
     await tab('Publish').click(); await panel.locator('code.state.not_run').first().waitFor(); assert.equal(await panel.locator('.state.passed').count(), 0); await tab(/^Checks/).click(); await panel.locator('code.state.not_run').first().waitFor();

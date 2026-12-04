@@ -1,4 +1,6 @@
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm799');
 const {json} = require('./_shared.cjs');
 
 const viewports = ['desktop', 'mobile'];
@@ -24,18 +26,18 @@ async function pick(t, name, value) {
 module.exports = suite('m799', [
   {name: 'm799 evidence and acceptance stay in the selected profile', viewports, needs: ['project'], fn: async t => {
     let rows = [proposed];
-    await t.page.route('**/api/projects/*/profiles', route => json(route, {profiles, schedules: []}));
-    await t.page.route(/\/api\/sessions\?project=/, route => json(route, [
-      {id: 'session-one', goal: 'General chat', profile_id: 'general', status: 'completed'},
-      {id: 'session-two', goal: 'Specialist chat', profile_id: 'specialist', status: 'completed'}
-    ]));
-    await t.page.route('**/profiles/general/user-model', route => json(route, {facts: rows, jobs: [], auto_accept: false}));
-    await t.page.route('**/profiles/specialist/user-model', route => json(route, {facts: [], jobs: [], auto_accept: false}));
-    await t.page.route('**/profiles/general/user-model/facts/fact-one', route => {
+    await fake(t.page).route(['GET /api/projects/{project}/profiles'], route => json(route, {profiles, schedules: []}), {url: '**/api/projects/*/profiles'});
+    await fake(t.page).route(['GET /api/sessions'], route => json(route, [
+      {id: 'session-one', agent: 'coder', project: t.data.projectId, goal: 'General chat', profile_id: 'general', status: 'completed', created_at: '2026-12-01T10:00:00Z', updated_at: '2026-12-01T10:00:00Z'},
+      {id: 'session-two', agent: 'coder', project: t.data.projectId, goal: 'Specialist chat', profile_id: 'specialist', status: 'completed', created_at: '2026-12-01T10:00:00Z', updated_at: '2026-12-01T10:00:00Z'}
+    ]), {url: /\/api\/sessions\?project=/});
+    await fake(t.page).route(['GET /api/projects/{project}/profiles/{id}/user-model'], route => json(route, {facts: rows, jobs: [], auto_accept: false}), {url: '**/profiles/general/user-model'});
+    await fake(t.page).route(['GET /api/projects/{project}/profiles/{id}/user-model'], route => json(route, {facts: [], jobs: [], auto_accept: false}), {url: '**/profiles/specialist/user-model'});
+    await fake(t.page).route(['PUT /api/projects/{project}/profiles/{id}/user-model/facts/{fact}'], route => {
       assert.equal(route.request().method(), 'PUT');
       rows = [{...proposed, ...route.request().postDataJSON()}];
       return json(route, rows[0]);
-    });
+    }, {url: '**/profiles/general/user-model/facts/fact-one'});
     await t.open({view: 'memory'});
     const panel = t.page.locator('[data-user-model]');
     await panel.getByText('Prefers tabular summaries.', {exact: true}).waitFor();
@@ -59,25 +61,25 @@ module.exports = suite('m799', [
     });
     const scan = {version, review: 'review-one', content: 'Example skill text.', diff: '',
       findings: [{code: 'invisible_unicode', line: 5, blocked: false, detail: 'This line contains invisible characters.'}]};
-    await t.page.route('**/api/projects/*/profiles', route => json(route, {profiles, schedules: []}));
-    await t.page.route('**/api/projects/*/skills-hub', route => json(route, listing()));
-    await t.page.route('**/skills-hub/catalogue/entry/preview', route => json(route, scan));
-    await t.page.route('**/skills-hub/catalogue/entry/install', route => {
+    await fake(t.page).route(['GET /api/projects/{project}/profiles'], route => json(route, {profiles, schedules: []}), {url: '**/api/projects/*/profiles'});
+    await fake(t.page).route(['GET /api/projects/{project}/skills-hub'], route => json(route, listing()), {url: '**/api/projects/*/skills-hub'});
+    await fake(t.page).route(['POST /api/projects/{project}/skills-hub/catalogue/{entry}/preview'], route => json(route, scan), {url: '**/skills-hub/catalogue/entry/preview'});
+    await fake(t.page).route(['POST /api/projects/{project}/skills-hub/catalogue/{entry}/install'], route => {
       calls.push(route.request().postDataJSON());
       installed = [{id: 'skill', name: 'summaries', version, update: next, grants: ['general'], uses: 1, completed: 1, failed: 0}];
       proposals = [{id: 'improve', skill_id: 'skill', base: version, reason: 'Keep failed checks distinct.', status: 'proposed'}];
       return json(route, installed[0], 201);
-    });
-    await t.page.route('**/skills-hub/installed/skill/update-preview', route => json(route, {...scan,
-      version: next, findings: [], diff: '--- Installed\n+++ Proposed\n@@ -1 +1 @@\n-Old text\n+New text\n'}));
-    await t.page.route('**/skills-hub/proposals/improve', route => {
+    }, {url: '**/skills-hub/catalogue/entry/install'});
+    await fake(t.page).route(['POST /api/projects/{project}/skills-hub/installed/{id}/update-preview'], route => json(route, {...scan,
+      version: next, findings: [], diff: '--- Installed\n+++ Proposed\n@@ -1 +1 @@\n-Old text\n+New text\n'}), {url: '**/skills-hub/installed/skill/update-preview'});
+    await fake(t.page).route(['POST /api/projects/{project}/skills-hub/proposals/{id}'], route => {
       const body = route.request().postDataJSON();
       if (body.action === 'approve') {
         calls.push(body); proposals = [{...proposals[0], status: 'accepted'}]; return json(route, {status: 'accepted'});
       }
       return json(route, {...scan, review: 'review-three', version: improved, findings: [],
         diff: '--- Installed\n+++ Proposed\n@@ -1 +1 @@\n-Old text\n+Report unknown checks separately.\n'});
-    });
+    }, {url: '**/skills-hub/proposals/improve'});
     await t.open({view: 'skills'});
     await t.page.getByRole('tab', {name: 'Skills Hub', exact: true}).click();
     const hub = t.page.locator('[data-skills-hub]');
@@ -107,9 +109,9 @@ module.exports = suite('m799', [
     ]);
   }},
   {name: 'm799 older controller has an honest unavailable state', viewports, needs: ['project'], fn: async t => {
-    await t.page.route('**/api/projects/*/profiles', route => json(route, {profiles, schedules: []}));
-    await t.page.route('**/profiles/general/user-model', route => json(route, {error: 'not found'}, 404));
-    await t.page.route('**/projects/*/skills-hub', route => json(route, {error: 'not found'}, 404));
+    await fake(t.page).route(['GET /api/projects/{project}/profiles'], route => json(route, {profiles, schedules: []}), {url: '**/api/projects/*/profiles'});
+    await fake(t.page).route(['GET /api/projects/{project}/profiles/{id}/user-model'], route => json(route, {error: 'not found'}, 404), {url: '**/profiles/general/user-model'});
+    await fake(t.page).route(['GET /api/projects/{project}/skills-hub'], route => json(route, {error: 'not found'}, 404), {url: '**/projects/*/skills-hub'});
     await t.open({view: 'memory'});
     await t.page.getByText('This controller has no operator facts endpoint.', {exact: false}).waitFor();
     await t.go('skills');

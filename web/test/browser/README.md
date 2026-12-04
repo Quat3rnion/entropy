@@ -13,9 +13,38 @@ WITH_WRITES=1 test/browser/scratch.sh                  # then also run the WRITE
 ## Safety: writes are off by default
 
 Every context aborts non-GET `/api` requests and the test fails if one is attempted. Tests that
-show error or accepted states mock the response in the browser (`page.route`), so the server is
+show error or accepted states mock the response in the browser (the shared fake controller, see below), so the server is
 not touched. Set `ALLOW_WRITES=1` only for a scratch controller. `seed.cjs` writes through the
 API and must only target a scratch controller.
+
+## Shared fake controller
+
+Suites do not call `page.route` for `/api`. They register fixtures through `fake-controller.cjs` by operation: the method and
+path template of the controller's route catalogue (`crates/harness/src/server/openapi.json`).
+
+```
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm729');
+fake(t.page).route(['GET /api/queue', 'DELETE /api/queue/{id}'], r => json(r, ...));
+fake(t.page).route({op: 'GET /api/model-routes/{key}', params: {key: 'orchestrator'}}, handler);
+fake(t.page).route(['GET /api/board'], handler, {url: /\/api\/board\?/});   // narrowed to a query or one ID
+fake(t.page).unroute(['GET /api/queue', 'DELETE /api/queue/{id}']);         // the same operations as the route call
+```
+
+Rules:
+
+- An operation that is not in the catalogue fails at registration. A page request for an `/api` path that is not in the
+  catalogue fails the test, also when no fixture answers it.
+- Every fake response is validated with ajv against the operation's response schema. Object schemas are closed: a
+  missing required field, a wrong type and an extra field fail. A status or content type that the operation does not
+  declare fails. The failure names the suite (`m729 via orchestrator` for a helper of another suite file), the operation
+  and the JSON path, and it fails the test even with `allowErrors`.
+- Schemas that the catalogue leaves untyped (`{}`) accept any JSON value.
+- `catalogue-gaps.json` lists the fields and media types that the controller sends but the catalogue does not declare yet.
+  Each entry cites its Rust source. `npm test` fails when the catalogue declares an entry, so remove it then.
+- `route.continue()` and `route.fallback()` go to the next handler and then to the harness write guard, so the read-only
+  rule still applies. `route.fetch()` with a non-GET method fails unless `ALLOW_WRITES=1`.
+- `npm test` (`test/fake-controller.test.js`) fails when a suite calls `page.route` for `/api` directly.
 
 ## Pointing it at a scratch controller
 

@@ -2,6 +2,8 @@
 // status, so a test can move a card to done between two polls without writing anything to the controller. The battery turns the
 // celebration off (lib.cjs); these tests set `celebrate: true` to turn it on, except the "setting off" test.
 const {suite, assert, Skip} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm738');
 const {json} = require('./_shared.cjs');
 const {noOverflow, cc} = require('./orchestrator.cjs').helpers;
 
@@ -18,14 +20,14 @@ async function board(t, {n = 1, start = 'review', hidden = false} = {}) {
   const over = Object.fromEntries(targets.map(c => [c.id, start]));
   const st = {flipped: false, after: 0};
   await t.page.addInitScript(COUNT_SHOWS);
-  await t.page.route(/\/api\/board\?/, async r => {
+  await fake(t.page).route(['GET /api/board'], async r => {
     const real = await (await r.fetch()).json();
     const flipped = st.flipped;
     real.cards = (real.cards ?? []).map(c => (over[c.id] ? {...c, status: over[c.id]} : c));
     if (flipped && hidden) await t.page.evaluate(() => { Object.defineProperty(document, 'hidden', {configurable: true, get: () => true}); document.dispatchEvent(new Event('visibilitychange')); });
     await json(r, real);
     if (flipped) st.after++;
-  });
+  }, {url: /\/api\/board\?/});
   return {
     targets,
     async flip(status = 'done') { for (const c of targets) over[c.id] = status; st.flipped = true; st.after = 0; },

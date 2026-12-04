@@ -1,4 +1,6 @@
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm783');
 const {json} = require('./_shared.cjs');
 const {noOverflow} = require('./orchestrator.cjs').helpers;
 
@@ -8,31 +10,31 @@ async function mock(t, role = 'operator') {
   const calls = [], path = `/api/cards/${card.id}`;
   let settings = {publish_policy: 'patch_only', enforced_by: 'controller', plan_mode: false};
   let execution = {revision: 4, plan_mode: null, auto_run: true};
-  await t.page.route('**/api/auth/state', r => json(r, {required: true, has_users: true, principal: {id: 'reviewer', name: 'Rae', role}}));
-  await t.page.route('**/api/board?*', r => json(r, {cards: [card], decisions: []}));
-  await t.page.route(`**/api/projects/${card.project_id}/cards`, r => json(r, [card]));
-  await t.page.route(`**/api/projects/${card.project_id}/settings`, r => {
+  await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required: true, env_forced: false, has_users: true, principal: {id: 'reviewer', name: 'Rae', role}}));
+  await fake(t.page).route(['GET /api/board'], r => json(r, {cards: [card], decisions: []}), {url: '**/api/board?*'});
+  await fake(t.page).route(['GET /api/projects/{project}/cards'], r => json(r, [card]), {url: `**/api/projects/${card.project_id}/cards`});
+  await fake(t.page).route(['GET /api/projects/{project}/settings', 'PATCH /api/projects/{project}/settings'], r => {
     if (r.request().method() !== 'GET') {
       const payload = r.request().postDataJSON();
       calls.push(['settings', payload]); settings = {...settings, ...payload};
     }
     return json(r, settings);
-  });
-  await t.page.route(`**${path}`, r => json(r, card));
-  await t.page.route(`**${path}/run-stream`, r => r.fulfill({status: 204}));
-  await t.page.route(`**${path}/execution`, r => {
+  }, {url: `**/api/projects/${card.project_id}/settings`});
+  await fake(t.page).route(['GET /api/cards/{card}'], r => json(r, card), {url: `**${path}`});
+  await fake(t.page).route(['GET /api/cards/{card}/run-stream'], r => r.fulfill({status: 204}), {url: `**${path}/run-stream`});
+  await fake(t.page).route(['GET /api/cards/{card}/execution', 'PUT /api/cards/{card}/execution'], r => {
     if (r.request().method() === 'PUT') {
       const payload = r.request().postDataJSON();
       calls.push(['execution', payload]); execution = {...payload, revision: 5};
     }
     return json(r, execution);
-  });
-  await t.page.route(`**${path}/plan`, r => {
+  }, {url: `**${path}/execution`});
+  await fake(t.page).route(['PATCH /api/cards/{card}/plan'], r => {
     const payload = r.request().postDataJSON();
     calls.push(['edit', payload]); card.plan = {...card.plan, revision: card.plan.revision + 1, draft: payload.draft};
     return json(r, card.plan);
-  });
-  await t.page.route(`**${path}/plan/*`, r => {
+  }, {url: `**${path}/plan`});
+  await fake(t.page).route(['POST /api/cards/{card}/plan/approve', 'POST /api/cards/{card}/plan/reject'], r => {
     const name = r.request().url().split('/').at(-1), payload = r.request().postDataJSON();
     calls.push([name, payload]); card.plan.revision++;
     if (name === 'approve') {
@@ -42,7 +44,7 @@ async function mock(t, role = 'operator') {
       card.plan.draft.steps = ['A different approach'];
     }
     return json(r, {status: card.status, card_state: card.status, error: null});
-  });
+  }, {url: `**${path}/plan/*`});
   return {card, calls};
 }
 

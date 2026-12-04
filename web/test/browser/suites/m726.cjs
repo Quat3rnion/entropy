@@ -2,6 +2,8 @@
 // incremental rendering, thinking, tool rows, approvals, Stop and auto-scroll are checked step by step; approve and deny are mocked with
 // page.route. Nothing reaches the controller's chat. The live test only opens Chat and reads.
 const {suite, assert} = require('../lib.cjs');
+const {controller} = require('../fake-controller.cjs');
+const fake = target => controller(target, 'm726');
 const {json} = require('./_shared.cjs');
 const H = require('./orchestrator.cjs').helpers;
 const {conv, composer, chatOpen, noOverflow} = H;
@@ -76,7 +78,7 @@ module.exports = suite('m726', [
     await r2.locator('summary').click(); assert.ok(await r2.locator('pre.tc-err').isVisible(), 'error output is not error-toned'); await noOverflow(t); await view(t); await t.shot(`m726-tools-${t.vpName}.png`);
   }},
   {name: 'm726 approval: the card shows tool and arguments; Approve and Deny call the endpoints, show the outcome and disable; an unanswered card says the run continued', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    const posted = []; await t.page.route(/\/api\/permissions\/approvals\/[^/]+\/(approve|deny)$/, r => { posted.push([r.request().method() + ' ' + new URL(r.request().url()).pathname, r.request().postDataJSON()]); return json(r, {state: 'ok'}); });
+    const posted = []; await fake(t.page).route(['POST /api/permissions/approvals/{id}/approve', 'POST /api/permissions/approvals/{id}/deny'], r => { posted.push([r.request().method() + ' ' + new URL(r.request().url()).pathname, r.request().postDataJSON()]); return json(r, {id: r.params.id, state: r.op.key.endsWith('/approve') ? 'approved' : 'denied'}); }, {url: /\/api\/permissions\/approvals\/[^/]+\/(approve|deny)$/});
     await open(t); await ask(t, 'run it'); const a = asst(t); await a.waitFor();
     await ev(t, 'approval', {id: 'c1', name: 'bash', request_id: 'apr-1111', arguments: {command: 'ls -la'}, resources: [{command: 'ls -la'}], remember_options: ['once', 'session', 'project']}); await ev(t, 'approval', {id: 'c2', name: 'write_file', request_id: 'apr-2222', arguments: {path: 'a.txt'}});
     const c1 = a.locator('[data-chat-approval=apr-1111]'), c2 = a.locator('[data-chat-approval=apr-2222]'); await c2.waitFor();
@@ -94,7 +96,7 @@ module.exports = suite('m726', [
     await noOverflow(t); await view(t); await t.shot(`m726-approval-done-${t.vpName}.png`);
   }},
   {name: 'm726 approval: a refused decision is an inline alert with the controller text and the buttons stay usable', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    await t.page.route(/\/api\/permissions\/approvals\/[^/]+\/approve$/, r => json(r, {error: 'approval apr-9 is already decided'}, 409));
+    await fake(t.page).route(['POST /api/permissions/approvals/{id}/approve'], r => json(r, {error: 'approval apr-9 is already decided'}, 409));
     await open(t); await ask(t, 'x'); await ev(t, 'approval', {id: 'c', name: 'bash', request_id: 'apr-9', arguments: {}}); const c = asst(t).locator('[data-chat-approval=apr-9]'); await c.waitFor();
     await c.locator('[data-approve]').click(); const e = c.locator('[data-decision-error]'); await e.waitFor(); assert.equal(await e.getAttribute('role'), 'alert'); assert.match(await e.innerText(), /already decided \(409\)/); assert.ok(!(await c.locator('[data-approve]').isDisabled()));
   }},
