@@ -1,12 +1,12 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {minimumRole} from '../src/lib/auth.js';
+import {requiredRole} from './fixtures/controller-role-lookup.js';
 import {pairCommand, userSettings, userOptions} from '../src/lib/messagingGateway.js';
 
-test('the panel mirrors the controller messaging role', () => {
+test('the panel uses the controller messaging role', () => {
   for (const [method, path] of [['GET', '/messaging'], ['PUT', '/messaging/discord'],
     ['POST', '/messaging/email/pair'], ['PUT', '/messaging/telegram/users/pair-1']]) {
-    assert.equal(minimumRole(method, path), 'operator');
+    assert.equal(requiredRole(method, path), 'operator');
   }
 });
 

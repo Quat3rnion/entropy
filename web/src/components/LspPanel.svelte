@@ -5,7 +5,7 @@
   import {onMount} from 'svelte';
   import {ui, submit, need} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
-  const adminNeed = $derived(need('POST', '/lsp'));
+  const adminNeed = $derived(need('PUT', '/lsp/language'));
   import {api, put, enc} from '../lib/api.js';
   import {lspRows, lspCounts, lspPayload, lspCommandProblem, LSP_STATES} from '../lib/settings.js';
   let data = $state(null), err = $state(''), drafts = $state({}), rowErr = $state({}), saved = $state({});

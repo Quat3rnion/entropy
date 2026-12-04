@@ -98,6 +98,82 @@
         ],
         "type": "object"
       },
+      "AuthSessionInfo": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "viewer",
+              "operator",
+              "admin",
+              "owner"
+            ],
+            "type": "string"
+          },
+          "route_hints": {
+            "items": {
+              "$ref": "#/components/schemas/RouteHint"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "role",
+          "route_hints"
+        ],
+        "type": "object"
+      },
+      "AuthState": {
+        "properties": {
+          "env_forced": {
+            "type": "boolean"
+          },
+          "has_users": {
+            "type": "boolean"
+          },
+          "principal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Principal"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "route_hints": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/RouteHint"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "required",
+          "env_forced",
+          "has_users",
+          "principal",
+          "route_hints"
+        ],
+        "type": "object"
+      },
       "Card": {
         "properties": {
           "body": {
@@ -1216,6 +1292,31 @@
         ],
         "type": "object"
       },
+      "Principal": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "viewer",
+              "operator",
+              "admin",
+              "owner"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "role"
+        ],
+        "type": "object"
+      },
       "Project": {
         "properties": {
           "created_at": {
@@ -1442,6 +1543,34 @@
         "required": [
           "signed_out",
           "vendor_revocation"
+        ],
+        "type": "object"
+      },
+      "RouteHint": {
+        "properties": {
+          "allowed": {
+            "type": "boolean"
+          },
+          "method": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "required": {
+            "enum": [
+              "viewer",
+              "operator",
+              "admin",
+              "owner"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "method",
+          "path",
+          "allowed"
         ],
         "type": "object"
       },
@@ -2218,10 +2347,12 @@
       "get": {
         "parameters": [],
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/AuthSessionInfo"
+                }
               }
             },
             "description": "Successful controller response."
@@ -2327,10 +2458,12 @@
       "get": {
         "parameters": [],
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/AuthState"
+                }
               }
             },
             "description": "Successful controller response."

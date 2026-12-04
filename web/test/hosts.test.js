@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {approvalFor, hostInput, probeInput, toneOf} from '../src/lib/hosts.js';
-import {minimumRole} from '../src/lib/auth.js';
+import {requiredRole} from './fixtures/controller-role-lookup.js';
 
 test('host input uses only selected references and valid SSH fields', () => {
   const form = {name: 'VM', address: 'host.lan', user: 'test', port: 22, tags: 'vm, docker',
@@ -32,6 +32,6 @@ test('approval needs the exact unexpired dry-run identity and operator role', ()
   assert.equal(approvalFor({...run, state: 'unknown'}, Date.parse('2029-12-31')), null);
   assert.equal(toneOf('not_run'), 'unknown');
   assert.equal(toneOf('rollback_offered'), 'bad');
-  assert.equal(minimumRole('GET', '/hosts/keys'), 'operator');
-  assert.equal(minimumRole('POST', '/runbooks/card/rollback/confirm'), 'operator');
+  assert.equal(requiredRole('GET', '/hosts/keys'), 'operator');
+  assert.equal(requiredRole('POST', '/runbooks/card/rollback/confirm'), 'operator');
 });

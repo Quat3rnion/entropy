@@ -548,7 +548,7 @@ export async function loadAuth() {
 // The role the page enforces, or null when sign-in is off (then every action is enabled).
 export const myRole = () => roleOf(ui.auth);
 // The role an action needs that the signed-in user lacks, or ''.
-export const need = (method, path) => needOf(roleOf(ui.auth), method, path);
+export const need = (method, path, options) => needOf(ui.auth, method, path, options);
 // Sign-in and setup throw the controller's error; the form shows it inline. The session itself is the HttpOnly cookie the controller sets.
 export async function signIn(f) {
   const r = await post('/auth/login', credentials(f));

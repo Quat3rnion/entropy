@@ -395,7 +395,11 @@ impl Api {
             GetAuthSession => {
                 let token = query_param(path, "token").unwrap_or_default();
                 match self.controller.auth.session(&token) {
-                    Ok(Some(principal)) => ok(json!(principal)),
+                    Ok(Some(principal)) => {
+                        let mut view = json!(principal);
+                        view["route_hints"] = json!(routes::role_hints(principal.role));
+                        ok(view)
+                    }
                     Ok(None) => (401, json!({"error": "no such session"}).to_string()),
                     Err(err) => bad(&err),
                 }
@@ -4561,6 +4565,7 @@ impl Api {
                 "env_forced": self.require_auth,
                 "has_users": auth.has_users().unwrap_or(false),
                 "principal": me,
+                "route_hints": me.as_ref().map(|me| routes::role_hints(me.role)),
             })),
             PostAuthSetup => {
                 let payload = payload();

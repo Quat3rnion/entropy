@@ -642,12 +642,12 @@ export interface paths {
             requestBody?: never;
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["AuthSessionInfo"];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -785,12 +785,12 @@ export interface paths {
             requestBody?: never;
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["AuthState"];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -18991,6 +18991,20 @@ export interface components {
             /** Format: password */
             token: string;
         };
+        AuthSessionInfo: {
+            id: string;
+            name: string;
+            /** @enum {string} */
+            role: "viewer" | "operator" | "admin" | "owner";
+            route_hints: components["schemas"]["RouteHint"][];
+        };
+        AuthState: {
+            env_forced: boolean;
+            has_users: boolean;
+            principal: components["schemas"]["Principal"] | null;
+            required: boolean;
+            route_hints: components["schemas"]["RouteHint"][] | null;
+        };
         Card: {
             body: string;
             /** Format: date-time */
@@ -19290,6 +19304,12 @@ export interface components {
             provider_id: string;
             reasoning?: number | null;
         };
+        Principal: {
+            id: string;
+            name: string;
+            /** @enum {string} */
+            role: "viewer" | "operator" | "admin" | "owner";
+        };
         Project: {
             /** Format: date-time */
             created_at: string;
@@ -19364,6 +19384,13 @@ export interface components {
             signed_out: true;
             /** @enum {string} */
             vendor_revocation: "revoked" | "not_supported" | "not_signed_in" | "failed";
+        };
+        RouteHint: {
+            allowed: boolean;
+            method: string;
+            path: string;
+            /** @enum {string} */
+            required?: "viewer" | "operator" | "admin" | "owner";
         };
         Session: {
             agent: string;

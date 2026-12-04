@@ -40,7 +40,13 @@ function assertDisjoint(r, names = ['header', 'jobs', 'rail', 'drawer', 'foot'],
 }
 
 const fakeRun = (i, now = new Date().toISOString()) => ({id: `run-mock-${i}`, card_id: `card-mock-${i}`, attempt_id: `attempt-mock-${i}`, worker: `worker-with-a-rather-long-name-${i}`, state: 'active', terminal: null, last_heartbeat: now, failures: 0});
-const json = (route, body, status = 200) => route.fulfill({status, contentType: 'application/json', body: JSON.stringify(body)});
+const {roles} = require('../../fixtures/controller-route-hints.json');
+const json = (route, body, status = 200) => {
+  if (new URL(route.request().url()).pathname === '/api/auth/state' && body?.principal && !body.route_hints) {
+    body = {...body, route_hints: roles[body.principal.role]?.hints ?? null};
+  }
+  return route.fulfill({status, contentType: 'application/json', body: JSON.stringify(body)});
+};
 
 async function explanation(scope, label, text) {
   const button = scope.getByRole('button', {name: label, exact: true});

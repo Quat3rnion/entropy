@@ -368,7 +368,7 @@ operations! {
         ("POST", "/api/auth/login", Public, Json("Credentials"), "200", "AuthSession"),
     }
     GetAuthSession {
-        ("GET", "/api/auth/session", Public),
+        ("GET", "/api/auth/session", Public, NoBody, "200", "AuthSessionInfo"),
     }
     PostAuthRevoke {
         ("POST", "/api/auth/revoke", Viewer),

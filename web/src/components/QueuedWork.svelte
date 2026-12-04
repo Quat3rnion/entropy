@@ -8,7 +8,7 @@
   import {onMount} from 'svelte';
   import {ui, need, submit, projectLabel} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
-  const roleNeed = $derived(need('POST', '/queue'));
+  const roleNeed = $derived(need('POST', '/queue/drain'));
   import {api, post, del, enc} from '../lib/api.js';
   import ErrorDetails from './ErrorDetails.svelte';
   import {plainError} from '../lib/management.js';

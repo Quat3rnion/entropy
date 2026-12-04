@@ -236,7 +236,7 @@ group! {
 group! {
     Auth, |api, call, op| api.handle_auth(op, call.parts, call.body, call.token),
     GetAuthState {
-        ("GET", "/api/auth/state", Public),
+        ("GET", "/api/auth/state", Public, NoBody, "200", "AuthState"),
     }
     PostAuthSetup {
         ("POST", "/api/auth/setup", Public, Json("Credentials"), "200", "AuthSession"),

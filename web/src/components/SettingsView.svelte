@@ -87,7 +87,7 @@
     </nav>
 
     <div class="stack" id="cc-panel">
-    {#if ADMIN_CC.includes(ui.cc) && need('PUT', '/settings')}<p class="note info slim" role="status" data-role-banner>Signed in as <b>{ui.auth.principal?.name}</b> ({ui.auth.principal?.role}). You can read this section. Changes that need the admin role are disabled.<RoleNeed need={need('PUT', '/settings')} what="changes in this section" /></p>{/if}
+    {#if ADMIN_CC.includes(ui.cc) && need('PUT', '/projects/id/settings')}<p class="note info slim" role="status" data-role-banner>Signed in as <b>{ui.auth.principal?.name}</b> ({ui.auth.principal?.role}). You can read this section. Changes that need the admin role are disabled.<RoleNeed need={need('PUT', '/projects/id/settings')} what="changes in this section" /></p>{/if}
     {#if ui.cc === 'health'}
       <section class="panel" aria-labelledby="h-h">
         <header><h2 id="h-h">Controller health</h2>

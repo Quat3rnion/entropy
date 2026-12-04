@@ -3,6 +3,7 @@
 
 use super::{not_found, Api};
 use crate::auth::Role;
+use serde::Serialize;
 
 #[derive(Clone, Copy)]
 pub(super) enum RequestShape {
@@ -426,6 +427,30 @@ pub(super) fn phone_control(method: &str, path: &str) -> Option<NativeControl> {
         .and_then(|route| route.native)
 }
 
+#[derive(Serialize)]
+pub(super) struct RoleHint {
+    method: &'static str,
+    path: &'static str,
+    allowed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required: Option<Role>,
+}
+
+pub(super) fn role_hints(role: Role) -> Vec<RoleHint> {
+    panel_operations()
+        .map(|route| {
+            let needed = route.required_role().unwrap();
+            let allowed = route.is_public() || role >= needed;
+            RoleHint {
+                method: route.method,
+                path: route.path,
+                allowed,
+                required: (!allowed).then_some(needed),
+            }
+        })
+        .collect()
+}
+
 fn ordinary() -> impl Iterator<Item = &'static Route> {
     [
         Authenticated::ROUTES,
@@ -488,5 +513,103 @@ mod tests {
         assert!(prior
             .iter()
             .any(|r| r.method == "PUT" && r.path == "/api/messaging/{platform}"));
+    }
+    #[test]
+    fn panel_role_hints_match_authorization() {
+        use crate::controller::Controller;
+        use serde_json::{json, Map, Value};
+        use std::{path::Path, sync::Arc};
+
+        let controller =
+            Controller::open_fixture(&Controller::scratch("route-role-hints"), 1).unwrap();
+        // The same session store and authorization used by HTTP requests.
+        let mut api = Api::new(Arc::new(controller));
+        api.require_auth = true;
+        let mut fixtures = Map::new();
+        let mut ids: Vec<_> = panel_operations()
+            .flat_map(|route| route.path.split('/').skip(2))
+            .filter(|part| !part.starts_with('{'))
+            .collect();
+        ids.extend([
+            "card-fixture",
+            "provider-123",
+            "name%20with%20spaces",
+            "name%2Fwith%2Fslash",
+        ]);
+        ids.sort_unstable();
+        ids.dedup();
+        let mut paths = std::collections::BTreeMap::new();
+        for route in panel_operations() {
+            for id in &ids {
+                let path = route
+                    .path
+                    .split('/')
+                    .map(|piece| if piece.starts_with('{') { *id } else { piece })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let parts: Vec<_> = path[1..].split('/').collect();
+                let matched = find(route.method, &path, &parts).unwrap();
+                let export = matches!(*id, "card-fixture" | "name%2Fwith%2Fslash")
+                    || matched.path != route.path;
+                *paths.entry((route.method, path)).or_insert(false) |= export;
+            }
+        }
+        for role in [Role::Viewer, Role::Operator, Role::Admin, Role::Owner] {
+            let name = role.key();
+            let auth = &api.controller.auth;
+            auth.set_password(name, role, "route-fixture").unwrap();
+            let session = auth.authenticate(name, "route-fixture").unwrap().unwrap();
+            let token = session.token.as_str();
+            let (status, text) = api.handle_with_auth("GET", "/api/auth/state", "", Some(token));
+            assert_eq!(status, 200);
+            let state: Value = serde_json::from_str(&text).unwrap();
+            let hint_list = state["route_hints"].as_array().unwrap();
+            assert_eq!(hint_list.len(), panel_operations().count());
+            let (status, text) = api.handle("GET", &format!("/api/auth/session?token={token}"), "");
+            assert_eq!(status, 200);
+            let session_payload: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(session_payload["route_hints"], state["route_hints"]);
+            let mut rows = Vec::new();
+            for ((method, path), export) in &paths {
+                // Authorize without calling the handler: some operations would
+                // mutate state, and most generated IDs do not exist.
+                let result = api.authorize(method, path, Some(token));
+                let parts: Vec<_> = path[1..].split('/').collect();
+                let found = panel_operations()
+                    .position(|entry| entry.matches(method, &parts))
+                    .unwrap();
+                let hint = &hint_list[found];
+                let required = result
+                    .as_ref()
+                    .err()
+                    .map(|(status, text)| {
+                        assert_eq!(*status, 403);
+                        serde_json::from_str::<Value>(text).unwrap()["required"].clone()
+                    })
+                    .unwrap_or(Value::Null);
+                assert_eq!(hint["allowed"], result.is_ok(), "{role:?} {method} {path}");
+                assert_eq!(hint["required"], required, "{role:?} {method} {path}");
+                // Keep a representative path for each operation plus every
+                // case in which a reserved word changes the route match.
+                if *export {
+                    rows.push(json!([method, path, required]));
+                }
+            }
+            fixtures.insert(name.into(), json!({"hints":hint_list, "cases":rows}));
+        }
+        let expected = format!(
+            "{}\n",
+            serde_json::to_string(&json!({"roles":fixtures})).unwrap()
+        );
+        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../web/test/fixtures/controller-route-hints.json");
+        if std::env::var("ENTROPY_UPDATE_PANEL_FIXTURES").as_deref() == Ok("1") {
+            std::fs::write(&file, expected).unwrap();
+        } else {
+            assert!(
+                std::fs::read_to_string(&file).is_ok_and(|saved| saved == expected),
+                "panel role fixtures differ; set ENTROPY_UPDATE_PANEL_FIXTURES=1 to regenerate"
+            );
+        }
     }
 }

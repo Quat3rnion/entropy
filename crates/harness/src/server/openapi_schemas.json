@@ -126,5 +126,134 @@
   "PluginEnable": {"type":"object","properties":{"trusted":{"type":"boolean"},"capabilities":{"type":"array","items":{"type":"string"}},"revision":{"type":"string","description":"Required for packages. Must match the proposal revision."},"allow_process":{"type":"boolean","description":"Required and true for process runtimes."}},"required":["trusted","capabilities"]},
   "PluginRecord": {"type":"object","properties":{"manifest":{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"version":{"type":"string"},"capabilities":{"type":"array","items":{"type":"string"}}},"required":["id","name","version"]},"revision":{"type":"string"},"artifact_sha256":{"type":"string"},"runtime":{"enum":["lua","rust-wasm","ts-wasm","ts-process","rust-process"]},"requested_capabilities":{"type":"array","items":{"type":"string"}},"enabled":{"type":"boolean"},"trusted":{"type":"boolean"},"status":{"type":"string"},"panels":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"kind":{"enum":["view","card"]},"html":{"type":"string"}},"required":["id","title","kind","html"]}}},"required":["manifest","enabled","trusted","status"]},
   "PluginPanelCall": {"type":"object","properties":{"revision":{"type":"string"},"panel":{"type":"string"},"method":{"enum":["meta","config","log","storage.get","storage.set","storage.remove"]},"params":{"type":"object","additionalProperties":true}},"required":["revision","panel","method"]},
-  "PluginPanelResult": {"type":"object","properties":{"result":{}},"required":["result"]}
+  "PluginPanelResult": {"type":"object","properties":{"result":{}},"required":["result"]},
+  "RouteHint": {
+    "type": "object",
+    "properties": {
+      "method": {
+        "type": "string"
+      },
+      "path": {
+        "type": "string"
+      },
+      "allowed": {
+        "type": "boolean"
+      },
+      "required": {
+        "type": "string",
+        "enum": [
+          "viewer",
+          "operator",
+          "admin",
+          "owner"
+        ]
+      }
+    },
+    "required": [
+      "method",
+      "path",
+      "allowed"
+    ]
+  },
+  "Principal": {
+    "type": "object",
+    "properties": {
+      "id": {
+        "type": "string"
+      },
+      "name": {
+        "type": "string"
+      },
+      "role": {
+        "type": "string",
+        "enum": [
+          "viewer",
+          "operator",
+          "admin",
+          "owner"
+        ]
+      }
+    },
+    "required": [
+      "id",
+      "name",
+      "role"
+    ]
+  },
+  "AuthSessionInfo": {
+    "type": "object",
+    "properties": {
+      "id": {
+        "type": "string"
+      },
+      "name": {
+        "type": "string"
+      },
+      "role": {
+        "type": "string",
+        "enum": [
+          "viewer",
+          "operator",
+          "admin",
+          "owner"
+        ]
+      },
+      "route_hints": {
+        "type": "array",
+        "items": {
+          "$ref": "#/components/schemas/RouteHint"
+        }
+      }
+    },
+    "required": [
+      "id",
+      "name",
+      "role",
+      "route_hints"
+    ]
+  },
+  "AuthState": {
+    "type": "object",
+    "properties": {
+      "required": {
+        "type": "boolean"
+      },
+      "env_forced": {
+        "type": "boolean"
+      },
+      "has_users": {
+        "type": "boolean"
+      },
+      "principal": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/Principal"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "route_hints": {
+        "anyOf": [
+          {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RouteHint"
+            }
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "required": [
+      "required",
+      "env_forced",
+      "has_users",
+      "principal",
+      "route_hints"
+    ]
+  }
 }
