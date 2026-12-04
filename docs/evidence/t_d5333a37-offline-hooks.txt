@@ -1,0 +1,53 @@
+Task: t_d5333a37
+Base: 2756752; branch: lane/offline-hooks
+
+Both dispatchers already call the shared tool call decision with a run
+context. The decision's custom-command and recipe-check hook branch granted
+HTTP unconditionally. It now uses the same permission check as the agent
+loop. Hook kinds, event data, block reasons, and receipt behavior are unchanged.
+
+The regression exercises controller chat and the recipe run API. A Lua hook
+calls the HTTP SDK with an invalid URL. URL validation confirms that the SDK
+exposes the capability without a network request. The recipe fixture sets the
+project offline after the local model request and before its response, because
+a recipe cannot start inference offline. Each dispatch must emit one successful
+control-hook receipt and preserve the plugin's block reason.
+
+Test wrapper (all Cargo test commands below):
+  BUILD_GATE_NAME=t_d5333a37 \
+    /home/quaternion/Projects/agent-resource-guarding/bin/build-gate.sh quiet \
+    systemd-run --user --collect --wait --pipe -p LimitNOFILE=65536 \
+    --working-directory=/arboretum/entropy-wt/offline-hooks --setenv=PATH \
+    --setenv=NO_PROXY=127.0.0.1,localhost --setenv=no_proxy=127.0.0.1,localhost \
+    --setenv=TMPDIR=/arboretum \
+    --setenv=CARGO_TARGET_DIR=/arboretum/entropy-wt-offline-hooks-target \
+    --setenv=CARGO_BUILD_JOBS=2 --setenv=CARGO_PROFILE_TEST_DEBUG=0 \
+    --setenv=CARGO_PROFILE_DEV_DEBUG=0 \
+    python3 scripts/test-rust-offline-pricing.py <Cargo test command>
+
+RED:
+  cargo test --locked -p harness --test offline_tool_call_hooks -- --nocapture
+  The online cases passed. Both offline cases expected "hook HTTP refused"
+  but observed "hook HTTP allowed". Two tests failed (exit 101).
+  Unexpected default pricing requests: 0.
+
+GREEN:
+  cargo test --locked -p harness --test offline_tool_call_hooks \
+    --test m31_plugins --test m36_web_search --test m42_gap_fixes \
+    --test m91_recipes --test m19_commands --test m65_commands --test m96_plugins
+  43 passed, 0 failed, 4 ignored. Unexpected default pricing requests: 0.
+  Both regression tests confirmed HTTP is available online and refused
+  offline and in local-only mode. Both verified the hook receipt and block
+  reason; the recipe check retained its not_run state.
+
+Workspace:
+  cargo test --workspace --no-fail-fast --locked
+  685 passed, 0 failed, 14 ignored. Unexpected default pricing requests: 0.
+  Restored docs/evidence/M1.5-gate.md, M2.5-gate.txt, and M7.4-gate.md.
+  cargo fmt --all -- --check and git diff --check passed.
+
+Hook call-site audit:
+  rg -n '\.emit\(|emit_with_http|emit_in_context' crates/harness/src
+  POST /api/plugins/emit in server.rs also uses the default HTTP grant, and
+  accepts explicit project-bound events. Filed t_52e94c1a for this separate
+  API path; server.rs was not changed.
