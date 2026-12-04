@@ -18,6 +18,16 @@ earlier checks below used the release worktree before the event-log merge.
 - The browser fixes on main have a separate
   [72-suite local report](t_aa7e1b91-browser.md). It records no failures.
   The browser battery was not repeated on the rebased release branch.
+- `scripts/release-tarball.sh` rebuilt the tarball under `build-gate.sh quiet`.
+  The extracted notice matched the file in Git. The documented user install,
+  health check, first sign-in, provider setup, backup, restore, reinstall,
+  and uninstall passed on a free loopback port.
+- `scripts/release-appimage.sh` rebuilt the AppImage under
+  `build-gate.sh quiet`. The initial smoke could not see the setup
+  window on the virtual display because the desktop selected the host
+  Wayland session. The rerun with `GDK_BACKEND=x11` passed first launch,
+  local mode, health, shutdown on window close, and remote mode.
+  The extracted notice matched the file in Git.
 
 The main baseline log has 725 top-level passes, or 730 if it also counts
 the five passes printed by nested test processes. The release log has
