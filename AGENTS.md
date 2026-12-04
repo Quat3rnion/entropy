@@ -21,13 +21,14 @@
 - One integration test: `TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/<scratch> cargo test -p harness --test <name> -- --nocapture`
 - Format check: `cargo fmt --all -- --check` (format with `cargo fmt --all`)
 - Web: from `web/`, `npm ci`, `npm test`, `npm run build`, `npm run test:browser`
+- Browser suites run only locally, never on GitHub runners.
 - Browser suite is read-only by default: non-GET `/api` requests fail the test. `BASE_URL` selects the target; `test/browser/scratch.sh` builds, seeds and runs against a scratch controller. See `web/test/browser/README.md`.
 - Release install/backup/restore: `scripts/install.sh`, `scripts/backup.sh`, `scripts/restore.sh`. `ENTROPY_SKIP_SYSTEM=1` skips useradd/systemd when testing locally.
 
 ## Environment quirks
 
 - Keep all scratch builds, fixtures and worktrees under `/arboretum`, never `/tmp`. Set `TMPDIR=/arboretum`. Target directories are large; delete old `entropy-*-target` directories before a full suite if disk is tight.
-- `target/` is untracked and there is intentionally no `.gitignore` entry. Do not stage `target/`, `web/node_modules/` or `web/dist/` generated output. Stage `web/package.json`, `web/package-lock.json`, `web/src/` and `web/test/`.
+- Keep `target/`, `web/node_modules/`, and generated Tauri schemas out of Git. Keep `web/dist/` tracked and refresh it when web source changes.
 - The server serves only `/api` by default. Set `ENTROPY_WEB_DIR` to `web/dist` for same-port hosting, or continue to use a separate proxy. The controller needs `ENTROPY_STATE_DIR`, `ENTROPY_LISTEN` and `ENTROPY_CAPACITY`.
 - Agent shells run with `SCHED_IDLE` and the idle I/O class, and child processes inherit both, so every fsync waits behind other host I/O. Run timing tests (m51, m73) as a transient service: `systemd-run --user --collect --wait --pipe -p LimitNOFILE=65536 <cmd>`. A `--scope` still inherits the idle classes. Without `LimitNOFILE` a user unit gets 1024 open files, and the controller and m58 run out of SQLite handles. Start the long-running live host as user units, not from a shell: `systemd-run --user --unit=entropy-live --collect -p WorkingDirectory=$PWD -p LimitNOFILE=65536 -E ENTROPY_STATE_DIR=... -E ENTROPY_LISTEN=... -E ENTROPY_CAPACITY=... $PWD/target/release/entropy-server`, and do the same for the proxy (`entropy-live-proxy`). Restart with `systemctl --user restart entropy-live`.
 - Latest crate versions are required. Check `cargo search <crate> --limit 1` before adding a dependency; workspace pins are already current.
