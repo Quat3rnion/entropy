@@ -196,18 +196,17 @@ pub(crate) fn call(
     let pull = pull(&controller.board, project, &args["pr"]).map_err(ToolError::BadArguments)?;
     let convert = |err: ForgeError| ToolError::Io(err.to_string());
     let reader = Reader::new(controller, project, &pull).map_err(convert)?;
-    let check_permission = || {
-        let permissions = controller
-            .permissions
-            .get(run.agent)
-            .map_err(ToolError::Workspace)?;
-        crate::tool_permissions::ToolCheck::evaluate(&permissions, tool, args, ctx)
-            .map_err(ToolError::Workspace)
+    let check_permission = |previous: Option<&crate::tool_call_policy::ForgeGrant>| {
+        crate::tool_call_policy::forge_permission(
+            &controller.permissions,
+            run.agent,
+            tool,
+            args,
+            ctx,
+            previous,
+        )
     };
-    let initial = check_permission()?;
-    if initial.denied {
-        return Err(ToolError::EgressDenied(tool.to_owned()));
-    }
+    let initial = check_permission(None)?;
     let value = if tool == "forge_status" {
         let status = reader.status(&pull).map_err(convert)?;
         result(&reader, &pull, Some(&status), ToolOutcome::Status, None)
@@ -250,14 +249,8 @@ pub(crate) fn call(
                 .board
                 .project_settings(project)
                 .map_err(|error| ToolError::Workspace(error.to_string()))?;
-            let fresh = check_permission()?;
-            if settings.network_forbidden()
-                || fresh.denied
-                || !fresh
-                    .ask
-                    .iter()
-                    .all(|resource| initial.ask.contains(resource))
-            {
+            check_permission(Some(&initial))?;
+            if settings.network_forbidden() {
                 return Err(ToolError::EgressDenied(tool.to_owned()));
             }
             let next = match reader.status(&pull) {
@@ -289,7 +282,7 @@ pub(crate) fn call(
                     next_poll: next_poll(now, next.max(Duration::from_secs(60))),
                     interval_seconds: 60,
                     agent: run.agent.to_owned(),
-                    needed_approval: !initial.ask.is_empty(),
+                    needed_approval: initial.needed_approval(),
                     latest,
                     publication: false,
                 };
@@ -364,7 +357,6 @@ impl Controller {
     /// Poll due card waits. The board claims each poll durably before network
     /// I/O; a stale response cannot release a different operator block.
     pub fn sweep_forge_waits(&self, now: DateTime<Utc>) -> Result<(), String> {
-        use crate::tool_permissions::ToolCheck;
         for (card_id, raw) in self
             .board
             .parked_forge_waits()
@@ -418,25 +410,20 @@ impl Controller {
                 workspace: Arc::new(crate::workspace::Workspace::new(std::path::PathBuf::new())),
                 card_id: card_id.clone(),
                 owner: parked.agent.clone(),
-                services: crate::tools::ToolServices {
-                    project: Some(project.clone()),
-                    ..Default::default()
-                },
+                services: self
+                    .tool_services(&crate::run_context::RunContext::permission_probe(project))?,
                 board: Some(self.board.clone()),
                 journal: None,
             };
             let permissions = self.permissions.get(&parked.agent)?;
-            match ToolCheck::evaluate(
+            if !crate::tool_call_policy::parked_forge_allowed(
                 &permissions,
-                "forge_wait",
                 &json!({"pr": parked.pull.url}),
                 &ctx,
+                parked.needed_approval,
             ) {
-                Ok(check) if !check.denied && (parked.needed_approval || check.ask.is_empty()) => {}
-                _ => {
-                    blocked("Forge wait stopped: permission was revoked")?;
-                    continue;
-                }
+                blocked("Forge wait stopped: permission was revoked")?;
+                continue;
             }
             let reader = match Reader::new(self, project, &parked.pull) {
                 Ok(reader) => reader,

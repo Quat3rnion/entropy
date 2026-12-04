@@ -33,11 +33,15 @@ use crate::overrides::OverrideStore;
 use crate::plugin_api::PluginStore;
 use crate::provider_config::{AuthStatus, ProviderConfig, ProviderStore};
 use crate::registry_index::{RegistryEndpoints, RegistryIndex};
+use crate::run_context::{RunContext, RunIdentity};
+use crate::run_wiring::RunWiring;
 use crate::scheduler::{ScheduleStore, ScheduleTarget};
 use crate::secret_store::SecretStore;
 use crate::sections::SectionStore;
 use crate::sessions::SessionRegistry;
-use crate::tool_permissions::{ApprovalScope, CallAuthorization, CallPolicy, PermissionStore};
+use crate::tool_call_policy::{self, Call, Dispatch};
+use crate::tool_permissions::PermissionStore;
+use crate::tools::Authorization;
 use crate::tools::{ToolContext, ToolEgress, ToolRegistry};
 use crate::traces::TraceStore;
 use crate::types::{scratch_root, Revision};
@@ -737,34 +741,21 @@ impl Controller {
         }
         let registry = ToolRegistry::for_platform(self.platform);
         let ceilings = self.specialist_ceilings(profile, false)?;
-        let mut schemas = crate::subagents::schemas(
-            self,
-            project_id,
-            &agent.name,
-            std::slice::from_ref(&agent.tool_allow),
-            &[],
-        )?;
-        if let Some(editor) = editor {
-            let permission = self.permissions.get(&agent.name)?;
-            schemas.extend(
-                crate::editor_chat::TOOLS
-                    .into_iter()
-                    .filter(|name| editor.supports(name))
-                    .filter(|name| {
-                        agent.tool_allow.is_empty()
-                            || agent.tool_allow.iter().any(|allowed| allowed == name)
-                    })
-                    .filter(|name| permission.advertises(project_id, name))
-                    .filter_map(crate::tools::schema),
-            );
-        }
-        schemas.retain(|schema| {
-            schema["name"].as_str().is_some_and(|name| {
-                self.platform.allows_tool(name)
-                    && profile.tool_available(name)
-                    && ceilings.iter().all(|set| set.advertises(project_id, name))
-            })
-        });
+        let run_context = RunContext::chat(
+            RunIdentity {
+                project: Some(project_id.into()),
+                session: session_id.map(str::to_owned),
+                profile: Some(profile.clone()),
+                platform: self.platform,
+                agent: agent.name.clone(),
+                caller: session_id.unwrap_or("chat").into(),
+            },
+            Some(&self.permissions),
+            false,
+            &ceilings,
+            &agent.tool_allow,
+        );
+        let schemas = crate::subagents::schemas(self, &run_context, editor, true, false)?;
 
         let (sender, receiver) = std::sync::mpsc::channel::<chat_model::ChatEvent>();
         let adapter = crate::chat_tools::ProviderAdapter::new(
@@ -871,24 +862,7 @@ impl Controller {
             workspace: Arc::new(workspace),
             card_id: session_id.unwrap_or("chat").to_string(),
             owner: agent.name.clone(),
-            services: crate::tools::ToolServices {
-                platform: self.platform,
-                memory: Some(self.profile_memory(profile)?),
-                profile: Some(profile.clone()),
-                plugins: Some(self.plugins.clone()),
-                lsp: Some(self.lsp.clone()),
-                providers: Some(self.providers.as_ref()),
-                extensions: Some(self.extensions.clone()),
-                schedules: Some(self.schedules.clone()),
-                messaging: Some(self.messaging.clone()),
-                agent: Some(agent.name.clone()),
-                project: Some(project_id.to_string()),
-                state_dir: Some(self.dir.clone()),
-                attachment_scope: Some((
-                    self.attachments.clone(),
-                    attachment_scope(project_id, session_id),
-                )),
-            },
+            services: self.tool_services(&run_context)?,
             board: Some(self.board.clone()),
             journal: Journal::open(&self.dir.join("journal.db"))
                 .ok()
@@ -922,11 +896,12 @@ impl Controller {
             }
         };
         let usage_session = attachment_scope(project_id, session_id);
+        let run_context =
+            run_context.with_wiring(RunWiring::chat(self, session_id, kind, &usage_session));
         let task_attachments: Vec<_> = attachments
             .iter()
             .map(|record| record.id.as_str())
             .collect();
-
         let direct = first_task.is_some();
         let (result, steps) = std::thread::scope(|scope| {
             let run = scope.spawn(|| {
@@ -936,13 +911,6 @@ impl Controller {
                 );
                 let options = crate::agent::RunOptions {
                     agent: Some(agent),
-                    traces: Some(self.traces.as_ref()),
-                    usage: Some(self.usage.as_ref()),
-                    usage_kind: kind,
-                    usage_session_id: Some(&usage_session),
-                    permissions: Some(self.permissions.as_ref()),
-                    permission_ceilings: &ceilings,
-                    plugins: Some(self.plugins.as_ref()),
                     history: Some(&earlier),
                     user_images: &images,
                     audit_goal: Some(input),
@@ -950,17 +918,9 @@ impl Controller {
                     observer: Some(&observer),
                     editor,
                     editor_turn: message_index,
-                    sessions: session_id.map(|_| self.sessions.as_ref()),
-                    session_id,
                     initial_user_recorded: true,
                     tool_errors_to_model: true,
                     checkpoint,
-                    interactions: Some(crate::tools::InteractionContext {
-                        controller: self,
-                        card_id: None,
-                        session_id,
-                    }),
-                    interaction_wait: self.interaction_wait,
                     task_parent: Some(task_parent),
                     task_attachments: &task_attachments,
                     first_task,
@@ -970,6 +930,7 @@ impl Controller {
                     &goal,
                     policy,
                     &ctx,
+                    &run_context,
                     options,
                     Some(&mut instructions),
                 );
@@ -3606,29 +3567,25 @@ impl Controller {
                         .cloned()
                         .unwrap_or_else(|| scratch_root().join("chat"));
                     let workspace = Workspace::new(root);
+                    let context = RunContext::chat(
+                        RunIdentity::new(
+                            self.platform,
+                            project_id,
+                            &agent.name,
+                            session_id,
+                            session_id.unwrap_or("chat"),
+                        ),
+                        Some(&self.permissions),
+                        false,
+                        &[],
+                        &agent.tool_allow,
+                    );
                     let ctx = ToolContext {
                         root: workspace.root.clone(),
                         workspace: Arc::new(workspace),
                         card_id: session_id.unwrap_or("chat").to_string(),
                         owner: agent.name.clone(),
-                        services: crate::tools::ToolServices {
-                            platform: self.platform,
-                            memory: Some(self.memory.clone()),
-                            profile: None,
-                            plugins: Some(self.plugins.clone()),
-                            lsp: Some(self.lsp.clone()),
-                            providers: Some(self.providers.as_ref()),
-                            extensions: Some(self.extensions.clone()),
-                            schedules: Some(self.schedules.clone()),
-                            messaging: Some(self.messaging.clone()),
-                            agent: Some(agent.name.clone()),
-                            project: Some(project_id.to_string()),
-                            state_dir: Some(self.dir.clone()),
-                            attachment_scope: Some((
-                                self.attachments.clone(),
-                                attachment_scope(project_id, session_id),
-                            )),
-                        },
+                        services: self.tool_services(&context)?,
                         board: Some(self.board.clone()),
                         journal: Some(Arc::new(
                             Journal::open(&self.dir.join("journal.db")).unwrap_or_else(|_| {
@@ -3641,18 +3598,6 @@ impl Controller {
                         policy: crate::tools::NetworkPolicy::Online,
                     };
                     let registry = ToolRegistry::for_platform(self.platform);
-                    let policy = CallPolicy {
-                        store: &self.permissions,
-                        scope: ApprovalScope {
-                            project: Some(project_id),
-                            session: session_id,
-                            caller: &ctx.card_id,
-                        },
-                        agent: &agent.name,
-                        ctx: &ctx,
-                        plan_read_only: false,
-                        ceilings: &[],
-                    };
                     let call_id = uuid::Uuid::new_v4().to_string();
                     let display = crate::agent::display_tool_arguments(name, arguments);
                     if let Some(emit) = &mut sink {
@@ -3666,41 +3611,33 @@ impl Controller {
                     let wait = self
                         .interaction_wait
                         .unwrap_or(std::time::Duration::from_secs(45));
-                    let bound_args = matches!(name.as_str(), "forge_status" | "forge_wait")
-                        .then(|| crate::forge_wait::bind_arguments(&ctx, arguments))
-                        .transpose();
-                    let authorized_args = bound_args
-                        .as_ref()
-                        .ok()
-                        .and_then(Option::as_ref)
-                        .unwrap_or(arguments);
-                    let authorization = if let Err(error) = &bound_args {
-                        Err(error.clone())
-                    } else if !agent.tool_allow.is_empty() && !agent.tool_allow.contains(name) {
-                        Err(format!(
-                            "tool {name} is not allowed for agent {}",
-                            agent.name
-                        ))
-                    } else {
-                        policy.authorize_inherited(
-                            name,
-                            authorized_args,
-                            wait,
-                            &[],
-                            cancelled,
-                            |request| {
-                                if let Some(emit) = &mut sink {
-                                    emit(chat_model::ChatEvent::AwaitingApproval {
-                                        id: call_id.clone(),
-                                        name: name.clone(),
-                                        request_id: request.id.clone(),
-                                        arguments: display.clone(),
-                                        resources: request.resources.clone(),
-                                        remember_options: request.remember_options.clone(),
-                                    });
-                                }
-                            },
-                        )
+                    let authorization = crate::tools::authorize(
+                        &context,
+                        &ctx,
+                        Call {
+                            id: &call_id,
+                            tool: name,
+                            args: arguments,
+                        },
+                        Dispatch::Inline,
+                        wait,
+                        cancelled,
+                        |request| {
+                            if let Some(emit) = &mut sink {
+                                emit(chat_model::ChatEvent::AwaitingApproval {
+                                    id: call_id.clone(),
+                                    name: name.clone(),
+                                    request_id: request.id.clone(),
+                                    arguments: display.clone(),
+                                    resources: request.resources.clone(),
+                                    remember_options: request.remember_options.clone(),
+                                });
+                            }
+                        },
+                    );
+                    let authorized_args = match &authorization {
+                        Authorization::Allow(allow) => allow.bound.as_ref().unwrap_or(arguments),
+                        _ => arguments,
                     };
                     let cancellation = session_id
                         .map(|id| crate::subagents::Cancellation::new(&self.sessions, id));
@@ -3746,7 +3683,7 @@ impl Controller {
                         workstation: None,
                     };
                     let redirect_policy = |initial: &str, target: &str| {
-                        policy.check_fetch_redirect(initial, target, &[])
+                        tool_call_policy::check_redirect(&context, &ctx, initial, target)
                     };
                     let execute = |run: &crate::tools::ToolRun<'_>| {
                         registry.call_in_run(
@@ -3775,9 +3712,9 @@ impl Controller {
                         )
                     };
                     let denied = |error| Err(crate::tools::ToolError::Workspace(error));
-                    let outcome = match authorization {
-                        Err(error) => denied(error),
-                        Ok(CallAuthorization::Pending(id)) => {
+                    let outcome = match &authorization {
+                        Authorization::Deny(error) => denied(error.reason()),
+                        Authorization::Pending(id) => {
                             denied(format!("tool {name} awaits operator approval ({id})"))
                         }
                         _ if cancelled() => denied("session stopped".into()),
@@ -3998,7 +3935,7 @@ fn chat_user_parts(
     (text, images)
 }
 
-fn attachment_scope(project_id: &str, session_id: Option<&str>) -> String {
+pub(crate) fn attachment_scope(project_id: &str, session_id: Option<&str>) -> String {
     session_id
         .map(str::to_string)
         .unwrap_or_else(|| format!("chat:{project_id}"))

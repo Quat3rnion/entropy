@@ -1,0 +1,1349 @@
+//! Decisions at the tool dispatch seam. Waiting and executing stay with the caller.
+
+use crate::editor_chat::{Editor, TOOLS as EDITOR_TOOLS};
+use crate::run_context::RunContext;
+use crate::tool_permissions::{
+    ApprovalDecision, ApprovalRequest, ApprovalState, PermissionStore, ToolCheck,
+};
+use crate::tools::{NetworkPolicy, ToolContext, ToolEgress};
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy)]
+pub(crate) struct Call<'a> {
+    pub id: &'a str,
+    pub tool: &'a str,
+    pub args: &'a Value,
+}
+
+impl<'a> From<&'a crate::agent::ToolCall> for Call<'a> {
+    fn from(call: &'a crate::agent::ToolCall) -> Self {
+        Self {
+            id: &call.id,
+            tool: &call.name,
+            args: &call.arguments,
+        }
+    }
+}
+
+pub(crate) enum Dispatch<'a> {
+    Agent {
+        editor: Option<&'a Editor<'a>>,
+        plugins: Option<&'a crate::plugin_api::PluginStore>,
+        egress: &'a ToolEgress,
+        cancellation: Option<&'a crate::subagents::Cancellation>,
+    },
+    Inline,
+    CustomCommand,
+    RecipeCheck,
+    Heartbeat,
+    Parallel {
+        editor: Option<&'a Editor<'a>>,
+    },
+    ParallelHook {
+        plugins: Option<&'a crate::plugin_api::PluginStore>,
+        egress: &'a ToolEgress,
+        cancellation: Option<&'a crate::subagents::Cancellation>,
+    },
+    Prefill,
+    Redirect {
+        initial: &'a str,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) enum Decision<'a> {
+    Allow(Allowance),
+    Ask(Question<'a>),
+    Deny(Denial),
+}
+
+#[derive(Debug)]
+pub(crate) struct Allowance {
+    pub bound: Option<Value>,
+    pub approved: bool,
+}
+
+#[derive(Debug)]
+pub(crate) enum Denial {
+    /// The agent reports early platform and plan refusals as tool results.
+    Early(String),
+    Hook(String),
+    Allowlist(String),
+    Binding(String),
+    Rule(String),
+}
+
+impl Denial {
+    pub(crate) fn reason(&self) -> String {
+        match self {
+            Self::Early(reason)
+            | Self::Hook(reason)
+            | Self::Allowlist(reason)
+            | Self::Binding(reason)
+            | Self::Rule(reason) => reason.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Binding {
+    call_id: String,
+    tool: String,
+    args_hash: String,
+    resources_hash: String,
+    scope_hash: String,
+}
+
+impl Binding {
+    fn new(run: &RunContext<'_>, call: Call<'_>, args: &Value, check: &ToolCheck) -> Self {
+        let digest = |value: &Value| crate::types::revision_of(value.to_string().as_bytes());
+        let scope = run.approval_scope();
+        Self {
+            call_id: call.id.into(),
+            tool: call.tool.into(),
+            args_hash: digest(args),
+            resources_hash: digest(&json!(check.resources)),
+            scope_hash: digest(&json!([
+                run.agent(),
+                scope.project,
+                scope.session,
+                scope.caller
+            ])),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Hook {
+    ObserveToolCall,
+    ControlToolCall,
+    PermissionEvaluate,
+}
+
+#[derive(Debug)]
+pub(crate) struct Question<'a> {
+    request: ApprovalRequest,
+    store: &'a PermissionStore,
+    binding: Binding,
+    check: ToolCheck,
+    hooks: [bool; 3],
+}
+
+pub(crate) struct Answer {
+    binding: Binding,
+    check: ToolCheck,
+    hooks: [bool; 3],
+    decision: ApprovalDecision,
+}
+
+impl Question<'_> {
+    /// The store records the operator's answer and validates the selected
+    /// remember scope. The policy still requires a fresh decision to run.
+    pub(crate) fn wait(
+        self,
+        wait: Duration,
+        cancelled: impl Fn() -> bool,
+        on_pending: impl FnOnce(&ApprovalRequest),
+    ) -> Result<Result<Answer, String>, String> {
+        if self.request.state == ApprovalState::Pending {
+            on_pending(&self.request);
+        }
+        let decision =
+            self.store
+                .take_decision(&self.request.id, Instant::now() + wait, &cancelled)?;
+        if cancelled() {
+            let _ = self.store.deny(&self.request.id);
+            return Err("session stopped".into());
+        }
+        Ok(match decision {
+            None => Err(self.request.id),
+            Some(decision) => Ok(Answer {
+                binding: self.binding,
+                check: self.check,
+                hooks: self.hooks,
+                decision,
+            }),
+        })
+    }
+}
+
+fn planning_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read"
+            | "editor_read"
+            | "update_plan"
+            | "glob"
+            | "grep"
+            | "symbol_navigation"
+            | "repo_map"
+            | "diagnostics"
+            | "ast"
+            | "board_inspect"
+            | "skills_list"
+            | "skill_view"
+            | "web_fetch"
+            | "web_search"
+            | "provider_web_search"
+            | "web_lookup"
+    )
+}
+
+fn check_plan(read_only: bool, name: &str, args: &Value) -> Result<(), String> {
+    let query = match name {
+        // No path means cargo check; AST rewrites and single-card inspection
+        // are not queries in a plan phase.
+        "diagnostics" => args["path"]
+            .as_str()
+            .is_some_and(|path| !path.trim().is_empty()),
+        "ast" => {
+            args["action"] == "search" && args.get("rewrite").is_none() && args["apply"] != true
+        }
+        "board_inspect" => args["card_id"]
+            .as_str()
+            .is_none_or(|id| id.trim().is_empty()),
+        _ => planning_tool(name),
+    };
+    if read_only && !query {
+        Err(format!("plan mode: read only ({name})"))
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn visible_tools(
+    run: &RunContext<'_>,
+    schemas: Vec<Value>,
+    editor: Option<&Editor<'_>>,
+    advertise_ceilings: bool,
+    narrow_plan_schemas: bool,
+) -> Result<Vec<Value>, String> {
+    let mut sets = Vec::new();
+    if let Some(store) = run.permissions() {
+        sets.push(store.get(run.agent())?);
+        for ancestor in run.ancestors() {
+            sets.push(store.get(ancestor)?);
+        }
+    }
+    let mut visible = Vec::new();
+    for mut schema in schemas {
+        let Some(name) = schema["name"].as_str() else {
+            continue;
+        };
+        let project = run.project().unwrap_or_default();
+        if !run.platform().allows_tool(name)
+            || (run.plan_read_only() && !planning_tool(name))
+            || run
+                .profile()
+                .is_some_and(|profile| !profile.tool_available(name))
+            || !run.allows(name)
+            || (EDITOR_TOOLS.contains(&name) && editor.is_none_or(|editor| !editor.supports(name)))
+            || sets.iter().any(|set| !set.advertises(project, name))
+            || (advertise_ceilings
+                && run
+                    .ceilings()
+                    .iter()
+                    .any(|set| !set.advertises(project, name)))
+        {
+            continue;
+        }
+        if run.plan_read_only() && narrow_plan_schemas {
+            match name {
+                "board_inspect" => {
+                    schema["input_schema"] = json!({"type":"object","properties":{}})
+                }
+                "diagnostics" => schema["input_schema"]["required"] = json!(["path"]),
+                "ast" => schema["input_schema"]["properties"]["action"]["enum"] = json!(["search"]),
+                _ => {}
+            }
+        }
+        visible.push(schema);
+    }
+    Ok(visible)
+}
+
+pub(crate) fn plugin_http_allowed(
+    run: &RunContext<'_>,
+    ctx: &ToolContext<'_>,
+    egress: &ToolEgress,
+) -> bool {
+    if run.plan_read_only() || egress.policy != NetworkPolicy::Online {
+        return false;
+    }
+    let mut settings = match (&ctx.board, run.project()) {
+        (Some(board), Some(project)) => match board.project_settings(project) {
+            Ok(settings) => settings,
+            Err(_) => return false,
+        },
+        _ => Default::default(),
+    };
+    if let Some(profile) = run.profile() {
+        profile.restrict_sandbox(&mut settings);
+    }
+    !settings.network_forbidden()
+}
+
+fn preflight(run: &RunContext<'_>, tool: &str, args: &Value) -> Result<(), Denial> {
+    run.platform().check_tool(tool).map_err(Denial::Early)?;
+    check_plan(run.plan_read_only(), tool, args).map_err(Denial::Early)
+}
+
+fn allowlist(run: &RunContext<'_>, tool: &str, editor: Option<&Editor<'_>>) -> Result<(), Denial> {
+    if !run.allows(tool)
+        || (EDITOR_TOOLS.contains(&tool) && editor.is_none_or(|editor| !editor.supports(tool)))
+    {
+        return Err(Denial::Allowlist(format!(
+            "tool {tool} is not allowed for agent {}",
+            run.agent()
+        )));
+    }
+    Ok(())
+}
+
+fn check_resources(
+    run: &RunContext<'_>,
+    ctx: &ToolContext<'_>,
+    store: &PermissionStore,
+    tool: &str,
+    args: &Value,
+) -> Result<ToolCheck, Denial> {
+    if run
+        .profile()
+        .is_some_and(|profile| !profile.tool_available(tool))
+    {
+        return Err(Denial::Rule(format!(
+            "tool {tool} is denied by the active profile"
+        )));
+    }
+    let evaluate = |set: &crate::tool_permissions::PermissionSet| {
+        ToolCheck::evaluate(set, tool, args, ctx)
+            .map_err(|err| Denial::Rule(format!("invalid permission resource for {tool}: {err}")))
+    };
+    let mut effective = evaluate(&store.get(run.agent()).map_err(Denial::Rule)?)?;
+    let inherited = run
+        .ceilings()
+        .iter()
+        .chain(
+            run.profile()
+                .filter(|p| p.specialist())
+                .map(|p| &p.config.permissions),
+        )
+        .map(|set| Ok(std::borrow::Cow::Borrowed(set)))
+        .chain(
+            run.ancestors()
+                .iter()
+                .map(|ancestor| store.get(ancestor).map(std::borrow::Cow::Owned)),
+        );
+    for ceiling in inherited {
+        let parent = evaluate(ceiling.map_err(Denial::Rule)?.as_ref())?;
+        effective.denied |= parent.denied;
+        for resource in parent.ask {
+            if !effective.ask.contains(&resource) {
+                effective.ask.push(resource);
+            }
+        }
+    }
+    Ok(effective)
+}
+
+pub(crate) fn decide<'a>(
+    run: &RunContext<'a>,
+    ctx: &ToolContext<'_>,
+    call: Call<'_>,
+    dispatch: &Dispatch<'_>,
+    answer: Option<Answer>,
+) -> Decision<'a> {
+    match decide_inner(run, ctx, call, dispatch, answer) {
+        Ok(decision) => decision,
+        Err(denial) => Decision::Deny(denial),
+    }
+}
+
+fn decide_inner<'a>(
+    run: &RunContext<'a>,
+    ctx: &ToolContext<'_>,
+    call: Call<'_>,
+    dispatch: &Dispatch<'_>,
+    answer: Option<Answer>,
+) -> Result<Decision<'a>, Denial> {
+    let tool = call.tool;
+    let args = call.args;
+    let denied = || Denial::Rule(format!("tool {tool} is denied for agent {}", run.agent()));
+    let changed = || {
+        Denial::Rule(format!(
+            "tool {tool} permission changed while awaiting approval"
+        ))
+    };
+    let allow = |bound, approved| Ok(Decision::Allow(Allowance { bound, approved }));
+    let is_forge = matches!(tool, "forge_status" | "forge_wait");
+    match dispatch {
+        Dispatch::Agent { editor, .. } | Dispatch::Parallel { editor } => {
+            preflight(run, tool, args)?;
+            allowlist(run, tool, *editor)?;
+        }
+        Dispatch::Prefill => {
+            preflight(run, tool, args)?;
+            allowlist(run, "repo_map", None)?;
+        }
+        Dispatch::CustomCommand => {
+            preflight(run, tool, args)?;
+            allowlist(run, tool, None).map_err(|_| {
+                Denial::Allowlist(format!("{tool} is not allowed for agent {}", run.agent()))
+            })?;
+        }
+        Dispatch::RecipeCheck
+        | Dispatch::Inline
+        | Dispatch::ParallelHook { .. }
+        | Dispatch::Redirect { .. } => {}
+        Dispatch::Heartbeat => {
+            if !heartbeat_accepts(run, tool) {
+                return Err(Denial::Rule(
+                    "This tool is not available to the heartbeat.".into(),
+                ));
+            }
+        }
+    }
+    if matches!(dispatch, Dispatch::RecipeCheck) {
+        preflight(run, tool, args)?;
+    }
+    // On recheck, bind again against the current forge target. The hook that
+    // already observed this call is not repeated.
+    // These receipts belong to the call ID in the question binding. Check
+    // that binding before using a receipt to skip any individual hook.
+    let mut hooks = answer.as_ref().map_or([false; 3], |answer| answer.hooks);
+    let bind = || {
+        (is_forge && matches!(dispatch, Dispatch::Agent { .. } | Dispatch::Inline))
+            .then(|| crate::forge_wait::bind_arguments(ctx, args))
+            .transpose()
+            .map_err(Denial::Binding)
+    };
+    let rebound = if let Some(answer) = &answer {
+        let bound = bind()?;
+        let previous = &answer.binding;
+        if previous.call_id != call.id
+            || previous.tool != tool
+            || previous.args_hash
+                != crate::types::revision_of(bound.as_ref().unwrap_or(args).to_string().as_bytes())
+        {
+            return Err(changed());
+        }
+        Some(bound)
+    } else {
+        None
+    };
+    let mut emit = |hook: Hook, emit: &dyn Fn() -> Result<(), Denial>| -> Result<(), Denial> {
+        if !hooks[hook as usize] {
+            emit()?;
+            hooks[hook as usize] = true;
+        }
+        Ok(())
+    };
+    let call_hook = |control| {
+        let (store, http, cancellation) = match dispatch {
+            Dispatch::Agent {
+                plugins,
+                egress,
+                cancellation,
+                ..
+            }
+            | Dispatch::ParallelHook {
+                plugins,
+                egress,
+                cancellation,
+            } => (
+                *plugins,
+                plugin_http_allowed(run, ctx, egress),
+                *cancellation,
+            ),
+            Dispatch::CustomCommand | Dispatch::RecipeCheck => {
+                // These paths currently use the controller's legacy hook.
+                (ctx.services.plugins.as_deref(), true, None)
+            }
+            _ => return Ok(()),
+        };
+        if let Some(store) = store {
+            let agent = if matches!(dispatch, Dispatch::ParallelHook { .. }) {
+                &ctx.owner
+            } else {
+                run.agent()
+            };
+            let mut payload = json!({"tool":tool,"arguments":args,
+                                      "agent":agent,"card_id":ctx.card_id});
+            if matches!(
+                dispatch,
+                Dispatch::Agent { .. } | Dispatch::ParallelHook { .. }
+            ) {
+                payload["project_id"] = json!(run.project());
+            }
+            let event = crate::plugin_api::envelope("tool_call", payload);
+            if let Some(reason) = store
+                .emit_in_context("tool_call", &event, control, http, cancellation)
+                .blocked
+            {
+                return Err(Denial::Hook(match dispatch {
+                    Dispatch::RecipeCheck => format!("Check blocked by plugin: {reason}"),
+                    Dispatch::CustomCommand => format!("{tool} blocked by plugin: {reason}"),
+                    Dispatch::ParallelHook { .. } => format!("{tool} blocked by plugin: {reason}"),
+                    _ => format!("tool {tool} blocked by plugin: {reason}"),
+                }));
+            }
+        }
+        Ok(())
+    };
+    if matches!(
+        dispatch,
+        Dispatch::Agent { .. } | Dispatch::ParallelHook { .. }
+    ) {
+        emit(Hook::ObserveToolCall, &|| call_hook(false))?;
+    }
+    if matches!(
+        dispatch,
+        Dispatch::Agent { .. }
+            | Dispatch::CustomCommand
+            | Dispatch::RecipeCheck
+            | Dispatch::ParallelHook { .. }
+    ) {
+        emit(Hook::ControlToolCall, &|| call_hook(true))?;
+    }
+    if matches!(dispatch, Dispatch::ParallelHook { .. }) {
+        return allow(None, false);
+    }
+    let bound = match rebound {
+        Some(bound) => bound,
+        None => bind()?,
+    };
+    let args = bound.as_ref().unwrap_or(args);
+    if matches!(dispatch, Dispatch::Inline) {
+        allowlist(run, tool, None)?;
+    }
+    preflight(run, tool, args)?;
+    let Some(store) = run.permissions() else {
+        if answer.is_some() {
+            return Err(changed());
+        }
+        if matches!(dispatch, Dispatch::Prefill) {
+            return Err(denied());
+        }
+        return allow(bound, false);
+    };
+    let check = check_resources(run, ctx, store, tool, args)?;
+    if let Dispatch::Redirect { initial } = dispatch {
+        if check.denied {
+            return Err(Denial::Rule(
+                "web_fetch redirect is denied by host permission".into(),
+            ));
+        }
+        let target = args["url"].as_str().unwrap_or_default();
+        if !check.ask.is_empty()
+            && crate::tool_permissions::host(initial) != crate::tool_permissions::host(target)
+        {
+            return Err(Denial::Rule(
+                "web_fetch redirect requires approval; fetch the destination directly".into(),
+            ));
+        }
+        return allow(None, false);
+    }
+    if check.denied {
+        return Err(denied());
+    }
+    if matches!(dispatch, Dispatch::Parallel { .. } | Dispatch::Prefill) {
+        return if check.ask.is_empty() {
+            allow(bound, false)
+        } else {
+            Err(denied())
+        };
+    }
+    let scope = run.approval_scope();
+    emit(Hook::PermissionEvaluate, &|| {
+        if let Some(store) = &ctx.services.plugins {
+            let event = crate::plugin_api::envelope(
+                "permission_evaluate",
+                json!({"project_id":scope.project,"session_id":scope.session,
+                       "agent":run.agent(),"tool":tool,"arguments":args}),
+            );
+            if let Some(reason) = store
+                .emit_with_http("permission_evaluate", &event, true, false)
+                .blocked
+            {
+                return Err(Denial::Rule(format!(
+                    "tool {tool} blocked by plugin: {reason}"
+                )));
+            }
+        }
+        Ok(())
+    })?;
+    let remembered = || {
+        if check.ask.is_empty() {
+            Ok(true)
+        } else if run.ancestors().is_empty()
+            && run.ceilings().is_empty()
+            && !run
+                .profile()
+                .is_some_and(crate::profiles::Profile::specialist)
+        {
+            store
+                .session_allows(&scope, run.agent(), tool, &check.ask)
+                .map_err(Denial::Rule)
+        } else {
+            Ok(false)
+        }
+    };
+    let binding = Binding::new(run, call, args, &check);
+    if let Some(answer) = answer {
+        if answer.binding != binding {
+            return Err(changed());
+        }
+        let approved = match answer.decision {
+            ApprovalDecision::Once => check
+                .ask
+                .iter()
+                .all(|resource| answer.check.ask.contains(resource)),
+            ApprovalDecision::Recheck => remembered()?,
+            ApprovalDecision::Denied => {
+                return Err(Denial::Rule(format!(
+                    "tool {tool} was denied by the operator"
+                )))
+            }
+        };
+        return if approved {
+            allow(bound, true)
+        } else {
+            Err(changed())
+        };
+    }
+    if remembered()? {
+        return allow(bound, false);
+    }
+    let request = store
+        .request_inner(
+            run.agent(),
+            tool,
+            &binding.args_hash,
+            Some(&scope),
+            &check.ask,
+            !run.ancestors().is_empty() || !run.ceilings().is_empty(),
+        )
+        .map_err(Denial::Rule)?;
+    Ok(Decision::Ask(Question {
+        request,
+        store,
+        binding,
+        check,
+        hooks,
+    }))
+}
+
+pub(crate) fn heartbeat_accepts(run: &RunContext<'_>, tool: &str) -> bool {
+    tool == "goal_update" && run.allows(tool)
+}
+
+pub(crate) fn check_forge_dispatch(
+    run: &RunContext<'_>,
+    tool: &str,
+) -> Result<(), crate::tools::ToolError> {
+    if matches!(tool, "forge_status" | "forge_wait") && run.permissions().is_none() {
+        return Err(crate::tools::ToolError::EgressDenied(format!(
+            "{tool} requires resource permissions"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_redirect(
+    run: &RunContext<'_>,
+    ctx: &ToolContext<'_>,
+    initial: &str,
+    target: &str,
+) -> Result<(), String> {
+    let args = json!({"url":target});
+    match decide(
+        run,
+        ctx,
+        Call {
+            id: "",
+            tool: "web_fetch",
+            args: &args,
+        },
+        &Dispatch::Redirect { initial },
+        None,
+    ) {
+        Decision::Allow(_) => Ok(()),
+        Decision::Deny(denial) => Err(denial.reason()),
+        Decision::Ask(_) => unreachable!("redirects cannot ask"),
+    }
+}
+
+/// A long-lived forge wait retains only the grant it started with.
+pub(crate) struct ForgeGrant(Vec<crate::tool_permissions::PermissionResource>);
+
+impl ForgeGrant {
+    pub(crate) fn needed_approval(&self) -> bool {
+        !self.0.is_empty()
+    }
+}
+
+pub(crate) fn forge_permission(
+    store: &PermissionStore,
+    agent: &str,
+    tool: &str,
+    args: &Value,
+    ctx: &ToolContext<'_>,
+    previous: Option<&ForgeGrant>,
+) -> Result<ForgeGrant, crate::tools::ToolError> {
+    use crate::tools::ToolError;
+    let fresh = ToolCheck::evaluate(
+        &store.get(agent).map_err(ToolError::Workspace)?,
+        tool,
+        args,
+        ctx,
+    )
+    .map_err(ToolError::Workspace)?;
+    if fresh.denied || previous.is_some_and(|grant| !fresh.ask.iter().all(|r| grant.0.contains(r)))
+    {
+        return Err(ToolError::EgressDenied(tool.into()));
+    }
+    Ok(ForgeGrant(fresh.ask))
+}
+
+pub(crate) fn parked_forge_allowed(
+    set: &crate::tool_permissions::PermissionSet,
+    args: &Value,
+    ctx: &ToolContext<'_>,
+    needed_approval: bool,
+) -> bool {
+    ToolCheck::evaluate(set, "forge_wait", args, ctx)
+        .is_ok_and(|check| !check.denied && (needed_approval || check.ask.is_empty()))
+}
+
+// This registry interface also protects standalone callers that have no
+// controller run. Keep the original tool errors at that public seam.
+pub(crate) fn registry_gate(
+    name: &str,
+    args: &Value,
+    ctx: &ToolContext<'_>,
+    run: Option<&crate::tools::ToolRun<'_>>,
+) -> Result<(), crate::tools::ToolError> {
+    use crate::tools::ToolError;
+    ctx.services
+        .platform
+        .check_tool(name)
+        .map_err(ToolError::Workspace)?;
+    if ctx.services.platform == crate::platform::Platform::AndroidLocal {
+        crate::platform::assert_phone_workspace(ctx.services.state_dir.as_deref(), &ctx.root)
+            .map_err(ToolError::Workspace)?;
+    }
+    if EDITOR_TOOLS.contains(&name) {
+        if run.is_none_or(|run| run.editor.is_none()) {
+            return Err(ToolError::EgressDenied(
+                "editor tools require an active editor chat".into(),
+            ));
+        }
+    } else if ctx
+        .services
+        .profile
+        .as_deref()
+        .is_some_and(|profile| !profile.tool_available(name))
+    {
+        return Err(ToolError::EgressDenied(format!(
+            "{name} is denied by the active profile"
+        )));
+    }
+    check_plan(run.is_some_and(|run| run.plan_read_only), name, args)
+        .map_err(ToolError::EgressDenied)
+}
+
+pub(crate) fn plugin_execution_http(settings: &crate::sandbox::ProjectSettings) -> bool {
+    !settings.network_forbidden()
+}
+
+pub(crate) fn check_builtin_egress(
+    name: &str,
+    requires_network: bool,
+    planning: bool,
+    settings: &crate::sandbox::ProjectSettings,
+) -> Result<(), crate::tools::ToolError> {
+    if (requires_network || (planning && name == "provider_web_search"))
+        && settings.network_forbidden()
+    {
+        return Err(crate::tools::ToolError::EgressDenied(name.into()));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_assignment(
+    run: Option<&crate::tools::ToolRun<'_>>,
+    name: &str,
+    args: &Value,
+    writes_workspace: bool,
+    plugin: bool,
+) -> Result<(), crate::tools::ToolError> {
+    use crate::tools::ToolError;
+    let Some((controller, id)) = run.and_then(|run| {
+        run.interaction
+            .card_id
+            .map(|id| (run.interaction.controller, id))
+    }) else {
+        return Ok(());
+    };
+    if writes_workspace
+        && controller
+            .board
+            .has_assignments(id)
+            .map_err(|err| ToolError::Workspace(err.to_string()))?
+    {
+        return Err(ToolError::EgressDenied(
+            "The parent cannot edit the workspace after splitting its card.".into(),
+        ));
+    }
+    if let Some(assignment) = controller
+        .board
+        .child_assignment(id)
+        .map_err(|err| ToolError::Workspace(err.to_string()))?
+    {
+        if !assignment.tools.iter().any(|tool| tool == name) {
+            return Err(ToolError::EgressDenied(if plugin {
+                "tool is outside the child assignment".into()
+            } else {
+                format!("{name} exceeds the child card's authority")
+            }));
+        }
+        if name == "attributed_edit"
+            && !args["path"]
+                .as_str()
+                .is_some_and(|path| assignment.spec.files.iter().any(|claim| claim == path))
+        {
+            return Err(ToolError::EgressDenied(
+                "Edit exceeds the child card's file claims".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::Platform;
+    use crate::profiles::{Profile, ProfileConfig};
+    use crate::run_context::RunIdentity;
+    use crate::tool_permissions::{PermissionSet, Remember, ToolPermission};
+    use crate::tools::ToolServices;
+    use crate::workspace::Workspace;
+    use std::sync::Arc;
+
+    fn setup() -> (ToolContext<'static>, PermissionStore) {
+        let root = crate::types::scratch_root().canonicalize().unwrap();
+        let services = ToolServices {
+            project: Some("project".into()),
+            ..Default::default()
+        };
+        (
+            ToolContext {
+                workspace: Arc::new(Workspace::new(root.clone())),
+                root,
+                card_id: "card".into(),
+                owner: "worker".into(),
+                services,
+                board: None,
+                journal: None,
+            },
+            PermissionStore::open_in_memory().unwrap(),
+        )
+    }
+
+    fn specialist() -> Arc<Profile> {
+        Arc::new(Profile {
+            id: "specialist".into(),
+            project_id: "project".into(),
+            archived: false,
+            config: ProfileConfig {
+                permissions: PermissionSet::new(ToolPermission::Allow),
+                ..ProfileConfig::default()
+            },
+        })
+    }
+
+    fn register_guard(ctx: &mut ToolContext<'_>) {
+        let plugins = crate::plugin_api::PluginStore::open_in_memory().unwrap();
+        let capabilities: Vec<String> = ["hooks:control", "hooks:observe", "storage"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        plugins
+            .upsert(
+                &crate::plugin_api::PluginManifest {
+                    id: "guard".into(),
+                    name: "Guard".into(),
+                    version: "1.0.0".into(),
+                    description: "Test hook order".into(),
+                    capabilities: capabilities.clone(),
+                    scope: crate::plugin_api::PluginScope::Global,
+                    settings: vec![],
+                },
+                r#"function setup(e)
+                    local function count(key)
+                        local n = e.storage.get({key=key})
+                        e.storage.set({key=key,value=(type(n) == "number" and n or 0)+1})
+                    end
+                    e.on({event="tool_call", handler=function() count("observe") end})
+                    e.before({event="tool_call", handler=function(payload)
+                        count("control")
+                        if payload.arguments.hook then return {block=true,reason="hook ran"} end
+                    end})
+                    e.before({event="permission_evaluate", handler=function() count("permission") end})
+                end"#,
+                &json!({}),
+            )
+            .unwrap();
+        plugins.enable("guard", true, &capabilities).unwrap();
+        ctx.services.plugins = Some(Arc::new(plugins));
+    }
+
+    #[test]
+    fn decide_checks_platform_plan_profile_and_inherited_rules() {
+        use ToolPermission::{Allow, Ask, Deny};
+        let (mut ctx, store) = setup();
+        register_guard(&mut ctx);
+        let egress = ToolEgress {
+            policy: NetworkPolicy::Online,
+        };
+        let dispatch = Dispatch::Agent {
+            editor: None,
+            plugins: ctx.services.plugins.as_deref(),
+            egress: &egress,
+            cancellation: None,
+        };
+        #[rustfmt::skip]
+        let cases = [
+            (Platform::Host, false, false, Allow, Allow, "managed_shell", json!({"command":"true"}), "allow"),
+            (Platform::Host, false, false, Ask, Allow, "read", json!({"path":"note.txt"}), "ask"),
+            (Platform::Host, false, false, Allow, Ask, "read", json!({"path":"note.txt"}), "ask"),
+            (Platform::Host, false, false, Ask, Deny, "read", json!({}), "deny"),
+            (Platform::Host, false, false, Deny, Ask, "read", json!({}), "deny"),
+            (Platform::Host, false, true, Ask, Ask, "web_fetch", json!({}), "profile"),
+            (Platform::Host, false, false, Ask, Ask, "read", json!({"hook":true}), "hook"),
+            (Platform::Host, true, false, Ask, Ask, "managed_shell", json!({"command":"true","hook":true}), "plan"),
+            (Platform::AndroidLocal, true, false, Ask, Ask, "managed_shell", json!({"command":"true","hook":true}), "phone"),
+            (Platform::AndroidLocal, true, false, Allow, Allow, "read", json!({}), "allow"),
+            (Platform::Host, true, false, Allow, Allow, "ast", json!({"action":"search"}), "allow"),
+            (Platform::Host, true, false, Allow, Allow, "ast", json!({"action":"search","rewrite":"x"}), "plan"),
+            (Platform::Host, true, false, Allow, Allow, "ast", json!({"action":"search","apply":true}), "plan"),
+            (Platform::Host, true, false, Allow, Allow, "diagnostics", json!({"path":"note.txt"}), "allow"),
+            (Platform::Host, true, false, Allow, Allow, "diagnostics", json!({"path":" "}), "plan"),
+            (Platform::Host, true, false, Allow, Allow, "board_inspect", json!({}), "allow"),
+            (Platform::Host, true, false, Allow, Allow, "board_inspect", json!({"card_id":"card"}), "plan"),
+        ];
+        for (index, (platform, planning, profile, agent, inherited, tool, args, expected)) in
+            cases.into_iter().enumerate()
+        {
+            let agent_name = format!("worker-{index}");
+            store.set(&agent_name, &PermissionSet::new(agent)).unwrap();
+            let run = RunContext::card(
+                RunIdentity {
+                    platform,
+                    profile: profile.then(specialist),
+                    ..RunIdentity::of(&ctx, &agent_name, None)
+                },
+                Some(&store),
+                planning,
+                &[PermissionSet::new(inherited)],
+                &[],
+            );
+            let call = Call {
+                id: "call",
+                tool,
+                args: &args,
+            };
+            let actual = match decide(&run, &ctx, call, &dispatch, None) {
+                Decision::Allow(_) => "allow",
+                Decision::Ask(question) => {
+                    assert_eq!(question.request.remember_options, [Remember::Once]);
+                    "ask"
+                }
+                Decision::Deny(Denial::Early(reason))
+                    if reason == crate::platform::PHONE_REFUSAL =>
+                {
+                    "phone"
+                }
+                Decision::Deny(Denial::Early(reason)) if reason.starts_with("plan mode: ") => {
+                    "plan"
+                }
+                Decision::Deny(Denial::Rule(reason)) if reason.ends_with("active profile") => {
+                    "profile"
+                }
+                Decision::Deny(Denial::Hook(reason)) if reason.ends_with("hook ran") => "hook",
+                Decision::Deny(Denial::Rule(reason))
+                    if reason == format!("tool {tool} is denied for agent {agent_name}") =>
+                {
+                    "deny"
+                }
+                other => panic!("case {index}: {other:?}"),
+            };
+            assert_eq!(actual, expected, "case {index}: {tool} {args}");
+            assert_eq!(
+                store.pending(Some(&agent_name)).unwrap().len(),
+                usize::from(expected == "ask")
+            );
+        }
+    }
+
+    #[test]
+    fn approved_question_is_bound_to_the_call_and_rechecks_the_phase() {
+        let (ctx, store) = setup();
+        store
+            .set("worker", &PermissionSet::new(ToolPermission::Ask))
+            .unwrap();
+        let run = |plan| {
+            RunContext::card(
+                RunIdentity::of(&ctx, "worker", Some("session")),
+                Some(&store),
+                plan,
+                &[],
+                &[],
+            )
+        };
+        let run_context = run(false);
+        let egress = ToolEgress {
+            policy: NetworkPolicy::Online,
+        };
+        let dispatch = Dispatch::Agent {
+            editor: None,
+            plugins: None,
+            egress: &egress,
+            cancellation: None,
+        };
+        let args = json!({"command":"true"});
+        let other_args = json!({"command":"false"});
+        let call = Call {
+            id: "call",
+            tool: "managed_shell",
+            args: &args,
+        };
+        for (context, replay, expected) in [
+            (
+                &run_context,
+                Call {
+                    id: "different",
+                    ..call
+                },
+                "permission changed",
+            ),
+            (
+                &run_context,
+                Call {
+                    args: &other_args,
+                    ..call
+                },
+                "permission changed",
+            ),
+            (
+                &run_context,
+                Call {
+                    tool: "tests",
+                    ..call
+                },
+                "permission changed",
+            ),
+            (&run(true), call, "plan mode: read only"),
+        ] {
+            let Decision::Ask(question) = decide(&run_context, &ctx, call, &dispatch, None) else {
+                panic!("expected a question");
+            };
+            let answer = question
+                .wait(
+                    Duration::ZERO,
+                    || false,
+                    |request| {
+                        store.approve(&request.id).unwrap();
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            let Decision::Deny(deny) = decide(context, &ctx, replay, &dispatch, Some(answer))
+            else {
+                panic!("answer applied to the wrong call");
+            };
+            assert!(deny.reason().contains(expected));
+        }
+
+        // The raw arguments can be identical while a file resource changes.
+        #[cfg(unix)]
+        {
+            let mut ctx = ctx;
+            let root = ctx
+                .root
+                .join(format!("tool-policy-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&root).unwrap();
+            ctx.root = root.clone();
+            std::fs::write(root.join("a"), b"a").unwrap();
+            std::fs::write(root.join("b"), b"b").unwrap();
+            std::os::unix::fs::symlink("a", root.join("note.txt")).unwrap();
+            let args = json!({"path":"note.txt"});
+            let call = Call {
+                id: "read",
+                tool: "read",
+                args: &args,
+            };
+            let Decision::Ask(question) = decide(&run_context, &ctx, call, &dispatch, None) else {
+                panic!("expected a question");
+            };
+            let answer = question
+                .wait(
+                    Duration::ZERO,
+                    || false,
+                    |request| {
+                        store.approve(&request.id).unwrap();
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            std::fs::remove_file(root.join("note.txt")).unwrap();
+            std::os::unix::fs::symlink("b", root.join("note.txt")).unwrap();
+            let decision = decide(&run_context, &ctx, call, &dispatch, Some(answer));
+            std::fs::remove_dir_all(root).unwrap();
+            let Decision::Deny(denial) = decision else {
+                panic!("the approved resource changed");
+            };
+            assert!(denial.reason().contains("permission changed"));
+        }
+    }
+
+    #[test]
+    fn visible_tools_intersects_the_run_limits() {
+        let (ctx, store) = setup();
+        let candidates = vec!["read", "grep", "ast", "web_fetch", "managed_shell"];
+        let schemas = || {
+            candidates
+                .iter()
+                .map(|name| crate::tools::schema(name).unwrap())
+                .collect()
+        };
+        let cases = [
+            (Platform::Host, false, false, &[][..], candidates.clone()),
+            (
+                Platform::Host,
+                true,
+                false,
+                &[][..],
+                vec!["read", "grep", "ast", "web_fetch"],
+            ),
+            (
+                Platform::Host,
+                true,
+                true,
+                &[][..],
+                vec!["read", "grep", "ast"],
+            ),
+            (
+                Platform::AndroidLocal,
+                false,
+                false,
+                &[][..],
+                vec!["read", "grep", "web_fetch"],
+            ),
+            (
+                Platform::AndroidLocal,
+                true,
+                true,
+                &["read".to_owned()][..],
+                vec!["read"],
+            ),
+        ];
+        store
+            .set("worker", &PermissionSet::new(ToolPermission::Allow))
+            .unwrap();
+        for (platform, planning, profile, tools, expected) in cases {
+            let run = RunContext::card(
+                RunIdentity {
+                    platform,
+                    profile: profile.then(specialist),
+                    ..RunIdentity::of(&ctx, "worker", None)
+                },
+                Some(&store),
+                planning,
+                &[],
+                tools,
+            );
+            let visible = visible_tools(&run, schemas(), None, true, true).unwrap();
+            assert_eq!(
+                visible
+                    .iter()
+                    .map(|schema| schema["name"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            if let Some(ast) = visible
+                .iter()
+                .find(|schema| schema["name"] == "ast")
+                .filter(|_| planning)
+            {
+                assert_eq!(
+                    ast["input_schema"]["properties"]["action"]["enum"],
+                    json!(["search"])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fetch_redirect_does_not_reuse_an_ask_on_another_host() {
+        let (ctx, store) = setup();
+        let run = RunContext::chat(
+            RunIdentity::of(&ctx, "worker", Some("session")),
+            Some(&store),
+            false,
+            &[],
+            &[],
+        );
+        for (base, target, expected) in [
+            (ToolPermission::Allow, "https://other.example/two", None),
+            (ToolPermission::Ask, "https://initial.example/two", None),
+            (
+                ToolPermission::Ask,
+                "https://other.example/two",
+                Some("requires approval"),
+            ),
+            (
+                ToolPermission::Deny,
+                "https://other.example/two",
+                Some("denied by host permission"),
+            ),
+        ] {
+            store.set("worker", &PermissionSet::new(base)).unwrap();
+            let result = check_redirect(&run, &ctx, "https://initial.example/one", target);
+            match expected {
+                Some(reason) => assert!(result.unwrap_err().contains(reason)),
+                None => assert_eq!(result, Ok(())),
+            }
+            assert!(store.pending(None).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn plugin_http_respects_phase_and_network_policy() {
+        let (mut ctx, _) = setup();
+        let board = Arc::new(crate::board::Board::open_in_memory().unwrap());
+        let project = board.create_project("example").unwrap();
+        ctx.services.project = Some(project.id.clone());
+        ctx.board = Some(board.clone());
+        for (plan, offline, local_only, policy, allowed) in [
+            (false, false, false, NetworkPolicy::Online, true),
+            (true, false, false, NetworkPolicy::Online, false),
+            (false, true, false, NetworkPolicy::Online, false),
+            (false, false, true, NetworkPolicy::Online, false),
+            (false, false, false, NetworkPolicy::Offline, false),
+            (false, false, false, NetworkPolicy::LocalOnly, false),
+        ] {
+            board
+                .set_project_settings(
+                    &project.id,
+                    &crate::sandbox::ProjectSettings {
+                        offline,
+                        local_only,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let run = RunContext::chat(RunIdentity::of(&ctx, "worker", None), None, plan, &[], &[]);
+            assert_eq!(
+                plugin_http_allowed(&run, &ctx, &ToolEgress { policy }),
+                allowed
+            );
+        }
+    }
+
+    #[test]
+    fn remembered_question_rechecks_current_rules() {
+        let (mut ctx, store) = setup();
+        register_guard(&mut ctx);
+        let run = RunContext::chat(
+            RunIdentity::of(&ctx, "worker", Some("session")),
+            Some(&store),
+            false,
+            &[],
+            &[],
+        );
+        let args = json!({"path":"note.txt"});
+        let call = Call {
+            id: "call",
+            tool: "read",
+            args: &args,
+        };
+        let egress = ToolEgress {
+            policy: NetworkPolicy::Online,
+        };
+        let dispatch = Dispatch::Agent {
+            editor: None,
+            plugins: ctx.services.plugins.as_deref(),
+            egress: &egress,
+            cancellation: None,
+        };
+        store
+            .set("worker", &PermissionSet::new(ToolPermission::Ask))
+            .unwrap();
+        let Decision::Ask(question) = decide(&run, &ctx, call, &dispatch, None) else {
+            panic!("expected a question");
+        };
+        let answer = question
+            .wait(
+                Duration::ZERO,
+                || false,
+                |request| {
+                    store.approve_with(&request.id, Remember::Session).unwrap();
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            decide(&run, &ctx, call, &dispatch, Some(answer)),
+            Decision::Allow(Allowance { approved: true, .. })
+        ));
+        let hook_count = |key| {
+            ctx.services
+                .plugins
+                .as_ref()
+                .unwrap()
+                .storage_get("guard", "global", key)
+                .unwrap()
+        };
+        for hook in ["observe", "control", "permission"] {
+            assert_eq!(hook_count(hook), Some(json!(1)), "{hook}");
+        }
+        assert!(matches!(
+            decide(
+                &run,
+                &ctx,
+                Call {
+                    id: "later",
+                    ..call
+                },
+                &dispatch,
+                None
+            ),
+            Decision::Allow(Allowance {
+                approved: false,
+                ..
+            })
+        ));
+        for hook in ["observe", "control", "permission"] {
+            assert_eq!(hook_count(hook), Some(json!(2)), "{hook}");
+        }
+        store
+            .set("worker", &PermissionSet::new(ToolPermission::Deny))
+            .unwrap();
+        assert!(matches!(
+            decide(
+                &run,
+                &ctx,
+                Call {
+                    id: "later",
+                    ..call
+                },
+                &dispatch,
+                None
+            ),
+            Decision::Deny(_)
+        ));
+    }
+}

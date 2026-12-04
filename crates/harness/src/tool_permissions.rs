@@ -351,6 +351,7 @@ impl PermissionSet {
 
 /// Resource check for one invocation. Multiple shell parts are independent:
 /// any Deny blocks the call; every Ask must have an operator grant.
+#[derive(Debug)]
 pub(crate) struct ToolCheck {
     pub resources: Vec<PermissionResource>,
     pub denied: bool,
@@ -521,7 +522,7 @@ impl ToolCheck {
     }
 }
 
-fn host(url: &str) -> Option<String> {
+pub(crate) fn host(url: &str) -> Option<String> {
     let url = url::Url::parse(url).ok()?;
     match url.scheme() {
         "http" | "https" => Some(url.host_str()?.trim_end_matches('.').to_ascii_lowercase()),
@@ -673,16 +674,10 @@ pub enum Remember {
     Project,
 }
 
-enum ApprovalDecision {
+pub(crate) enum ApprovalDecision {
     Once,
     Recheck,
     Denied,
-}
-
-pub(crate) enum CallAuthorization {
-    Allowed,
-    Approved,
-    Pending(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -712,258 +707,6 @@ impl ApprovalScope<'_> {
     fn key(&self, resources: &[PermissionResource]) -> String {
         let scope = serde_json::json!([self.project, self.session, self.caller, resources]);
         crate::types::revision_of(scope.to_string().as_bytes())
-    }
-}
-
-pub(crate) struct CallPolicy<'a> {
-    pub store: &'a PermissionStore,
-    pub scope: ApprovalScope<'a>,
-    pub agent: &'a str,
-    pub ctx: &'a crate::tools::ToolContext<'a>,
-    pub plan_read_only: bool,
-    pub ceilings: &'a [PermissionSet],
-}
-
-pub(crate) fn plugin_http_allowed(ctx: &crate::tools::ToolContext<'_>) -> bool {
-    let mut settings = match (&ctx.board, ctx.services.project.as_deref()) {
-        (Some(board), Some(project)) => match board.project_settings(project) {
-            Ok(settings) => settings,
-            Err(_) => return false,
-        },
-        _ => Default::default(),
-    };
-    if let Some(profile) = &ctx.services.profile {
-        profile.restrict_sandbox(&mut settings);
-    }
-    !settings.network_forbidden()
-}
-
-impl CallPolicy<'_> {
-    pub(crate) fn planning_tool(name: &str) -> bool {
-        matches!(
-            name,
-            "read"
-                | "editor_read"
-                | "update_plan"
-                | "glob"
-                | "grep"
-                | "symbol_navigation"
-                | "repo_map"
-                | "diagnostics"
-                | "ast"
-                | "board_inspect"
-                | "skills_list"
-                | "skill_view"
-                | "web_fetch"
-                | "web_search"
-                | "provider_web_search"
-                | "web_lookup"
-        )
-    }
-
-    pub(crate) fn check_plan(read_only: bool, name: &str, args: &Value) -> Result<(), String> {
-        let query = match name {
-            // Without a path diagnostics runs cargo check. AST rewrite
-            // (even preview) and single-card inspection are not list queries.
-            "diagnostics" => args["path"]
-                .as_str()
-                .is_some_and(|path| !path.trim().is_empty()),
-            "ast" => {
-                args["action"] == "search" && args.get("rewrite").is_none() && args["apply"] != true
-            }
-            "board_inspect" => args["card_id"]
-                .as_str()
-                .is_none_or(|id| id.trim().is_empty()),
-            _ => Self::planning_tool(name),
-        };
-        if read_only && !query {
-            Err(format!("plan mode: read only ({name})"))
-        } else {
-            Ok(())
-        }
-    }
-
-    pub(crate) fn check_fetch_redirect(
-        &self,
-        initial: &str,
-        target: &str,
-        ancestors: &[String],
-    ) -> Result<(), String> {
-        let check =
-            self.check_inherited("web_fetch", &serde_json::json!({"url": target}), ancestors)?;
-        if check.denied {
-            return Err("web_fetch redirect is denied by host permission".into());
-        }
-        // The dispatcher's existing approval applies to the initial host
-        // only. Do not reuse it for a redirect that needs its own approval.
-        if !check.ask.is_empty() && host(initial) != host(target) {
-            return Err(
-                "web_fetch redirect requires approval; fetch the destination directly".into(),
-            );
-        }
-        Ok(())
-    }
-
-    pub(crate) fn check_inherited(
-        &self,
-        tool: &str,
-        args: &Value,
-        ancestors: &[String],
-    ) -> Result<ToolCheck, String> {
-        self.ctx.services.platform.check_tool(tool)?;
-        Self::check_plan(self.plan_read_only, tool, args)?;
-        if self
-            .ctx
-            .services
-            .profile
-            .as_deref()
-            .is_some_and(|profile| !profile.tool_available(tool))
-        {
-            return Err(format!("tool {tool} is denied by the active profile"));
-        }
-        let set = self.store.get(self.agent)?;
-        let evaluate = |set: &PermissionSet| {
-            ToolCheck::evaluate(set, tool, args, self.ctx)
-                .map_err(|err| format!("invalid permission resource for {tool}: {err}"))
-        };
-        let mut effective = evaluate(&set)?;
-        let inherited = self
-            .ceilings
-            .iter()
-            .chain(
-                self.ctx
-                    .services
-                    .profile
-                    .as_deref()
-                    .filter(|profile| profile.specialist())
-                    .map(|profile| &profile.config.permissions),
-            )
-            .map(|set| Ok(std::borrow::Cow::Borrowed(set)))
-            .chain(
-                ancestors
-                    .iter()
-                    .map(|ancestor| self.store.get(ancestor).map(std::borrow::Cow::Owned)),
-            );
-        for parent in inherited {
-            let parent = evaluate(parent?.as_ref())?;
-            effective.denied |= parent.denied;
-            for resource in parent.ask {
-                if !effective.ask.contains(&resource) {
-                    effective.ask.push(resource);
-                }
-            }
-        }
-        Ok(effective)
-    }
-
-    /// The dispatchers share the same resource, approval and recheck rules.
-    pub(crate) fn authorize(
-        &self,
-        tool: &str,
-        args: &Value,
-        wait: Duration,
-        on_pending: impl FnOnce(&ApprovalRequest),
-    ) -> Result<CallAuthorization, String> {
-        self.authorize_inherited(tool, args, wait, &[], || false, on_pending)
-    }
-
-    pub(crate) fn authorize_inherited(
-        &self,
-        tool: &str,
-        args: &Value,
-        wait: Duration,
-        ancestors: &[String],
-        cancelled: impl Fn() -> bool,
-        on_pending: impl FnOnce(&ApprovalRequest),
-    ) -> Result<CallAuthorization, String> {
-        let check = self.check_inherited(tool, args, ancestors)?;
-        let denied = || format!("tool {tool} is denied for agent {}", self.agent);
-        if check.denied {
-            return Err(denied());
-        }
-        if let Some(store) = &self.ctx.services.plugins {
-            let event = crate::plugin_api::envelope(
-                "permission_evaluate",
-                serde_json::json!({
-                    "project_id": self.scope.project, "session_id": self.scope.session,
-                    "agent": self.agent, "tool": tool, "arguments": args,
-                }),
-            );
-            // An evaluation hook may only narrow CallPolicy's outcome. No
-            // network request is made while an approval is still undecided.
-            if let Some(reason) = store
-                .emit_with_http("permission_evaluate", &event, true, false)
-                .blocked
-            {
-                return Err(format!("tool {tool} blocked by plugin: {reason}"));
-            }
-        }
-        let remembered = |check: &ToolCheck| {
-            if check.ask.is_empty() {
-                Ok(true)
-            } else if ancestors.is_empty()
-                && self.ceilings.is_empty()
-                && !self
-                    .ctx
-                    .services
-                    .profile
-                    .as_deref()
-                    .is_some_and(crate::profiles::Profile::specialist)
-            {
-                self.store
-                    .session_allows(&self.scope, self.agent, tool, &check.ask)
-            } else {
-                // A reusable grant to one identity cannot grant another
-                // identity's Ask permission.
-                Ok(false)
-            }
-        };
-        if remembered(&check)? {
-            return Ok(CallAuthorization::Allowed);
-        }
-        let hash = crate::types::revision_of(args.to_string().as_bytes());
-        let request = self.store.request_inner(
-            self.agent,
-            tool,
-            &hash,
-            Some(&self.scope),
-            &check.ask,
-            !ancestors.is_empty() || !self.ceilings.is_empty(),
-        )?;
-        if request.state == ApprovalState::Pending {
-            on_pending(&request);
-        }
-        let decision = self
-            .store
-            .take_decision(&request.id, Instant::now() + wait, &cancelled)?;
-        if cancelled() {
-            let _ = self.store.deny(&request.id);
-            return Err("session stopped".into());
-        }
-        let Some(decision) = decision else {
-            return Ok(CallAuthorization::Pending(request.id));
-        };
-        if matches!(decision, ApprovalDecision::Denied) {
-            return Err(format!("tool {tool} was denied by the operator"));
-        }
-        let fresh = self.check_inherited(tool, args, ancestors)?;
-        let approved = match decision {
-            ApprovalDecision::Once => fresh
-                .ask
-                .iter()
-                .all(|resource| check.ask.contains(resource)),
-            ApprovalDecision::Recheck => remembered(&fresh)?,
-            ApprovalDecision::Denied => unreachable!(),
-        };
-        if fresh.denied {
-            return Err(denied());
-        }
-        if fresh.resources != check.resources || !approved {
-            return Err(format!(
-                "tool {tool} permission changed while awaiting approval"
-            ));
-        }
-        Ok(CallAuthorization::Approved)
     }
 }
 
@@ -1079,7 +822,7 @@ impl PermissionStore {
         self.request_inner(agent, tool, arguments_hash, None, &[], false)
     }
 
-    fn request_inner(
+    pub(crate) fn request_inner(
         &self,
         agent: &str,
         tool: &str,
@@ -1209,7 +952,7 @@ impl PermissionStore {
         Ok(request)
     }
 
-    fn session_allows(
+    pub(crate) fn session_allows(
         &self,
         scope: &ApprovalScope<'_>,
         agent: &str,
@@ -1241,7 +984,7 @@ impl PermissionStore {
     }
 
     /// Claim a once grant atomically so concurrent calls cannot both run.
-    fn take_decision(
+    pub(crate) fn take_decision(
         &self,
         id: &str,
         deadline: Instant,
@@ -1421,6 +1164,8 @@ fn db_error(error: rusqlite::Error) -> String {
 #[cfg(test)]
 mod platform_tests {
     use super::*;
+    use crate::run_context::{RunContext, RunIdentity};
+    use crate::tool_call_policy::{decide, Call, Decision, Dispatch};
     use crate::{
         platform::Platform,
         tools::{ToolContext, ToolServices},
@@ -1446,18 +1191,31 @@ mod platform_tests {
             board: None,
             journal: None,
         };
-        let policy = CallPolicy {
-            store: &store,
-            scope: ApprovalScope {
-                project: None,
-                session: None,
-                caller: "phone",
-            },
-            agent: "worker",
-            ctx: &ctx,
-            plan_read_only: true,
-            ceilings: &[],
+        let policy = |planning| {
+            RunContext::chat(
+                RunIdentity::of(&ctx, "worker", None),
+                Some(&store),
+                planning,
+                &[],
+                &[],
+            )
         };
+        let check = |policy: &RunContext<'_>, tool, args: &Value| match decide(
+            policy,
+            &ctx,
+            Call {
+                id: "phone",
+                tool,
+                args,
+            },
+            &Dispatch::Inline,
+            None,
+        ) {
+            Decision::Allow(_) => Ok(()),
+            Decision::Deny(error) => Err(error.reason()),
+            Decision::Ask(_) => panic!("unexpected approval request"),
+        };
+        let planning = policy(true);
         for tool in [
             "managed_shell",
             "shell",
@@ -1473,7 +1231,7 @@ mod platform_tests {
             "terminal",
             "workstation",
         ] {
-            let result = policy.check_inherited(tool, &serde_json::json!({"command":"true"}), &[]);
+            let result = check(&planning, tool, &serde_json::json!({"command":"true"}));
             assert_eq!(
                 result.err().as_deref(),
                 Some("Not available on this phone. Connect to a controller for this tool."),
@@ -1488,24 +1246,16 @@ mod platform_tests {
             "web_fetch",
             "web_search",
         ] {
-            let check = policy
-                .check_inherited(tool, &serde_json::json!({}), &[])
-                .unwrap();
-            assert!(!check.denied, "{tool}");
+            assert!(
+                check(&planning, tool, &serde_json::json!({})).is_ok(),
+                "{tool}"
+            );
         }
-        let policy = CallPolicy {
-            plan_read_only: false,
-            ..policy
-        };
-        assert!(
-            !policy
-                .check_inherited(
-                    "attributed_edit",
-                    &serde_json::json!({"path":"note.txt"}),
-                    &[]
-                )
-                .unwrap()
-                .denied
-        );
+        assert!(check(
+            &policy(false),
+            "attributed_edit",
+            &serde_json::json!({"path":"note.txt"})
+        )
+        .is_ok());
     }
 }

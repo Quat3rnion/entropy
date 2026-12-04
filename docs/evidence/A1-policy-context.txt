@@ -1,0 +1,49 @@
+Architecture A: run context and tool call policy
+Branch: lane/arch-a. Focused checks ran on 13adca4; the workspace check ran
+after rebasing onto main at 03321d1, including the forge seam.
+
+Checks ran in a regular systemd user service, with LimitNOFILE=65536,
+the session PATH, NO_PROXY/no_proxy=127.0.0.1,localhost, TMPDIR=/arboretum,
+CARGO_TARGET_DIR=/arboretum/entropy-wt-arch-a-target, CARGO_BUILD_JOBS=2,
+and CARGO_PROFILE_TEST_DEBUG=CARGO_PROFILE_DEV_DEBUG=0.
+Commands held the quiet build gate and ran through the offline pricing
+tripwire (python3 scripts/test-rust-offline-pricing.py).
+
+Focused command:
+  cargo test -p harness --no-fail-fast --locked --lib \
+    --test m58_interactions --test m82_delegate --test m83_plan_mode \
+    --test m84_spend_limits --test m89_planner_editor --test m94_profiles \
+    --test android_local --test m104_tool_catalogue
+
+Step 1 (12f48e3 after rebase), fixed context for each phase: 65 passed, 1 ignored
+(live Halogen), 0 failed. Unexpected default pricing requests: 0.
+The new narrowing test also passed on its own.
+
+Step 2 (3bece48 after rebase), tool call decision: focused command plus m44_parallel_tools,
+m67_permission_rules, m78_forge_wait, and m91_recipes. 100 passed, 2 ignored
+(live Halogen and live forge), 0 failed. Unexpected default pricing requests: 0.
+New tests cover rule precedence, tool visibility, host redirects, plugin HTTP,
+approval binding and fresh plan checks, and remembered approvals with one hook
+receipt per hook and call. The first attempt to start the check hit a locked
+resource-queue database; the retry passed.
+
+Step 3 (609fc39 after rebase), ToolServices assembly: focused command plus m91_recipes.
+79 passed, 1 ignored (live Halogen), 0 failed. Unexpected default pricing
+requests: 0.
+
+Step 4 (fa66797 after rebase), phase wiring: focused command plus m91_recipes.
+79 passed, 1 ignored (live Halogen), 0 failed. Unexpected default pricing
+requests: 0.
+
+Final workspace check on fa66797:
+  cargo test --workspace --no-fail-fast --locked
+683 passed, 14 ignored, 0 failed across 152 targets, not counting nested
+test-process summaries. Unexpected default pricing requests: 0.
+Regular user service run-p2334740-i48413561.service exited 0.
+
+  cargo fmt --all -- --check
+  git diff --check
+Both passed. The three generated milestone evidence files were restored.
+No existing integration tests were changed. The standalone AgentLoop API
+retains RunOptions as a compatibility adapter. The pre-existing offline
+HTTP gap in legacy command and recipe hooks is tracked as t_d5333a37.

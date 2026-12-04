@@ -11,10 +11,12 @@ use crate::chat_model::ChatEvent;
 use crate::chat_tools::{Failover, ProviderAdapter};
 use crate::environments::Runtime as Environment;
 use crate::lifecycle::{TerminalKind, WorkerRun};
+use crate::run_context::{RunContext, RunIdentity};
+use crate::run_wiring::RunWiring;
 use crate::sandbox::Sandbox;
 use crate::subagents::Cancellation;
-use crate::tool_permissions::{ApprovalScope, CallAuthorization, CallPolicy};
-use crate::tools::{InteractionContext, ToolContext, ToolRegistry, ToolServices};
+use crate::tool_call_policy::{Call, Dispatch};
+use crate::tools::{ToolContext, ToolRegistry};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -162,23 +164,7 @@ pub(crate) fn run(
         worker: &worker,
         stream,
         approved,
-        ctx: ToolContext {
-            workspace: Arc::new(crate::workspace::Workspace::new(directory.clone())),
-            root: directory,
-            card_id: id.into(),
-            owner: "recipe".into(),
-            board: Some(c.board.clone()),
-            journal: None,
-            services: ToolServices {
-                platform: c.platform,
-                providers: Some(c.providers.as_ref()),
-                plugins: Some(c.plugins.clone()),
-                project: Some(card.project_id.clone()),
-                state_dir: Some(c.dir.clone()),
-                lsp: Some(c.lsp.clone()),
-                ..Default::default()
-            },
-        },
+        workspace: Arc::new(crate::workspace::Workspace::new(directory)),
     };
     let result = runtime.heartbeat("recipe attempt started").and_then(|_| {
         if settings.plan_mode {
@@ -229,7 +215,7 @@ pub(crate) fn run(
                 .release_for_spending(
                     &attempt,
                     &reason,
-                    !runtime.ctx.workspace.deltas_for(id).is_empty(),
+                    !runtime.workspace.deltas_for(id).is_empty(),
                 )
                 .map_err(error)?;
             ("spending_paused", Some(reason))
@@ -292,7 +278,7 @@ struct Runtime<'a> {
     worker: &'a WorkerRun,
     stream: Option<&'a Arc<CardStream>>,
     approved: Vec<&'a str>,
-    ctx: ToolContext<'a>,
+    workspace: Arc<crate::workspace::Workspace>,
 }
 
 #[derive(Clone, Copy)]
@@ -359,7 +345,7 @@ impl Runtime<'_> {
             self.c.environment_for_recipe(
                 self.card,
                 self.worker,
-                &self.ctx.root,
+                &self.workspace.root,
                 &settings,
                 node.recipe.environment.as_deref().map(|name| (path, name)),
             )?
@@ -560,14 +546,22 @@ impl Runtime<'_> {
             .providers
             .resolve_secret(&provider.id)
             .map_err(error)?;
-        let mut schemas = crate::subagents::schemas(self.c, project, &agent.name, &[], &[])?;
-        schemas.retain(|s| {
-            s["name"].as_str().is_some_and(|name| {
-                node.recipe.tools.iter().any(|tool| tool == name)
-                    && node.recipe.permissions.get(name) != Some(&ToolPermission::Deny)
-                    && (!planning || CallPolicy::planning_tool(name))
-            })
-        });
+        let advertised: Vec<_> = node
+            .recipe
+            .tools
+            .iter()
+            .filter(|name| node.recipe.permissions.get(*name) != Some(&ToolPermission::Deny))
+            .cloned()
+            .collect();
+        let catalogue_run = RunContext::recipe_step(
+            self.identity(&agent.name, None),
+            &self.c.permissions,
+            planning,
+            scope.ceilings,
+            &agent.tool_allow,
+            &advertised,
+        );
+        let schemas = crate::subagents::schemas(self.c, &catalogue_run, None, false, false)?;
         let session = self
             .c
             .sessions
@@ -605,42 +599,37 @@ impl Runtime<'_> {
         if let Some(stream) = self.stream.cloned() {
             adapter = adapter.with_observer(Arc::new(move |event| stream.event(event)));
         }
-        let ctx = self.with_owner(&agent.name);
+        let phase = if planning {
+            Some(crate::model_routing::RunPhase::Planner)
+        } else if target.is_some() {
+            Some(crate::model_routing::RunPhase::Editor)
+        } else {
+            None
+        };
+        let run_context = RunContext::recipe_step(
+            self.identity(&agent.name, Some(&session.id)),
+            &self.c.permissions,
+            planning,
+            scope.ceilings,
+            &agent.tool_allow,
+            &node.recipe.tools,
+        )
+        .with_wiring(RunWiring::recipe_step(
+            self.c,
+            &self.card.id,
+            &session.id,
+            self.worker,
+            phase,
+        ));
+        let ctx = self.tool_context(&run_context)?;
         let loop_ = AgentLoop::new(
             InferenceRouter::new(vec![Box::new(adapter)]),
             ToolRegistry::for_platform(self.c.platform),
         );
         let options = RunOptions {
             agent: Some(agent),
-            sessions: Some(&self.c.sessions),
-            session_id: Some(&session.id),
-            usage: Some(&self.c.usage),
-            usage_kind: crate::usage::UsageKind::Card,
-            lifecycle: Some(&self.c.lifecycle),
-            run_id: Some(&self.worker.id),
-            card_attempt: Some(&self.worker.attempt_id),
-            effects: Some(&self.c.effects),
-            providers: Some(self.c.providers.as_ref()),
-            plugins: Some(&self.c.plugins),
-            permissions: Some(&self.c.permissions),
-            interactions: Some(InteractionContext {
-                controller: self.c,
-                card_id: Some(&self.card.id),
-                session_id: Some(&session.id),
-            }),
             observer: Some(&observer),
-            delegated_tools: Some(&node.recipe.tools),
-            permission_ceilings: scope.ceilings,
             environment: scope.environment,
-            plan_read_only: planning,
-            phase: if planning {
-                Some(crate::model_routing::RunPhase::Planner)
-            } else if target.is_some() {
-                Some(crate::model_routing::RunPhase::Editor)
-            } else {
-                None
-            },
-            defer_terminal_handoff: true,
             ..Default::default()
         };
         self.set(id, json!({"state":"running","session":session.id}))?;
@@ -652,6 +641,7 @@ impl Runtime<'_> {
                 local_only: settings.local_only,
             },
             &ctx,
+            &run_context,
             options,
             None,
         );
@@ -693,18 +683,26 @@ impl Runtime<'_> {
         Ok(answer)
     }
 
-    fn with_owner(&self, agent: &str) -> ToolContext<'_> {
-        let mut services = self.ctx.services.clone();
-        services.agent = Some(agent.into());
-        ToolContext {
-            root: self.ctx.root.clone(),
-            workspace: self.ctx.workspace.clone(),
-            card_id: self.ctx.card_id.clone(),
-            owner: agent.into(),
-            services,
-            board: self.ctx.board.clone(),
+    fn identity(&self, agent: &str, session: Option<&str>) -> RunIdentity {
+        RunIdentity::new(
+            self.c.platform,
+            &self.card.project_id,
+            agent,
+            session,
+            &self.card.id,
+        )
+    }
+
+    fn tool_context<'run>(&'run self, run: &RunContext<'run>) -> Result<ToolContext<'run>, String> {
+        Ok(ToolContext {
+            root: self.workspace.root.clone(),
+            workspace: self.workspace.clone(),
+            card_id: self.card.id.clone(),
+            owner: run.agent().into(),
+            services: self.c.tool_services(run)?,
+            board: Some(self.c.board.clone()),
             journal: None,
-        }
+        })
     }
 
     fn admit(&self, provider: &str, step: &str) -> Outcome<crate::concurrency::OwnedPermit> {
@@ -773,47 +771,42 @@ impl Runtime<'_> {
         const TOOL: &str = "managed_shell";
         let agent = authority(self.c, &self.card.project_id, &node.recipe)?;
         let args = json!({"command": command});
-        let ctx = self.with_owner(&agent.name);
-        let policy = CallPolicy {
-            store: &self.c.permissions,
-            scope: ApprovalScope {
-                project: Some(&self.card.project_id),
-                session: None,
-                caller: &self.card.id,
-            },
-            agent: &agent.name,
-            ctx: &ctx,
-            plan_read_only: false,
-            ceilings: scope.ceilings,
-        };
-        let event = crate::plugin_api::envelope(
-            "tool_call",
-            json!({"tool":TOOL,"arguments":args,"agent":agent.name,"card_id":self.card.id}),
+        let context = RunContext::recipe_step(
+            self.identity(&agent.name, None),
+            &self.c.permissions,
+            false,
+            scope.ceilings,
+            &agent.tool_allow,
+            &node.recipe.tools,
         );
-        let allowed = self
-            .c
-            .plugins
-            .emit("tool_call", &event, true)
-            .blocked
-            .map_or_else(
-                || {
-                    policy.authorize(TOOL, &args, WAIT, |request| {
-                        if let Some(stream) = self.stream {
-                            stream.event(ChatEvent::AwaitingApproval {
-                                id: id.into(),
-                                name: TOOL.into(),
-                                request_id: request.id.clone(),
-                                arguments: args.clone(),
-                                resources: request.resources.clone(),
-                                remember_options: request.remember_options.clone(),
-                            });
-                        }
-                    })
-                },
-                |reason| Err(format!("Check blocked by plugin: {reason}")),
-            );
+        let ctx = self.tool_context(&context)?;
+        let allowed = crate::tools::authorize(
+            &context,
+            &ctx,
+            Call {
+                id,
+                tool: TOOL,
+                args: &args,
+            },
+            Dispatch::RecipeCheck,
+            WAIT,
+            || false,
+            |request| {
+                if let Some(stream) = self.stream {
+                    stream.event(ChatEvent::AwaitingApproval {
+                        id: id.into(),
+                        name: TOOL.into(),
+                        request_id: request.id.clone(),
+                        arguments: args.clone(),
+                        resources: request.resources.clone(),
+                        remember_options: request.remember_options.clone(),
+                    });
+                }
+            },
+        )
+        .result();
         match allowed {
-            Ok(CallAuthorization::Pending(request)) => {
+            Ok(Some(request)) => {
                 let reason = format!("Check awaits tool approval ({request})");
                 // Do not automatically run a command after its worker exited.
                 let _ = self.c.permissions.deny(&request);

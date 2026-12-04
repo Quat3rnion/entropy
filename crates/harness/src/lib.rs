@@ -85,6 +85,9 @@ mod recipes;
 pub mod registry_index;
 #[doc(hidden)]
 pub mod repo_map;
+mod run_context;
+mod run_services;
+mod run_wiring;
 pub mod sandbox;
 pub mod scheduler;
 pub mod secret_store;
@@ -105,6 +108,7 @@ mod store_facade;
 pub mod subagents;
 #[cfg(target_os = "linux")]
 mod terminal;
+mod tool_call_policy;
 pub mod tool_permissions;
 pub mod tools;
 pub mod traces;

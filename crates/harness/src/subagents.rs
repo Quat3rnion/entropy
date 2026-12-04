@@ -5,10 +5,10 @@ use crate::chat_model::ChatEvent;
 use crate::chat_tools::{ContextSink, Failover, ProviderAdapter};
 use crate::controller::Controller;
 use crate::lifecycle::Lifecycle;
+use crate::run_context::RunContext;
 use crate::sessions::{Session, SessionRegistry};
-use crate::tools::{InteractionContext, ToolContext, ToolError, ToolRegistry, ToolResult};
+use crate::tools::{ToolContext, ToolError, ToolRegistry, ToolResult};
 use crate::types::excerpt as bounded;
-use crate::usage::UsageKind;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
@@ -102,25 +102,20 @@ impl Cancellation {
 
 /// Restrictions carried forward at every delegation.
 pub struct SubagentRun<'a> {
-    pub(crate) ancestors: Vec<String>,
-    pub(crate) allowlists: Vec<Vec<String>>,
     pub(crate) parent_session_id: &'a str,
-    pub(crate) approval_session_id: &'a str,
     #[cfg(target_os = "linux")]
     pub(crate) workstation: Option<&'a crate::workstation::Run>,
 }
 
 pub(crate) fn schemas(
     controller: &Controller,
-    project: &str,
-    agent: &str,
-    allowlists: &[Vec<String>],
-    ancestors: &[String],
+    run: &RunContext<'_>,
+    editor: Option<&crate::editor_chat::Editor<'_>>,
+    advertise_ceilings: bool,
+    narrow_plan_schemas: bool,
 ) -> Result<Vec<Value>, String> {
-    let mut sets = vec![controller.permissions.get(agent)?];
-    for ancestor in ancestors {
-        sets.push(controller.permissions.get(ancestor)?);
-    }
+    let project = run.project().unwrap_or_default();
+    let ancestors = run.ancestors();
     let agents: Vec<_> = controller
         .agents
         .list_for_project(project)?
@@ -131,12 +126,6 @@ pub(crate) fn schemas(
     let mut schemas: Vec<_> = registry
         .names()
         .into_iter()
-        .filter(|name| {
-            allowlists
-                .iter()
-                .all(|allow| allow.is_empty() || allow.iter().any(|entry| entry == name))
-                && sets.iter().all(|set| set.advertises(project, name))
-        })
         .filter_map(|name| {
             let mut schema = crate::tools::schema(name)?;
             if name == "delegate" && !ancestors.is_empty() {
@@ -161,17 +150,22 @@ pub(crate) fn schemas(
         .tool_registrations(Some(project))
         .map_err(|err| err.to_string())?
     {
-        let name = reg.dispatch_name();
-        if controller.platform.allows_tool(&name)
-            && allowlists
-                .iter()
-                .all(|allow| allow.is_empty() || allow.contains(&name))
-            && sets.iter().all(|set| set.advertises(project, &name))
-        {
-            schemas.push(reg.tool_schema());
-        }
+        schemas.push(reg.tool_schema());
     }
-    Ok(schemas)
+    if editor.is_some() {
+        schemas.extend(
+            crate::editor_chat::TOOLS
+                .into_iter()
+                .filter_map(crate::tools::schema),
+        );
+    }
+    crate::tool_call_policy::visible_tools(
+        run,
+        schemas,
+        editor,
+        advertise_ceilings,
+        narrow_plan_schemas,
+    )
 }
 
 /// Leading mentions invoke `task` directly; a name in ordinary prose does not.
@@ -200,6 +194,7 @@ pub(crate) struct Tasks<'a> {
     pub ctx: &'a ToolContext<'a>,
     pub policy: ProjectPolicy,
     pub options: &'a RunOptions<'a>,
+    pub context: &'a RunContext<'a>,
     pub parent_agent: &'a str,
     pub observer: Option<Observer<'a>>,
     pub parent: &'a Mutex<Option<Session>>,
@@ -217,8 +212,7 @@ impl Tasks<'_> {
     pub(crate) fn call(&self, call: &ToolCall, goal: &str) -> Result<ToolResult, ToolError> {
         let err = ToolError::Workspace;
         let bad = ToolError::BadArguments;
-        let inherited = self.options.subagent.as_ref();
-        let depth = inherited.map_or(1, |run| run.ancestors.len() + 1);
+        let depth = self.context.ancestors().len() + 1;
         if depth > MAX_DEPTH {
             return Err(err(format!("subagent depth limit is {MAX_DEPTH}")));
         }
@@ -259,7 +253,11 @@ impl Tasks<'_> {
                     .map_or(crate::profiles::GENERAL, |p| &p.id),
             )
             .map_err(|e| err(e.to_string()))?;
-        let card = self.options.interactions.and_then(|scope| scope.card_id);
+        let card = self
+            .context
+            .wiring()
+            .interactions
+            .and_then(|scope| scope.card_id);
         let (child, transcript_index) = self
             .controller
             .sessions
@@ -363,29 +361,22 @@ impl Tasks<'_> {
                 .providers
                 .resolve_secret(&provider.id)
                 .map_err(|err| err.to_string())?;
-            let inherited = self.options.subagent.as_ref();
-            let mut ancestors = inherited.map_or_else(Vec::new, |run| run.ancestors.clone());
-            let mut allowlists = inherited.map_or_else(Vec::new, |run| run.allowlists.clone());
-            ancestors.push(self.parent_agent.to_string());
-            if let Some(parent) = self.options.agent {
-                allowlists.push(parent.tool_allow.clone());
-            }
-            let mut advertised = allowlists.clone();
-            advertised.push(agent.tool_allow.clone());
-            let mut schemas = schemas(
-                self.controller,
-                &parent.project,
-                &agent.name,
-                &advertised,
-                &ancestors,
-            )?;
-            if let Some(profile) = &self.ctx.services.profile {
-                schemas.retain(|schema| {
-                    schema["name"]
-                        .as_str()
-                        .is_some_and(|name| profile.tool_available(name))
-                });
-            }
+            let run_context = self
+                .context
+                .child(
+                    &agent.name,
+                    &child.id,
+                    &parent.id,
+                    &agent.tool_allow,
+                    &self.controller.permissions,
+                )
+                .with_inherited_services(&self.ctx.services)
+                .with_wiring(
+                    self.context
+                        .wiring()
+                        .child(self.controller, card, &child.id),
+                );
+            let schemas = schemas(self.controller, &run_context, None, false, false)?;
             let cancellation = Cancellation::new(&self.controller.sessions, &child.id);
             let (sender, receiver) = mpsc::channel();
             let policy = ProjectPolicy {
@@ -414,12 +405,7 @@ impl Tasks<'_> {
                 workspace: self.ctx.workspace.clone(),
                 card_id: card.unwrap_or(&child.id).to_string(),
                 owner: agent.name.clone(),
-                services: crate::tools::ToolServices {
-                    platform: self.controller.platform,
-                    agent: Some(agent.name.clone()),
-                    attachment_scope: Some((self.controller.attachments.clone(), child.id.clone())),
-                    ..self.ctx.services.clone()
-                },
+                services: self.controller.tool_services(&run_context)?,
                 board: self.ctx.board.clone(),
                 journal: self.ctx.journal.clone(),
             };
@@ -454,23 +440,8 @@ impl Tasks<'_> {
                     );
                     let options = RunOptions {
                         agent: Some(agent),
-                        sessions: Some(&self.controller.sessions),
-                        session_id: Some(&child.id),
-                        traces: Some(&self.controller.traces),
-                        usage: Some(&self.controller.usage),
-                        usage_kind: UsageKind::Subagent,
-                        permissions: Some(&self.controller.permissions),
-                        permission_ceilings: self.options.permission_ceilings,
                         system_extra: (!context.is_empty()).then_some(context.as_str()),
-                        plugins: Some(&self.controller.plugins),
-                        approval_wait: self.options.approval_wait,
-                        interaction_wait: self.options.interaction_wait,
                         environment: self.options.environment,
-                        interactions: Some(InteractionContext {
-                            controller: self.controller,
-                            card_id: card,
-                            session_id: Some(&child.id),
-                        }),
                         observer: Some(&observer),
                         tool_errors_to_model: self.options.tool_errors_to_model,
                         checkpoint: project.directory.is_some().then_some(
@@ -482,11 +453,7 @@ impl Tasks<'_> {
                             },
                         ),
                         subagent: Some(SubagentRun {
-                            ancestors,
-                            allowlists,
                             parent_session_id: &parent.id,
-                            approval_session_id: inherited
-                                .map_or(&parent.id, |run| run.approval_session_id),
                             #[cfg(target_os = "linux")]
                             workstation: (agent.name == self.parent_agent)
                                 .then_some(self.workstation)
@@ -498,6 +465,7 @@ impl Tasks<'_> {
                         prompt,
                         policy,
                         &ctx,
+                        &run_context,
                         options,
                         Some(&mut instructions),
                     );
@@ -509,7 +477,10 @@ impl Tasks<'_> {
                     self.observer,
                     call_id,
                     &cancellation,
-                    self.options.lifecycle.zip(self.options.run_id),
+                    self.context
+                        .wiring()
+                        .lifecycle
+                        .zip(self.context.wiring().run_id),
                 );
                 run.join()
                     .map_err(|_| "subagent thread panicked".to_string())

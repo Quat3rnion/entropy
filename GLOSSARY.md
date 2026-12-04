@@ -2,6 +2,17 @@
 
 Entropy is a self-hosted harness where agents do development and sysadmin work on kanban cards, under an operator's control.
 
+## Runs
+
+**Run context**:
+The identity, authority, and settings that apply to one phase of a run.
+A child run can add limits, but cannot remove the limits it inherits.
+
+**Tool call policy**:
+The rules that determine which tools a run can see and whether a call is
+allowed, needs operator approval, or is denied.
+_Avoid_: sandbox (the sandbox confines execution after a call is allowed)
+
 ## Workstations
 
 **Workstation**:
