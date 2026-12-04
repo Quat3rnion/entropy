@@ -60,3 +60,13 @@ Added m58_interactions and m78_forge_wait. Process-kill tests cover the
 Prepared and Started points of each run step, an editor effect with no
 receipt, and the board commit before worker and session updates. The
 approval test rolls back and then commits the handoff key and its enqueue.
+
+Final workspace check on e5ae70b:
+  cargo test --workspace --no-fail-fast --locked
+  cargo fmt --all -- --check
+  git diff --check
+
+703 passed, 0 failed, and 14 ignored across 153 targets. The pricing
+tripwire recorded zero requests. User service run-p1610258-i51869952
+exited successfully. Formatting and whitespace checks passed. The three
+generated gate evidence files were restored. Existing tests did not change.
