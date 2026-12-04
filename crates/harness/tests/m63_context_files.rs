@@ -153,9 +153,12 @@ fn chat_loads_global_and_root_guidance_and_streams_nested_after_read() {
 fn configured_glob_fallback_and_instruction_size_limits() {
     let repo = DisposableRepo::new("m63-settings");
     let state = Controller::scratch("m63-settings");
-    let (base, seen) = serve(vec![DONE.into()]);
+    let (base, seen) = serve(vec![DONE.into(), DONE.into()]);
     let (controller, project) = setup(&state, &repo, &base);
     let api = Api::new(controller);
+    let chat = json!({"project_id":project,"input":"hello"}).to_string();
+    let (status, response) = api.handle("POST", "/api/chat", &chat);
+    assert_eq!(status, 200, "{response}");
     repo.write(
         "CLAUDE.md",
         &format!("FALLBACK_MARKER\n{}SINGLE_LIMIT_END", "a".repeat(16 * 1024)),
@@ -177,15 +180,15 @@ fn configured_glob_fallback_and_instruction_size_limits() {
         serde_json::from_str::<Value>(&response).unwrap()["instructions"],
         patterns
     );
-    let (status, response) = api.handle(
-        "POST",
-        "/api/chat",
-        &json!({"project_id":project,"input":"hello"}).to_string(),
-    );
+    let (status, response) = api.handle("POST", "/api/chat", &chat);
     assert_eq!(status, 200, "{response}");
     let response: Value = serde_json::from_str(&response).unwrap();
     let requests = seen.lock().unwrap();
-    let system = contents(&requests[0], "system");
+    let baseline = contents(&requests[0], "system");
+    let system = contents(&requests[1], "system");
+    let guidance = system
+        .strip_prefix(&baseline)
+        .expect("file guidance should follow the standing system context");
     assert!(system.contains("FALLBACK_MARKER"));
     assert!(system.contains("Instructions from docs/guidelines.md:"));
     assert!(system.contains("Instructions from .cursor/rules/base.md:"));
@@ -194,8 +197,8 @@ fn configured_glob_fallback_and_instruction_size_limits() {
     assert!(!system.contains("SINGLE_LIMIT_END"));
     assert!(!system.contains("TOTAL_LIMIT_END"));
     assert!(!system.contains("UNMATCHED_EXTENSION"));
-    assert!(system.matches('a').count() < 16 * 1024 + 1_000);
-    assert!(system.len() < 48 * 1024 + 4 * 1024);
+    assert!(guidance.matches('a').count() < 16 * 1024 + 1_000);
+    assert!(guidance.len() <= 48 * 1024);
     assert_eq!(
         response["instructions"],
         json!(["CLAUDE.md", "docs/guidelines.md", ".cursor/rules/base.md"])

@@ -772,10 +772,13 @@ operations! {
         ("POST", "/api/agents", Admin),
     }
     GetAgentsGlobal {
-        ("GET", "/api/agents/global", Viewer),
+        ("GET", "/api/agents/global", Viewer, NoBody, "200", "OrchestratorDefinition"),
     }
     PutAgentsGlobal {
         ("PUT", "/api/agents/global", Admin),
+    }
+    PostAgentsGlobalReset {
+        ("POST", "/api/agents/global/reset", Admin, NoBody, "200", "OrchestratorDefinition"),
     }
 
     // extensions

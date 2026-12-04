@@ -13,6 +13,8 @@
   import {ui, submit, need, refreshAgents, projectRows, projectLabel} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
   const adminNeed = $derived(need('POST', '/agents'));
+  const saveOrchNeed = $derived(need('PUT', '/agents/global'));
+  const resetOrchNeed = $derived(need('POST', '/agents/global/reset'));
   const phaseNeed = $derived(need('PATCH', '/agents/phase-models'));
   import {api, post, put, del, enc} from '../lib/api.js';
   import {projectOptions} from '../lib/format.js';
@@ -35,8 +37,11 @@
   const projClash = $derived(ed && !ed.name && ed.scope === 'project' && (proj ?? []).some(x => typeof x.scope === 'object' && x.name === a.name.trim()));
   const model = d => d.model || 'caller decides';
 
+  function showOrch(def) {
+    orch = def; orchErr = ''; o = {name: def.name, soul_md: def.soul_md, system_prompt: def.system_prompt, model: def.model, tools: [...(def.tool_allow ?? [])]}; oPending = [];
+  }
   async function loadOrch() {
-    try { orch = await api('/agents/global'); orchErr = ''; o = {name: orch.name, soul_md: orch.soul_md, system_prompt: orch.system_prompt, model: orch.model, tools: [...(orch.tool_allow ?? [])]}; }
+    try { showOrch(await api('/agents/global')); }
     catch (e) { orchErr = e.message; }
   }
   async function loadGlobals() { try { globals = await api('/agents/definitions/global'); globalErr = ''; } catch (e) { globalErr = e.message; } }
@@ -56,6 +61,7 @@
   const close = () => { ed = null; a = blank(); };
 
   const saveOrch = () => submit(async () => { await put('/agents/global', {name: o.name.trim() || 'orchestrator', soul_md: o.soul_md, system_prompt: o.system_prompt, model: o.model.trim(), tool_allow: toolsOf([...o.tools, ...oPending]), scope: 'global'}); await loadOrch(); refreshAgents(); }, 'Orchestrator saved.', 'orchestrator');
+  const resetOrch = () => submit(async () => { showOrch(await api('/agents/global/reset', {method: 'POST'})); refreshAgents(); }, 'Orchestrator reset to default.', 'orchestrator');
 
   // A name the controller cannot address in a URL is not removed, and it still answers "deleted". Read the list again to be sure.
   async function removeChecked(name, scope) {
@@ -135,7 +141,14 @@
           <label class="field"><span>SOUL.md</span><textarea rows="4" bind:value={o.soul_md}></textarea></label>
           <label class="field"><span>System prompt</span><textarea rows="4" bind:value={o.system_prompt}></textarea></label>
           <RulePicker label="Tool allowlist" multiple bind:values={o.tools} bind:pending={oPending} mode="exact" placeholder="Search tools, or type a name" />
-          <div><button class="btn primary" disabled={ui.busy || !!adminNeed}>Save orchestrator</button></div>
+          <div class="cluster">
+            <button class="btn primary" disabled={ui.busy || !!saveOrchNeed}>Save orchestrator</button>
+            {#if orch.is_default === false}
+              <ConfirmButton label="Reset to default" confirmLabel="Confirm reset" disabled={ui.busy || !!resetOrchNeed} onconfirm={resetOrch} />
+              <RoleNeed need={resetOrchNeed} what="resetting the orchestrator" />
+            {/if}
+          </div>
+          {#if orch.is_default === false}<p class="hint">The saved definition differs from the built-in default. Reset discards the saved prompts, model selection, and tool allowlist.</p>{/if}
         </form>
       {/if}
     </div>
