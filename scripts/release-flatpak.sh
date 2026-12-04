@@ -27,6 +27,9 @@ rm -rf web/node_modules
 cd "$scratch"
 options=()
 if [ "${ENTROPY_FLATPAK_NO_FUSE:-0}" = 1 ]; then options+=(--disable-rofiles-fuse); fi
-flatpak-builder --user --force-clean "${options[@]}" --state-dir="$scratch/state" \
+# ENTROPY_FLATPAK_BUILDER selects the builder command, for example
+# "flatpak run org.flatpak.Builder" on hosts with an old flatpak-builder.
+read -r -a builder <<< "${ENTROPY_FLATPAK_BUILDER:-flatpak-builder}"
+"${builder[@]}" --user --force-clean "${options[@]}" --state-dir="$scratch/state" \
   --repo="$scratch/repo" "$scratch/build" "$manifest"
 flatpak build-bundle "$scratch/repo" "$output/entropy-linux-$(uname -m).flatpak" software.lumina.Entropy

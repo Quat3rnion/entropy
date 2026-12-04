@@ -167,7 +167,8 @@ jobs:
           flatpak install --user --noninteractive -y flathub \
             org.gnome.Platform//50 org.gnome.Sdk//50 \
             org.freedesktop.Sdk.Extension.rust-stable//25.08 \
-            org.freedesktop.Sdk.Extension.node24//25.08
+            org.freedesktop.Sdk.Extension.node24//25.08 \
+            org.flatpak.Builder
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -178,6 +179,9 @@ jobs:
       - name: Build the Flatpak bundle
         env:
           ENTROPY_FLATPAK_NO_FUSE: '1'
+          # Ubuntu's flatpak-builder ships AppStream 1.0, whose compose step
+          # rejects the metainfo. Flathub's builder has a current AppStream.
+          ENTROPY_FLATPAK_BUILDER: flatpak run org.flatpak.Builder
         run: bash scripts/release-flatpak.sh out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
