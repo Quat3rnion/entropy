@@ -1,0 +1,51 @@
+Task: t_52e94c1a
+Base: a4a58af; branch: lane/emit-policy
+
+POST /api/plugins/emit used the default plugin HTTP capability even when
+data.project_id named an offline or local-only project. The route now uses
+the shared plugin_http_allowed decision for a project-bound event. Events
+without a project ID still use the plugin's own grants.
+
+The regression sends a tool_call event through the HTTP route catalogue as
+a signed-in operator with the required Admin role. A Lua hook tries an
+invalid URL to check whether the HTTP SDK is available without accessing the
+network. It reports the result as a block reason. The test also checks the
+HTTP status, handled count, absence of errors, and one successful tool_call
+receipt for each emission.
+
+Test wrapper (all Cargo test commands below):
+  BUILD_GATE_NAME=t_52e94c1a \
+    /home/quaternion/Projects/agent-resource-guarding/bin/build-gate.sh quiet \
+    systemd-run --user --collect --wait --pipe -p LimitNOFILE=65536 \
+    --working-directory=/arboretum/entropy-wt/emit-policy --setenv=PATH \
+    --setenv=NO_PROXY=127.0.0.1,localhost --setenv=no_proxy=127.0.0.1,localhost \
+    --setenv=TMPDIR=/arboretum \
+    --setenv=CARGO_TARGET_DIR=/arboretum/entropy-wt-emit-policy-target \
+    --setenv=CARGO_BUILD_JOBS=2 --setenv=CARGO_PROFILE_TEST_DEBUG=0 \
+    --setenv=CARGO_PROFILE_DEV_DEBUG=0 \
+    python3 scripts/test-rust-offline-pricing.py <Cargo test command>
+
+RED:
+  cargo test --locked -p harness --test plugin_emit_policy -- --nocapture
+  The no-project and online cases passed. The offline case expected
+  "hook HTTP refused", but the route returned "hook HTTP allowed" (exit 101).
+  Unexpected default pricing requests: 0.
+
+GREEN:
+  cargo test --locked -p harness --test plugin_emit_policy \
+    --test offline_tool_call_hooks --test m31_plugins --test m96_plugins \
+    --test m95_openapi
+  15 passed, 0 failed, 4 ignored. Unexpected default pricing requests: 0.
+  The route refused plugin HTTP for offline and local-only projects and
+  allowed it for the online project and the event without a project ID.
+
+Workspace:
+  cargo test --workspace --no-fail-fast --locked
+  697 passed, 1 failed, 14 ignored. Unexpected default pricing requests: 0.
+  m58_interactions::chromium_opens_reads_screenshots_and_closes failed
+  when it tried to parse a browser tool result as JSON.
+  Focused rerun: cargo test --locked -p harness --test m58_interactions
+  15 passed, 0 failed, 0 ignored. Unexpected default pricing requests: 0.
+  The Chromium failure did not recur.
+  Restored docs/evidence/M1.5-gate.md, M2.5-gate.txt, and M7.4-gate.md.
+  cargo fmt --all -- --check and git diff --check passed.

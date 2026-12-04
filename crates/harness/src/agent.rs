@@ -852,7 +852,8 @@ impl AgentLoop {
             let store = wiring.plugins?;
             payload["project_id"] = serde_json::json!(ctx.services.project);
             let payload = crate::plugin_api::envelope(event, payload);
-            let http = tool_call_policy::plugin_http_allowed(context, ctx, &egress);
+            let http =
+                tool_call_policy::plugin_http_allowed(context, ctx.board.as_deref(), &egress);
             if control && crate::plugin_api::OBSERVER_EVENTS.contains(&event) {
                 store.emit_in_context(event, &payload, false, http, cancellation.as_ref());
             }

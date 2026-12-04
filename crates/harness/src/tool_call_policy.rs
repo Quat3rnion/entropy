@@ -1,5 +1,6 @@
 //! Decisions at the tool dispatch seam. Waiting and executing stay with the caller.
 
+use crate::board::Board;
 use crate::editor_chat::{Editor, TOOLS as EDITOR_TOOLS};
 use crate::run_context::RunContext;
 use crate::tool_permissions::{
@@ -265,13 +266,13 @@ pub(crate) fn visible_tools(
 
 pub(crate) fn plugin_http_allowed(
     run: &RunContext<'_>,
-    ctx: &ToolContext<'_>,
+    board: Option<&Board>,
     egress: &ToolEgress,
 ) -> bool {
     if run.plan_read_only() || egress.policy != NetworkPolicy::Online {
         return false;
     }
-    let mut settings = match (&ctx.board, run.project()) {
+    let mut settings = match (board, run.project()) {
         (Some(board), Some(project)) => match board.project_settings(project) {
             Ok(settings) => settings,
             Err(_) => return false,
@@ -477,7 +478,7 @@ fn decide_inner<'a>(
                 payload["project_id"] = json!(run.project());
             }
             let event = crate::plugin_api::envelope("tool_call", payload);
-            let http = plugin_http_allowed(run, ctx, egress);
+            let http = plugin_http_allowed(run, ctx.board.as_deref(), egress);
             if let Some(reason) = store
                 .emit_in_context("tool_call", &event, control, http, cancellation)
                 .blocked
@@ -1240,7 +1241,7 @@ mod tests {
                 .unwrap();
             let run = RunContext::chat(RunIdentity::of(&ctx, "worker", None), None, plan, &[], &[]);
             assert_eq!(
-                plugin_http_allowed(&run, &ctx, &ToolEgress { policy }),
+                plugin_http_allowed(&run, ctx.board.as_deref(), &ToolEgress { policy }),
                 allowed
             );
         }

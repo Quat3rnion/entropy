@@ -1759,7 +1759,23 @@ impl Api {
                     event,
                     payload.get("data").cloned().unwrap_or(json!({})),
                 );
-                let outcome = self.controller.plugins.emit(event, &envelope, control);
+                let http = envelope["project_id"].as_str().is_none_or(|project| {
+                    let run = crate::run_context::RunContext::permission_probe(
+                        self.controller.platform_capabilities(),
+                        project,
+                    );
+                    crate::tool_call_policy::plugin_http_allowed(
+                        &run,
+                        Some(&self.controller.board),
+                        &crate::tools::ToolEgress {
+                            policy: crate::tools::NetworkPolicy::Online,
+                        },
+                    )
+                });
+                let outcome = self
+                    .controller
+                    .plugins
+                    .emit_with_http(event, &envelope, control, http);
                 ok(json!(outcome))
             }
             GetModelRoutes => {
