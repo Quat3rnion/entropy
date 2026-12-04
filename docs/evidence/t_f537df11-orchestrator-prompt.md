@@ -47,6 +47,27 @@ PY
   archiving need approval by default. Board moves cannot complete an attempt
   or authorize publication.
 
+## Automated checks
+
+- `cargo test -p harness --locked --lib server::routes::tests`:
+  two passed. Regenerated the panel role hints with
+  `ENTROPY_UPDATE_PANEL_FIXTURES=1`.
+- `cargo test -p harness --locked --test m9_agents --test m9_api --test m95_openapi --test orchestrator_live`:
+  12 passed, one ignored. The identifier check includes the merged board
+  tools. Regenerated OpenAPI with
+  `cargo run -p harness --locked --example generate_openapi`.
+- `cargo test --workspace --no-fail-fast --locked`: 724 passed, 17 ignored,
+  one failed. The failure was in `m63_context_files`: its former assertion
+  allowed only 4 KiB for all standing system context, not just file guidance.
+  The test now measures appended file guidance against a no-guidance turn
+  in the same fixture. It enforces the 48-KiB cap directly and keeps the
+  16-KiB file truncation and overflow marker checks. Production caps did
+  not change. `cargo test -p harness --locked --test m63_context_files` then
+  passed all eight tests. The workspace was not rerun.
+- All automated Rust runs used `scripts/test-rust-offline-pricing.py` and
+  made zero unexpected pricing requests. `npm test` passed all 526 tests,
+  the panel build passed, and the nine browser agent-settings cases passed.
+
 ## Halogen behavior check
 
 **Result: `not_run`.** Halogen was down. The ignored test sends ten
