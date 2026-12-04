@@ -166,6 +166,11 @@ model provider; the app does not run models on the phone. A card run can
 continue in the background with a persistent notification. The controller
 stops when the app is in the background and the run is idle.
 
+The app uses `GET /api/phone/status`, `POST /api/phone/pause`, and
+`POST /api/phone/resume` for local launch control. These operations require
+the app's native launch credential. A panel cookie or session token cannot
+call them. They are not part of the public OpenAPI document.
+
 Clone projects over HTTPS. For a private repository, open **Git
 credentials** on the Clone form and store a token for that repository.
 Git commits and patches are available for review, but checks show

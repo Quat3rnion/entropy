@@ -11,13 +11,12 @@
   import ProviderConcurrency from './ProviderConcurrency.svelte';
   import QueuedWork from './QueuedWork.svelte';
   import ProviderPicker from './ProviderPicker.svelte';
-  import {rank} from '../lib/auth.js';
   import {hasCapabilities, discoveredModels, markersLost, markedKeys, capabilityPayload} from '../lib/capabilities.js';
   import {ui, submit, need} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
   const adminNeed = $derived(need('POST', '/providers'));
   // Sign-in needs the operator role (the controller's rule for /providers/oauth); a key or a custom endpoint needs admin.
-  const signNeed = $derived(need('POST', '/providers/oauth/start') || (rank(ui.auth?.principal?.role) < rank('operator') ? 'operator' : ''));
+  const signNeed = $derived((ui.auth?.principal ? need('POST', '/providers/oauth/start', {signedIn: true}) : 'operator'));
   import {api, post, put, del, enc} from '../lib/api.js';
   import {redactText, shortId} from '../lib/format.js';
   import {presetProtocol, protocolLabel, protocolOf, PROTOCOLS} from '../lib/routing.js';

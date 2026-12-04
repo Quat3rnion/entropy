@@ -4,47 +4,73 @@ use crate::hosts;
 impl Api {
     pub(super) fn handle_hosts(
         &self,
-        method: &str,
-        area: &str,
-        rest: &[&str],
+        operation: crate::server::routes::Hosts,
         body: &str,
+        rest: &[&str],
     ) -> (u16, String) {
+        use crate::server::routes::Hosts::*;
         let c = &self.controller;
-        let result = match (method, area, rest) {
-            ("GET", "hosts", []) => hosts::list(c),
-            ("GET", "hosts", ["keys"]) => hosts::keys(c),
-            ("GET", "hosts", [id]) => hosts::get(c, id),
-            ("POST", "hosts", []) => {
+        let result = match operation {
+            GetHosts => hosts::list(c),
+            GetHostsKeys => hosts::keys(c),
+            GetHostsId => {
+                let id = &rest[0];
+                hosts::get(c, id)
+            }
+            PostHosts => {
                 return respond(
                     input(body).and_then(|request| hosts::create(c, request)),
                     201,
                 )
             }
-            ("POST", "hosts", [id, "scan-key"]) => hosts::scan(c, id),
-            ("POST", "hosts", [id, "confirm-key"]) => input::<ConfirmKey>(body)
-                .and_then(|request| hosts::confirm(c, id, &request.fingerprint)),
-            ("POST", "hosts", [id, "probes"]) => {
+            PostHostsIdScanKey => {
+                let id = &rest[0];
+                hosts::scan(c, id)
+            }
+            PostHostsIdConfirmKey => {
+                let id = &rest[0];
+                input::<ConfirmKey>(body)
+                    .and_then(|request| hosts::confirm(c, id, &request.fingerprint))
+            }
+            PostHostsIdProbes => {
+                let id = &rest[0];
                 return respond(
                     input(body).and_then(|request| hosts::add_probe(c, id, request)),
                     201,
-                )
+                );
             }
-            ("POST", "hosts", [host, "probes", probe, "run"]) => hosts::run_probe(c, host, probe),
-            ("GET", "runbooks", [card]) => hosts::get_run(c, card),
-            ("POST", "runbooks", ["dry-run"]) => {
+            PostHostsHostProbesProbeRun => {
+                let probe = &rest[2];
+                let host = &rest[0];
+                hosts::run_probe(c, host, probe)
+            }
+            GetRunbooksCard => {
+                let card = &rest[0];
+                hosts::get_run(c, card)
+            }
+            PostRunbooksDryRun => {
                 return respond(
                     input(body).and_then(|request| hosts::start_recipe(c, request)),
                     201,
                 )
             }
-            ("POST", "runbooks", [card, "approve"]) => {
+            PostRunbooksCardApprove => {
+                let card = &rest[0];
                 input(body).and_then(|request| hosts::approve(c, card, request))
             }
-            ("POST", "runbooks", [card, "apply"]) => hosts::apply(c, card),
-            ("POST", "runbooks", [card, "rollback", "prepare"]) => hosts::prepare_rollback(c, card),
-            ("POST", "runbooks", [card, "rollback", "confirm"]) => input::<ConfirmRollback>(body)
-                .and_then(|request| hosts::rollback(c, card, &request.challenge)),
-            _ => return not_found("Unknown host or runbook route."),
+            PostRunbooksCardApply => {
+                let card = &rest[0];
+                hosts::apply(c, card)
+            }
+            PostRunbooksCardRollbackPrepare => {
+                let card = &rest[0];
+                hosts::prepare_rollback(c, card)
+            }
+            PostRunbooksCardRollbackConfirm => {
+                let card = &rest[0];
+                input::<ConfirmRollback>(body)
+                    .and_then(|request| hosts::rollback(c, card, &request.challenge))
+            }
         };
         respond(result, 200)
     }

@@ -5,7 +5,7 @@ import {listPath, answerPath, declinePath, secretPath, normalizeRow, rowFromFram
 import {chatHistory, transcriptItems, browserView, shotId, toolSummary, summaryText, formatOutput} from '../src/lib/toolfmt.js';
 import {applyEvent, streamTurn, finishTurn} from '../src/lib/chatstream.js';
 import {zenParts} from '../src/lib/zen.js';
-import {canDo} from '../src/lib/auth.js';
+import {roleNeed} from './fixtures/controller-role-lookup.js';
 
 const Q = {questions: [
   {question: 'Which colour?', header: 'Colour', options: [{label: 'Blue (Recommended)', description: 'Calm'}, {label: 'Red', description: 'Loud'}]},
@@ -121,7 +121,7 @@ test('inbox: pending rows newest first with card and session names from loaded l
 });
 
 test('roles: answering an interaction needs the operator role', () => {
-  assert.equal(canDo('viewer', 'POST', answerPath('x')), false); assert.equal(canDo('operator', 'POST', secretPath('x')), true); assert.equal(canDo('viewer', 'GET', '/interactions?state=pending'), true);
+  assert.equal(roleNeed('viewer', 'POST', answerPath('x')), 'operator'); assert.equal(roleNeed('operator', 'POST', secretPath('x')), ''); assert.equal(roleNeed('viewer', 'GET', '/interactions?state=pending'), '');
 });
 
 test('browser tool: screenshot, read and open outputs; summaries for the interaction tools', () => {

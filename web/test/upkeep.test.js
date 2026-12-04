@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {minimumRole} from '../src/lib/auth.js';
+import {requiredRole} from './fixtures/controller-role-lookup.js';
 import {catalogueMatches, evidenceSessions, hasBlocked, modelPath, profileOptions, rating} from '../src/lib/upkeep.js';
 
 test('upkeep uses only loaded profile and top-level chat identities', () => {
@@ -26,8 +26,8 @@ test('catalogue search matches terms across name and description and does not mu
 });
 
 test('upkeep reads and writes need the operator role', () => {
-  assert.equal(minimumRole('GET', modelPath('p', 'general')), 'operator');
-  assert.equal(minimumRole('DELETE', `${modelPath('p', 'general')}/facts/f`), 'operator');
-  assert.equal(minimumRole('GET', '/projects/p/skills-hub'), 'operator');
-  assert.equal(minimumRole('GET', '/projects/p/profiles'), 'viewer');
+  assert.equal(requiredRole('GET', modelPath('p', 'general')), 'operator');
+  assert.equal(requiredRole('DELETE', `${modelPath('p', 'general')}/facts/f`), 'operator');
+  assert.equal(requiredRole('GET', '/projects/p/skills-hub'), 'operator');
+  assert.equal(requiredRole('GET', '/projects/p/profiles'), 'viewer');
 });

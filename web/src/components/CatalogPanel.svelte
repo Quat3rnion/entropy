@@ -20,7 +20,7 @@
 
   let {kind = 'skill', reloadKey = 0, onchanged} = $props();
   const mcp = $derived(kind === 'mcp');
-  const adminNeed = $derived(need('POST', mcp ? '/mcp' : '/skills'));
+  const adminNeed = $derived(need('POST', mcp ? '/registry/mcp/import' : '/registry/skills/import'));
   const noun = $derived(mcp ? 'MCP server' : 'skill'), nouns = $derived(mcp ? 'MCP servers' : 'skills');
   let list = $state(null), err = $state(''), scope = $state('all'), show = $state('all'), q = $state(''), trust = $state({}), conn = $state({}), rowErr = $state({}), showAdd = $state(false);
   let f = $state(mcp ? blankMcp() : blankSkill()), openId = $state('');

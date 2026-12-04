@@ -1,44 +1,26 @@
-// M7.30: the role table (mirrors minimum_role in crates/harness/src/server.rs at f64de38), the sign-in gate reducer and the 401 handling.
+// Panel sign-in, controller role hints and the 401 handling.
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {canDo, minimumRole, needOf, needText, authReduce, initialAuth, gateOf, roleOf, principalOf, isSignInRoute, signInProblem, setupProblem, credentials, ADMIN_AREAS} from '../src/lib/auth.js';
+import {readFileSync} from 'node:fs';
+import {needOf, needText, authReduce, initialAuth, gateOf, roleOf, principalOf, isSignInRoute, signInProblem, setupProblem, credentials} from '../src/lib/auth.js';
 import {api, post, probe, onUnauthorized} from '../src/lib/api.js';
 
-// [method, path, least role] straight from the backend table.
-const TABLE = [
-  ['GET', '/api/board?project=p', 'viewer'], ['GET', '/api/providers', 'viewer'], ['HEAD', '/api/health', 'viewer'], ['GET', '/api/schedules', 'viewer'],
-  ['GET', '/api/auth/state', 'viewer'], ['POST', '/api/auth/login', 'viewer'], ['POST', '/api/auth/logout', 'viewer'], ['POST', '/api/auth/setup', 'viewer'],
-  ['POST', '/api/auth/password', 'owner'], ['PUT', '/api/auth/settings', 'owner'], ['GET', '/api/auth/users', 'owner'], ['DELETE', '/api/auth/users/ana', 'owner'],
-  ['POST', '/api/cards', 'operator'], ['POST', '/api/cards/c1/complete', 'operator'], ['POST', '/api/chat', 'operator'], ['POST', '/api/chat/stream', 'operator'],
-  ['POST', '/api/runs/r1/stop', 'operator'], ['DELETE', '/api/queue/q1', 'operator'], ['POST', '/api/projects', 'operator'], ['PUT', '/api/projects/p/settings', 'admin'],
-  ['PATCH', '/api/projects/p/settings', 'admin'], ['GET', '/api/cards/c1/review/comments', 'viewer'],
-  ['POST', '/api/cards/c1/review/approve', 'operator'], ['PATCH', '/api/cards/c1/review/comments/a', 'operator'],
-  ['POST', '/api/permissions/approvals/a1/approve', 'operator'], ['PUT', '/api/permissions/policy', 'admin'],
-  ['POST', '/api/providers/oauth/start', 'operator'], ['GET', '/api/providers/oauth/attempts/a', 'operator'],
-  ['POST', '/api/providers/oauth/attempts/a/paste', 'operator'], ['PUT', '/api/providers/oauth/apps/entra', 'operator'],
-  ['PUT', '/api/providers/oauth/settings/claude', 'operator'], ['DELETE', '/api/providers/p/oauth', 'operator'],
-  ...ADMIN_AREAS.map(a => ['POST', `/api/${a}`, 'admin']), ['DELETE', '/api/providers/x', 'admin'], ['PUT', '/api/lsp/rust', 'admin'], ['PUT', '/api/model-routes/r', 'admin']
-];
+const {roles} = JSON.parse(readFileSync(new URL('./fixtures/controller-route-hints.json', import.meta.url)));
 
-test('minimumRole mirrors the controller table for /api paths, short paths and bare areas', () => {
-  for (const [m, p, role] of TABLE) {
-    assert.equal(minimumRole(m, p), role, `${m} ${p}`);
-    assert.equal(minimumRole(m, p.replace(/^\/api/, '')), role, `${m} ${p} without /api`);
+test('first matching route hint agrees with the controller for each role and concrete path', () => {
+  for (const [role, {hints, cases}] of Object.entries(roles)) {
+    const auth = {required: true, route_hints: hints};
+    for (const [method, path, required] of cases) {
+      assert.equal(needOf(auth, method, path), required ?? '', `${role} ${method} ${path}`);
+      assert.equal(needOf(auth, method.toLowerCase(), path.slice(4) + '?query=1'), required ?? '');
+    }
   }
-  assert.equal(minimumRole('post', 'providers'), 'admin');
-  assert.equal(minimumRole('POST', 'cards'), 'operator');
-  assert.equal(minimumRole(undefined, '/providers'), 'viewer');
-  assert.equal(ADMIN_AREAS.length, 18);
 });
 
-test('canDo: each role against every row; no role (sign-in off) allows everything; an unknown role allows nothing above viewer', () => {
-  const ranks = {viewer: 0, operator: 1, admin: 2, owner: 3};
-  for (const role of Object.keys(ranks)) for (const [m, p, least] of TABLE) assert.equal(canDo(role, m, p), ranks[role] >= ranks[least], `${role} ${m} ${p}`);
-  for (const [m, p] of TABLE) { assert.equal(canDo(null, m, p), true); assert.equal(canDo(undefined, m, p), true); assert.equal(canDo('', m, p), true); }
-  assert.equal(canDo('guest', 'GET', '/board'), false);
-  assert.equal(needOf('viewer', 'POST', '/providers'), 'admin');
-  assert.equal(needOf('admin', 'POST', '/providers'), '');
-  assert.equal(needOf(null, 'PUT', '/auth/settings'), '');
+test('role hints distinguish sign-in off, missing access information, and provider sign-in', () => {
+  assert.equal(needOf({required: false}, 'PUT', '/auth/settings'), '');
+  assert.equal(needOf({required: true}, 'PUT', '/auth/settings'), 'unknown');
+  assert.equal(needOf({required: false, route_hints: roles.viewer.hints}, 'POST', '/providers/oauth/start', {signedIn: true}), 'operator');
   assert.equal(needText('admin'), 'Needs the admin role');
   assert.equal(needText(''), '');
 });

@@ -18,7 +18,7 @@
   const history = $derived(events ? blockHistory(events) : []);
   const block = $derived(events ? activeBlock(events, card.status) : null);
   const publicationOwns = $derived(publicationOwnsCard(card.publish));
-  const actions = $derived(publicationOwns ? [] : statusActions(card.status, {blocked: !!block}));
+  const actions = $derived(publicationOwns ? [] : statusActions(card));
   const contract = $derived(events ? contractFrom(events) : null);
   const recorded = $derived((checks ?? []).map(c => ({...c, state: checkState(c)})));
   const passedNames = $derived(recorded.filter(c => c.state === 'passed').map(c => c.name));
@@ -70,15 +70,15 @@
 <div class="stack">
   <section class="stack tight" aria-label="Phase">
     <div class="cluster"><StatusMark status={card.status} /><span class="muted small">Actions the controller accepts from this phase:</span>
-      {#each actions as a (a)}<span class="badge plain">{label(a)}</span>{:else}<span class="faint small">none{card.status === 'archived' ? ' (archived is final)' : ''}</span>{/each}</div>
+      {#each actions as a (a)}<span class="badge plain">{label(a)}</span>{:else}<span class="faint small">{publicationOwns || card.allowed_actions ? (card.status === 'archived' ? 'none (archived is final)' : 'none') : 'not reported'}</span>{/each}</div>
     <p class="hint">The controller enforces every transition.<InfoNote topic="the card lifecycle">Lifecycle: triage, todo, ready, running, then review, blocked or done, then archived. Canceled is the operator's stop. The controller enforces every transition.</InfoNote></p>
   </section>
 
   <section class="stack tight" aria-label="Move">
     <div class="cluster"><h3>Move to a section</h3><InfoNote topic="moving to a section">Same as dragging the card on the Kanban board. The controller enforces the workflow and answers with the status it applied.</InfoNote></div>
     <Combo label="Section" bind:value={moveTo} options={sectionOptions(cols)} empty="No section exists." placeholder="Search sections" />
-    {#if moveSection}<p class="note" class:warn={!likelyMove(card.status, moveSection.status) && card.status !== moveSection.status}>
-      {card.status === moveSection.status ? `Already in ${moveSection.status}.` : likelyMove(card.status, moveSection.status) ? `${card.status} to ${moveSection.status} is a transition the controller accepts.` : `${card.status} to ${moveSection.status} is probably refused. You may still try it; the controller's error is shown.`}</p>{/if}
+    {#if moveSection}<p class="note" class:warn={!likelyMove(card, moveSection.status) && card.status !== moveSection.status}>
+      {card.status === moveSection.status ? `Already in ${moveSection.status}.` : likelyMove(card, moveSection.status) ? `${card.status} to ${moveSection.status} is a transition the controller accepts.` : `${card.status} to ${moveSection.status} is probably refused. You may still try it; the controller's error is shown.`}</p>{/if}
     <div><button class="btn small" disabled={ui.busy || !moveSection || moveSection.status === card.status} onclick={doMove}>Move card</button></div>
   </section>
 

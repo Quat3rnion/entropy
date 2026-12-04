@@ -6,4 +6,4 @@
   let {need = '', what = 'this action'} = $props();
 </script>
 
-{#if need}<span class="role-need" data-role-need={need}><InfoNote topic="why {what} is disabled">Needs the {need} role. You are signed in as <b>{ui.auth.principal?.name}</b> with the {ui.auth.principal?.role} role. An owner can change roles in Control Center, Access.</InfoNote></span>{/if}
+{#if need}<span class="role-need" data-role-need={need}><InfoNote topic="why {what} is disabled">{#if need === 'unknown'}The controller did not report access for this action.{:else}Needs the {need} role.{/if} You are signed in as <b>{ui.auth.principal?.name}</b> with the {ui.auth.principal?.role} role. An owner can change roles in Control Center, Access.</InfoNote></span>{/if}

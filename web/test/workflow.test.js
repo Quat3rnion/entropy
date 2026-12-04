@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {STATUSES, STATUS_HELP, filterCards, statusActions, STATUS_ACTIONS, blockHistory, activeBlock, nextBlock, unblockTarget, contractFrom, contractRows,
+import {readFileSync} from 'node:fs';
+const cards = JSON.parse(readFileSync(new URL('./fixtures/controller-card-moves.json', import.meta.url)));
+import {STATUSES, STATUS_HELP, filterCards, statusActions, blockHistory, activeBlock, nextBlock, unblockTarget, contractFrom, contractRows,
   parentsOf, childrenOf, openParentsOf, descendantsOf, ancestorsOf, parentChoices, childChoices, completionMetadata, missingChecks, closesDependency} from '../src/lib/format.js';
 import {checkState} from '../src/lib/checks.js';
 import {sanitize} from '../src/lib/prefs.js';
@@ -11,7 +13,7 @@ const blockJson = (kind, reason, count, source) => JSON.stringify({card_id: 'c',
 test('every status has help text and the lane order starts with triage and todo and ends with archived', () => {
   for (const s of STATUSES) assert.ok(STATUS_HELP[s], s);
   assert.deepEqual(STATUSES.slice(0, 2), ['triage', 'todo']); assert.equal(STATUSES.at(-1), 'archived');
-  for (const s of Object.keys(STATUS_ACTIONS)) assert.ok(STATUSES.includes(s), s);
+  for (const s of Object.keys(cards).filter(k => k !== 'blocked_todo')) assert.ok(STATUSES.includes(s), s);
   assert.equal(STATUSES.length, new Set(STATUSES).size);
 });
 
@@ -25,15 +27,16 @@ test('archived cards are hidden by default and reachable by toggle or explicit s
 });
 
 test('actions per status follow the controller transitions', () => {
-  assert.deepEqual(statusActions('triage'), ['specify']);
-  assert.deepEqual(statusActions('todo'), ['block', 'promote']);
-  assert.deepEqual(statusActions('todo', {blocked: true}), ['unblock', 'promote']);
-  assert.ok(statusActions('review').includes('changes') && statusActions('review').includes('reopen') && statusActions('review').includes('complete'));
-  assert.ok(statusActions('running').includes('complete') && !statusActions('running').includes('archive'));
-  assert.deepEqual(statusActions('blocked'), ['unblock', 'archive']);
-  assert.deepEqual(statusActions('done'), ['archive']); assert.deepEqual(statusActions('archived'), []);
-  assert.ok(!statusActions('triage').includes('archive') && !statusActions('draft').includes('cancel'));
-  assert.deepEqual(statusActions('nope'), []);
+  for (const card of Object.values(cards)) assert.deepEqual(statusActions(card), card.allowed_actions);
+  assert.deepEqual(statusActions(cards.triage), ['specify']);
+  assert.deepEqual(statusActions(cards.todo), ['block', 'promote']);
+  assert.deepEqual(statusActions(cards.blocked_todo), ['unblock', 'promote']);
+  assert.ok(statusActions(cards.review).includes('changes') && statusActions(cards.review).includes('reopen') && statusActions(cards.review).includes('complete'));
+  assert.ok(statusActions(cards.running).includes('complete') && !statusActions(cards.running).includes('archive'));
+  assert.deepEqual(statusActions(cards.blocked), ['unblock', 'archive']);
+  assert.deepEqual(statusActions(cards.done), ['archive']); assert.deepEqual(statusActions(cards.archived), []);
+  assert.ok(!statusActions(cards.triage).includes('archive') && !statusActions(cards.draft).includes('cancel'));
+  assert.deepEqual(statusActions({status: 'nope'}), []);
 });
 
 test('block details are read from the block events and ignore link waits', () => {

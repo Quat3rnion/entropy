@@ -8,7 +8,7 @@
   import ApprovalChoices from './ApprovalChoices.svelte';
   import {ui, submit, need, refreshAgents, projectLabel} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
-  const adminNeed = $derived(need('POST', '/permissions'));
+  const adminNeed = $derived(need('PUT', '/permissions/agent'));
   import {api, put, post, enc} from '../lib/api.js';
   import {relTime, clock, shortId} from '../lib/format.js';
   import {savedState} from '../lib/catalog.js';

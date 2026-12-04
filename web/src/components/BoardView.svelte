@@ -18,7 +18,7 @@
   import Goals from './Goals.svelte';
   import {ui, need, cards, cardChoices, createCard, createTriage, selectCard, cardContextOf, cardSpendingOf} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
-  const opNeed = $derived(need('POST', '/cards'));
+  const opNeed = $derived(need('POST', '/projects/id/cards'));
   import {STATUSES, STATUS_HELP, filterCards, queueRows, relTime, cardOptions, closesDependency} from '../lib/format.js';
   let title = $state(''), body = $state(''), priority = $state(0), deps = $state([]), open = $state(false), jump = $state(''), start = $state('triage');
   const choices = $derived(cardOptions(cardChoices()));

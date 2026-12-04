@@ -220,16 +220,22 @@ you share it or use it for training.
 
 ### Change an HTTP route
 
-The router check reads the Rust match arms. It fails if the OpenAPI route list
-differs from the controller router. Keep route declarations in those matches.
-To refresh the document and TypeScript types, run:
+Declare each operation in the route catalogue in
+`crates/harness/src/server/routes/`. Add named wire schemas to
+`crates/harness/src/server/openapi_schemas.json` and refer to them in the route
+entry. To refresh the document and TypeScript types, run:
 
 ```sh
-ENTROPY_UPDATE_OPENAPI=1 cargo test -p harness --test m95_openapi
+cargo run -p harness --example generate_openapi
+cargo test -p harness --test m95_openapi
 cd clients/ts
+bun install
 bun run generate
 ```
 
-Define new typed wire schemas in `crates/harness/tests/m95_openapi_schemas.json`
-and bind them to their operations in `m95_openapi.rs`. Update both generated
-files when you change a route or its schema.
+Update both generated files when you change a route or its schema.
+If you change a role or a card transition, refresh the panel's test fixtures:
+
+```sh
+ENTROPY_UPDATE_PANEL_FIXTURES=1 cargo test -p harness --lib -- hint
+```

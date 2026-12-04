@@ -98,8 +98,110 @@
         ],
         "type": "object"
       },
+      "AuthSessionInfo": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "viewer",
+              "operator",
+              "admin",
+              "owner"
+            ],
+            "type": "string"
+          },
+          "route_hints": {
+            "items": {
+              "$ref": "#/components/schemas/RouteHint"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "role",
+          "route_hints"
+        ],
+        "type": "object"
+      },
+      "AuthState": {
+        "properties": {
+          "env_forced": {
+            "type": "boolean"
+          },
+          "has_users": {
+            "type": "boolean"
+          },
+          "principal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Principal"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "route_hints": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/RouteHint"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "required",
+          "env_forced",
+          "has_users",
+          "principal",
+          "route_hints"
+        ],
+        "type": "object"
+      },
       "Card": {
         "properties": {
+          "allowed_actions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "allowed_moves": {
+            "items": {
+              "enum": [
+                "draft",
+                "ready",
+                "running",
+                "plan_ready",
+                "paused",
+                "blocked",
+                "review",
+                "done",
+                "canceled",
+                "triage",
+                "todo",
+                "archived"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
           "body": {
             "type": "string"
           },
@@ -432,7 +534,6 @@
             "const": "ok"
           },
           "storage": {
-            "type": "object",
             "properties": {
               "backend": {
                 "enum": [
@@ -441,15 +542,15 @@
                   "surreal-external"
                 ]
               },
-              "durability": {
-                "type": "string"
-              },
               "declared_sync": {
                 "enum": [
                   "every",
                   "never",
                   "interval"
                 ]
+              },
+              "durability": {
+                "type": "string"
               },
               "warning": {
                 "type": "string"
@@ -458,7 +559,8 @@
             "required": [
               "backend",
               "durability"
-            ]
+            ],
+            "type": "object"
           }
         },
         "required": [
@@ -1216,6 +1318,31 @@
         ],
         "type": "object"
       },
+      "Principal": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "viewer",
+              "operator",
+              "admin",
+              "owner"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "role"
+        ],
+        "type": "object"
+      },
       "Project": {
         "properties": {
           "created_at": {
@@ -1442,6 +1569,34 @@
         "required": [
           "signed_out",
           "vendor_revocation"
+        ],
+        "type": "object"
+      },
+      "RouteHint": {
+        "properties": {
+          "allowed": {
+            "type": "boolean"
+          },
+          "method": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "required": {
+            "enum": [
+              "viewer",
+              "operator",
+              "admin",
+              "owner"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "method",
+          "path",
+          "allowed"
         ],
         "type": "object"
       },
@@ -2218,10 +2373,12 @@
       "get": {
         "parameters": [],
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/AuthSessionInfo"
+                }
               }
             },
             "description": "Successful controller response."
@@ -2327,10 +2484,12 @@
       "get": {
         "parameters": [],
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/AuthState"
+                }
               }
             },
             "description": "Successful controller response."
@@ -9998,6 +10157,80 @@
         ]
       }
     },
+    "/api/permissions/approvals": {
+      "put": {
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "PUT permissions/approvals",
+        "tags": [
+          "permissions"
+        ]
+      }
+    },
+    "/api/permissions/approvals/request": {
+      "post": {
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "POST permissions/approvals/request",
+        "tags": [
+          "permissions"
+        ]
+      }
+    },
     "/api/permissions/approvals/{id}/approve": {
       "post": {
         "parameters": [
@@ -14608,6 +14841,70 @@
         ]
       }
     },
+    "/api/providers/oauth": {
+      "delete": {
+        "parameters": [],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "DELETE providers/oauth",
+        "tags": [
+          "providers"
+        ]
+      },
+      "put": {
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "PUT providers/oauth",
+        "tags": [
+          "providers"
+        ]
+      }
+    },
     "/api/providers/oauth/apps/{preset}": {
       "put": {
         "description": "Requires an authenticated operator. Credentials are never part of the response.",
@@ -14775,6 +15072,35 @@
         ]
       }
     },
+    "/api/providers/oauth/auth": {
+      "get": {
+        "parameters": [],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "GET providers/oauth/auth",
+        "tags": [
+          "providers"
+        ]
+      }
+    },
     "/api/providers/oauth/callback": {
       "get": {
         "description": "Consumes an unexpired, single-use state from an authenticated operator's sign-in attempt. A cross-site redirect does not need a session cookie.",
@@ -14825,6 +15151,72 @@
         },
         "security": [],
         "summary": "GET providers/oauth/callback",
+        "tags": [
+          "providers"
+        ]
+      }
+    },
+    "/api/providers/oauth/models": {
+      "get": {
+        "parameters": [],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "GET providers/oauth/models",
+        "tags": [
+          "providers"
+        ]
+      }
+    },
+    "/api/providers/oauth/models/refresh": {
+      "post": {
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "POST providers/oauth/models/refresh",
         "tags": [
           "providers"
         ]
@@ -14956,6 +15348,43 @@
           }
         ],
         "summary": "POST providers/oauth/start",
+        "tags": [
+          "providers"
+        ]
+      }
+    },
+    "/api/providers/oauth/test": {
+      "post": {
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "POST providers/oauth/test",
         "tags": [
           "providers"
         ]

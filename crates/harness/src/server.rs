@@ -13,13 +13,21 @@ use tiny_http::{Header, Method, Response, StatusCode};
 
 mod hosts;
 mod messaging_gateway;
+mod openapi;
 mod panel;
 mod profiles;
 mod recipes;
+mod routes;
 mod skills_hub;
 mod tool_catalogue;
 mod trajectories;
 mod transfers;
+
+use routes::Inner;
+use routes::Socket;
+
+#[doc(hidden)]
+pub use openapi::{document as openapi_document, excluded_operations as openapi_exclusions};
 
 pub struct Api {
     pub controller: Arc<Controller>,
@@ -77,37 +85,30 @@ impl Api {
         self
     }
 
-    /// Handle one API call. Returns (status, JSON body).
-    fn handle_inner(&self, method: &str, path: &str, body: &str) -> (u16, String) {
-        let route = path.split('?').next().unwrap_or(path);
-        let parts: Vec<&str> = route.trim_matches('/').split('/').collect();
-        match (method, parts.as_slice()) {
-            ("GET", ["api", "messaging"]) => self.messaging_status(),
-            ("PUT", ["api", "messaging", platform]) => self.messaging_connect(platform, body),
-            ("DELETE", ["api", "messaging", platform]) => self.messaging_disconnect(platform),
-            ("POST", ["api", "messaging", platform, "pair"]) => self.messaging_pair(platform, body),
-            ("PUT", ["api", "messaging", platform, "users", user]) => {
-                self.messaging_user(platform, user, body)
-            }
-            ("POST", ["api", "messaging", platform, "test"]) => self.messaging_test(platform, body),
-            ("GET", ["api", "projects", project, "runbooks"]) => {
+    fn dispatch_json(
+        &self,
+        operation: Inner,
+        method: &str,
+        parts: &[&str],
+        path: &str,
+        body: &str,
+    ) -> (u16, String) {
+        use Inner::*;
+        match operation {
+            GetProjectsProjectRunbooks => {
+                let project = &parts[2];
                 crate::recipes::runbook_catalog(&self.controller, project)
                     .map_or_else(|err| bad(&err), ok)
             }
-            (method, ["api", area @ ("hosts" | "runbooks"), rest @ ..]) => {
-                self.handle_hosts(method, area, rest, body)
-            }
-            (method, ["api", "projects", project, "recipes", rest @ ..]) => {
-                self.handle_recipes(method, project, rest, body)
-            }
-            ("GET", ["api", "cards", card, "recipe"]) => {
+            GetCardsCardRecipe => {
+                let card = &parts[2];
                 let card = match self.controller.board.card(card) {
                     Ok(card) if card.recipe.is_some() => card,
                     _ => return not_found("This card is not a recipe run."),
                 };
                 crate::recipes::progress(&self.controller, &card).map_or_else(|err| bad(&err), ok)
             }
-            ("GET", ["api", "health"]) => {
+            GetHealth => {
                 let mut health = json!({
                     "status": "ok",
                     "sandbox_warmup": self.controller.sandbox_warmup_status(),
@@ -118,8 +119,8 @@ impl Api {
                 }
                 ok(health)
             }
-            ("GET", ["api", "openapi.json"]) => (200, include_str!("server/openapi.json").into()),
-            ("POST", ["api", "export", "trajectories"]) => match serde_json::from_str(body) {
+            GetOpenapiJson => (200, include_str!("server/openapi.json").into()),
+            PostExportTrajectories => match serde_json::from_str(body) {
                 Ok(filters) => match trajectories::export(&self.controller, filters) {
                     Ok(payload) => (200, payload),
                     Err(trajectories::Error::Filter(error)) => bad(error),
@@ -130,11 +131,11 @@ impl Api {
                 },
                 Err(_) => bad("Invalid trajectory export filters."),
             },
-            ("GET", ["api", "checkpoints", "stats"]) => match self.controller.checkpoints.stats() {
+            GetCheckpointsStats => match self.controller.checkpoints.stats() {
                 Ok(stats) => ok(json!(stats)),
                 Err(err) => bad(&err),
             },
-            ("GET", ["api", "checkpoints"]) => {
+            GetCheckpoints => {
                 let session = query_param(path, "session");
                 let card = query_param(path, "card");
                 match self
@@ -146,8 +147,9 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            (verb @ "GET", ["api", "checkpoints", id, "diff"])
-            | (verb @ "POST", ["api", "checkpoints", id, "restore"]) => {
+            GetCheckpointsIdDiff => {
+                let verb = method;
+                let id = &parts[2];
                 let checkpoint = match self.controller.checkpoints.get(id) {
                     Ok(Some(checkpoint)) => checkpoint,
                     Ok(None) => {
@@ -168,7 +170,9 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "sessions", id, action @ ("undo" | "redo")]) => {
+            PostSessionsIdUndo => {
+                let id = &parts[2];
+                let action = &parts[3];
                 let force = match checkpoint_force(body) {
                     Ok(force) => force,
                     Err(err) => return bad(&err),
@@ -178,9 +182,9 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "sandbox"]) => ok(json!(crate::sandbox::runtime())),
+            GetSandbox => ok(json!(crate::sandbox::runtime())),
             #[cfg(target_os = "linux")]
-            ("GET", ["api", "workstations"]) => {
+            GetWorkstations => {
                 let Some(project) = query_param_text(path, "project") else {
                     return bad("project is required");
                 };
@@ -196,11 +200,13 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            #[cfg(not(target_os = "linux"))]
+            GetWorkstations => not_found("not found"),
             #[cfg(target_os = "linux")]
-            (
-                "POST",
-                ["api", "workstations", project, agent, action @ ("reset" | "snapshot" | "prune")],
-            ) => {
+            PostWorkstationsProjectAgentReset => {
+                let project = &parts[2];
+                let agent = &parts[3];
+                let action = &parts[4];
                 let project = percent_decode(project);
                 let agent = percent_decode(agent);
                 let (sandbox, workstation) =
@@ -243,7 +249,9 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "projects"]) => {
+            #[cfg(not(target_os = "linux"))]
+            PostWorkstationsProjectAgentReset => not_found("not found"),
+            PostProjects => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(v) => v,
                     Err(_) => return bad("invalid JSON"),
@@ -260,31 +268,29 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            // M7.36: one row per project for the Projects page, so the
-            // browser does not read cards, sessions and interactions per
-            // project. A part that cannot be read is null, never zero.
-            ("GET", ["api", "projects", "summary"]) => match projects_summary(&self.controller) {
+            // One row per project for the Projects page. The browser does not read
+            // cards, sessions and interactions per project. Unknown counts are null.
+            GetProjectsSummary => match projects_summary(&self.controller) {
                 Ok(rows) => ok(json!(rows)),
                 Err(err) => bad(&err),
             },
-            (
-                method,
-                ["api", "projects", project, area @ ("environments" | "environment"), rest @ ..],
-            ) => self.environment_route(method, project, area, rest, body),
-            (method @ ("GET" | "PUT"), ["api", "cards", card, "environment"]) => {
+            GetCardsCardEnvironment => {
+                let card = &parts[2];
                 let card = match self.controller.board.card(card) {
                     Ok(card) => card,
                     Err(err) => return not_found(&err.to_string()),
                 };
                 self.environment_selection(method, &card.project_id, &card.id, body)
             }
-            ("GET", ["api", "projects", project, "goals"]) => {
+            GetProjectsProjectGoals => {
+                let project = &parts[2];
                 match crate::goals::project_view(&self.controller, project) {
                     Ok(rows) => ok(rows),
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "projects", project, "goals"]) => {
+            PostProjectsProjectGoals => {
+                let project = &parts[2];
                 let input = match serde_json::from_str(body) {
                     Ok(input) => input,
                     Err(err) => return bad(&err.to_string()),
@@ -294,12 +300,16 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "goals", id]) => match crate::goals::detail(&self.controller, id) {
-                Ok(Some(goal)) => ok(goal),
-                Ok(None) => not_found("Goal not found."),
-                Err(err) => bad(&err),
-            },
-            ("PUT", ["api", "goals", id]) => {
+            GetGoalsId => {
+                let id = &parts[2];
+                match crate::goals::detail(&self.controller, id) {
+                    Ok(Some(goal)) => ok(goal),
+                    Ok(None) => not_found("Goal not found."),
+                    Err(err) => bad(&err),
+                }
+            }
+            PutGoalsId => {
+                let id = &parts[2];
                 let input = match serde_json::from_str(body) {
                     Ok(input) => input,
                     Err(err) => return bad(&err.to_string()),
@@ -309,7 +319,8 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "projects", project_id, "repo-map"]) => {
+            GetProjectsProjectRepoMap => {
+                let project_id = &parts[2];
                 let board = &self.controller.board;
                 let project = match board.project(project_id) {
                     Ok(project) => project,
@@ -343,11 +354,11 @@ impl Api {
                 );
                 ok(json!(view))
             }
-            ("GET", ["api", "projects"]) => match self.controller.board.projects() {
+            GetProjects => match self.controller.board.projects() {
                 Ok(projects) => ok(json!(projects)),
                 Err(err) => bad(&err.to_string()),
             },
-            ("POST", ["api", "auth", "password"]) => {
+            PostAuthPassword => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -367,7 +378,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "auth", "login"]) => {
+            PostAuthLogin => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -381,15 +392,19 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "auth", "session"]) => {
+            GetAuthSession => {
                 let token = query_param(path, "token").unwrap_or_default();
                 match self.controller.auth.session(&token) {
-                    Ok(Some(principal)) => ok(json!(principal)),
+                    Ok(Some(principal)) => {
+                        let mut view = json!(principal);
+                        view["route_hints"] = json!(routes::role_hints(principal.role));
+                        ok(view)
+                    }
                     Ok(None) => (401, json!({"error": "no such session"}).to_string()),
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "auth", "revoke"]) => {
+            PostAuthRevoke => {
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 match self
                     .controller
@@ -400,44 +415,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "commands", "catalog"]) if query_param(path, "project").is_none() => {
-                ok(json!(crate::slash_commands::catalog()))
-            }
-            ("GET", ["api", "commands"]) | ("GET", ["api", "commands", _]) => {
-                let project = query_param_text(path, "project");
-                match crate::custom_commands::list(&self.controller, project.as_deref()) {
-                    Ok(commands) if parts.len() == 2 => ok(json!(commands)),
-                    Ok(commands) => {
-                        let name = percent_decode(parts[2]);
-                        let name = name.strip_prefix('/').unwrap_or(&name);
-                        match commands.iter().find(|entry| {
-                            entry.source != crate::custom_commands::Source::Builtin
-                                && entry.name.strip_prefix('/') == Some(name)
-                        }) {
-                            Some(command) => match command.body() {
-                                Ok(body) => ok(json!({"name": command.name, "body": body})),
-                                Err(err) => bad(&err),
-                            },
-                            None => not_found(name),
-                        }
-                    }
-                    Err(err) => bad(&err),
-                }
-            }
-            ("POST", ["api", "commands", "parse"]) => {
-                let payload: Value = match serde_json::from_str(body) {
-                    Ok(value) => value,
-                    Err(err) => return bad(&err.to_string()),
-                };
-                let input = payload["input"].as_str().unwrap_or("");
-                let command = match crate::slash_commands::parse(input) {
-                    Ok(command) => command,
-                    Err(err) => return bad(&err),
-                };
-                let outcome = crate::slash_commands::evaluate(command, payload["goal"].as_str());
-                ok(json!(outcome))
-            }
-            ("POST", ["api", "compaction"]) => {
+            PostCompaction => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -452,7 +430,7 @@ impl Api {
                     crate::compaction::compact(&messages, method, payload["focus"].as_str());
                 ok(json!(result))
             }
-            ("POST", ["api", "compaction", "shake"]) => {
+            PostCompactionShake => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -469,11 +447,11 @@ impl Api {
                 };
                 ok(json!(crate::compaction::shake(&messages, target)))
             }
-            ("GET", ["api", "boards"]) => match self.controller.boards.list() {
+            GetBoards => match self.controller.boards.list() {
                 Ok(boards) => ok(json!(boards)),
                 Err(err) => bad(&err),
             },
-            ("POST", ["api", "boards"]) => {
+            PostBoards => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -486,17 +464,19 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "boards", "current"]) => match self.controller.boards.current() {
+            GetBoardsCurrent => match self.controller.boards.current() {
                 Ok(board) => ok(json!(board)),
                 Err(err) => bad(&err),
             },
-            ("POST", ["api", "boards", slug, "current"]) => {
+            PostBoardsSlugCurrent => {
+                let slug = &parts[2];
                 match self.controller.boards.set_current(slug) {
                     Ok(()) => ok(json!({"slug": slug, "current": true})),
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "boards", slug, "tenant"]) => {
+            PostBoardsSlugTenant => {
+                let slug = &parts[2];
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 match self
                     .controller
@@ -507,13 +487,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            (method, ["api", "projects", project, "profiles", rest @ ..]) => {
-                self.handle_profiles(method, project, rest, body)
-            }
-            (method, ["api", "projects", project, "skills-hub", rest @ ..]) => {
-                self.handle_skills_hub(method, project, rest, body)
-            }
-            ("GET", ["api", "schedules"]) => {
+            GetSchedules => {
                 let project = query_param(path, "project");
                 match self.controller.schedules.list(project.as_deref()) {
                     Ok(mut schedules) => {
@@ -530,7 +504,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "schedules"]) => {
+            PostSchedules => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -599,16 +573,14 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "schedules", "run-due"]) => {
-                match self.controller.run_due_schedules() {
-                    Ok(runs) => ok(json!(runs)),
-                    Err(err) => bad(&err),
-                }
-            }
-            // Latest context occupancy for the project's chat and every card
-            // that has been measured. Unmeasured cards are absent: unknown,
-            // never zero.
-            ("GET", ["api", "projects", project_id, "context"]) => {
+            PostSchedulesRunDue => match self.controller.run_due_schedules() {
+                Ok(runs) => ok(json!(runs)),
+                Err(err) => bad(&err),
+            },
+            // Latest measured context occupancy for the project chat and cards.
+            // An unmeasured card has no entry.
+            GetProjectsProjectContext => {
+                let project_id = &parts[2];
                 let cards = match self.controller.board.cards(project_id) {
                     Ok(cards) => cards,
                     Err(err) => return bad(&err.to_string()),
@@ -629,10 +601,10 @@ impl Api {
                     (Err(err), _) | (_, Err(err)) => bad(&err),
                 }
             }
-            // One scope: ?card=ID, ?session=ID or ?project=ID (project chat).
-            // Latest run transcript of a card: {session, entries, runs}, or
-            // null when the card never ran with a recorded session.
-            ("GET", ["api", "cards", card_id, "transcript"]) => {
+            // Latest run transcript: {session, entries, runs}, or null when the
+            // card never ran with a recorded session.
+            GetCardsCardTranscript => {
+                let card_id = &parts[2];
                 let sessions = &self.controller.sessions;
                 let runs = match sessions.card_sessions(card_id) {
                     Ok(runs) => runs,
@@ -651,7 +623,8 @@ impl Api {
                     },
                 }
             }
-            ("GET", ["api", "context"]) => {
+            // One scope: ?card=ID, ?session=ID or ?project=ID (project chat).
+            GetContext => {
                 let scope = [
                     ("card", "card"),
                     ("session", "session"),
@@ -667,7 +640,8 @@ impl Api {
                     None => bad("give card, session or project"),
                 }
             }
-            ("GET", ["api", "projects", project_id, "stalled"]) => {
+            GetProjectsProjectStalled => {
+                let project_id = &parts[2];
                 let minutes = query_param(path, "minutes")
                     .and_then(|v| v.parse::<i64>().ok())
                     .unwrap_or(10)
@@ -680,20 +654,15 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "cards", card_id, "release"]) => {
+            PostCardsCardRelease => {
+                let card_id = &parts[2];
                 match self.controller.release_card(card_id) {
-                    Ok(card) => ok(json!(card)),
+                    Ok(card) => ok(self.card_payload(&card)),
                     Err(err) => bad(&err),
                 }
             }
-            (method, ["api", "cards", card, "best-of", rest @ ..]) => self.handle_best_of(
-                method,
-                card,
-                rest,
-                query_param(path, "batch").as_deref(),
-                body,
-            ),
-            ("POST", ["api", "cards", card_id, "auto-run"]) => {
+            PostCardsCardAutoRun => {
+                let card_id = &parts[2];
                 // Bounded automatic run: the controller reserves, runs the
                 // agent loop, verifies and lands the card; the circuit
                 // breaker blocks it after repeated failures.
@@ -704,11 +673,17 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("PATCH", ["api", "cards", card, "plan"]) => self.change_card_plan(card, "edit", body),
-            ("POST", ["api", "cards", card, "plan", action @ ("approve" | "reject")]) => {
+            PatchCardsCardPlan => {
+                let card = &parts[2];
+                self.change_card_plan(card, "edit", body)
+            }
+            PostCardsCardPlanApprove => {
+                let card = &parts[2];
+                let action = &parts[4];
                 self.change_card_plan(card, action, body)
             }
-            ("POST", ["api", "cards", card_id, "schedule"]) => {
+            PostCardsCardSchedule => {
+                let card_id = &parts[2];
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 let kind = if payload["kind"]["type"].as_str() == Some("daily") {
                     crate::scheduler::ScheduleKind::Daily {
@@ -748,11 +723,15 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "schedules", id, "run"]) => match self.controller.run_schedule(id) {
-                Ok(run) => ok(json!(run)),
-                Err(err) => bad(&err),
-            },
-            ("POST", ["api", "schedules", id, "enable"]) => {
+            PostSchedulesIdRun => {
+                let id = &parts[2];
+                match self.controller.run_schedule(id) {
+                    Ok(run) => ok(json!(run)),
+                    Err(err) => bad(&err),
+                }
+            }
+            PostSchedulesIdEnable => {
+                let id = &parts[2];
                 if let Err(err) = self.standalone_schedule(id) {
                     return bad(&err);
                 }
@@ -766,7 +745,8 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("DELETE", ["api", "schedules", id]) => {
+            DeleteSchedulesId => {
+                let id = &parts[2];
                 if let Err(err) = self.standalone_schedule(id) {
                     return bad(&err);
                 }
@@ -775,7 +755,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "otlp", "export"]) => {
+            PostOtlpExport => {
                 let Some(exporter) = &self.controller.otlp else {
                     return bad("OTLP export is not configured");
                 };
@@ -788,7 +768,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "memory", "graph"]) => {
+            GetMemoryGraph => {
                 let filter = crate::memory_graph::MemoryFilter {
                     scope: parse_memory_scope(query_param(path, "scope").as_deref()),
                     kind: parse_memory_kind(query_param(path, "kind").as_deref()),
@@ -803,7 +783,7 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "memory", "dreams"]) => {
+            GetMemoryDreams => {
                 let limit = query_param(path, "limit")
                     .and_then(|value| value.parse().ok())
                     .unwrap_or(20);
@@ -812,7 +792,8 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "memory", "dreams", id, "restore"]) => {
+            PostMemoryDreamsIdRestore => {
+                let id = &parts[3];
                 let runs = match self.controller.memory.dreams(0) {
                     Ok(runs) => runs,
                     Err(err) => return bad(&err.to_string()),
@@ -835,11 +816,11 @@ impl Api {
                     "retracted": run.created.len()
                 }))
             }
-            ("GET", ["api", "memory", "stats"]) => match self.controller.memory.stats() {
+            GetMemoryStats => match self.controller.memory.stats() {
                 Ok(stats) => ok(json!(stats)),
                 Err(err) => bad(&err.to_string()),
             },
-            ("GET", ["api", "memory", "recall"]) => {
+            GetMemoryRecall => {
                 let filter = crate::memory_graph::MemoryFilter {
                     scope: parse_memory_scope(query_param(path, "scope").as_deref()),
                     limit: query_param(path, "limit")
@@ -856,11 +837,15 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "memory", "explain", id]) => match self.controller.memory.explain(id) {
-                Ok(explanation) => ok(json!(explanation)),
-                Err(err) => bad(&err.to_string()),
-            },
-            ("GET", ["api", "memory", "chain", id]) => {
+            GetMemoryExplainId => {
+                let id = &parts[3];
+                match self.controller.memory.explain(id) {
+                    Ok(explanation) => ok(json!(explanation)),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            GetMemoryChainId => {
+                let id = &parts[3];
                 let to = query_param(path, "to");
                 let depth = query_param(path, "depth")
                     .and_then(|value| value.parse().ok())
@@ -877,7 +862,7 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "memory", "links"]) => {
+            GetMemoryLinks => {
                 let direction = query_param(path, "direction").unwrap_or_else(|| "both".into());
                 let parsed = match direction.as_str() {
                     "incoming" => crate::memory_graph::LinkDirection::Incoming,
@@ -893,7 +878,7 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "memory", "links", "remove"]) => {
+            PostMemoryLinksRemove => {
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 match self.controller.memory.unlink(
                     payload["from"].as_str().unwrap_or(""),
@@ -904,7 +889,7 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "memory", "links"]) => {
+            PostMemoryLinks => {
                 let link: crate::memory_graph::MemoryLink = match serde_json::from_str(body) {
                     Ok(link) => link,
                     Err(err) => return bad(&err.to_string()),
@@ -914,13 +899,15 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "memory", "entries", id, "retract"]) => {
+            PostMemoryEntriesIdRetract => {
+                let id = &parts[3];
                 match self.controller.memory.retract(id) {
                     Ok(()) => ok(json!({"id": id, "retracted": true})),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("PUT", ["api", "memory", "entries", id]) => {
+            PutMemoryEntriesId => {
+                let id = &parts[3];
                 let mut entry: crate::memory_graph::MemoryEntry = match serde_json::from_str(body) {
                     Ok(entry) => entry,
                     Err(err) => return bad(&err.to_string()),
@@ -931,7 +918,7 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "memory", "entries"]) => {
+            PostMemoryEntries => {
                 let mut entry: crate::memory_graph::MemoryEntry = match serde_json::from_str(body) {
                     Ok(entry) => entry,
                     Err(err) => return bad(&err.to_string()),
@@ -942,24 +929,30 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("DELETE", ["api", "memory", "entries", id]) => {
+            DeleteMemoryEntriesId => {
+                let id = &parts[3];
                 match self.controller.memory.delete(id) {
                     Ok(()) => ok(json!({"id": id, "deleted": true})),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "memory", "entries", id]) => match self.controller.memory.get(id) {
-                Ok(Some(entry)) => ok(json!(entry)),
-                Ok(None) => not_found(id),
-                Err(err) => bad(&err.to_string()),
-            },
-            ("GET", ["api", "projects", project_id, "forge"]) => {
+            GetMemoryEntriesId => {
+                let id = &parts[3];
+                match self.controller.memory.get(id) {
+                    Ok(Some(entry)) => ok(json!(entry)),
+                    Ok(None) => not_found(id),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            GetProjectsProjectForge => {
+                let project_id = &parts[2];
                 match self.controller.forge_settings(project_id) {
                     Ok(settings) => ok(json!(settings)),
                     Err(err) => bad(&err),
                 }
             }
-            ("PUT", ["api", "projects", project_id, "forge"]) => {
+            PutProjectsProjectForge => {
+                let project_id = &parts[2];
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -981,7 +974,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "forge", "whoami"]) => {
+            GetForgeWhoami => {
                 let project = query_param(path, "project").unwrap_or_default();
                 match self.controller.forge.client(&project) {
                     Ok(client) => match client.whoami() {
@@ -991,7 +984,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "forge", "projects"]) => {
+            GetForgeProjects => {
                 let project = query_param(path, "project").unwrap_or_default();
                 let page = query_param(path, "page")
                     .and_then(|v| v.parse().ok())
@@ -1005,7 +998,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "forge", "issues"]) => {
+            GetForgeIssues => {
                 let project = query_param(path, "project").unwrap_or_default();
                 let gitlab = query_param(path, "gitlab_project").unwrap_or_default();
                 let page = query_param(path, "page")
@@ -1021,7 +1014,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "forge", "merge_requests"]) => {
+            GetForgeMergeRequests => {
                 let project = query_param(path, "project").unwrap_or_default();
                 let gitlab = query_param(path, "gitlab_project").unwrap_or_default();
                 let page = query_param(path, "page")
@@ -1036,7 +1029,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "forge", "comments"]) => {
+            GetForgeComments => {
                 let project = query_param(path, "project").unwrap_or_default();
                 let gitlab = query_param(path, "gitlab_project").unwrap_or_default();
                 let page = query_param(path, "page")
@@ -1068,7 +1061,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "forge", "branches"]) => {
+            GetForgeBranches => {
                 let project = query_param(path, "project").unwrap_or_default();
                 let gitlab = query_param(path, "gitlab_project").unwrap_or_default();
                 let page = query_param(path, "page")
@@ -1082,7 +1075,8 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "cards", card_id, "forge", "link"]) => {
+            PostCardsCardForgeLink => {
+                let card_id = &parts[2];
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 let Some(kind) = crate::forge_store::ForgeLinkKind::parse(
                     payload["kind"].as_str().unwrap_or(""),
@@ -1109,7 +1103,8 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "cards", _card_id, "forge", "import"]) => {
+            PostCardsCardForgeImport => {
+                let _card_id = &parts[2];
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 let Some(kind) = crate::forge_store::ForgeLinkKind::parse(
                     payload["kind"].as_str().unwrap_or(""),
@@ -1126,13 +1121,15 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "cards", card_id, "forge"]) => {
+            GetCardsCardForge => {
+                let card_id = &parts[2];
                 match self.controller.forge_links_for_card(card_id) {
                     Ok(links) => ok(json!(links)),
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "cards", card_id, "forge", "activity"]) => {
+            GetCardsCardForgeActivity => {
+                let card_id = &parts[2];
                 match crate::forge_feed::activity_for_card(
                     &self.controller.board,
                     &self.controller.forge,
@@ -1142,29 +1139,32 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "cards", card_id, "forge", "activity", event, "read"]) => {
+            PostCardsCardForgeActivityEventRead => {
+                let card_id = &parts[2];
+                let event = &parts[5];
                 match self.controller.forge.mark_feed_read(card_id, event) {
                     Ok(true) => ok(json!({"read": true})),
                     Ok(false) => not_found("No such forge event on this card"),
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "projects", project_id, "forge", "activity"]) => {
+            GetProjectsProjectForgeActivity => {
+                let project_id = &parts[2];
                 match self.controller.feed_settings(project_id) {
                     Ok(settings) => ok(json!(settings)),
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "projects", project_id, "forge", "source"]) => {
+            GetProjectsProjectForgeSource => {
+                let project_id = &parts[2];
                 match self.controller.forge_feed_source(project_id) {
                     Ok(source) => ok(source),
                     Err(err) => bad(&err),
                 }
             }
-            (
-                "GET",
-                ["api", "projects", project_id, "forge", "github", items @ ("issues" | "pulls")],
-            ) => {
+            GetProjectsProjectForgeGithubIssues => {
+                let project_id = &parts[2];
+                let items = &parts[5];
                 let kind = match *items {
                     "issues" => crate::forge_store::ForgeLinkKind::Issue,
                     "pulls" => crate::forge_store::ForgeLinkKind::MergeRequest,
@@ -1178,7 +1178,8 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("PUT", ["api", "projects", project_id, "forge", "activity"]) => {
+            PutProjectsProjectForgeActivity => {
+                let project_id = &parts[2];
                 let Ok(settings) = serde_json::from_str(body) else {
                     return bad("Expected forge activity settings");
                 };
@@ -1187,13 +1188,15 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "projects", project_id, "forge", "people"]) => {
+            GetProjectsProjectForgePeople => {
+                let project_id = &parts[2];
                 match self.controller.feed_people(project_id) {
                     Ok(people) => ok(people),
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "projects", project_id, "forge", "people", "validate"]) => {
+            PostProjectsProjectForgePeopleValidate => {
+                let project_id = &parts[2];
                 let value: Value = serde_json::from_str(body).unwrap_or_default();
                 match self.controller.feed_validate_user(
                     project_id,
@@ -1204,23 +1207,28 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "projects", project_id, "forge", "links"]) => {
+            GetProjectsProjectForgeLinks => {
+                let project_id = &parts[2];
                 match self.controller.forge_links_for_project(project_id) {
                     Ok(links) => ok(json!(links)),
                     Err(err) => bad(&err),
                 }
             }
-            ("DELETE", ["api", "forge", "links", id]) => match self.controller.forge_unlink(id) {
-                Ok(()) => ok(json!({"id": id, "deleted": true})),
-                Err(err) => bad(&err),
-            },
-            ("POST", ["api", "projects", project_id, "forge", "sync"]) => {
+            DeleteForgeLinksId => {
+                let id = &parts[3];
+                match self.controller.forge_unlink(id) {
+                    Ok(()) => ok(json!({"id": id, "deleted": true})),
+                    Err(err) => bad(&err),
+                }
+            }
+            PostProjectsProjectForgeSync => {
+                let project_id = &parts[2];
                 match self.controller.forge_sync(project_id) {
                     Ok(rows) => ok(json!(rows)),
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "git", "overview"]) => {
+            GetGitOverview => {
                 let project = query_param(path, "project").unwrap_or_default();
                 let directory = match self.controller.board.project(&project) {
                     Ok(project) => project
@@ -1240,7 +1248,7 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "git", "timeline"]) => {
+            GetGitTimeline => {
                 let project = query_param(path, "project").unwrap_or_default();
                 let directory = match self.controller.board.project(&project) {
                     Ok(project) => project
@@ -1269,7 +1277,7 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "git", "commit"]) => {
+            GetGitCommit => {
                 let project = query_param(path, "project").unwrap_or_default();
                 let directory = match self.controller.board.project(&project) {
                     Ok(project) => project
@@ -1287,7 +1295,7 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "git", "file_history"]) => {
+            GetGitFileHistory => {
                 let project = query_param(path, "project").unwrap_or_default();
                 let directory = match self.controller.board.project(&project) {
                     Ok(project) => project
@@ -1311,7 +1319,7 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "git", "branches"]) => {
+            GetGitBranches => {
                 let project = query_param(path, "project").unwrap_or_default();
                 let directory = match self.controller.board.project(&project) {
                     Ok(project) => project
@@ -1328,7 +1336,7 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "git", "stashes"]) => {
+            GetGitStashes => {
                 let project = query_param(path, "project").unwrap_or_default();
                 let directory = match self.controller.board.project(&project) {
                     Ok(project) => project
@@ -1345,7 +1353,7 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "git", "branches"]) => {
+            PostGitBranches => {
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 let action = payload["action"].as_str().unwrap_or("");
                 let name = payload["name"].as_str().unwrap_or("");
@@ -1376,7 +1384,7 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "git", "stashes"]) => {
+            PostGitStashes => {
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 let action = payload["action"].as_str().unwrap_or("");
                 let project = payload["project_id"].as_str().unwrap_or("");
@@ -1410,27 +1418,30 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "cards", card_id, "worktree"]) => {
+            GetCardsCardWorktree => {
+                let card_id = &parts[2];
                 match self.controller.card_worktree(card_id) {
                     Ok(record) => ok(record),
                     Err(err) => bad(&err),
                 }
             }
-            ("DELETE", ["api", "cards", card_id, "worktree"]) => {
+            DeleteCardsCardWorktree => {
+                let card_id = &parts[2];
                 let force = query_param(path, "force").as_deref() == Some("1");
                 match self.controller.card_worktree_remove(card_id, force) {
                     Ok(()) => ok(json!({"card_id": card_id, "removed": true})),
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "readiness"]) => ok(self.controller.readiness()),
-            ("GET", ["api", "permissions", agent, "saved"]) => {
+            GetReadiness => ok(self.controller.readiness()),
+            GetPermissionsAgentSaved => {
+                let agent = &parts[2];
                 match self.controller.permissions.saved(agent) {
                     Ok(saved) => ok(json!({"agent": agent, "saved": saved})),
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "skills"]) => match self
+            GetSkills => match self
                 .controller
                 .extensions
                 .list(None, Some(crate::extension_catalog::ExtensionKind::Skill))
@@ -1441,7 +1452,7 @@ impl Api {
                     .collect::<Vec<_>>())),
                 Err(err) => bad(&err),
             },
-            ("GET", ["api", "mcp"]) => match self
+            GetMcp => match self
                 .controller
                 .extensions
                 .list(None, Some(crate::extension_catalog::ExtensionKind::Mcp))
@@ -1449,11 +1460,15 @@ impl Api {
                 Ok(records) => ok(json!(records)),
                 Err(err) => bad(&err),
             },
-            ("POST", ["api", "mcp", id, "connect"]) => match self.controller.mcp_connect(id) {
-                Ok(probe) => ok(json!(probe)),
-                Err(err) => bad(&err),
-            },
-            ("PUT", ["api", "mcp", id, "access"]) => {
+            PostMcpIdConnect => {
+                let id = &parts[2];
+                match self.controller.mcp_connect(id) {
+                    Ok(probe) => ok(json!(probe)),
+                    Err(err) => bad(&err),
+                }
+            }
+            PutMcpIdAccess => {
+                let id = &parts[2];
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -1467,11 +1482,11 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "registry", "stats"]) => match self.controller.registry.stats() {
+            GetRegistryStats => match self.controller.registry.stats() {
                 Ok(stats) => ok(json!(stats)),
                 Err(err) => bad(&err),
             },
-            ("GET", ["api", "registry", "search"]) => {
+            GetRegistrySearch => {
                 let limit = query_param(path, "limit")
                     .and_then(|value| value.parse().ok())
                     .unwrap_or(30);
@@ -1489,7 +1504,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "registry", "sync"]) => {
+            PostRegistrySync => {
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 let offset = payload["offset"].as_u64().unwrap_or(0) as usize;
                 let files = payload["files"].as_u64().unwrap_or(1) as usize;
@@ -1505,7 +1520,7 @@ impl Api {
                 };
                 ok(json!(report))
             }
-            ("GET", ["api", "registry", "skills", "preview"]) => {
+            GetRegistrySkillsPreview => {
                 match self
                     .controller
                     .registry
@@ -1515,7 +1530,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "registry", "skills", "import"]) => {
+            PostRegistrySkillsImport => {
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 let scope = parse_extension_scope(payload["scope"].as_str().unwrap_or("user"));
                 match self
@@ -1526,7 +1541,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "registry", "mcp", "detail"]) => {
+            GetRegistryMcpDetail => {
                 match self
                     .controller
                     .registry
@@ -1536,7 +1551,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "registry", "mcp", "import"]) => {
+            PostRegistryMcpImport => {
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 let scope = parse_extension_scope(payload["scope"].as_str().unwrap_or("user"));
                 match self.controller.import_mcp(
@@ -1548,11 +1563,11 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "plugins"]) => match self.controller.plugins.list_public() {
+            GetPlugins => match self.controller.plugins.list_public() {
                 Ok(records) => ok(json!(records)),
                 Err(err) => bad(&err.to_string()),
             },
-            ("POST", ["api", "plugins", "install"]) => {
+            PostPluginsInstall => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -1566,7 +1581,7 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "plugins"]) => {
+            PostPlugins => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -1585,7 +1600,8 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "plugins", id, "enable"]) => {
+            PostPluginsIdEnable => {
+                let id = &parts[2];
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -1606,13 +1622,15 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "plugins", id, "disable"]) => {
+            PostPluginsIdDisable => {
+                let id = &parts[2];
                 match self.controller.plugins.set_enabled(id, false) {
                     Ok(record) => (200, record_json(record)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("PUT", ["api", "plugins", id, "config"]) => {
+            PutPluginsIdConfig => {
+                let id = &parts[2];
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -1622,11 +1640,15 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("DELETE", ["api", "plugins", id]) => match self.controller.plugins.delete(id) {
-                Ok(()) => ok(json!({"id": id, "deleted": true})),
-                Err(err) => bad(&err.to_string()),
-            },
-            ("POST", ["api", "plugins", id, "ui"]) => {
+            DeletePluginsId => {
+                let id = &parts[2];
+                match self.controller.plugins.delete(id) {
+                    Ok(()) => ok(json!({"id": id, "deleted": true})),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            PostPluginsIdUi => {
+                let id = &parts[2];
                 if body.len() > 128 * 1024 {
                     return bad("panel request exceeds size limit");
                 }
@@ -1645,7 +1667,8 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "plugins", id, "receipts"]) => {
+            GetPluginsIdReceipts => {
+                let id = &parts[2];
                 let limit = query_param(path, "limit")
                     .and_then(|value| value.parse().ok())
                     .unwrap_or(50);
@@ -1654,7 +1677,8 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "plugins", id, "storage"]) => {
+            GetPluginsIdStorage => {
+                let id = &parts[2];
                 let scope = query_param(path, "scope").unwrap_or_else(|| "global".into());
                 match self.controller.plugins.storage_list(id, &scope) {
                     Ok(pairs) => {
@@ -1667,7 +1691,8 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("PUT", ["api", "plugins", id, "storage"]) => {
+            PutPluginsIdStorage => {
+                let id = &parts[2];
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 let scope = payload["scope"].as_str().unwrap_or("global");
                 match payload["entries"].as_object() {
@@ -1684,7 +1709,8 @@ impl Api {
                     None => bad("entries object is required"),
                 }
             }
-            ("POST", ["api", "plugins", id, "call"]) => {
+            PostPluginsIdCall => {
+                let id = &parts[2];
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 let function = payload["function"].as_str().unwrap_or("");
                 if function.trim().is_empty() {
@@ -1700,7 +1726,7 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "plugins", "receipts"]) => {
+            GetPluginsReceipts => {
                 let limit = query_param(path, "limit")
                     .and_then(|value| value.parse().ok())
                     .unwrap_or(50);
@@ -1709,7 +1735,7 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "plugins", "emit"]) => {
+            PostPluginsEmit => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -1736,14 +1762,14 @@ impl Api {
                 let outcome = self.controller.plugins.emit(event, &envelope, control);
                 ok(json!(outcome))
             }
-            ("GET", ["api", "model-routes"]) => {
+            GetModelRoutes => {
                 let project = query_param(path, "project");
                 match self.controller.routes.list(project.as_deref()) {
                     Ok(routes) => ok(json!(routes)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "model-routes"]) => {
+            PostModelRoutes => {
                 let route: crate::model_routing::ModelRoute = match serde_json::from_str(body) {
                     Ok(route) => route,
                     Err(err) => return bad(&err.to_string()),
@@ -1753,28 +1779,37 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "model-routes", key]) => match self.controller.routes.get(key) {
-                Ok(Some(route)) => ok(json!(route)),
-                Ok(None) => not_found(key),
-                Err(err) => bad(&err.to_string()),
-            },
-            ("DELETE", ["api", "model-routes", key]) => match self.controller.routes.delete(key) {
-                Ok(()) => ok(json!({"key": key, "deleted": true})),
-                Err(err) => bad(&err.to_string()),
-            },
-            ("GET", ["api", "chat", "attachments"]) => {
+            GetModelRoutesKey => {
+                let key = &parts[2];
+                match self.controller.routes.get(key) {
+                    Ok(Some(route)) => ok(json!(route)),
+                    Ok(None) => not_found(key),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            DeleteModelRoutesKey => {
+                let key = &parts[2];
+                match self.controller.routes.delete(key) {
+                    Ok(()) => ok(json!({"key": key, "deleted": true})),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            GetChatAttachments => {
                 let session = query_param(path, "session");
                 match self.controller.attachments.list(session.as_deref()) {
                     Ok(records) => ok(json!(records)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "attachments", id]) => match self.controller.attachments.get(id) {
-                Ok(Some(record)) => ok(json!(record)),
-                Ok(None) => not_found(id),
-                Err(err) => bad(&err.to_string()),
-            },
-            ("POST", ["api", "chat", "attachments"]) => {
+            GetAttachmentsId => {
+                let id = &parts[2];
+                match self.controller.attachments.get(id) {
+                    Ok(Some(record)) => ok(json!(record)),
+                    Ok(None) => not_found(id),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            PostChatAttachments => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -1791,17 +1826,19 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("DELETE", ["api", "chat", "attachments", id]) => {
+            DeleteChatAttachmentsId => {
+                let id = &parts[3];
                 match self.controller.attachments.remove(id) {
                     Ok(()) => ok(json!({"id": id, "deleted": true})),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "concurrency"]) => match self.controller.gate.status_all() {
+            GetConcurrency => match self.controller.gate.status_all() {
                 Ok(rows) => ok(json!(rows)),
                 Err(err) => bad(&err.to_string()),
             },
-            ("PUT", ["api", "concurrency", id]) => {
+            PutConcurrencyId => {
+                let id = &parts[2];
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 let max = match &payload["max"] {
                     Value::Null => None,
@@ -1824,7 +1861,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "queue"]) => match self.controller.queue.depths() {
+            GetQueue => match self.controller.queue.depths() {
                 Ok(rows) => {
                     let items: Vec<Value> = rows
                         .into_iter()
@@ -1846,15 +1883,18 @@ impl Api {
                 }
                 Err(err) => bad(&err.to_string()),
             },
-            ("POST", ["api", "queue", "drain"]) => match self.controller.drain_provider_queues() {
+            PostQueueDrain => match self.controller.drain_provider_queues() {
                 Ok(report) => ok(report),
                 Err(err) => bad(&err),
             },
-            ("DELETE", ["api", "queue", id]) => match self.controller.cancel_queue_item(id) {
-                Ok(removed) => ok(json!({"id": id, "removed": removed})),
-                Err(err) => bad(&err.to_string()),
-            },
-            ("POST", ["api", "maintenance", "prune"]) => {
+            DeleteQueueId => {
+                let id = &parts[2];
+                match self.controller.cancel_queue_item(id) {
+                    Ok(removed) => ok(json!({"id": id, "removed": removed})),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            PostMaintenancePrune => {
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 let days = payload["keep_days"].as_u64().unwrap_or(30).clamp(1, 3650);
                 match self.controller.prune_history(days) {
@@ -1862,12 +1902,13 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "lsp"]) => {
+            GetLsp => {
                 let rows = crate::lsp::installed_status(&self.controller.lsp);
                 let overrides = self.controller.lsp.overrides().unwrap_or_default();
                 ok(json!({"servers": rows, "overrides": overrides}))
             }
-            ("PUT", ["api", "lsp", language]) => {
+            PutLspLanguage => {
+                let language = &parts[2];
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 let value = crate::lsp::LanguageOverride {
                     language: language.to_string(),
@@ -1879,20 +1920,17 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "providers", "presets"]) => {
-                ok(json!(crate::provider_presets::presets()))
-            }
-            ("GET", ["api", "providers", "presets", "oauth"]) => {
-                ok(json!(crate::provider_presets::oauth_flows()))
-            }
-            ("GET", ["api", "permissions", "pending"]) => {
+            GetProvidersPresets => ok(json!(crate::provider_presets::presets())),
+            GetProvidersPresetsOauth => ok(json!(crate::provider_presets::oauth_flows())),
+            GetPermissionsPending => {
                 let agent = query_param(path, "agent");
                 match self.controller.permissions.pending(agent.as_deref()) {
                     Ok(requests) => ok(json!(requests)),
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "permissions", agent]) => {
+            GetPermissionsAgent => {
+                let agent = &parts[2];
                 match self.controller.permissions.get(agent) {
                     Ok(mut set) => {
                         set.order = Some(set.order());
@@ -1901,13 +1939,13 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "tools", "catalogue"]) => {
+            GetToolsCatalogue => {
                 let project = query_param_text(path, "project");
                 let profile = query_param_text(path, "profile");
                 tool_catalogue::catalogue(&self.controller, project.as_deref(), profile.as_deref())
                     .map_or_else(|err| bad(&err), ok)
             }
-            ("GET", ["api", "tools"]) => {
+            GetTools => {
                 if self.controller.on_phone() {
                     return ok(json!(crate::tools::ToolRegistry::for_platform(
                         self.controller.platform
@@ -1933,7 +1971,8 @@ impl Api {
                 }
                 ok(json!(tools))
             }
-            ("PUT", ["api", "permissions", agent]) => {
+            PutPermissionsAgent => {
+                let agent = &parts[2];
                 let mut set: crate::tool_permissions::PermissionSet =
                     match serde_json::from_str(body) {
                         Ok(set) => set,
@@ -1945,7 +1984,8 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "permissions", agent, "request"]) => {
+            PostPermissionsAgentRequest => {
+                let agent = &parts[2];
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 match self.controller.permissions.request(
                     agent,
@@ -1956,7 +1996,8 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "permissions", "approvals", id, "approve"]) => {
+            PostPermissionsApprovalsIdApprove => {
+                let id = &parts[3];
                 #[derive(serde::Deserialize, Default)]
                 struct ApprovalInput {
                     #[serde(default)]
@@ -1975,13 +2016,14 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "permissions", "approvals", id, "deny"]) => {
+            PostPermissionsApprovalsIdDeny => {
+                let id = &parts[3];
                 match self.controller.permissions.deny(id) {
                     Ok(request) => ok(json!(request)),
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "chat"]) => {
+            PostChat => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -2004,7 +2046,8 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "chat", "editor", id]) => {
+            PostChatEditorId => {
+                let id = &parts[3];
                 let reply = match serde_json::from_str(body) {
                     Ok(reply) => reply,
                     Err(_) => return bad("invalid editor result"),
@@ -2015,7 +2058,8 @@ impl Api {
                     not_found("editor request not pending or result is too large")
                 }
             }
-            ("PUT", ["api", "sessions", id, "profile"]) => {
+            PutSessionsIdProfile => {
+                let id = &parts[2];
                 let payload: Value = serde_json::from_str(body).unwrap_or_default();
                 let Some(profile) = payload["profile_id"].as_str() else {
                     return bad("Select a profile.");
@@ -2025,13 +2069,11 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "agents", "definitions", "global"]) => {
-                match self.controller.agents.global_agents() {
-                    Ok(agents) => ok(json!(agents)),
-                    Err(err) => bad(&err),
-                }
-            }
-            ("POST", ["api", "agents", "definitions", "global"]) => {
+            GetAgentsDefinitionsGlobal => match self.controller.agents.global_agents() {
+                Ok(agents) => ok(json!(agents)),
+                Err(err) => bad(&err),
+            },
+            PostAgentsDefinitionsGlobal => {
                 let definition: crate::agents::AgentDefinition = match serde_json::from_str(body) {
                     Ok(definition) => definition,
                     Err(err) => return bad(&err.to_string()),
@@ -2044,13 +2086,15 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "projects", project_id, "agents"]) => {
+            GetProjectsProjectAgents => {
+                let project_id = &parts[2];
                 match self.controller.agents.list_for_project(project_id) {
                     Ok(agents) => ok(json!(agents)),
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "projects", project_id, "agents"]) => {
+            PostProjectsProjectAgents => {
+                let project_id = &parts[2];
                 let mut definition: crate::agents::AgentDefinition =
                     match serde_json::from_str(body) {
                         Ok(definition) => definition,
@@ -2065,7 +2109,8 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("DELETE", ["api", "agents", name]) => {
+            DeleteAgentsName => {
+                let name = &parts[2];
                 let scope = query_param(path, "scope").unwrap_or_else(|| "user".to_string());
                 let parsed = if scope == "global" {
                     crate::agents::AgentScope::Global
@@ -2077,14 +2122,14 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "providers"]) => match self.controller.providers.list() {
+            GetProviders => match self.controller.providers.list() {
                 Ok(providers) => ok(json!(providers
                     .iter()
                     .map(provider_view)
                     .collect::<Vec<_>>())),
                 Err(err) => bad(&err.to_string()),
             },
-            ("POST", ["api", "providers"]) => {
+            PostProviders => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -2127,7 +2172,8 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("PUT", ["api", "providers", id]) => {
+            PutProvidersId => {
+                let id = &parts[2];
                 let mut payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -2191,7 +2237,8 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("DELETE", ["api", "providers", id]) => {
+            DeleteProvidersId => {
+                let id = &parts[2];
                 let revocation = self
                     .controller
                     .providers
@@ -2215,20 +2262,23 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "providers", id, "auth"]) => {
+            GetProvidersIdAuth => {
+                let id = &parts[2];
                 match self.controller.providers.auth_status(id) {
                     Ok(status) => ok(json!(status)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "providers", id, "models"]) => {
+            GetProvidersIdModels => {
+                let id = &parts[2];
                 match self.controller.providers.get(id) {
                     Ok(Some(provider)) => ok(json!(provider.models)),
                     Ok(None) => not_found(id),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "providers", id, "models", "refresh"]) => {
+            PostProvidersIdModelsRefresh => {
+                let id = &parts[2];
                 match self.controller.refresh_provider_models(id) {
                     Ok(probe) => {
                         let models = self
@@ -2247,21 +2297,24 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "providers", id, "test"]) => match self.controller.test_provider(id) {
-                Ok(probe) => {
-                    let status = self.controller.providers.auth_status(id).unwrap_or(
-                        crate::provider_config::AuthStatus::Missing {
-                            source: "unknown".to_string(),
-                        },
-                    );
-                    ok(json!({
-                        "id": id, "ok": probe.ok, "status": probe.status,
-                        "auth": status, "models": probe.models, "error": probe.error
-                    }))
+            PostProvidersIdTest => {
+                let id = &parts[2];
+                match self.controller.test_provider(id) {
+                    Ok(probe) => {
+                        let status = self.controller.providers.auth_status(id).unwrap_or(
+                            crate::provider_config::AuthStatus::Missing {
+                                source: "unknown".to_string(),
+                            },
+                        );
+                        ok(json!({
+                            "id": id, "ok": probe.ok, "status": probe.status,
+                            "auth": status, "models": probe.models, "error": probe.error
+                        }))
+                    }
+                    Err(err) => bad(&err),
                 }
-                Err(err) => bad(&err),
-            },
-            ("GET", ["api", "extensions"]) => {
+            }
+            GetExtensions => {
                 let scope = query_param(path, "scope");
                 let kind = query_param(path, "kind").map(|value| {
                     if value == "mcp" {
@@ -2287,7 +2340,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "extensions"]) => {
+            PostExtensions => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -2309,7 +2362,8 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("PUT", ["api", "extensions", id, "config"]) => {
+            PutExtensionsIdConfig => {
+                let id = &parts[2];
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -2323,7 +2377,8 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "extensions", id, "install"]) => {
+            PostExtensionsIdInstall => {
+                let id = &parts[2];
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 match self.controller.extensions.install(
                     id,
@@ -2334,7 +2389,8 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "extensions", id, "enable"]) => {
+            PostExtensionsIdEnable => {
+                let id = &parts[2];
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 match self
                     .controller
@@ -2345,23 +2401,29 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "extensions", id, "test"]) => {
+            PostExtensionsIdTest => {
+                let id = &parts[2];
                 match self.controller.extensions.test(id) {
                     Ok(result) => ok(json!(result)),
                     Err(err) => bad(&err),
                 }
             }
-            ("DELETE", ["api", "extensions", id]) => match self.controller.extensions.remove(id) {
-                Ok(()) => ok(json!({"id": id, "deleted": true})),
-                Err(err) => bad(&err),
-            },
-            ("GET", ["api", "projects", project_id, "sections"]) => {
+            DeleteExtensionsId => {
+                let id = &parts[2];
+                match self.controller.extensions.remove(id) {
+                    Ok(()) => ok(json!({"id": id, "deleted": true})),
+                    Err(err) => bad(&err),
+                }
+            }
+            GetProjectsProjectSections => {
+                let project_id = &parts[2];
                 match self.controller.sections.list(project_id) {
                     Ok(sections) => ok(json!(sections)),
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "projects", project_id, "sections"]) => {
+            PostProjectsProjectSections => {
+                let project_id = &parts[2];
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -2377,32 +2439,34 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("DELETE", ["api", "sections", section_id]) => {
+            DeleteSectionsSectionId => {
+                let section_id = &parts[2];
                 match self.controller.sections.delete(section_id) {
                     Ok(()) => ok(json!({"id": section_id, "deleted": true})),
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "cards", card_id, "move"]) => {
+            PostCardsCardMove => {
+                let card_id = &parts[2];
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
                 };
                 let status = parse_card_status(payload["status"].as_str().unwrap_or("ready"));
                 match self.controller.board.move_card_status(card_id, status) {
-                    Ok(card) => ok(json!(card)),
+                    Ok(card) => ok(self.card_payload(&card)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "fs", "roots"]) => ok(json!(self.controller.explorer.roots())),
-            ("GET", ["api", "fs", "browse"]) => {
+            GetFsRoots => ok(json!(self.controller.explorer.roots())),
+            GetFsBrowse => {
                 let path = query_param(path, "path").unwrap_or_default();
                 match self.controller.explorer.browse(&path) {
                     Ok(entries) => ok(json!(entries)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "fs", "project"]) => {
+            GetFsProject => {
                 let project_id = query_param(path, "project").unwrap_or_default();
                 let rel = query_param(path, "path").unwrap_or_default();
                 if self.controller.on_phone()
@@ -2428,7 +2492,7 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "fs", "read"]) => {
+            GetFsRead => {
                 let project_id = query_param(path, "project").unwrap_or_default();
                 let rel = query_param(path, "path").unwrap_or_default();
                 if self.controller.on_phone() && !crate::policy::canonical_path(&rel) {
@@ -2457,7 +2521,7 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "projects", "clone"]) => {
+            PostProjectsClone => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -2475,7 +2539,8 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "projects", project_id, "location"]) => {
+            PostProjectsProjectLocation => {
+                let project_id = &parts[2];
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -2486,7 +2551,8 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "projects", project_id, "cards"]) => {
+            GetProjectsProjectCards => {
+                let project_id = &parts[2];
                 match self.controller.board.cards(project_id) {
                     Ok(cards) => ok(json!(cards
                         .iter()
@@ -2495,7 +2561,8 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "projects", project_id, "cards"]) => {
+            PostProjectsProjectCards => {
+                let project_id = &parts[2];
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(v) => v,
                     Err(_) => return bad("invalid JSON"),
@@ -2518,18 +2585,20 @@ impl Api {
                     .board
                     .create_card(project_id, title, body_text, priority, &dep_refs)
                 {
-                    Ok(card) => (201, serde_json::to_string(&card).unwrap_or_default()),
+                    Ok(card) => (201, self.card_payload(&card).to_string()),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "cards", card_id]) => {
+            GetCardsCard => {
+                let card_id = &parts[2];
                 // Polling must not write an inspect event on every refresh.
                 match self.controller.board.card(card_id) {
                     Ok(card) => ok(self.card_with_forge_wait(&card)),
                     Err(err) => not_found(&err.to_string()),
                 }
             }
-            ("PUT", ["api", "cards", card_id, "profile"]) => {
+            PutCardsCardProfile => {
+                let card_id = &parts[2];
                 let payload: Value = serde_json::from_str(body).unwrap_or_default();
                 let result = (|| -> Result<_, String> {
                     let card = self
@@ -2551,13 +2620,16 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "cards", card_id, "publish"]) => {
+            GetCardsCardPublish => {
+                let card_id = &parts[2];
                 match self.controller.board.publication(card_id) {
                     Ok(row) => ok(row.map_or(Value::Null, |row| row.summary())),
                     Err(err) => not_found(&err.to_string()),
                 }
             }
-            ("POST", ["api", "cards", card_id, "publish", action @ ("retry" | "abandon")]) => {
+            PostCardsCardPublishRetry => {
+                let card_id = &parts[2];
+                let action = &parts[4];
                 if serde_json::from_str::<Value>(body)
                     .ok()
                     .and_then(|v| v["confirm"].as_bool())
@@ -2578,25 +2650,28 @@ impl Api {
                     Err(err) => (409, json!({"error": err.to_string()}).to_string()),
                 }
             }
-            ("POST", ["api", "cards", card_id, "inspect"]) => {
+            PostCardsCardInspect => {
+                let card_id = &parts[2];
                 match self.controller.board.inspect(card_id) {
-                    Ok(card) => ok(json!(card)),
+                    Ok(card) => ok(self.card_payload(&card)),
                     Err(err) => not_found(&err.to_string()),
                 }
             }
-            ("GET", ["api", "cards", card_id, "events"]) => {
+            GetCardsCardEvents => {
+                let card_id = &parts[2];
                 match self.controller.board.events(card_id) {
                     Ok(events) => ok(json!(events)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "cards", card_id, "attempts"]) => {
+            GetCardsCardAttempts => {
+                let card_id = &parts[2];
                 match self.controller.board.attempts(card_id) {
                     Ok(attempts) => ok(json!(attempts)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "tick"]) => {
+            PostTick => {
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 let project_id = payload["project_id"].as_str().unwrap_or("");
                 match self.controller.tick(project_id) {
@@ -2604,7 +2679,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "board"]) => {
+            GetBoard => {
                 let project_id = crate::server::query_param(path, "project").unwrap_or_default();
                 let cards = self.controller.board.cards(&project_id).unwrap_or_default();
                 let decisions: Vec<Value> = self
@@ -2628,7 +2703,8 @@ impl Api {
                     .collect();
                 ok(json!({"cards": cards, "decisions": decisions}))
             }
-            (method @ ("GET" | "PUT" | "PATCH"), ["api", "projects", project_id, "settings"]) => {
+            GetProjectsProjectSettings => {
+                let project_id = &parts[2];
                 let board = &self.controller.board;
                 let configuration = if method == "GET" {
                     board.project_configuration(project_id)
@@ -2697,19 +2773,24 @@ impl Api {
                     "formatters": formatters,
                 }))
             }
-            ("GET", ["api", "cards", card_id, "workspace"]) => ok(json!({
-                "card_id": card_id,
-                "file_owner": Value::Null,
-                "mode": "shared_tree"
-            })),
-            ("GET", ["api", "cards", card_id, "children"]) => {
+            GetCardsCardWorkspace => {
+                let card_id = &parts[2];
+                ok(json!({
+                    "card_id": card_id,
+                    "file_owner": Value::Null,
+                    "mode": "shared_tree"
+                }))
+            }
+            GetCardsCardChildren => {
+                let card_id = &parts[2];
                 match self.controller.board.assigned_children(card_id) {
                     Ok(rows) => ok(json!(rows.iter().map(|row| row.view()).collect::<Vec<_>>())),
                     Err(crate::board::BoardError::NotFound(_)) => not_found("card not found"),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "cards", card_id, "children"]) => {
+            PostCardsCardChildren => {
+                let card_id = &parts[2];
                 let request = match serde_json::from_str(body) {
                     Ok(request) => request,
                     Err(err) => return bad(&err.to_string()),
@@ -2720,13 +2801,15 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "cards", card_id, "budget"]) => {
+            GetCardsCardBudget => {
+                let card_id = &parts[2];
                 match self.controller.budgets.status(card_id) {
                     Ok(status) => ok(json!({"card_id": card_id, "status": format!("{status:?}")})),
                     Err(_) => ok(json!({"card_id": card_id, "status": "unavailable"})),
                 }
             }
-            (method @ ("GET" | "PUT"), ["api", "projects", id, "spending"]) => {
+            GetProjectsIdSpending => {
+                let id = &parts[2];
                 if let Err(err) = self.controller.board.project(id) {
                     return not_found(&err.to_string());
                 }
@@ -2741,20 +2824,23 @@ impl Api {
                 };
                 result.map_or_else(|err| bad(&err), ok)
             }
-            ("GET", ["api", "projects", id, "spending", "cards"]) => {
+            GetProjectsIdSpendingCards => {
+                let id = &parts[2];
                 if let Err(err) = self.controller.board.project(id) {
                     return not_found(&err.to_string());
                 }
                 crate::spending::board_view(&self.controller, id).map_or_else(|err| bad(&err), ok)
             }
-            ("GET", ["api", "projects", id, "spending", "chat"]) => {
+            GetProjectsIdSpendingChat => {
+                let id = &parts[2];
                 if let Err(err) = self.controller.board.project(id) {
                     return not_found(&err.to_string());
                 }
                 crate::spending::session_view(&self.controller, id, &format!("chat:{id}"))
                     .map_or_else(|err| bad(&err), ok)
             }
-            ("GET", ["api", "sessions", id, "spending"]) => {
+            GetSessionsIdSpending => {
+                let id = &parts[2];
                 let project = match self.controller.sessions.get(id) {
                     Ok(Some(session)) => session.project,
                     Ok(None) => return not_found("session not found"),
@@ -2763,7 +2849,8 @@ impl Api {
                 crate::spending::session_view(&self.controller, &project, id)
                     .map_or_else(|err| bad(&err), ok)
             }
-            (method @ ("GET" | "PUT"), ["api", "cards", id, "spending"]) => {
+            GetCardsIdSpending => {
+                let id = &parts[2];
                 let card = match self.controller.board.card(id) {
                     Ok(card) => card,
                     Err(err) => return not_found(&err.to_string()),
@@ -2779,20 +2866,23 @@ impl Api {
                 };
                 result.map_or_else(|err| bad(&err), ok)
             }
-            ("POST", ["api", "cards", id, "spending", "resume"]) => {
+            PostCardsIdSpendingResume => {
+                let id = &parts[2];
                 match self.controller.board.resume_spending(id, true) {
                     Ok(true) => ok(json!({"resumed":true})),
                     Ok(false) => bad("This card is not paused by a spending limit."),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "cards", card_id, "patch"]) => {
+            GetCardsCardPatch => {
+                let card_id = &parts[2];
                 match self.controller.journal.recover(card_id) {
                     Ok(state) => ok(json!(state.patch)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "checks", card_id]) => {
+            GetChecksCard => {
+                let card_id = &parts[2];
                 // A missing check is never reported as passed: absent rows
                 // produce an empty list, not a synthetic pass.
                 match self.controller.journal.recover(card_id) {
@@ -2800,7 +2890,7 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "agents"]) => {
+            GetAgents => {
                 let catalog = &self.controller.agents;
                 let agents = match query_param_text(path, "project") {
                     Some(project) => catalog.list_for_project(&project),
@@ -2811,7 +2901,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("PATCH", ["api", "agents", "phase-models"]) => {
+            PatchAgentsPhaseModels => {
                 #[derive(serde::Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct Settings {
@@ -2845,7 +2935,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "agents"]) => {
+            PostAgents => {
                 let definition: crate::agents::AgentDefinition = match serde_json::from_str(body) {
                     Ok(definition) => definition,
                     Err(err) => return bad(&err.to_string()),
@@ -2858,11 +2948,11 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "agents", "global"]) => match self.controller.agents.global() {
+            GetAgentsGlobal => match self.controller.agents.global() {
                 Ok(global) => ok(json!(global)),
                 Err(err) => bad(&err),
             },
-            ("PUT", ["api", "agents", "global"]) => {
+            PutAgentsGlobal => {
                 let definition: crate::agents::AgentDefinition = match serde_json::from_str(body) {
                     Ok(definition) => definition,
                     Err(err) => return bad(&err.to_string()),
@@ -2875,13 +2965,13 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "stats"]) => {
+            GetStats => {
                 match crate::stats::report(&self.controller, |key| query_param_text(path, key)) {
                     Ok(report) => ok(report),
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "pricing"]) => {
+            GetPricing => {
                 let mut status = json!(self.controller.pricing.status());
                 match self.controller.pricing.overrides() {
                     Ok(overrides) => {
@@ -2891,7 +2981,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "pricing", "lookup"]) => {
+            GetPricingLookup => {
                 let Some((provider, model)) = pricing_keys(path) else {
                     return bad("provider and model are required");
                 };
@@ -2909,7 +2999,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("PUT", ["api", "pricing", "overrides"]) => {
+            PutPricingOverrides => {
                 let price: crate::pricing::PriceOverride = match serde_json::from_str(body) {
                     Ok(price) => price,
                     Err(err) => return bad(&err.to_string()),
@@ -2919,7 +3009,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("DELETE", ["api", "pricing", "overrides"]) => {
+            DeletePricingOverrides => {
                 let Some((provider, model)) = pricing_keys(path) else {
                     return bad("provider and model are required");
                 };
@@ -2928,11 +3018,11 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "pricing", "refresh"]) => match self.controller.pricing.refresh() {
+            PostPricingRefresh => match self.controller.pricing.refresh() {
                 Ok(started) => (202, json!({"queued": started}).to_string()),
                 Err(err) => bad(&err),
             },
-            ("GET", ["api", "usage"]) => {
+            GetUsage => {
                 let project = query_param(path, "project");
                 let agent = query_param(path, "agent");
                 let session = query_param(path, "session");
@@ -2949,25 +3039,27 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "usage", "export"]) => match self.controller.usage.export_json() {
+            GetUsageExport => match self.controller.usage.export_json() {
                 Ok(export) => ok(
                     json!({"records": serde_json::from_str::<Value>(&export).unwrap_or(Value::Null)}),
                 ),
                 Err(err) => bad(&err),
             },
-            ("GET", ["api", "traces"]) => match self.controller.traces.list() {
+            GetTraces => match self.controller.traces.list() {
                 Ok(traces) => ok(json!(traces)),
                 Err(err) => bad(&err),
             },
-            ("GET", ["api", "traces", trace_id]) => match self.controller.traces.get(trace_id) {
-                Ok(Some(trace)) => ok(json!(trace)),
-                Ok(None) => not_found(trace_id),
-                Err(err) => bad(&err),
-            },
-            (
-                "GET",
-                ["api", "traces", trace_id, "export", format @ ("jsonl" | "markdown" | "md")],
-            ) => {
+            GetTracesTraceId => {
+                let trace_id = &parts[2];
+                match self.controller.traces.get(trace_id) {
+                    Ok(Some(trace)) => ok(json!(trace)),
+                    Ok(None) => not_found(trace_id),
+                    Err(err) => bad(&err),
+                }
+            }
+            GetTracesTraceIdExportJsonl => {
+                let trace_id = &parts[2];
+                let format = &parts[4];
                 let exported = match *format {
                     "jsonl" => self.controller.traces.export_jsonl(trace_id),
                     "markdown" | "md" => self.controller.traces.export_markdown(trace_id),
@@ -2978,7 +3070,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "sessions"]) => {
+            PostSessions => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -3007,14 +3099,14 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "sessions"]) => {
+            GetSessions => {
                 let project = query_param(path, "project");
                 match self.controller.sessions.list(project.as_deref()) {
                     Ok(sessions) => ok(json!(sessions)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "sessions", "search"]) => {
+            GetSessionsSearch => {
                 let project = query_param(path, "project").unwrap_or_default();
                 let needle = query_param_text(path, "q")
                     .or_else(|| query_param_text(path, "needle"))
@@ -3024,20 +3116,23 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "sessions", session_id]) => {
+            GetSessionsSession => {
+                let session_id = &parts[2];
                 match self.controller.sessions.get(session_id) {
                     Ok(Some(session)) => ok(json!(session)),
                     Ok(None) => not_found(session_id),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "sessions", session_id, "transcript"]) => {
+            GetSessionsSessionTranscript => {
+                let session_id = &parts[2];
                 match self.controller.sessions.transcript(session_id) {
                     Ok(entries) => ok(json!(entries)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "sessions", session_id, "inject"]) => {
+            PostSessionsSessionInject => {
+                let session_id = &parts[2];
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -3069,7 +3164,9 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            (method @ ("PATCH" | "DELETE"), ["api", "sessions", session_id, "injections", id]) => {
+            PatchSessionsSessionInjectionsId => {
+                let session_id = &parts[2];
+                let id = &parts[4];
                 let (mut text, mut before) = (None, None);
                 let payload;
                 if method == "PATCH" {
@@ -3111,7 +3208,8 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "sessions", session_id, "stop"]) => {
+            PostSessionsSessionStop => {
+                let session_id = &parts[2];
                 let project = if body.trim().is_empty() {
                     None
                 } else {
@@ -3135,7 +3233,7 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "messages", "broadcast"]) => {
+            PostMessagesBroadcast => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -3159,30 +3257,33 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "transfers", "stats"]) => {
-                match self.controller.messaging.transfer_stats() {
-                    Ok(stats) => ok(json!(stats)),
-                    Err(err) => bad(&err),
-                }
-            }
-            ("GET", ["api", "messages"]) => self.list_messages(path, false),
-            ("GET", ["api", "messages", "threads"]) => self.list_messages(path, true),
-            ("GET", ["api", "runs"]) => match self.controller.lifecycle.list() {
+            GetTransfersStats => match self.controller.messaging.transfer_stats() {
+                Ok(stats) => ok(json!(stats)),
+                Err(err) => bad(&err),
+            },
+            GetMessages => self.list_messages(path, false),
+            GetMessagesThreads => self.list_messages(path, true),
+            GetRuns => match self.controller.lifecycle.list() {
                 Ok(runs) => ok(json!(runs)),
                 Err(err) => bad(&err.to_string()),
             },
-            ("GET", ["api", "sessions", session_id, "injections"]) => {
+            GetSessionsSessionInjections => {
+                let session_id = &parts[2];
                 match self.controller.sessions.injections(session_id) {
                     Ok(injections) => ok(json!(injections)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "runs", run_id]) => match self.controller.lifecycle.get(run_id) {
-                Ok(Some(run)) => ok(json!(run)),
-                Ok(None) => not_found(run_id),
-                Err(err) => bad(&err.to_string()),
-            },
-            ("POST", ["api", "runs", run_id, "heartbeat"]) => {
+            GetRunsRunId => {
+                let run_id = &parts[2];
+                match self.controller.lifecycle.get(run_id) {
+                    Ok(Some(run)) => ok(json!(run)),
+                    Ok(None) => not_found(run_id),
+                    Err(err) => bad(&err.to_string()),
+                }
+            }
+            PostRunsRunIdHeartbeat => {
+                let run_id = &parts[2];
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 let note = payload["note"].as_str().unwrap_or("operator heartbeat");
                 match self.controller.heartbeat(run_id, note) {
@@ -3190,7 +3291,8 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "runs", run_id, "terminal"]) => {
+            PostRunsRunIdTerminal => {
+                let run_id = &parts[2];
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 let kind = match payload["kind"].as_str().unwrap_or("completed") {
                     "review" => crate::lifecycle::TerminalKind::Review,
@@ -3202,7 +3304,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "runs", "reclaim"]) => {
+            PostRunsReclaim => {
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 let seconds = payload["timeout_secs"].as_i64().unwrap_or(60) as i64;
                 let limit = payload["failure_limit"].as_u64().unwrap_or(2) as u32;
@@ -3214,12 +3316,15 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "effects", key]) => match self.controller.effects.get(key) {
-                Ok(Some(record)) => ok(json!(record)),
-                Ok(None) => not_found(key),
-                Err(err) => bad(&err),
-            },
-            ("POST", ["api", "cards", "triage"]) => {
+            GetEffectsKey => {
+                let key = &parts[2];
+                match self.controller.effects.get(key) {
+                    Ok(Some(record)) => ok(json!(record)),
+                    Ok(None) => not_found(key),
+                    Err(err) => bad(&err),
+                }
+            }
+            PostCardsTriage => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -3233,11 +3338,12 @@ impl Api {
                     .board
                     .create_triage_card(project, title, body_text, priority)
                 {
-                    Ok(card) => (201, serde_json::to_string(&card).unwrap_or_default()),
+                    Ok(card) => (201, self.card_payload(&card).to_string()),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "cards", card_id, "specify"]) => {
+            PostCardsCardSpecify => {
+                let card_id = &parts[2];
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -3248,11 +3354,12 @@ impl Api {
                     payload["approach"].as_str().unwrap_or(""),
                     payload["acceptance"].as_str().unwrap_or(""),
                 ) {
-                    Ok(card) => ok(json!(card)),
+                    Ok(card) => ok(self.card_payload(&card)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "cards", card_id, "block"]) => {
+            PostCardsCardBlock => {
+                let card_id = &parts[2];
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -3268,17 +3375,19 @@ impl Api {
                     kind,
                     payload["reason"].as_str().unwrap_or(""),
                 ) {
-                    Ok(card) => ok(json!(card)),
+                    Ok(card) => ok(self.card_payload(&card)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "cards", card_id, "unblock"]) => {
+            PostCardsCardUnblock => {
+                let card_id = &parts[2];
                 match self.controller.board.unblock_card(card_id) {
-                    Ok(card) => ok(json!(card)),
+                    Ok(card) => ok(self.card_payload(&card)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "cards", card_id, "changes"]) => {
+            PostCardsCardChanges => {
+                let card_id = &parts[2];
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -3288,23 +3397,26 @@ impl Api {
                     payload["reviewer"].as_str().unwrap_or(""),
                     payload["rationale"].as_str().unwrap_or(""),
                 ) {
-                    Ok(card) => ok(json!(card)),
+                    Ok(card) => ok(self.card_payload(&card)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "cards", card_id, "reopen-review"]) => {
+            PostCardsCardReopenReview => {
+                let card_id = &parts[2];
                 match self.controller.board.reopen_review(card_id) {
-                    Ok(card) => ok(json!(card)),
+                    Ok(card) => ok(self.card_payload(&card)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "cards", card_id, "archive"]) => {
+            PostCardsCardArchive => {
+                let card_id = &parts[2];
                 match self.controller.board.archive(card_id) {
-                    Ok(card) => ok(json!(card)),
+                    Ok(card) => ok(self.card_payload(&card)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "cards", card_id, "complete"]) => {
+            PostCardsCardComplete => {
+                let card_id = &parts[2];
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -3315,11 +3427,12 @@ impl Api {
                     payload["summary"].as_str().unwrap_or(""),
                     &metadata,
                 ) {
-                    Ok(card) => ok(json!(card)),
+                    Ok(card) => ok(self.card_payload(&card)),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "cards", card_id, "contract"]) => {
+            PostCardsCardContract => {
+                let card_id = &parts[2];
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -3337,7 +3450,8 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "cards", card_id, "link"]) => {
+            PostCardsCardLink => {
+                let card_id = &parts[2];
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -3351,7 +3465,8 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("POST", ["api", "cards", card_id, "unlink"]) => {
+            PostCardsCardUnlink => {
+                let card_id = &parts[2];
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -3365,14 +3480,16 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "cards", card_id, "execution"]) => {
+            GetCardsCardExecution => {
+                let card_id = &parts[2];
                 match self.controller.overrides.get(card_id) {
                     Ok(Some(override_)) => ok(json!(override_)),
                     Ok(None) => ok(json!({"card_id": card_id, "revision": 0})),
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("PUT", ["api", "cards", card_id, "execution"]) => {
+            PutCardsCardExecution => {
+                let card_id = &parts[2];
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -3471,7 +3588,7 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "interactions"]) => {
+            GetInteractions => {
                 use crate::interactions::{Filter, State};
                 let state = match query_param(path, "state").as_deref() {
                     None | Some("pending") => Some(State::Pending),
@@ -3488,12 +3605,17 @@ impl Api {
                     Err(error) => bad(&error),
                 }
             }
-            ("GET", ["api", "interactions", id]) => match self.controller.interactions.get(id) {
-                Ok(Some(item)) => ok(json!(item)),
-                Ok(None) => not_found("interaction not found"),
-                Err(error) => bad(&error),
-            },
-            ("POST", ["api", "interactions", id, action @ ("answer" | "decline" | "secret")]) => {
+            GetInteractionsId => {
+                let id = &parts[2];
+                match self.controller.interactions.get(id) {
+                    Ok(Some(item)) => ok(json!(item)),
+                    Ok(None) => not_found("interaction not found"),
+                    Err(error) => bad(&error),
+                }
+            }
+            PostInteractionsIdAnswer => {
+                let id = &parts[2];
+                let action = &parts[3];
                 let store = &self.controller.interactions;
                 let result = match *action {
                     "decline" => store.decline(id),
@@ -3530,7 +3652,7 @@ impl Api {
                     Err(error) => bad(&error),
                 }
             }
-            ("GET", ["api", "notifications"]) => {
+            GetNotifications => {
                 let unread_only = query_param(path, "unread")
                     .map(|value| value == "1" || value == "true")
                     .unwrap_or(false);
@@ -3539,13 +3661,15 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "notifications", id, "read"]) => {
+            PostNotificationsIdRead => {
+                let id = &parts[2];
                 match self.controller.notifications.mark_read(id) {
                     Ok(()) => ok(json!({"id": id, "read": true})),
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "sessions", session_id, "reconcile"]) => {
+            PostSessionsSessionReconcile => {
+                let session_id = &parts[2];
                 let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
                 // An unrecognized status is refused, not silently completed:
                 // reconciliation is an explicit operator decision.
@@ -3562,14 +3686,14 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
-            ("GET", ["api", "knowledge", "notes"]) => {
+            GetKnowledgeNotes => {
                 let project = query_param(path, "project").unwrap_or_default();
                 match self.controller.knowledge.notes(&project) {
                     Ok(notes) => ok(json!(notes)),
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "knowledge", "notes"]) => {
+            PostKnowledgeNotes => {
                 let note: crate::knowledge::Note = match serde_json::from_str(body) {
                     Ok(note) => note,
                     Err(err) => return bad(&err.to_string()),
@@ -3585,7 +3709,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "knowledge", "todos"]) => {
+            GetKnowledgeTodos => {
                 let project = query_param(path, "project").unwrap_or_default();
                 let plan = query_param(path, "plan");
                 match self.controller.knowledge.todos(&project, plan.as_deref()) {
@@ -3593,7 +3717,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "knowledge", "todos"]) => {
+            PostKnowledgeTodos => {
                 let todo: crate::knowledge::Todo = match serde_json::from_str(body) {
                     Ok(todo) => todo,
                     Err(err) => return bad(&err.to_string()),
@@ -3603,14 +3727,14 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "knowledge", "plans"]) => {
+            GetKnowledgePlans => {
                 let project = query_param(path, "project").unwrap_or_default();
                 match self.controller.knowledge.plans(&project) {
                     Ok(plans) => ok(json!(plans)),
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "knowledge", "plans"]) => {
+            PostKnowledgePlans => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -3627,7 +3751,8 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "knowledge", "plans", plan_id, "review"]) => {
+            PostKnowledgePlansPlanIdReview => {
+                let plan_id = &parts[3];
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -3651,7 +3776,8 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "knowledge", "plans", plan_id, "edit"]) => {
+            PostKnowledgePlansPlanIdEdit => {
+                let plan_id = &parts[3];
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -3667,7 +3793,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "knowledge", "artifacts"]) => {
+            GetKnowledgeArtifacts => {
                 let project = query_param(path, "project").unwrap_or_default();
                 let owner_kind = query_param(path, "kind").unwrap_or_default();
                 let owner_id = query_param(path, "owner").unwrap_or_default();
@@ -3680,7 +3806,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "knowledge", "artifacts"]) => {
+            PostKnowledgeArtifacts => {
                 let artifact: crate::knowledge::Artifact = match serde_json::from_str(body) {
                     Ok(artifact) => artifact,
                     Err(err) => return bad(&err.to_string()),
@@ -3690,7 +3816,7 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "knowledge", "pin"]) => {
+            PostKnowledgePin => {
                 let payload: Value = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
@@ -3703,14 +3829,14 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "knowledge", "pinned"]) => {
+            GetKnowledgePinned => {
                 let session = query_param(path, "session").unwrap_or_default();
                 match self.controller.knowledge.pinned(&session) {
                     Ok(pinned) => ok(json!(pinned)),
                     Err(err) => bad(&err),
                 }
             }
-            ("GET", ["api", "knowledge", "search"]) => {
+            GetKnowledgeSearch => {
                 let project = query_param(path, "project").unwrap_or_default();
                 let needle = query_param(path, "q").unwrap_or_default();
                 match self.controller.knowledge.search(&project, &needle) {
@@ -3718,13 +3844,51 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            // Keep the generic action last: the typed workflow routes above
-            // must win for paths such as /api/cards/:id/specify.
-            (
-                "POST",
-                ["api", "cards", card_id, action @ ("ready" | "pause" | "cancel" | "resume" | "review" | "done")],
-            ) => self.card_action(card_id, action),
-            _ => (404, json!({"error": "not found"}).to_string()),
+            PostCardsCardReady => {
+                let card_id = &parts[2];
+                let action = &parts[3];
+                self.card_action(card_id, action)
+            }
+            GetCommandsCatalog => {
+                if query_param(path, "project").is_some() {
+                    return self.dispatch_json(Inner::GetCommands, method, parts, path, body);
+                }
+                ok(json!(crate::slash_commands::catalog()))
+            }
+            GetCommands => {
+                let project = query_param_text(path, "project");
+                match crate::custom_commands::list(&self.controller, project.as_deref()) {
+                    Ok(commands) if parts.len() == 2 => ok(json!(commands)),
+                    Ok(commands) => {
+                        let name = percent_decode(parts[2]);
+                        let name = name.strip_prefix('/').unwrap_or(&name);
+                        match commands.iter().find(|entry| {
+                            entry.source != crate::custom_commands::Source::Builtin
+                                && entry.name.strip_prefix('/') == Some(name)
+                        }) {
+                            Some(command) => match command.body() {
+                                Ok(body) => ok(json!({"name": command.name, "body": body})),
+                                Err(err) => bad(&err),
+                            },
+                            None => not_found(name),
+                        }
+                    }
+                    Err(err) => bad(&err),
+                }
+            }
+            PostCommandsParse => {
+                let payload: Value = match serde_json::from_str(body) {
+                    Ok(value) => value,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                let input = payload["input"].as_str().unwrap_or("");
+                let command = match crate::slash_commands::parse(input) {
+                    Ok(command) => command,
+                    Err(err) => return bad(&err),
+                };
+                let outcome = crate::slash_commands::evaluate(command, payload["goal"].as_str());
+                ok(json!(outcome))
+            }
         }
     }
 
@@ -3741,22 +3905,42 @@ impl Api {
         if self.controller.on_phone() && phone_endpoint_forbidden(method, &parts) {
             return bad(crate::platform::PHONE_REFUSAL);
         }
-        let callback =
-            method == "GET" && parts.as_slice() == ["api", "providers", "oauth", "callback"];
-        if !callback {
-            if let Err(refusal) = self.authorize(method, route, token) {
-                return refusal;
-            }
+        let entry = routes::find(method, route, &parts);
+        if let Err(refusal) = self.authorize_route(entry, route, token) {
+            return refusal;
         }
-        if let Some(answer) = self.handle_auth(method, route, body, token) {
-            return answer;
+        let call = routes::Call {
+            method,
+            parts: &parts,
+            path,
+            body,
+            token,
+        };
+        match entry {
+            Some(entry) => entry.dispatch(self, &call),
+            None => not_found("not found"),
         }
+    }
+
+    fn handle_authenticated(
+        &self,
+        operation: routes::Authenticated,
+        call: &routes::Call<'_>,
+    ) -> (u16, String) {
+        use routes::Authenticated::*;
+        let routes::Call {
+            parts,
+            path,
+            body,
+            token,
+            ..
+        } = *call;
         let oauth = &self.provider_sign_ins;
         let providers = &self.controller.providers;
         let caller = || self.provider_oauth_caller(token);
         use crate::provider_oauth;
-        match (method, parts.as_slice()) {
-            ("POST", ["api", "providers", "oauth", "start"]) => {
+        match operation {
+            PostProvidersOauthStart => {
                 let caller = match caller() {
                     Ok(c) => c,
                     Err(refusal) => return refusal,
@@ -3766,7 +3950,7 @@ impl Api {
                 };
                 oauth_result(oauth.start(providers.clone(), caller, input))
             }
-            ("GET", ["api", "providers", "oauth", "callback"]) => {
+            GetProvidersOauthCallback => {
                 // A cross-site redirect cannot carry the Strict panel cookie.
                 // The one-time state identifies an attempt initiated by a
                 // still-authorized operator, and its verifier never leaves us.
@@ -3780,14 +3964,16 @@ impl Api {
                     Err(_) => bad("This sign-in callback is not valid or has expired."),
                 }
             }
-            ("GET", ["api", "providers", "oauth", "attempts", id]) => {
+            GetProvidersOauthAttemptsId => {
+                let id = &parts[4];
                 let caller = match caller() {
                     Ok(c) => c,
                     Err(refusal) => return refusal,
                 };
                 oauth_result(oauth.status(id, &caller.principal))
             }
-            ("POST", ["api", "providers", "oauth", "attempts", id, "paste"]) => {
+            PostProvidersOauthAttemptsIdPaste => {
+                let id = &parts[4];
                 let caller = match caller() {
                     Ok(c) => c,
                     Err(refusal) => return refusal,
@@ -3800,10 +3986,8 @@ impl Api {
                     payload["redirect"].as_str().unwrap_or(""),
                 ))
             }
-            ("GET", ["api", "providers", "oauth", "settings"]) => {
-                oauth_result(provider_oauth::settings(providers))
-            }
-            ("PUT", ["api", "providers", "oauth", "settings", "claude"]) => {
+            GetProvidersOauthSettings => oauth_result(provider_oauth::settings(providers)),
+            PutProvidersOauthSettingsClaude => {
                 if let Err(refusal) = caller() {
                     return refusal;
                 }
@@ -3816,7 +4000,8 @@ impl Api {
                         .map(|_| json!({"enabled":allowed})),
                 )
             }
-            ("PUT", ["api", "providers", "oauth", "apps", preset]) => {
+            PutProvidersOauthAppsPreset => {
+                let preset = &parts[4];
                 if let Err(refusal) = caller() {
                     return refusal;
                 }
@@ -3825,28 +4010,34 @@ impl Api {
                 };
                 oauth_result(provider_oauth::configure(providers, preset, input))
             }
-            ("DELETE", ["api", "providers", id, "oauth"]) => {
+            DeleteProvidersIdOauth => {
+                let id = &parts[2];
                 if let Err(refusal) = caller() {
                     return refusal;
                 }
                 oauth_result(oauth.sign_out(providers, id))
             }
-            ("POST", ["api", "messages"]) => self.send_json_message(body, token),
-            ("PUT", ["api", "phone", "git-credential"]) if self.controller.on_phone() => {
+            PutPhoneGitCredential => {
+                if !self.controller.on_phone() {
+                    return not_found("not found");
+                }
                 let value = parse_json(body);
                 self.controller
                     .save_phone_git_credential(&value)
                     .map_or_else(|err| bad(&err), |()| ok(json!({"stored":true})))
             }
-            ("POST", ["api", "cards", card, "publish", "branch"]) if self.controller.on_phone() => {
+            PostCardsCardPublishBranch => {
+                if !self.controller.on_phone() {
+                    return not_found("not found");
+                }
+                let card = &parts[2];
                 self.controller
                     .publish_phone_branch(card, &parse_json(body))
                     .map_or_else(|err| bad(&err), ok)
             }
-            (
-                "POST",
-                ["api", "goals", id, action @ ("run" | "note" | "pause" | "resume" | "complete" | "abandon")],
-            ) => {
+            PostGoalsIdRun => {
+                let action = &parts[3];
+                let id = &parts[2];
                 let principal =
                     token.and_then(|token| self.controller.auth.session(token).ok().flatten());
                 let author = principal
@@ -3858,10 +4049,6 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            (method, ["api", "cards", card, "review", action, rest @ ..]) => {
-                self.handle_review(method, card, action, rest, body, token)
-            }
-            _ => self.handle_inner(method, path, body),
         }
     }
 
@@ -3977,24 +4164,24 @@ impl Api {
 
     fn handle_best_of(
         &self,
-        method: &str,
+        operation: crate::server::routes::BestOf,
         card: &str,
-        rest: &[&str],
         batch: Option<&str>,
         body: &str,
     ) -> (u16, String) {
         use crate::board::BoardError;
+        use crate::server::routes::BestOf::*;
         let controller = &self.controller;
-        let result = match (method, rest) {
-            ("GET", []) => crate::best_of::view(controller, card, batch).map(|v| (200, v)),
-            ("POST", []) => {
+        let result = match operation {
+            GetCardsCardBestOf => crate::best_of::view(controller, card, batch).map(|v| (200, v)),
+            PostCardsCardBestOf => {
                 let input = match serde_json::from_str(body) {
                     Ok(input) => input,
                     Err(e) => return bad(&e.to_string()),
                 };
                 crate::best_of::start(controller, card, input).map(|v| (202, v))
             }
-            ("POST", ["pick"]) => {
+            PostCardsCardBestOfPick => {
                 #[derive(serde::Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct Pick {
@@ -4014,7 +4201,6 @@ impl Api {
                     })
                     .map(|v| (200, v))
             }
-            _ => return not_found("not found"),
         };
         match result {
             Ok((code, v)) => (code, v.to_string()),
@@ -4026,7 +4212,7 @@ impl Api {
 
     fn handle_review(
         &self,
-        method: &str,
+        operation: crate::server::routes::Review,
         card: &str,
         action: &str,
         rest: &[&str],
@@ -4035,6 +4221,7 @@ impl Api {
     ) -> (u16, String) {
         use crate::board::{review::Reviewer, BoardError};
         use crate::policy::Policy;
+        use crate::server::routes::Review::*;
         let board = &self.controller.board;
         let actor = match token
             .map(|token| self.controller.auth.session(token))
@@ -4054,15 +4241,15 @@ impl Api {
             },
             None => return (401, json!({"error": "sign in required"}).to_string()),
         };
-        let result = match (method, action, rest) {
-            ("GET", "comments", []) => board.review_state(card).map(|mut state| {
+        let result = match operation {
+            GetCardsCardReviewComments => board.review_state(card).map(|mut state| {
                 if self.controller.on_phone() {
                     state["phone_branch"] =
                         json!(self.controller.phone_branch_status(card, &state));
                 }
                 ok(state)
             }),
-            ("POST", "comments", []) => {
+            PostCardsCardReviewComments => {
                 let new = match serde_json::from_str(body) {
                     Ok(new) => new,
                     Err(err) => return bad(&err.to_string()),
@@ -4071,7 +4258,8 @@ impl Api {
                     .add_review_comment(card, new, actor)
                     .map(|row| (201, json!(row).to_string()))
             }
-            ("PATCH", "comments", [id]) => {
+            PatchCardsCardReviewCommentsId => {
+                let id = &rest[0];
                 let patch = match serde_json::from_str(body) {
                     Ok(patch) => patch,
                     Err(err) => return bad(&err.to_string()),
@@ -4080,10 +4268,13 @@ impl Api {
                     .update_review_comment(card, id, patch, actor)
                     .map(|row| ok(json!(row)))
             }
-            ("DELETE", "comments", [id]) => board
-                .delete_review_comment(card, id, actor)
-                .map(|()| ok(json!({"deleted": true}))),
-            ("POST", action @ ("request-changes" | "approve"), []) => {
+            DeleteCardsCardReviewCommentsId => {
+                let id = &rest[0];
+                board
+                    .delete_review_comment(card, id, actor)
+                    .map(|()| ok(json!({"deleted": true})))
+            }
+            PostCardsCardReviewRequestChanges => {
                 #[derive(serde::Deserialize)]
                 struct Decision {
                     attempt_id: Option<String>,
@@ -4131,9 +4322,8 @@ impl Api {
                         actor,
                     )
                 }
-                .map(|card| ok(json!(card)))
+                .map(|card| ok(self.card_payload(&card)))
             }
-            _ => return not_found("not found"),
         };
         result.unwrap_or_else(|err| match err {
             BoardError::NotFound(_) => not_found(&err.to_string()),
@@ -4160,28 +4350,29 @@ impl Api {
 
     fn environment_route(
         &self,
+        operation: crate::server::routes::Environment,
         method: &str,
         project: &str,
-        area: &str,
         rest: &[&str],
         body: &str,
     ) -> (u16, String) {
+        use crate::server::routes::Environment::*;
         let controller = &self.controller;
         let row = match controller.board.project(project) {
             Ok(row) => row,
             Err(error) => return not_found(&error.to_string()),
         };
         let store = &controller.environments;
-        let result = match (area, method, rest) {
-            ("environment", "GET" | "PUT", []) => {
+        let result = match operation {
+            GetProjectsProjectEnvironment => {
                 return self.environment_selection(method, project, project, body);
             }
-            ("environments", "GET", []) => store.list(project).map(|rows| json!(rows)),
-            ("environments", "GET", ["secret-refs"]) => controller
+            GetProjectsProjectEnvironments => store.list(project).map(|rows| json!(rows)),
+            GetProjectsProjectEnvironmentsSecretRefs => controller
                 .secrets
                 .named_refs(project)
                 .map(|refs| json!(refs)),
-            ("environments", "POST", []) | ("environments", "PUT", [_]) => {
+            PostProjectsProjectEnvironments => {
                 let definition = match serde_json::from_str(body) {
                     Ok(value) => value,
                     Err(error) => return bad(&error.to_string()),
@@ -4192,7 +4383,8 @@ impl Api {
                     Err(error) => bad(&error),
                 };
             }
-            ("environments", "POST", [id, "rebuild"]) => {
+            PostProjectsProjectEnvironmentsIdRebuild => {
+                let id = &rest[0];
                 let Some(directory) = row.directory else {
                     return bad("Enroll a project checkout before you build an environment.");
                 };
@@ -4212,7 +4404,6 @@ impl Api {
                             .map(|()| json!({"built":true}))
                     })
             }
-            _ => return not_found("not found"),
         };
         match result {
             Ok(value) => ok(value),
@@ -4290,21 +4481,32 @@ impl Api {
         route: &str,
         token: Option<&str>,
     ) -> Result<(), (u16, String)> {
-        let public = matches!(
-            route,
-            "/api/health"
-                | "/api/auth/login"
-                | "/api/auth/session"
-                | "/api/auth/state"
-                | "/api/auth/setup"
-        );
-        if public {
+        let parts: Vec<_> = route.trim_matches('/').split('/').collect();
+        self.authorize_route(routes::find(method, route, &parts), route, token)
+    }
+
+    fn authorize_route(
+        &self,
+        entry: Option<&routes::Route>,
+        path: &str,
+        token: Option<&str>,
+    ) -> Result<(), (u16, String)> {
+        if entry.is_some_and(|entry| entry.allows_anonymous(path)) {
             return Ok(());
         }
+        // Native control is only dispatched through the launch-header gate.
+        if entry.is_some_and(|route| route.access == routes::Access::NativeLaunchCredential) {
+            return Err((
+                403,
+                json!({"error":"native launch credential required"}).to_string(),
+            ));
+        }
         if !self.auth_required() {
-            let area = route.trim_matches('/').split('/').nth(1);
+            let area = entry.and_then(|route| route.path.split('/').nth(2));
             if matches!(area, Some("hosts" | "runbooks" | "export"))
-                && minimum_role(method, route) >= crate::auth::Role::Operator
+                && entry
+                    .and_then(routes::Route::required_role)
+                    .is_some_and(|role| role >= crate::auth::Role::Operator)
             {
                 if area == Some("export") {
                     return Err((
@@ -4328,7 +4530,9 @@ impl Api {
         let Some(principal) = principal else {
             return Err((401, json!({"error": "sign in required"}).to_string()));
         };
-        let needed = minimum_role(method, route);
+        let Some(needed) = entry.and_then(routes::Route::required_role) else {
+            return Ok(());
+        };
         if principal.role < needed {
             return Err((
                 403,
@@ -4346,23 +4550,24 @@ impl Api {
     /// Auth routes that need the caller's session token.
     fn handle_auth(
         &self,
-        method: &str,
-        route: &str,
+        operation: routes::Auth,
+        parts: &[&str],
         body: &str,
         token: Option<&str>,
-    ) -> Option<(u16, String)> {
+    ) -> (u16, String) {
+        use routes::Auth::*;
         let auth = &self.controller.auth;
         let me = token.and_then(|token| auth.session(token).ok().flatten());
         let payload = || serde_json::from_str::<Value>(body).unwrap_or(json!({}));
-        let parts: Vec<_> = route.split('/').skip(1).collect();
-        let result = match (method, parts.as_slice()) {
-            ("GET", ["api", "auth", "state"]) => ok(json!({
+        match operation {
+            GetAuthState => ok(json!({
                 "required": self.auth_required(),
                 "env_forced": self.require_auth,
                 "has_users": auth.has_users().unwrap_or(false),
                 "principal": me,
+                "route_hints": me.as_ref().map(|me| routes::role_hints(me.role)),
             })),
-            ("POST", ["api", "auth", "setup"]) => {
+            PostAuthSetup => {
                 let payload = payload();
                 match auth.setup_owner(
                     payload["name"].as_str().unwrap_or(""),
@@ -4376,36 +4581,37 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            ("POST", ["api", "auth", "logout"]) => {
+            PostAuthLogout => {
                 if let Some(token) = token {
                     let _ = auth.revoke(token);
                 }
                 ok(json!({"signed_out": true}))
             }
-            ("PUT", ["api", "auth", "settings"]) => {
+            PutAuthSettings => {
                 let required = payload()["required"].as_bool().unwrap_or(false);
                 if !required && self.require_auth {
-                    return Some((
+                    return (
                         409,
                         json!({"error": "ENTROPY_REQUIRE_AUTH forces sign-in on"}).to_string(),
-                    ));
+                    );
                 }
                 if !required && self.controller.hosts.enrolled().unwrap_or(true) {
-                    return Some((
+                    return (
                         409,
                         json!({"error":"Sign-in stays on while hosts are enrolled."}).to_string(),
-                    ));
+                    );
                 }
                 match auth.set_required(required) {
                     Ok(()) => ok(json!({"required": self.auth_required()})),
                     Err(err) => (409, json!({"error": err}).to_string()),
                 }
             }
-            ("GET", ["api", "auth", "users"]) => match auth.principals() {
+            GetAuthUsers => match auth.principals() {
                 Ok(users) => ok(json!(users)),
                 Err(err) => bad(&err),
             },
-            ("DELETE", ["api", "auth", "users", name]) => {
+            DeleteAuthUsersName => {
+                let name = &parts[3];
                 let name = percent_decode(name);
                 match auth.remove_principal(&name) {
                     Ok(true) => ok(json!({"removed": name})),
@@ -4413,9 +4619,7 @@ impl Api {
                     Err(err) => (409, json!({"error": err}).to_string()),
                 }
             }
-            _ => return None,
-        };
-        Some(result)
+        }
     }
 
     pub fn handle(&self, method: &str, path: &str, body: &str) -> (u16, String) {
@@ -4543,7 +4747,7 @@ impl Api {
             _ => return bad("unknown action"),
         };
         match result {
-            Ok(card) => ok(json!(card)),
+            Ok(card) => ok(self.card_payload(&card)),
             Err(err) => bad(&err.to_string()),
         }
     }
@@ -4558,7 +4762,7 @@ impl Api {
 
     fn card_with_forge_wait(&self, card: &crate::board::Card) -> Value {
         let forge_unread = self.controller.forge.feed_unread(&card.id).ok();
-        let mut view = json!(card);
+        let mut view = self.card_payload(card);
         if self.controller.on_phone() {
             view["phone_workspace_notice"] = json!(crate::platform::PHONE_WORKSPACE_NOTICE);
         }
@@ -4590,6 +4794,15 @@ impl Api {
         }
         if let Some(count) = forge_unread.filter(|count| *count > 0) {
             view["forge_unread"] = json!(count);
+        }
+        view
+    }
+
+    fn card_payload(&self, card: &crate::board::Card) -> Value {
+        let mut view = json!(card);
+        if let Ok(moves) = self.controller.board.card_moves(card) {
+            view["allowed_moves"] = json!(moves.allowed_moves);
+            view["allowed_actions"] = json!(moves.allowed_actions);
         }
         view
     }
@@ -4722,18 +4935,16 @@ impl Api {
                             .is_some_and(equal)
                     })
                 });
-            let control = match (method.as_str(), path.as_str()) {
-                ("GET", "/api/phone/status") => Some(None),
-                ("POST", "/api/phone/pause") => Some(Some(false)),
-                ("POST", "/api/phone/resume") => Some(Some(true)),
-                _ => None,
-            };
+            let control = routes::phone_control(&method, &path);
             if (control.is_some() || (!cookie && !phone_oauth_callback)) && !native {
                 let _ = request.respond(Response::empty(403));
                 return;
             }
             if let Some(accepting) = control {
-                let active = self.controller.phone_runs.activity(accepting);
+                let active = self
+                    .controller
+                    .phone_runs
+                    .activity(accepting.desired_state());
                 let _ = request.respond(
                     json_response(
                         200,
@@ -4796,8 +5007,9 @@ impl Api {
             });
         let route = path.split('?').next().unwrap_or(&path).to_string();
         let parts: Vec<_> = route.split('/').skip(1).collect();
-        let lane = http_lane(&method, &parts);
-        if let HttpLane::PhonePatch(card) = lane {
+        let lane = routes::socket(&method, &parts);
+        if let Some(Socket::PhonePatch) = lane {
+            let card = parts[2];
             if !self.controller.on_phone() {
                 let (status, text) = not_found("not found");
                 let _ = request.respond(json_response(status, text));
@@ -4819,17 +5031,19 @@ impl Api {
             let _ = request.respond(response);
             return;
         }
-        if matches!(lane, HttpLane::Message) {
+        if matches!(lane, Some(Socket::Message)) {
             self.respond_to_message(request, token.as_deref());
             return;
         }
-        if let HttpLane::Transfer(id) = lane {
+        if let Some(Socket::Transfer) = lane {
+            let id = parts[2];
             self.respond_with_transfer(request, &route, id, token.as_deref());
             return;
         }
         let mut body = String::new();
         let _ = request.as_reader().read_to_string(&mut body);
-        if let HttpLane::RunStream(card) = lane {
+        if let Some(Socket::RunStream) = lane {
+            let card = parts[2];
             if let Err((status, text)) = self.authorize("GET", &route, token.as_deref()) {
                 let _ = request.respond(json_response(status, text));
             } else if let Some(stream) = self.controller.card_streams.active(card) {
@@ -4839,7 +5053,7 @@ impl Api {
             }
             return;
         }
-        if matches!(lane, HttpLane::ChatStream) {
+        if matches!(lane, Some(Socket::ChatStream)) {
             // Authorize exactly like any other route before streaming.
             if let Err((status, text)) = self.authorize("POST", &route, token.as_deref()) {
                 let _ = request.respond(json_response(status, text));
@@ -4881,7 +5095,8 @@ impl Api {
         }
         // Browser screenshots are PNG files, served by id only after the
         // same sign-in and role check as every other read.
-        if let HttpLane::Attachment(id) = lane {
+        if let Some(Socket::Attachment) = lane {
+            let id = parts[2];
             let response = match self.authorize("GET", &route, token.as_deref()) {
                 Ok(()) => self.attachment_content(id),
                 Err((status, text)) => json_response(status, text),
@@ -4896,7 +5111,8 @@ impl Api {
             let _ = request.respond(response);
             return;
         }
-        if let HttpLane::Screenshot(id) = lane {
+        if let Some(Socket::Screenshot) = lane {
+            let id = parts[2];
             if let Err((status, text)) = self.authorize("GET", &route, token.as_deref()) {
                 let _ = request.respond(json_response(status, text));
                 return;
@@ -5031,35 +5247,6 @@ fn phone_endpoint_forbidden(method: &str, parts: &[&str]) -> bool {
     }
 }
 
-#[derive(Clone, Copy)]
-enum HttpLane<'a> {
-    Message,
-    Transfer(&'a str),
-    RunStream(&'a str),
-    ChatStream,
-    Attachment(&'a str),
-    Screenshot(&'a str),
-    PhonePatch(&'a str),
-    Json,
-}
-
-fn http_lane<'a>(method: &str, parts: &[&'a str]) -> HttpLane<'a> {
-    match (method, parts) {
-        ("POST", ["api", "messages"]) => HttpLane::Message,
-        ("GET", ["api", "transfers", id, "content"]) if !id.is_empty() => HttpLane::Transfer(id),
-        ("GET", ["api", "cards", card, "run-stream"]) if !card.is_empty() => {
-            HttpLane::RunStream(card)
-        }
-        ("POST", ["api", "chat", "stream"]) => HttpLane::ChatStream,
-        ("GET", ["api", "attachments", id, "content"]) if !id.is_empty() => {
-            HttpLane::Attachment(id)
-        }
-        ("GET", ["api", "screenshots", id]) => HttpLane::Screenshot(id),
-        ("GET", ["api", "cards", card, "review", "patch"]) => HttpLane::PhonePatch(card),
-        _ => HttpLane::Json,
-    }
-}
-
 fn http_header(name: &str, value: &str) -> Header {
     Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("valid HTTP header")
 }
@@ -5129,71 +5316,6 @@ fn apply_project_settings(
 /// Least role a request needs when sign-in is on. Reads are for viewers;
 /// work (cards, chat, runs, approvals, queue) for operators; configuration
 /// for admins; users and the sign-in switch for owners.
-fn minimum_role(method: &str, route: &str) -> crate::auth::Role {
-    use crate::auth::Role;
-    let segments: Vec<&str> = route.trim_matches('/').split('/').collect();
-    let area = segments.get(1).copied().unwrap_or("");
-    if area == "hosts" && segments.get(2) == Some(&"keys") {
-        return Role::Operator;
-    }
-    if matches!(area, "checkpoints" | "export") {
-        return Role::Operator;
-    }
-    if area == "projects"
-        && (segments.get(3) == Some(&"skills-hub")
-            || (segments.get(3) == Some(&"profiles") && segments.get(5) == Some(&"user-model")))
-    {
-        return Role::Operator;
-    }
-    if area == "messaging" {
-        return Role::Operator;
-    }
-    if area == "providers"
-        && ((segments.get(2) == Some(&"oauth") && segments.get(3) != Some(&"settings"))
-            || (method == "PUT" && segments.get(2..5) == Some(&["oauth", "settings", "claude"]))
-            || (method == "DELETE" && segments.get(3) == Some(&"oauth")))
-    {
-        return Role::Operator;
-    }
-    if area == "plugins" && segments.get(3) == Some(&"storage") {
-        return Role::Admin;
-    }
-    if method == "GET"
-        && area == "projects"
-        && segments.get(3..5) == Some(&["recipes", "references"])
-    {
-        return Role::Operator;
-    }
-    if area == "auth" {
-        return match segments.get(2).copied().unwrap_or("") {
-            "password" | "settings" | "users" => Role::Owner,
-            _ => Role::Viewer,
-        };
-    }
-    if method == "GET" || method == "HEAD" {
-        return Role::Viewer;
-    }
-    // Deciding an approval is operating work, not configuration.
-    if area == "permissions" && segments.get(2) == Some(&"approvals") {
-        return Role::Operator;
-    }
-    if method == "PATCH" && segments.as_slice() == ["api", "agents", "phase-models"] {
-        return Role::Operator;
-    }
-    if area == "projects" && segments.get(3) == Some(&"settings") {
-        return Role::Admin;
-    }
-    if area == "phone" && segments.get(2) == Some(&"git-credential") {
-        return Role::Admin;
-    }
-    match area {
-        "providers" | "permissions" | "plugins" | "mcp" | "extensions" | "registry" | "skills"
-        | "schedules" | "model-routes" | "concurrency" | "lsp" | "agents" | "otlp"
-        | "maintenance" | "settings" | "sections" | "pricing" | "workstations" => Role::Admin,
-        _ => Role::Operator,
-    }
-}
-
 fn record_json(record: crate::plugin_api::PluginRecord) -> String {
     serde_json::to_string(&record.public()).unwrap_or_default()
 }

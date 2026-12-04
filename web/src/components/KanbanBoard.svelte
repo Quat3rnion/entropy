@@ -35,7 +35,7 @@
 
   function cardKey(e, card, ci) {
     if (grab && grab.id === card.id) {
-      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); grab.col = Math.max(0, Math.min(cols.length - 1, grab.col + (e.key === 'ArrowRight' ? 1 : -1))); over = cols[grab.col].section.id; live = `Target column ${cols[grab.col].section.name}, status ${cols[grab.col].section.status}.${likelyMove(card.status, cols[grab.col].section.status) ? '' : ' The controller may refuse this move.'}`; }
+      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); grab.col = Math.max(0, Math.min(cols.length - 1, grab.col + (e.key === 'ArrowRight' ? 1 : -1))); over = cols[grab.col].section.id; live = `Target column ${cols[grab.col].section.name}, status ${cols[grab.col].section.status}.${likelyMove(card, cols[grab.col].section.status) ? '' : ' The controller may refuse this move.'}`; }
       else if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); const col = cols[grab.col]; const id = card.id; grab = null; over = ''; place(card, col).then(() => queueMicrotask(() => document.querySelector(`[data-card="${id}"]`)?.focus())); }
       else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); grab = null; over = ''; live = 'Move cancelled.'; }
       return;
@@ -54,7 +54,7 @@
   <p class="hint k-hint">{#if built.usingDefaults}<b>Default columns (one per status, not saved).</b>{:else}Columns are the project's sections.{/if}<InfoNote topic="moving cards" data-kanban-note>Drag a card to another column, or focus it and press Space, then Left or Right, then Space. On a touch screen, choose the column in the card's Workflow tab. Each column maps to one status. The controller decides every move; a refused move goes back with its error.</InfoNote></p>
   <div class="kanban" role="group" aria-label="Kanban board" ondragover={edge}>
     {#each cols as col, ci (col.section.id)}
-      <section class="k-col" class:over={over === col.section.id} class:hint-ok={drag && likelyMove(drag.status, col.section.status)} class:hint-no={drag && drag.status !== col.section.status && !likelyMove(drag.status, col.section.status)}
+      <section class="k-col" class:over={over === col.section.id} class:hint-ok={drag && likelyMove(drag, col.section.status)} class:hint-no={drag && drag.status !== col.section.status && !likelyMove(drag, col.section.status)}
         data-section={col.section.id} data-status={col.section.status} aria-label="{col.section.name}, status {col.section.status}, {col.cards.length} cards" ondragover={e => allow(e, col)} ondragleave={() => { if (over === col.section.id) over = ''; }} ondrop={e => drop(e, col)}>
         <header class="k-head"><span class="badge plain" data-status={col.section.status}><span class="shape" aria-hidden="true"></span>{col.section.name}</span><span class="count">{col.cards.length}</span></header>
         <p class="k-map xs faint">status {col.section.status}{#if col.shares} | cards show in {col.shares.name}{/if}</p>

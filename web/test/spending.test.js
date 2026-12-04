@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {limitProblem, limitPayload, spendLabel, meterSpendingPath, childEditWarning} from '../src/lib/spending.js';
-import {minimumRole} from '../src/lib/auth.js';
+import {requiredRole} from './fixtures/controller-role-lookup.js';
 import {autoRunView} from '../src/lib/autorun.js';
 
 test('spend distinguishes absent data, free use, and an unpriced lower bound', () => {
@@ -25,10 +25,10 @@ test('USD form accepts blank, zero and decimals and rejects amounts above the pa
 });
 
 test('project and card spending writes need the operator role', () => {
-  assert.equal(minimumRole('PUT', '/api/projects/project-1/spending'), 'operator');
-  assert.equal(minimumRole('PUT', '/api/cards/card-1/spending'), 'operator');
-  assert.equal(minimumRole('POST', '/api/cards/card-1/spending/resume'), 'operator');
-  assert.equal(minimumRole('GET', '/api/projects/project-1/spending/cards'), 'viewer');
+  assert.equal(requiredRole('PUT', '/api/projects/project-1/spending'), 'operator');
+  assert.equal(requiredRole('PUT', '/api/cards/card-1/spending'), 'operator');
+  assert.equal(requiredRole('POST', '/api/cards/card-1/spending/resume'), 'operator');
+  assert.equal(requiredRole('GET', '/api/projects/project-1/spending/cards'), 'viewer');
 });
 
 test('recorded chat and session meters use the session scope; unrecorded chat uses the project chat scope', () => {

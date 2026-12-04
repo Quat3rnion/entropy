@@ -4,7 +4,6 @@
   import ConfirmButton from './ConfirmButton.svelte';
   import {api, post, put, enc} from '../lib/api.js';
   import {need, ui} from '../lib/store.svelte.js';
-  import {rank} from '../lib/auth.js';
   import {presetFlow, presetOptions, plainError} from '../lib/management.js';
   import ErrorDetails from './ErrorDetails.svelte';
 
@@ -19,7 +18,7 @@
   const route = '/providers/oauth';
   const callbackPath = '/api/providers/oauth/callback';
   const preset = $derived(presets?.find(p => p.id === choice));
-  const denied = $derived(!!need('POST', `${route}/start`) || rank(ui.auth?.principal?.role) < rank('operator'));
+  const denied = $derived(!ui.auth?.principal || !!need('POST', `${route}/start`, {signedIn: true}));
   const needsApp = $derived(preset?.sign_in?.registered_app && !settings?.apps?.[choice]);
   const claudeOff = $derived(choice === 'claude' && !settings?.allow_claude);
   const qr = $derived.by(() => {

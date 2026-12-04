@@ -13,6 +13,12 @@ The rules that determine which tools a run can see and whether a call is
 allowed, needs operator approval, or is denied.
 _Avoid_: sandbox (the sandbox confines execution after a call is allowed)
 
+## Controller
+
+**Route catalogue**:
+The authoritative list of controller HTTP operations, their access rules,
+and their request and response shapes.
+
 ## Workstations
 
 **Workstation**:

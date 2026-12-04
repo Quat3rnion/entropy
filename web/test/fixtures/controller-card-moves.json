@@ -1,0 +1,126 @@
+{
+  "archived": {
+    "allowed_actions": [],
+    "allowed_moves": [],
+    "status": "archived"
+  },
+  "blocked": {
+    "allowed_actions": [
+      "unblock",
+      "archive"
+    ],
+    "allowed_moves": [
+      "ready",
+      "archived"
+    ],
+    "status": "blocked"
+  },
+  "blocked_todo": {
+    "allowed_actions": [
+      "unblock",
+      "promote"
+    ],
+    "allowed_moves": [],
+    "status": "todo"
+  },
+  "canceled": {
+    "allowed_actions": [
+      "archive"
+    ],
+    "allowed_moves": [
+      "archived"
+    ],
+    "status": "canceled"
+  },
+  "done": {
+    "allowed_actions": [
+      "archive"
+    ],
+    "allowed_moves": [
+      "archived"
+    ],
+    "status": "done"
+  },
+  "draft": {
+    "allowed_actions": [
+      "ready"
+    ],
+    "allowed_moves": [
+      "ready"
+    ],
+    "status": "draft"
+  },
+  "paused": {
+    "allowed_actions": [
+      "resume",
+      "block"
+    ],
+    "allowed_moves": [
+      "ready"
+    ],
+    "status": "paused"
+  },
+  "plan_ready": {
+    "allowed_actions": [],
+    "allowed_moves": [
+      "canceled"
+    ],
+    "status": "plan_ready"
+  },
+  "ready": {
+    "allowed_actions": [
+      "pause",
+      "block",
+      "cancel"
+    ],
+    "allowed_moves": [
+      "running",
+      "paused",
+      "canceled"
+    ],
+    "status": "ready"
+  },
+  "review": {
+    "allowed_actions": [
+      "changes",
+      "reopen",
+      "complete",
+      "block"
+    ],
+    "allowed_moves": [
+      "review"
+    ],
+    "status": "review"
+  },
+  "running": {
+    "allowed_actions": [
+      "review",
+      "complete",
+      "pause",
+      "block",
+      "cancel"
+    ],
+    "allowed_moves": [
+      "blocked",
+      "paused",
+      "canceled",
+      "review"
+    ],
+    "status": "running"
+  },
+  "todo": {
+    "allowed_actions": [
+      "block",
+      "promote"
+    ],
+    "allowed_moves": [],
+    "status": "todo"
+  },
+  "triage": {
+    "allowed_actions": [
+      "specify"
+    ],
+    "allowed_moves": [],
+    "status": "triage"
+  }
+}
