@@ -245,10 +245,9 @@ pub(crate) fn split(
                     owner: "worker".into(),
                     board: None,
                     journal: None,
-                    services: crate::tools::ToolServices {
-                        project: Some(parent.project_id.clone()),
-                        ..Default::default()
-                    },
+                    services: controller.tool_services(
+                        &crate::run_context::RunContext::permission_probe(&parent.project_id),
+                    )?,
                 };
                 for path in &spec.files {
                     if allowlists

@@ -1,10 +1,11 @@
 //! Authority for one run phase. Descendants inherit rather than replace it.
 
 use crate::delegation::AssignmentRecord;
+use crate::memory_graph::MemoryGraphStore;
 use crate::platform::Platform;
 use crate::profiles::Profile;
 use crate::tool_permissions::{ApprovalScope, PermissionSet, PermissionStore};
-use crate::tools::ToolContext;
+use crate::tools::{ToolContext, ToolServices};
 use std::sync::Arc;
 
 #[derive(Clone, Default)]
@@ -18,6 +19,23 @@ pub(crate) struct RunIdentity {
 }
 
 impl RunIdentity {
+    pub(crate) fn new(
+        platform: Platform,
+        project: &str,
+        agent: &str,
+        session: Option<&str>,
+        caller: &str,
+    ) -> Self {
+        Self {
+            platform,
+            project: Some(project.into()),
+            agent: agent.into(),
+            session: session.map(str::to_owned),
+            caller: caller.into(),
+            profile: None,
+        }
+    }
+
     pub(crate) fn of(ctx: &ToolContext<'_>, agent: &str, session: Option<&str>) -> Self {
         Self {
             project: ctx.services.project.clone(),
@@ -30,8 +48,20 @@ impl RunIdentity {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunKind {
+    Chat,
+    Card,
+    DelegatedCard,
+    RecipeStep,
+    Child,
+    Heartbeat,
+    PermissionProbe,
+}
+
 #[derive(Clone)]
 pub(crate) struct RunContext<'a> {
+    kind: RunKind,
     identity: RunIdentity,
     permissions: Option<&'a PermissionStore>,
     approval_session: Option<String>,
@@ -40,10 +70,13 @@ pub(crate) struct RunContext<'a> {
     ceilings: Vec<PermissionSet>,
     ancestors: Vec<String>,
     allowlists: Vec<Vec<String>>,
+    memory: Option<Arc<MemoryGraphStore>>,
+    inherited_services: Option<ToolServices<'a>>,
 }
 
 impl<'a> RunContext<'a> {
     fn new(
+        kind: RunKind,
         identity: RunIdentity,
         permissions: Option<&'a PermissionStore>,
         plan_read_only: bool,
@@ -51,6 +84,7 @@ impl<'a> RunContext<'a> {
         tools: &[String],
     ) -> Self {
         Self {
+            kind,
             approval_session: identity.session.clone(),
             approval_caller: Self::approval_caller(&identity),
             identity,
@@ -62,6 +96,8 @@ impl<'a> RunContext<'a> {
                 .then(|| tools.to_vec())
                 .into_iter()
                 .collect(),
+            memory: None,
+            inherited_services: None,
         }
     }
 
@@ -79,7 +115,14 @@ impl<'a> RunContext<'a> {
         ceilings: &[PermissionSet],
         tools: &[String],
     ) -> Self {
-        Self::new(identity, permissions, plan_read_only, ceilings, tools)
+        Self::new(
+            RunKind::Chat,
+            identity,
+            permissions,
+            plan_read_only,
+            ceilings,
+            tools,
+        )
     }
 
     pub(crate) fn card(
@@ -89,7 +132,14 @@ impl<'a> RunContext<'a> {
         ceilings: &[PermissionSet],
         tools: &[String],
     ) -> Self {
-        Self::new(identity, permissions, plan_read_only, ceilings, tools)
+        Self::new(
+            RunKind::Card,
+            identity,
+            permissions,
+            plan_read_only,
+            ceilings,
+            tools,
+        )
     }
 
     pub(crate) fn recipe_step(
@@ -101,6 +151,7 @@ impl<'a> RunContext<'a> {
         recipe_tools: &[String],
     ) -> Self {
         Self::new(
+            RunKind::RecipeStep,
             identity,
             Some(permissions),
             plan_read_only,
@@ -110,9 +161,39 @@ impl<'a> RunContext<'a> {
         .restrict_to(recipe_tools)
     }
 
+    pub(crate) fn heartbeat(
+        identity: RunIdentity,
+        permissions: &'a PermissionStore,
+        tools: &[String],
+    ) -> Self {
+        Self::new(
+            RunKind::Heartbeat,
+            identity,
+            Some(permissions),
+            false,
+            &[],
+            tools,
+        )
+    }
+
+    pub(crate) fn permission_probe(project: &str) -> Self {
+        Self::new(
+            RunKind::PermissionProbe,
+            RunIdentity {
+                project: Some(project.into()),
+                ..RunIdentity::default()
+            },
+            None,
+            false,
+            &[],
+            &[],
+        )
+    }
+
     // The assignment is the persisted authority from the parent card. Apply
     // it before the profile ceilings to keep approval resource order stable.
     pub(crate) fn delegated_card(mut self, assignment: &AssignmentRecord) -> Self {
+        self.kind = RunKind::DelegatedCard;
         self.ceilings
             .splice(..0, assignment.ceilings.iter().cloned());
         self.restrict_to(&assignment.tools)
@@ -127,6 +208,7 @@ impl<'a> RunContext<'a> {
         permissions: &'a PermissionStore,
     ) -> Self {
         let mut child = self.clone();
+        child.kind = RunKind::Child;
         // A standalone loop may have no store. A child started by the
         // controller is still checked against the controller's store.
         child.permissions.get_or_insert(permissions);
@@ -147,6 +229,36 @@ impl<'a> RunContext<'a> {
     pub(crate) fn restrict_to(mut self, tools: &[String]) -> Self {
         self.allowlists.push(tools.to_vec());
         self
+    }
+
+    pub(crate) fn with_prepared_memory(mut self, memory: Arc<MemoryGraphStore>) -> Self {
+        self.memory = Some(memory);
+        self
+    }
+
+    pub(crate) fn with_inherited_services(mut self, services: &ToolServices<'a>) -> Self {
+        self.inherited_services = Some(services.clone());
+        self
+    }
+
+    pub(crate) fn kind(&self) -> RunKind {
+        self.kind
+    }
+
+    pub(crate) fn prepared_memory(&self) -> Option<&Arc<MemoryGraphStore>> {
+        self.memory.as_ref()
+    }
+
+    pub(crate) fn inherited_services(&self) -> Option<&ToolServices<'a>> {
+        self.inherited_services.as_ref()
+    }
+
+    pub(crate) fn session(&self) -> Option<&str> {
+        self.identity.session.as_deref()
+    }
+
+    pub(crate) fn profile_arc(&self) -> Option<&Arc<Profile>> {
+        self.identity.profile.as_ref()
     }
 
     pub(crate) fn project(&self) -> Option<&str> {

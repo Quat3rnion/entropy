@@ -7,7 +7,7 @@ use crate::effect::{effect_key, EffectStatus};
 use crate::run_context::{RunContext, RunIdentity};
 use crate::spending::RunSpend;
 use crate::tool_call_policy::{self, Dispatch};
-use crate::tools::{ToolContext, ToolServices};
+use crate::tools::ToolContext;
 use crate::usage::{UsageDetails, UsageKind};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -166,18 +166,9 @@ fn wake(c: &Controller, goal: &Goal, session: &str) -> Result<String, String> {
         .ok_or("No usable provider is configured for the goal's owner.")?;
     let permit = c.gate.try_acquire_owned(&provider.id).map_err(error)?;
     let secret = c.providers.resolve_secret(&provider.id).map_err(error)?;
-    let context = RunContext::chat(
-        RunIdentity {
-            project: Some(project.clone()),
-            session: Some(session.into()),
-            platform: c.platform,
-            caller: agent.name.clone(),
-            agent: agent.name.clone(),
-            ..RunIdentity::default()
-        },
-        Some(&c.permissions),
-        false,
-        &[],
+    let context = RunContext::heartbeat(
+        RunIdentity::new(c.platform, project, &agent.name, Some(session), &agent.name),
+        &c.permissions,
         &agent.tool_allow,
     );
     let schemas =
@@ -231,11 +222,7 @@ fn wake(c: &Controller, goal: &Goal, session: &str) -> Result<String, String> {
         root,
         card_id: String::new(),
         owner: agent.name.clone(),
-        services: ToolServices {
-            platform: c.platform,
-            project: Some(project.clone()),
-            ..Default::default()
-        },
+        services: c.tool_services(&context)?,
         board: None,
         journal: None,
     };

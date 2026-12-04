@@ -15,7 +15,7 @@ use crate::run_context::{RunContext, RunIdentity};
 use crate::sandbox::Sandbox;
 use crate::subagents::Cancellation;
 use crate::tool_call_policy::{Call, Dispatch};
-use crate::tools::{InteractionContext, ToolContext, ToolRegistry, ToolServices};
+use crate::tools::{InteractionContext, ToolContext, ToolRegistry};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -163,23 +163,7 @@ pub(crate) fn run(
         worker: &worker,
         stream,
         approved,
-        ctx: ToolContext {
-            workspace: Arc::new(crate::workspace::Workspace::new(directory.clone())),
-            root: directory,
-            card_id: id.into(),
-            owner: "recipe".into(),
-            board: Some(c.board.clone()),
-            journal: None,
-            services: ToolServices {
-                platform: c.platform,
-                providers: Some(c.providers.as_ref()),
-                plugins: Some(c.plugins.clone()),
-                project: Some(card.project_id.clone()),
-                state_dir: Some(c.dir.clone()),
-                lsp: Some(c.lsp.clone()),
-                ..Default::default()
-            },
-        },
+        workspace: Arc::new(crate::workspace::Workspace::new(directory)),
     };
     let result = runtime.heartbeat("recipe attempt started").and_then(|_| {
         if settings.plan_mode {
@@ -230,7 +214,7 @@ pub(crate) fn run(
                 .release_for_spending(
                     &attempt,
                     &reason,
-                    !runtime.ctx.workspace.deltas_for(id).is_empty(),
+                    !runtime.workspace.deltas_for(id).is_empty(),
                 )
                 .map_err(error)?;
             ("spending_paused", Some(reason))
@@ -293,7 +277,7 @@ struct Runtime<'a> {
     worker: &'a WorkerRun,
     stream: Option<&'a Arc<CardStream>>,
     approved: Vec<&'a str>,
-    ctx: ToolContext<'a>,
+    workspace: Arc<crate::workspace::Workspace>,
 }
 
 #[derive(Clone, Copy)]
@@ -360,7 +344,7 @@ impl Runtime<'_> {
             self.c.environment_for_recipe(
                 self.card,
                 self.worker,
-                &self.ctx.root,
+                &self.workspace.root,
                 &settings,
                 node.recipe.environment.as_deref().map(|name| (path, name)),
             )?
@@ -569,7 +553,7 @@ impl Runtime<'_> {
             .cloned()
             .collect();
         let catalogue_run = RunContext::recipe_step(
-            RunIdentity::of(&self.ctx, &agent.name, None),
+            self.identity(&agent.name, None),
             &self.c.permissions,
             planning,
             scope.ceilings,
@@ -614,15 +598,15 @@ impl Runtime<'_> {
         if let Some(stream) = self.stream.cloned() {
             adapter = adapter.with_observer(Arc::new(move |event| stream.event(event)));
         }
-        let ctx = self.with_owner(&agent.name);
         let run_context = RunContext::recipe_step(
-            RunIdentity::of(&ctx, &agent.name, Some(&session.id)),
+            self.identity(&agent.name, Some(&session.id)),
             &self.c.permissions,
             planning,
             scope.ceilings,
             &agent.tool_allow,
             &node.recipe.tools,
         );
+        let ctx = self.tool_context(&run_context)?;
         let loop_ = AgentLoop::new(
             InferenceRouter::new(vec![Box::new(adapter)]),
             ToolRegistry::for_platform(self.c.platform),
@@ -707,18 +691,26 @@ impl Runtime<'_> {
         Ok(answer)
     }
 
-    fn with_owner(&self, agent: &str) -> ToolContext<'_> {
-        let mut services = self.ctx.services.clone();
-        services.agent = Some(agent.into());
-        ToolContext {
-            root: self.ctx.root.clone(),
-            workspace: self.ctx.workspace.clone(),
-            card_id: self.ctx.card_id.clone(),
-            owner: agent.into(),
-            services,
-            board: self.ctx.board.clone(),
+    fn identity(&self, agent: &str, session: Option<&str>) -> RunIdentity {
+        RunIdentity::new(
+            self.c.platform,
+            &self.card.project_id,
+            agent,
+            session,
+            &self.card.id,
+        )
+    }
+
+    fn tool_context<'run>(&'run self, run: &RunContext<'run>) -> Result<ToolContext<'run>, String> {
+        Ok(ToolContext {
+            root: self.workspace.root.clone(),
+            workspace: self.workspace.clone(),
+            card_id: self.card.id.clone(),
+            owner: run.agent().into(),
+            services: self.c.tool_services(run)?,
+            board: Some(self.c.board.clone()),
             journal: None,
-        }
+        })
     }
 
     fn admit(&self, provider: &str, step: &str) -> Outcome<crate::concurrency::OwnedPermit> {
@@ -787,15 +779,15 @@ impl Runtime<'_> {
         const TOOL: &str = "managed_shell";
         let agent = authority(self.c, &self.card.project_id, &node.recipe)?;
         let args = json!({"command": command});
-        let ctx = self.with_owner(&agent.name);
         let context = RunContext::recipe_step(
-            RunIdentity::of(&ctx, &agent.name, None),
+            self.identity(&agent.name, None),
             &self.c.permissions,
             false,
             scope.ceilings,
             &agent.tool_allow,
             &node.recipe.tools,
         );
+        let ctx = self.tool_context(&context)?;
         let allowed = crate::tools::authorize(
             &context,
             &ctx,

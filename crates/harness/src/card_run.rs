@@ -14,7 +14,7 @@ use crate::chat_model::ChatEvent;
 use crate::model_routing::{ModelTarget, PhaseTarget, RunPhase};
 use crate::provider_queue::QueuedItem;
 use crate::run_context::{RunContext, RunIdentity};
-use crate::tools::{ToolContext, ToolRegistry, ToolServices};
+use crate::tools::{ToolContext, ToolRegistry};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -252,37 +252,6 @@ fn policy_for(
         ProjectPolicy::hosted()
     } else {
         ProjectPolicy::scripted()
-    }
-}
-
-fn tool_context<'a>(
-    controller: &'a crate::controller::Controller,
-    card: &Card,
-    directory: PathBuf,
-) -> ToolContext<'a> {
-    let workspace = Arc::new(crate::workspace::Workspace::new(directory.clone()));
-    ToolContext {
-        root: directory,
-        workspace,
-        card_id: card.id.clone(),
-        owner: "controller".to_string(),
-        services: ToolServices {
-            platform: controller.platform,
-            memory: Some(controller.memory.clone()),
-            profile: None,
-            extensions: Some(controller.extensions.clone()),
-            schedules: Some(controller.schedules.clone()),
-            messaging: Some(controller.messaging.clone()),
-            plugins: Some(controller.plugins.clone()),
-            lsp: Some(controller.lsp.clone()),
-            providers: Some(controller.providers.as_ref()),
-            agent: Some("controller".to_string()),
-            project: Some(card.project_id.clone()),
-            attachment_scope: None,
-            state_dir: Some(controller.dir.clone()),
-        },
-        board: Some(controller.board.clone()),
-        journal: Some(Arc::new(crate::journal::Journal::open_in_memory().unwrap())),
     }
 }
 
@@ -1148,9 +1117,10 @@ fn run_card_inner(
             .and_then(|left| budget_started.checked_add(left)),
         Err(err) => return before_model_failure(controller, &card, &worker, &err),
     };
-    let mut ctx = tool_context(controller, &card, directory.clone());
+    let workspace = Arc::new(crate::workspace::Workspace::new(directory.clone()));
+    let journal = Arc::new(crate::journal::Journal::open_in_memory().unwrap());
     if let Some(checkout) = &paused_checkout {
-        if let Err(err) = ctx.workspace.restore_attribution(&checkout.deltas) {
+        if let Err(err) = workspace.restore_attribution(&checkout.deltas) {
             return before_model_failure(
                 controller,
                 &card,
@@ -1159,10 +1129,6 @@ fn run_card_inner(
             );
         }
     }
-    ctx.services.memory = Some(memory);
-    ctx.services.profile = Some(specialist.clone());
-    ctx.owner.clone_from(&agent_name);
-    ctx.services.agent = Some(agent_name.clone());
     let mut policy = policy_for(controller, &card, run);
     policy.offline |= run.offline || settings.offline;
     policy.local_only |= settings.local_only;
@@ -1213,7 +1179,38 @@ fn run_card_inner(
             .create_card_profile(&agent_name, &card)
             .map_err(|err| err.to_string())?
     };
-    ctx.services.attachment_scope = Some((controller.attachments.clone(), session.id.clone()));
+    let phase_context = |read_only| {
+        let context = RunContext::card(
+            RunIdentity {
+                profile: Some(specialist.clone()),
+                ..RunIdentity::new(
+                    controller.platform,
+                    &card.project_id,
+                    &agent_name,
+                    Some(&session.id),
+                    card_id,
+                )
+            },
+            Some(&controller.permissions),
+            read_only,
+            &ceilings,
+            agent.map_or(&[], |agent| agent.tool_allow.as_slice()),
+        )
+        .with_prepared_memory(memory.clone());
+        match &assignment {
+            Some(child) => context.delegated_card(child),
+            None => context,
+        }
+    };
+    let ctx = ToolContext {
+        root: directory.clone(),
+        workspace,
+        card_id: card.id.clone(),
+        owner: agent_name.clone(),
+        services: controller.tool_services(&phase_context(planning))?,
+        board: Some(controller.board.clone()),
+        journal: Some(journal),
+    };
     let cancellation = crate::subagents::Cancellation::new(&controller.sessions, &session.id)
         .with_deadline(deadline);
     let observer = |event: ChatEvent| {
@@ -1561,17 +1558,7 @@ fn run_card_inner(
     );
     let mut run_phase =
         |goal: &str, phase: Option<PhaseRequest<'_>>, read_only, focus: &BTreeSet<String>| {
-            let context = RunContext::card(
-                RunIdentity::of(&ctx, &agent_name, Some(&session.id)),
-                Some(&controller.permissions),
-                read_only,
-                &ceilings,
-                agent.map_or(&[], |agent| agent.tool_allow.as_slice()),
-            );
-            let context = match &assignment {
-                Some(child) => context.delegated_card(child),
-                None => context,
-            };
+            let context = phase_context(read_only);
             let (loop_, policy) = model_loop(phase.as_ref(), &context)?;
             loop_
                 .run_with_instructions(

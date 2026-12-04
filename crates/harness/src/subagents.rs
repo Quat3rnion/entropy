@@ -358,13 +358,16 @@ impl Tasks<'_> {
                 .providers
                 .resolve_secret(&provider.id)
                 .map_err(|err| err.to_string())?;
-            let run_context = self.context.child(
-                &agent.name,
-                &child.id,
-                &parent.id,
-                &agent.tool_allow,
-                &self.controller.permissions,
-            );
+            let run_context = self
+                .context
+                .child(
+                    &agent.name,
+                    &child.id,
+                    &parent.id,
+                    &agent.tool_allow,
+                    &self.controller.permissions,
+                )
+                .with_inherited_services(&self.ctx.services);
             let schemas = schemas(self.controller, &run_context, None, false, false)?;
             let cancellation = Cancellation::new(&self.controller.sessions, &child.id);
             let (sender, receiver) = mpsc::channel();
@@ -394,12 +397,7 @@ impl Tasks<'_> {
                 workspace: self.ctx.workspace.clone(),
                 card_id: card.unwrap_or(&child.id).to_string(),
                 owner: agent.name.clone(),
-                services: crate::tools::ToolServices {
-                    platform: self.controller.platform,
-                    agent: Some(agent.name.clone()),
-                    attachment_scope: Some((self.controller.attachments.clone(), child.id.clone())),
-                    ..self.ctx.services.clone()
-                },
+                services: self.controller.tool_services(&run_context)?,
                 board: self.ctx.board.clone(),
                 journal: self.ctx.journal.clone(),
             };

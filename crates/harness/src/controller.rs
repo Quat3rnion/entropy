@@ -861,24 +861,7 @@ impl Controller {
             workspace: Arc::new(workspace),
             card_id: session_id.unwrap_or("chat").to_string(),
             owner: agent.name.clone(),
-            services: crate::tools::ToolServices {
-                platform: self.platform,
-                memory: Some(self.profile_memory(profile)?),
-                profile: Some(profile.clone()),
-                plugins: Some(self.plugins.clone()),
-                lsp: Some(self.lsp.clone()),
-                providers: Some(self.providers.as_ref()),
-                extensions: Some(self.extensions.clone()),
-                schedules: Some(self.schedules.clone()),
-                messaging: Some(self.messaging.clone()),
-                agent: Some(agent.name.clone()),
-                project: Some(project_id.to_string()),
-                state_dir: Some(self.dir.clone()),
-                attachment_scope: Some((
-                    self.attachments.clone(),
-                    attachment_scope(project_id, session_id),
-                )),
-            },
+            services: self.tool_services(&run_context)?,
             board: Some(self.board.clone()),
             journal: Journal::open(&self.dir.join("journal.db"))
                 .ok()
@@ -3594,29 +3577,25 @@ impl Controller {
                         .cloned()
                         .unwrap_or_else(|| scratch_root().join("chat"));
                     let workspace = Workspace::new(root);
+                    let context = RunContext::chat(
+                        RunIdentity::new(
+                            self.platform,
+                            project_id,
+                            &agent.name,
+                            session_id,
+                            session_id.unwrap_or("chat"),
+                        ),
+                        Some(&self.permissions),
+                        false,
+                        &[],
+                        &agent.tool_allow,
+                    );
                     let ctx = ToolContext {
                         root: workspace.root.clone(),
                         workspace: Arc::new(workspace),
                         card_id: session_id.unwrap_or("chat").to_string(),
                         owner: agent.name.clone(),
-                        services: crate::tools::ToolServices {
-                            platform: self.platform,
-                            memory: Some(self.memory.clone()),
-                            profile: None,
-                            plugins: Some(self.plugins.clone()),
-                            lsp: Some(self.lsp.clone()),
-                            providers: Some(self.providers.as_ref()),
-                            extensions: Some(self.extensions.clone()),
-                            schedules: Some(self.schedules.clone()),
-                            messaging: Some(self.messaging.clone()),
-                            agent: Some(agent.name.clone()),
-                            project: Some(project_id.to_string()),
-                            state_dir: Some(self.dir.clone()),
-                            attachment_scope: Some((
-                                self.attachments.clone(),
-                                attachment_scope(project_id, session_id),
-                            )),
-                        },
+                        services: self.tool_services(&context)?,
                         board: Some(self.board.clone()),
                         journal: Some(Arc::new(
                             Journal::open(&self.dir.join("journal.db")).unwrap_or_else(|_| {
@@ -3629,13 +3608,6 @@ impl Controller {
                         policy: crate::tools::NetworkPolicy::Online,
                     };
                     let registry = ToolRegistry::for_platform(self.platform);
-                    let context = RunContext::chat(
-                        RunIdentity::of(&ctx, &agent.name, session_id),
-                        Some(&self.permissions),
-                        false,
-                        &[],
-                        &agent.tool_allow,
-                    );
                     let call_id = uuid::Uuid::new_v4().to_string();
                     let display = crate::agent::display_tool_arguments(name, arguments);
                     if let Some(emit) = &mut sink {
@@ -3973,7 +3945,7 @@ fn chat_user_parts(
     (text, images)
 }
 
-fn attachment_scope(project_id: &str, session_id: Option<&str>) -> String {
+pub(crate) fn attachment_scope(project_id: &str, session_id: Option<&str>) -> String {
     session_id
         .map(str::to_string)
         .unwrap_or_else(|| format!("chat:{project_id}"))

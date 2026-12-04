@@ -410,10 +410,8 @@ impl Controller {
                 workspace: Arc::new(crate::workspace::Workspace::new(std::path::PathBuf::new())),
                 card_id: card_id.clone(),
                 owner: parked.agent.clone(),
-                services: crate::tools::ToolServices {
-                    project: Some(project.clone()),
-                    ..Default::default()
-                },
+                services: self
+                    .tool_services(&crate::run_context::RunContext::permission_probe(project))?,
                 board: Some(self.board.clone()),
                 journal: None,
             };

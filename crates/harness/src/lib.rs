@@ -86,6 +86,7 @@ pub mod registry_index;
 #[doc(hidden)]
 pub mod repo_map;
 mod run_context;
+mod run_services;
 pub mod sandbox;
 pub mod scheduler;
 pub mod secret_store;
