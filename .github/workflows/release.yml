@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       sign_only:
-        description: Sign the image from an existing tagged pre-release.
+        description: Sign and attest the image from an existing tagged pre-release.
         type: boolean
         required: true
         default: true
@@ -31,11 +31,15 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+    outputs:
+      tag-signature: ${{ steps.tag-signature.outputs.status }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check tag, notes, and runner policy
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Check the release ref and mode
         env:
           RELEASE_REF_TYPE: ${{ github.ref_type }}
           PRIVATE_REPOSITORY: ${{ github.event.repository.private }}
@@ -49,7 +53,34 @@ jobs:
               exit 1
             }
           fi
+      - name: Verify the release tag signature
+        id: tag-signature
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PRIVATE_REPOSITORY: ${{ github.event.repository.private }}
+        run: |
+          # A tag can name a commit outside main. Use the protected default
+          # branch's allowlist so the tagged commit cannot authorize a key.
+          trusted_ref="refs/remotes/origin/$DEFAULT_BRANCH"
+          allowed_signers="$RUNNER_TEMP/allowed_signers"
+          if git show "$trusted_ref:.github/allowed_signers" > "$allowed_signers" &&
+             git -c "gpg.ssh.allowedSignersFile=$allowed_signers" \
+               -c gpg.openpgp.program=/bin/false -c gpg.x509.program=/bin/false \
+               verify-tag "refs/tags/$ENTROPY_RELEASE_TAG"; then
+            status='SSH signature verified.'
+          elif [[ "$PRIVATE_REPOSITORY" == true ]]; then
+            status='not verified (private rehearsal).'
+          else
+            echo 'Release tag does not have a trusted SSH signature.' >&2
+            exit 1
+          fi
+          printf 'status=%s\n' "$status" >> "$GITHUB_OUTPUT"
+          printf 'Release tag signature: %s\n' "$status" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check the release notes and workflow policy
+        run: |
           test -s "docs/release-notes/$ENTROPY_RELEASE_TAG.md"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml
           bash scripts/check-github-workflows.sh
 
   linux:
@@ -155,6 +186,8 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+    outputs:
+      certificate: ${{ steps.sign.outputs.certificate }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -191,6 +224,7 @@ jobs:
           mkdir -p out
           mv "$RUNNER_TEMP/entropy-android-git-source.tar.gz" out/
       - name: Sign the APK
+        id: sign
         env:
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -208,7 +242,10 @@ jobs:
           "$signer" sign --ks "$key" --ks-key-alias "$ANDROID_KEY_ALIAS" \
             --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
             --out out/entropy-android.apk "$RUNNER_TEMP/entropy-android-unsigned.apk"
-          "$signer" verify out/entropy-android.apk
+          certificate="$("$signer" verify --print-certs out/entropy-android.apk |
+            sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
+          [[ "$certificate" =~ ^[0-9a-f]{64}$ ]]
+          printf 'certificate=%s\n' "$certificate" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: packages-android
@@ -255,6 +292,7 @@ jobs:
         if: github.event.repository.private == true
         run: |
           echo 'Container image signature: unsigned (private rehearsal).' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Container image build provenance: not attested (private rehearsal).' >> "$GITHUB_STEP_SUMMARY"
 
   sign-image:
     if: >-
@@ -267,6 +305,7 @@ jobs:
       contents: read
       packages: write
       id-token: write
+      attestations: write
     outputs:
       ref: ${{ steps.sign.outputs.ref }}
     steps:
@@ -289,13 +328,23 @@ jobs:
           printf '%s' "$GH_TOKEN" |
             docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           unset GH_TOKEN
-          trap 'docker logout ghcr.io >/dev/null' EXIT
           docker pull "$image:$ENTROPY_RELEASE_TAG"
           ref="$(docker image inspect --format '{{index .RepoDigests 0}}' "$image:$ENTROPY_RELEASE_TAG")"
           [[ "$ref" == "$expected" ]] || { echo 'The tag digest does not match the release.' >&2; exit 1; }
           cosign sign --yes "$ref"
-          printf 'ref=%s\n' "$ref" >> "$GITHUB_OUTPUT"
+          printf 'ref=%s\nname=%s\ndigest=%s\n' "$ref" "$image" "${ref#*@}" >> "$GITHUB_OUTPUT"
           echo 'Container image signature: signed with Cosign.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Attest the image digest
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.sign.outputs.name }}
+          subject-digest: ${{ steps.sign.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io
 
   publish:
     if: >-
@@ -303,10 +352,12 @@ jobs:
           needs.linux.result == 'success' && needs.flatpak.result == 'success' &&
           needs.android.result == 'success' && needs.image.result == 'success' &&
           (github.event.repository.private == true || needs.sign-image.result == 'success') }}
-    needs: [linux, flatpak, android, image, sign-image]
+    needs: [prepare, linux, flatpak, android, image, sign-image]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -335,20 +386,44 @@ jobs:
           sha256sum entropy-linux-x86_64.tar.gz entropy-linux-x86_64.AppImage \
             entropy-linux-x86_64.flatpak entropy-android.apk entropy-android-git-source.tar.gz > SHA256SUMS
           printf '%s\n' "$MINISIGN_PASSWORD" | minisign -Sm SHA256SUMS -s "$key"
+      - name: Attest the release files
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            out/entropy-linux-x86_64.tar.gz
+            out/entropy-linux-x86_64.AppImage
+            out/entropy-linux-x86_64.flatpak
+            out/entropy-android.apk
+            out/entropy-android-git-source.tar.gz
+            out/SHA256SUMS
+            out/SHA256SUMS.minisig
       - name: Create the GitHub pre-release
         env:
           GH_TOKEN: ${{ github.token }}
           IMAGE_REF: ${{ needs.image.outputs.ref }}
           PRIVATE_REPOSITORY: ${{ github.event.repository.private }}
+          TAG_SIGNATURE: ${{ needs.prepare.outputs.tag-signature }}
+          APK_CERTIFICATE: ${{ needs.android.outputs.certificate }}
         run: |
           notes="$RUNNER_TEMP/release-notes.md"
           cp "docs/release-notes/$ENTROPY_RELEASE_TAG.md" "$notes"
-          printf '\nContainer image digest: %s.\n' "$IMAGE_REF" >> "$notes"
-          if [[ "$PRIVATE_REPOSITORY" == true ]]; then
-            echo 'Container image signature: unsigned (private rehearsal).' >> "$notes"
-          else
-            echo 'Container image signature: signed with Cosign.' >> "$notes"
-          fi
+          {
+            printf '\n## Signatures and build provenance\n\n'
+            printf 'Release tag signature: %s\n\n' "$TAG_SIGNATURE"
+            printf 'Checksum signature: signed with minisign.\n\n'
+            printf "APK signature: verified. Signing certificate SHA-256: \`%s\`.\n\n" "$APK_CERTIFICATE"
+            printf 'Container image digest: %s.\n\n' "$IMAGE_REF"
+            if [[ "$PRIVATE_REPOSITORY" == true ]]; then
+              printf 'Container image signature: unsigned (private rehearsal).\n\n'
+              printf 'Container image build provenance: not attested (private rehearsal).\n\n'
+              printf 'Release file build provenance: not attested (private rehearsal).\n'
+            else
+              printf 'Container image signature: signed with Cosign.\n\n'
+              printf 'Container image build provenance: attested by digest.\n\n'
+              printf 'Release file build provenance: all attached files attested.\n'
+            fi
+          } | tee -a "$notes" >> "$GITHUB_STEP_SUMMARY"
           gh release create "$ENTROPY_RELEASE_TAG" --verify-tag --prerelease \
             --title "Entropy $ENTROPY_RELEASE_TAG" \
             --notes-file "$notes" \
@@ -363,7 +438,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Update only the image signature status
+      - name: Update the image signature and provenance status
         env:
           GH_TOKEN: ${{ github.token }}
           IMAGE_REF: ${{ needs.sign-image.outputs.ref }}
@@ -371,7 +446,15 @@ jobs:
           notes="$RUNNER_TEMP/release-notes.md"
           gh release view "$ENTROPY_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body' > "$notes"
           grep -Fxq "Container image digest: $IMAGE_REF." "$notes"
-          if grep -Fxq 'Container image signature: signed with Cosign.' "$notes"; then exit 0; fi
-          grep -Fxq 'Container image signature: unsigned (private rehearsal).' "$notes"
+          grep -Exq 'Container image signature: (signed with Cosign|unsigned \(private rehearsal\))[.]' "$notes"
           sed -i 's/^Container image signature: unsigned (private rehearsal)[.]$/Container image signature: signed with Cosign./' "$notes"
+          if grep -q '^Container image build provenance: ' "$notes"; then
+            sed -i 's/^Container image build provenance: .*$/Container image build provenance: attested by digest./' "$notes"
+          else
+            printf '\nContainer image build provenance: attested by digest.\n' >> "$notes"
+          fi
           gh release edit "$ENTROPY_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$notes"
+          {
+            printf 'Container image build provenance: attested by digest.\n\n'
+            printf 'Release files: no new signatures or attestations in this repair run.\n'
+          } >> "$GITHUB_STEP_SUMMARY"
