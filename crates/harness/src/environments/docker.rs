@@ -714,9 +714,9 @@ pub(super) fn build(
     let reference = if let Some(reference) = &definition.image {
         if inspect_image(store, reference)?.is_none() {
             if !network_allowed(settings) {
-                return Err(
-                    "Base image is not local and this project does not allow pulls.".into(),
-                );
+                return Err(format!(
+                    "Base image {reference} is not local and this project does not allow pulls."
+                ));
             }
             let (out, stopped) = waiting(
                 cli(store).args(["image", "pull", reference]),
@@ -730,7 +730,9 @@ pub(super) fn build(
                 return Err(reason.into());
             }
             if !out.status.success() {
-                return Err("Could not pull the base image. See setup log.".into());
+                return Err(format!(
+                    "Could not pull base image {reference}. See setup log."
+                ));
             }
         }
         reference.clone()
@@ -771,7 +773,8 @@ pub(super) fn build(
         }
         tag
     };
-    let image = inspect_image(store, &reference)?.ok_or("Base image is missing.")?;
+    let image = inspect_image(store, &reference)?
+        .ok_or_else(|| format!("Base image {reference} is missing."))?;
     let seeded = seed(store, &image, key)?;
     let mut cmd = create_command(store, settings, true);
     mounts(&mut cmd, store, root, Some(&[]))?;

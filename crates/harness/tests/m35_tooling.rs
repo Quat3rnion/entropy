@@ -272,6 +272,48 @@ fn managed_shell_reports_stderr_exit_and_truncation() {
 }
 
 #[test]
+fn missing_ast_grep_reports_the_prerequisite() {
+    use harness::sandbox::{Mode, ProjectSettings};
+    const FIXTURE: &str = "ENTROPY_TEST_MISSING_AST_GREP";
+    let Some(root) = std::env::var_os(FIXTURE) else {
+        let repo = DisposableRepo::new("m35-missing-ast");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "missing_ast_grep_reports_the_prerequisite"])
+            .env(FIXTURE, &repo.root)
+            .env("PATH", &repo.root)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    // Sandbox-off mode lets the fixture control PATH without changing any
+    // installed executables. The AST tool reports the same error in bwrap.
+    let repo = DisposableRepo::wrap(root.into());
+    let mut ctx = context(&repo);
+    let board = ctx.board.as_ref().unwrap();
+    let project = board.create_project("missing AST CLI").unwrap();
+    let mut settings = ProjectSettings::default();
+    settings.sandbox.mode = Mode::Off;
+    board.set_project_settings(&project.id, &settings).unwrap();
+    ctx.services.project = Some(project.id);
+    let error = registry()
+        .call(
+            "ast",
+            &json!({"action":"search", "pattern":"fn $NAME() {}", "lang":"rs"}),
+            &ctx,
+            &ToolEgress {
+                policy: harness::tools::NetworkPolicy::Online,
+            },
+        )
+        .err()
+        .expect("missing ast-grep must be an error");
+    assert!(
+        error.to_string().contains("ast-grep is not installed"),
+        "{error}"
+    );
+}
+
+#[test]
 fn ast_searches_structurally_and_rewrites_in_two_phases() {
     let repo = DisposableRepo::new("m35-ast");
     std::fs::write(
@@ -282,12 +324,10 @@ fn ast_searches_structurally_and_rewrites_in_two_phases() {
     let ctx = context(&repo);
 
     assert!(
-        std::path::Path::new("/usr/bin/ast-grep").exists()
-            || !std::process::Command::new("ast-grep")
-                .arg("--version")
-                .output()
-                .map(|out| out.status.success())
-                .unwrap_or(false),
+        std::process::Command::new("ast-grep")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success()),
         "ast-grep must be installed for the ast tool"
     );
 

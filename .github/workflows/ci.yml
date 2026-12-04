@@ -79,6 +79,9 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,rust-analyzer,rust-src
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap pkg-config libssl-dev sqlite3
+          npm install --global @ast-grep/cli@0.51.3
+          # Keep this Alpine 3.23 digest in sync with tests/support/docker.rs.
+          docker pull alpine@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
           # The sandbox fixtures need user namespaces on this disposable runner.
           if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -126,6 +129,7 @@ jobs:
           CARGO_PROFILE_DEV_STRIP: debuginfo
           CARGO_INCREMENTAL: '0'
           CARGO_BUILD_JOBS: '2'
+          ENTROPY_REQUIRE_DOCKER: '1'
         run: |
           cargo fmt --all -- --check
           # m58 opens a real browser and takes screenshots.
