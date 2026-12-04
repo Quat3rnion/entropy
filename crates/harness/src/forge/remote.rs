@@ -1,0 +1,295 @@
+//! Validated forge references used by the reader, publisher and activity feed.
+
+use super::{ForgeKind, Target};
+use crate::board::Project;
+use crate::forge_store::{ForgeLink, ForgeLinkKind};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::Path;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Pull {
+    pub pr: u64,
+    pub url: String,
+    pub host: String,
+    pub path: String,
+    pub branch: String,
+    pub kind: ForgeKind,
+}
+
+pub(crate) fn safe_part(part: &str) -> bool {
+    !part.is_empty()
+        && part != "."
+        && part != ".."
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn project_remote(project: &Project) -> Result<(String, String), String> {
+    let origin = if let Some(url) = &project.git_url {
+        crate::gitlab::parse_gitlab_url(url)
+            .ok()
+            .map(|(host, path, _)| (host, path))
+    } else {
+        project
+            .directory
+            .as_deref()
+            .and_then(|dir| crate::gitlab::origin_of(Path::new(dir)))
+    };
+    let (host, path) = origin.ok_or("project has no supported forge remote")?;
+    let host = host.trim_start_matches("git@").to_ascii_lowercase();
+    if !host.split('.').all(safe_part) || !path.split('/').all(safe_part) {
+        return Err("invalid forge remote".into());
+    }
+    Ok((host, path))
+}
+
+impl Pull {
+    pub(crate) fn from_project(project: &Project, input: &Value) -> Result<Self, String> {
+        let (host, path) = project_remote(project)?;
+        let kind = kind_for_host(&host);
+        let base = change_prefix(kind, &host, &path);
+        let number = input
+            .as_u64()
+            .or_else(|| input.as_str().and_then(|text| text.parse().ok()))
+            .or_else(|| {
+                let input = input.as_str()?;
+                let (prefix, number) = input.trim_end_matches('/').rsplit_once('/')?;
+                let prefix = format!("{prefix}/");
+                if (kind == ForgeKind::GitHub && prefix.eq_ignore_ascii_case(&base))
+                    || (kind == ForgeKind::GitLab && prefix == base)
+                {
+                    number.parse().ok()
+                } else {
+                    None
+                }
+            })
+            .filter(|number| *number > 0)
+            .ok_or("pr must be a positive number or a PR/MR URL on the project's own remote")?;
+        Ok(Pull {
+            pr: number,
+            url: format!("{base}{number}"),
+            host,
+            path,
+            branch: project
+                .default_branch
+                .clone()
+                .unwrap_or_else(|| "main".into()),
+            kind,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Destination {
+    pub host: String,
+    pub target: Target,
+    pub kind: ForgeKind,
+}
+
+impl Destination {
+    pub(crate) fn from_project(project: &Project) -> Option<Self> {
+        let (host, path) = project_remote(project).ok()?;
+        let kind = kind_for_host(&host);
+        if kind == ForgeKind::GitHub && path.split('/').count() != 2 {
+            return None;
+        }
+        let branch = project.default_branch.clone()?;
+        // The branch becomes a ref and a gh argument, never an option.
+        if branch.starts_with('-')
+            || !branch.split('/').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                    && !part.starts_with('.')
+                    && !part.ends_with('.')
+                    && !part.contains("..")
+                    && !part.ends_with(".lock")
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            host,
+            kind,
+            target: Target::new(path, branch),
+        })
+    }
+
+    pub(crate) fn pull(&self, number: u64) -> Pull {
+        let path = &self.target.project_id;
+        let host = &self.host;
+        Pull {
+            pr: number,
+            url: format!("{}{number}", change_prefix(self.kind, host, path)),
+            host: host.clone(),
+            path: path.clone(),
+            branch: self.target.branch.clone(),
+            kind: self.kind,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Item {
+    pub forge: ForgeKind,
+    pub host: String,
+    pub repo: String,
+    pub kind: ForgeLinkKind,
+    pub number: u64,
+}
+
+impl Item {
+    pub(crate) fn origin(project: &Project) -> Option<Self> {
+        let (host, repo) = project_remote(project).ok()?;
+        Some(Self {
+            forge: kind_for_host(&host),
+            host,
+            repo,
+            kind: ForgeLinkKind::Issue,
+            number: 0,
+        })
+    }
+
+    pub(crate) fn github(
+        project: &Project,
+        kind: ForgeLinkKind,
+        number: u64,
+    ) -> Result<Self, String> {
+        let (host, repo) = project_remote(project)?;
+        let forge = kind_for_host(&host);
+        if forge != ForgeKind::GitHub || repo.split('/').count() != 2 {
+            return Err("The project does not have a GitHub remote.".into());
+        }
+        Ok(Self {
+            forge,
+            host,
+            repo: repo.to_ascii_lowercase(),
+            kind,
+            number,
+        })
+    }
+
+    pub(crate) fn is_controller_author(
+        &self,
+        name: &str,
+        identity: &str,
+        account: Option<&str>,
+    ) -> bool {
+        name.eq_ignore_ascii_case(identity)
+            || (self.forge == ForgeKind::GitLab
+                && account.is_some_and(|account| name.eq_ignore_ascii_case(account)))
+    }
+
+    pub(crate) fn from_link(link: &ForgeLink) -> Option<Self> {
+        let url = reqwest::Url::parse(&link.web_url).ok()?;
+        if url.scheme() != "https"
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.port().is_some()
+        {
+            return None;
+        }
+        let host = url.host_str()?.to_owned();
+        if !host.split('.').all(safe_part) {
+            return None;
+        }
+        let forge = kind_for_host(&host);
+        let (prefix, number) = url.path().trim_matches('/').rsplit_once('/')?;
+        let number: u64 = number.parse().ok()?;
+        if number == 0 || number != link.iid {
+            return None;
+        }
+        let repo = prefix.strip_suffix(marker(forge, link.kind))?;
+        if repo.split('/').count() < 2
+            || (forge == ForgeKind::GitHub && repo.split('/').count() != 2)
+            || !repo.split('/').all(safe_part)
+        {
+            return None;
+        }
+        Some(Self {
+            forge,
+            host,
+            repo: if forge == ForgeKind::GitHub {
+                repo.to_ascii_lowercase()
+            } else {
+                repo.into()
+            },
+            kind: link.kind,
+            number,
+        })
+    }
+
+    pub(crate) fn url(&self) -> String {
+        format!(
+            "https://{}/{}{}/{}",
+            self.host,
+            self.repo,
+            marker(self.forge, self.kind),
+            self.number
+        )
+    }
+
+    pub(crate) fn activity_url(&self, value: &str) -> String {
+        reqwest::Url::parse(value)
+            .ok()
+            .filter(|url| {
+                url.scheme() == "https"
+                    && url.host_str() == Some(&self.host)
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.port().is_none()
+            })
+            .map(|mut url| {
+                // A link is location data, not a channel for query credentials.
+                url.set_query(None);
+                String::from(url)
+            })
+            .unwrap_or_else(|| self.url())
+    }
+
+    pub(crate) fn key(&self) -> String {
+        format!(
+            "{}:{}:{}:{}:{}",
+            match self.forge {
+                ForgeKind::GitHub => "github",
+                ForgeKind::GitLab => "gitlab",
+            },
+            self.host,
+            self.repo,
+            self.kind.as_str(),
+            self.number
+        )
+    }
+}
+
+fn kind_for_host(host: &str) -> ForgeKind {
+    if host == "github.com" {
+        ForgeKind::GitHub
+    } else {
+        ForgeKind::GitLab
+    }
+}
+
+fn marker(forge: ForgeKind, kind: ForgeLinkKind) -> &'static str {
+    match (forge, kind) {
+        (ForgeKind::GitHub, ForgeLinkKind::Issue) => "/issues",
+        (ForgeKind::GitHub, ForgeLinkKind::MergeRequest) => "/pull",
+        (ForgeKind::GitLab, ForgeLinkKind::Issue) => "/-/issues",
+        (ForgeKind::GitLab, ForgeLinkKind::MergeRequest) => "/-/merge_requests",
+    }
+}
+
+fn change_prefix(kind: ForgeKind, host: &str, path: &str) -> String {
+    format!(
+        "https://{host}/{path}{}/",
+        marker(kind, ForgeLinkKind::MergeRequest)
+    )
+}
+
+pub(crate) fn github_remote(project: &Project) -> Option<String> {
+    let (host, repo) = project_remote(project).ok()?;
+    (kind_for_host(&host) == ForgeKind::GitHub).then_some(repo)
+}

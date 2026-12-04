@@ -13,10 +13,9 @@
 //! is reported as keyring-blocked, with the fix in the message.
 
 use crate::forge::{
-    Change, ChangeState, ChangeStatus, Check, CheckState, Forge, ForgeError, ForgeKind, Review,
-    ReviewState, Scope, ScopedToken, Target,
+    Change, ChangeState, ChangeStatus, Check, CheckState, Destination, Forge, ForgeError,
+    ForgeKind, PublishForge, PublishedPr, Review, ReviewState, Scope, ScopedToken, Target,
 };
-use crate::publish_worker::{Destination, PublishForge, PublishedPr};
 use crate::types::Revision;
 use serde_json::{json, Value};
 use std::io::Read;

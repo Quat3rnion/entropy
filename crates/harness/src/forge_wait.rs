@@ -3,93 +3,23 @@
 use crate::board::Board;
 use crate::controller::Controller;
 use crate::forge::{
-    Change, ChangeState, ChangeStatus, Check, CheckState, Forge, ForgeError, ForgeKind, Overall,
-    Scope, ScopedToken, Target,
+    ChangeState, ChangeStatus, Check, CheckState, Forge, ForgeError, Overall, Pull, Reader,
 };
-use crate::forge_cli::{GhCli, GlabCli};
 use crate::tools::{ToolContext, ToolError, ToolResult, ToolRun};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const STREAM_CHARS: usize = 64_000;
 const MAX_TAIL: usize = 4096;
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Pull {
-    pub pr: u64,
-    pub url: String,
-    pub host: String,
-    pub path: String,
-    pub branch: String,
-    pub kind: ForgeKind,
-}
-
-fn safe_part(part: &str) -> bool {
-    !part.is_empty()
-        && part != "."
-        && part != ".."
-        && part
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-pub(crate) fn project_remote(project: &crate::board::Project) -> Result<(String, String), String> {
-    let origin = if let Some(url) = &project.git_url {
-        crate::gitlab::parse_gitlab_url(url)
-            .ok()
-            .map(|(host, path, _)| (host, path))
-    } else {
-        project
-            .directory
-            .as_deref()
-            .and_then(|dir| crate::gitlab::origin_of(Path::new(dir)))
-    };
-    let (host, path) = origin.ok_or("project has no supported forge remote")?;
-    let host = host.trim_start_matches("git@").to_ascii_lowercase();
-    if !host.split('.').all(safe_part) || !path.split('/').all(safe_part) {
-        return Err("invalid forge remote".into());
-    }
-    Ok((host, path))
-}
-
 fn pull(board: &Board, project: &str, input: &Value) -> Result<Pull, String> {
-    let project = board.project(project).map_err(|error| error.to_string())?;
-    let (host, path) = project_remote(&project)?;
-    let (kind, marker) = if host == "github.com" {
-        (ForgeKind::GitHub, "pull")
-    } else {
-        (ForgeKind::GitLab, "-/merge_requests")
-    };
-    let base = format!("https://{host}/{path}/{marker}/");
-    let number = input
-        .as_u64()
-        .or_else(|| input.as_str().and_then(|text| text.parse().ok()))
-        .or_else(|| {
-            let input = input.as_str()?;
-            let (prefix, number) = input.trim_end_matches('/').rsplit_once('/')?;
-            let prefix = format!("{prefix}/");
-            if (kind == ForgeKind::GitHub && prefix.eq_ignore_ascii_case(&base))
-                || (kind == ForgeKind::GitLab && prefix == base)
-            {
-                number.parse().ok()
-            } else {
-                None
-            }
-        })
-        .filter(|number| *number > 0)
-        .ok_or("pr must be a positive number or a PR/MR URL on the project's own remote")?;
-    Ok(Pull {
-        pr: number,
-        url: format!("{base}{number}"),
-        host,
-        path,
-        branch: project.default_branch.unwrap_or_else(|| "main".into()),
-        kind,
-    })
+    Pull::from_project(
+        &board.project(project).map_err(|error| error.to_string())?,
+        input,
+    )
 }
 
 pub(crate) fn permission_host(ctx: &ToolContext<'_>, args: &Value) -> Result<String, String> {
@@ -114,90 +44,6 @@ pub(crate) fn bind_arguments(ctx: &ToolContext<'_>, args: &Value) -> Result<Valu
     let mut bound = args.clone();
     bound["pr"] = json!(pull.url);
     Ok(bound)
-}
-
-enum Reader {
-    Forge(Arc<dyn Forge>),
-    Rest(crate::gitlab::GitLab),
-}
-
-impl Reader {
-    fn new(controller: &Controller, project: &str, pull: &Pull) -> Result<Self, ForgeError> {
-        if let Some(reader) = &controller.forge_reader {
-            if reader.kind() != pull.kind {
-                return Err(ForgeError::Denied);
-            }
-            return Ok(Self::Forge(reader.clone()));
-        }
-        match pull.kind {
-            ForgeKind::GitHub => Ok(Self::Forge(Arc::new(GhCli {
-                host: Some(pull.host.clone()),
-            }))),
-            ForgeKind::GitLab => {
-                let settings = controller
-                    .forge
-                    .settings(project)
-                    .map_err(ForgeError::Read)?;
-                let var = settings.token_var.as_deref().unwrap_or("GITLAB_TOKEN");
-                let configured_host = crate::gitlab::host_of(settings.gitlab_project.as_deref());
-                // Don't send a host-wide environment token to an unrelated origin.
-                if pull.host != "gitlab.com"
-                    && (settings.token_var.is_none()
-                        || configured_host.as_deref() != Some(pull.host.as_str()))
-                {
-                    return Ok(Self::Forge(Arc::new(GlabCli {
-                        host: pull.host.clone(),
-                    })));
-                }
-                let origin = format!("https://{}", pull.host);
-                let endpoints = crate::gitlab::GitLabEndpoints {
-                    api: format!("{origin}/api/v4"),
-                    web: origin,
-                };
-                match crate::gitlab::GitLab::from_env(var, endpoints) {
-                    Ok(client) => Ok(Self::Rest(client)),
-                    Err(crate::gitlab::ForgeApiError::NoToken(_)) => {
-                        Ok(Self::Forge(Arc::new(GlabCli {
-                            host: pull.host.clone(),
-                        })))
-                    }
-                    Err(error) => Err(ForgeError::Read(error.to_string())),
-                }
-            }
-        }
-    }
-
-    fn scoped(pull: &Pull) -> (ScopedToken, Change) {
-        let target = Target::new(&pull.path, &pull.branch);
-        let token = ScopedToken::new(pull.kind, target.clone(), Scope::Draft);
-        let change = Change {
-            target,
-            base: String::new(),
-            candidate_id: pull.pr.to_string(),
-            files: Default::default(),
-        };
-        (token, change)
-    }
-
-    fn status(&self, pull: &Pull) -> Result<ChangeStatus, ForgeError> {
-        match self {
-            Self::Forge(forge) => {
-                let (token, change) = Self::scoped(pull);
-                forge.status(&token, &change)
-            }
-            Self::Rest(rest) => rest.status(&pull.path, pull.pr),
-        }
-    }
-
-    fn failed_log(&self, pull: &Pull, check: &Check) -> Result<Option<String>, ForgeError> {
-        match self {
-            Self::Forge(forge) => {
-                let (token, change) = Self::scoped(pull);
-                forge.failed_log(&token, &change, check)
-            }
-            Self::Rest(rest) => rest.failed_log(&pull.path, check),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

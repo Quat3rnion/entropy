@@ -1,143 +1,20 @@
 //! Controller-owned continuation of an approved, verified card attempt.
 
-use crate::board::{Card, Project};
+use crate::board::Card;
 use crate::controller::Controller;
 use crate::effect::{effect_key, EffectRecord};
 use crate::fixture::DisposableRepo;
-use crate::forge::{ChangeState, ChangeStatus, Check, ForgeError, ForgeKind, Overall, Target};
-use crate::forge_wait::{self, Parked, Pull};
+use crate::forge::{ChangeState, ChangeStatus, ForgeError, ForgeKind, Overall};
+pub use crate::forge::{Destination, PublishForge, PublishedPr};
+use crate::forge_wait::{self, Parked};
 use crate::policy::Policy;
 use crate::sandbox::Sandbox;
 use crate::verifier::{self, CheckOutcome};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct Destination {
-    pub host: String,
-    pub target: Target,
-    pub kind: ForgeKind,
-}
-
-impl Destination {
-    pub(crate) fn from_project(project: &Project) -> Option<Self> {
-        let (host, path) = forge_wait::project_remote(project).ok()?;
-        let kind = if host == "github.com" {
-            ForgeKind::GitHub
-        } else {
-            ForgeKind::GitLab
-        };
-        if kind == ForgeKind::GitHub && path.split('/').count() != 2 {
-            return None;
-        }
-        let branch = project.default_branch.clone()?;
-        // The branch becomes a ref and a gh argument, never an option.
-        if branch.starts_with('-')
-            || !branch.split('/').all(|part| {
-                !part.is_empty()
-                    && part
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                    && !part.starts_with('.')
-                    && !part.ends_with('.')
-                    && !part.contains("..")
-                    && !part.ends_with(".lock")
-            })
-        {
-            return None;
-        }
-        Some(Self {
-            host,
-            kind,
-            target: Target::new(path, branch),
-        })
-    }
-
-    fn pull(&self, number: u64) -> Pull {
-        let marker = match self.kind {
-            ForgeKind::GitHub => "pull",
-            ForgeKind::GitLab => "-/merge_requests",
-        };
-        let path = &self.target.project_id;
-        let host = &self.host;
-        Pull {
-            pr: number,
-            url: format!("https://{host}/{path}/{marker}/{number}"),
-            host: host.clone(),
-            path: path.clone(),
-            branch: self.target.branch.clone(),
-            kind: self.kind,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct PublishedPr {
-    pub number: u64,
-    pub head: String,
-}
-
-/// The worker owns this adapter. Card tools cannot call it or get its credentials.
-pub trait PublishForge: Send + Sync {
-    fn forge_kind(&self) -> ForgeKind;
-    fn base(&self, dest: &Destination) -> Result<String, ForgeError>;
-    fn find(&self, dest: &Destination, branch: &str) -> Result<Option<PublishedPr>, ForgeError>;
-    fn fetch_base(&self, dest: &Destination, repo: &Path) -> Result<(), ForgeError>;
-    fn push(
-        &self,
-        dest: &Destination,
-        repo: &Path,
-        branch: &str,
-        candidate: &str,
-        previous: Option<&str>,
-    ) -> Result<(), ForgeError>;
-    fn open(
-        &self,
-        dest: &Destination,
-        branch: &str,
-        title: &str,
-        body: &str,
-        draft: bool,
-    ) -> Result<PublishedPr, ForgeError>;
-    fn status(&self, dest: &Destination, number: u64) -> Result<ChangeStatus, ForgeError>;
-    fn approved(
-        &self,
-        _dest: &Destination,
-        _number: u64,
-        status: &ChangeStatus,
-    ) -> Result<bool, ForgeError> {
-        Ok(matches!(
-            status.review_decision.as_deref(),
-            Some("APPROVED" | "approved")
-        ))
-    }
-    fn update_body(
-        &self,
-        _dest: &Destination,
-        _number: u64,
-        _body: &str,
-    ) -> Result<(), ForgeError> {
-        Ok(())
-    }
-    fn merge(
-        &self,
-        dest: &Destination,
-        number: u64,
-        candidate: &str,
-        base: &str,
-    ) -> Result<(), ForgeError>;
-    fn failed_log(
-        &self,
-        _dest: &Destination,
-        _number: u64,
-        _check: &Check,
-    ) -> Result<Option<String>, ForgeError> {
-        Ok(None)
-    }
-}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -459,19 +336,8 @@ impl Controller {
             return Err(ForgeError::Read("This attempt has no publishable Git verification evidence. Abandon and run a new attempt.".into()));
         }
         let (dest, sandbox) = self.publish_context(card, row)?;
-        let github = crate::forge_cli::GhCli {
-            host: Some(dest.host.clone()),
-        };
-        let gitlab = crate::forge_cli::GlabCli {
-            host: dest.host.clone(),
-        };
-        let forge = self.publish_forge.as_deref().unwrap_or(match dest.kind {
-            ForgeKind::GitHub => &github,
-            ForgeKind::GitLab => &gitlab,
-        });
-        if forge.forge_kind() != dest.kind {
-            return Err(ForgeError::Denied);
-        }
+        let forge = crate::forge::publisher(self, &dest)?;
+        let forge = forge.as_ref();
         row.poll_at = now + TimeDelta::seconds(5);
         if matches!(row.state, State::Requested | State::Pushing) {
             // Reloads after a crash resume lookup and use the same source ref.

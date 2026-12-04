@@ -12,11 +12,14 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-pub(super) fn reader(
+pub(crate) fn feed_reader(
     controller: &Controller,
     project: &Project,
     item: &Item,
 ) -> Result<Arc<dyn FeedForge>, ForgeError> {
+    if let Some(reader) = &controller.feed_forge {
+        return Ok(reader.clone());
+    }
     Ok(match item.forge {
         ForgeKind::GitHub => Arc::new(GhCli {
             host: Some(item.host.clone()),
@@ -172,7 +175,7 @@ fn gh_link_row(item: &Item, value: &Value) -> Option<Value> {
     }))
 }
 
-pub(super) fn github_item(item: &Item) -> Result<Value, ForgeError> {
+pub(crate) fn github_item(item: &Item) -> Result<Value, ForgeError> {
     let cli = GhCli {
         host: Some(item.host.clone()),
     };
@@ -187,7 +190,7 @@ pub(super) fn github_item(item: &Item) -> Result<Value, ForgeError> {
         .ok_or(ForgeError::MissingReview)
 }
 
-pub(super) fn github_items(item: &Item, page: u64) -> Result<Value, ForgeError> {
+pub(crate) fn github_items(item: &Item, page: u64) -> Result<Value, ForgeError> {
     let cli = GhCli {
         host: Some(item.host.clone()),
     };
@@ -483,7 +486,7 @@ fn github_pushes(
     let repo = text(pr, "/head/repo/full_name");
     let branch = text(pr, "/head/ref");
     if repo.split('/').count() != 2
-        || !repo.split('/').all(super::safe_segment)
+        || !repo.split('/').all(crate::forge::safe_part)
         || branch.is_empty()
     {
         return Ok(vec![]);

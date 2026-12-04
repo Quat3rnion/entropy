@@ -1,4 +1,17 @@
-//! Publisher-facing forge interface and deterministic in-process adapters.
+//! Forge references, operations and deterministic in-process adapters.
+
+mod activity;
+mod publication;
+mod reading;
+mod remote;
+
+pub(crate) use activity::{feed_reader, github_item, github_items};
+pub use activity::{EventKind, FeedForge, Observation, RemoteEvent};
+pub(crate) use publication::publisher;
+pub use publication::{PublishForge, PublishedPr};
+pub(crate) use reading::Reader;
+pub(crate) use remote::{github_remote, safe_part, Pull};
+pub use remote::{Destination, Item};
 
 use crate::types::Revision;
 use serde::{Deserialize, Serialize};
@@ -165,6 +178,28 @@ impl ChangeStatus {
             Overall::Success
         }
     }
+}
+
+/// A normalized observation. Transport failures are separate from outcomes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ForgeOutcome {
+    ChecksPending,
+    ChecksPassed,
+    ChecksFailed { checks: Vec<FailedCheck> },
+    ReviewPending,
+    Approved { head: Revision },
+    ChangesRequested,
+    Merged { commit: Option<Revision> },
+    Closed,
+    WaitingForMaintainer { reason: &'static str },
+}
+
+/// Failed check evidence. Preserve log errors without losing the check result.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FailedCheck {
+    pub name: String,
+    pub url: Option<String>,
+    pub log: Result<Option<String>, ForgeError>,
 }
 
 /// Forge outcomes that prevent publication or require reconciliation.
