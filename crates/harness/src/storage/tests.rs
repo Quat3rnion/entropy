@@ -158,22 +158,25 @@ fn crash_writer() {
             std::thread::park();
         }
     };
-    let secrets = super::SecretStore::open(&dir).unwrap();
-    let storage = super::Storage::open(&dir, &secrets).unwrap();
-    if let Some(db) = storage.surreal {
-        db.transaction::<(), String>(|tx| {
+    #[cfg(feature = "surrealdb")]
+    {
+        let secrets = super::SecretStore::open(&dir).unwrap();
+        let storage = super::Storage::open(&dir, &secrets).unwrap();
+        if let Some(db) = storage.surreal {
+            db.transaction::<(), String>(|tx| {
             tx.exec("UPDATE ONLY type::record('entropy_intent', $id) SET data.state='Observed' RETURN NONE",
                 json!({"id":intent.id}))?;
             hold()
-        }).unwrap();
-    } else {
-        let db = rusqlite::Connection::open(dir.join("journal.db")).unwrap();
-        let tx = db.unchecked_transaction().unwrap();
-        tx.execute(
-            "UPDATE intents SET state='observed' WHERE id=?1",
-            [&intent.id],
-        )
-        .unwrap();
-        hold();
+            }).unwrap();
+            return;
+        }
     }
+    let db = rusqlite::Connection::open(dir.join("journal.db")).unwrap();
+    let tx = db.unchecked_transaction().unwrap();
+    tx.execute(
+        "UPDATE intents SET state='observed' WHERE id=?1",
+        [&intent.id],
+    )
+    .unwrap();
+    hold();
 }
