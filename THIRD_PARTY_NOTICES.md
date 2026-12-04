@@ -6,6 +6,8 @@ of Entropy itself. To regenerate this file, install cargo-about 0.9.3 and
 run `cargo fetch --locked`, `npm --prefix web ci`, and
 `bash scripts/third-party-notices.sh`.
 
+The container image's Debian packages have their own notices in `/usr/share/doc`.
+
 ## Rust packages
 
 The groups below list the applicable licence terms for the locked Linux and
