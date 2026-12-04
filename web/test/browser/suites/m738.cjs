@@ -128,13 +128,18 @@ module.exports = suite('m738', [
   }},
   {name: 'm738 firehouse: siren and helmet burst', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], celebrate: true, fn: async t => {
     await t.page.addInitScript(PREFS, {themeDark: 'firehouse-night', theme: 'dark', themeFollow: false});
+    // The frame clock can precede performance.now() at show startup by a frame.
+    await t.page.addInitScript(() => {
+      const raf = window.requestAnimationFrame.bind(window);
+      window.requestAnimationFrame = cb => raf(time => cb(time - 16));
+    });
     const b = await board(t);
     await t.open();
     assert.equal(await t.page.evaluate(() => document.documentElement.dataset.themeId), 'firehouse-night');
     await b.flip();
     await canvas(t).waitFor({timeout: 9000});
     await t.page.waitForTimeout(700);
-    assert.ok(await lit(t) > 20);
+    assert.ok(await lit(t) > 20, `no fireworks: ${JSON.stringify(t.errors)}`);
     await t.shot(`m738-firehouse-${t.vpName}.png`);
     await canvas(t).waitFor({state: 'detached', timeout: 6000});
   }}

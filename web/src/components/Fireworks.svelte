@@ -114,6 +114,8 @@
   function frame(now) {
     if (!running || !ctx) return;
     if (document.hidden) { stop(); return; }
+    // The first RAF timestamp can precede the performance.now() that started the show.
+    now = Math.max(last, now);
     const dt = Math.min(0.05, (now - last) / 1000), el = now - t0; last = now;
     while (queue.length && queue[0].at <= el) burst(queue.shift());
     // Soft trails: fade what is there towards transparent instead of clearing it.
