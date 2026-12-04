@@ -19,8 +19,9 @@ lines. All are false positives. The repeated matches occur in merge diffs,
 including the stash. No credential was found in the matches.
 
 The second scan, after the release prep commits through `ea7c6cf`, found
-the same 22 matches across 343 scanned commits. Scan the final refs again
-before the first mirror push.
+the same 22 matches across 343 scanned commits. The scan after rebase onto
+`a4782de` covered 378 commits and found the same 22 matches. There were
+no new findings. Scan the final refs again before the first mirror push.
 
 | Commit | Path and line | Rule | Reason |
 | --- | --- | --- | --- |
