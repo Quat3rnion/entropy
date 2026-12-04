@@ -16,10 +16,19 @@ mod messaging_gateway;
 mod panel;
 mod profiles;
 mod recipes;
+mod routes;
 mod skills_hub;
 mod tool_catalogue;
 mod trajectories;
 mod transfers;
+
+// Temporary bridge for the router inventory while areas move into the catalogue.
+#[doc(hidden)]
+pub fn catalogue_operations() -> impl Iterator<Item = (&'static str, &'static str)> {
+    routes::MESSAGING
+        .iter()
+        .map(|route| (route.method, route.path))
+}
 
 pub struct Api {
     pub controller: Arc<Controller>,
@@ -81,15 +90,19 @@ impl Api {
     fn handle_inner(&self, method: &str, path: &str, body: &str) -> (u16, String) {
         let route = path.split('?').next().unwrap_or(path);
         let parts: Vec<&str> = route.trim_matches('/').split('/').collect();
+        if let Some(entry) = routes::MESSAGING
+            .iter()
+            .find(|entry| entry.matches(method, &parts))
+        {
+            return (entry.handler)(
+                self,
+                &routes::Call {
+                    parts: &parts,
+                    body,
+                },
+            );
+        }
         match (method, parts.as_slice()) {
-            ("GET", ["api", "messaging"]) => self.messaging_status(),
-            ("PUT", ["api", "messaging", platform]) => self.messaging_connect(platform, body),
-            ("DELETE", ["api", "messaging", platform]) => self.messaging_disconnect(platform),
-            ("POST", ["api", "messaging", platform, "pair"]) => self.messaging_pair(platform, body),
-            ("PUT", ["api", "messaging", platform, "users", user]) => {
-                self.messaging_user(platform, user, body)
-            }
-            ("POST", ["api", "messaging", platform, "test"]) => self.messaging_test(platform, body),
             ("GET", ["api", "projects", project, "runbooks"]) => {
                 crate::recipes::runbook_catalog(&self.controller, project)
                     .map_or_else(|err| bad(&err), ok)

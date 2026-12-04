@@ -160,6 +160,12 @@ fn router_routes() -> Routes {
             );
         }
     }
+    for (verb, path) in harness::server::catalogue_operations() {
+        assert!(
+            routes.insert((verb.to_lowercase(), path.into())),
+            "route has two homes: {verb} {path}"
+        );
+    }
     routes
 }
 
@@ -170,6 +176,8 @@ fn add(routes: &mut Routes, verb: String, parts: Vec<String>) {
         "invalid verb {verb} on {parts:?}"
     );
     assert_eq!(parts.first().map(String::as_str), Some("api"));
+    // A legacy operation may have both a direct JSON handler and an HTTP
+    // transport handler (POST /api/messages). That is still one legacy home.
     routes.insert((verb.to_lowercase(), format!("/{}", parts.join("/"))));
 }
 
