@@ -1,0 +1,84 @@
+Architecture E: platform capabilities
+Branch: lane/arch-e, based on 2756752 (Architecture A).
+
+One process-wide detection supplies an immutable capability value. Detection
+gives priority to Android, Flatpak, AppImage, a container, and then Linux.
+APPIMAGE and the marker files identify packaging; no Entropy environment
+variable overrides platform selection. A marker-precedence test covers
+overlapping markers, and a capability table covers all five platforms.
+
+Code inventory (all workspace crates: Rust sources and Cargo.toml outside
+platform.rs, excluding integration-test sources unless noted):
+  Direct /.flatpak-info checks: 6 before, 0 after (1 in platform.rs).
+  Runtime Host/AndroidLocal selectors and comparisons: 12 before, 0 after.
+  Qualified references to the legacy platform::Platform type: 23 before,
+  1 after (the test-platform-gated controller fixture, plus 1 import in
+  android_local.rs). No production launcher uses the legacy type.
+  enum Platform definitions outside platform.rs: 1 before and after
+  (the unrelated messaging gateway enum).
+  target_os = "android" conditions: 44 before, 37 after. The remaining
+  occurrences have the implementation reasons below. No other exact
+  "android" string occurs outside platform.rs in these files.
+  "android_local": 1 before and after, the unchanged health response value.
+  cfg!(target_os = "android") used for runtime platform policy: 3 before,
+  0 after. One filesystem workaround remains in secret_store.rs.
+  Android-target Git branching: 4 cfg attributes before, 0 after.
+Controller callers that choose the phone workspace or lifecycle still use
+on_phone(), which now reads the app-private capability.
+
+Remaining Android target conditions select OS or build implementations:
+  desktop/src/lib.rs: export the Tauri mobile entry point only for Android.
+  custom_commands.rs: open command guidance with the Android-safe file helper.
+  instructions.rs: open project guidance with the Android-safe file helper.
+  platform.rs: walk app-private directories with Android openat and NOFOLLOW.
+  secret_store.rs: lock and rename instead of hard-linking the Android key;
+  tolerate a missing staging file after that rename.
+  storage.rs: the APK does not link SurrealDB; keep its SQLite-only adapter.
+  store_facade.rs: instantiate the SurrealDB adapter only in builds with it.
+  effect.rs, interactions.rs, journal.rs, memory.rs, memory_graph.rs,
+  notifications.rs, sessions.rs, traces.rs, usage.rs: compile and import each
+  SurrealDB storage adapter only in builds with that dependency.
+The harness manifest keeps the OS-specific TLS and storage dependencies.
+
+Sandbox eligibility still requires the existing Bubblewrap runtime probe.
+A Linux fixture with a failing executable checks that the probe returns
+unavailable. ADR 0001's overlay and isolation rules stay in the sandbox.
+Docker capability governs worker execution only. The existing Docker
+management endpoints and daemon probes stay unchanged (follow-up t_fcc46293).
+
+The Android integration fixture selector is behind test-platform, enabled by
+the harness dev-dependency on itself. Internal constructors use cfg(test).
+Commands:
+  cargo tree --locked --offline -p entropy-server -e normal,build,features --prefix none
+  cargo tree --locked --offline -p entropy-desktop --features native -e normal,build,features --prefix none
+Neither graph contains test-platform. The harness graph with dev edges does.
+The default server and the native desktop do not compile the selector.
+
+Verification environment: quiet build gate; regular systemd user service with
+LimitNOFILE=65536, session PATH, NO_PROXY and no_proxy=127.0.0.1,localhost,
+TMPDIR=/arboretum, CARGO_TARGET_DIR=/arboretum/entropy-wt-arch-e-target,
+CARGO_BUILD_JOBS=2, and CARGO_PROFILE_TEST_DEBUG=CARGO_PROFILE_DEV_DEBUG=0.
+The offline pricing wrapper ran the Cargo checks. Native desktop used Xvfb.
+
+Focused commands for steps 1 and 2:
+  cargo test -p harness --no-fail-fast --locked --lib --test m61_sandbox \
+    --test android_local --test m104_tool_catalogue --test m45_card_run
+  cargo test -p entropy-desktop --features native --no-fail-fast --locked
+Step 1 (fd3e04d): 39 harness and 5 desktop tests passed, with no failures,
+no skips, and no unexpected default pricing requests. Service:
+run-p3597871-i49629349.service.
+Step 2 (9949cdc): m61, android_local, m104, and m45 passed (22 tests). The library
+run passed all 17 other tests, including the failed-probe regression, but
+the SQLite crash-writer handshake timed out (t_6e647c5b). The crash-writer
+passed on a targeted retry and in the workspace run. Native desktop passed
+5 tests on the final code. No existing integration test was changed.
+
+Final commands:
+  cargo test --workspace --no-fail-fast --locked
+  cargo fmt --all -- --check
+  git diff --check
+The workspace passed 686 tests with 14 ignored and 0 failed across 152
+targets, excluding nested test-process summaries. Native desktop, the
+crash-writer retry, and the workspace ran in run-p194447-i50493029.service.
+The service exited 0. Unexpected default pricing requests: 0. Format and
+diff checks passed. The three generated milestone evidence files were restored.
