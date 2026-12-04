@@ -11,8 +11,15 @@ access and you must sign in with `gh auth login`.
 Do these steps for the AppImage, Flatpak, tarball, and APK. For the container,
 use the separate Cosign steps.
 
-1. Get the maintainer's minisign **public** key over a trusted channel. Ask
-   the operator to confirm it. Save it as `$HOME/entropy-release.pub`.
+1. Get the minisign **public** key. It is `minisign.pub` at the root of the
+   repository. Its key ID is `B9355460B493E6AF`. The key line is:
+
+   ```text
+   RWSv5pO0YFQ1uT0PwuXWmrC7kaLy3kFClOpw6bHsWE1F4GQbRWaX6pLh
+   ```
+
+   Save the file as `$HOME/entropy-release.pub`. Compare the key line with
+   the copy in `SECURITY.md`. If they are not the same, stop.
    Install `minisign` and `sha256sum`. Use a new download directory for each
    release. Set `ASSET` to the exact name from the procedure you select.
 
