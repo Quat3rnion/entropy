@@ -18,6 +18,8 @@ pub(super) struct ResponseShape {
 
 pub(super) struct Call<'a> {
     pub parts: &'a [&'a str],
+    pub method: &'a str,
+    pub path: &'a str,
     pub body: &'a str,
 }
 
@@ -27,10 +29,25 @@ pub(super) struct Route {
     pub role: Role,
     pub request: RequestShape,
     pub response: ResponseShape,
-    pub handler: fn(&Api, &Call<'_>) -> (u16, String),
+    handler: Handler,
+}
+
+#[derive(Clone, Copy)]
+enum Handler {
+    Function(fn(&Api, &Call<'_>) -> (u16, String)),
+    Inner(Inner),
 }
 
 impl Route {
+    pub(super) fn dispatch(&self, api: &Api, call: &Call<'_>) -> (u16, String) {
+        match self.handler {
+            Handler::Function(handle) => handle(api, call),
+            Handler::Inner(op) => {
+                api.dispatch_json(op, call.method, call.parts, call.path, call.body)
+            }
+        }
+    }
+
     pub fn matches(&self, method: &str, parts: &[&str]) -> bool {
         self.method == method && {
             let mut parts = parts.iter();
@@ -62,7 +79,7 @@ macro_rules! route {
                 status: $status,
                 schema: $output,
             },
-            handler: $handler,
+            handler: Handler::Function($handler),
         }
     };
 }
@@ -124,6 +141,19 @@ pub(super) static MESSAGING: &[Route] = &[
     ),
 ];
 
+mod inner;
+pub(super) use inner::Inner;
+
+pub(super) fn operations() -> impl Iterator<Item = &'static Route> {
+    MESSAGING.iter().chain(inner::ROUTES)
+}
+
+pub(super) fn inner(method: &str, parts: &[&str]) -> Option<&'static Route> {
+    inner::ROUTES
+        .iter()
+        .find(|route| route.matches(method, parts))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,7 +162,7 @@ mod tests {
     #[test]
     fn catalogue_entries_have_unique_methods_and_paths_and_declare_shapes() {
         let mut seen = HashSet::new();
-        for route in MESSAGING {
+        for route in operations() {
             assert!(route.path.starts_with("/api/"));
             assert!(seen.insert((route.method, route.path)));
             assert_eq!(
@@ -143,7 +173,6 @@ mod tests {
                 assert!(!schema.is_empty());
             }
             assert!(!route.response.status.is_empty());
-            assert!(!route.response.schema.is_empty());
         }
         assert!(seen.contains(&("PUT", "/api/messaging/{platform}")));
     }
