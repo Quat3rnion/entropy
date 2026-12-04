@@ -577,7 +577,7 @@ fn configured(
     Ok(false)
 }
 
-fn assess(
+pub(crate) fn assess(
     c: &Controller,
     project: &str,
     card: Option<&str>,
@@ -624,35 +624,7 @@ fn assess(
     Ok(s.reason(&checks))
 }
 
-pub(crate) fn permit(
-    c: &Controller,
-    project: &str,
-    card: Option<&str>,
-    session: Option<&str>,
-    now: DateTime<Utc>,
-) -> Result<(), AgentError> {
-    if let Some(reason) = assess(c, project, card, session, now).map_err(AgentError::Tool)? {
-        if let Some(card) = card.filter(|_| !reason.starts_with("Recipe budget ")) {
-            if c.board
-                .take_spending_grant(card)
-                .map_err(error)
-                .map_err(AgentError::Tool)?
-            {
-                return Ok(());
-            }
-        }
-        return Err(AgentError::SpendingPaused(reason));
-    }
-    // A grant applies to the next request only, even if a reset or price
-    // change made that request eligible in the meantime.
-    if let Some(card) = card {
-        c.board
-            .take_spending_grant(card)
-            .map_err(error)
-            .map_err(AgentError::Tool)?;
-    }
-    Ok(())
-}
+pub(crate) use crate::card_run_lifecycle::permit;
 
 /// Per-run usage identity. Its request rows exist before the HTTP effect,
 /// are completed before its reply is used, and are not written again at end.
@@ -737,20 +709,7 @@ impl RunSpend<'_> {
     }
 
     pub(crate) fn admit(&self) -> Result<(), AgentError> {
-        if let Some((ledger, card)) = self.call_budget {
-            ledger.allow_model_call(card).map_err(AgentError::Tool)?;
-        }
-        permit(
-            self.controller,
-            self.project,
-            self.card,
-            Some(self.session),
-            Utc::now(),
-        )?;
-        if let Some((ledger, card)) = self.call_budget {
-            ledger.charge_model_call(card).map_err(AgentError::Tool)?;
-        }
-        Ok(())
+        crate::card_run_lifecycle::admit_request(self)
     }
 
     pub(crate) fn begin(&self, provider: &ProviderConfig) -> Result<String, AgentError> {

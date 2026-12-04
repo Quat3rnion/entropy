@@ -135,7 +135,7 @@ impl Dispatcher {
             } = decision
             {
                 if let Some(attempt) =
-                    self.claim_in(project_id, &card_id, &attempt_id, None, false, None)?
+                    self.claim_in(project_id, &card_id, &attempt_id, None, false, None, false)?
                 {
                     attempts.push(attempt);
                 }
@@ -163,6 +163,26 @@ impl Dispatcher {
             Some(lifecycle),
             false,
             None,
+            false,
+        )
+    }
+
+    pub(crate) fn claim_card_run(
+        &self,
+        project_id: &str,
+        card_id: &str,
+        attempt_id: &str,
+        lifecycle: &Lifecycle,
+        model_phase: Option<&str>,
+    ) -> Result<Option<Attempt>, BoardError> {
+        self.claim_in(
+            project_id,
+            card_id,
+            attempt_id,
+            Some(lifecycle),
+            false,
+            model_phase,
+            true,
         )
     }
 
@@ -173,24 +193,14 @@ impl Dispatcher {
         attempt_id: &str,
         lifecycle: &Lifecycle,
     ) -> Result<Option<Attempt>, BoardError> {
-        self.claim_in(project_id, card_id, attempt_id, Some(lifecycle), true, None)
-    }
-
-    pub(crate) fn claim_model_phase(
-        &self,
-        project_id: &str,
-        card_id: &str,
-        attempt_id: &str,
-        lifecycle: &Lifecycle,
-        handoff: &str,
-    ) -> Result<Option<Attempt>, BoardError> {
         self.claim_in(
             project_id,
             card_id,
             attempt_id,
             Some(lifecycle),
+            true,
+            None,
             false,
-            Some(handoff),
         )
     }
 
@@ -202,6 +212,7 @@ impl Dispatcher {
         lifecycle: Option<&Lifecycle>,
         best_of: bool,
         model_phase: Option<&str>,
+        card_run: bool,
     ) -> Result<Option<Attempt>, BoardError> {
         let db_error = |e: rusqlite::Error| BoardError::Io(format!("claim attempt: {e}"));
         let mut conn = self.board.conn_for_events()?;
@@ -268,6 +279,9 @@ impl Dispatcher {
             params![attempt_id, card_id, attempt_payload],
         )
         .map_err(db_error)?;
+        if card_run {
+            crate::card_run_lifecycle::start_in(&tx, attempt_id)?;
+        }
         tx.execute(
             "UPDATE cards SET status = 'running', payload = ?1 WHERE id = ?2",
             params![card_payload, card_id],
@@ -288,13 +302,15 @@ impl Dispatcher {
         } else {
             format!("worker-{card_id}")
         };
-        let run = if let Some(lifecycle) = lifecycle {
-            lifecycle.start(card_id, attempt_id, &worker)
-        } else {
-            Lifecycle::initialize(&tx)
-                .and_then(|()| Lifecycle::start_in(&tx, card_id, attempt_id, &worker))
-        };
-        run.map_err(|e| BoardError::Io(e.to_string()))?;
+        if !card_run {
+            let run = if let Some(lifecycle) = lifecycle {
+                lifecycle.start(card_id, attempt_id, &worker)
+            } else {
+                Lifecycle::initialize(&tx)
+                    .and_then(|()| Lifecycle::start_in(&tx, card_id, attempt_id, &worker))
+            };
+            run.map_err(|e| BoardError::Io(e.to_string()))?;
+        }
         tx.commit().map_err(db_error)?;
         Ok(Some(attempt))
     }

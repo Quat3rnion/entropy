@@ -1,0 +1,72 @@
+F1: Card run lifecycle (lane/arch-f, base a4a58af)
+
+The single-agent card workflow keeps one durable state per attempt in
+board.db. Board and attempt changes commit with the lifecycle transition.
+Worker and session updates use ordered, idempotent reconciliation across
+stores. ADR 0004 records the proof for claiming a prepared effect and
+the refusal rule for an unknown effect.
+
+Follow-up t_0eb212ae covers the entry paths outside this lane:
+- Generic tick/external worker: reservation and heartbeat; stalled
+  attempts are reported for operator release, not replayed.
+- Recipes: pinned inputs, durable step keys, approval and explicit retry.
+- Best-of: durable batch/candidate claim; abandoned siblings become
+  unknown and are not retried.
+- Delegated parent assembly: committed child deliverables, a new
+  assembly reservation, and the existing stalled-attempt release path.
+
+The tool ledger's pre-existing Pending-key behavior is t_affa2859.
+Grant consumption and provider request intent still use separate stores
+(t_9225c2d6). A stop between those writes does not authorize a replay.
+Recovery runs the effect only when the claim did not commit and the
+original inputs are available. If a live worker lost its inputs, the
+controller reports the stalled attempt instead of constructing a new
+execution from a partial transcript.
+
+Verification
+
+Rust runs use build-gate.sh quiet and a regular systemd user service,
+with LimitNOFILE=65536, the session PATH and loopback proxy exceptions.
+TMPDIR=/arboretum, CARGO_TARGET_DIR=/arboretum/entropy-wt-arch-f-target,
+CARGO_BUILD_JOBS=2, and CARGO_PROFILE_TEST_DEBUG=CARGO_PROFILE_DEV_DEBUG=0.
+Each cargo test is wrapped by scripts/test-rust-offline-pricing.py.
+
+Focused command:
+  cargo test -p harness --no-fail-fast --locked --lib \
+    --test m45_card_run --test m73_subagents --test m79_review_loop \
+    --test m80_publish --test m82_delegate --test m84_spend_limits \
+    --test m87_best_of_n --test m93_sysadmin
+
+Red: the first focused lifecycle build failed because the new transition
+interface was not wired. The pricing tripwire recorded zero requests.
+
+Step 1: 77 passed, 2 ignored, and no failures or pricing requests.
+The count excludes nested subprocess summaries.
+
+Step 2: 88 passed, 2 ignored, and no failures or pricing requests.
+Added m89_planner_editor to the focused command. The new restart test
+reopens a committed reservation without a worker record; startup
+creates the worker record and does not re-enroll the card worktree.
+
+Step 3: 97 passed, 2 ignored, and no failures or pricing requests.
+Added m66_checkpoints. The spend test reopens the board, consumes one
+durable Resume Once grant, then confirms the next request stops.
+
+Step 4 red: the new approval regression could not compile before the
+publication handoff and its durable key were added.
+
+Step 4 green: 124 passed, 3 ignored, and no failures or pricing requests.
+Added m58_interactions and m78_forge_wait. Process-kill tests cover the
+Prepared and Started points of each run step, an editor effect with no
+receipt, and the board commit before worker and session updates. The
+approval test rolls back and then commits the handoff key and its enqueue.
+
+Final workspace check on e5ae70b:
+  cargo test --workspace --no-fail-fast --locked
+  cargo fmt --all -- --check
+  git diff --check
+
+703 passed, 0 failed, and 14 ignored across 153 targets. The pricing
+tripwire recorded zero requests. User service run-p1610258-i51869952
+exited successfully. Formatting and whitespace checks passed. The three
+generated gate evidence files were restored. Existing tests did not change.

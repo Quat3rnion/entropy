@@ -639,15 +639,16 @@ fn route_approved(
         let metadata = json!({"checks_passed": passed, "review": detail});
         Board::complete_in(db, card, note, &metadata.to_string())
     } else {
-        let mut pending = crate::publish_worker::Publication::requested(
+        crate::card_run_lifecycle::handoff_publication(
+            db,
             card,
             &snapshot.attempt,
             &snapshot.revision,
             &snapshot.checks,
             policy,
             destination,
-        );
-        publication::enqueue(db, card, &mut pending)?;
+            |pending| publication::enqueue(db, card, pending),
+        )?;
         Board::event(
             db,
             &card.id,
