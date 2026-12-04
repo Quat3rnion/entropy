@@ -104,7 +104,7 @@ pub(crate) fn authorize(
 /// explicitly when a service is missing; they never fabricate a result.
 #[derive(Clone, Default)]
 pub struct ToolServices<'a> {
-    pub platform: crate::platform::Platform,
+    pub platform: crate::platform::PlatformCapabilities,
     pub profile: Option<Arc<crate::profiles::Profile>>,
     pub memory: Option<Arc<MemoryGraphStore>>,
     pub extensions: Option<Arc<ExtensionManager>>,
@@ -672,7 +672,7 @@ impl Builtin {
     }
 
     fn git(sandbox: &Sandbox, ctx: &ToolContext, args: &[&str]) -> Result<ToolResult, ToolError> {
-        if ctx.services.platform == crate::platform::Platform::AndroidLocal {
+        if ctx.services.platform.git() == crate::platform::Git::Bundled {
             return crate::execution::controller_git()
                 .current_dir(&ctx.root)
                 .args(args)
@@ -735,7 +735,7 @@ impl Builtin {
             self,
             Self::Read | Self::Edit | Self::Glob | Self::Grep | Self::Symbol | Self::Diagnostics
         ) {
-            if ctx.services.platform != crate::platform::Platform::AndroidLocal {
+            if !ctx.services.platform.app_private() {
                 sandbox
                     .assert_root(&ctx.root)
                     .map_err(ToolError::Workspace)?;
@@ -1070,7 +1070,7 @@ impl Builtin {
             }
             Self::Edit => {
                 let path = Self::arg_str(args, "path")?;
-                if ctx.services.platform == crate::platform::Platform::AndroidLocal
+                if ctx.services.platform.app_private()
                     && args["after"].is_string()
                     && args.get("old_string").is_none()
                 {
@@ -3220,7 +3220,7 @@ impl ToolRegistry {
         Self::for_platform(Default::default())
     }
 
-    pub fn for_platform(platform: crate::platform::Platform) -> Self {
+    pub fn for_platform(platform: crate::platform::PlatformCapabilities) -> Self {
         let known = Builtin::all()
             .into_iter()
             .filter(|tool| platform.allows_tool(tool.name()))
@@ -3368,7 +3368,7 @@ impl ToolRegistry {
                 .map(|run| run.interaction.controller.dir.clone())
                 .or_else(|| ctx.services.state_dir.clone()),
         };
-        if ctx.services.platform != crate::platform::Platform::AndroidLocal
+        if !ctx.services.platform.app_private()
             && sandbox.holds_profile_state()
             && matches!(
                 builtin,
@@ -3391,7 +3391,9 @@ impl ToolRegistry {
             .map(|(_, id)| id.as_str());
         let formatter = fmt
             .as_ref()
-            .filter(|_| ctx.services.platform != crate::platform::Platform::AndroidLocal)
+            .filter(|_| {
+                ctx.services.platform.shell_family() == crate::platform::ShellFamily::Managed
+            })
             .map(|(settings, notices)| crate::formatters::Formatter {
                 settings,
                 sandbox: &sandbox,

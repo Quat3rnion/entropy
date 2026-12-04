@@ -70,7 +70,7 @@ pub(crate) fn prepare_for_platform(
     input: &str,
     available_skills: &[String],
     available_tools: &[String],
-    platform: crate::platform::Platform,
+    platform: crate::platform::PlatformCapabilities,
 ) -> ChatResponse {
     let mut response = ChatResponse {
         text: input.into(),
@@ -138,7 +138,7 @@ fn prepare_references(
     input: &str,
     available_skills: &[String],
     available_tools: &[String],
-    platform: crate::platform::Platform,
+    platform: crate::platform::PlatformCapabilities,
     response: &mut ChatResponse,
 ) {
     let mut rest = input;

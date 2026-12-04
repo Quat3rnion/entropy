@@ -730,7 +730,7 @@ pub(crate) fn registry_gate(
         .platform
         .check_tool(name)
         .map_err(ToolError::Workspace)?;
-    if ctx.services.platform == crate::platform::Platform::AndroidLocal {
+    if ctx.services.platform.app_private() {
         crate::platform::assert_phone_workspace(ctx.services.state_dir.as_deref(), &ctx.root)
             .map_err(ToolError::Workspace)?;
     }
@@ -825,7 +825,7 @@ pub(crate) fn check_assignment(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::Platform;
+    use crate::platform::PlatformCapabilities;
     use crate::profiles::{Profile, ProfileConfig};
     use crate::run_context::RunIdentity;
     use crate::tool_permissions::{PermissionSet, Remember, ToolPermission};
@@ -915,25 +915,27 @@ mod tests {
             egress: &egress,
             cancellation: None,
         };
+        let host = PlatformCapabilities::linux_for_test();
+        let phone = PlatformCapabilities::android_for_test();
         #[rustfmt::skip]
         let cases = [
-            (Platform::Host, false, false, Allow, Allow, "managed_shell", json!({"command":"true"}), "allow"),
-            (Platform::Host, false, false, Ask, Allow, "read", json!({"path":"note.txt"}), "ask"),
-            (Platform::Host, false, false, Allow, Ask, "read", json!({"path":"note.txt"}), "ask"),
-            (Platform::Host, false, false, Ask, Deny, "read", json!({}), "deny"),
-            (Platform::Host, false, false, Deny, Ask, "read", json!({}), "deny"),
-            (Platform::Host, false, true, Ask, Ask, "web_fetch", json!({}), "profile"),
-            (Platform::Host, false, false, Ask, Ask, "read", json!({"hook":true}), "hook"),
-            (Platform::Host, true, false, Ask, Ask, "managed_shell", json!({"command":"true","hook":true}), "plan"),
-            (Platform::AndroidLocal, true, false, Ask, Ask, "managed_shell", json!({"command":"true","hook":true}), "phone"),
-            (Platform::AndroidLocal, true, false, Allow, Allow, "read", json!({}), "allow"),
-            (Platform::Host, true, false, Allow, Allow, "ast", json!({"action":"search"}), "allow"),
-            (Platform::Host, true, false, Allow, Allow, "ast", json!({"action":"search","rewrite":"x"}), "plan"),
-            (Platform::Host, true, false, Allow, Allow, "ast", json!({"action":"search","apply":true}), "plan"),
-            (Platform::Host, true, false, Allow, Allow, "diagnostics", json!({"path":"note.txt"}), "allow"),
-            (Platform::Host, true, false, Allow, Allow, "diagnostics", json!({"path":" "}), "plan"),
-            (Platform::Host, true, false, Allow, Allow, "board_inspect", json!({}), "allow"),
-            (Platform::Host, true, false, Allow, Allow, "board_inspect", json!({"card_id":"card"}), "plan"),
+            (host, false, false, Allow, Allow, "managed_shell", json!({"command":"true"}), "allow"),
+            (host, false, false, Ask, Allow, "read", json!({"path":"note.txt"}), "ask"),
+            (host, false, false, Allow, Ask, "read", json!({"path":"note.txt"}), "ask"),
+            (host, false, false, Ask, Deny, "read", json!({}), "deny"),
+            (host, false, false, Deny, Ask, "read", json!({}), "deny"),
+            (host, false, true, Ask, Ask, "web_fetch", json!({}), "profile"),
+            (host, false, false, Ask, Ask, "read", json!({"hook":true}), "hook"),
+            (host, true, false, Ask, Ask, "managed_shell", json!({"command":"true","hook":true}), "plan"),
+            (phone, true, false, Ask, Ask, "managed_shell", json!({"command":"true","hook":true}), "phone"),
+            (phone, true, false, Allow, Allow, "read", json!({}), "allow"),
+            (host, true, false, Allow, Allow, "ast", json!({"action":"search"}), "allow"),
+            (host, true, false, Allow, Allow, "ast", json!({"action":"search","rewrite":"x"}), "plan"),
+            (host, true, false, Allow, Allow, "ast", json!({"action":"search","apply":true}), "plan"),
+            (host, true, false, Allow, Allow, "diagnostics", json!({"path":"note.txt"}), "allow"),
+            (host, true, false, Allow, Allow, "diagnostics", json!({"path":" "}), "plan"),
+            (host, true, false, Allow, Allow, "board_inspect", json!({}), "allow"),
+            (host, true, false, Allow, Allow, "board_inspect", json!({"card_id":"card"}), "plan"),
         ];
         for (index, (platform, planning, profile, agent, inherited, tool, args, expected)) in
             cases.into_iter().enumerate()
@@ -1120,36 +1122,26 @@ mod tests {
                 .map(|name| crate::tools::schema(name).unwrap())
                 .collect()
         };
+        let host = PlatformCapabilities::linux_for_test();
+        let phone = PlatformCapabilities::android_for_test();
         let cases = [
-            (Platform::Host, false, false, &[][..], candidates.clone()),
+            (host, false, false, &[][..], candidates.clone()),
             (
-                Platform::Host,
+                host,
                 true,
                 false,
                 &[][..],
                 vec!["read", "grep", "ast", "web_fetch"],
             ),
+            (host, true, true, &[][..], vec!["read", "grep", "ast"]),
             (
-                Platform::Host,
-                true,
-                true,
-                &[][..],
-                vec!["read", "grep", "ast"],
-            ),
-            (
-                Platform::AndroidLocal,
+                phone,
                 false,
                 false,
                 &[][..],
                 vec!["read", "grep", "web_fetch"],
             ),
-            (
-                Platform::AndroidLocal,
-                true,
-                true,
-                &["read".to_owned()][..],
-                vec!["read"],
-            ),
+            (phone, true, true, &["read".to_owned()][..], vec!["read"]),
         ];
         store
             .set("worker", &PermissionSet::new(ToolPermission::Allow))

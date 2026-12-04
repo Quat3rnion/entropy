@@ -23,13 +23,13 @@ impl Controller {
             });
         }
         let mut services = ToolServices {
+            platform: run.platform(),
             project,
             ..ToolServices::default()
         };
         if run.kind() == RunKind::PermissionProbe {
             return Ok(services);
         }
-        services.platform = run.platform();
         if run.kind() == RunKind::Heartbeat {
             return Ok(services);
         }

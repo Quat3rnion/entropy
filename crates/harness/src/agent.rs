@@ -966,7 +966,7 @@ impl AgentLoop {
                 "\n\nMemory: save durable user preferences, corrections, environment facts, conventions and non-trivial lessons with the `memory` tool (target `user` or `memory`, operations add/patch/remove). Do not save ephemeral or easily retrievable detail. Call `dream` to preview consolidation; it writes only with apply=true and an operator can restore preimages.",
             );
             }
-            if ctx.services.platform == crate::platform::Platform::AndroidLocal {
+            if ctx.services.platform.shell_family() == crate::platform::ShellFamily::Unavailable {
                 system.push_str("\n\nUse the in-process file tools to inspect or change this phone workspace. Local checks cannot run. Use Git status and diff only to inspect changes.");
             } else {
                 system.push_str(

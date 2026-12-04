@@ -246,7 +246,10 @@ pub(crate) fn split(
                     board: None,
                     journal: None,
                     services: controller.tool_services(
-                        &crate::run_context::RunContext::permission_probe(&parent.project_id),
+                        &crate::run_context::RunContext::permission_probe(
+                            controller.platform,
+                            &parent.project_id,
+                        ),
                     )?,
                 };
                 for path in &spec.files {
