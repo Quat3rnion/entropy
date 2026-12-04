@@ -100,3 +100,19 @@ Omit `--setenv=ENTROPY_FREEHAND_HALOGEN=1` to run the loopback fixture.
 - `cargo test --locked -p harness --test m95_openapi`: 3 passed.
 - `npm test`: 526 passed. `npm run build` passed. Restored `web/dist` after
   the build.
+
+## Workspace and generated contracts
+
+- `cargo test --workspace --no-fail-fast --locked`: 741 passed, 18
+  ignored, and none failed. This run regenerated the panel role fixture
+  with `ENTROPY_UPDATE_PANEL_FIXTURES=1`; it did not check that fixture.
+- After committing the role fixture in `83250bc`, ran
+  `cargo test -p harness --locked --lib server::routes::tests` (2 passed)
+  and `cargo test -p harness --locked --test m95_openapi` (3 passed)
+  with the update flag unset. Neither generated file changed.
+- The workspace run compiled before the removal of an unused recipe
+  trace wiring line. On `83250bc`, reran
+  `cargo test -p harness --locked --test freehand --test m91_recipes --test m9_agents --no-fail-fast`:
+  22 passed and the benchmark was ignored in this run.
+- The offline pricing wrapper observed zero unexpected requests in
+  these runs. Restored the unrelated gate evidence after the workspace run.
