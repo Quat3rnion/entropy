@@ -2967,7 +2967,7 @@ impl Api {
                 }
             }
             GetAgentsGlobal => match self.controller.agents.global() {
-                Ok(global) => ok(json!(global)),
+                Ok(global) => ok(orchestrator_response(global)),
                 Err(err) => bad(&err),
             },
             PutAgentsGlobal => {
@@ -2983,6 +2983,12 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
+            PostAgentsGlobalReset => match self.controller.agents.reset_global() {
+                Ok(()) => ok(orchestrator_response(
+                    crate::agents::AgentRegistry::built_in_orchestrator(),
+                )),
+                Err(err) => bad(&err),
+            },
             GetStats => {
                 match crate::stats::report(&self.controller, |key| query_param_text(path, key)) {
                     Ok(report) => ok(report),
@@ -5757,6 +5763,13 @@ fn bad(message: &str) -> (u16, String) {
 
 fn not_found(message: &str) -> (u16, String) {
     (404, json!({"error": message}).to_string())
+}
+
+fn orchestrator_response(definition: crate::agents::AgentDefinition) -> Value {
+    let is_default = definition == crate::agents::AgentRegistry::built_in_orchestrator();
+    let mut response = json!(definition);
+    response["is_default"] = json!(is_default);
+    response
 }
 
 /// Status shown in the board is derived only from persisted check rows. A

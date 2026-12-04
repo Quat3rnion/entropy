@@ -1,4 +1,38 @@
 {
+  "OrchestratorDefinition": {
+    "type": "object",
+    "required": ["name", "soul_md", "system_prompt", "model", "tool_allow", "scope", "is_default"],
+    "properties": {
+      "name": {"type": "string"},
+      "soul_md": {"type": "string"},
+      "system_prompt": {"type": "string"},
+      "model": {"type": "string"},
+      "planner_model": {"$ref": "#/components/schemas/AgentPhaseTarget"},
+      "editor_model": {"$ref": "#/components/schemas/AgentPhaseTarget"},
+      "tool_allow": {"type": "array", "items": {"type": "string"}},
+      "scope": {"const": "global"},
+      "is_default": {
+        "type": "boolean",
+        "description": "True when the effective definition matches the built-in default."
+      }
+    }
+  },
+  "AgentPhaseTarget": {
+    "oneOf": [
+      {
+        "type": "object",
+        "required": ["route"],
+        "properties": {"route": {"type": "string"}},
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "required": ["provider_id", "model"],
+        "properties": {"provider_id": {"type": "string"}, "model": {"type": "string"}},
+        "additionalProperties": false
+      }
+    ]
+  },
   "CatalogueTool": {
     "type": "object",
     "required": ["name", "description", "input_schema", "source"],

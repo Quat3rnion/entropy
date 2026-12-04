@@ -22,8 +22,9 @@ API:
 | GET | `/api/projects/:id/agents` | Effective project definitions. |
 | POST | `/api/projects/:id/agents` | Create a project definition. |
 | DELETE | `/api/agents/:name?scope=global\|<project>` | Remove one definition. |
-| GET | `/api/agents/global` | Orchestrator singleton. |
+| GET | `/api/agents/global` | Orchestrator singleton. `is_default` is true when its definition matches the built-in default. |
 | PUT | `/api/agents/global` | Update the singleton. |
+| POST | `/api/agents/global/reset` | Remove the saved singleton override and return the built-in definition. Requires the administrator role when sign-in is enabled. |
 
 ## Model routes
 

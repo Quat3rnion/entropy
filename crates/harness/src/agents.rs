@@ -254,22 +254,31 @@ impl AgentRegistry {
                 "SELECT definition FROM agent_definitions WHERE slot = ?1",
                 [ORCHESTRATOR_SLOT],
             )?
-            .unwrap_or_else(|| AgentDefinition {
-                name: "orchestrator".into(),
-                soul_md: "# Orchestrator\n\
-                          Coordinate work. Respect project boundaries and operator approvals. \
-                          Report what you verified and what remains blocked.\n"
-                    .into(),
-                system_prompt: "You are the Entropy orchestrator. Clarify the operator's goal, \
-                                assign work within scope, and verify results before reporting \
-                                completion. Ask the operator before taking actions that require approval."
-                    .into(),
-                model: String::new(),
-                planner_model: None,
-                editor_model: None,
-                tool_allow: Vec::new(),
-                scope: AgentScope::Global,
-            }))
+            .unwrap_or_else(Self::built_in_orchestrator))
+    }
+
+    pub(crate) fn built_in_orchestrator() -> AgentDefinition {
+        AgentDefinition {
+            name: "orchestrator".into(),
+            soul_md: include_str!("../prompts/orchestrator-soul.md").into(),
+            system_prompt: include_str!("../prompts/orchestrator.md").into(),
+            model: String::new(),
+            planner_model: None,
+            editor_model: None,
+            tool_allow: Vec::new(),
+            scope: AgentScope::Global,
+        }
+    }
+
+    /// Remove the saved override so future reads use the built-in identity.
+    pub(crate) fn reset_global(&self) -> Result<(), String> {
+        self.conn()?
+            .execute(
+                "DELETE FROM agent_definitions WHERE slot = ?1",
+                [ORCHESTRATOR_SLOT],
+            )
+            .map_err(storage_error)?;
+        Ok(())
     }
 
     fn conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {

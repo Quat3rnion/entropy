@@ -1,6 +1,38 @@
 {
   "components": {
     "schemas": {
+      "AgentPhaseTarget": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "route": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "route"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "model": {
+                "type": "string"
+              },
+              "provider_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider_id",
+              "model"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Approval": {
         "properties": {
           "arguments": {},
@@ -1287,6 +1319,51 @@
         ],
         "type": "object"
       },
+      "OrchestratorDefinition": {
+        "properties": {
+          "editor_model": {
+            "$ref": "#/components/schemas/AgentPhaseTarget"
+          },
+          "is_default": {
+            "description": "True when the effective definition matches the built-in default.",
+            "type": "boolean"
+          },
+          "model": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "planner_model": {
+            "$ref": "#/components/schemas/AgentPhaseTarget"
+          },
+          "scope": {
+            "const": "global"
+          },
+          "soul_md": {
+            "type": "string"
+          },
+          "system_prompt": {
+            "type": "string"
+          },
+          "tool_allow": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "soul_md",
+          "system_prompt",
+          "model",
+          "tool_allow",
+          "scope",
+          "is_default"
+        ],
+        "type": "object"
+      },
       "PlanEntry": {
         "properties": {
           "content": {
@@ -2252,10 +2329,12 @@
       "get": {
         "parameters": [],
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/OrchestratorDefinition"
+                }
               }
             },
             "description": "Successful controller response."
@@ -2307,6 +2386,37 @@
           }
         },
         "summary": "PUT agents/global",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/agents/global/reset": {
+      "post": {
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrchestratorDefinition"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "POST agents/global/reset",
         "tags": [
           "agents"
         ]
