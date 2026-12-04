@@ -34,6 +34,7 @@ use crate::plugin_api::PluginStore;
 use crate::provider_config::{AuthStatus, ProviderConfig, ProviderStore};
 use crate::registry_index::{RegistryEndpoints, RegistryIndex};
 use crate::run_context::{RunContext, RunIdentity};
+use crate::run_wiring::RunWiring;
 use crate::scheduler::{ScheduleStore, ScheduleTarget};
 use crate::secret_store::SecretStore;
 use crate::sections::SectionStore;
@@ -895,6 +896,8 @@ impl Controller {
             }
         };
         let usage_session = attachment_scope(project_id, session_id);
+        let run_context =
+            run_context.with_wiring(RunWiring::chat(self, session_id, kind, &usage_session));
         let task_attachments: Vec<_> = attachments
             .iter()
             .map(|record| record.id.as_str())
@@ -908,11 +911,6 @@ impl Controller {
                 );
                 let options = crate::agent::RunOptions {
                     agent: Some(agent),
-                    traces: Some(self.traces.as_ref()),
-                    usage: Some(self.usage.as_ref()),
-                    usage_kind: kind,
-                    usage_session_id: Some(&usage_session),
-                    plugins: Some(self.plugins.as_ref()),
                     history: Some(&earlier),
                     user_images: &images,
                     audit_goal: Some(input),
@@ -920,17 +918,9 @@ impl Controller {
                     observer: Some(&observer),
                     editor,
                     editor_turn: message_index,
-                    sessions: session_id.map(|_| self.sessions.as_ref()),
-                    session_id,
                     initial_user_recorded: true,
                     tool_errors_to_model: true,
                     checkpoint,
-                    interactions: Some(crate::tools::InteractionContext {
-                        controller: self,
-                        card_id: None,
-                        session_id,
-                    }),
-                    interaction_wait: self.interaction_wait,
                     task_parent: Some(task_parent),
                     task_attachments: &task_attachments,
                     first_task,

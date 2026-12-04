@@ -4,6 +4,7 @@ use crate::delegation::AssignmentRecord;
 use crate::memory_graph::MemoryGraphStore;
 use crate::platform::Platform;
 use crate::profiles::Profile;
+use crate::run_wiring::RunWiring;
 use crate::tool_permissions::{ApprovalScope, PermissionSet, PermissionStore};
 use crate::tools::{ToolContext, ToolServices};
 use std::sync::Arc;
@@ -72,6 +73,7 @@ pub(crate) struct RunContext<'a> {
     allowlists: Vec<Vec<String>>,
     memory: Option<Arc<MemoryGraphStore>>,
     inherited_services: Option<ToolServices<'a>>,
+    wiring: RunWiring<'a>,
 }
 
 impl<'a> RunContext<'a> {
@@ -98,6 +100,7 @@ impl<'a> RunContext<'a> {
                 .collect(),
             memory: None,
             inherited_services: None,
+            wiring: RunWiring::default(),
         }
     }
 
@@ -243,6 +246,15 @@ impl<'a> RunContext<'a> {
 
     pub(crate) fn kind(&self) -> RunKind {
         self.kind
+    }
+
+    pub(crate) fn with_wiring(mut self, wiring: RunWiring<'a>) -> Self {
+        self.wiring = wiring;
+        self
+    }
+
+    pub(crate) fn wiring(&self) -> RunWiring<'a> {
+        self.wiring
     }
 
     pub(crate) fn prepared_memory(&self) -> Option<&Arc<MemoryGraphStore>> {

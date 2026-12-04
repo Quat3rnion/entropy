@@ -14,6 +14,7 @@ use crate::chat_model::ChatEvent;
 use crate::model_routing::{ModelTarget, PhaseTarget, RunPhase};
 use crate::provider_queue::QueuedItem;
 use crate::run_context::{RunContext, RunIdentity};
+use crate::run_wiring::RunWiring;
 use crate::tools::{ToolContext, ToolRegistry};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1504,7 +1505,7 @@ fn run_card_inner(
             focus_paths.extend(evidence.focus_paths);
         }
     }
-    let options = |read_only, phase, continue_run, focus_paths: &BTreeSet<String>| RunOptions {
+    let options = |read_only, continue_run, focus_paths: &BTreeSet<String>| RunOptions {
         agent,
         system_extra: (!profile_context.is_empty()).then_some(profile_context.as_str()),
         repo_map: Some(crate::repo_map::Focus {
@@ -1517,19 +1518,7 @@ fn run_card_inner(
             ..Default::default()
         }),
         tool_errors_to_model: read_only || controller.on_phone(),
-        phase,
         continue_run: continue_run || docker_handoff,
-        providers: Some(controller.providers.as_ref()),
-        approval_wait: run.approval_wait,
-        interaction_wait: run.approval_wait,
-        interactions: Some(crate::tools::InteractionContext {
-            controller,
-            card_id: Some(card_id),
-            session_id: Some(&session.id),
-        }),
-        lifecycle: Some(&controller.lifecycle),
-        run_id: Some(&worker.id),
-        card_attempt: phase.map(|_| worker.attempt_id.as_str()),
         route_key: Some(&card.id),
         checkpoint: (!read_only).then_some(crate::checkpoints::RunScope {
             store: &controller.checkpoints,
@@ -1537,15 +1526,9 @@ fn run_card_inner(
             card: Some((card_id, &worker.attempt_id)),
             message_index: None,
         }),
-        sessions: Some(&controller.sessions),
-        session_id: Some(&session.id),
         observer: Some(&observer),
-        traces: Some(controller.traces.as_ref()),
-        usage: Some(controller.usage.as_ref()),
-        usage_kind: crate::usage::UsageKind::Card,
         card_budget: assignment.as_ref().map(|_| (&controller.budgets, card_id)),
         deadline,
-        defer_terminal_handoff: comparing,
         environment: environment.as_ref(),
         ..RunOptions::default()
     };
@@ -1558,7 +1541,15 @@ fn run_card_inner(
     );
     let mut run_phase =
         |goal: &str, phase: Option<PhaseRequest<'_>>, read_only, focus: &BTreeSet<String>| {
-            let context = phase_context(read_only);
+            let context = phase_context(read_only).with_wiring(RunWiring::card(
+                controller,
+                card_id,
+                &session.id,
+                &worker,
+                phase.as_ref().map(|p| p.role),
+                run.approval_wait,
+                comparing,
+            ));
             let (loop_, policy) = model_loop(phase.as_ref(), &context)?;
             loop_
                 .run_with_instructions(
@@ -1568,7 +1559,6 @@ fn run_card_inner(
                     &context,
                     options(
                         read_only,
-                        phase.as_ref().map(|p| p.role),
                         phase.is_some_and(|p| p.editor_after_planner.is_some()),
                         focus,
                     ),

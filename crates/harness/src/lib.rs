@@ -87,6 +87,7 @@ pub mod registry_index;
 pub mod repo_map;
 mod run_context;
 mod run_services;
+mod run_wiring;
 pub mod sandbox;
 pub mod scheduler;
 pub mod secret_store;

@@ -12,10 +12,11 @@ use crate::chat_tools::{Failover, ProviderAdapter};
 use crate::environments::Runtime as Environment;
 use crate::lifecycle::{TerminalKind, WorkerRun};
 use crate::run_context::{RunContext, RunIdentity};
+use crate::run_wiring::RunWiring;
 use crate::sandbox::Sandbox;
 use crate::subagents::Cancellation;
 use crate::tool_call_policy::{Call, Dispatch};
-use crate::tools::{InteractionContext, ToolContext, ToolRegistry};
+use crate::tools::{ToolContext, ToolRegistry};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -598,6 +599,13 @@ impl Runtime<'_> {
         if let Some(stream) = self.stream.cloned() {
             adapter = adapter.with_observer(Arc::new(move |event| stream.event(event)));
         }
+        let phase = if planning {
+            Some(crate::model_routing::RunPhase::Planner)
+        } else if target.is_some() {
+            Some(crate::model_routing::RunPhase::Editor)
+        } else {
+            None
+        };
         let run_context = RunContext::recipe_step(
             self.identity(&agent.name, Some(&session.id)),
             &self.c.permissions,
@@ -605,7 +613,14 @@ impl Runtime<'_> {
             scope.ceilings,
             &agent.tool_allow,
             &node.recipe.tools,
-        );
+        )
+        .with_wiring(RunWiring::recipe_step(
+            self.c,
+            &self.card.id,
+            &session.id,
+            self.worker,
+            phase,
+        ));
         let ctx = self.tool_context(&run_context)?;
         let loop_ = AgentLoop::new(
             InferenceRouter::new(vec![Box::new(adapter)]),
@@ -613,31 +628,8 @@ impl Runtime<'_> {
         );
         let options = RunOptions {
             agent: Some(agent),
-            sessions: Some(&self.c.sessions),
-            session_id: Some(&session.id),
-            usage: Some(&self.c.usage),
-            usage_kind: crate::usage::UsageKind::Card,
-            lifecycle: Some(&self.c.lifecycle),
-            run_id: Some(&self.worker.id),
-            card_attempt: Some(&self.worker.attempt_id),
-            effects: Some(&self.c.effects),
-            providers: Some(self.c.providers.as_ref()),
-            plugins: Some(&self.c.plugins),
-            interactions: Some(InteractionContext {
-                controller: self.c,
-                card_id: Some(&self.card.id),
-                session_id: Some(&session.id),
-            }),
             observer: Some(&observer),
             environment: scope.environment,
-            phase: if planning {
-                Some(crate::model_routing::RunPhase::Planner)
-            } else if target.is_some() {
-                Some(crate::model_routing::RunPhase::Editor)
-            } else {
-                None
-            },
-            defer_terminal_handoff: true,
             ..Default::default()
         };
         self.set(id, json!({"state":"running","session":session.id}))?;

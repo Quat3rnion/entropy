@@ -7,9 +7,8 @@ use crate::controller::Controller;
 use crate::lifecycle::Lifecycle;
 use crate::run_context::RunContext;
 use crate::sessions::{Session, SessionRegistry};
-use crate::tools::{InteractionContext, ToolContext, ToolError, ToolRegistry, ToolResult};
+use crate::tools::{ToolContext, ToolError, ToolRegistry, ToolResult};
 use crate::types::excerpt as bounded;
-use crate::usage::UsageKind;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
@@ -254,7 +253,11 @@ impl Tasks<'_> {
                     .map_or(crate::profiles::GENERAL, |p| &p.id),
             )
             .map_err(|e| err(e.to_string()))?;
-        let card = self.options.interactions.and_then(|scope| scope.card_id);
+        let card = self
+            .context
+            .wiring()
+            .interactions
+            .and_then(|scope| scope.card_id);
         let (child, transcript_index) = self
             .controller
             .sessions
@@ -367,7 +370,12 @@ impl Tasks<'_> {
                     &agent.tool_allow,
                     &self.controller.permissions,
                 )
-                .with_inherited_services(&self.ctx.services);
+                .with_inherited_services(&self.ctx.services)
+                .with_wiring(
+                    self.context
+                        .wiring()
+                        .child(self.controller, card, &child.id),
+                );
             let schemas = schemas(self.controller, &run_context, None, false, false)?;
             let cancellation = Cancellation::new(&self.controller.sessions, &child.id);
             let (sender, receiver) = mpsc::channel();
@@ -432,21 +440,8 @@ impl Tasks<'_> {
                     );
                     let options = RunOptions {
                         agent: Some(agent),
-                        sessions: Some(&self.controller.sessions),
-                        session_id: Some(&child.id),
-                        traces: Some(&self.controller.traces),
-                        usage: Some(&self.controller.usage),
-                        usage_kind: UsageKind::Subagent,
                         system_extra: (!context.is_empty()).then_some(context.as_str()),
-                        plugins: Some(&self.controller.plugins),
-                        approval_wait: self.options.approval_wait,
-                        interaction_wait: self.options.interaction_wait,
                         environment: self.options.environment,
-                        interactions: Some(InteractionContext {
-                            controller: self.controller,
-                            card_id: card,
-                            session_id: Some(&child.id),
-                        }),
                         observer: Some(&observer),
                         tool_errors_to_model: self.options.tool_errors_to_model,
                         checkpoint: project.directory.is_some().then_some(
@@ -482,7 +477,10 @@ impl Tasks<'_> {
                     self.observer,
                     call_id,
                     &cancellation,
-                    self.options.lifecycle.zip(self.options.run_id),
+                    self.context
+                        .wiring()
+                        .lifecycle
+                        .zip(self.context.wiring().run_id),
                 );
                 run.join()
                     .map_err(|_| "subagent thread panicked".to_string())
