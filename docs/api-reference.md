@@ -407,6 +407,12 @@ See `docs/schedules.md` for target and cadence shapes.
 
 ## Sessions, runs and messaging
 
+On Linux, the messaging gateway uses Rustls and the controller host's
+certificate roots for secure WebSockets, IMAP on port 993, and implicit TLS
+SMTP on port 465. If the controller uses `SSL_CERT_FILE` or `SSL_CERT_DIR`,
+include all the certificates it must trust in the selected trust paths.
+Android's TLS configuration is unchanged.
+
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET, POST | `/api/sessions` | List or create sessions. |

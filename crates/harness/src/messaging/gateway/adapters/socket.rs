@@ -43,13 +43,33 @@ fn socket(url: &str, local: bool, allowed: impl FnOnce(&str) -> bool) -> Result<
         host,
         parsed.port_or_known_default().ok_or(Failure::Rejected)?,
     )?;
+    websocket(url, stream, !local)
+}
+
+fn websocket(url: &str, stream: TcpStream, tls: bool) -> Result<Wire, Failure> {
     let config = WebSocketConfig::default()
         .max_message_size(Some(1_000_000))
         .max_frame_size(Some(1_000_000));
-    let (mut ws, _) =
-        client_tls_with_config(url, stream, Some(config), None).map_err(|_| Failure::Rejected)?;
+    #[cfg(target_os = "linux")]
+    let connector = if tls {
+        Some(tungstenite::Connector::Rustls(
+            super::native_root_tls_config()?,
+        ))
+    } else {
+        Some(tungstenite::Connector::Plain)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let connector = {
+        let _ = tls;
+        None
+    };
+    let (mut ws, _) = client_tls_with_config(url, stream, Some(config), connector)
+        .map_err(|_| Failure::Rejected)?;
     let stream = match ws.get_mut() {
         MaybeTlsStream::Plain(s) => s,
+        #[cfg(target_os = "linux")]
+        MaybeTlsStream::Rustls(s) => s.get_mut(),
+        #[cfg(not(target_os = "linux"))]
         MaybeTlsStream::NativeTls(s) => s.get_mut(),
         _ => return Err(Failure::Rejected),
     };
@@ -57,6 +77,43 @@ fn socket(url: &str, local: bool, allowed: impl FnOnce(&str) -> bool) -> Result<
         .set_read_timeout(Some(Duration::from_millis(300)))
         .map_err(|_| Failure::Rejected)?;
     Ok(ws)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn wss_checks_native_roots_and_server_name() {
+    use super::tls_fixture::with_cert;
+
+    with_cert("wss_checks_native_roots_and_server_name", |fixture| {
+        for (host, trusted) in fixture.hosts() {
+            let (port, peer) = fixture.serve(|tls| {
+                tungstenite::accept(tls)
+                    .unwrap()
+                    .send(Message::Text(r#"{"event":"ready"}"#.into()))
+                    .unwrap();
+            });
+            let actual = websocket(
+                &format!("wss://{host}/events"),
+                timed_tcp("127.0.0.1", port).unwrap(),
+                true,
+            );
+            if trusted {
+                let mut ws = actual.unwrap();
+                assert_eq!(read(&mut ws), Ok(Some(json!({"event":"ready"}))));
+                let MaybeTlsStream::Rustls(tls) = ws.get_ref() else {
+                    panic!("expected a rustls WebSocket");
+                };
+                assert_eq!(
+                    tls.get_ref().read_timeout().unwrap(),
+                    Some(Duration::from_millis(300))
+                );
+                assert_eq!(tls.get_ref().write_timeout().unwrap(), Some(TIMEOUT));
+            } else {
+                assert!(matches!(actual, Err(Failure::Rejected)));
+            }
+            assert_eq!(peer.join().unwrap().is_some(), trusted);
+        }
+    });
 }
 
 fn write(ws: &mut Wire, value: Value) -> Result<(), Failure> {

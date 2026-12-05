@@ -4,13 +4,25 @@ use lettre::{
         header::{HeaderName, HeaderValue},
         Mailbox as Address,
     },
-    transport::smtp::authentication::Credentials,
+    transport::smtp::{authentication::Credentials, SmtpTransportBuilder},
     Message, SmtpTransport, Transport,
 };
 use mailparse::{MailAddr, MailHeaderMap, ParsedMail};
 use std::{net::TcpStream, time::Instant};
 
-type Imap = imap::Session<native_tls::TlsStream<TcpStream>>;
+#[cfg(target_os = "linux")]
+type TlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+#[cfg(not(target_os = "linux"))]
+type TlsStream = native_tls::TlsStream<TcpStream>;
+type Imap = imap::Session<TlsStream>;
+
+fn smtp_relay(config: &MailConfig, password: &str) -> Result<SmtpTransportBuilder, Failure> {
+    // relay uses implicit TLS on port 465.
+    Ok(SmtpTransport::relay(&config.smtp_host)
+        .map_err(|_| Failure::Rejected)?
+        .credentials(Credentials::new(config.address.clone(), password.into()))
+        .timeout(Some(TIMEOUT)))
+}
 
 pub trait Mailbox: Send {
     fn poll(&mut self, cursor: Option<&str>) -> Result<Poll, Failure>;
@@ -37,11 +49,7 @@ impl Email {
         smtp_pw: &str,
     ) -> Result<Self, Failure> {
         let from = config.address.parse().map_err(|_| Failure::Rejected)?;
-        let smtp = SmtpTransport::relay(&config.smtp_host)
-            .map_err(|_| Failure::Rejected)?
-            .credentials(Credentials::new(config.address.clone(), smtp_pw.into()))
-            .timeout(Some(TIMEOUT))
-            .build();
+        let smtp = smtp_relay(config, smtp_pw)?.build();
         let mailbox = Box::new(Inbox {
             host: config.imap_host.clone(),
             address: config.address.clone(),
@@ -104,12 +112,9 @@ impl Adapter for Email {
 }
 
 impl Inbox {
-    fn connect(&self) -> Result<Imap, Failure> {
-        let stream = super::socket::timed_tcp(&self.host, 993)?;
-        let tls = native_tls::TlsConnector::new()
-            .map_err(|_| Failure::Rejected)?
-            .connect(&self.host, stream)
-            .map_err(|_| Failure::Rejected)?;
+    fn connect(&self, port: u16) -> Result<Imap, Failure> {
+        let stream = super::socket::timed_tcp(&self.host, port)?;
+        let tls = imap_tls(&self.host, stream)?;
         let mut client = imap::Client::new(tls);
         client.read_greeting().map_err(|_| Failure::Rejected)?;
         client
@@ -119,7 +124,7 @@ impl Inbox {
 
     fn fetch(&mut self, cursor: Option<&str>) -> Result<Poll, Failure> {
         if self.session.is_none() {
-            self.session = Some(self.connect()?);
+            self.session = Some(self.connect(993)?);
         }
         let session = self.session.as_mut().unwrap();
         let mailbox = session.examine("INBOX").map_err(|_| Failure::Rejected)?;
@@ -166,6 +171,26 @@ impl Inbox {
         }
         Ok(batch)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn imap_tls(host: &str, mut stream: TcpStream) -> Result<TlsStream, Failure> {
+    let name = rustls::pki_types::ServerName::try_from(host)
+        .map_err(|_| Failure::Rejected)?
+        .to_owned();
+    let mut conn = rustls::ClientConnection::new(super::native_root_tls_config()?, name)
+        .map_err(|_| Failure::Rejected)?;
+    conn.complete_io(&mut stream)
+        .map_err(|_| Failure::Rejected)?;
+    Ok(rustls::StreamOwned::new(conn, stream))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn imap_tls(host: &str, stream: TcpStream) -> Result<TlsStream, Failure> {
+    native_tls::TlsConnector::new()
+        .map_err(|_| Failure::Rejected)?
+        .connect(host, stream)
+        .map_err(|_| Failure::Rejected)
 }
 
 impl Mailbox for Inbox {
@@ -228,4 +253,126 @@ fn parse_mail(uid: &str, bytes: &[u8], me: &str) -> Option<Inbound> {
         route: user,
         content: Input::Text(text),
     })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::messaging::gateway::adapters::tls_fixture::with_cert;
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    fn reply<S: Read + Write>(peer: &mut BufReader<S>, text: &str) {
+        peer.get_mut().write_all(text.as_bytes()).unwrap();
+        peer.get_mut().flush().unwrap();
+    }
+
+    fn command(peer: &mut impl BufRead) -> String {
+        let mut line = String::new();
+        assert_ne!(peer.read_line(&mut line).unwrap(), 0);
+        line
+    }
+
+    #[test]
+    fn imap_tls_checks_native_roots_and_server_name() {
+        with_cert("imap_tls_checks_native_roots_and_server_name", |fixture| {
+            for (host, trusted) in fixture.hosts() {
+                let (port, peer) = fixture.serve(|tls| {
+                    let mut peer = BufReader::new(tls);
+                    reply(&mut peer, "* OK fixture ready\r\n");
+                    assert_eq!(
+                        command(&mut peer),
+                        "a1 LOGIN \"bot@example.test\" \"imap-fixture\"\r\n"
+                    );
+                    reply(&mut peer, "a1 OK login\r\n");
+                    assert_eq!(command(&mut peer), "a2 EXAMINE \"INBOX\"\r\n");
+                    reply(
+                        &mut peer,
+                        "* 0 EXISTS\r\n* OK [UIDVALIDITY 7] valid\r\n\
+                         * OK [UIDNEXT 42] next\r\na2 OK [READ-ONLY] examine\r\n",
+                    );
+                });
+                let inbox = Inbox {
+                    host: host.into(),
+                    address: "bot@example.test".into(),
+                    password: "imap-fixture".into(),
+                    next_poll: Instant::now(),
+                    session: None,
+                };
+                let actual = inbox.connect(port);
+                if trusted {
+                    let mailbox = actual.unwrap().examine("INBOX").unwrap();
+                    assert_eq!(
+                        (mailbox.uid_validity, mailbox.uid_next),
+                        (Some(7), Some(42))
+                    );
+                } else {
+                    assert!(matches!(actual, Err(Failure::Rejected)));
+                }
+                assert_eq!(peer.join().unwrap().is_some(), trusted);
+            }
+        });
+    }
+
+    #[test]
+    fn smtp_tls_checks_native_roots_and_server_name() {
+        with_cert("smtp_tls_checks_native_roots_and_server_name", |fixture| {
+            for (host, trusted) in fixture.hosts() {
+                let (port, peer) = fixture.serve(|tls| {
+                    let mut peer = BufReader::new(tls);
+                    // The fixture speaks SMTP only after the TLS handshake (no STARTTLS).
+                    reply(&mut peer, "220 loopback fixture\r\n");
+                    assert!(command(&mut peer).starts_with("EHLO "));
+                    reply(&mut peer, "250-loopback\r\n250 AUTH PLAIN\r\n");
+                    assert_eq!(
+                        command(&mut peer),
+                        "AUTH PLAIN AGJvdEBleGFtcGxlLnRlc3QAc210cC1maXh0dXJl\r\n"
+                    );
+                    reply(&mut peer, "235 authenticated\r\n");
+                    assert!(command(&mut peer).starts_with("MAIL FROM:<bot@example.test>"));
+                    reply(&mut peer, "250 sender ok\r\n");
+                    assert!(command(&mut peer).starts_with("RCPT TO:<user@example.test>"));
+                    reply(&mut peer, "250 recipient ok\r\n");
+                    assert_eq!(command(&mut peer), "DATA\r\n");
+                    reply(&mut peer, "354 continue\r\n");
+                    let mut mail = String::new();
+                    loop {
+                        let line = command(&mut peer);
+                        if line == ".\r\n" {
+                            break;
+                        }
+                        mail.push_str(&line);
+                    }
+                    reply(&mut peer, "250 saved\r\n");
+                    assert_eq!(command(&mut peer), "QUIT\r\n");
+                    reply(&mut peer, "221 bye\r\n");
+                    mail
+                });
+                let config = MailConfig {
+                    address: "bot@example.test".into(),
+                    imap_host: host.into(),
+                    smtp_host: host.into(),
+                };
+                let mut email = Email::new(&config, "imap-fixture", "smtp-fixture").unwrap();
+                email.smtp = smtp_relay(&config, "smtp-fixture")
+                    .unwrap()
+                    .port(port)
+                    .build();
+                let result = email.send(&Delivery {
+                    key: "smtp-tls-fixture".into(),
+                    route: "user@example.test".into(),
+                    text: "secure fixture message".into(),
+                    buttons: vec![],
+                });
+                if trusted {
+                    assert_eq!(result, Ok(()));
+                    let mail = peer.join().unwrap().unwrap();
+                    assert!(mail.contains("Message-ID: <smtp-tls-fixture@entropy.invalid>"));
+                    assert!(mail.contains("secure fixture message"));
+                } else {
+                    assert_eq!(result, Err(Failure::Unknown));
+                    assert!(peer.join().unwrap().is_none());
+                }
+            }
+        });
+    }
 }

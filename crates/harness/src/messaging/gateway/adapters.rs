@@ -1,6 +1,8 @@
 mod email;
 mod matrix;
 mod socket;
+#[cfg(all(test, target_os = "linux"))]
+mod tls_fixture;
 
 pub use email::{Email, Mailbox};
 pub use matrix::Matrix;
@@ -12,6 +14,21 @@ use serde_json::{json, Value};
 use std::io::Read;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+#[cfg(target_os = "linux")]
+fn native_root_tls_config() -> Result<std::sync::Arc<rustls::ClientConfig>, Failure> {
+    use rustls::{crypto::aws_lc_rs, ClientConfig, RootCertStore};
+    use std::sync::Arc;
+
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| Failure::Rejected)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
 
 pub(super) fn open(
     platform: Platform,
