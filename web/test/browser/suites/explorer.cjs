@@ -140,6 +140,11 @@ module.exports = suite('explorer', [
   }},
   {name: 'WRITE enroll through the picker: cancel, enroll a checkout, then confirm a plain folder for another project', writes: true, allowResourceErrors: true, needs: ['fs'], fn: async t => {
     const second = t.data.fsRoots.map(r => r + '/second-checkout')[0], plain = t.data.fsRoots[0] + '/plain-folder'; await api('GET', '/fs/browse?path=' + second).catch(() => { throw new Skip('fixture second-checkout missing'); });
+    const enrollmentPosts = [];
+    t.page.on('request', request => {
+      const path = new URL(request.url()).pathname;
+      if (request.method() === 'POST' && /^\/api\/projects(?:\/[^/]+\/location)?$/.test(path)) enrollmentPosts.push(path);
+    });
     const name = uniq('Picker project'); await t.open(); await t.openCreateForm(); await t.createForm().getByRole('button', {name: 'Enroll existing checkout'}).click(); await t.createForm().getByRole('button', {name: 'New project'}).click(); await t.createForm().getByRole('textbox', {name: 'Project name'}).fill(name);
     const choose = async (path, form = t.createForm()) => { await form.getByRole('button', {name: 'Browse...'}).click(); const dlg = t.page.getByRole('dialog'); await dlg.getByRole('button', {name: 'Roots', exact: true}).click(); await dlg.getByRole('list', {name: 'Allowed roots'}).getByRole('button').first().click(); await dlg.getByRole('list', {name: /^Directories in/}).getByRole('button', {name: path.split('/').pop(), exact: true}).click(); await dlg.getByRole('button', {name: 'Choose this directory'}).click(); };
     await choose(plain); await t.createForm().getByRole('button', {name: 'Create and enroll'}).click();
@@ -147,8 +152,13 @@ module.exports = suite('explorer', [
     assert.equal((await api('GET', '/projects')).filter(p => p.name === name).length, 0);
     assert.equal((await api('GET', '/fs/enrollment?path=' + encodeURIComponent(plain))).kind, 'plain');
     await choose(second); await t.createForm().getByRole('button', {name: 'Create and enroll'}).click();
+    const checkout = t.createForm().getByRole('group', {name: 'Confirm checkout enrollment'});
+    await checkout.getByRole('checkbox', {name: 'Create AGENTS.md if missing'}).uncheck();
+    assert.deepEqual(enrollmentPosts, [], 'enrollment sent a POST before confirmation');
+    await checkout.getByRole('button', {name: 'Create and enroll'}).click();
     await t.page.locator('.note.ok', {hasText: name}).waitFor();
     const same = (await api('GET', '/projects')).filter(p => p.name === name); assert.equal(same.length, 1); assert.equal(same[0].directory, second); await t.shot('ex-enrolled-via-picker.png');
+    assert.equal((await api('GET', '/fs/enrollment?path=' + encodeURIComponent(second))).agents_md, 'missing');
     const dest = await api('POST', '/projects', {name: uniq('Plain folder project')});
     await t.open({view: 'settings', project: dest.id});
     await t.page.locator('.cc-nav').getByRole('button', {name: 'Project location'}).click();

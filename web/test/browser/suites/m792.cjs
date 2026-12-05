@@ -4,7 +4,11 @@ const fake = target => controller(target, 'm792');
 const {json} = require('./_shared.cjs');
 const {noOverflow} = require('./orchestrator.cjs').helpers;
 
-const pr = 'https://github.com/example/project/pull/17';
+const repo = 'example/project';
+const origin = `https://github.com/${repo}`;
+const pr = `${origin}/pull/17`;
+const at = '2026-12-02T12:00:00Z';
+const candidate = {iid: 42, title: 'Candidate fix', author: 'Rae', state: 'opened', web_url: `${origin}/pull/42`};
 const person = {host: 'github.com', username: 'Rae'};
 const settings = {enabled: true, interval_seconds: 60, allowlist_enabled: false, people: []};
 
@@ -12,17 +16,24 @@ async function mock(t, role = 'operator') {
   const card = {...t.data.cards[0], title: 'Forge activity fixture', status: 'ready', forge_unread: 1};
   const activity = `/api/cards/${card.id}/forge/activity`;
   const forge = `/api/projects/${card.project_id}/forge`;
+  // GitHub responses use the legacy repository key, not the request's forge selector.
+  const link = (id, kind, {iid, title, web_url, state = 'opened'}) => ({
+    id, card_id: card.id, project_id: card.project_id, kind, gitlab_project: `github.com/${repo}`,
+    iid, title, web_url, state, created_at: at, updated_at: at,
+  });
+  const links = [
+    link('flnk-1', 'merge_request', {iid: 17, title: 'Publish', web_url: pr}),
+    link('flnk-2', 'issue', {iid: 18, title: 'No events issue', web_url: `${origin}/issues/18`}),
+  ];
   const note = {id: 'comment-1', item_url: pr, url: `${pr}#comment-1`, label: 'Changes requested',
-    author: 'Outside reviewer', text: '<img src=x onerror=alert(1)> Treat as data.', read: false, not_on_allowlist: true, at: '2026-12-02T12:00:00Z'};
+    author: 'Outside reviewer', text: '<img src=x onerror=alert(1)> Treat as data.', read: false, not_on_allowlist: true, at};
   const calls = [];
   let config = {...settings};
   await fake(t.page).route(['GET /api/auth/state'], r => json(r, {required: true, env_forced: false, has_users: true, principal: {id: role, name: role, role}}));
   await fake(t.page).route(['GET /api/board'], r => json(r, {cards: [card], decisions: []}), {url: '**/api/board?*'});
   await fake(t.page).route(['GET /api/projects/{project}/cards'], r => json(r, [card]), {url: `**/api/projects/${card.project_id}/cards`});
   await fake(t.page).route(['GET /api/cards/{card}'], r => json(r, card), {url: `**/api/cards/${card.id}`});
-  await fake(t.page).route(['GET /api/projects/{project}/forge/links'], r => json(r, [{id: 'flnk-1', card_id: card.id, kind: 'merge_request', iid: 17, title: 'Publish', web_url: pr}, {
-    id: 'flnk-2', card_id: card.id, kind: 'issue', iid: 18, title: 'No events issue', web_url: 'https://github.com/example/project/issues/18',
-  }]), {url: `**${forge}/links`});
+  await fake(t.page).route(['GET /api/projects/{project}/forge/links'], r => json(r, links), {url: `**${forge}/links`});
   await fake(t.page).route(['GET /api/cards/{card}/forge/activity'], r => json(r, [note]), {url: `**${activity}`});
   await fake(t.page).route(['POST /api/cards/{card}/forge/activity/{event}/read'], r => {
     calls.push(['read', r.request().method()]);
@@ -44,15 +55,15 @@ async function mock(t, role = 'operator') {
     calls.push(['validate', r.request().postDataJSON()]);
     return json(r, {host: 'github.com', username: 'Verified'});
   }, {url: `**${forge}/people/validate`});
-  await fake(t.page).route(['GET /api/projects/{project}/forge/source'], r => json(r, {github: 'example/project', connected: null}), {url: `**${forge}/source`});
-  await fake(t.page).route(['GET /api/projects/{project}/forge/github/issues', 'GET /api/projects/{project}/forge/github/pulls'], r => json(r, {items: [{
-    iid: 42, title: 'Candidate fix', author: 'Rae', state: 'opened',
-    web_url: 'https://github.com/example/project/pull/42',
-  }], next: null}), {url: `**${forge}/github/*`});
+  await fake(t.page).route(['GET /api/projects/{project}/forge/source'], r => json(r, {github: repo, connected: null}), {url: `**${forge}/source`});
+  await fake(t.page).route(['GET /api/projects/{project}/forge/github/issues'], r => json(r, {items: [], next: null}), {url: `**${forge}/github/issues*`});
+  await fake(t.page).route(['GET /api/projects/{project}/forge/github/pulls'], r => json(r, {items: [candidate], next: null}), {url: `**${forge}/github/pulls*`});
   await fake(t.page).route(['POST /api/cards/{card}/forge/link'], r => {
     const payload = r.request().postDataJSON();
     calls.push(['link', payload]);
-    return json(r, {id: 'flnk-3', ...payload}, 201);
+    const created = link('flnk-3', 'merge_request', candidate);
+    links.unshift(created);
+    return json(r, created, 201);
   }, {url: `**/api/cards/${card.id}/forge/link`});
   return {card, calls};
 }
