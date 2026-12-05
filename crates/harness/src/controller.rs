@@ -78,6 +78,13 @@ pub struct ScheduleRun {
     pub at: chrono::DateTime<chrono::Utc>,
 }
 
+#[derive(Default)]
+pub(crate) struct ChatSelection<'a> {
+    pub provider_id: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub route_key: Option<&'a str>,
+}
+
 pub struct Controller {
     pub(crate) platform: crate::platform::PlatformCapabilities,
     sandbox_warmup: std::sync::OnceLock<bool>,
@@ -576,8 +583,7 @@ impl Controller {
                     &schedule.project_id,
                     None,
                     text,
-                    None,
-                    None,
+                    ChatSelection::default(),
                     &[],
                     None,
                     UsageKind::Schedule,
@@ -2224,6 +2230,27 @@ impl Controller {
         })
     }
 
+    fn explicit_chat_target(
+        &self,
+        provider_id: Option<&str>,
+        model: &str,
+    ) -> Result<ProviderConfig, String> {
+        let id = provider_id.ok_or("Select a provider for this model.")?;
+        let mut provider = self
+            .explicit_model_provider(id)
+            .ok_or("The selected chat provider is not available.")?;
+        if model.trim().is_empty()
+            || model.starts_with("capability:")
+            || model.contains(char::is_control)
+            || (provider.auth.oauth_preset() == Some("codex") && model == "codex-auto-review")
+            || (provider.model != model && !provider.models.iter().any(|id| id == model))
+        {
+            return Err("The selected provider does not offer this model for chat.".into());
+        }
+        provider.model = model.to_owned();
+        Ok(provider)
+    }
+
     fn command_targets(
         &self,
         project_id: &str,
@@ -2484,8 +2511,11 @@ impl Controller {
             project_id,
             session_id,
             input,
-            provider_id,
-            route_key,
+            ChatSelection {
+                provider_id,
+                route_key,
+                ..Default::default()
+            },
             &[],
             None,
             None,
@@ -2508,8 +2538,11 @@ impl Controller {
             project_id,
             session_id,
             input,
-            provider_id,
-            route_key,
+            ChatSelection {
+                provider_id,
+                route_key,
+                ..Default::default()
+            },
             &[],
             Some(sink),
             None,
@@ -2548,8 +2581,7 @@ impl Controller {
         project_id: &str,
         session_id: Option<&str>,
         input: &str,
-        provider_id: Option<&str>,
-        route_key: Option<&str>,
+        selection: ChatSelection<'_>,
         attachments: &[ChatAttachment],
         sink: Option<&mut dyn FnMut(chat_model::ChatEvent)>,
         profile_id: Option<&str>,
@@ -2558,8 +2590,7 @@ impl Controller {
             project_id,
             session_id,
             input,
-            provider_id,
-            route_key,
+            selection,
             attachments,
             sink,
             UsageKind::Chat,
@@ -2574,8 +2605,7 @@ impl Controller {
         project_id: &str,
         session_id: Option<&str>,
         input: &str,
-        provider_id: Option<&str>,
-        route_key: Option<&str>,
+        selection: ChatSelection<'_>,
         attachments: &[ChatAttachment],
         sink: Option<&mut dyn FnMut(chat_model::ChatEvent)>,
         kind: UsageKind,
@@ -2587,8 +2617,7 @@ impl Controller {
             session_id,
             input,
             Some(input),
-            provider_id,
-            route_key,
+            selection,
             attachments,
             sink,
             kind,
@@ -2610,8 +2639,7 @@ impl Controller {
             Some(session_id),
             quoted,
             None,
-            None,
-            None,
+            ChatSelection::default(),
             &[],
             None,
             UsageKind::Chat,
@@ -2627,8 +2655,7 @@ impl Controller {
         session_id: Option<&str>,
         input: &str,
         native_input: Option<&str>,
-        provider_id: Option<&str>,
-        route_key: Option<&str>,
+        selection: ChatSelection<'_>,
         attachments: &[ChatAttachment],
         mut sink: Option<&mut dyn FnMut(chat_model::ChatEvent)>,
         kind: UsageKind,
@@ -2910,12 +2937,21 @@ impl Controller {
                     },
                 )
             });
-            let targets = direct_targets.or_else(|| match binding {
-                Some(binding) => self.command_targets(project_id, binding),
-                None => self.profile_targets(&profile, provider_id, route_key),
-            });
+            let targets = match (
+                direct_targets,
+                binding,
+                &profile.config.model,
+                selection.model,
+            ) {
+                (Some(targets), ..) => Ok(Some(targets)),
+                (None, Some(binding), ..) => Ok(self.command_targets(project_id, binding)),
+                (None, None, None, Some(model)) => self
+                    .explicit_chat_target(selection.provider_id, model)
+                    .map(|provider| Some((provider, Vec::new()))),
+                _ => Ok(self.profile_targets(&profile, selection.provider_id, selection.route_key)),
+            };
             match targets {
-                Some((provider, remaining)) => {
+                Ok(Some((provider, remaining))) => {
                     // Only operator-approved skills the message names with $skill
                     // are loaded, bounded, and framed as guidance data.
                     let mut skill_context = String::new();
@@ -3043,12 +3079,16 @@ impl Controller {
                         }
                     }
                 }
-                None => {
+                Ok(None) => {
                     let message = if let Some(binding) = binding {
                         format!("No usable model for command binding: {binding}")
                     } else {
                         "No usable model is configured for chat. Add a provider and a model route with key \"orchestrator\" in Control Center.".to_string()
                     };
+                    response.error = Some(message.clone());
+                    response.text = message;
+                }
+                Err(message) => {
                     response.error = Some(message.clone());
                     response.text = message;
                 }

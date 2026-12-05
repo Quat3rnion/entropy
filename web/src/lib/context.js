@@ -3,6 +3,8 @@
 // helpers turn a snapshot into the meter's label, percent and tone. They are pure, so node tests cover the formatting and thresholds.
 // Unknown stays unknown: a missing snapshot is "not measured", a missing window is "limit unknown", never 0.
 
+import {parseTarget} from './routing.js';
+
 export const WARN_AT = 0.75;
 export const BAD_AT = 0.9;
 export const COMPACT_AT = 0.75;
@@ -123,6 +125,7 @@ export function pickerTarget(sel, routes, providers, chatRoute, lastModel = '') 
   const ps = Array.isArray(providers) ? providers : [], rs = Array.isArray(routes) ? routes : [];
   const prov = id => ps.find(p => p.id === id);
   const fromTarget = (t, via, extra = {}) => { const p = prov(t?.provider_id); return {provider: p?.name || t?.provider_id || '', model: t?.model || '', providerId: t?.provider_id || '', via, window: windowOf(ps, t?.provider_id, t?.model), ...extra}; };
+  if (sel?.startsWith('model:')) { const t = parseTarget(sel.slice(6)); if (t && prov(t.provider_id)) return fromTarget(t, 'provider'); }
   if (sel?.startsWith('provider:')) { const p = prov(sel.slice(9)); if (p) return {provider: p.name || p.id, model: p.model || '', providerId: p.id, via: 'provider', window: windowOf(ps, p.id, p.model)}; }
   if (sel?.startsWith('route:')) { const r = rs.find(x => x.key === sel.slice(6)); if (r) return fromTarget(r.primary, 'route', {route: r.key}); }
   if (chatRoute?.primary) return fromTarget(chatRoute.primary, 'chat-route', {route: chatRoute.key});

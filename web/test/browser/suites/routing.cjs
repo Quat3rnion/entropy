@@ -155,6 +155,32 @@ module.exports = suite('routing', [
   }},
 
   // ================= Chat: selector =================
+  {name: 'chat selector: switch between discovered Codex models in a recorded General chat without saving a route', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    const session = SESS('ses-codex', 'Recorded General chat');
+    const provider = {...PROV[0], id: 'prv-codex', name: 'Codex', auth: {type: 'oauth', preset: 'codex'}, model: '',
+      models: ['gpt-a', 'gpt-b', 'capability:vision:gpt-a', 'codex-auto-review'], context_windows: {'gpt-a': 128000, 'gpt-b': 64000}};
+    const routes = fakeRoutes(t); authFake(t, [provider]);
+    const chat = chatWith(t, b => answer(`Reply to ${b.input}`, b.model), {sessions: [session],
+      transcript: {[session.id]: [{role: 'user', text: 'Earlier input', at: session.created_at}]}});
+    await chatOpen(t); await pick(t, 'Record in session', /Recorded General chat/);
+    await conv(t).getByText('Earlier input', {exact: true}).waitFor();
+    const combo = await openCombo(t, 'Model for this chat');
+    await t.shot(`codex-options-${t.vpName}.png`);
+    assert.deepEqual(await t.page.getByRole('listbox').locator('.o-l').allTextContents(), ['Codex / gpt-a', 'Codex / gpt-b']);
+    for (const [i, model, context] of [[0, 'gpt-a', '128k'], [1, 'gpt-b', '64k']]) {
+      if (i) await openCombo(t, 'Model for this chat');
+      await combo.fill(model); await combo.press('Enter');
+      assert.equal(await t.page.locator('[data-picker-label]').innerText(), `Codex · ${model}`);
+      assert.equal(await t.page.locator('[data-model-window]').innerText(), `${context} context`);
+      assert.equal(chat.calls.length, i, 'selecting a model must not send input');
+      await combo.press('Escape');
+      await send(t, `Turn ${i + 1}`);
+      await conv(t).getByText(`Reply to Turn ${i + 1}`, {exact: true}).waitFor();
+      assert.deepEqual(chat.calls[i], H.chatBody(t, {session_id: session.id, provider_id: provider.id, model, input: `Turn ${i + 1}`}));
+    }
+    assert.equal(chat.calls.length, 2); assert.deepEqual(routes.posts, []);
+    assert.ok(await conv(t).getByText('Earlier input', {exact: true}).isVisible()); await noOverflow(t);
+  }},
   {name: 'chat selector: lists routes and enabled providers from the controller (a disabled provider is not offered), says what it sends, and sends nothing extra when no model is chosen', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
     const st = await chatSetup(t); await H.reveal(t, 'Model for this chat'); await modelSel(t).waitFor(); assert.match(await t.page.locator('[data-model-note]').innerText(), /No model chosen: the controller picks one itself[\s\S]*1 disabled provider is not listed/);
     const o = await listed(t, 'Model for this chat'); assert.equal(o.length, 3); assert.match(o[0], /Route orchestrator global route \| big-1 \+2 fallbacks/); assert.match(o[1], /Main OpenAI \/ big-1 direct provider \| OpenAI-compatible/); assert.match(o[2], /Claude host \/ claude-x direct provider \| Anthropic Messages/);

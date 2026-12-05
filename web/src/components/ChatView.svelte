@@ -78,7 +78,7 @@
   const turns = $derived(ui.chat[key] ?? []);
   const catalogLine = $derived(specialist ? `${scopedSkills?.length ?? 0} skills granted to ${activeProfile.name}.` : scopedSkills ? `${commands ? `${commands.length} commands` : 'Type / to load commands'}, ${scopedSkills.length} skills${tools && !toolErr ? ` and ${tools.length} tools` : ''} from the controller.` : '');
   const modelOpts = $derived(chatModelOptions((routes ?? []).filter(r => !r.project_id || r.project_id === ui.project), providers));
-  const modelSel = $derived(ui.chatModel[ui.project] ?? '');
+  const modelSel = $derived(modelOpts.find(o => o.value === ui.chatModel[ui.project])?.value ?? '');
   const disabledCount = $derived((providers ?? []).filter(p => !p.enabled).length);
   const ready = $derived(readinessView(ui.readiness));
   const sessionChoices = $derived(sessionOptions(sessions));
@@ -470,10 +470,10 @@
   <ChatPop label="Model and route" bind:open={modelOpen} btnLabel="Model: {targetLabel}. Change model or route" title={targetTitle} data-model-pop>
     {#snippet button()}<span class="truncate cpop-v" data-picker-label>{targetLabel}</span>{/snippet}
     <div class="cp-sec">
-      <span class="c-lab"><span class="eyebrow">Model</span><InfoNote topic="the chat model" data-model-note>{modelSel ? (modelSel.startsWith('route:') ? 'Sent as route_key: the controller uses the first usable target of this route. When none is usable, it tries the orchestrator route, the route of this project, then the first enabled provider with credentials and a default model.' : 'Sent as provider_id: this provider answers directly, with no fallback. If it is disabled or has no credentials, the controller answers with an error.') : 'No model chosen: the controller picks one itself (the orchestrator route, the route of this project, then the first enabled provider with credentials and a default model). With none of these it answers with an error.'}{#if noRoutes}{' '}This controller has no model routes (HTTP 404), so only direct providers are listed.{/if}{#if disabledCount}{' '}{disabledCount} disabled {disabledCount === 1 ? 'provider is' : 'providers are'} not listed.{/if}</InfoNote>
+      <span class="c-lab"><span class="eyebrow">Model</span><InfoNote topic="the chat model" data-model-note>{#if modelSel.startsWith('model:')}The next message uses this provider and model, with no fallback. The saved route and provider default stay unchanged.{:else if modelSel.startsWith('route:')}Sent as route_key: the controller uses the first usable target of this route. When none is usable, it tries the orchestrator route, the route of this project, then the first enabled provider with credentials and a default model.{:else if modelSel}Sent as provider_id: this provider answers directly, with no fallback. If it is disabled or has no credentials, the controller answers with an error.{:else}No model chosen: the controller picks one itself (the orchestrator route, the route of this project, then the first enabled provider with credentials and a default model). With none of these it answers with an error.{/if}{#if noRoutes}{' '}This controller has no model routes (HTTP 404), so only direct providers are listed.{/if}{#if disabledCount}{' '}{disabledCount} disabled {disabledCount === 1 ? 'provider is' : 'providers are'} not listed.{/if}</InfoNote>
         {#if target.via !== 'default'}<span class="faint xs" data-model-window>{windowText(target.window)}</span>{/if}</span>
       <div class="c-model" data-model-select><Combo label="Model for this chat" hideLabel bind:value={() => modelSel, v => (ui.chatModel[ui.project] = v)} options={modelOpts} clearable loading={routes === null && providers === null && !modelErr}
-        empty="No model route and no enabled provider is loaded. The controller decides, and says if it has no model." placeholder="Model: controller default" /></div>
+        empty="No route or chat model is available to select. The controller decides which model to use." placeholder="Model: controller default" /></div>
     </div>
     <ChatRouteSwitch {routes} {providers} error={routesErr} absent={noRoutes} onsaved={reloadRoutes} />
   </ChatPop>

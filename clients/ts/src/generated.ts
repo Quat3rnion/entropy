@@ -19754,6 +19754,8 @@ export interface components {
                 write: boolean;
             };
             input: string;
+            /** @description Exact selectable model ID on provider_id for this turn. Does not change the provider default or saved routes. */
+            model?: string;
             profile_id?: string;
             project_id: string;
             provider_id?: string;

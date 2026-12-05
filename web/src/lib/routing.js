@@ -92,19 +92,29 @@ export function moveItem(list, from, to) {
   const next = [...list]; const [x] = next.splice(from, 1); next.splice(to, 0, x); return next;
 }
 
-// ---- chat selector: one value, "route:<key>" or "provider:<id>" or "" (the controller decides) ----
+// ---- chat selector: a saved route, a provider default, an exact provider/model, or auto ----
 export const CHAT_NONE = '';
+const chatModelUsable = (p, model) => typeof model === 'string' && model.trim() !== '' &&
+  !model.startsWith('capability:') && !/\p{Cc}/u.test(model) &&
+  !(p.auth?.type === 'oauth' && p.auth.preset === 'codex' && model === 'codex-auto-review');
 export function chatModelOptions(routes, providers) {
   const out = [];
   for (const r of routes ?? []) out.push({value: `route:${r.key}`, label: `Route ${r.key}`, sub: `${r.project_id ? 'project route' : 'global route'} | ${r.primary.model}${r.fallbacks?.length ? ` +${r.fallbacks.length} ${r.fallbacks.length === 1 ? 'fallback' : 'fallbacks'}` : ''}`, keywords: `route ${r.key} ${r.primary.model}`});
-  for (const p of providers ?? []) if (p.enabled) out.push({value: `provider:${p.id}`, label: `${p.name} / ${p.model}`, sub: `direct provider | ${protocolLabel(protocolOf(p))}`, keywords: `provider direct ${p.name} ${p.model}`});
+  for (const p of providers ?? []) {
+    if (!p.enabled) continue;
+    for (const model of new Set([p.model, ...(Array.isArray(p.models) ? p.models : [])])) {
+      if (!chatModelUsable(p, model)) continue;
+      const value = model === p.model ? `provider:${p.id}` : `model:${targetValue({provider_id: p.id, model})}`;
+      out.push({value, label: `${p.name || p.id} / ${model}`, sub: `direct provider | ${protocolLabel(protocolOf(p))}`, keywords: `provider direct ${p.name} ${model}`});
+    }
+  }
   return out;
 }
 // The fields POST /api/chat accepts for the choice. A choice that is not in the loaded options sends nothing.
 export function chatModelFields(value, options) {
   if (!value || !(options ?? []).some(o => o.value === value)) return {};
   const [kind, ...rest] = value.split(':'), id = rest.join(':');
-  return kind === 'route' ? {route_key: id} : kind === 'provider' ? {provider_id: id} : {};
+  return kind === 'route' ? {route_key: id} : kind === 'provider' ? {provider_id: id} : kind === 'model' ? parseTarget(id) ?? {} : {};
 }
 
 // ---- the answering model on a turn ----

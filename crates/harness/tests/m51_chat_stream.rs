@@ -5,6 +5,7 @@
 use harness::chat_model::{self, ChatEvent, ChatMessage};
 use harness::controller::Controller;
 use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
+use serde_json::{json, Value};
 use std::io::Read;
 use std::sync::Arc;
 use tiny_http::{Header, Response, Server};
@@ -178,6 +179,118 @@ fn stream_route_emits_server_sent_events() {
         serde_json::from_str(done.trim_end()).expect("done carries the response JSON");
     assert_eq!(response["text"], "Hello");
     assert_eq!(response["thinking"], "Think hard.");
+}
+
+#[test]
+fn recorded_chat_can_select_an_exact_catalogue_model_without_a_default() {
+    let upstream = Server::http("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", upstream.server_addr());
+    let models_sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = models_sent.clone();
+    std::thread::spawn(move || {
+        while let Some(mut request) = upstream
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .unwrap()
+        {
+            let payload: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            recorded.lock().unwrap().push(payload["model"].clone());
+            request
+                .respond(
+                    Response::from_string(OPENAI_STREAM).with_header(
+                        Header::from_bytes("Content-Type", "text/event-stream").unwrap(),
+                    ),
+                )
+                .unwrap();
+        }
+    });
+    let dir = Controller::scratch("m51-explicit-model");
+    let controller = Arc::new(Controller::open_fixture(&dir, 1).unwrap());
+    let project = controller.board.create_project("chat fixture").unwrap();
+    let mut provider = controller
+        .providers
+        .create(
+            "fixture",
+            ProviderKind::Local,
+            "temporary",
+            Some(&endpoint),
+            AuthSource::None,
+        )
+        .unwrap();
+    provider.models = vec!["model-one".into(), "model-two".into()];
+    controller.providers.upsert(&provider).unwrap();
+    // Seed the shape saved by OAuth discovery without requiring credentials.
+    rusqlite::Connection::open(dir.join("providers.db"))
+        .unwrap()
+        .execute(
+            "UPDATE providers SET model = '' WHERE id = ?1",
+            [&provider.id],
+        )
+        .unwrap();
+
+    let api = Arc::new(harness::server::Api::new(controller));
+    let listener = Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.server_addr());
+    std::thread::spawn(move || api.serve_bound(listener).unwrap());
+    let http = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .unwrap();
+    let post = |route: &str, body: &Value| {
+        http.post(format!("{base}{route}"))
+            .json(body)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+    };
+    let stream = |body: &Value| -> Value {
+        let sse = post("/api/chat/stream", body).text().unwrap();
+        let (_, data) = sse.split_once("event: done\ndata: ").expect(&sse);
+        serde_json::from_str(data).unwrap()
+    };
+    let failed = stream(&json!({
+        "project_id": project.id, "provider_id": provider.id, "profile_id": "general",
+        "input": "first turn", "record_session": true
+    }));
+    assert!(failed["error"]
+        .as_str()
+        .unwrap()
+        .contains("No usable model"));
+    assert!(models_sent.lock().unwrap().is_empty());
+
+    let mut next = json!({
+        "project_id": project.id, "provider_id": provider.id, "session_id": failed["session_id"],
+        "input": "next turn", "model": "model-two"
+    });
+    let answer = stream(&next);
+    assert_eq!(answer["text"], "Hello", "{answer}");
+    assert_eq!(*models_sent.lock().unwrap(), [json!("model-two")]);
+
+    next["model"] = json!("unknown-model");
+    let refused: Value = post("/api/chat", &next).json().unwrap();
+    assert!(refused["error"]
+        .as_str()
+        .unwrap()
+        .contains("does not offer"));
+    assert_eq!(*models_sent.lock().unwrap(), [json!("model-two")]);
+
+    next["model"] = json!("model-one");
+    let answer: Value = post("/api/chat", &next).json().unwrap();
+    assert_eq!(answer["text"], "Hello", "{answer}");
+    assert_eq!(
+        *models_sent.lock().unwrap(),
+        [json!("model-two"), json!("model-one")]
+    );
+    let saved: Value = http
+        .get(format!("{base}/api/providers"))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(saved[0]["model"], "");
 }
 
 /// A provider that sends its first chunk, then waits for the test. Raw

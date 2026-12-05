@@ -32,6 +32,11 @@ Following OpenChamber's chat patterns, the composer supports:
 - Enter to send, Shift+Enter for a newline, Ctrl/Cmd+Enter to send, Up and Down
   for history, and Ctrl+N/P, Enter/Tab and Escape in pickers.
 
+Use the model button under the composer to select a specific provider and
+model, or a saved route. The next message uses that choice in the current
+chat. This does not change the provider default or a saved route, or resend
+an earlier message. A profile with its own model keeps that binding.
+
 ## Custom slash commands
 
 Put Markdown files in `.entropy/commands` in the project directory, or in

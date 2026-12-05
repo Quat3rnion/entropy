@@ -394,6 +394,10 @@
           "input": {
             "type": "string"
           },
+          "model": {
+            "description": "Exact selectable model ID on provider_id for this turn. Does not change the provider default or saved routes.",
+            "type": "string"
+          },
           "profile_id": {
             "type": "string"
           },

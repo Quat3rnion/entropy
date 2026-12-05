@@ -59,6 +59,17 @@ test('a turn keeps model and error; an answer with a model is never an echo; an 
   assert.equal(makeTurn('x', {text: 'y', model: '  ', error: ''}).model, null);
 });
 
+test('chat choices preserve provider defaults and send only distinct usable discovered targets', () => {
+  const p = {...P[0], models: ['big-1', 'owner/small:1', 'owner/small:1']};
+  const codex = {id: 'oauth', name: 'Codex', enabled: true, model: 'codex-auto-review', auth: {type: 'oauth', preset: 'codex'},
+    models: ['codex-auto-review', 'capability:tools', ' \t', 'bad\nid', 'small']};
+  const opts = chatModelOptions([], [p, codex, {...codex, id: 'empty', model: ' ', models: []}, {...p, id: 'off', enabled: false}]);
+  assert.deepEqual(opts.map(o => o.label), ['Main / big-1', 'Main / owner/small:1', 'Codex / small']);
+  assert.deepEqual(opts.map(o => chatModelFields(o.value, opts)), [
+    {provider_id: 'prv-1'}, {provider_id: 'prv-1', model: 'owner/small:1'}, {provider_id: 'oauth', model: 'small'}]);
+  assert.deepEqual(chatModelFields(opts[1].value, chatModelOptions([], [{...p, models: []}])), {});
+});
+
 test('route model choices include the models the controller discovered, once, and mark them', () => {
   const ps = [{id: 'p', name: 'P', model: 'm1', models: ['m1', 'm2', 'm3'], enabled: true}]; const o = modelOptions(ps, 'p'); assert.deepEqual(o.map(x => x.value), ['m1', 'm2', 'm3']); assert.match(o[1].sub, /discovered from the provider endpoint/); assert.deepEqual(modelOptions(ps, 'p', 'old').map(x => x.value), ['m1', 'm2', 'm3', 'old']); assert.deepEqual(modelOptions([{id: 'q', model: 'x'}], 'q').map(x => x.value), ['x']);
 });

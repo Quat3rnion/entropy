@@ -2,7 +2,7 @@
 //! the handler is a plain function so parity can be tested without a socket.
 
 use crate::chat_attachments::ChatAttachment;
-use crate::controller::Controller;
+use crate::controller::{ChatSelection, Controller};
 use crate::dispatch::Decision;
 use crate::verifier::CheckOutcome;
 use serde_json::{json, Value};
@@ -26,6 +26,18 @@ mod transfers;
 
 use routes::Inner;
 use routes::Socket;
+
+fn chat_selection(payload: &Value) -> Result<ChatSelection<'_>, &'static str> {
+    let model = match payload.get("model") {
+        Some(value) => Some(value.as_str().ok_or("model must be a string")?),
+        None => None,
+    };
+    Ok(ChatSelection {
+        provider_id: payload["provider_id"].as_str(),
+        model,
+        route_key: payload["route_key"].as_str(),
+    })
+}
 
 #[doc(hidden)]
 pub use openapi::{document as openapi_document, excluded_operations as openapi_exclusions};
@@ -2052,6 +2064,10 @@ impl Api {
                     Ok(value) => value,
                     Err(err) => return bad(&err.to_string()),
                 };
+                let selection = match chat_selection(&payload) {
+                    Ok(selection) => selection,
+                    Err(err) => return bad(err),
+                };
                 let attachments = match self.chat_attachments(&payload) {
                     Ok(records) => records,
                     Err(err) => return bad(&err),
@@ -2060,8 +2076,7 @@ impl Api {
                     payload["project_id"].as_str().unwrap_or(""),
                     payload["session_id"].as_str(),
                     payload["input"].as_str().unwrap_or(""),
-                    payload["provider_id"].as_str(),
-                    payload["route_key"].as_str(),
+                    selection,
                     &attachments,
                     None,
                     payload["profile_id"].as_str(),
@@ -4722,6 +4737,13 @@ impl Api {
         emit: &mut dyn FnMut(&str),
     ) -> Result<(), String> {
         let frame = |event: &str, data: &Value| format!("event: {event}\ndata: {data}\n\n");
+        let selection = match chat_selection(payload) {
+            Ok(selection) => selection,
+            Err(err) => {
+                emit(&frame("error", &json!(err)));
+                return Err(err.into());
+            }
+        };
         let created = (|| -> Result<_, String> {
             Ok(
                 if payload["session_id"].as_str().is_none() && payload["record_session"] == true {
@@ -4769,8 +4791,7 @@ impl Api {
                 .as_str()
                 .or_else(|| created.as_ref().map(|session| session.id.as_str())),
             payload["input"].as_str().unwrap_or(""),
-            payload["provider_id"].as_str(),
-            payload["route_key"].as_str(),
+            selection,
             attachments,
             Some(&mut forward),
             crate::usage::UsageKind::Chat,

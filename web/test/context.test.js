@@ -1,5 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import {chatModelOptions} from '../src/lib/routing.js';
 import {fmtTokens, ratio, percentText, toneOf, contextView, contextFacts, normalize, chatContextPath, fromEvent, cardContexts, windowOf, windowText, pickerTarget, pickerText, activeSkills, dropSkill} from '../src/lib/context.js';
 
 const SNAP = {scope: 'chat', scope_id: 'prj-1', model: 'halogen-v2-abliterated', tokens: 4248, window: 262144, estimated: false, compactions: 0, recorded_at: '2026-12-01T23:49:47Z'};
@@ -109,4 +110,12 @@ test('active skills come from $name tokens the catalog knows; dropSkill removes 
   assert.equal(dropSkill('$release go', 'release'), 'go');
   assert.equal(dropSkill('a $release-x b', 'release'), 'a $release-x b');
   assert.equal(dropSkill('x $code-review', 'code-review'), 'x ');
+});
+
+test('the quick picker shows the selected provider, discovered model and its own window', () => {
+  const providers = [{id: 'p', name: 'Local', enabled: true, model: 'large', models: ['owner/small:1'], context_windows: {large: 32000, 'owner/small:1': 8000}}];
+  const value = chatModelOptions([], providers).find(o => o.label === 'Local / owner/small:1')?.value;
+  const choice = pickerTarget(value, [], providers, null);
+  assert.equal(pickerText(choice), 'Local · owner/small:1');
+  assert.equal(choice.window, 8000);
 });

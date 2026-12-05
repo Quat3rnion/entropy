@@ -79,12 +79,17 @@ guards, so a crashed run cannot wedge a provider. Limits live in
 
 ## Chat inference
 
-`POST /api/chat` accepts optional `provider_id` and `route_key`. A conversational
-message is sent to the resolved provider with remembered context in the system
-prompt. The response reports the answering `model` and records token and
-latency usage. A missing or failed model produces a non-null `error`; it never
-produces a fabricated reply. Slash commands keep deterministic control
-responses and report no model.
+`POST /api/chat` and `POST /api/chat/stream` accept optional `provider_id`,
+`model`, and `route_key`. Give a `provider_id` and a selectable model ID from
+that provider to use the exact model, even if the provider has no default.
+This turn does not fall back to a route or change saved settings. With
+`provider_id` alone, the controller uses the provider's default model.
+A profile or custom command with its own binding keeps that binding.
+A conversational message goes to the resolved provider with remembered
+context in the system prompt. The response reports the answering `model`
+and records token and latency usage. A missing or failed model produces a
+non-null `error`, not a fabricated reply. Built-in slash commands report no
+model.
 
 | Method | Path | Purpose |
 | --- | --- | --- |

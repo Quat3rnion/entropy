@@ -13,7 +13,7 @@ Add an inference provider before you assign a card that needs a model. Provider 
 1. Sign in to Entropy as an Operator, Admin, or Owner. Open **Control Center → Providers → Add provider** and select a preset that uses sign-in.
 2. Select **Start sign-in** and complete the provider's steps. You do not need to enter or select a model.
 3. Check the provider card. Entropy adds the provider after it obtains a model list. **Provider** means the list came from the provider API. **models.dev** means Entropy used its cached catalogue and did not verify access for your account. Neither source verifies chat inference.
-4. To use a model in Chat, select it in a model route. Sign-in does not set a default model for a new provider. Signing in again keeps the existing default.
+4. To use a model in Chat, open the model picker below the message box. Select a provider and model, or select a saved route. The next message uses that choice without changing the default. Sign-in does not set a default model for a new provider. Signing in again keeps the existing default.
 
 If no relevant model list is available from either source, Entropy does not add the provider.
 
