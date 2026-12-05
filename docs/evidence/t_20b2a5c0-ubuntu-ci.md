@@ -118,6 +118,9 @@ podman exec -e TMPDIR=/arboretum/ci-tmp entropy-ubuntu-ci bash -euc '
   cp "$tools"/{package.json,package-lock.json,.npmrc} "$TMPDIR/tools/"
   chown -R ubuntu:ubuntu "$TMPDIR/tools"
   runuser -u ubuntu -- env PATH="$prefix/bin:$PATH" npm --prefix "$TMPDIR/tools" ci --ignore-scripts
+  install -m 0755 "$TMPDIR/tools/node_modules/@ast-grep/cli-linux-x64-gnu/ast-grep" \
+    /usr/local/bin/ast-grep
+  /usr/local/bin/ast-grep --version
 '
 
 podman exec -d -e TMPDIR=/arboretum/ci-tmp entropy-ubuntu-ci \
@@ -143,6 +146,12 @@ Run the exact CI Rust commands. Use the current pins and flags from
 `.github/workflows/ci.yml` if they change. Run focused targets first if you
 are debugging one failure.
 
+For GitHub run `47473102469`, `m35_tooling` and `m68_formatters` each failed
+one test when `ast-grep` was only on the runner's `PATH` under `node_modules`.
+On Ubuntu 24.04.5, both targets passed all 18 tests after the byte-identical
+locked binary was installed under `/usr/local/bin`. The offline pricing check
+reported zero unexpected requests before and after the change.
+
 ```bash
 /home/quaternion/Projects/agent-resource-guarding/bin/build-gate.sh quiet \
   podman exec -u ubuntu \
@@ -152,7 +161,6 @@ are debugging one failure.
   -e CARGO_INCREMENTAL=0 -e CARGO_BUILD_JOBS=2 -e ENTROPY_REQUIRE_DOCKER=1 \
   entropy-ubuntu-ci bash -ec '
     export PATH=/opt/hostedtoolcache/node/24.23.0/x64/bin:$PATH
-    export PATH="$TMPDIR/tools/node_modules/@ast-grep/cli-linux-x64-gnu:$PATH"
     . "$HOME/.cargo/env"
     cargo fmt --all -- --check
     python3 scripts/test-rust-offline-pricing.py \

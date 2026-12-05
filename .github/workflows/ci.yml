@@ -122,9 +122,10 @@ jobs:
             npm --prefix "$package" audit signatures
             npm --prefix "$package" audit --audit-level=high
           done
-          ast_grep="$PWD/tools/ci/node_modules/@ast-grep/cli-linux-x64-gnu"
-          "$ast_grep/ast-grep" --version
-          printf '%s\n' "$ast_grep" >> "$GITHUB_PATH"
+          # The worker mounts /usr read-only, not the checkout's node_modules.
+          ast_grep="$PWD/tools/ci/node_modules/@ast-grep/cli-linux-x64-gnu/ast-grep"
+          sudo install -m 0755 "$ast_grep" /usr/local/bin/ast-grep
+          /usr/local/bin/ast-grep --version
       - name: Check the web panel
         working-directory: web
         run: |
