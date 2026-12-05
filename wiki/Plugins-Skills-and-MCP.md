@@ -11,4 +11,6 @@ Plugins run in a sandbox by default. Native process mode needs a separate, highe
 
 Treat registry content as third-party input. A preview is not proof that a package is safe. Remove access when an extension is no longer needed.
 
+Use the [Entropy task skills](https://github.com/Quat3rnion/entropy/blob/main/docs/skills-and-mcp.md#entropy-task-skills) to help an agent install, operate, or change Entropy. Read a skill directly in a coding agent, or review and pin it in Entropy's **Skills Hub**. Skills do not grant tool permissions.
+
 For the full safety model, see [Skills, MCP servers and plugins](https://github.com/Quat3rnion/entropy/blob/main/docs/skills-and-mcp.md) and the [Plugin API](https://github.com/Quat3rnion/entropy/blob/main/docs/plugin-api.md).

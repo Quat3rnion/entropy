@@ -46,6 +46,7 @@ installed candidate.
 - [Kanban workflow](docs/kanban-workflow.md) and [controller settings](docs/settings.md)
 - [Model providers](docs/providers.md) and [agents and models](docs/agents-and-models.md)
 - [HTTP API](docs/api-reference.md) and [plugin API](docs/plugin-api.md)
+- [Agent skills for setup, operation, and development](docs/skills-and-mcp.md#entropy-task-skills)
 
 Entropy uses the [Apache License 2.0](LICENSE). Follow the
 [security reporting instructions](SECURITY.md) to report a vulnerability.

@@ -6,7 +6,7 @@ Entropy has three different extension concepts. They are not interchangeable.
 | --- | --- | --- | --- |
 | Skill | A SKILL.md knowledge document. | No. It is text. | Skills page |
 | MCP server | An external tool server. | Yes, only after an operator trusts it. | MCP servers page |
-| Plugin | Sandboxed Lua hook code with capability grants. | Yes, inside a sandbox. | Plugins page |
+| Plugin | Inline Lua hooks or a Rust or TypeScript package. | Yes, with runtime-specific isolation and approved capability grants. | Plugins page |
 
 The stored catalog behind skills and MCP servers still uses the
 `/api/extensions` routes. The web UI does not present them as one umbrella.
@@ -26,6 +26,38 @@ An active skill is used in two ways:
 
 A skill that is untrusted, disabled or not named is never loaded. Skills that
 agents create with `skill_manage` start untrusted in the same way.
+
+### Entropy task skills
+
+The repository's [`skills/`](../skills/) directory contains workflows for
+agents that help people use or change Entropy. Use the revision that matches
+the Entropy version you are working on.
+
+| Skill | Use for |
+| --- | --- |
+| [`entropy-setup`](../skills/entropy-setup/SKILL.md) | Install Entropy, connect a client, and check first-run readiness. |
+| [`entropy-admin`](../skills/entropy-admin/SKILL.md) | Check a controller, verify a release, and plan an upgrade, backup, or recovery. |
+| [`entropy-configure`](../skills/entropy-configure/SKILL.md) | Configure providers, model routes, agents, profiles, and project policies. |
+| [`entropy-workflow`](../skills/entropy-workflow/SKILL.md) | Plan, run, verify, and review a card or approved host operation. |
+| [`entropy-develop`](../skills/entropy-develop/SKILL.md) | Change Entropy source, API contracts, or the panel. |
+| [`entropy-extensions`](../skills/entropy-extensions/SKILL.md) | Develop plugins, write skills, or integrate MCP servers. |
+
+An external coding agent can read the relevant `SKILL.md` directly, or load
+its directory through the agent's skill loader. Entropy does not load these
+files automatically. To use them in Entropy, sign in as an Operator or higher
+if sign-in is on:
+
+1. Put the reviewed `skills/` directory on the controller host. In the
+   project, open **Skills → Skills Hub → Catalogue sources**. Select
+   **Local directory**, enter the absolute path to that `skills/` directory,
+   then select **Add source** and **Refresh source**.
+2. Select the intended **Skill profile**. In **Catalogue**, select
+   **Preview skill**. Review the exact text and findings before you select
+   **Install pinned skill**. Check the version and profile in **Pinned skills**.
+3. Choose that profile in Chat and name the skill, for example
+   `$entropy-configure`, in a message. A pin supplies guidance, not new tool
+   permissions. To stop using it, revoke the profile grant or uninstall it
+   from **Pinned skills**.
 
 ### Browsing skills.sh
 
@@ -92,8 +124,8 @@ Import is available only for official registry entries.
 
 ## Plugins
 
-Plugins are covered in `docs/plugin-api.md`. They are a separate runtime from
-skills and MCP servers, with their own grants and receipts.
+See the [plugin API and SDK guide](plugin-api.md) for Lua, Wasm, and native
+process runtimes. Plugins have their own grants and receipts.
 
 ## First-run checklist
 
