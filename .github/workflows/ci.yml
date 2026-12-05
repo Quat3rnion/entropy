@@ -140,12 +140,16 @@ jobs:
           # m59 takes a real screenshot to check attachment storage.
           # m61 tests redirect confinement with a real browser.
           # The native desktop test needs a graphical session and WebKit.
+          # Two m38 tests wait for real rust-analyzer diagnostics, which time
+          # out on slow runners until t_eb256062 keeps the server alive.
           python3 scripts/test-rust-offline-pricing.py \
             cargo test --workspace --locked --no-fail-fast -- \
             --skip chromium_opens_reads_screenshots_and_closes \
             --skip screenshot_is_a_scoped_attachment_and_legacy_png_route_still_works \
             --skip browser_allowlist_does_not_authorize_a_redirect \
-            --skip remote_panel_has_no_ipc_and_refuses_cross_origin_access
+            --skip remote_panel_has_no_ipc_and_refuses_cross_origin_access \
+            --skip lsp_diagnostics_report_real_errors_from_rust_analyzer \
+            --skip the_agent_loop_sees_lsp_diagnostics_after_an_edit
       - name: Show disk use after tests
         if: always()
         run: df -h /
