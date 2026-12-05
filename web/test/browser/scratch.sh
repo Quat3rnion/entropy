@@ -20,6 +20,7 @@ printf '%s\n' '{"fixture":{"models":{}}}' >"$SCRATCH_DIR/state/models-dev.json"
 # Fixture checkouts for the Files view and the path picker. The controller may browse only inside FS_ROOT.
 FS_ROOT="$SCRATCH_DIR/fs"; CHECKOUT="$FS_ROOT/checkout"
 mkdir -p "$CHECKOUT/src/lib" "$CHECKOUT/docs" "$CHECKOUT/empty" "$CHECKOUT/my dir" "$FS_ROOT/second-checkout" "$FS_ROOT/plain-folder/nested"
+printf 'Keep these notes.\n' > "$FS_ROOT/plain-folder/notes.txt"
 git init -q "$CHECKOUT"; git init -q "$FS_ROOT/second-checkout"
 printf '# Fixture\n\nA small project for the file explorer.\n' > "$CHECKOUT/README.md"
 printf 'fn main() {\n    println!("hello");\n}\n' > "$CHECKOUT/src/main.rs"; printf 'pub fn util() -> u32 { 7 }\n' > "$CHECKOUT/src/lib/util.rs"

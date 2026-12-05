@@ -100,7 +100,7 @@ operations! {
         ("POST", "/api/projects/clone", Operator),
     }
     PostProjectsProjectLocation {
-        ("POST", "/api/projects/{project}/location", Operator),
+        ("POST", "/api/projects/{project}/location", Operator, Json("ProjectLocation"), "200", "Project"),
     }
     GetProjectsProjectCards {
         ("GET", "/api/projects/{project}/cards", Viewer, NoBody, "200", "Card[]"),
@@ -815,6 +815,9 @@ operations! {
     }
     GetFsBrowse {
         ("GET", "/api/fs/browse", Viewer),
+    }
+    GetFsEnrollment {
+        ("GET", "/api/fs/enrollment", Operator, NoBody, "200", "FolderEnrollment" ; query ["path"]),
     }
     GetFsProject {
         ("GET", "/api/fs/project", Viewer),

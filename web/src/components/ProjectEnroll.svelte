@@ -3,8 +3,9 @@
   import SshNote from './SshNote.svelte';
   import Combo from './Combo.svelte';
   import PathField from './PathField.svelte';
+  import EnrollDirectoryAction from './EnrollDirectoryAction.svelte';
   import {put} from '../lib/api.js';
-  import {ui, createProject, cloneProject, createAndLocate, locateProject, projectRows} from '../lib/store.svelte.js';
+  import {ui, need, createProject, cloneProject, createAndLocate, locateProject, projectRows} from '../lib/store.svelte.js';
   import {sshUrlProblem, projectOptions} from '../lib/format.js';
   let {wide = false} = $props();
   let mode = $state('create'), name = $state(''), url = $state(''), dir = $state(''), target = $state(''), which = $state('existing');
@@ -12,6 +13,8 @@
   const modes = $derived(phone ? [['create', 'Create', 'Create empty project'], ['clone', 'Clone', 'Clone from HTTPS remote']] :
     [['create', 'Create', 'Create empty project'], ['enroll', 'Enroll', 'Enroll existing checkout'], ['clone', 'Clone', 'Clone from SSH remote']]);
   const rows = $derived(projectRows().rows);
+  let enrollment = $state();
+  const enrollmentNeed = $derived(need('POST', '/projects/id/location') || (which === 'new' && need('POST', '/projects')) || '');
   const urlBad = $derived(phone ? httpsProblem(url) : sshUrlProblem(url));
   const needsName = $derived(mode === 'create' || mode === 'clone' || (mode === 'enroll' && which === 'new'));
   const ready = $derived(!ui.busy && (!needsName || name.trim())
@@ -44,9 +47,14 @@
     let ok = false;
     if (mode === 'create') ok = await createProject(name);
     else if (mode === 'clone') ok = await cloneProject(name, url);
-    else if (which === 'new') ok = await createAndLocate(name, dir);
-    else ok = await locateProject(target, dir, rows.find(r => r.id === target)?.name);
+    else { await enrollment?.review(); return; }
     if (ok) { name = url = dir = ''; target = ''; }
+  }
+  async function enroll(initializeGit) {
+    const ok = which === 'new'
+      ? await createAndLocate(name, dir, initializeGit, project => { target = project.id; which = 'existing'; })
+      : await locateProject(target, dir, rows.find(r => r.id === target)?.name, initializeGit);
+    if (ok) { name = dir = target = ''; }
   }
 </script>
 
@@ -69,7 +77,7 @@
       <label class="field"><span>{mode === 'clone' ? 'Name for the cloned project' : 'Project name'}</span><input bind:value={name} required autocomplete="off"></label>
     {/if}
     {#if mode === 'enroll'}
-      <PathField label="Checkout directory on the controller host" bind:value={dir} hint="Choose an existing Git checkout from the allowed roots. The controller checks that it is a Git checkout and reads its branch." />
+      <PathField label="Directory on the controller host" bind:value={dir} hint="Choose a Git checkout or a plain folder. A plain folder needs your confirmation before Git is initialized." />
     {/if}
     {#if mode === 'clone'}
       <label class="field"><span>{phone ? 'HTTPS remote' : 'SSH remote'}</span>
@@ -89,7 +97,13 @@
       {#if phone}<p class="hint">Creates a private workspace on this phone.</p>
       {:else}<p class="hint">No directory yet.<InfoNote topic="empty projects">Creates an empty project with no directory. Enroll a checkout later from Control Center.</InfoNote></p>{/if}
     {/if}
-    <button class="btn small primary" disabled={!ready}>{ui.busy ? 'Working...' : mode === 'create' ? 'Create project' : mode === 'enroll' ? (which === 'new' ? 'Create and enroll' : 'Enroll checkout') : 'Clone and create'}</button>
+    {#if mode === 'enroll'}
+      {#key JSON.stringify([dir, which, target, name, ui.project])}
+        <EnrollDirectoryAction bind:this={enrollment} directory={dir} label={which === 'new' ? 'Create and enroll' : 'Enroll checkout'} {ready} requiredRole={enrollmentNeed} onenroll={enroll} />
+      {/key}
+    {:else}
+      <button class="btn small primary" disabled={!ready}>{ui.busy ? 'Working...' : mode === 'create' ? 'Create project' : 'Clone and create'}</button>
+    {/if}
     {#if mode === 'clone' && ui.busy}<p class="hint" role="status">Git is cloning on the controller host. This can take a while.</p>{/if}
   </form>
 

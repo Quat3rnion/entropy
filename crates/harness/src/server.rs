@@ -2494,6 +2494,13 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
+            GetFsEnrollment => {
+                let path = query_param_text(path, "path").unwrap_or_default();
+                match self.controller.folder_enrollment(&path) {
+                    Ok(kind) => ok(json!({"kind": kind})),
+                    Err(err) => bad(&err),
+                }
+            }
             GetFsProject => {
                 let project_id = query_param(path, "project").unwrap_or_default();
                 let rel = query_param(path, "path").unwrap_or_default();
@@ -2574,6 +2581,19 @@ impl Api {
                     Err(err) => return bad(&err.to_string()),
                 };
                 let directory = payload["directory"].as_str().unwrap_or("");
+                match payload.get("initialize_git") {
+                    Some(Value::Bool(true)) => {
+                        return match self
+                            .controller
+                            .initialize_project_folder(project_id, directory)
+                        {
+                            Ok(project) => ok(json!(project)),
+                            Err(err) => bad(&err),
+                        };
+                    }
+                    None | Some(Value::Bool(false)) => {}
+                    _ => return bad("initialize_git must be a boolean"),
+                }
                 match crate::git_projects::locate(&self.controller.board, project_id, directory) {
                     Ok(project) => ok(json!(project)),
                     Err(err) => bad(&err.to_string()),
@@ -5293,6 +5313,7 @@ fn phone_endpoint_forbidden(method: &str, parts: &[&str]) -> bool {
         | ["api", "projects", _, "environment" | "environments" | "runbooks" | "forge" | "location" | "repo-map", ..]
         | ["api", "cards", _, "environment" | "best-of", ..]
         | ["api", "chat", "editor", ..]
+        | ["api", "fs", "enrollment"]
         | ["api", "cards", _, "publish", "retry" | "abandon"] => true,
         ["api", "plugins", id, ..] if method != "GET" => *id != crate::web_search::bundled::ID,
         ["api", "plugins"] => method != "GET",

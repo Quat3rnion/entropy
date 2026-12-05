@@ -2,12 +2,14 @@
 
 Enroll a project before you create cards for a repository. The controller uses the selected project to scope work, tools, profiles, and forge links.
 
-1. Open Control Center and choose Project location. Create a project or enroll an existing checkout. Expected result: the project appears in the project selector.
-2. Confirm that the checkout belongs to the repository you intend to change. Use the panel's project controls to inspect its location. Expected result: the project points to the correct local checkout.
+1. To create a project or enroll a folder, use the **Projects** page. To set the folder for the current project, open **Control Center → Project location**. Use **Browse** to select a folder from the controller's allowed roots.
+2. Submit the enrollment form. If the folder is a Git checkout, Entropy enrolls it as is. If it is not in a Git repository, review the path, then select **Initialize Git and enroll**. Git uses its configured default branch. Existing files stay in place; Entropy does not stage files, create a commit, or add a remote. Check that the project points to the selected folder.
 3. Review the project's sandbox, network, and tool permissions. Expected result: the project permits only the work and network access you intend.
 4. To link GitLab, open the GitLab settings for the project. Enter the GitLab project and default branch, and set the name of the host environment variable that holds the token. Expected result: Entropy verifies the token and displays its account name.
 5. Link or import an issue or merge request from the project's forge view. Expected result: the controller creates a card or link in this project.
 6. Review imported text before you use it as instructions. Expected result: remote text remains ordinary, untrusted project data.
+
+If you initialize a folder, create the first Git commit before you use features that require a commit or a worktree. If enrollment fails after Git initialization, check the folder before you retry. If it is now a checkout, enroll it as is.
 
 For GitLab, use a personal access token with `api` scope. Store its value in the controller host environment under the configured variable name. Entropy does not store that token in project state.
 

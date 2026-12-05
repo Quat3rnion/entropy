@@ -180,15 +180,22 @@ impl FileExplorer {
 
     /// Browse directories inside one of the allowed picker roots.
     pub fn browse(&self, absolute: &str) -> Result<Vec<FsEntry>, FsError> {
+        let target = self.browse_path(absolute)?;
+        self.list_dir(&target, |path| path.to_string_lossy().to_string())
+    }
+
+    pub(crate) fn browse_path(&self, absolute: &str) -> Result<PathBuf, FsError> {
         let candidate = PathBuf::from(absolute);
         let root = self
             .roots
             .iter()
             .find(|root| candidate.starts_with(root))
-            .cloned()
             .ok_or_else(|| FsError::Escape(absolute.to_string()))?;
-        let target = self.contained(&root, &candidate)?;
-        self.list_dir(&target, |path| path.to_string_lossy().to_string())
+        let target = self.contained(root, &candidate)?;
+        if !target.starts_with(root) {
+            return Err(FsError::Escape(absolute.to_string()));
+        }
+        Ok(target)
     }
 
     pub fn roots(&self) -> Vec<String> {

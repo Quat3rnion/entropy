@@ -353,21 +353,23 @@ export async function cloneProject(name, gitUrl) {
 }
 
 // Associate an existing checkout with a project the controller already has.
-export const locateProject = (id, directory, label = '') => submit(async () => {
-  const p = await post(`/projects/${enc(id)}/location`, {directory: directory.trim()});
+const enrollDirectory = (id, directory, initializeGit) => post(`/projects/${enc(id)}/location`,
+  initializeGit === true ? {directory, initialize_git: true} : {directory});
+export const locateProject = (id, directory, label = '', initializeGit = false) => submit(async () => {
+  const p = await enrollDirectory(id, directory, initializeGit);
   await refreshProjects();
   return p;
 }, p => `Enrolled ${p.directory ?? directory.trim()}${p.default_branch ? ` on branch ${p.default_branch}` : ''}.`, label || shortId(id));
 
 // Create a project, then enroll a checkout. Two controller calls; if the second fails the
 // project exists without a location and the error says so.
-export async function createAndLocate(name, directory) {
+export async function createAndLocate(name, directory, initializeGit = false, onPartial) {
   if (ui.busy) return false;
   ui.busy = true; ui.failure = ''; ui.notice = '';
   let created = null;
   try {
     created = await post('/projects', {name: name.trim()});
-    const p = await post(`/projects/${enc(created.id)}/location`, {directory: directory.trim()});
+    const p = await enrollDirectory(created.id, directory, initializeGit);
     await refreshProjects(); openProject(p.id, p.name);
     ui.notice = `Created ${p.name} and enrolled ${p.directory ?? directory.trim()}${p.default_branch ? ` on branch ${p.default_branch}` : ''}.`;
     ui.receipts = pushReceipt(ui.receipts, makeReceipt(true, ui.notice, name.trim()));
@@ -375,7 +377,7 @@ export async function createAndLocate(name, directory) {
   } catch (e) {
     ui.failure = created ? `Project ${created.name} (${shortId(created.id)}) was created, but enrolling the directory failed: ${e.message}` : e.message;
     ui.receipts = pushReceipt(ui.receipts, makeReceipt(false, ui.failure, name.trim()));
-    if (created) await refreshProjects();
+    if (created) { await refreshProjects(); onPartial?.(created); }
     return false;
   } finally { ui.busy = false; }
 }

@@ -793,6 +793,21 @@
         ],
         "type": "object"
       },
+      "FolderEnrollment": {
+        "properties": {
+          "kind": {
+            "enum": [
+              "checkout",
+              "plain"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
       "Health": {
         "properties": {
           "event_log": {
@@ -1732,6 +1747,21 @@
           "id",
           "name",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "ProjectLocation": {
+        "properties": {
+          "directory": {
+            "type": "string"
+          },
+          "initialize_git": {
+            "description": "Initialize a plain folder inside the controller browse roots before enrollment. Omit or set to false to enroll an existing checkout.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "directory"
         ],
         "type": "object"
       },
@@ -7347,6 +7377,45 @@
           }
         },
         "summary": "GET fs/browse",
+        "tags": [
+          "fs"
+        ]
+      }
+    },
+    "/api/fs/enrollment": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FolderEnrollment"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "GET fs/enrollment",
         "tags": [
           "fs"
         ]
@@ -13154,16 +13223,20 @@
         "requestBody": {
           "content": {
             "application/json": {
-              "schema": {}
+              "schema": {
+                "$ref": "#/components/schemas/ProjectLocation"
+              }
             }
           },
-          "required": false
+          "required": true
         },
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/Project"
+                }
               }
             },
             "description": "Successful controller response."

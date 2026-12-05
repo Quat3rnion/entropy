@@ -138,13 +138,28 @@ module.exports = suite('explorer', [
     await t.page.locator('form.narrow').getByRole('button', {name: 'Browse...'}).click(); const dlg = t.page.getByRole('dialog'); await dlg.getByRole('list', {name: 'Allowed roots'}).waitFor(); await dlg.getByRole('list', {name: 'Allowed roots'}).getByRole('button').first().click();
     await dlg.getByRole('list', {name: /^Directories in/}).waitFor(); await dlg.getByRole('button', {name: 'Choose this directory'}).click(); assert.ok(!(await t.page.locator('form.narrow .btn.primary').isDisabled()));
   }},
-  {name: 'WRITE enroll through the picker: a Git checkout is accepted, a plain folder is refused with the controller error', writes: true, allowResourceErrors: true, needs: ['fs'], fn: async t => {
+  {name: 'WRITE enroll through the picker: cancel, enroll a checkout, then confirm a plain folder for another project', writes: true, allowResourceErrors: true, needs: ['fs'], fn: async t => {
     const second = t.data.fsRoots.map(r => r + '/second-checkout')[0], plain = t.data.fsRoots[0] + '/plain-folder'; await api('GET', '/fs/browse?path=' + second).catch(() => { throw new Skip('fixture second-checkout missing'); });
     const name = uniq('Picker project'); await t.open(); await t.openCreateForm(); await t.createForm().getByRole('button', {name: 'Enroll existing checkout'}).click(); await t.createForm().getByRole('button', {name: 'New project'}).click(); await t.createForm().getByRole('textbox', {name: 'Project name'}).fill(name);
-    const choose = async path => { await t.createForm().getByRole('button', {name: 'Browse...'}).click(); const dlg = t.page.getByRole('dialog'); await dlg.getByRole('button', {name: 'Roots', exact: true}).click(); await dlg.getByRole('list', {name: 'Allowed roots'}).getByRole('button').first().click(); await dlg.getByRole('list', {name: /^Directories in/}).getByRole('button', {name: path.split('/').pop(), exact: true}).click(); await dlg.getByRole('button', {name: 'Choose this directory'}).click(); };
-    await choose(plain); assert.equal(await t.createForm().locator('output.pf-out').innerText(), plain); await t.createForm().locator('form[aria-label="Enroll existing checkout"] .btn.primary').click(); const bad = t.page.locator('.note.bad[role=alert]'); await bad.waitFor(); assert.match(await bad.innerText(), /git failed|not a git/i); assert.equal(await t.page.locator('.note.ok').count(), 0);
-    await t.page.getByRole('button', {name: 'Dismiss'}).first().click(); await choose(second); await t.createForm().locator('form[aria-label="Enroll existing checkout"] .btn.primary').click(); await t.page.locator('.note.ok', {hasText: 'Accepted.'}).waitFor();
-    const same = (await api('GET', '/projects')).filter(p => p.name === name); assert.equal(same.length, 2, 'the refused attempt leaves a project without a directory, as the error says'); assert.ok(same.some(p => p.directory === second) && same.some(p => !p.directory)); await t.shot('ex-enrolled-via-picker.png');
+    const choose = async (path, form = t.createForm()) => { await form.getByRole('button', {name: 'Browse...'}).click(); const dlg = t.page.getByRole('dialog'); await dlg.getByRole('button', {name: 'Roots', exact: true}).click(); await dlg.getByRole('list', {name: 'Allowed roots'}).getByRole('button').first().click(); await dlg.getByRole('list', {name: /^Directories in/}).getByRole('button', {name: path.split('/').pop(), exact: true}).click(); await dlg.getByRole('button', {name: 'Choose this directory'}).click(); };
+    await choose(plain); await t.createForm().getByRole('button', {name: 'Create and enroll'}).click();
+    await t.createForm().getByRole('button', {name: 'Cancel', exact: true}).click();
+    assert.equal((await api('GET', '/projects')).filter(p => p.name === name).length, 0);
+    assert.equal((await api('GET', '/fs/enrollment?path=' + encodeURIComponent(plain))).kind, 'plain');
+    await choose(second); await t.createForm().getByRole('button', {name: 'Create and enroll'}).click();
+    await t.page.locator('.note.ok', {hasText: name}).waitFor();
+    const same = (await api('GET', '/projects')).filter(p => p.name === name); assert.equal(same.length, 1); assert.equal(same[0].directory, second); await t.shot('ex-enrolled-via-picker.png');
+    const dest = await api('POST', '/projects', {name: uniq('Plain folder project')});
+    await t.open({view: 'settings', project: dest.id});
+    await t.page.locator('.cc-nav').getByRole('button', {name: 'Project location'}).click();
+    const form = t.page.locator('form.narrow'); await choose(plain, form);
+    await form.getByRole('button', {name: 'Enroll checkout'}).click();
+    await form.getByRole('button', {name: 'Initialize Git and enroll'}).click();
+    await t.page.locator('.note.ok', {hasText: plain}).waitFor();
+    const saved = (await api('GET', '/projects')).find(p => p.id === dest.id);
+    assert.equal(saved.directory, plain); assert.ok(saved.default_branch); assert.equal(saved.git_url, null);
+    assert.equal((await api('GET', '/fs/enrollment?path=' + encodeURIComponent(plain))).kind, 'checkout');
+    assert.equal((await api('GET', `/fs/read?project=${dest.id}&path=notes.txt`)).text, 'Keep these notes.\n');
   }},
   // ================= Kanban =================
   {name: 'kanban: default columns follow the statuses, cards sit in the column of their status, and the board says the columns are defaults', boardMode: 'kanban', viewports: ['desktop', 'mobile'], needs: ['cards'], fn: async t => {

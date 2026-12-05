@@ -89,8 +89,15 @@ does not discard the edit. The tool reports its failure or a missing program.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/fs/roots`, `/api/fs/browse`, `/api/fs/project`, `/api/fs/read` | Browse enrolled roots. |
+| GET | `/api/fs/enrollment?path=…` | Check a folder under an allowed browse root. Returns `kind: "checkout"` or `kind: "plain"` without writing. |
 | POST | `/api/projects/clone` | Clone a repository. |
-| POST | `/api/projects/:id/location` | Set the project directory. |
+| POST | `/api/projects/:id/location` | Set the project directory. Send `directory`; set `initialize_git: true` only after the operator confirms Git initialization in a plain folder. |
+
+The enrollment check and write require the Operator role when sign-in is on.
+Initialization is available on Linux. If Git initialization succeeds but
+saving the project location fails, the response reports the partial result.
+Inspect the folder before retrying; do not automatically repeat an
+initialization with an unknown result.
 
 ## Agents, models and tools
 

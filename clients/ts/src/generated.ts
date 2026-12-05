@@ -6053,6 +6053,53 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/fs/enrollment": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET fs/enrollment */
+        get: {
+            parameters: {
+                query?: {
+                    path?: string;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FolderEnrollment"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/fs/project": {
         parameters: {
             query?: never;
@@ -12829,19 +12876,19 @@ export interface paths {
                 };
                 cookie?: never;
             };
-            requestBody?: {
+            requestBody: {
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["ProjectLocation"];
                 };
             };
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["Project"];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -19802,6 +19849,10 @@ export interface components {
             memory_mode: "classic" | "event_log";
             recording: components["schemas"]["EventMemoryRecording"];
         };
+        FolderEnrollment: {
+            /** @enum {string} */
+            kind: "checkout" | "plain";
+        };
         Health: {
             event_log: components["schemas"]["EventMemoryRecording"];
             /** @constant */
@@ -20054,6 +20105,11 @@ export interface components {
             id: string;
             instructions?: string[];
             name: string;
+        };
+        ProjectLocation: {
+            directory: string;
+            /** @description Initialize a plain folder inside the controller browse roots before enrollment. Omit or set to false to enroll an existing checkout. */
+            initialize_git?: boolean;
         };
         ProviderAppRegistration: {
             client_id: string;

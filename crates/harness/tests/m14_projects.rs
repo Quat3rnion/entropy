@@ -32,6 +32,15 @@ fn make_repo(name: &str) -> std::path::PathBuf {
     root
 }
 
+fn enrollment_query(folder: &std::path::Path) -> String {
+    format!(
+        "/api/fs/enrollment?{}",
+        url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("path", folder.to_str().unwrap())
+            .finish()
+    )
+}
+
 #[test]
 fn ssh_urls_are_validated_without_shell_metacharacters_or_passwords() {
     assert!(validate_ssh_url("git@github.com:org/repo.git").is_ok());
@@ -94,4 +103,250 @@ fn project_directory_and_remote_survive_reopen_and_api_reads() {
         &json!({"name":"bad","git_url":"https://example.test/repo.git"}).to_string(),
     );
     assert_eq!(status, 400, "{body}");
+}
+
+#[test]
+fn folder_probe_is_read_only_and_initialization_requires_opt_in() {
+    let root = Controller::scratch("m14-enrollment");
+    let folder = root.join("project with spaces");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("notes.txt"), "existing content").unwrap();
+    let mut controller = Controller::open_fixture(&root.join("state"), 1).unwrap();
+    controller.explorer = harness::fs::FileExplorer::new(vec![root]);
+    let project = controller.board.create_project("folder project").unwrap();
+    let api = Api::new(Arc::new(controller));
+    let path = folder.to_str().unwrap();
+    let query = enrollment_query(&folder);
+    let probe = |kind| {
+        let (status, body) = api.handle("GET", &query, "");
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!({"kind": kind})
+        );
+    };
+    probe("plain");
+    let route = format!("/api/projects/{}/location", project.id);
+    for payload in [
+        json!({"directory":path}),
+        json!({"directory":path,"initialize_git":false}),
+        json!({"directory":path,"initialize_git":"true"}),
+    ] {
+        let (status, body) = api.handle("POST", &route, &payload.to_string());
+        assert_eq!(status, 400, "{body}");
+        assert!(!folder.join(".git").exists());
+    }
+    let (status, body) = api.handle(
+        "POST",
+        &route,
+        &json!({"directory":path,"initialize_git":true}).to_string(),
+    );
+    assert_eq!(status, 200, "{body}");
+    let project: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(project["directory"], path);
+    assert!(project["git_url"].is_null());
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .current_dir(&folder)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let branch = git(&["symbolic-ref", "--short", "HEAD"]);
+    assert!(branch.status.success());
+    assert_eq!(
+        project["default_branch"],
+        String::from_utf8_lossy(&branch.stdout).trim()
+    );
+    let configured = git(&["config", "--get", "init.defaultBranch"]);
+    if configured.status.success() {
+        assert_eq!(
+            project["default_branch"],
+            String::from_utf8_lossy(&configured.stdout).trim()
+        );
+    }
+    assert!(!folder.join(".git/hooks").exists());
+    assert!(!git(&["config", "--local", "--get", "core.worktree"])
+        .status
+        .success());
+    assert!(!git(&["rev-parse", "--verify", "HEAD"]).status.success());
+    assert!(git(&["ls-files"]).stdout.is_empty());
+    assert!(git(&["remote"]).stdout.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(folder.join("notes.txt")).unwrap(),
+        "existing content"
+    );
+    probe("checkout");
+}
+
+#[test]
+fn enrollment_refuses_unsafe_folders_without_changing_legacy_checkout_enrollment() {
+    let checkout = make_repo("m14-enrollment-checkout");
+    let root = Controller::scratch("m14-enrollment-boundaries");
+    let allowed = root.join("allowed");
+    let outside = root.join("allowed-other");
+    let repo = allowed.join("repo");
+    let nested = repo.join("nested");
+    let worktree = allowed.join("worktree");
+    let bare = allowed.join("bare");
+    let broken = allowed.join("broken");
+    let broken_nested = broken.join("nested");
+    let plain = allowed.join("plain");
+    for dir in [&outside, &nested, &broken_nested, &plain] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let git = |folder: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(folder)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}: {:?}", args, out);
+    };
+    git(&repo, &["init", "-q"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Entropy",
+            "-c",
+            "user.email=test@entropy.local",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "-qm",
+            "Fixture",
+            "--allow-empty",
+        ],
+    );
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    git(&allowed, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+    std::fs::write(broken.join(".git"), "gitdir: missing").unwrap();
+    let mut controller = Controller::open_fixture(&root.join("state"), 1).unwrap();
+    controller.explorer = harness::fs::FileExplorer::new(vec![allowed.clone()]);
+    let project = controller.board.create_project("no effects").unwrap();
+    let route = format!("/api/projects/{}/location", project.id);
+    controller
+        .auth
+        .setup_owner("owner", "fixture-pass")
+        .unwrap()
+        .unwrap();
+    controller
+        .auth
+        .set_password("operator", harness::auth::Role::Operator, "fixture-pass")
+        .unwrap();
+    let operator = controller
+        .auth
+        .authenticate("operator", "fixture-pass")
+        .unwrap()
+        .unwrap();
+    controller
+        .auth
+        .set_password("viewer", harness::auth::Role::Viewer, "fixture-pass")
+        .unwrap();
+    let viewer = controller
+        .auth
+        .authenticate("viewer", "fixture-pass")
+        .unwrap()
+        .unwrap();
+    controller.auth.set_required(true).unwrap();
+    let api = Api::new(Arc::new(controller));
+    let call = |method, path: &str, body: &str| {
+        api.handle_with_auth(method, path, body, Some(&operator.token))
+    };
+    let init =
+        |folder: &std::path::Path| json!({"directory":folder,"initialize_git":true}).to_string();
+    let plain_query = enrollment_query(&plain);
+    assert_eq!(api.handle("GET", &plain_query, "").0, 401);
+    assert_eq!(
+        api.handle_with_auth("GET", &plain_query, "", Some(&viewer.token))
+            .0,
+        403
+    );
+    assert_eq!(
+        api.handle_with_auth("POST", &route, &init(&plain), Some(&viewer.token))
+            .0,
+        403
+    );
+    assert_eq!(
+        call(
+            "POST",
+            "/api/projects/missing-project/location",
+            &init(&plain)
+        )
+        .0,
+        400
+    );
+    assert!(!plain.join(".git").exists());
+
+    for folder in [&bare, &broken, &broken_nested, &outside] {
+        assert_eq!(
+            call("GET", &enrollment_query(folder), "").0,
+            400,
+            "{folder:?}"
+        );
+    }
+    for folder in [&nested, &bare, &broken, &broken_nested, &outside] {
+        assert_eq!(call("POST", &route, &init(folder)).0, 400, "{folder:?}");
+    }
+    for folder in [&nested, &bare, &broken_nested, &outside] {
+        assert!(!folder.join(".git").exists(), "{folder:?}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(broken.join(".git")).unwrap(),
+        "gitdir: missing"
+    );
+    #[cfg(unix)]
+    {
+        let symlink = allowed.join("escape");
+        std::os::unix::fs::symlink(&outside, &symlink).unwrap();
+        assert_eq!(call("GET", &enrollment_query(&symlink), "").0, 400);
+        assert_eq!(call("POST", &route, &init(&symlink)).0, 400);
+        assert!(!outside.join(".git").exists());
+    }
+    for folder in [&nested, &worktree] {
+        let (status, body) = call("GET", &enrollment_query(folder), "");
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!({"kind":"checkout"})
+        );
+    }
+    let original_gitfile = std::fs::read(worktree.join(".git")).unwrap();
+    assert_eq!(call("POST", &route, &init(&worktree)).0, 400);
+    assert_eq!(
+        call(
+            "POST",
+            &route,
+            &json!({"directory":worktree,"initialize_git":false}).to_string()
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        std::fs::read(worktree.join(".git")).unwrap(),
+        original_gitfile
+    );
+    assert_eq!(call("GET", &enrollment_query(&checkout), "").0, 400);
+    assert_eq!(
+        call("POST", &route, &json!({"directory":checkout}).to_string()).0,
+        200
+    );
+    #[cfg(unix)]
+    {
+        std::fs::rename(&allowed, root.join("old-root")).unwrap();
+        std::os::unix::fs::symlink(&outside, &allowed).unwrap();
+        assert_eq!(call("GET", &enrollment_query(&allowed), "").0, 400);
+        assert_eq!(call("POST", &route, &init(&allowed)).0, 400);
+        assert!(!outside.join(".git").exists());
+    }
 }

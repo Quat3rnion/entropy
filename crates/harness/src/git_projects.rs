@@ -6,7 +6,20 @@
 
 use crate::board::{Board, BoardError, Project};
 use crate::types::scratch_root;
+use std::fs;
 use std::path::{Path, PathBuf};
+
+// Serialize classification and initialization, including an ancestor and its
+// descendant being submitted at the same time.
+#[cfg(target_os = "linux")]
+static ENROLLMENT_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum FolderKind {
+    Checkout,
+    Plain,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitProjectError {
@@ -92,6 +105,134 @@ pub(crate) fn phone_endpoint(input: &str) -> Result<url::Url, String> {
 }
 
 impl crate::controller::Controller {
+    pub(crate) fn folder_enrollment(&self, path: &str) -> Result<FolderKind, String> {
+        let folder = self.explorer.browse_path(path).map_err(|e| e.to_string())?;
+        folder_kind(&folder)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn initialize_project_folder(&self, _: &str, _: &str) -> Result<Project, String> {
+        Err("Git folder initialization is only available on a Linux controller.".into())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn initialize_project_folder(
+        &self,
+        id: &str,
+        path: &str,
+    ) -> Result<Project, String> {
+        use crate::effect::effect_key;
+        use rustix::fs::{
+            mkdirat, openat, openat2, renameat_with, unlinkat, AtFlags, Mode, OFlags, RenameFlags,
+            ResolveFlags, CWD,
+        };
+        use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+
+        let _guard = ENROLLMENT_GATE.lock().map_err(|e| e.to_string())?;
+        self.board.project(id).map_err(|e| e.to_string())?;
+        let folder = self.explorer.browse_path(path).map_err(|e| e.to_string())?;
+        let directory = folder
+            .to_str()
+            .ok_or("The folder path is not valid UTF-8.")?;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = openat2(
+            CWD,
+            &folder,
+            flags,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )
+        .map_err(|e| format!("Cannot open the folder without following links: {e}"))?;
+        let pinned = PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
+        let check_plain = || -> Result<(), String> {
+            if fs::read_link(&pinned).ok().as_ref() != Some(&folder)
+                || self.explorer.browse_path(path).map_err(|e| e.to_string())? != folder
+            {
+                return Err(
+                    "The selected folder moved. Check its location before enrolling.".into(),
+                );
+            }
+            if folder_kind(&folder)? != FolderKind::Plain {
+                return Err(
+                    "This folder is already a Git checkout. Enroll it without initialization."
+                        .into(),
+                );
+            }
+            Ok(())
+        };
+        check_plain()?;
+
+        let key = effect_key(&["project.initialize_git", directory]);
+        let nonce = uuid::Uuid::new_v4();
+        let intent = format!("{id}:{nonce}");
+        if self.effects.begin(&key, &intent)?.intent_id != intent {
+            return Err("An earlier Git initialization was recorded for this folder. Check its Git state before enrolling; initialization will not be retried.".into());
+        }
+
+        // Prepare Git metadata in a private folder on the same mount, then
+        // install it atomically without replacing any existing .git entry.
+        let stage_name = format!(".entropy-git-{nonce}");
+        mkdirat(&fd, stage_name.as_str(), Mode::from_raw_mode(0o700))
+            .map_err(|err| format!("Could not prepare Git initialization: {err}"))?;
+        let preparation_error = |err: &str| {
+            format!("{err} Git was not installed in the selected folder. Check {stage_name} for partial Git metadata; no files were removed.")
+        };
+        let stage = openat(&fd, stage_name.as_str(), flags, Mode::empty())
+            .map_err(|err| preparation_error(&err.to_string()))?;
+        let stage_path = PathBuf::from(format!("/proc/self/fd/{}", stage.as_raw_fd()));
+        let stage_meta =
+            fs::metadata(&stage_path).map_err(|err| preparation_error(&err.to_string()))?;
+        // A writable parent can replace the staging entry before openat.
+        // Only let Git write inside a private directory owned by this user.
+        if stage_meta.uid() != unsafe { libc::geteuid() } || stage_meta.mode() & 0o077 != 0 {
+            return Err(preparation_error("Git staging folder is not private."));
+        }
+        let out = enrollment_git(&stage_path)
+            .args([
+                "--git-dir=.git",
+                "--work-tree=.",
+                "init",
+                "--quiet",
+                "--template=",
+                "--shared=false",
+            ])
+            .output()
+            .map_err(|err| preparation_error(&format!("Cannot start Git: {err}")))?;
+        if !out.status.success() {
+            return Err(preparation_error(&format!(
+                "Git initialization failed ({}).",
+                out.status
+            )));
+        }
+        let head = enrollment_git(&stage_path)
+            .args(["symbolic-ref", "--quiet", "HEAD"])
+            .output()
+            .map_err(|err| {
+                preparation_error(&format!("Cannot confirm the initial branch: {err}"))
+            })?;
+        let branch = std::str::from_utf8(&head.stdout)
+            .ok()
+            .filter(|_| head.status.success())
+            .and_then(|name| name.strip_prefix("refs/heads/"))
+            .and_then(|name| name.strip_suffix('\n'))
+            .ok_or_else(|| preparation_error("Git did not report an initial branch."))?;
+        check_plain().map_err(|err| preparation_error(&err))?;
+        renameat_with(&stage, ".git", &fd, ".git", RenameFlags::NOREPLACE)
+            .map_err(|err| preparation_error(&format!("Cannot install .git: {err}")))?;
+        // Never delete files or recurse, even if the directory was changed.
+        let _ = unlinkat(&fd, stage_name.as_str(), AtFlags::REMOVEDIR);
+
+        let bind_error =
+            |err| format!("Git was initialized. The project location was not confirmed: {err}");
+        self.effects.complete(&key, directory).map_err(bind_error)?;
+        if fs::read_link(&pinned).ok().as_ref() != Some(&folder) {
+            return Err(bind_error("the folder moved during initialization".into()));
+        }
+        self.board
+            .set_project_location(id, directory, None, Some(branch))
+            .map_err(|err| bind_error(err.to_string()))
+    }
+
     pub(crate) fn phone_branch_status(
         &self,
         id: &str,
@@ -405,6 +546,74 @@ impl crate::controller::Controller {
 
 fn phone_branch_result(branch: &str, sha: &str) -> serde_json::Value {
     serde_json::json!({"status":"branch_pushed","message":"Branch pushed (no PR on this phone)","branch":branch,"revision":sha})
+}
+
+fn enrollment_git(folder: &Path) -> std::process::Command {
+    let mut git = crate::execution::controller_git();
+    // Keep the user's Git config (including init.defaultBranch), but never
+    // inherit an alternate Git directory, work tree, template, or config.
+    for (name, _) in std::env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"GIT_") {
+            git.env_remove(name);
+        }
+    }
+    git.env("LC_ALL", "C")
+        .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1")
+        .current_dir(folder);
+    git
+}
+
+fn marker(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("Cannot inspect the folder's Git state: {err}")),
+    }
+}
+
+fn folder_kind(folder: &Path) -> Result<FolderKind, String> {
+    fs::read_dir(folder).map_err(|e| format!("Cannot read the folder: {e}"))?;
+    let out = enrollment_git(folder)
+        .args(["rev-parse", "--is-inside-work-tree", "--show-toplevel"])
+        .output()
+        .map_err(|e| format!("Cannot inspect the folder's Git state: {e}"))?;
+    let unknown = "Cannot confirm that this folder is plain or inside a working Git checkout.";
+    let checkout = if out.status.success() {
+        let top = std::str::from_utf8(&out.stdout)
+            .ok()
+            .and_then(|text| text.strip_prefix("true\n"))
+            .and_then(|text| text.strip_suffix('\n'))
+            .map(Path::new)
+            .filter(|top| folder.starts_with(top))
+            .ok_or(unknown)?;
+        Some(top)
+    } else if out.stderr
+        == b"fatal: not a git repository (or any of the parent directories): .git\n"
+    {
+        None
+    } else {
+        return Err(unknown.into());
+    };
+    for parent in folder.ancestors() {
+        let dot_git = marker(&parent.join(".git"))?;
+        if checkout == Some(parent) && dot_git.as_ref().is_some_and(|m| m.is_file() || m.is_dir()) {
+            return Ok(FolderKind::Checkout);
+        }
+        // Git can skip broken metadata during discovery. Never treat such
+        // a folder as plain or as a subfolder of a higher working checkout.
+        if dot_git.is_some()
+            || (marker(&parent.join("HEAD"))?.is_some()
+                && (marker(&parent.join("objects"))?.is_some()
+                    || marker(&parent.join("refs"))?.is_some()))
+        {
+            return Err(unknown.into());
+        }
+    }
+    if checkout.is_none() {
+        Ok(FolderKind::Plain)
+    } else {
+        Err(unknown.into())
+    }
 }
 
 fn default_branch(root: &Path) -> Option<String> {

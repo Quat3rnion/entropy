@@ -10,7 +10,7 @@ budgets stay with their views because they are not global settings.
 | Health | Read-only controller status, latency, polling and thresholds. |
 | Security | Read-only connection and trust information, plus a local redaction preview. |
 | Access | Panel sign-in. While no user exists: create the first owner. An owner: the sign-in switch, the user list with Remove, and the form to add a user or change a password and role. Other users: their name, role and Sign out. Passwords are write-only. See "Sign-in and roles" below. |
-| Project location | Enroll, replace, create or clone a project. |
+| Project location | Enroll or replace the folder for the current project. |
 | Publication policy | Project setting. An admin can select a local patch, a draft PR or MR, human approval, or auto-merge. The controller records publication requests for approved attempts; this setting does not start a forge operation by itself. |
 | Agents | Orchestrator singleton, global and project definitions, and model routes with ordered fallbacks. |
 | Tool permissions | Per-agent default, ordered rules and approval decisions. |
@@ -29,6 +29,20 @@ cap removes the limit. `0` pauses work that uses the cap. The Providers
 panel also lists waiting requests under Queued work. An operator can remove
 an individual item. Removing a waiting item does not cancel an active run. See
 [Provider concurrency](api-reference.md#provider-concurrency).
+
+## Enroll a project folder
+
+Use **Projects → Enroll** for a new or existing project. For the current
+project, use **Control Center → Project location**. Select the folder with
+the controller's path picker. An Operator or higher can enroll it when
+sign-in is on.
+
+For a plain folder on a Linux controller, review the path and confirm
+**Initialize Git and enroll**. This uses Git's configured default branch.
+It keeps the existing files and does not stage, commit, add a remote, or push.
+Create a first commit separately before using features that need a Git
+revision. If initialization or enrollment fails, check the reported state
+before you try again.
 
 ## Controls outside Control Center
 

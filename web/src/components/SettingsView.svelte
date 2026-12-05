@@ -25,6 +25,7 @@
   import SpendingForm from './SpendingForm.svelte';
   import ForgeFeedSettings from './ForgeFeedSettings.svelte';
   import PathField from './PathField.svelte';
+  import EnrollDirectoryAction from './EnrollDirectoryAction.svelte';
   import SshNote from './SshNote.svelte';
   import {ui, need, submit, refreshBoard, refreshHealth, refreshUsage, refreshAgents, projectRows, projectLabel, locateProject, goTo} from '../lib/store.svelte.js';
   import {api, post, put, enc} from '../lib/api.js';
@@ -67,6 +68,7 @@
     }, 'Publication policy saved.', projectLabel(ui.project));
   }
   let relocate = $state('');
+  let enrollment = $state();
   const lat = $derived(ui.health?.error ? 'bad' : level(ui.health?.ms, THRESHOLDS.latencyMs));
   const plain = typeof location !== 'undefined' && location.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
 
@@ -182,10 +184,15 @@
             {#if ui.projectsError}<p class="note warn" role="status">The project list could not be refreshed ({ui.projectsError}). The location below is the last list received.</p>{/if}
             <ProjectLocation project={current} />
             <p class="hint">A path on the controller host.<InfoNote topic="the project location">Read from <code>GET /api/projects</code>. The directory is a path on the controller host, and it is shown in full here.</InfoNote></p>
-            <form class="form narrow" onsubmit={async e => { e.preventDefault(); if (await locateProject(ui.project, relocate, projectLabel(ui.project))) relocate = ''; }}>
-              <PathField label={current?.directory ? 'Replace the enrolled checkout (directory on the controller host)' : 'Enroll an existing checkout (directory on the controller host)'} bind:value={relocate} hint="Choose a Git checkout from the allowed roots. The controller checks it and reads the branch. A rejected path shows the controller error and changes nothing." />
-              <div><button class="btn primary" disabled={ui.busy || !relocate}>Enroll checkout</button></div>
+            {#if ui.health?.platform !== 'android_local'}
+            <form class="form narrow" onsubmit={e => { e.preventDefault(); enrollment?.review(); }}>
+              <PathField label={current?.directory ? 'Replace the enrolled directory on the controller host' : 'Enroll a directory on the controller host'} bind:value={relocate} hint="Choose a Git checkout or a plain folder. A plain folder needs your confirmation before Git is initialized." />
+              {#key JSON.stringify([ui.project, relocate])}
+                <EnrollDirectoryAction bind:this={enrollment} directory={relocate} label="Enroll checkout" ready={!!relocate} requiredRole={need('POST', '/projects/id/location')}
+                  onenroll={async initializeGit => { if (await locateProject(ui.project, relocate, projectLabel(ui.project), initializeGit)) relocate = ''; }} />
+              {/key}
             </form>
+            {/if}
           {/if}
         </div>
       </section>
