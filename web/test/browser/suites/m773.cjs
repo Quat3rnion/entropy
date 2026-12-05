@@ -112,6 +112,10 @@ module.exports = suite('m773', [
     await open(t, {chat: {sessions: [H.SESS('ses-m773p', 'Parent chat')], transcript: {'ses-m773p': []}}}); await H.pick(t, 'Record in session', /Parent chat/);
     await ask(t, 'split'); const a = asst(t); await a.waitFor(); await fanOut(t);
     assert.equal((await t.page.evaluate(() => window.__sse.calls))[0].session_id, 'ses-m773p');
+    await H.sessionPop(t);
+    assert.ok(await t.page.getByRole('button', {name: 'New chat', exact: true}).isDisabled());
+    assert.ok(!(await t.page.getByRole('button', {name: 'Clear Record in session'}).isVisible()), 'clearing the session must not bypass the New chat guard');
+    await t.page.getByRole('button', {name: /^Session:/}).click();
     await t.page.locator('[data-stop]').click(); await t.page.waitForFunction(() => document.querySelector('[data-stop]')?.textContent === 'Stopping...');
     assert.deepEqual(stops, [['/api/sessions/ses-m773p/inject', {kind: 'stop'}]]); assert.equal(await t.page.evaluate(() => window.__sse.aborted), 0, 'the fetch was aborted');
     assert.equal(await t.page.locator('[data-run-state=stopping]').count(), 1);
@@ -162,6 +166,7 @@ module.exports = suite('m773', [
     assert.match(await note.innerText(), /Subagent session: read-only\. Continue in the parent chat\./); assert.ok(await composer(t).isDisabled(), 'the composer takes messages in a child session');
     assert.ok(await t.page.getByRole('button', {name: 'Send', exact: true}).isDisabled()); await noOverflow(t); await t.shot(`m773-child-${t.vpName}.png`);
     await note.locator('[data-open-parent]').click(); await note.waitFor({state: 'detached'}); assert.ok(await composer(t).isEnabled()); await sub(conv(t), 'c-read').waitFor();
+    await t.page.reload(); await sub(conv(t), 'c-read').waitFor({timeout: 2000});
   }},
   {name: 'm773 card transcript and Sessions view: subagent entries are blocks there too; Zen counts them; a child session in Sessions is read-only with a parent link', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const p = t.data.projectId, at = '2026-12-01T10:00:00Z';

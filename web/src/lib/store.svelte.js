@@ -30,12 +30,12 @@ export const ui = $state({
   board: null, settings: null, boardErrors: [], meta: {}, detail: null, loadedAt: 0,
   sessions: null, sessionsError: '', session: '',
   projects: null, projectsError: '',
-  sections: null, sectionsError: '', moving: {}, chat: {}, chatHistory: [], chatModel: {},
+  sections: null, sectionsError: '', moving: {}, chat: {}, chatHistory: {}, chatModel: {},
   cardList: null, cardsError: '', forgeLinks: null, forgeLinksError: '', agents: null, agentsGlobal: null, agentsError: '',
   health: null, usage: null, usageError: '', runs: null, now: Date.now(),
   stalled: null, stalledError: '', stalledAbsent: false, cardCtx: null, cardCtxError: '', transcriptRev: 0, convoFocus: null,
   cardSpending: null,
-  interactions: null, interactionsError: '', interactionsAbsent: false, interactionsRev: 0, chatOpenSession: '', chatBound: {},
+  interactions: null, interactionsError: '', interactionsAbsent: false, interactionsRev: 0, chatOpenSession: '',
   receipts: [], lastTick: null, readiness: null, readinessError: '', readyDismissed: readDismissed(), createOpen: false,
   busy: false, notice: '', failure: '', celebration: null,
   auth: initialAuth()
@@ -69,6 +69,7 @@ if (typeof document !== 'undefined') {
     $effect(() => {
       try { if (storage && storage.getItem(REVIEWER_KEY) !== ui.reviewer.trim()) storage.setItem(REVIEWER_KEY, ui.reviewer.trim()); } catch { /* storage may be unavailable */ }
       prefs.save(storage, $state.snapshot({
+        reopenChat: ui.reopenChat,
         project: ui.project, view: ui.view, boardMode: ui.boardMode, theme: ui.theme, themeFollow: ui.themeFollow, themeDark: ui.themeDark, themeLight: ui.themeLight, density: ui.density,
         grouped: ui.grouped, zen: ui.zen, chatDensity: ui.chatDensity, sessionsGrouped: ui.sessionsGrouped, celebrate: ui.celebrate, fireworkSounds: ui.fireworkSounds, fireworkVolume: ui.fireworkVolume, recents: ui.recents, pinned: ui.pinned, archived: ui.archived, archivedProjects: ui.archivedProjects, filters: ui.filters
       }));

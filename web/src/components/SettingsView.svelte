@@ -274,6 +274,8 @@
             <div class="cluster"><label class="check"><input type="radio" name="chat-dens" value="comfy" bind:group={ui.chatDensity}> Comfy</label>
               <label class="check"><input type="radio" name="chat-dens" value="compact" bind:group={ui.chatDensity}> Compact</label>
               <InfoNote topic="chat density">Comfy shows each message as a block with its own header. Compact shows one line per message, <code>HH:MM nick&gt; text</code>, like an IRC client, so about twice as many messages fit on the screen. It applies to the chat, card transcripts and the Sessions transcript, together with Zen.</InfoNote></div></fieldset>
+          <div class="cluster"><label class="check"><input type="checkbox" bind:checked={ui.reopenChat}> Reopen the last chat per project</label>
+            <InfoNote topic="reopening chats">When you return to Chat, show the last recorded session you viewed in this project. This does not start a run.</InfoNote></div>
           <div class="cluster" data-celebrate-setting><label class="check"><input type="checkbox" bind:checked={ui.celebrate}> Celebrate completed cards</label>
             <InfoNote topic="celebrating completed cards">When this browser sees a card move to done, a short fireworks show plays over the page and a note names the card. Cards that were already done when the board loaded never celebrate. With reduced motion turned on in the system, only the note shows.</InfoNote></div>
           {#if ui.celebrate}

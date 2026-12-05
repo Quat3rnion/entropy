@@ -3,7 +3,7 @@
   import {onMount} from 'svelte';
   import Tabs from './Tabs.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
-  import {ui, need, submit, togglePin, toggleArchive, refreshAgents, cards, projectLabel} from '../lib/store.svelte.js';
+  import {ui, need, submit, togglePin, toggleArchive, refreshAgents, cards, projectLabel, openProject} from '../lib/store.svelte.js';
   import UsageRing from './UsageRing.svelte';
   import ContextMeter from './ContextMeter.svelte';
   import {meterSpendingPath} from '../lib/spending.js';
@@ -308,7 +308,7 @@
             <div class="body">
               {#if parentOf}<div class="note info slim cluster" role="status" data-child-session>Subagent transcript: read-only. Guide the subagent here while it runs.
                 <button type="button" class="btn small" data-open-parent onclick={() => (ui.session = parentOf)}>Open the parent session</button>
-                <button type="button" class="btn small" data-open-parent-chat onclick={() => { ui.chatOpenSession = parentOf; ui.view = 'chat'; }}>Open the parent chat</button></div>{/if}
+                <button type="button" class="btn small" data-open-parent-chat onclick={() => { ui.chatOpenSession = parentOf; if (sel.project !== ui.project) openProject(sel.project); ui.view = 'chat'; }}>Open the parent chat</button></div>{/if}
               {#if canReconcile(sel)}<p class="note warn" role="status" data-unknown-note><b>Outcome unknown.</b> {UNKNOWN_HINT} Choose the outcome you confirmed from the logs, the worktree or the card; the controller does not guess it.</p>{/if}
               <p class="small muted">{#if usage && usage.records}Ring: cache read share {pct(stats.cacheShare)}. Input {num(usage.input_tokens)} | output {num(usage.output_tokens)} tokens. The API reports no context window size, so this is not a "context used" gauge.{:else if usage}No usage recorded for this session, so the ring shows n/a.{:else if usageErr}Usage unavailable: {usageErr}{:else}Loading usage...{/if}</p>
               <div class="cluster">

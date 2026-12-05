@@ -4,6 +4,7 @@ export const VIEWS = ['board', 'chat', 'queue', 'activity', 'projects', 'recipes
 export const BOARD_MODES = ['kanban', 'list', 'graph'];
 
 export const DEFAULTS = {
+  reopenChat: true,
   project: '', view: 'board', boardMode: 'kanban', theme: 'dark', themeFollow: false, themeDark: 'entropy-night', themeLight: 'entropy-day', density: 'compact', grouped: true, zen: false, chatDensity: 'comfy', sessionsGrouped: true, celebrate: true, fireworkSounds: false, fireworkVolume: 0.25,
   recents: [], pinned: [], archived: [], archivedProjects: [], filters: {status: [], owner: 'all', priority: 'all', search: '', showArchived: false}
 };
@@ -29,6 +30,7 @@ export function sanitize(raw) {
     zen: r.zen === true,
     // M7.37: chat density, Comfy (the block layout) or Compact (IRC style lines). Separate from the board's row density.
     chatDensity: r.chatDensity === 'compact' ? 'compact' : 'comfy',
+    reopenChat: r.reopenChat !== false,
     // M7.36: Sessions grouped by project (default) or one flat list; projects archived in this browser (the controller has no project archive).
     sessionsGrouped: r.sessionsGrouped !== false,
     // M7.38: fireworks when this browser sees a card move to done (on by default; reduced motion shows only the toast).

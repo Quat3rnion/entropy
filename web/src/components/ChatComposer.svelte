@@ -20,7 +20,7 @@
   import {composerAction} from '../lib/steering.js';
   import PendingQueue from './PendingQueue.svelte';
 
-  let {text = $bindable(''), sid = '', project = '', commands = null, skills = null, tools = null, sending = false, usage = null, usageErr = '', usageScope = 'all',
+  let {text = $bindable(''), sid = '', project = '', historyScope, commands = null, skills = null, tools = null, sending = false, usage = null, usageErr = '', usageScope = 'all',
     onsend, onslash, onstart, cmdErr = '', cmdLoading = false, skillErr = '', toolErr = '', catalogLine = '', streaming = false, onstop, picker, meter,
     agents = [], stopping = false, locked = '', specialist = '', guidanceSession = '', queueRevision = 0, oninject} = $props();
   let injecting = $state(false);
@@ -93,7 +93,7 @@
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); dismissed = true; return; }
     }
     const h = historyKey(e, area, hist);
-    if (h) { const r = recall(ui.chatHistory, hist, h, text); if (r.text !== text || r.state !== hist) { e.preventDefault(); hist = r.state; put(r.text, r.text.length); } return; }
+    if (h) { const r = recall(ui.chatHistory[historyScope], hist, h, text); if (r.text !== text || r.state !== hist) { e.preventDefault(); hist = r.state; put(r.text, r.text.length); } return; }
     const action = composerAction(e, streaming);
     if (action) { e.preventDefault(); send(action); }
   }
@@ -107,7 +107,7 @@
       injecting = true; uploadErr = '';
       try {
         if (await oninject?.(action, message.trim())) {
-          ui.chatHistory = pushHistory(ui.chatHistory, message); hist = {index: null, draft: ''};
+          ui.chatHistory[historyScope] = pushHistory(ui.chatHistory[historyScope], message); hist = {index: null, draft: ''};
           if (text === message) { text = ''; caret = 0; }
         }
       } finally { injecting = false; }
@@ -119,7 +119,7 @@
     uploadErr = '';
     // M7.32: the files go as attachment_ids; the text carries no path. The records travel with the turn, so its thumbnails show at once.
     const ok = await onsend(r.input, {ids: r.ids, records: r.sent});
-    if (ok) { ui.chatHistory = pushHistory(ui.chatHistory, text); hist = {index: null, draft: ''}; text = ''; caret = 0; chips = chips.filter(c => !r.sent.some(x => x.id === c.id)); undo = null; }
+    if (ok) { ui.chatHistory[historyScope] = pushHistory(ui.chatHistory[historyScope], text); hist = {index: null, draft: ''}; text = ''; caret = 0; chips = chips.filter(c => !r.sent.some(x => x.id === c.id)); undo = null; }
     await tick(); area?.focus();
   }
 

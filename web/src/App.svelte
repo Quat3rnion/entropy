@@ -34,6 +34,7 @@
   import {ui, startPolling, selectCard, focusProjects, projectLabel, loadAuth} from './lib/store.svelte.js';
   import {viewLabel} from './lib/nav.js';
   import {gateOf} from './lib/auth.js';
+  import {chatScope} from './lib/chatView.js';
   const viewName = $derived(viewLabel(ui.view));
 
   // M7.30: read the sign-in state first. While sign-in is on and nobody is signed in, the sign-in screen replaces the app and nothing
@@ -94,7 +95,8 @@
       </div>
       {#if ui.failure}<p class="note bad" role="alert"><b>Request failed.</b> {ui.failure} <button class="btn ghost small" onclick={() => (ui.failure = '')}>Dismiss</button></p>{/if}
       {#if ui.view === 'board'}<BoardView />
-      {:else if ui.view === 'chat'}<ChatView />
+      {:else if ui.view === 'chat'}
+        {#key JSON.stringify([ui.project, chatScope(ui.auth, ui.project)])}<ChatView />{/key}
       {:else if ui.view === 'queue'}<QueueView />
       {:else if ui.view === 'activity'}<ActivityView />
       {:else if ui.view === 'projects'}<ProjectsView />

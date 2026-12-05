@@ -12,4 +12,12 @@ Use these steps to set up a controller and run your first card. For package-spec
 
 Stop if the health check fails, a required provider is unavailable, or the worker sandbox is not ready. A healthy HTTP listener does not prove that worker isolation is available.
 
+## Return to a chat
+
+When you return to Chat or reload the panel, it opens the last recorded chat you viewed in that project. This includes completed chats. Opening the transcript does not restart the run.
+
+In the same tab, going back to Chat also restores your reading position. After a reload, Chat opens at the latest message.
+
+To start with an empty chat, open **Session** and select **New chat**. To turn off automatic restore, clear **Reopen the last chat per project** in **Control Center → Display**.
+
 See [Run a Card](Run-a-Card), [Review and Publish](Review-and-Publish), and [Known Gaps](Known-Gaps) before you use a release workflow. For the full first-sign-in procedure, see the [release install guide](https://github.com/Quat3rnion/entropy/blob/main/INSTALL.md#health-and-first-sign-in).

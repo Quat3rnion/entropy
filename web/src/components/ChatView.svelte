@@ -3,7 +3,7 @@
   // {text, commands, skills, tool_calls, actions}. Everything shown comes from those answers, from a session transcript or from /api/usage and /api/tools.
   // This page writes no reply of its own. A plain message goes to the model chosen in the selector (a model route or a direct provider, sent as route_key or
   // provider_id); the answer carries `model` (who answered) and `error` (why there is no reply). A controller that reports no model is shown as such, never guessed.
-  import {onMount, tick, untrack} from 'svelte';
+  import {onDestroy, tick, untrack} from 'svelte';
   import Combo from './Combo.svelte';
   import Markdown from './Markdown.svelte';
   import NoProject from './NoProject.svelte';
@@ -24,6 +24,7 @@
   import LineHead from './LineHead.svelte';
   import CheckpointRestore from './CheckpointRestore.svelte';
   import {turnCheckpoints} from '../lib/checkpoints.js';
+  import {chatScope, lastChat, rememberChat, readingPosition, bookmark} from '../lib/chatView.js';
   import {zenParts, workStats, callStats} from '../lib/zen.js';
   import {ui, projectLabel, goTo, submit, cards, need} from '../lib/store.svelte.js';
   import {readinessView, modelStep} from '../lib/catalog.js';
@@ -56,6 +57,7 @@
   let text = $state(''), sending = $state(false), listEl = $state(), starting = $state(false);
   // Streaming (M7.26): the turn being streamed, its AbortController, whether the list follows the stream, operator choices per thinking block and per approval.
   let streaming = $state(false), follow = $state(true), thinkOpen = $state({}), decisions = $state({}), rev = $state(0);
+  const newChatDisabled = $derived(starting || sending || streaming);
   let abortCtl = null;
   // Stop with a recorded session asks the controller to stop the run and keeps reading, so the subagents' finished
   // events arrive. stopping is true from the request until the stream ends; stopErr keeps a refusal.
@@ -65,7 +67,14 @@
   let snapshots = $state([]), restore = $state(null), rewindNote = $state(''), rewindError = $state(''), checkpointError = $state('');
   const canRestore = $derived(!need('POST', '/checkpoints/id/restore'));
   const checkpoints = $derived(turnCheckpoints(snapshots));
-  const key = $derived(`${ui.project}|${sid}`);
+  // App recreates this view when its project or account changes. Its in-flight reads
+  // and the open session therefore belong only to the original scope.
+  const scope = chatScope(ui.auth, ui.project);
+  const uid = Math.random().toString(36).slice(2, 7);
+  const draftKey = JSON.stringify([scope || uid, '']);
+  const key = $derived(sid ? JSON.stringify([scope || uid, sid]) : draftKey);
+  let mounted = true;
+  onDestroy(() => { mounted = false; if (recorded) delete ui.chat[draftKey]; });
   const turns = $derived(ui.chat[key] ?? []);
   const catalogLine = $derived(specialist ? `${scopedSkills?.length ?? 0} skills granted to ${activeProfile.name}.` : scopedSkills ? `${commands ? `${commands.length} commands` : 'Type / to load commands'}, ${scopedSkills.length} skills${tools && !toolErr ? ` and ${tools.length} tools` : ''} from the controller.` : '');
   const modelOpts = $derived(chatModelOptions((routes ?? []).filter(r => !r.project_id || r.project_id === ui.project), providers));
@@ -75,8 +84,10 @@
   const sessionChoices = $derived(sessionOptions(sessions));
   const sel = $derived((sessions ?? []).find(s => s.id === sid));
   // M773: a sessionless chat that called a subagent is recorded from then on in the parent session the controller made (subagent_started's
-  // parent_session). It is kept per project in ui.chatBound; later turns, Stop and the child links use it. The tab keeps the earlier turns.
-  const bound = $derived(sid ? '' : (ui.chatBound?.[ui.project] ?? ''));
+  // parent_session). Later turns, Stop and the child links use it. On return,
+  // the transcript is read from the controller, not from the tab's draft.
+  let recorded = $state('');
+  const bound = $derived(sid ? '' : recorded);
   const eff = $derived(sid || bound);
   let profiles = $state(null), profileError = $state(null), profileOpen = $state(false), profilePrompt = $state(null);
   let draftProfile = $state(''), sessionProfiles = $state({}), switchError = $state('');
@@ -133,7 +144,6 @@
   ]);
   async function loadAgents() { const p = ui.project; projAgents = null; if (!p) return; try { const r = await api(`/agents?project=${enc(p)}`); if (p === ui.project) projAgents = r; } catch { /* the global list stays */ } }
   const orchestrator = $derived(ui.agentsGlobal?.name ?? 'orchestrator');
-  const uid = Math.random().toString(36).slice(2, 7);
   // Every action of this tab, newest first, for the activity rail.
   // A message the controller refused has no actions. A reply that failed for lack of a model keeps its actions (a tool can still have run), so the no-reply row sits before them.
   // M7.27: context occupancy of this chat (session scope with a session, else the project's chat), updated live from `event: context`.
@@ -151,14 +161,59 @@
   }
   $effect(() => { key; untrack(loadContext); });
 
+  function selectSession(id) {
+    pendingRestore = ''; restoring = ''; restoreNote = '';
+    sid = id; follow = true;
+    rememberChat(scope, ui.reopenChat ? id : '');
+  }
+  function newChat() {
+    if (newChatDisabled) return;
+    selectSession('');
+    recorded = ''; text = ''; draftProfile = ''; sessOpen = false;
+    delete ui.chat[draftKey];
+  }
+  let pendingRestore = $state(ui.reopenChat ? lastChat(scope) : ''), restoring = $state(''), restoreNote = $state('');
+  function fallback(reason, forget) {
+    if (forget) rememberChat(scope, '');
+    pendingRestore = ''; restoring = ''; sid = ''; recorded = '';
+    restoreNote = reason;
+    delete ui.chat[draftKey];
+  }
   async function loadSessions() {
     if (!ui.project) return;
-    try { sessions = await api(`/sessions?project=${enc(ui.project)}`); sessErr = ''; } catch (e) { sessErr = e.message; }
+    const project = ui.project;
+    try {
+      const rows = await api(`/sessions?project=${enc(project)}`);
+      if (!mounted) return;
+      sessions = rows.filter(s => s.project === project); sessErr = '';
+      if (pendingRestore && !ui.chatOpenSession) {
+        if (sessions.some(s => s.id === pendingRestore)) {
+          restoring = sid = pendingRestore; pendingRestore = '';
+          follow = readingPosition(scope, sid) === null;
+        } else fallback('The last chat is no longer in this project’s session list.', true);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      sessErr = e.message;
+      if (pendingRestore) fallback(`Could not reopen the last chat. ${e.message}`, false);
+    }
   }
   async function loadHistory() {
     history = null; histErr = ''; if (!sid) return; const id = sid;
-    try { const h = await api(`/sessions/${enc(id)}/transcript`); if (id === sid) { history = h; ui.chat[key] = []; } } catch (e) { if (id === sid) histErr = e.message; }
-    await scroll();
+    try {
+      const h = await api(`/sessions/${enc(id)}/transcript`);
+      if (!mounted || id !== sid) return;
+      const top = restoring === id ? readingPosition(scope, id) : null;
+      history = h; ui.chat[key] = [];
+      await tick();
+      if (!mounted || id !== sid) return;
+      if (listEl) listEl.scrollTop = top ?? listEl.scrollHeight;
+      restoring = '';
+    } catch (e) {
+      if (!mounted || id !== sid) return;
+      if (restoring === id) fallback(`Could not reopen the last chat. ${e.message}`, [403, 404, 410].includes(e.status));
+      else histErr = e.message;
+    }
   }
   async function loadCheckpoints() {
     const id = sid;
@@ -218,23 +273,32 @@
     if (p === ui.project) modelErr = errs.join(' ');
   }
   async function reloadRoutes() { try { routes = await api('/model-routes'); routesErr = ''; } catch (e) { routesErr = e.message; } }
-  onMount(loadSessions);
-  $effect(() => { ui.project; sid = ''; draftProfile = ''; commands = null; cmdErr = ''; cmdLoading = false; untrack(() => { finishSwitch(false); loadProfiles(); }); loadSessions(); loadCatalogs(); loadModels(); loadAgents(); });
+  $effect(() => { untrack(() => { loadProfiles(); loadSessions(); loadCatalogs(); loadModels(); loadAgents(); }); });
   // M7.31: the inbox opens a chat session here.
-  $effect(() => { const s = ui.chatOpenSession; if (s) untrack(() => { sid = s; ui.chatOpenSession = ''; }); });
-  $effect(() => { sid; loadHistory(); });
+  $effect(() => { const s = ui.chatOpenSession; if (s) untrack(() => { selectSession(s); ui.chatOpenSession = ''; }); });
+  $effect(() => { sid; untrack(loadHistory); });
   $effect(() => { sid; restore = null; snapshots = []; rewindNote = ''; rewindError = ''; checkpointError = ''; if (sid && canRestore) loadCheckpoints(); });
   $effect(() => { sid; usage = null; loadUsage(); });
 
   async function scroll() { await tick(); if (listEl) listEl.scrollTop = listEl.scrollHeight; }
-  function onListScroll() { follow = atBottom(listEl); }
+  function onListScroll() {
+    if (pendingRestore || restoring) return;
+    follow = atBottom(listEl);
+    if (eff && (history || recorded)) bookmark(scope, eff, follow ? null : listEl.scrollTop);
+  }
   async function jumpLatest() { follow = true; await scroll(); }
   // Follow the stream only while the operator is at the bottom of the list.
   $effect(() => { rev; turns.length; if (follow) scroll(); });
 
-  const store = (k, turn) => { const list = ui.chat[k] ?? []; ui.chat[k] = list.some(x => x.id === turn.id) ? list.map(x => (x.id === turn.id ? structuredClone(turn) : x)) : [...list, structuredClone(turn)]; rev++; };
+  const store = (k, turn) => { if (!mounted && k === draftKey && recorded) return; const list = ui.chat[k] ?? []; ui.chat[k] = list.some(x => x.id === turn.id) ? list.map(x => (x.id === turn.id ? structuredClone(turn) : x)) : [...list, structuredClone(turn)]; rev++; };
   const refusal = (k, at, input, message, attachments = []) => { ui.chat[k] = [...(ui.chat[k] ?? []), {id: at + 'e', at, input, error: message, actions: [], tools: [], text: '', parts: [], attachments}]; };
   const now = () => performance.now();
+  function bindRecorded(k, made, turn) {
+    if (!mounted || k !== key || k !== draftKey || eff || typeof made !== 'string' || !made) return;
+    recorded = made; turn.recordingStarted = true;
+    sessionProfiles[made] = draftProfile || 'general';
+    if (ui.reopenChat) rememberChat(scope, made);
+  }
 
   // A message goes to POST /api/chat/stream. Events are folded into a plain turn object and copied to the page once per animation frame, so a fast
   // stream re-renders the Markdown at most once per frame. The promise resolves when the controller accepted the message (the stream opened), so the
@@ -261,7 +325,11 @@
     try { res = await fetch('/api/chat/stream', {method: 'POST', headers: {'Content-Type': 'application/json', Accept: 'text/event-stream'}, body: JSON.stringify(body), signal: ctl.signal}); }
     catch { res = null; }
     if (!res || res.status === 404 || res.status === 405 || !res.body) {
-      try { const r = await post('/chat', body, 120000); store(k, finishTurn(withAtt(streamTurn(input, at, id)), r, now())); if (r?.context && k === key) ctx = r.context; if (sid) loadSessions(); return true; }
+      try {
+        const r = await post('/chat', body, 120000), turn = finishTurn(withAtt(streamTurn(input, at, id)), r, now());
+        bindRecorded(k, r?.session_id, turn); store(k, turn);
+        if (r?.context && k === key) ctx = r.context; if (sid) loadSessions(); return true;
+      }
       catch (e) { refusal(k, at, input, e.message, recs); return false; }
       finally { sending = false; await scroll(); loadUsage(); if (sid && canRestore) loadCheckpoints(); if (sid && k === key && histRows.some(m => m.redoable)) loadHistory(); }
     }
@@ -295,9 +363,8 @@
       // The done frame may carry session_id when the controller recorded the root session lazily.
       const made = name === 'subagent_started' ? turn.parentSession :
         (name === 'session_started' || name === 'done') && typeof data?.session_id === 'string' ? data.session_id : '';
-      if (made && !streamSid && !k.split('|')[1]) {
-        streamSid = made; turn.recordingStarted = true; ui.chatBound = {...(ui.chatBound ?? {}), [k.split('|')[0]]: made};
-        sessionProfiles[made] = draftProfile || 'general';
+      if (made && !streamSid) {
+        streamSid = made; bindRecorded(k, made, turn);
       }
       // The meter follows the stream: each model request reports its prompt size; the done answer carries the recorded snapshot.
       if (k === key && name === 'context') ctx = fromEvent(normalize(ctx) ?? ctx, data);
@@ -353,12 +420,12 @@
     decisions[rid] = ok ? {state: verb === 'approve' ? 'approved' : 'denied', verb, error: ''} : {state: 'failed', verb, error: ui.failure || 'Another action is still running. Try again when it finishes.'};
   }
   // M773: Open session on a subagent block opens the child's read-only transcript here; its note links back to the parent.
-  function openChild(id) { if (id) { sid = id; follow = true; loadSessions(); } }
+  function openChild(id) { if (id) { selectSession(id); loadSessions(); } }
   const thinkShown = (t, i, p) => thinkOpen[t.id + ':' + i] ?? (p.endedAt === null && p.startedAt !== null);
   const lastIsText = t => t.parts?.at(-1)?.kind === 'text';
   async function startSession() {
     if (starting || !ui.project) return; starting = true;
-    try { const s = await post('/sessions', {agent: orchestrator, project: ui.project, goal: 'Operator chat', ...(profileId ? {profile_id: profileId} : {})}); await loadSessions(); sid = s.id; }
+    try { const s = await post('/sessions', {agent: orchestrator, project: ui.project, goal: 'Operator chat', ...(profileId ? {profile_id: profileId} : {})}); if (mounted) { selectSession(s.id); await loadSessions(); } }
     catch (e) { sessErr = e.message; } finally { starting = false; }
   }
   // Persisted transcript entries (M7.28): tool rows recorded between a message and the answer sit inside the answer, as in the live stream; an
@@ -477,9 +544,10 @@
       <span class="c-proj" data-context="project"><span class="truncate">{projectLabel(ui.project)}</span> <code class="faint">{shortId(ui.project)}</code></span>
       <ChatPop label="Session" bind:open={sessOpen} side="down" align="end" btnLabel="Session: {sid ? (sel?.goal || shortId(sid)) : bound ? `recorded ${shortId(bound)}` : 'not recorded'}. Change" title={eff ? `Recorded in session ${eff}` : 'Messages are kept only in this browser tab'} data-session-pop>
         {#snippet button()}<span class="cpop-k">Session</span><span class="truncate cpop-v" data-session-label data-bound={bound || undefined}>{sid ? (sel?.goal || shortId(sid)) : bound ? `recorded ${shortId(bound)}` : 'not recorded'}</span>{/snippet}
-        <div class="c-sess"><Combo label="Record in session" bind:value={sid} options={sessionChoices} clearable loading={sessions === null && !sessErr} error={sessErr}
-          empty="This project has no sessions. Start a recorded session, or chat without recording." placeholder="Search sessions" onchange={() => (sessOpen = false)} /></div>
-        <div class="cluster"><button type="button" class="btn small" disabled={starting} onclick={async () => { await startSession(); sessOpen = false; }}>Start recorded session</button>
+        <div class="c-sess"><Combo label="Record in session" value={sid} options={sessionChoices} clearable={!newChatDisabled} loading={sessions === null && !sessErr} error={sessErr}
+          empty="This project has no sessions. Start a recorded session, or chat without recording." placeholder="Search sessions" onchange={id => { if (id) selectSession(id); else newChat(); sessOpen = false; }} /></div>
+        <div class="cluster"><button type="button" class="btn small" disabled={newChatDisabled} onclick={newChat}>New chat</button>
+          <button type="button" class="btn small" disabled={starting} onclick={async () => { await startSession(); sessOpen = false; }}>Start recorded session</button>
           <InfoNote topic="recorded sessions">A recorded session keeps the transcript on the controller and allows file uploads. A model run starts one if you have not selected a session.</InfoNote></div>
       </ChatPop>
       {#if profiles?.length || profileError}
@@ -499,6 +567,8 @@
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <div class="chat-wrap">
     <ol class="chat" bind:this={listEl} aria-label="Conversation" tabindex="0" onscroll={onListScroll} data-chat-density={dense ? 'compact' : undefined}>
+      {#if pendingRestore}<li class="chat-note"><p class="hint" role="status">Looking for the last chat in this project...</p></li>{/if}
+      {#if restoreNote}<li class="chat-note"><p class="note warn slim" role="status">{restoreNote} Choose another session or start a new chat.</p></li>{/if}
       {#if rewindError}<li class="chat-note"><p class="note bad" role="alert">{rewindError}</p></li>{/if}
       {#if switchError}<li class="chat-note"><p class="note bad" role="alert" data-row-error>{switchError}</p></li>{/if}
       {#if rewindNote}<li class="chat-note"><p class="note" role="status">{rewindNote}</p></li>{/if}
@@ -506,7 +576,7 @@
       {#if sid && histErr}<li class="chat-note"><p class="note bad" role="alert">The transcript could not be read: {histErr}</p></li>{/if}
       {#if sid && history === null && !histErr}<li class="chat-note"><p class="hint">Loading the transcript...</p></li>{/if}
       {#if sid && history && !history.length && !turns.length}<li class="chat-note"><p class="hint">The transcript is empty.</p></li>{/if}
-      {#if !sid && !turns.length}<li class="chat-note chat-empty"><p class="hint">No messages yet. Type a message, or start with <code>/help</code>. A model run starts a recorded session so you can guide it.</p>
+      {#if !sid && !pendingRestore && !turns.length}<li class="chat-note chat-empty"><p class="hint">No messages yet. Type a message, or start with <code>/help</code>. A model run starts a recorded session so you can guide it.</p>
         <Readiness variant="inline" compact why="Chat answers with a model. Until a usable provider is added, plain messages get an error; slash commands still work." /></li>{/if}
       {#each histRows as m, i (i)}
         <li class="turn hist" data-reverted={m.reverted || undefined}>
@@ -648,10 +718,10 @@
 
     {#if modelErr}<p class="note bad slim c-model-err" role="alert" data-model-error>The model choices could not be fully loaded. {modelErr}</p>{/if}
     {#if parentOf}<div class="note info slim cluster c-child" role="status" data-child-session>Subagent session: read-only. Continue in the parent chat.
-      <button type="button" class="btn small" data-open-parent onclick={() => (sid = parentOf)}>Open the parent chat</button></div>{/if}
+      <button type="button" class="btn small" data-open-parent onclick={() => selectSession(parentOf)}>Open the parent chat</button></div>{/if}
     {#if stopErr}<p class="note bad slim" role="alert" data-stop-error>{stopErr}</p>{/if}
     {#if injectErr}<p class="note bad slim" role="alert">{injectErr}</p>{/if}
-    <ChatComposer bind:text sid={eff} agents={agentSugg} {stopping} locked={parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : cardRun ? 'Guide this run from the card inspector.' : ''} project={ui.project} specialist={specialist ? activeProfile.name : ''} commands={specialist ? [] : commands} skills={scopedSkills} tools={specialist ? [] : tools} sending={sending || (streaming && streamKey !== key)} streaming={streaming && streamKey === key} onstop={stop} oninject={inject} {guidanceSession} {queueRevision} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={specialist ? undefined : loadCommands}
+    <ChatComposer bind:text sid={eff} historyScope={scope || uid} agents={agentSugg} {stopping} locked={pendingRestore || restoring ? 'Opening the last chat...' : parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : cardRun ? 'Guide this run from the card inspector.' : ''} project={ui.project} specialist={specialist ? activeProfile.name : ''} commands={specialist ? [] : commands} skills={scopedSkills} tools={specialist ? [] : tools} sending={sending || (streaming && streamKey !== key)} streaming={streaming && streamKey === key} onstop={stop} oninject={inject} {guidanceSession} {queueRevision} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={specialist ? undefined : loadCommands}
       onstart={startSession} {cmdErr} {cmdLoading} {skillErr} {toolErr} {catalogLine} {picker} {meter} />
     {#if profilePrompt}<Dialog title={`Switch to ${profilePrompt.label}?`} onclose={() => finishSwitch(false)}>
       <p>The transcript stays. The next turn uses the selected profile’s memory, skills and secret grants.</p>
