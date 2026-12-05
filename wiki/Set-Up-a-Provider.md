@@ -8,8 +8,17 @@ Add an inference provider before you assign a card that needs a model. Provider 
 4. Save the provider and run Test. The test sends an authenticated request to discover models. Expected result: a successful test lists the models reported by the provider; a failed test shows an error.
 5. Open Control Center and select Agents. Choose the provider and model for the required route. Expected result: the route has an enabled provider with a usable credential.
 
+## Set a provider concurrency cap
+
+1. Open Control Center. Select Providers. Find the provider. Expected result: its Concurrency controls are visible.
+2. Enter a whole number from 0 to 10000 in `Maximum concurrent requests`. Select `Save cap`. Expected result: chat and scheduled prompts share this limit for the provider.
+3. Enter `0` to pause chat and scheduled prompts for this provider. At the cap, chat fails fast with `Model busy`; scheduled prompts wait in the queue. Automatic card runs do not use this cap.
+4. Leave the field empty. Select `Save cap` to remove the cap. You can also select `Clear cap`. Expected result: no concurrency limit remains.
+
+When the controller requires sign-in, use an Admin or Owner account to save or clear a cap.
+
 Do not paste credentials into a chat, card, or project file. If you use `ENTROPY_SECRET_KEY`, back it up privately. Changing or losing the key can make inline credentials unreadable.
 
 Inference routing is separate from tool network access. A local-only or offline project can refuse hosted inference even when its provider is configured.
 
-See [Providers and credentials](https://github.com/Quat3rnion/entropy/blob/main/docs/providers.md) and [Agents, models, permissions and skills](https://github.com/Quat3rnion/entropy/blob/main/docs/agents-and-models.md).
+See [Providers and credentials](https://github.com/Quat3rnion/entropy/blob/main/docs/providers.md), [provider concurrency limits](https://github.com/Quat3rnion/entropy/blob/main/docs/providers.md#concurrency-limits), and [Agents, models, permissions and skills](https://github.com/Quat3rnion/entropy/blob/main/docs/agents-and-models.md).

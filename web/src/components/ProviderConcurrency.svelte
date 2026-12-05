@@ -3,13 +3,14 @@
   // The provider id comes from the loaded provider record; nothing here is typed by hand.
   import InfoNote from './InfoNote.svelte';
   import {ui, need, submit} from '../lib/store.svelte.js';
-  import RoleNeed from './RoleNeed.svelte';
-  const roleNeed = $derived(need('POST', '/concurrency'));
+  import {needText} from '../lib/auth.js';
   import {put, enc} from '../lib/api.js';
   import ErrorDetails from './ErrorDetails.svelte';
   import {plainError} from '../lib/management.js';
   import {capOf, capProblem, capPayload, capText, capSummary, counterText} from '../lib/concurrency.js';
   let {provider, caps = null, capsErr = '', capsLoading = false, onreload} = $props();
+  const capPath = $derived(`/concurrency/${enc(provider.id)}`);
+  const roleNeed = $derived(need('PUT', capPath));
   const uid = Math.random().toString(36).slice(2, 7);
   const row = $derived(capOf(caps, provider.id));
   const absent = $derived(/\(404\)/.test(capsErr));
@@ -18,8 +19,9 @@
   const problem = $derived(capProblem(value));
   const dirty = $derived(value.trim() !== capText(row));
   async function write(body, msg) {
+    if (roleNeed || ui.busy) return;
     err = '';
-    const ok = await submit(async () => { const r = await put(`/concurrency/${enc(provider.id)}`, body); await onreload?.(); return r; }, msg, provider.name);
+    const ok = await submit(async () => { const r = await put(capPath, body); await onreload?.(); return r; }, msg, provider.name);
     if (!ok) err = ui.failure;
   }
   const save = () => { if (!problem && dirty) write(capPayload(value), capPayload(value).max === null ? `The cap of ${provider.name} was removed.` : `Cap of ${provider.name} set to ${capPayload(value).max}.`); };
@@ -36,10 +38,13 @@
     <form class="conc-form" onsubmit={e => { e.preventDefault(); save(); }}>
       <label class="field conc-field" for="cc-{uid}"><span>Maximum concurrent requests</span>
         <input id="cc-{uid}" type="text" inputmode="numeric" autocomplete="off" placeholder="No limit" bind:value disabled={ui.busy}
-          aria-invalid={problem ? 'true' : undefined} aria-describedby="cs-{uid}{problem ? ` ce-${uid}` : ''}" data-conc-input></label>
+          aria-invalid={problem ? 'true' : undefined} aria-describedby="cs-{uid}{problem ? ` ce-${uid}` : ''}{roleNeed ? ` ca-${uid}` : ''}" data-conc-input></label>
       <button type="submit" class="btn small" disabled={ui.busy || !dirty || !!problem || !!roleNeed} data-conc-save>Save cap</button>
-      <button type="button" class="btn small" disabled={ui.busy || !row || !!roleNeed} onclick={clear} data-conc-clear>Clear cap</button><RoleNeed need={roleNeed} what="the cap" />
+      <button type="button" class="btn small" disabled={ui.busy || !row || !!roleNeed} onclick={clear} data-conc-clear>Clear cap</button>
     </form>
+    {#if roleNeed}
+      <p class="note info slim wrap-any" role="status" id="ca-{uid}">{#if roleNeed === 'unknown'}{needText(roleNeed)} Changing your role will not fix this. Reload the panel. If the message remains, ask your administrator to check that the panel and controller use matching versions.{:else}{needText(roleNeed)}. Your role is {ui.auth.principal?.role}. Ask an owner for access.{/if}</p>
+    {/if}
     {#if problem}<p class="hint err xs" id="ce-{uid}" data-conc-problem>{problem}</p>{:else if dirty}<p class="faint xs">Unsaved changes</p>{/if}
     <p class="xs" id="cs-{uid}" data-conc-summary>{capSummary(row)}</p>
     {#if row}

@@ -4,6 +4,7 @@ const {suite, assert, BASE} = require('../lib.cjs');
 const {controller} = require('../fake-controller.cjs');
 const fake = target => controller(target, 'concurrency');
 const {json} = require('./_shared.cjs');
+const {roles} = require('../../fixtures/controller-route-hints.json');
 const H = require('./orchestrator.cjs').helpers;
 
 const noOverflow = async t => { const w = await t.page.evaluate(() => document.documentElement.scrollWidth); assert.ok(w <= t.vp.width, 'page overflows horizontally: ' + w); };
@@ -12,6 +13,12 @@ const card = (t, id) => t.page.locator(`[data-provider="${id}"]`);
 const conc = (t, id) => card(t, id).locator(`[data-conc="${id}"]`);
 const input = o => o.locator('[data-conc-input]');
 const active = t => t.page.evaluate(() => Object.keys(document.activeElement.dataset).find(k => k.startsWith('conc')) ?? document.activeElement.tagName);
+const signedIn = (t, role, route_hints) => {
+  const fakeAuth = fake(t.page);
+  return fakeAuth.route('GET /api/auth/state', r => json(r, {
+    required: true, env_forced: false, has_users: true, principal: {id: 'user', name: 'Sam', role}, route_hints
+  }));
+};
 
 const GEM = {id: 'prv-gem-1', name: 'Gemini key', kind: 'hosted', model: 'gemini-2.5-flash', endpoint: 'https://generativelanguage.googleapis.com', protocol: 'gemini', auth: {type: 'env', var: 'GEM_KEY'}, models: ['gemini-2.5-flash'], enabled: true};
 const OAI = {id: 'prv-oai-1', name: 'Local vLLM', kind: 'local', model: 'qwen', endpoint: 'http://127.0.0.1:8000/v1', protocol: 'openai', auth: {type: 'none'}, models: ['qwen'], enabled: true};
@@ -47,16 +54,48 @@ module.exports = suite('concurrency', [
     const order = await card(t, GEM.id).evaluate(e => { const c = e.querySelector('[data-caps]'), n = e.querySelector('[data-conc]'); return c && n ? !!(c.compareDocumentPosition(n) & Node.DOCUMENT_POSITION_FOLLOWING) : 'missing'; }); assert.equal(order, true, 'Concurrency is not under Capabilities');
     await noOverflow(t); await o.scrollIntoViewIfNeeded(); await t.shot(`conc-cards-${t.vpName}.png`);
   }},
-  {name: 'concurrency: Save PUTs {max} for the card\'s provider_id and shows the new cap; Clear PUTs {max: null} and returns to No limit; invalid text blocks Save with a reason', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+  {name: 'concurrency access: an owner can save and clear the selected provider cap; invalid text blocks Save with a reason', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    await signedIn(t, 'owner');
     const st = fakeGate(t, [GEM, OAI]); await cc(t, 'Providers'); const g = conc(t, GEM.id), input = g.locator('[data-conc-input]'), save = g.locator('[data-conc-save]'); await input.waitFor(); assert.ok(await save.isDisabled());
     for (const bad of ['-1', '2.5', '10001', 'four']) { await input.fill(bad); assert.ok(await save.isDisabled(), bad); assert.ok((await g.locator('[data-conc-problem]').innerText()).length > 0); assert.equal(await input.getAttribute('aria-invalid'), 'true'); }
     assert.equal(st.calls.length, 0);
-    await input.fill('4'); await input.press('Enter'); await g.locator('[data-conc-live]').waitFor(); assert.deepEqual(st.calls.at(-1), {m: 'PUT', id: GEM.id, body: {max: 4}});
+    await input.fill('4'); assert.ok(await save.isEnabled(), 'Save cap is disabled for the owner'); await input.press('Enter'); await g.locator('[data-conc-live]').waitFor(); assert.deepEqual(st.calls.at(-1), {m: 'PUT', id: GEM.id, body: {max: 4}});
     assert.match(await g.locator('[data-conc-summary]').innerText(), /At most 4 concurrent inference requests/); assert.match(await g.locator('[data-conc-counters]').innerText(), /0 of 4 in flight, 0 waiting/); assert.equal(await input.inputValue(), '4');
     assert.equal(await conc(t, OAI.id).locator('[data-conc-live]').count(), 0, 'the cap leaked to another provider'); await g.scrollIntoViewIfNeeded(); await t.shot(`conc-saved-${t.vpName}.png`);
     await g.locator('[data-conc-clear]').click(); await g.locator('[data-conc-live]').waitFor({state: 'detached'}); assert.deepEqual(st.calls.at(-1), {m: 'PUT', id: GEM.id, body: {max: null}});
     assert.equal(await input.inputValue(), ''); assert.match(await g.locator('[data-conc-summary]').innerText(), /^No limit/); assert.equal(await g.locator('[data-conc-error]').count(), 0); await noOverflow(t);
   }},
+  ...['denied', 'missing'].map(state => ({
+    name: `concurrency access: ${state} cap permission blocks writes and shows a selectable reason`, viewports: ['desktop', 'mobile'], needs: ['project'], noWaitRows: true, fn: async t => {
+      const role = state === 'denied' ? 'operator' : 'owner';
+      const hints = roles[role].hints.filter(h => state !== 'missing' || h.method !== 'PUT' || h.path !== '/api/concurrency/{id}');
+      await signedIn(t, role, hints);
+      const st = fakeGate(t, [GEM], {limits: [{provider_id: GEM.id, max: 2}]});
+      await cc(t, 'Providers');
+      const g = conc(t, GEM.id);
+      await input(g).fill('3');
+      assert.ok(await g.getByRole('button', {name: 'Save cap'}).isDisabled());
+      assert.ok(await g.getByRole('button', {name: 'Clear cap'}).isDisabled());
+      await input(g).press('Enter');
+      const why = g.getByRole('status');
+      assert.ok(await why.isVisible(), 'the access diagnostic is not visible beside the cap controls');
+      const text = await why.innerText();
+      if (state === 'missing') {
+        assert.match(text, /controller did not report access/i);
+        assert.match(text, /reload/i);
+        assert.match(text, /matching versions/i);
+        assert.doesNotMatch(text, /Control Center, Access/);
+      } else {
+        assert.match(text, /needs the admin role/i);
+        assert.match(text, /operator/);
+        assert.doesNotMatch(text, /matching versions/i);
+      }
+      await why.click({clickCount: 3});
+      assert.equal(await t.page.evaluate(() => getSelection().toString().trim()), text.trim());
+      assert.deepEqual(st.calls, []);
+      await noOverflow(t); await t.shot(`conc-access-${state}-${t.vpName}.png`);
+    }
+  })),
   {name: 'concurrency: 0 is a pause, not No limit: it is sent as max 0 and the card says the controller refuses every request; emptying the field sends null', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeGate(t, [OAI]); await cc(t, 'Providers'); const o = conc(t, OAI.id), input = o.locator('[data-conc-input]'); await input.waitFor();
     await input.fill('0'); await o.locator('[data-conc-save]').click(); await o.locator('[data-conc-live]').waitFor(); assert.deepEqual(st.calls.at(-1).body, {max: 0});
