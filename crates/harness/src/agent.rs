@@ -521,6 +521,24 @@ fn notify(
     }
 }
 
+// Model text is a preview. Live observers need the exact text to parse and
+// format tool results before applying their own display rules.
+fn tool_feedback(
+    observer: Option<&(dyn Fn(crate::chat_model::ChatEvent) + Sync)>,
+    call: &ToolCall,
+    raw: &str,
+    view: std::borrow::Cow<'_, str>,
+) -> String {
+    if let Some(observer) = observer {
+        observer(crate::chat_model::ChatEvent::ToolResult {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            output: raw.to_owned(),
+        });
+    }
+    view.into_owned()
+}
+
 fn refresh_instructions(
     message: &mut ModelMessage,
     system: &str,
@@ -2010,13 +2028,11 @@ impl AgentLoop {
                                         tool: Some(call.name.clone()),
                                         result,
                                     };
-                                    notify(
+                                    let output = tool_feedback(
                                         options.observer,
-                                        crate::chat_model::ChatEvent::ToolResult {
-                                            id: call.id.clone(),
-                                            name: call.name.clone(),
-                                            output: step.result.output.clone(),
-                                        },
+                                        call,
+                                        &step.result.output,
+                                        crate::tool_text::model(&call.name, &step.result.output),
                                     );
                                     if !paths.is_empty() {
                                         if let Some(instructions) = instructions.as_deref_mut() {
@@ -2038,7 +2054,7 @@ impl AgentLoop {
                                     );
                                     messages.push(ModelMessage::ToolResult {
                                         id: call.id.clone(),
-                                        output: step.result.output.clone(),
+                                        output,
                                     });
                                     if adapter.accepts_images() {
                                         collect_tool_images(
@@ -2083,13 +2099,11 @@ impl AgentLoop {
                                 }
                                 if let Some(reason) = interrupt() {
                                     let output = format!("error: {reason}");
-                                    notify(
+                                    let feedback = tool_feedback(
                                         options.observer,
-                                        crate::chat_model::ChatEvent::ToolResult {
-                                            id: call.id.clone(),
-                                            name: call.name.clone(),
-                                            output: output.clone(),
-                                        },
+                                        &call,
+                                        &output,
+                                        crate::tool_text::prose(&output),
                                     );
                                     record_tool(
                                         wiring.sessions,
@@ -2100,7 +2114,7 @@ impl AgentLoop {
                                     );
                                     messages.push(ModelMessage::ToolResult {
                                         id: call.id,
-                                        output,
+                                        output: feedback,
                                     });
                                     continue;
                                 }
@@ -2264,13 +2278,11 @@ impl AgentLoop {
                                             log_handle: None,
                                             revision: None,
                                         };
-                                        notify(
+                                        let output = tool_feedback(
                                             options.observer,
-                                            crate::chat_model::ChatEvent::ToolResult {
-                                                id: call.id.clone(),
-                                                name: call.name.clone(),
-                                                output: result.output.clone(),
-                                            },
+                                            &call,
+                                            &result.output,
+                                            crate::tool_text::model(&call.name, &result.output),
                                         );
                                         record_tool(
                                             wiring.sessions,
@@ -2281,7 +2293,7 @@ impl AgentLoop {
                                         );
                                         messages.push(ModelMessage::ToolResult {
                                             id: call.id,
-                                            output: result.output.clone(),
+                                            output,
                                         });
                                         steps.push(Step {
                                             tool: Some(call.name),
@@ -2568,13 +2580,11 @@ impl AgentLoop {
                                     }),
                                     false,
                                 );
-                                notify(
+                                let output = tool_feedback(
                                     options.observer,
-                                    crate::chat_model::ChatEvent::ToolResult {
-                                        id: call.id.clone(),
-                                        name: call.name.clone(),
-                                        output: result.output.clone(),
-                                    },
+                                    &call,
+                                    &result.output,
+                                    crate::tool_text::model(&call.name, &result.output),
                                 );
                                 if !paths.is_empty() {
                                     if let Some(instructions) = instructions.as_deref_mut() {
@@ -2596,7 +2606,7 @@ impl AgentLoop {
                                 );
                                 messages.push(ModelMessage::ToolResult {
                                     id: call.id,
-                                    output: result.output.clone(),
+                                    output,
                                 });
                                 if adapter.accepts_images() {
                                     collect_tool_images(

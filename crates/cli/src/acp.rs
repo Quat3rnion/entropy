@@ -6,6 +6,7 @@ use entropy_client::{
     Auth, Chat, ChatEvent, Client, EditorCapabilities, EditorOperation, EditorRequest,
     EditorResult, NewSession, SessionStatus,
 };
+use harness::tool_text;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -365,7 +366,8 @@ impl Bridge {
                     } else {
                         ToolCallStatus::Completed
                     };
-                    updates.status(&call, status, Some(result.output))?;
+                    let preview = tool_text::model(&result.name, &result.output).into_owned();
+                    updates.status(&call, status, Some(preview))?;
                     updates.tools.remove(&result.id);
                 }
                 ChatEvent::Approval(approval) => {
@@ -377,9 +379,9 @@ impl Bridge {
                         id.clone(),
                         ToolCallUpdate::new(
                             call,
-                            ToolCallUpdateFields::new().title(title).content(vec![
-                                ToolCallContent::from(text_block(approval.arguments.to_string())),
-                            ]),
+                            ToolCallUpdateFields::new()
+                                .title(title)
+                                .content(vec![tool_content(&approval.arguments.to_string())]),
                         ),
                         vec![
                             PermissionOption::new(
@@ -550,13 +552,18 @@ fn text_block(text: String) -> ContentBlock {
     ContentBlock::Text(TextContent::new(text))
 }
 
+fn tool_content(text: &str) -> ToolCallContent {
+    ToolCallContent::from(text_block(tool_text::exact(text).into_owned()))
+}
+
 fn tool_title(name: &str, args: &Value) -> String {
-    match (name, args["path"].as_str()) {
+    let title = match (name, args["path"].as_str()) {
         ("editor_read", Some(path)) => format!("Read editor buffer: {path}"),
         ("editor_write", Some(path)) => format!("Write editor buffer: {path}"),
         (_, Some(path)) => format!("{name}: {path}"),
-        _ => name.into(),
-    }
+        _ => return tool_text::exact(name).into_owned(),
+    };
+    tool_text::exact(&title).into_owned()
 }
 
 struct Updates<'a> {
@@ -613,7 +620,7 @@ impl Updates<'_> {
     ) -> Result<(), Error> {
         let fields = ToolCallUpdateFields::new().status(status);
         let fields = match output {
-            Some(text) => fields.content(vec![ToolCallContent::from(text_block(text))]),
+            Some(text) => fields.content(vec![tool_content(&text)]),
             None => fields,
         };
         self.send(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(

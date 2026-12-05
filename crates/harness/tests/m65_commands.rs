@@ -312,6 +312,27 @@ fn shell_policy(f: &Fixture, permission: ToolPermission) {
 }
 
 #[test]
+fn tool_text_custom_command_shell_preview_escapes_invisible_output() {
+    let f = Fixture::new("m65-shell-preview");
+    let (_, seen) = provider(&f, 1);
+    shell_policy(&f, ToolPermission::Allow);
+    f.command(
+        "shell.md",
+        "before\n!`printf 'café\\342\\200\\256ไทย\\tend\\n'`\nafter",
+    );
+    let result = f
+        .controller
+        .chat(&f.project, None, "/shell", None, None)
+        .unwrap();
+    assert!(result.error.is_none(), "{result:?}");
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let prompt = user_message(&requests[0]);
+    assert!(prompt.contains("café\\u202eไทย\tend\n"), "{prompt:?}");
+    assert!(!prompt.contains('\u{202e}'));
+}
+
+#[test]
 fn managed_shell_output_is_inlined_and_bounded_after_approval() {
     let f = Fixture::new("m65-shell");
     let (_, seen) = provider(&f, 1);

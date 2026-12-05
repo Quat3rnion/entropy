@@ -5,14 +5,16 @@
 use harness::chat_model::ChatEvent;
 use harness::controller::Controller;
 use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
+use harness::server::Api;
 use harness::tool_permissions::{PermissionSet, ToolPermission, ToolRule};
-use serde_json::Value;
-use std::io::Read;
+use harness::tool_text::{exact, prose};
+use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use tiny_http::{Header, Response, Server};
 
 /// Answer successive requests with `replies` in order, recording each body.
-fn serve(replies: Vec<&'static str>) -> (String, Arc<Mutex<Vec<Value>>>) {
+fn serve(replies: Vec<impl Into<String>>) -> (String, Arc<Mutex<Vec<Value>>>) {
+    let replies: Vec<String> = replies.into_iter().map(Into::into).collect();
     let server = Server::http("127.0.0.1:0").unwrap();
     let base = format!("http://{}", server.server_addr());
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -39,6 +41,12 @@ const CALL_READ: &str = r#"{"choices":[{"message":{"role":"assistant","content":
 const ANSWER: &str = r#"{"choices":[{"message":{"role":"assistant","content":"The file says hello."}}],"usage":{"prompt_tokens":20,"completion_tokens":5}}"#;
 
 fn controller_with_project(label: &str, base: &str) -> (Arc<Controller>, String) {
+    let (controller, project) = controller_project(label);
+    mock_provider(&controller, base);
+    (controller, project)
+}
+
+fn controller_project(label: &str) -> (Arc<Controller>, String) {
     let controller = Arc::new(Controller::open_fixture(&Controller::scratch(label), 1).unwrap());
     let repo = harness::fixture::DisposableRepo::new(label);
     std::fs::write(repo.root.join("notes.txt"), "hello from notes\n").unwrap();
@@ -48,6 +56,10 @@ fn controller_with_project(label: &str, base: &str) -> (Arc<Controller>, String)
     harness::git_projects::locate(&controller.board, &project.id, repo.root.to_str().unwrap())
         .unwrap();
     std::mem::forget(repo);
+    (controller, project.id)
+}
+
+fn mock_provider(controller: &Controller, base: &str) {
     controller
         .providers
         .create_with_protocol(
@@ -59,7 +71,6 @@ fn controller_with_project(label: &str, base: &str) -> (Arc<Controller>, String)
             ProviderProtocol::OpenAI,
         )
         .unwrap();
-    (controller, project.id)
 }
 
 #[test]
@@ -262,4 +273,160 @@ fn a_recorded_chat_session_keeps_tool_rows() {
     assert_eq!(row["name"], "read");
     assert_eq!(row["arguments"]["path"], "notes.txt");
     assert!(row["output"].as_str().unwrap().contains("hello from notes"));
+}
+
+#[test]
+fn tool_text_exact_views_preserve_untyped_output_and_tool_arguments() {
+    let path = "notes\u{202e}.txt";
+    let (base, seen) = serve(vec![
+        json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+            {"id":"p1","type":"function","function":{"name":"board_inspect","arguments":"{}"}},
+            {"id":"p2","type":"function","function":{"name":"read","arguments":json!({"path":path}).to_string()}}
+        ]}}]}).to_string(),
+        DONE.to_owned(),
+    ]);
+    let (controller, project) = controller_with_project("m52-tool-text", &base);
+    let checkout = controller.board.project(&project).unwrap();
+    let checkout = std::path::Path::new(checkout.directory.as_deref().unwrap());
+    std::fs::write(checkout.join(path), "exact filename\n").unwrap();
+    let visible = "العربية فارسی\u{200c}中文 e\u{301} 👩\u{200d}💻 ✈\u{fe0f}";
+    let title = format!("{visible} \u{0085}\u{202e}\\u202e");
+    controller
+        .board
+        .create_card(&project, &title, "body", 3, &[])
+        .unwrap();
+    let session = controller
+        .sessions
+        .create("orchestrator", &project, "Operator chat")
+        .unwrap();
+
+    let api = Api::new(controller.clone());
+    let mut stream = Vec::new();
+    api.stream_chat(
+        &json!({"project_id":project, "session_id":session.id, "input":"list cards and read notes"})
+            .to_string(),
+        &mut |frame| stream.push(frame.to_owned()),
+    )
+    .unwrap();
+    let tool_frame = |event, id| {
+        let prefix = format!("event: {event}\ndata: ");
+        stream
+            .iter()
+            .filter_map(|frame| frame.strip_prefix(&prefix))
+            .map(|data| serde_json::from_str::<Value>(data).unwrap())
+            .find(|event| event["id"] == id)
+            .unwrap()
+    };
+    let rows = controller.sessions.transcript(&session.id).unwrap();
+    let recorded: Vec<Value> = rows
+        .into_iter()
+        .filter(|row| row.role == "tool")
+        .map(|row| serde_json::from_str(&row.text).unwrap())
+        .collect();
+    let raw = recorded[0]["output"].as_str().unwrap();
+    assert!(raw.contains(&title), "{raw:?}");
+    let expected = raw.replace(&title, &format!(r"{visible} \u0085\u202e\\u202e"));
+    let requests = seen.lock().unwrap();
+    let model_tool = |id| {
+        requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "tool" && message["tool_call_id"] == id)
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+    };
+    assert_eq!(model_tool("p1"), expected);
+    assert_eq!(tool_frame("tool_result", "p1")["output"], raw);
+    assert!(stream
+        .iter()
+        .filter(|frame| frame.starts_with("event: tool_result\n"))
+        .all(|frame| !frame.contains(['\u{0085}', '\u{202e}'])));
+    assert_eq!(tool_frame("tool_result", "p1")["truncated"], false);
+    assert!(model_tool("p2").contains("exact filename"));
+    assert_eq!(model_tool("p2"), recorded[1]["output"]);
+    assert_eq!(
+        tool_frame("tool_result", "p2")["output"],
+        recorded[1]["output"]
+    );
+    assert_eq!(
+        tool_frame("tool_call", "p2")["arguments"],
+        json!({"path":path})
+    );
+    assert_eq!(recorded[1]["arguments"], json!({"path":path}));
+}
+
+#[test]
+fn tool_text_json_keeps_selected_scalars_in_values() {
+    let (controller, project) = controller_project("m52-tool-json");
+    let title = "json \u{202e}\u{007f}\\u202e";
+    let card = controller
+        .board
+        .create_card(&project, title, "body", 3, &[])
+        .unwrap();
+    let (base, seen) = serve(vec![
+        json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+            {"id":"structured","type":"function","function":{"name":"board_inspect","arguments":json!({"card_id":card.id}).to_string()}}
+        ]}}]}).to_string(),
+        DONE.to_owned(),
+    ]);
+    mock_provider(&controller, &base);
+    let session = controller
+        .sessions
+        .create("orchestrator", &project, "Operator chat")
+        .unwrap();
+    let api = Api::new(controller.clone());
+    let mut wire = String::new();
+    api.stream_chat(
+        &json!({"project_id":project, "session_id":session.id, "input":"inspect card"}).to_string(),
+        &mut |frame| {
+            if let Some(data) = frame.strip_prefix("event: tool_result\ndata: ") {
+                wire = data.to_owned();
+            }
+        },
+    )
+    .unwrap();
+    let requests = seen.lock().unwrap();
+    let result = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .unwrap();
+    let preview = result["content"].as_str().unwrap();
+    assert!(preview.contains(r"json \u202e\u007f\\u202e"), "{preview:?}");
+    assert!(!wire.contains(['\u{202e}', '\u{007f}']));
+    let data: Value = serde_json::from_str(preview).unwrap();
+    assert_eq!(data["title"], title);
+    let entries = controller.sessions.transcript(&session.id).unwrap();
+    let raw = entries.iter().find(|entry| entry.role == "tool").unwrap();
+    let row: Value = serde_json::from_str(&raw.text).unwrap();
+    let raw = row["output"].as_str().unwrap();
+    assert!(raw.contains("json \u{202e}\u{007f}"));
+    assert_eq!(serde_json::from_str::<Value>(&wire).unwrap()["output"], raw);
+    assert_eq!(data, serde_json::from_str::<Value>(raw).unwrap());
+}
+
+#[test]
+fn tool_text_preserves_language_and_whitespace_in_prose() {
+    let raw = "\u{0000}中文 العربية فارسی\u{200c} e\u{301} 👩\u{200d}💻 ✈\u{fe0f}\t\r\n\u{001b}\u{200b}\u{2067}\u{2069}\u{feff}end";
+    assert_eq!(
+        prose(raw),
+        "中文 العربية فارسی\u{200c} e\u{301} 👩\u{200d}💻 ✈\u{fe0f}\t\nend"
+    );
+    let view = exact(raw);
+    assert!(view.contains("\\u000d\n\\u001b\\u200b\\u2067\\u2069\\ufeff"));
+    assert_eq!(exact(&view), view);
+}
+
+#[test]
+fn tool_text_keeps_json_keys_values_and_number_spellings() {
+    let raw = "{\r\n \"a\u{202e}\": \"b\u{0085}\\\\u202e\\u0000\", \"n\": 1e+400 }";
+    let view = exact(raw);
+    assert_eq!(
+        view,
+        "{\n \"a\\u202e\": \"b\\u0085\\\\u202e\\u0000\", \"n\": 1e+400 }"
+    );
+    assert_eq!(exact(&view), view);
 }

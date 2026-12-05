@@ -120,6 +120,7 @@ pub mod subagents;
 mod terminal;
 mod tool_call_policy;
 pub mod tool_permissions;
+pub mod tool_text;
 pub mod tools;
 pub mod traces;
 #[doc(hidden)]

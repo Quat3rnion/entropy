@@ -68,6 +68,33 @@ const T40 = [
 ];
 
 module.exports = suite('m775', [
+  {name: 'm775 paired tool output escapes the message and file labels without changing destinations or Conversations', viewports: ['desktop', 'mobile'], needs: ['project'], noWaitRows: true, fn: async t => {
+    const filename = '記録\u202e.md', href = 'https://example.invalid/a\u200bb';
+    const msg = {...RECV, files: [{...FILE, name: filename}], delivered_paths: ['inbox/' + filename],
+      body_excerpt: `[na\u2060me](${href}) password=fixture\n\n\`a\0b\`\n\n\`\`\`txt\nc\\d\0e\n\`\`\``};
+    fakeMessages(t, {threads: [THREADS[0]], byThread: {40: [ROW(msg)]}});
+    await open(t); await ask(t, 'Read the message.');
+    await ev(t, 'tool_call', {id: 'read', name: 'agent_message', arguments: {tool: {tool: 'read'}}});
+    await ev(t, 'message', msg); await ev(t, 'tool_result', {id: 'read', name: 'agent_message', output: '[42]'});
+    await ev(t, 'done', DONE('Finished.')); await done(t);
+    const paired = asst(t).locator('[data-message-call] .msgl');
+    await paired.scrollIntoViewIfNeeded(); await t.shot(`paired-output-${t.vpName}.png`);
+    const body = paired.locator('[data-msg-body]'), link = body.locator('a'), file = paired.locator('[download]');
+    assert.equal(await link.textContent(), 'na\\u2060me');
+    assert.equal(await link.getAttribute('href'), href);
+    assert.match(await body.textContent(), /password=\[redacted\]/);
+    assert.equal(await file.textContent(), '記録\\u202e.md');
+    assert.equal(await file.getAttribute('download'), filename);
+    assert.equal(await file.getAttribute('href'), '/api/transfers/tr-1/content');
+    assert.match(await file.getAttribute('aria-label'), /記録\\u202e\.md/);
+    assert.equal(await paired.locator('[data-inbox-path]').textContent(), 'inbox/記録\\u202e.md');
+    assert.deepEqual(await body.locator('code').allTextContents(), ['a\\u0000b', 'c\\\\d\\u0000e']);
+    await noOverflow(t);
+    await t.go('conversations'); await t.page.locator('[data-thread="40"]').click();
+    const direct = t.page.locator('[data-conversations="cv"] .msgl[data-msg-id="42"]');
+    assert.equal(await direct.locator('[data-msg-body] a').textContent(), 'na\u2060me');
+    assert.equal(await direct.locator('[download]').textContent(), filename);
+  }},
   {name: 'm775 live: an agent_message send is a conversation line with files, a received message has its inbox path, Raw keeps the call, long text clamps', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     fakeMessages(t); await open(t); await ask(t, 'message the team'); const a = asst(t); await a.waitFor();
     await ev(t, 'tool_call', {id: 'm1', name: 'agent_message', arguments: SEND_ARGS});
@@ -92,6 +119,7 @@ module.exports = suite('m775', [
     const call = a.locator('[data-message-call]'); assert.equal(await call.locator('[data-raw]').isVisible(), false, 'Raw is visible by default');
     assert.ok(!/\{"/.test(await a.innerText()), 'raw JSON is visible by default');
     await call.locator('[data-raw-toggle]').click(); assert.match(await call.locator('[data-raw-args]').innerText(), /"tool": "send"/); assert.equal(await call.locator('[data-raw-output]').innerText(), '41');
+    assert.equal(await call.locator('[data-raw-copy]').innerText(), 'Copy preview');
     // The reply link scrolls to #41 on this page and focuses it.
     await r.locator('[data-reply-to]').click(); assert.equal(await t.page.evaluate(() => document.activeElement?.dataset.msgId), '41');
     await noOverflow(t); await view(t); await t.shot(`m775-live-${t.vpName}.png`);
@@ -134,6 +162,10 @@ module.exports = suite('m775', [
     await open(t, {chat: {sessions: [H.SESS('ses-m775', 'Messages')], transcript: {'ses-m775': tr}}}); await H.pick(t, 'Record in session', /Messages/);
     const s = conv(t).locator('.msgl[data-msg-id="41"]'); await s.waitFor();
     assert.equal(await conv(t).locator('[data-tool-call=agent_message]').count(), 0); assert.equal(await conv(t).locator('[data-message-call] .msgl').count(), 1, 'the message is not paired with its call');
+    const call = conv(t).locator('[data-message-call]');
+    await call.locator('[data-raw-toggle]').press('Enter');
+    assert.equal(await call.locator('[data-raw-copy]').innerText(), 'Copy record');
+    await call.locator('[data-raw-toggle]').press('Enter');
     await s.locator('[data-read="read"]').waitFor(); assert.equal(await s.locator('[data-read]').innerText(), '✓✓ read');
     assert.ok(st.gets.some(g => /\/api\/messages\?project=.*&session=ses-m775/.test(g)), 'read state was not read by session: ' + st.gets.join(','));
     assert.equal(await conv(t).locator('.msgl[data-msg-id="43"] [data-read]').innerText(), '✓ delivered', 'a recipient missing from read_by is unread');

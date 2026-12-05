@@ -118,22 +118,24 @@ struct CardFrames {
 impl CardStream {
     pub(crate) fn event(&self, event: ChatEvent) {
         let session = matches!(event, ChatEvent::SessionStarted { .. });
-        let (kind, data) = event.wire();
-        self.push(kind, &data, session, false);
+        self.push(event.sse_frame().into(), session, false);
     }
 
     fn finish(&self, kind: &str, data: &Value) {
-        self.push(kind, data, false, true);
+        self.push(
+            format!("event: {kind}\ndata: {data}\n\n").into(),
+            false,
+            true,
+        );
     }
 
-    fn push(&self, kind: &str, data: &Value, session: bool, close: bool) {
+    fn push(&self, frame: Arc<str>, session: bool, close: bool) {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
         if state.closed {
             return;
         }
-        let frame: Arc<str> = format!("event: {kind}\ndata: {data}\n\n").into();
         if session {
             state.session = Some(frame);
         } else {

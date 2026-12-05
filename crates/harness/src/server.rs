@@ -4869,10 +4869,7 @@ impl Api {
                 return Err(error);
             }
         };
-        let mut forward = |event: crate::chat_model::ChatEvent| {
-            let (kind, data) = event.wire();
-            emit(&frame(kind, &data));
-        };
+        let mut forward = |event: crate::chat_model::ChatEvent| emit(&event.sse_frame());
         let editor = editor.map(|caps| crate::editor_chat::Editor {
             caps,
             requests: &self.editor_requests,

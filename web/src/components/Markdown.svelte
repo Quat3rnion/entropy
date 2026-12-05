@@ -9,11 +9,12 @@
   import {imageTarget} from '../lib/images.js';
   import {renderMarkdown} from '../lib/markdown.js';
   import {redactText} from '../lib/format.js';
-  let {text = '', redact = true, toggle = false, source = undefined, compact = false, label = 'Text', start = 'rendered', copy = false} = $props();
+  import {toolExact} from '../lib/tool-text.js';
+  let {text = '', redact = true, toggle = false, source = undefined, compact = false, label = 'Text', start = 'rendered', copy = false, toolPreview = false} = $props();
   let view = $state(start), mdEl = $state();
   const shown = $derived(redact ? redactText(text) : String(text ?? ''));
   const showSource = $derived(source ?? view === 'source');
-  const r = $derived(showSource ? null : renderMarkdown(shown));
+  const r = $derived(showSource ? null : renderMarkdown(shown, {toolPreview}));
   const uid = Math.random().toString(36).slice(2, 7);
 
   $effect(() => {
@@ -54,7 +55,7 @@
   {/if}
   {#if showSource}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <pre class="md-plain" tabindex="0" aria-label="{label}, Markdown source">{shown}</pre>
+    <pre class="md-plain" tabindex="0" aria-label="{label}, Markdown source">{toolPreview ? toolExact(shown) : shown}</pre>
   {:else if r.ok}
     <!-- The HTML comes from lib/markdown.js: raw HTML is escaped, links are checked and DOMPurify cleans it. The click handler only
          serves the Copy buttons that the effect above adds; they are real buttons, so the keyboard reaches them. -->
@@ -63,6 +64,6 @@
   {:else}
     <p class="note warn" role="status" id="mdw-{uid}">Could not render this as Markdown ({r.error}). The original text is shown as plain text.</p>
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <pre class="md-plain" tabindex="0" aria-label="{label}, plain text" aria-describedby="mdw-{uid}">{shown}</pre>
+    <pre class="md-plain" tabindex="0" aria-label="{label}, plain text" aria-describedby="mdw-{uid}">{toolPreview ? toolExact(shown) : shown}</pre>
   {/if}
 </div>

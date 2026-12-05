@@ -11,6 +11,7 @@
   import Combo from './Combo.svelte';
   import Markdown from './Markdown.svelte';
   import ToolCallRow from './ToolCallRow.svelte';
+  import {toolRecord} from '../lib/tool-text.js';
   import {parseToolEntry} from '../lib/toolfmt.js';
   import SubagentBlock from './SubagentBlock.svelte';
   import {parseSubagentEntry} from '../lib/subagents.js';
@@ -202,6 +203,7 @@
       {:else if t.role === 'tool' && isMessagingLine(entryCall(t)) && !trSource}<MessageCall call={entryCall(t)} reads={sReads} />
       {:else if t.role === 'child_card' && !trSource && parseChildCard(t.text)}<ChildCardBlock child={parseChildCard(t.text)} />
       {:else if t.role === 'tool' && !trSource}<ToolCallRow call={parseToolEntry(t.text)} cardTitle={id => cards().find(c => c.id === id)?.title ?? ''} />
+      {:else if t.role === 'tool'}<Markdown text={toolRecord(redactText(t.text))} redact={false} source label="Tool record with visible control escapes" />
       {:else if t.role === 'interaction' && !trSource && parseInteraction(t.text)}<InteractionCard id={parseInteraction(t.text).id} />
       {:else if t.role === 'forge_event'}<p class="pre-wrap wrap-any">{redactText(t.text)}</p>
       {:else if j}<details class="disclosure"><summary>Structured payload ({t.text.length} chars)</summary><div class="dbody"><pre>{redactText(j)}</pre></div></details>{:else if wide}<p class="hint xs">Shown exactly as sent: this JSON holds integers too large to be reformatted without changing them.</p><pre class="md-plain" tabindex="0" aria-label="{t.role} message, original text">{redactText(t.text)}</pre>{:else if t.text || !t.attachments?.length}<Markdown text={t.text} source={trSource} label="{t.role} message" />{/if}{#if t.attachments?.length && !trSource}<AttachmentList ids={t.attachments} />{/if}</li>

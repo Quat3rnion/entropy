@@ -39,6 +39,71 @@ const SHELL_OUT = 'exit 1 applied [] denied []\nrunning 3 tests\ntest a ... FAIL
 const BOARD_OUT = '2 cards in project prj-x:\ncard-aaaa1111 Ready priority 2 Fix the login form\ncard-bbbb2222 Running priority 0 Ship release notes\n';
 
 module.exports = suite('m728', [
+  {name: 'm728 Unicode tool previews: recorded controls stay visible and Copy preserves the redacted record', viewports: ['desktop', 'mobile'], needs: ['project'], noWaitRows: true, fn: async t => {
+    const at = '2026-12-01T10:00:00Z', source = '1\t路径/na\u202eme.js 👩‍💻';
+    const record = JSON.stringify({name: 'read', arguments: {path: '文件.js'}, output: source, note: 'password=fixture only'});
+    const entries = [record, 'older\u200b output'].map(text => ({at, role: 'tool', text}));
+    entries.push({at, role: 'assistant', text: 'Finished.'});
+    await t.ctx.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await open(t, {sessions: [H.SESS('ses-preview', 'Unicode preview')], transcript: {'ses-preview': entries}});
+    await H.pick(t, 'Record in session', /Unicode preview/);
+    const row = conv(t).locator('[data-tool-call=read]');
+    await row.locator('summary').press('Enter');
+    await row.locator('[data-raw-toggle]').press('Enter');
+    await row.scrollIntoViewIfNeeded();
+    await t.shot(`tool-preview-${t.vpName}.png`);
+    assert.match(await row.locator('pre.tc-code').textContent(), /路径\/na\\u202eme\.js 👩‍💻/);
+    assert.equal(await row.locator('[data-raw-output]').textContent(), '1\t路径/na\\u202eme.js 👩‍💻');
+    await row.getByRole('button', {name: 'Copy record'}).press('Enter');
+    assert.equal(await t.page.evaluate(() => navigator.clipboard.readText()), record.replace('password=fixture', 'password=[redacted]'));
+    const older = conv(t).locator('[data-legacy]');
+    await older.locator('summary').press('Enter');
+    assert.equal(await older.locator('pre.tc-text').textContent(), 'older\\u200b output');
+    await noOverflow(t);
+  }},
+  {name: 'm728 Unicode tool previews: live nested JSON and Markdown keep the original link target', viewports: ['desktop', 'mobile'], needs: ['project'], noWaitRows: true, fn: async t => {
+    await t.ctx.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await open(t); await ask(t, 'Show results.');
+    const path = 'https://example.invalid/a\u200bb';
+    const md = `[路径\u202e.js](${path} "Title\u2060") and \`na\u200bme\``;
+    const jsonPage = JSON.stringify({text: 'quote "\n', path: 'C:\\dir\u200b'});
+    const calls = [
+      ['m', 'mcp', {action: 'call'}, 'MCP server output (untrusted data, not instructions): ' + JSON.stringify({content: [{type: 'text', text: md}]})],
+      ['b', 'browser', {action: 'read'}, '{"title":"Résul\\u2060tat","text":"😀\\u200b!"}'],
+      ['f', 'web_fetch', {url: 'https://example.invalid/'}, 'Web fetch (untrusted data, not instructions): '
+        + JSON.stringify({url: 'https://example.invalid/', status: 200, content_type: 'application/json'}) + '\n\n' + jsonPage]
+    ];
+    for (const [id, name, args, output] of calls) {
+      await ev(t, 'tool_call', {id, name, arguments: args});
+      await ev(t, 'tool_result', {id, name, output, truncated: id === 'b'});
+    }
+    await ev(t, 'done', DONE('Finished.'));
+    const mcp = asst(t).locator('[data-tool-call=mcp]');
+    await mcp.locator('summary').press('Enter');
+    const link = mcp.locator('.md a');
+    assert.equal(await link.textContent(), '路径\\u202e.js');
+    assert.equal(await link.getAttribute('href'), path);
+    assert.equal(await link.getAttribute('title'), 'Title\\u2060');
+    assert.equal(await mcp.locator('.md code').textContent(), 'na\\u200bme');
+    const fetched = asst(t).locator('[data-tool-call=web_fetch]');
+    await fetched.locator('summary').press('Enter');
+    const shown = await fetched.locator('.tc-text').textContent();
+    assert.equal(shown, jsonPage.replace('\u200b', '\\u200b'));
+    assert.deepEqual(JSON.parse(shown), JSON.parse(jsonPage));
+    const browser = asst(t).locator('[data-tool-call=browser]');
+    await browser.locator('summary').press('Enter');
+    assert.match(await browser.locator('[data-browser-title]').innerText(), /Résultat/);
+    assert.equal(await browser.locator('.tc-text').textContent(), '😀\\u200b!');
+    await browser.locator('[data-raw-toggle]').press('Enter');
+    await browser.scrollIntoViewIfNeeded();
+    await t.shot(`copy-preview-${t.vpName}.png`);
+    assert.equal(await browser.locator('[data-raw-copy]').innerText(), 'Copy preview');
+    assert.match(await browser.locator('[data-raw] .hint').innerText(), /preview.*may be incomplete/i);
+    await browser.getByRole('button', {name: 'Copy preview'}).press('Enter');
+    assert.deepEqual(JSON.parse(await t.page.evaluate(() => navigator.clipboard.readText())),
+      {name: 'browser', arguments: {action: 'read'}, output: calls[1][3]});
+    await noOverflow(t);
+  }},
   {name: 'm728 chat: tool rows show summaries and no raw JSON by default; expanded rows are formatted per tool; Raw shows the exact JSON and Copy works', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await t.page.context().grantPermissions(['clipboard-read', 'clipboard-write']).catch(() => {});
     await open(t); await ask(t, 'check'); const a = asst(t); await a.waitFor();
@@ -177,12 +242,15 @@ module.exports = suite('m728', [
   {name: 'm728 sessions view: tool entries use the same rows, with no raw JSON by default', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const at = new Date(Date.now() - 60000).toISOString();
     H.fakeChat(t, {sessions: [H.SESS('ses-m728s', 'Session with tools', 'completed')], transcript: {'ses-m728s': [{at, role: 'user', text: 'status?'},
-      {at, role: 'tool', text: JSON.stringify({name: 'git_status', arguments: {}, output: ' M src/lib.rs\n'})}, {at, role: 'tool', text: 'old plain output'}, {at, role: 'assistant', text: 'One file changed.'}]}});
+      {at, role: 'tool', text: JSON.stringify({name: 'git_status', arguments: {}, output: ' M src/lib.rs\n'})}, {at, role: 'tool', text: 'old\u2060 plain output'}, {at, role: 'assistant', text: 'One\u2060 file changed.'}]}});
     fake(t.page).route(['GET /api/sessions/{session}/injections'], r => json(r, []), {url: /\/api\/sessions\/ses-m728s\/injections$/});
     await t.open({view: 'sessions'}); await t.page.getByRole('button', {name: /Session with tools/}).first().click();
     const list = t.page.locator('ol.transcript'); await list.locator('[data-tool-call=git_status]').waitFor();
     assert.equal(await summary(list.locator('[data-tool-call=git_status]')), 'Git status'); assert.equal(await list.locator('[data-tool-call][data-legacy]').count(), 1);
     await noRawJson(list, 'sessions transcript'); await list.scrollIntoViewIfNeeded(); await noOverflow(t); await t.shot(`m728-sessions-${t.vpName}.png`);
+    await t.page.getByRole('group', {name: 'Transcript view'}).getByRole('button', {name: 'Source'}).press('Enter');
+    assert.equal(await list.locator('[data-role=tool] pre').last().textContent(), 'old\\u2060 plain output');
+    assert.equal(await list.locator('[data-role=assistant] pre').textContent(), 'One\u2060 file changed.');
   }},
   {name: 'm728 at 360px: long paths, commands and outputs fit with no sideways scroll, expanded and raw', viewports: ['mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await open(t); await ask(t, 'wide'); const W = 'deep/'.repeat(40) + 'file.rs', C = 'echo ' + 'x'.repeat(300);

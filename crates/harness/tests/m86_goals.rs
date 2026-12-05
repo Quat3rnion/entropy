@@ -118,6 +118,7 @@ fn tools(calls: &[(&str, Value)]) -> Value {
 #[test]
 fn missed_heartbeat_coalesces_and_a_replayed_slot_has_no_duplicate_effects() {
     let f = Fixture::new();
+    let title = "Review CI \u{202e}logs";
     let seen = f.provider(vec![
         tools(&[
             ("goal_update", json!({"action":"note","text":"Checked CI."})),
@@ -127,7 +128,7 @@ fn missed_heartbeat_coalesces_and_a_replayed_slot_has_no_duplicate_effects() {
             ),
             (
                 "goal_update",
-                json!({"action":"create_card","title":"Review CI","body":"Check logs."}),
+                json!({"action":"create_card","title":title,"body":"Check logs."}),
             ),
             ("goal_update", json!({"action":"complete"})),
             ("goal_update", json!({"action":"abandon"})),
@@ -174,7 +175,7 @@ fn missed_heartbeat_coalesces_and_a_replayed_slot_has_no_duplicate_effects() {
     assert_eq!(goal["criteria"][0]["evidence"], "CI passed.");
     assert_eq!(goal["criteria"][0]["checked"], true);
     assert_eq!(goal["cards"].as_array().unwrap().len(), 1);
-    assert_eq!(goal["cards"][0]["title"], "Review CI");
+    assert_eq!(goal["cards"][0]["title"], title);
     assert_eq!(goal["cards"][0]["status"], "draft");
     assert_eq!(goal["next_action"], "Review the new card.");
     assert_eq!(api.controller.board.cards(&f.project).unwrap().len(), 1);
@@ -183,6 +184,21 @@ fn missed_heartbeat_coalesces_and_a_replayed_slot_has_no_duplicate_effects() {
     assert!(captured[0]["messages"]
         .to_string()
         .contains("Ship the demo."));
+    let model_result = captured[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|msg| msg["role"] == "tool")
+        .find_map(|msg| {
+            let output = msg["content"].as_str()?;
+            let result = serde_json::from_str::<Value>(output).ok()?;
+            (result["title"] == title).then_some(output)
+        })
+        .expect("card title should round trip through the model result");
+    assert!(
+        model_result.contains(r"Review CI \u202elogs"),
+        "{model_result:?}"
+    );
     let refusals = captured[1]["messages"]
         .as_array()
         .unwrap()

@@ -4,6 +4,7 @@
   import MessageRow from './MessageRow.svelte';
   import {rawOf, rawCopyText, toolStatus} from '../lib/toolfmt.js';
   import {redactText} from '../lib/format.js';
+  import {toolExact, toolRecord} from '../lib/tool-text.js';
   import {messageSystemText} from '../lib/messages.js';
   /** call: {name, args, output, messages}; phase: the stream state, or '' for a recorded call; reads: Map(id -> read_by) when loaded. */
   let {call, phase = '', reads = null} = $props();
@@ -20,18 +21,18 @@
 </script>
 
 <div class="msgc" class:msgc-sys={!!sys} data-message-call data-status={status} data-system={sys ? 'true' : undefined}>
-  {#each call?.messages ?? [] as m (m.id)}<MessageRow msg={m} readBy={reads?.get(m.id)} />{/each}
+  {#each call?.messages ?? [] as m (m.id)}<MessageRow msg={m} readBy={reads?.get(m.id)} toolPreview />{/each}
   <div class="tc-raw-bar msgc-raw">
-    {#if sys}<p class="msgc-line faint xs" data-system-line>{#if status === 'running'}<span class="spin" aria-hidden="true"></span>{/if}{redactText(sys)}</p>{/if}
+    {#if sys}<p class="msgc-line faint xs" data-system-line>{#if status === 'running'}<span class="spin" aria-hidden="true"></span>{/if}{toolExact(redactText(sys))}</p>{/if}
     {#if status === 'error'}<span class="badge" data-tone="bad"><span class="shape" aria-hidden="true"></span>error</span>{/if}
     <button type="button" class="btn small ghost" aria-pressed={raw} aria-controls={uid} aria-label="Raw agent_message call" data-raw-toggle onclick={() => (raw = !raw)}>Raw</button>
-    {#if raw}<button type="button" class="btn small ghost" data-raw-copy onclick={copy}>{copyState || 'Copy'}</button><span class="sr" role="status">{copyState}</span>{/if}
+    {#if raw}<button type="button" class="btn small ghost" data-raw-copy onclick={copy}>{copyState || (r.entry ? 'Copy record' : 'Copy preview')}</button><span class="sr" role="status">{copyState}</span>{/if}
   </div>
   <div id={uid} class="tc-raw" hidden={!raw} data-raw>
     {#if raw}
-      <p class="hint xs">The exact agent_message call, as recorded. Secrets are masked.</p>
-      <p class="eyebrow">Arguments</p><pre aria-label="Arguments of agent_message" data-raw-args>{r.args ? redactText(r.args) : '(not recorded)'}</pre>
-      <p class="eyebrow">Output</p><pre aria-label="Output of agent_message, exact" data-raw-output>{r.output ? redactText(r.output) : '(no output)'}</pre>
+      <p class="hint xs">{r.entry ? 'Hidden controls appear as escapes. Copy record keeps the recorded controls. Secrets are masked in both.' : 'Copy preview copies the call as received. The output may be incomplete or already escaped. Secrets are masked.'}</p>
+      <p class="eyebrow">Arguments</p><pre aria-label="Arguments of agent_message" data-raw-args>{r.args ? toolRecord(redactText(r.args)) : '(not recorded)'}</pre>
+      <p class="eyebrow">Output</p><pre aria-label="{r.entry ? 'Recorded output' : 'Output preview'} of agent_message" data-raw-output>{r.output ? toolRecord(redactText(r.output)) : '(no output)'}</pre>
     {/if}
   </div>
 </div>

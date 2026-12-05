@@ -3480,12 +3480,14 @@ impl Controller {
                         }
                     }
                     match outcome {
-                        Ok(result) => {
-                            let excerpt: String = result.output.chars().take(1200).collect();
-                            let redacted = crate::traces::TraceStore::redact(&excerpt);
+                        Ok(_) => {
+                            let redacted = crate::traces::TraceStore::redact(&output);
+                            let preview = crate::tool_text::model(name, &redacted);
+                            let preview = crate::traces::TraceStore::redact(&preview);
+                            let excerpt: String = preview.chars().take(1200).collect();
                             response.text.push_str(&format!(
-                                "\n{name} succeeded: {redacted}{}",
-                                if result.output.chars().count() > 1200 {
+                                "\n{name} succeeded: {excerpt}{}",
+                                if preview.chars().count() > 1200 {
                                     "\n[output truncated]"
                                 } else {
                                     ""
@@ -3493,9 +3495,10 @@ impl Controller {
                             ));
                         }
                         Err(err) => {
-                            let error = format!("{name} failed: {err}");
-                            response.error = Some(error.clone());
+                            let raw = format!("{name} failed: {err}");
+                            let error = crate::tool_text::prose(&raw);
                             response.text.push_str(&format!("\n{error}"));
+                            response.error = Some(error.into_owned());
                         }
                     }
                 }

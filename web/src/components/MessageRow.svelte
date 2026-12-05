@@ -8,10 +8,12 @@
   import {routeText, readState, readText, readerText, deliveredPath} from '../lib/messages.js';
   import {fmtBytes} from '../lib/workstations.js';
   import {relTime, clock, redactText} from '../lib/format.js';
+  import {toolExact} from '../lib/tool-text.js';
   import {enc} from '../lib/api.js';
   import {ui} from '../lib/store.svelte.js';
   /** msg: messageOf(); readBy: [{address, readAt}] when loaded; onreply(msg) shows a Reply button; ongoto(id) handles "reply to #id". */
-  let {msg, readBy = undefined, onreply = null, ongoto = null, depth = 0, selected = false} = $props();
+  let {msg, readBy = undefined, onreply = null, ongoto = null, depth = 0, selected = false, toolPreview = false} = $props();
+  const label = (s, mask = false) => toolPreview ? toolExact(redactText(s)) : mask ? redactText(s) : s;
   const sent = $derived(msg.direction === 'sent');
   const r = $derived(readState(readBy ?? msg.readBy ?? undefined, msg.recipients));
   const to = $derived(msg.channel ? `#${msg.channel}` : msg.recipients.join(', ') || 'no recipient');
@@ -33,24 +35,24 @@
   }
 </script>
 
-<article class="msgl" data-msg-id={msg.id} data-direction={msg.direction} data-depth={depth || undefined} data-selected={selected ? 'true' : undefined} aria-label={name} tabindex="-1">
+<article class="msgl" data-msg-id={msg.id} data-direction={msg.direction} data-depth={depth || undefined} data-selected={selected ? 'true' : undefined} aria-label={label(name)} tabindex="-1">
   <div class="msgl-h">
     <span class="msgl-dir" data-msg-dir><span aria-hidden="true">{sent ? '\u2197' : '\u2199'}</span> {sent ? 'sent' : 'received'}</span>
-    <span class="msgl-route" data-msg-route>{#if msg.channel}<b>{redactText(msg.sender || 'unknown sender')}</b> <span aria-hidden="true">→</span><span class="sr">to channel</span> <b class="msgl-ch">#{redactText(msg.channel)}</b>{:else}<b>{redactText(msg.sender || 'unknown sender')}</b> <span aria-hidden="true">→</span><span class="sr">to</span> <span class="msgl-to">{redactText(to)}</span>{/if}</span>
+    <span class="msgl-route" data-msg-route>{#if msg.channel}<b>{label(msg.sender || 'unknown sender', true)}</b> <span aria-hidden="true">→</span><span class="sr">to channel</span> <b class="msgl-ch">#{label(msg.channel, true)}</b>{:else}<b>{label(msg.sender || 'unknown sender', true)}</b> <span aria-hidden="true">→</span><span class="sr">to</span> <span class="msgl-to">{label(to, true)}</span>{/if}</span>
     <code class="faint xs" data-msg-id-label>#{msg.id}</code>
     {#if msg.at}<time class="faint xs" datetime={msg.at} title={clock(msg.at)}>{relTime(msg.at, ui.now)}</time>{/if}
     {#if sent || Array.isArray(readBy ?? msg.readBy)}
       {#if r.state === 'read' || r.state === 'partial'}
         <InfoNote topic="who read message #{msg.id}" triggerLabel="{readText(r)}. Show who read message #{msg.id}" btnClass="msgl-read-btn" data-msg-readers>
           {#snippet trigger()}<span class="msgl-read" data-read={r.state}>{readText(r)}</span>{/snippet}
-          {#each r.readers as x, k (x.address)}{k ? '; ' : ''}<span data-reader={x.address}>{readerText(x, clock)}</span>{/each}{#if r.unread.length}; not read yet: {r.unread.join(', ')}{/if}.
+          {#each r.readers as x, k (x.address)}{k ? '; ' : ''}<span data-reader={x.address}>{label(readerText(x, clock))}</span>{/each}{#if r.unread.length}; not read yet: {label(r.unread.join(', '))}{/if}.
         </InfoNote>
       {:else}<span class="msgl-read" data-read={r.state} title={r.state === 'unknown' ? 'The controller stored and delivered this message. Read state is not loaded here.' : 'Delivered; nobody has read it yet.'}>{readText(r)}</span>{/if}
     {/if}
   </div>
   {#if msg.replyTo !== null}<button type="button" class="link xs msgl-reply" data-reply-to={msg.replyTo} onclick={goto}>↳ reply to #{msg.replyTo}</button>{/if}
   {#if msg.body}
-    <div class="msgl-body" class:clamp={!more} bind:this={box} data-msg-body><Markdown text={msg.body} compact label="message #{msg.id}" /></div>
+    <div class="msgl-body" class:clamp={!more} bind:this={box} data-msg-body><Markdown text={msg.body} {toolPreview} compact label="message #{msg.id}" /></div>
     {#if over || more}<button type="button" class="link xs msgl-more" aria-expanded={more} data-msg-more onclick={() => (more = !more)}>{more ? 'less' : 'more'}</button>{/if}
   {:else if !msg.files.length}<p class="hint xs">No text.</p>{/if}
   {#if msg.files.length}
@@ -58,9 +60,9 @@
       {#each msg.files as f, k (f.transferId || f.name + k)}
         {@const path = sent ? '' : deliveredPath(msg, f, k)}
         <li class="msgl-file" data-msg-file={f.name}>
-          {#if f.transferId}<a href={`/api/transfers/${enc(f.transferId)}/content`} download={f.name} aria-label="Download {f.name}, {fmtBytes(f.size)}">{f.name}</a>{:else}<span>{f.name}</span>{/if}
+          {#if f.transferId}<a href={`/api/transfers/${enc(f.transferId)}/content`} download={f.name} aria-label="Download {label(f.name)}, {fmtBytes(f.size)}">{label(f.name)}</a>{:else}<span>{label(f.name)}</span>{/if}
           <span class="faint xs num">{fmtBytes(f.size)}</span>
-          {#if path}<code class="xs msgl-path" title="Delivered to the recipient's inbox" data-inbox-path>{path}</code>{/if}
+          {#if path}<code class="xs msgl-path" title="Delivered to the recipient's inbox" data-inbox-path>{label(path)}</code>{/if}
         </li>
       {/each}
     </ul>

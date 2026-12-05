@@ -86,7 +86,13 @@ impl Command {
                     if command.trim().is_empty() {
                         return Err("Empty shell directive".into());
                     }
-                    (truncate_shell(shell(command)?), command.len() + 3)
+                    let output = shell(command)?;
+                    (
+                        truncate_shell(
+                            crate::tool_text::model("managed_shell", &output).into_owned(),
+                        ),
+                        command.len() + 3,
+                    )
                 }
                 '@' if !previous.is_some_and(|ch: char| {
                     ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.')

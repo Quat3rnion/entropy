@@ -2,6 +2,7 @@
   import {untrack} from 'svelte';
   import {api, enc} from '../lib/api.js';
   import {redactText} from '../lib/format.js';
+  import {toolRecord} from '../lib/tool-text.js';
   import {goTo, ui} from '../lib/store.svelte.js';
 
   let {card} = $props();
@@ -52,7 +53,7 @@
           {#if evidence.reason || evidence.error}<p class="hint wrap-any">{redactText(evidence.reason || evidence.error)}</p>{/if}
           {#if evidence.output}<details class="disclosure flat"><summary>Output</summary><div class="dbody">
             <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-            <pre tabindex="0" aria-label="Recipe step output">{redactText(evidence.output)}</pre></div></details>{/if}
+            <pre tabindex="0" aria-label="Recipe step output">{toolRecord(redactText(evidence.output))}</pre></div></details>{/if}
         </li>
       {/each}
     </ul>

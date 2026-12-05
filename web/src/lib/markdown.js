@@ -6,6 +6,7 @@
 import {Marked} from 'marked';
 import DOMPurify from 'dompurify';
 import {imageTarget, loadableSrc} from './images.js';
+import {toolExact} from './tool-text.js';
 
 export const MAX_RENDER_CHARS = 200_000;
 
@@ -65,8 +66,14 @@ marked.use({
 });
 
 // Stage 1 only (no DOM needed). Exported for tests.
-export function markdownToHtml(text) {
-  const html = marked.parse(String(text ?? ''), {async: false});
+export function markdownToHtml(text, toolPreview = false) {
+  // HTML parsing drops NUL before the DOM hooks run. Escape code-token text
+  // before rendering; never change the Markdown input or link destinations.
+  const options = {async: false};
+  if (toolPreview) options.walkTokens = token => {
+    if (token.type === 'code' || token.type === 'codespan') token.text = toolExact(token.text);
+  };
+  const html = marked.parse(String(text ?? ''), options);
   if (typeof html !== 'string') throw new Error('the parser returned no text');
   return html;
 }
@@ -85,7 +92,15 @@ function purifier() {
   if (typeof window === 'undefined' || !DOMPurify.isSupported) return null;
   if (!hooked) {
     hooked = true;
-    DOMPurify.addHook('afterSanitizeAttributes', node => {
+    // For tool Markdown, clean only the visible text after entity decoding.
+    // Never rewrite a link or image destination.
+    DOMPurify.addHook('uponSanitizeElement', (node, _, config) => {
+      if (config.TOOL_PREVIEW && node.nodeType === 3) node.data = toolExact(node.data);
+    });
+    DOMPurify.addHook('afterSanitizeAttributes', (node, _, config) => {
+      if (config.TOOL_PREVIEW) for (const key of ['title', 'alt']) {
+        if (node.hasAttribute(key)) node.setAttribute(key, toolExact(node.getAttribute(key)));
+      }
       if (node.tagName === 'A') {
         const href = node.getAttribute('href') ?? '';
         if (/^https?:/i.test(href)) { node.setAttribute('target', '_blank'); node.setAttribute('rel', 'noopener noreferrer'); node.setAttribute('class', 'md-ext'); }
@@ -105,18 +120,19 @@ function purifier() {
 
 const cache = new Map();
 // Returns {ok, html, error}. ok:false means "show the original text as plain text".
-export function renderMarkdown(text, {purify = purifier()} = {}) {
+export function renderMarkdown(text, {purify = purifier(), toolPreview = false} = {}) {
   const source = String(text ?? '');
   if (source.length > MAX_RENDER_CHARS) return {ok: false, html: '', error: `the text is ${source.length} characters, over the ${MAX_RENDER_CHARS} limit`};
-  const hit = purify && cache.get(source); if (hit) return hit;
+  const key = (toolPreview ? 'tool:' : 'text:') + source;
+  const hit = purify && cache.get(key); if (hit) return hit;
   let out;
   try {
     if (!purify) throw new Error('no HTML sanitiser is available in this browser');
-    const clean = purify.sanitize(markdownToHtml(source), PURIFY); // target and rel are added by the hook, never accepted from the input
+    const clean = purify.sanitize(markdownToHtml(source, toolPreview), toolPreview ? {...PURIFY, TOOL_PREVIEW: true} : PURIFY);
     if (typeof clean !== 'string') throw new Error('the sanitiser returned no text');
     out = {ok: true, html: clean, error: ''};
   } catch (e) { return {ok: false, html: '', error: String(e?.message ?? e)}; }
   if (cache.size > 300) cache.delete(cache.keys().next().value);
-  cache.set(source, out);
+  cache.set(key, out);
   return out;
 }

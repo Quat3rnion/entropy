@@ -269,9 +269,10 @@ fn wake(c: &Controller, goal: &Goal, session: &str) -> Result<String, String> {
                     } else {
                         Err("This tool is not available to the heartbeat.".into())
                     };
+                    let output = output.unwrap_or_else(|err| format!("error: {err}"));
                     messages.push(ModelMessage::ToolResult {
                         id: call.id,
-                        output: output.unwrap_or_else(|err| format!("error: {err}")),
+                        output: crate::tool_text::exact(&output).into_owned(),
                     });
                 }
             }

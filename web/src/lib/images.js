@@ -2,6 +2,7 @@
 // Only two kinds of image address are loaded by the page: a controller attachment (/api/attachments/<id>/content, or attachment:<id> in
 // Markdown) and a browser screenshot (/api/screenshots/shot-<uuid>). Every other image address (http, https, data, a relative name) is
 // never loaded, so an answer cannot track the operator or pull in remote content; it is shown as a muted line with the address.
+import {toolExact, toolProse} from './tool-text.js';
 
 /** A browser screenshot ID: shot-<uuid> (the same rule as toolfmt.js shotId; kept here so the two modules do not import each other). */
 export const shotId = v => (typeof v === 'string' && /^shot-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v) ? v : '');
@@ -70,12 +71,12 @@ export function toolImage(name, output, args = null) {
   if (IMAGE_TOOLS.includes(name)) {
     const id = outputAttachmentId(s); if (!id) return null;
     const prompt = typeof args?.prompt === 'string' ? args.prompt.trim().slice(0, 120) : '';
-    return {id, src: attachmentSrc(id), kind: 'generated', alt: embedAlt(s, id) || prompt || 'Generated image', shot: ''};
+    return {id, src: attachmentSrc(id), kind: 'generated', alt: toolExact(embedAlt(s, id) || prompt || 'Generated image'), shot: ''};
   }
   if (name === 'browser') {
     let j = null; try { j = JSON.parse(s); } catch { return null; }
     if (!j || typeof j !== 'object' || Array.isArray(j)) return null;
-    const title = typeof j.title === 'string' && j.title.trim() ? j.title.trim() : 'Screenshot of the page';
+    const title = typeof j.title === 'string' && j.title.trim() ? toolProse(j.title.trim()) || 'Screenshot of the page' : 'Screenshot of the page';
     const id = attachmentId(j.attachment_id), shot = shotId(j.id);
     if (id) return {id, src: attachmentSrc(id), kind: 'screenshot', alt: title, shot};
     if (shot) return {id: '', src: screenshotSrc(shot), kind: 'screenshot', alt: title, shot};

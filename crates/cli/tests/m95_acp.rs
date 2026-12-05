@@ -7,7 +7,7 @@ use harness::server::Api;
 use harness::tool_permissions::{PermissionSet, ToolPermission, ToolRule};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
@@ -95,13 +95,32 @@ impl Scratch {
     }
 
     fn editor(&self, capabilities: Value) -> (Peer, String) {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_entropy-cli"))
-            .arg("acp")
+        let mut command = Command::new(env!("CARGO_BIN_EXE_entropy-cli"));
+        command
             .env("ENTROPY_URL", &self.url)
             .env("ENTROPY_TOKEN", &self.token)
             .env("ENTROPY_ACP_PROJECT", &self.project)
             .env("ENTROPY_ACP_PROVIDER", &self.provider)
-            .env_remove("ENTROPY_ACP_PROFILE")
+            .env_remove("ENTROPY_ACP_PROFILE");
+        let (peer, id) = Peer::connect(&mut command, &self.dir, capabilities);
+        assert_eq!(
+            self.controller.sessions.get(&id).unwrap().unwrap().project,
+            self.project
+        );
+        (peer, id)
+    }
+}
+
+struct Peer {
+    child: Child,
+    input: ChildStdin,
+    rx: mpsc::Receiver<Value>,
+}
+
+impl Peer {
+    fn connect(command: &mut Command, cwd: &Path, capabilities: Value) -> (Self, String) {
+        let mut child = command
+            .arg("acp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -118,32 +137,20 @@ impl Scratch {
                 }
             }
         });
-        let mut peer = Peer { child, input, rx };
+        let mut peer = Self { child, input, rx };
         peer.send(json!({"id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":capabilities}}));
         let initialized = peer.recv();
         assert_eq!(initialized["id"], 1);
         assert_eq!(initialized["result"]["protocolVersion"], 1, "{initialized}");
-        peer.send(json!({"id":2,"method":"session/new","params":{"cwd":self.dir,"mcpServers":[]}}));
+        peer.send(json!({"id":2,"method":"session/new","params":{"cwd":cwd,"mcpServers":[]}}));
         let response = peer.recv();
         let id = response["result"]["sessionId"]
             .as_str()
             .unwrap_or_else(|| panic!("{response}"))
             .to_owned();
-        assert_eq!(
-            self.controller.sessions.get(&id).unwrap().unwrap().project,
-            self.project
-        );
         (peer, id)
     }
-}
 
-struct Peer {
-    child: Child,
-    input: ChildStdin,
-    rx: mpsc::Receiver<Value>,
-}
-
-impl Peer {
     fn send(&mut self, mut message: Value) {
         message["jsonrpc"] = json!("2.0");
         writeln!(self.input, "{message}").unwrap();
@@ -161,6 +168,103 @@ impl Drop for Peer {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn acp_displays_legacy_tool_text_without_changing_structured_input() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_entropy-cli"));
+    command
+        .env("ENTROPY_URL", format!("http://{}", server.server_addr()))
+        .env("ENTROPY_ACP_PROJECT", "p")
+        .env_remove("ENTROPY_TOKEN")
+        .env_remove("ENTROPY_ACP_PROFILE")
+        .env_remove("ENTROPY_ACP_PROVIDER");
+    let path = "日本\u{202e}.txt";
+    let raw = "e\u{301} سلام\u{200c} 👩\u{200d}💻 ✈\u{fe0f}\t\\u202e\u{1b}\u{85}\u{202e}\n";
+    let exact = "e\u{301} سلام\u{200c} 👩\u{200d}💻 ✈\u{fe0f}\t\\\\u202e\\u001b\\u0085\\u202e\n";
+    let args = json!({"path":path});
+    let fixture = std::thread::spawn(move || {
+        let session = json!({"id":"s","project":"p","agent":"client","goal":"test","profile_id":"general","status":"completed"});
+        let mut stream = String::new();
+        for (event, data) in [
+            ("session_started", json!({"session_id":"s"})),
+            (
+                "tool_call",
+                json!({"id":"read","name":"read","arguments":{"path":path}}),
+            ),
+            (
+                "approval",
+                json!({"id":"read","request_id":"allow-read","name":"read","arguments":{"path":path},"resources":[]}),
+            ),
+            (
+                "tool_result",
+                json!({"id":"read","name":"read","output":raw,"truncated":false}),
+            ),
+            (
+                "tool_result",
+                json!({"id":"second","name":"read","output":exact,"truncated":false}),
+            ),
+            ("done", json!({"text":"","session_id":"s"})),
+        ] {
+            stream.push_str(&format!("event: {event}\ndata: {data}\n\n"));
+        }
+        for path in [
+            "/api/projects",
+            "/api/sessions",
+            "/api/chat/stream",
+            "/api/permissions/approvals/allow-read/approve",
+            "/api/sessions/s",
+        ] {
+            let req = server.recv_timeout(WAIT).unwrap().unwrap();
+            assert_eq!(req.url(), path);
+            let (content_type, body) = match path {
+                "/api/projects" => (
+                    "application/json",
+                    json!([{"id":"p","name":"test"}]).to_string(),
+                ),
+                "/api/chat/stream" => ("text/event-stream", std::mem::take(&mut stream)),
+                "/api/permissions/approvals/allow-read/approve" => {
+                    ("application/json", "{}".into())
+                }
+                _ => ("application/json", session.to_string()),
+            };
+            req.respond(
+                Response::from_string(body).with_header(
+                    tiny_http::Header::from_bytes("Content-Type", content_type).unwrap(),
+                ),
+            )
+            .unwrap();
+        }
+    });
+    let cwd = std::env::current_dir().unwrap();
+    let (mut peer, id) = Peer::connect(&mut command, &cwd, json!({}));
+    peer.prompt(3, &id, "Inspect the file");
+    let call = peer.recv()["params"]["update"].clone();
+    assert_eq!(call["sessionUpdate"], "tool_call");
+    assert_eq!(call["rawInput"], args);
+    let permission = peer.recv();
+    assert_eq!(permission["method"], "session/request_permission");
+    peer.send(json!({"id":permission["id"],"result":{"outcome":{"outcome":"selected","optionId":"allow"}}}));
+    let result = peer.recv()["params"]["update"].clone();
+    let second_call = peer.recv()["params"]["update"].clone();
+    let second_result = peer.recv()["params"]["update"].clone();
+    let done = peer.recv();
+    fixture.join().unwrap();
+
+    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+    assert_eq!(call["title"], r"read: 日本\u202e.txt");
+    let ask = &permission["params"]["toolCall"];
+    assert_eq!(ask["title"], r"Allow read: 日本\u202e.txt?");
+    assert_eq!(
+        ask["content"][0]["content"]["text"],
+        r#"{"path":"日本\u202e.txt"}"#
+    );
+    for (call, result) in [(call, result), (second_call, second_result)] {
+        assert_eq!(result["toolCallId"], call["toolCallId"]);
+        assert_eq!(result["status"], "completed");
+        assert_eq!(result["content"][0]["content"]["text"], exact);
     }
 }
 

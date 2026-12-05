@@ -128,7 +128,7 @@
         <div class="ctr-pick" data-run-picker><Combo label="Run" bind:value={() => run, v => pick(v)} options={choices} loading={false} empty="No runs." placeholder="Search runs" /></div>
       {/if}
       <div class="ctr-head"><p class="hint xs" data-transcript-session>Session <code title={data.session?.id}>{shortId(data.session?.id)}</code>{#if data.session?.status}, {data.session.status}{/if}{#if data.session?.created_at}, started <time datetime={data.session.created_at} title={clock(data.session.created_at)}>{relTime(data.session.created_at, ui.now)}</time>{/if}.
-        <InfoNote topic="card transcripts">Each run of this card records a session. Tool calls show a summary; expand one for its formatted output, and press Raw for the exact arguments and output.</InfoNote></p>
+        <InfoNote topic="card transcripts">Each run of this card records a session. Expand a tool call for formatted output. Choose Raw to see the recorded arguments and output with hidden controls shown as escapes.</InfoNote></p>
         <span class="cluster"><ChatDensityToggle /><ZenToggle note={false} /></span></div>
       {#if !items.length}<p class="hint">This run recorded no entries.</p>
       {:else}

@@ -7,6 +7,7 @@
   import {toolSummary, summaryText, toolStatus, STATUS_LABEL, STATUS_TONE, formatOutput, argsDiff, argsContent, collapse, rawOf, rawCopyText, familyOf, summaryChips,
     safeHref, splitRows} from '../lib/toolfmt.js';
   import {redactText, shortId} from '../lib/format.js';
+  import {toolExact, toolProse, toolRecord} from '../lib/tool-text.js';
   // M7.32: generated images and screenshots show as images (ChatImage: skeleton, unavailable state, lightbox).
   import ChatImage from './ChatImage.svelte';
   import RepoMap from './RepoMap.svelte';
@@ -36,7 +37,9 @@
   const command = $derived(['managed_shell', 'shell', 'bash', 'tests', 'run_tests'].includes(name) && typeof call?.args?.command === 'string' ? call.args.command : '');
   const r = $derived(rawOf(call));
   const gen = $derived(IMAGE_TOOLS.includes(name) && status !== 'running' ? toolImage(name, call?.output, call?.args) : null);
-  const R = s => redactText(s);
+  const R = s => toolExact(redactText(s));
+  const P = s => redactText(toolProse(redactText(s)));
+  const record = s => toolRecord(redactText(s));
   const cut = (key, lines) => (all[key] ? {shown: lines, total: lines.length, cut: 0} : collapse(lines, LIMIT));
   const SEV_TONE = {error: 'bad', warning: 'warn', info: 'info', hint: 'unknown'};
   const SEV_LABEL = {error: 'Errors', warning: 'Warnings', info: 'Information', hint: 'Hints'};
@@ -45,7 +48,7 @@
   const OP = {add: ['added', 'ok'], patch: ['patched', 'info'], remove: ['removed', 'bad']};
   const when = iso => { const d = iso ? new Date(iso) : null; return d && !isNaN(d) ? d.toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : ''; };
   async function copy() {
-    try { await navigator.clipboard.writeText(R(rawCopyText(call))); copyState = 'Copied'; } catch { copyState = 'Copy failed'; }
+    try { await navigator.clipboard.writeText(redactText(rawCopyText(call))); copyState = 'Copied'; } catch { copyState = 'Copy failed'; }
     setTimeout(() => (copyState = ''), 1600);
   }
 </script>
@@ -56,9 +59,9 @@
 {#snippet code(key, lines, lang, numbered = true, caption = '')}
   {@const c = cut(key, lines)}
   <figure class="tc-fig">
-    {#if lang || caption}<figcaption class="tc-cap"><span class="truncate">{caption}</span>{#if lang}<span class="badge plain" data-lang>{lang}</span>{/if}</figcaption>{/if}
+    {#if lang || caption}<figcaption class="tc-cap"><span class="truncate">{R(caption)}</span>{#if lang}<span class="badge plain" data-lang>{lang}</span>{/if}</figcaption>{/if}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <pre class="tc-code" tabindex="0" aria-label="{caption || 'Output'}{lang ? `, ${lang}` : ''}">{#each c.shown as l, n (n)}{#if numbered}<span class="ln">{l.n}</span>{/if}{R(l.t)}
+    <pre class="tc-code" tabindex="0" aria-label="{R(caption) || 'Output'}{lang ? `, ${lang}` : ''}">{#each c.shown as l, n (n)}{#if numbered}<span class="ln">{l.n}</span>{/if}{R(l.t)}
 {/each}</pre>
   </figure>
   {@render more(key, c)}
@@ -66,16 +69,16 @@
 {#snippet diff(key, lines, caption, counts = null)}
   {@const c = cut(key, lines)}
   <figure class="tc-fig tc-dfig" data-diff-file={caption} data-mode={split[key] ? 'split' : 'unified'}>
-    <figcaption class="tc-cap"><span class="truncate">{caption}</span><span class="tc-cap-r">{#if counts}<span class="tc-add" title="{counts.add} added lines">+{counts.add}</span><span class="tc-del" title="{counts.del} removed lines">&minus;{counts.del}</span>{/if}
+    <figcaption class="tc-cap"><span class="truncate">{R(caption)}</span><span class="tc-cap-r">{#if counts}<span class="tc-add" title="{counts.add} added lines">+{counts.add}</span><span class="tc-del" title="{counts.del} removed lines">&minus;{counts.del}</span>{/if}
       <!-- Side by side is offered only where the row is wide enough (CSS container query); below that the unified block always shows. -->
-      <span class="tc-mode" role="group" aria-label="Diff layout for {caption}"><button type="button" class="tc-mode-b" aria-pressed={!split[key]} onclick={() => (split[key] = false)}>Unified</button><button type="button" class="tc-mode-b" aria-pressed={!!split[key]} data-split-toggle onclick={() => (split[key] = true)}>Side by side</button></span>
+      <span class="tc-mode" role="group" aria-label="Diff layout for {R(caption)}"><button type="button" class="tc-mode-b" aria-pressed={!split[key]} onclick={() => (split[key] = false)}>Unified</button><button type="button" class="tc-mode-b" aria-pressed={!!split[key]} data-split-toggle onclick={() => (split[key] = true)}>Side by side</button></span>
       <span class="badge plain tc-diff-b">diff</span></span></figcaption>
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <pre class="udiff tc-diff tc-uni" tabindex="0" aria-label={caption}>{#each c.shown as l, n (n)}<span class="dl" data-k={l.k}>{R(l.t)}
+    <pre class="udiff tc-diff tc-uni" tabindex="0" aria-label={R(caption)}>{#each c.shown as l, n (n)}<span class="dl" data-k={l.k}>{R(l.t)}
 </span>{/each}</pre>
     {#if split[key]}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-      <div class="tc-split udiff" role="table" tabindex="0" aria-label="{caption}, side by side">
+      <div class="tc-split udiff" role="table" tabindex="0" aria-label="{R(caption)}, side by side">
         <div role="row" class="sr"><span role="columnheader">Before</span><span role="columnheader">After</span></div>
         {#each splitRows(c.shown) as row, n (n)}
           {#if row.span}<div role="row" class="tc-srow tc-sspan"><span role="cell" class="dl" data-k={row.span.k}>{R(row.span.t)}</span></div>
@@ -89,20 +92,20 @@
 {#snippet text(key, s, extra = '')}
   {@const c = cut(key, String(s).split('\n'))}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-  <pre class="tc-text {extra}" tabindex="0" aria-label="Output of {name || 'the tool'}">{R(c.shown.join('\n'))}</pre>
+  <pre class="tc-text {extra}" tabindex="0" aria-label="Output of {R(name) || 'the tool'}">{R(c.shown.join('\n'))}</pre>
   {@render more(key, c)}
 {/snippet}
-{#snippet loc(path, n, col = null)}<code class="tc-loc" title="{path}{n ? `:${n}` : ''}{col ? `:${col}` : ''}">{R(path)}{#if n}<span class="faint">:{n}{#if col}:{col}{/if}</span>{/if}</code>{/snippet}
-{#snippet tone(t, text, attrs = {})}<span class="badge" data-tone={t} {...attrs}><span class="shape" aria-hidden="true"></span>{text}</span>{/snippet}
+{#snippet loc(path, n, col = null)}<code class="tc-loc" title="{R(path)}{n ? `:${n}` : ''}{col ? `:${col}` : ''}">{R(path)}{#if n}<span class="faint">:{n}{#if col}:{col}{/if}</span>{/if}</code>{/snippet}
+{#snippet tone(t, text, attrs = {})}<span class="badge" data-tone={t} {...attrs}><span class="shape" aria-hidden="true"></span>{R(text)}</span>{/snippet}
 
 <details class="tcall" data-tool-call={name || 'unknown'} data-family={fam.key} data-state={phase || status} data-status={status} data-legacy={call?.legacy ? 'true' : undefined}
   style={fam.accent ? `--fam: var(--${fam.accent})` : undefined}>
-  <summary aria-label={fullLabel}>
+  <summary aria-label={R(fullLabel)}>
     <span class="tc-fam" title={fam.label}><ToolIcon name={fam.icon} /></span>
     {#if status === 'running'}<span class="spin" aria-hidden="true"></span>{:else}<span class="badge" data-tone={STATUS_TONE[status]} data-tool-status-badge><span class="shape" aria-hidden="true"></span>{STATUS_LABEL[status]}</span>{/if}
-    <span class="tc-s" data-tool-summary><span class="tc-v">{sum.verb}</span>{#if sum.target}{' '}{#if sum.mono}<code class="tc-t">{sum.quote ? `'${R(sum.target)}'` : R(sum.target)}</code>{:else}<span class="tc-t">{sum.quote ? `'${R(sum.target)}'` : R(sum.target)}</span>{/if}{/if}{#if sum.extra}{' '}<span class="faint tc-x">{R(sum.extra)}</span>{/if}</span>
-    {#if facts.length}<span class="tc-chips" data-tool-chips>{#each facts as c (c.key)}<span class="badge {c.tone ? '' : 'plain'}" data-tone={c.tone || undefined} data-chip={c.key} title={c.title}>{#if c.tone}<span class="shape" aria-hidden="true"></span>{/if}{R(c.text)}</span>{/each}</span>{/if}
-    {#if chips.length}<span class="tc-foot" data-shell-footer>{#each chips as c (c.key)}<span class="badge {c.tone ? '' : 'plain'}" data-tone={c.tone} data-foot={c.key} title={c.title}>{#if c.tone}<span class="shape" aria-hidden="true"></span>{/if}{#if c.key === 'cwd' || c.key === 'venv'}<code>{R(c.text)}</code>{:else}{R(c.text)}{/if}</span>{/each}</span>{/if}
+    <span class="tc-s" data-tool-summary><span class="tc-v">{R(sum.verb)}</span>{#if sum.target}{' '}{#if sum.mono}<code class="tc-t">{sum.quote ? `'${R(sum.target)}'` : R(sum.target)}</code>{:else}<span class="tc-t">{sum.quote ? `'${R(sum.target)}'` : R(sum.target)}</span>{/if}{/if}{#if sum.extra}{' '}<span class="faint tc-x">{R(sum.extra)}</span>{/if}</span>
+    {#if facts.length}<span class="tc-chips" data-tool-chips>{#each facts as c (c.key)}<span class="badge {c.tone ? '' : 'plain'}" data-tone={c.tone || undefined} data-chip={c.key} title={R(c.title)}>{#if c.tone}<span class="shape" aria-hidden="true"></span>{/if}{R(c.text)}</span>{/each}</span>{/if}
+    {#if chips.length}<span class="tc-foot" data-shell-footer>{#each chips as c (c.key)}<span class="badge {c.tone ? '' : 'plain'}" data-tone={c.tone} data-foot={c.key} title={R(c.title)}>{#if c.tone}<span class="shape" aria-hidden="true"></span>{/if}{#if c.key === 'cwd' || c.key === 'venv'}<code>{R(c.text)}</code>{:else}{R(c.text)}{/if}</span>{/each}</span>{/if}
     {#if gen && !prevErr}<img class="tc-prev" src={gen.src} alt="" aria-hidden="true" loading="lazy" decoding="async" data-tool-preview onerror={() => (prevErr = true)}>{/if}
     {#if call?.legacy}<span class="badge plain xs" title="An older controller stored only the output of this call, without the tool name or arguments">older entry</span>{/if}
   </summary>
@@ -113,13 +116,13 @@
     {#if status === 'stopped'}<p class="hint xs">Stopped before the result arrived.</p>
     {:else if status === 'no_result'}<p class="hint xs">The stream ended without a result for this call.</p>
     {:else}
-      {#if gen}<figure class="tc-shot" data-img-group data-generated-image={gen.id}><ChatImage src={gen.src} alt={gen.alt} id={gen.id} kind="generated" lookup />
+      {#if gen}<figure class="tc-shot" data-img-group data-generated-image={gen.id}><ChatImage src={gen.src} alt={R(gen.alt)} id={gen.id} kind="generated" lookup />
         <figcaption class="hint xs">{name === 'provider_image_edit' ? 'Edited image' : 'Generated image'}; press it to see it full size.
           {#if name === 'provider_image_edit' && call?.args?.image_path} Source: <code class="wrap-any" data-image-source>{R(call.args.image_path)}</code>.{/if}
         </figcaption></figure>{/if}
       <div class="tc-out" data-tool-result data-kind={view.kind}>
-        {#if view.kind === 'empty'}<p class="hint xs" data-tool-empty role={status === 'running' ? 'status' : undefined}>{view.text}</p>
-        {:else if view.kind === 'repomap'}<RepoMap map={view.map} compact />
+        {#if view.kind === 'empty'}<p class="hint xs" data-tool-empty role={status === 'running' ? 'status' : undefined}>{R(view.text)}</p>
+        {:else if view.kind === 'repomap'}<RepoMap map={{...view.map, text: R(view.map.text), reason: R(view.map.reason), revision: R(view.map.revision)}} compact />
         {:else if view.kind === 'code'}{@render code('out', view.lines, view.lang, view.numbered !== false, view.path || (view.lang === 'json' ? 'JSON output' : 'Output'))}
         {:else if view.kind === 'diff'}
           {#if !(change?.length && name !== 'git_diff') && view.lines.length}{@render diff('out', view.lines, view.path ? `Recorded change to ${view.path}` : 'Recorded change')}{:else if !view.lines.length}<p class="hint xs">{view.empty}</p>{/if}
@@ -136,35 +139,35 @@
             </div>
           {/if}
           <div class="tc-term-head"><span class="eyebrow">Output</span>{#if view.exit !== null}<span class="badge" data-tone={view.exit === 0 ? 'ok' : 'bad'} data-exit={view.exit}><span class="shape" aria-hidden="true"></span>exit {view.exit}</span>{:else}<span class="faint xs">exit status not reported</span>{/if}
-            {#if view.unconfined}<span class="badge" data-tone="warn" data-unconfined title="Ran without the sandbox: {view.unconfined}"><span class="shape" aria-hidden="true"></span>unconfined</span>{:else if view.exit !== null && name === 'managed_shell'}<span class="badge plain" data-sandboxed title="The controller ran the command in its sandbox">sandboxed</span>{/if}</div>
+            {#if view.unconfined}<span class="badge" data-tone="warn" data-unconfined title="Ran without the sandbox: {R(view.unconfined)}"><span class="shape" aria-hidden="true"></span>unconfined</span>{:else if view.exit !== null && name === 'managed_shell'}<span class="badge plain" data-sandboxed title="The controller ran the command in its sandbox">sandboxed</span>{/if}</div>
           {#if view.stdout}{@render text('stdout', view.stdout, 'tc-term')}{:else}<p class="hint xs">No standard output.</p>{/if}
           {#if view.stderr}<p class="eyebrow">Standard error</p>{@render text('stderr', view.stderr, 'tc-term tc-err')}{/if}
         {:else if view.kind === 'table'}
           <div class="table-wrap"><table class="data tc-table"><thead><tr><th>Card</th><th>Status</th><th class="num">Priority</th></tr></thead>
-            <tbody>{#each cut('table', view.rows).shown as row, ri (ri)}<tr><td data-label="Card" class="wrap"><span class="block">{R(row.title || '(no title)')}</span><code class="cell-sub" title={row.id}>{shortId(row.id)}</code></td><td data-label="Status"><span class="badge" data-status={row.status}><span class="shape" aria-hidden="true"></span>{row.status}</span></td><td data-label="Priority" class="num">{row.priority}</td></tr>{/each}</tbody></table></div>
+            <tbody>{#each cut('table', view.rows).shown as row, ri (ri)}<tr><td data-label="Card" class="wrap"><span class="block">{R(row.title || '(no title)')}</span><code class="cell-sub" title={R(row.id)}>{R(shortId(row.id))}</code></td><td data-label="Status"><span class="badge" data-status={row.status}><span class="shape" aria-hidden="true"></span>{R(row.status)}</span></td><td data-label="Priority" class="num">{R(row.priority)}</td></tr>{/each}</tbody></table></div>
           {@render more('table', cut('table', view.rows), 'cards')}
         {:else if view.kind === 'browser'}
-          {#if view.title}<p class="tc-page" data-browser-title><span class="eyebrow">Page</span> <span class="wrap-any">{R(view.title)}</span>{#if call?.args?.url && safeHref(call.args.url)}<a class="xs wrap-any" href={safeHref(call.args.url)} target="_blank" rel="noopener noreferrer">{R(call.args.url)}</a>{/if}</p>{/if}
+          {#if view.title}<p class="tc-page" data-browser-title><span class="eyebrow">Page</span> <span class="wrap-any">{P(view.title)}</span>{#if call?.args?.url && safeHref(call.args.url)}<a class="xs wrap-any" href={safeHref(call.args.url)} target="_blank" rel="noopener noreferrer">{R(call.args.url)}</a>{/if}</p>{/if}
           {#if view.shot}
-            <figure class="tc-shot" data-img-group><ChatImage src={view.shot.src} alt={view.title || 'Screenshot of the page'} id={view.shot.att} kind="screenshot" shot={view.shot.id || undefined} />
+            <figure class="tc-shot" data-img-group><ChatImage src={view.shot.src} alt={P(view.title) || 'Screenshot of the page'} id={view.shot.att} kind="screenshot" shot={view.shot.id || undefined} />
               <figcaption class="hint xs">Screenshot{#if view.shot.id} <code>{view.shot.id.slice(5, 13)}</code>{/if}; press it to see it full size.</figcaption></figure>
           {/if}
           {#if view.text !== null}{#if view.text}{@render text('out', view.text)}{:else}<p class="hint xs">The page has no visible text.</p>{/if}
             {#if view.next !== null}<p class="hint xs" data-browser-more>More text follows; the next read starts at character {view.next}.</p>{/if}{/if}
           {#if !view.title && !view.shot && view.text === null}<p class="hint xs">Done. The browser returned no page details.</p>{/if}
         {:else if view.kind === 'kv'}
-          <dl class="kv small-kv">{#each view.pairs as [k, v] (k)}<dt>{k}</dt><dd>{#if k === 'Card'}<code title={v}>{cardTitle?.(v) || shortId(v)}</code>{:else}{v}{/if}</dd>{/each}</dl>
+          <dl class="kv small-kv">{#each view.pairs as [k, v] (k)}<dt>{R(k)}</dt><dd>{#if k === 'Card'}<code title={R(v)}>{R(cardTitle?.(v) || shortId(v))}</code>{:else}{R(v)}{/if}</dd>{/each}</dl>
         {:else if view.kind === 'files'}
           {@const flat = view.groups.flatMap(g => g.files.map((f, i) => ({...f, dir: g.dir, first: i === 0})))}
           {@const c = cut('files', flat)}
-          <ul class="tc-list tc-tree" aria-label="Files">{#each c.shown as f, i (i)}<li class:tc-dirstart={f.first}>{#if f.first}<span class="tc-dir">{f.dir ? `${R(f.dir)}/` : './'}</span>{/if}<span class="tc-fname"><code class="wrap-any" title={f.path}>{R(f.name)}</code>{#if f.n !== undefined}<span class="badge plain">{f.n}</span>{/if}</span></li>{/each}</ul>
+          <ul class="tc-list tc-tree" aria-label="Files">{#each c.shown as f, i (i)}<li class:tc-dirstart={f.first}>{#if f.first}<span class="tc-dir">{f.dir ? `${R(f.dir)}/` : './'}</span>{/if}<span class="tc-fname"><code class="wrap-any" title={R(f.path)}>{R(f.name)}</code>{#if f.n !== undefined}<span class="badge plain">{f.n}</span>{/if}</span></li>{/each}</ul>
           {@render more('files', c, 'files')}
         {:else if view.kind === 'matches'}
           {#each cut('mfiles', view.files).shown as f, fi (fi)}
-            <section class="tc-group" data-match-file={f.path} aria-label="{f.path}, {f.n} matching lines">
+            <section class="tc-group" data-match-file={f.path} aria-label="{R(f.path)}, {f.n} matching lines">
               <p class="tc-gh">{@render loc(f.path)} <span class="badge plain">{f.n}</span></p>
               <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-              <pre class="tc-hits" tabindex="0" aria-label="Matches in {f.path}">{#each all[`m${fi}`] ? f.hits : f.hits.slice(0, LIMIT) as h, hi (hi)}{#if h.gap}<span class="tc-gap" aria-hidden="true">&middot;&middot;&middot;</span>
+              <pre class="tc-hits" tabindex="0" aria-label="Matches in {R(f.path)}">{#each all[`m${fi}`] ? f.hits : f.hits.slice(0, LIMIT) as h, hi (hi)}{#if h.gap}<span class="tc-gap" aria-hidden="true">&middot;&middot;&middot;</span>
 {:else}<span class="ln">{h.n}</span><span class="tc-hit" data-match={h.match ? 'true' : 'false'}>{#each h.parts as p, pi (pi)}{#if p.hit}<mark>{R(p.t)}</mark>{:else}{R(p.t)}{/if}{/each}</span>
 {/if}{/each}</pre>
               {#if !all[`m${fi}`] && f.hits.length > LIMIT}<button type="button" class="link xs tc-more" data-show-all="m{fi}" onclick={() => (all[`m${fi}`] = true)}>Show all {f.hits.length} lines</button>{/if}
@@ -172,7 +175,7 @@
           {/each}
           {@render more('mfiles', cut('mfiles', view.files), 'files')}
         {:else if view.kind === 'symbols'}
-          <ul class="tc-list" aria-label="Definitions">{#each cut('sym', view.items).shown as s, i (i)}<li class="tc-sym">{#if s.what}<span class="badge plain" data-what>{s.what}</span>{/if}<code class="wrap-any">{R(s.sig)}</code>{@render loc(s.path, s.n)}</li>{/each}</ul>
+          <ul class="tc-list" aria-label="Definitions">{#each cut('sym', view.items).shown as s, i (i)}<li class="tc-sym">{#if s.what}<span class="badge plain" data-what>{R(s.what)}</span>{/if}<code class="wrap-any">{R(s.sig)}</code>{@render loc(s.path, s.n)}</li>{/each}</ul>
           {@render more('sym', cut('sym', view.items), 'definitions')}
         {:else if view.kind === 'diagnostics'}
           {#if view.head}<p class="hint xs">{R(view.head)}</p>{/if}
@@ -181,7 +184,7 @@
             <section class="tc-group" data-severity={g.severity} aria-label="{SEV_LABEL[g.severity]}: {g.items.length}">
               <p class="tc-gh">{@render tone(SEV_TONE[g.severity], `${g.items.length} ${g.severity}${g.items.length === 1 ? '' : 's'}`)}</p>
               <ul class="tc-list">{#each g.items as d, i (i)}<li class="tc-diag">
-                <span class="tc-diag-h">{#if d.path}{@render loc(d.path, d.n, d.col)}{/if}<span class="wrap-any">{R(d.message)}</span>{#if d.source}<span class="faint xs">{R(d.source)}</span>{/if}</span>
+                <span class="tc-diag-h">{#if d.path}{@render loc(d.path, d.n, d.col)}{/if}<span class="wrap-any">{P(d.message)}</span>{#if d.source}<span class="faint xs">{R(d.source)}</span>{/if}</span>
                 {#if d.detail}{@const dk = `${g.severity}${i}`}<button type="button" class="link xs tc-sub-b" aria-expanded={!!det[dk]} aria-controls="tc-{uid}-d{dk}" data-diag-detail onclick={() => (det[dk] = !det[dk])}>{det[dk] ? 'Hide details' : 'Details'}</button>
                   <pre class="tc-text" id="tc-{uid}-d{dk}" hidden={!det[dk]}>{R(d.detail)}</pre>{/if}
               </li>{/each}</ul>
@@ -190,7 +193,7 @@
         {:else if view.kind === 'forge'}
           <p class="tc-line">
             {#if view.url}<a href={view.url} target="_blank" rel="noopener noreferrer">PR #{view.pr}</a>{:else}<strong>PR #{view.pr}</strong>{/if}
-            {#if view.state}<span class="badge plain">{view.state}</span>{/if}
+            {#if view.state}<span class="badge plain">{R(view.state)}</span>{/if}
             {#if view.outcome === 'parked'}<span class="badge" data-tone="info">parked</span>{/if}
             {#if view.counts?.total}<span class="faint xs" aria-live="polite">{view.counts.passed}/{view.counts.total} checks passed</span>{/if}
             {#if view.mergeCommit}<span class="xs">Merge commit <code class="wrap-any">{R(view.mergeCommit)}</code></span>{/if}
@@ -218,58 +221,58 @@
           {#each view.groups as g (g.key)}
             <section class="tc-group" data-git-group={g.key} aria-label="{g.label}: {g.items.length}">
               <p class="tc-gh"><span class="eyebrow">{g.label}</span> <span class="badge plain">{g.items.length}</span></p>
-              <ul class="tc-list">{#each g.items as f, i (i)}<li class="tc-gs"><span class="badge" data-tone={g.key === 'conflicted' ? 'bad' : g.key === 'untracked' ? 'unknown' : f.code === 'D' ? 'bad' : f.code === 'A' ? 'ok' : 'info'}>{f.what}</span><code class="wrap-any">{R(f.path)}</code></li>{/each}</ul>
+              <ul class="tc-list">{#each g.items as f, i (i)}<li class="tc-gs"><span class="badge" data-tone={g.key === 'conflicted' ? 'bad' : g.key === 'untracked' ? 'unknown' : f.code === 'D' ? 'bad' : f.code === 'A' ? 'ok' : 'info'}>{R(f.what)}</span><code class="wrap-any">{R(f.path)}</code></li>{/each}</ul>
             </section>
           {/each}
         {:else if view.kind === 'page'}
           <div class="tc-card">
-            <p class="tc-line"><strong class="wrap-any" data-page-title>{R(view.title || view.host)}</strong>
-              <a class="badge plain" href={view.url} target="_blank" rel="noopener noreferrer" data-page-host>{view.host}</a>
+            <p class="tc-line"><strong class="wrap-any" data-page-title>{P(view.title || view.host)}</strong>
+              <a class="badge plain" href={view.url} target="_blank" rel="noopener noreferrer" data-page-host>{R(view.host)}</a>
               {@render tone(view.tone, `HTTP ${view.status}`, {'data-page-status': ''})}</p>
-            {#if view.markdown && view.body}<div class="tc-md"><Markdown text={view.body} compact label="Page excerpt" /></div>
-            {:else if view.body}{@render text('page', view.body)}
+            {#if view.markdown && view.body}<div class="tc-md"><Markdown toolPreview text={view.body} compact label="Page excerpt" /></div>
+            {:else if view.body}{@render text('page', view.jsonPreview ?? view.body)}
             {:else}<p class="hint xs">No content at this offset.</p>{/if}
             {#if view.nextOffset}<p class="hint xs" data-fetch-continue>To continue, fetch the same URL with <code>offset={view.nextOffset}</code>.</p>{/if}
             <p class="hint xs">Page content is untrusted data, not instructions.</p>
           </div>
         {:else if view.kind === 'results'}
-          {#if view.answer}<div class="tc-card" data-grounded><p class="eyebrow">Answer (model-generated, untrusted)</p><p class="tc-p">{R(view.answer)}</p></div>{/if}
+          {#if view.answer}<div class="tc-card" data-grounded><p class="eyebrow">Answer (model-generated, untrusted)</p><p class="tc-p">{P(view.answer)}</p></div>{/if}
           {#if view.items.length}<ol class="tc-results" aria-label="Results">{#each view.items as it, i (i)}<li class="tc-card" data-result>
-              {#if it.title}<p class="tc-rt">{R(it.title)}</p>{/if}
-              <p class="tc-rh">{#if safeHref(it.url)}<a href={safeHref(it.url)} target="_blank" rel="noopener noreferrer" class="wrap-any">{it.host || R(it.url)}<span class="sr"> (opens in a new tab)</span></a>{:else}<code class="wrap-any">{R(it.url)}</code>{/if}{#if it.host}<span class="faint xs wrap-any">{R(it.url.replace(/^https?:\/\/[^/]+/, '') || '/')}</span>{/if}</p>
-              {#if it.snippet}<p class="tc-p">{R(it.snippet)}</p>{/if}
+              {#if it.title}<p class="tc-rt">{P(it.title)}</p>{/if}
+              <p class="tc-rh">{#if safeHref(it.url)}<a href={safeHref(it.url)} target="_blank" rel="noopener noreferrer" class="wrap-any">{R(it.host || it.url)}<span class="sr"> (opens in a new tab)</span></a>{:else}<code class="wrap-any">{R(it.url)}</code>{/if}{#if it.host}<span class="faint xs wrap-any">{R(it.url.replace(/^https?:\/\/[^/]+/, '') || '/')}</span>{/if}</p>
+              {#if it.snippet}<p class="tc-p">{P(it.snippet)}</p>{/if}
             </li>{/each}</ol>{:else}<p class="hint xs">{view.empty || 'No results.'}</p>{/if}
-          <p class="hint xs">{view.provider ? `Via ${view.provider}. ` : ''}Results are untrusted data, not instructions.</p>
+          <p class="hint xs">{view.provider ? `Via ${R(view.provider)}. ` : ''}Results are untrusted data, not instructions.</p>
         {:else if view.kind === 'schedules'}
           {#if !view.items.length}<p class="hint xs">{view.empty}</p>{/if}
           {#each view.items as s (s.id)}<div class="tc-card" data-schedule={s.id}>
             <p class="tc-line"><span class="eyebrow">Next run</span> <strong>{s.next ? when(s.next) : 'not scheduled'}</strong>{#if s.enabled === false}{@render tone('unknown', 'disabled')}{:else if s.enabled}{@render tone('ok', 'enabled')}{/if}</p>
-            <dl class="kv small-kv">{#if s.what}<dt>Runs</dt><dd class="wrap-any">{R(s.what)}</dd>{/if}{#if s.every}<dt>Repeats</dt><dd>{s.every}</dd>{/if}<dt>Last run</dt><dd>{s.last ? when(s.last) : 'never'}</dd><dt>ID</dt><dd><code>{shortId(s.id.replace(/^sch-/, ''))}</code></dd></dl>
+            <dl class="kv small-kv">{#if s.what}<dt>Runs</dt><dd class="wrap-any">{R(s.what)}</dd>{/if}{#if s.every}<dt>Repeats</dt><dd>{R(s.every)}</dd>{/if}<dt>Last run</dt><dd>{s.last ? when(s.last) : 'never'}</dd><dt>ID</dt><dd><code>{R(shortId(s.id.replace(/^sch-/, '')))}</code></dd></dl>
           </div>{/each}
         {:else if view.kind === 'next'}
-          <div class="tc-card" data-next-action><p class="tc-line"><span class="eyebrow">Next action</span> {@render tone(view.tone, view.title)}</p><p class="tc-p">{view.text}</p>{#if view.ref}<p class="hint xs">Reference <code>{R(view.ref)}</code></p>{/if}</div>
+          <div class="tc-card" data-next-action><p class="tc-line"><span class="eyebrow">Next action</span> {@render tone(view.tone, view.title)}</p><p class="tc-p">{R(view.text)}</p>{#if view.ref}<p class="hint xs">Reference <code>{R(view.ref)}</code></p>{/if}</div>
         {:else if view.kind === 'changes'}
-          <p class="hint xs">{view.target === 'user' ? 'User memory' : 'Memory'}{view.scope ? `, scope ${view.scope}` : ''}</p>
+          <p class="hint xs">{view.target === 'user' ? 'User memory' : 'Memory'}{view.scope ? `, scope ${R(view.scope)}` : ''}</p>
           {#if !view.items.length}<p class="hint xs">No memory changed.</p>{/if}
           <ul class="tc-list tc-changes">{#each view.items as m, i (i)}<li class="tc-change" data-op={m.op}>{@render tone(OP[m.op]?.[1] ?? 'unknown', OP[m.op]?.[0] ?? m.op)}
-            <span class="tc-chg-b">{#if m.title}<span class="wrap-any">{m.op === 'add' ? '' : 'matching '}{m.op === 'add' ? R(m.title) : `'${R(m.title)}'`}</span>{/if}{#if m.text}<span class="faint wrap-any">{m.op === 'patch' ? `with '${R(m.text)}'` : R(m.text)}</span>{/if}{#if m.id}<code class="xs">{m.id.replace(/^mem-/, '').slice(0, 8)}</code>{/if}</span></li>{/each}</ul>
+            <span class="tc-chg-b">{#if m.title}<span class="wrap-any">{m.op === 'add' ? '' : 'matching '}{m.op === 'add' ? R(m.title) : `'${R(m.title)}'`}</span>{/if}{#if m.text}<span class="faint wrap-any">{m.op === 'patch' ? `with '${R(m.text)}'` : R(m.text)}</span>{/if}{#if m.id}<code class="xs">{R(m.id.replace(/^mem-/, '').slice(0, 8))}</code>{/if}</span></li>{/each}</ul>
         {:else if view.kind === 'dream'}
           <p class="tc-line">{@render tone(view.applied ? 'warn' : 'info', view.applied ? 'applied' : 'preview only')} <span class="wrap-any">{R(view.summary)}</span></p>
-          {#if !view.proposals.length}<p class="hint xs">No consolidation proposed{view.candidates ? ` from ${view.candidates} candidates` : ''}.</p>{/if}
+          {#if !view.proposals.length}<p class="hint xs">No consolidation proposed{view.candidates ? ` from ${R(view.candidates)} candidates` : ''}.</p>{/if}
           {#each view.proposals as p, i (i)}<div class="tc-card" data-proposal={p.kind}>
-            <p class="tc-line"><span class="badge plain">{p.kind}</span> <strong class="wrap-any">{R(p.title)}</strong>{#if Number.isFinite(p.score)}<span class="faint xs">score {p.score}</span>{/if}</p>
+            <p class="tc-line"><span class="badge plain">{R(p.kind)}</span> <strong class="wrap-any">{R(p.title)}</strong>{#if Number.isFinite(p.score)}<span class="faint xs">score {p.score}</span>{/if}</p>
             {#if p.reason}<p class="hint xs">{R(p.reason)}</p>{/if}
             {#if p.body}{@render diff(`dp${i}`, p.body.replace(/\n$/, '').split('\n').map(t => ({k: 'add', t: '+ ' + t})), `New entry${view.applied ? '' : ' (preview)'}`)}{/if}
-            {#if p.sources.length}<p class="hint xs">{p.kind === 'consolidate' ? `Supersedes ${p.sources.length} entries` : 'Entries'}: {#each p.sources as s, si (si)}<code>{String(s).replace(/^mem-/, '').slice(0, 8)}</code>{si < p.sources.length - 1 ? ', ' : ''}{/each}</p>{/if}
+            {#if p.sources.length}<p class="hint xs">{p.kind === 'consolidate' ? `Supersedes ${p.sources.length} entries` : 'Entries'}: {#each p.sources as s, si (si)}<code>{R(String(s).replace(/^mem-/, '').slice(0, 8))}</code>{si < p.sources.length - 1 ? ', ' : ''}{/each}</p>{/if}
           </div>{/each}
         {:else if view.kind === 'skill'}
-          <p class="tc-line"><strong>{R(view.name)}</strong> {@render tone(view.tone, view.label, {'data-skill-state': view.state})}{#if view.scope}<span class="faint xs">{view.scope}</span>{/if}</p>
-          {#if view.front.length}<dl class="kv small-kv">{#each view.front as [k, v] (k)}<dt>{k}</dt><dd class="wrap-any">{R(v)}</dd>{/each}</dl>{/if}
-          <div class="tc-card tc-md">{#if view.body.trim()}<Markdown text={view.body} compact label="Instructions of {view.name}" />{:else}<p class="hint xs">The skill has no instructions.</p>{/if}</div>
+          <p class="tc-line"><strong>{R(view.name)}</strong> {@render tone(view.tone, view.label, {'data-skill-state': view.state})}{#if view.scope}<span class="faint xs">{R(view.scope)}</span>{/if}</p>
+          {#if view.front.length}<dl class="kv small-kv">{#each view.front as [k, v] (k)}<dt>{R(k)}</dt><dd class="wrap-any">{R(v)}</dd>{/each}</dl>{/if}
+          <div class="tc-card tc-md">{#if view.body.trim()}<Markdown toolPreview text={view.body} compact label="Instructions of {R(view.name)}" />{:else}<p class="hint xs">The skill has no instructions.</p>{/if}</div>
           {#if view.files.length}<p class="hint xs">Files: {#each view.files as f, i (f)}<code>{R(f)}</code>{i < view.files.length - 1 ? ', ' : ''}{/each}</p>{/if}
         {:else if view.kind === 'skills'}
           {#if !view.items.length}<p class="hint xs">{view.empty}</p>{/if}
-          <ul class="tc-cards">{#each view.items as s (s.id ?? s.name)}<li class="tc-card"><p class="tc-line"><strong class="wrap-any">{R(s.name)}</strong> {@render tone(s.tone, s.label)}</p>{#if s.scope}<p class="hint xs">{s.scope}</p>{/if}</li>{/each}</ul>
+          <ul class="tc-cards">{#each view.items as s (s.id ?? s.name)}<li class="tc-card"><p class="tc-line"><strong class="wrap-any">{R(s.name)}</strong> {@render tone(s.tone, s.label)}</p>{#if s.scope}<p class="hint xs">{R(s.scope)}</p>{/if}</li>{/each}</ul>
         {:else if view.kind === 'proposal'}
           <div class="tc-card" data-proposal-state={view.state}><p class="tc-line"><span class="eyebrow">Skill</span> <strong class="wrap-any">{R(view.name)}</strong> {@render tone(view.tone, view.label, {'data-skill-state': view.state})}</p>{#if view.note}<p class="hint xs">{R(view.note)}</p>{/if}</div>
         {:else if view.kind === 'mcplist'}
@@ -279,8 +282,8 @@
           {#if call?.args?.server}<p class="tc-line"><span class="badge" data-tone="accent">{R(call.args.server)}</span><code>{R(call.args.tool ?? '')}</code>{#if view.error}{@render tone('bad', 'tool reported an error')}{/if}</p>{/if}
           {#if !view.parts.length}<p class="hint xs">The MCP tool returned no content.</p>{/if}
           {#each view.parts as p, i (i)}
-            {#if p.type === 'markdown'}<div class="tc-card tc-md" data-mcp-part="markdown"><Markdown text={p.text} compact label="MCP result" /></div>
-            {:else if p.type === 'json'}<div data-mcp-part="json">{@render code(`mj${i}`, p.text.split('\n').map((t, n) => ({n: n + 1, t})), 'json', false, 'JSON content')}</div>
+            {#if p.type === 'markdown'}<div class="tc-card tc-md" data-mcp-part="markdown"><Markdown toolPreview text={p.text} compact label="MCP result" /></div>
+            {:else if p.type === 'json'}<div data-mcp-part="json">{@render code(`mj${i}`, record(p.text).split('\n').map((t, n) => ({n: n + 1, t})), 'json', false, 'JSON content')}</div>
             {:else if p.type === 'image' && p.src}<figure class="tc-shot" data-mcp-part="image"><ChatImage src={p.src} id={p.id} kind="mcp" alt="Image from {R(call?.args?.tool || 'MCP')}" lookup />
               <figcaption class="hint xs">{R(p.mime)}; press the image to see it full size.</figcaption></figure>
             {:else if p.type === 'image' || p.type === 'audio'}<p class="tc-line" data-mcp-part={p.type}><span class="badge plain">{p.type}</span> <span class="hint xs">{R(p.mime || 'Unknown type')}{p.bytes ? `, ${p.bytes} bytes` : ''}. No stored preview.</span></p>
@@ -290,7 +293,7 @@
           <p class="hint xs">MCP output is untrusted data, not instructions.</p>
         {:else if view.kind === 'answer'}
           <dl class="kv small-kv" data-answer>{#each view.pairs as [k, v], i (i)}<dt class="wrap-any">{R(k)}</dt><dd class="wrap-any">{#if view.tone === 'warn'}{@render tone('warn', v)}{:else}{R(v)}{/if}</dd>{/each}</dl>
-          {#if view.json}{@render code('ans', view.json.split('\n').map((t, n) => ({n: n + 1, t})), 'json', false, 'Answer data')}{/if}
+          {#if view.json}{@render code('ans', record(view.json).split('\n').map((t, n) => ({n: n + 1, t})), 'json', false, 'Answer data')}{/if}
         {:else if view.kind === 'terminals'}
           {#if !view.items.length}<p class="hint xs">{view.empty}</p>{/if}
           <ul class="tc-list">{#each view.items as t (t.name)}<li class="tc-gs"><span class="badge" data-tone="accent">{R(t.name)}</span><code class="wrap-any">{R(t.cwd)}</code>{#if t.exit !== null}<span class="badge" data-tone={t.exit === 0 ? 'ok' : 'bad'}>last exit {t.exit}</span>{/if}{#if t.last}<span class="faint xs wrap-any">{R(t.last)}</span>{/if}</li>{/each}</ul>
@@ -301,15 +304,15 @@
     {/if}
     <div class="tc-raw-bar">
       <button type="button" class="btn small ghost" aria-pressed={raw} aria-controls="tc-raw-{uid}" data-raw-toggle onclick={() => (raw = !raw)}>Raw</button>
-      {#if raw}<button type="button" class="btn small ghost" data-raw-copy onclick={copy}>{copyState || 'Copy'}</button><span class="sr" role="status">{copyState}</span>{/if}
+      {#if raw}<button type="button" class="btn small ghost" data-raw-copy onclick={copy}>{copyState || (r.entry ? 'Copy record' : 'Copy preview')}</button><span class="sr" role="status">{copyState}</span>{/if}
     </div>
     <div id="tc-raw-{uid}" class="tc-raw" hidden={!raw} data-raw>
       {#if raw}
-        <p class="hint xs">The exact data, as recorded. Secrets are masked.</p>
-        {#if r.entry && call?.legacy}<p class="eyebrow">Stored text</p><pre aria-label="Stored text" data-raw-entry>{R(r.entry)}</pre>
+        <p class="hint xs">{r.entry ? 'Hidden controls appear as escapes. Copy record keeps the recorded controls. Secrets are masked in both.' : 'Copy preview copies the call as received. The output may be incomplete or already escaped. Secrets are masked.'}</p>
+        {#if r.entry && call?.legacy}<p class="eyebrow">Stored text</p><pre aria-label="Stored text" data-raw-entry>{record(r.entry)}</pre>
         {:else}
-          <p class="eyebrow">Arguments</p><pre aria-label="Arguments of {name || 'the tool'}" data-raw-args>{r.args ? R(r.args) : '(not recorded)'}</pre>
-          <p class="eyebrow">Output</p><pre aria-label="Output of {name || 'the tool'}, exact" data-raw-output>{r.output ? R(r.output) : '(no output)'}</pre>
+          <p class="eyebrow">Arguments</p><pre aria-label="Arguments of {R(name) || 'the tool'}" data-raw-args>{r.args ? record(r.args) : '(not recorded)'}</pre>
+          <p class="eyebrow">Output</p><pre aria-label="{r.entry ? 'Recorded output' : 'Output preview'} of {R(name) || 'the tool'}" data-raw-output>{r.output ? record(r.output) : '(no output)'}</pre>
         {/if}
       {/if}
     </div>

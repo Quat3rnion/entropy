@@ -7,6 +7,8 @@ import {shotId, attachmentId, attachmentSrc, foldAttachments} from './images.js'
 import {parseSubagentEntry} from './subagents.js';
 import {parseMessageEntry, parseChildCard, pairMessages} from './messages.js';
 import {repoMapOf} from './repo-map.js';
+import {toolJsonFragment, toolRecord} from './tool-text.js';
+import {redactText} from './format.js';
 
 const str = v => (typeof v === 'string' ? v : v === null || v === undefined ? '' : JSON.stringify(v));
 const oneLine = (s, max = 120) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > max ? t.slice(0, max - 1) + '\u2026' : t; };
@@ -514,8 +516,10 @@ export function fetchView(output) {
   const tail = `\n\ncontinue with offset=${nextOffset}`;
   const excerpt = output.slice(split + 2);
   const body = nextOffset && excerpt.endsWith(tail) ? excerpt.slice(0, -tail.length) : excerpt;
+  const isJson = mime === 'application/json' || mime.endsWith('+json');
   return {kind: 'page', url: url.href, host: url.hostname, title: typeof meta.title === 'string' ? meta.title : '', status: meta.status,
-    tone: meta.status >= 400 ? 'bad' : meta.status >= 300 ? 'warn' : 'ok', mime, markdown: ['text/html', 'application/xhtml+xml'].includes(mime), body, nextOffset};
+    tone: meta.status >= 400 ? 'bad' : meta.status >= 300 ? 'warn' : 'ok', mime, markdown: ['text/html', 'application/xhtml+xml'].includes(mime), body, nextOffset,
+    ...(isJson ? {jsonPreview: toolJsonFragment(redactText(body))} : {})};
 }
 
 /** mcp list ({server, tools}[]) or a call result: the untrusted-data prefix, then the MCP result JSON split into content parts. */
@@ -600,7 +604,11 @@ export function formatOutput(name, args, output, {status = '', progress = null} 
   const out = String(output ?? '');
   const a = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
   if (status === 'running') return (name === 'forge_wait' && forgeView(progress)) || {kind: 'empty', text: 'Waiting for the result...'};
-  if (!out.trim()) return {kind: 'empty', text: EMPTY[name]?.(a) ?? 'The tool returned no output.'};
+  if (!out.trim()) {
+    const shown = toolRecord(out);
+    if (shown !== out) return textView(shown);
+    return {kind: 'empty', text: EMPTY[name]?.(a) ?? 'The tool returned no output.'};
+  }
   if (status === 'error' || status === 'denied' || status === 'awaiting' || isErrorOutput(out)) return textView(out, {tone: status === 'error' || isErrorOutput(out) ? 'bad' : 'warn'});
   const fam = familyView(name, a, out);
   if (fam) return fam;
@@ -643,8 +651,8 @@ export function formatOutput(name, args, output, {status = '', progress = null} 
     case 'browser': { const v = browserView(out); if (v) return v; break; }
   }
   const pj = prettyJson(out);
-  if (pj !== null) return {kind: 'code', lang: 'json', lines: pj.split('\n').map((t, i) => ({n: i + 1, t})), notes: [], numbered: false};
-  return textView(out);
+  if (pj !== null) return {kind: 'code', lang: 'json', lines: toolRecord(redactText(pj)).split('\n').map((t, i) => ({n: i + 1, t})), notes: [], numbered: false};
+  return textView(toolRecord(redactText(out)));
 }
 
 /** The family views (M7.34). Null falls back to the older views (code, diff, terminal, table, pretty JSON, text). */
