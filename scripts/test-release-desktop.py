@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Smoke-check a packaged desktop client. Run under Xvfb with python-xlib."""
+"""Smoke-check the Linux desktop client. Run under Xvfb with python-xlib."""
 import argparse
 import http.server
 import json
@@ -30,9 +30,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("appimage", nargs="?", type=Path)
     parser.add_argument("--flatpak", action="store_true")
+    parser.add_argument("--native", type=Path, metavar="BINARY", help="check remote mode only")
     args = parser.parse_args()
-    if args.flatpak == (args.appimage is not None):
-        parser.error("pass the AppImage path or --flatpak")
+    if sum((args.appimage is not None, args.flatpak, args.native is not None)) != 1:
+        parser.error("pass the AppImage path, --flatpak, or --native BINARY")
     x = display.Display()
     root = x.screen().root
 
@@ -69,7 +70,7 @@ def main():
                        "software.lumina.Entropy"]
             env = os.environ
         else:
-            command = [str(args.appimage.resolve())]
+            command = [str((args.native or args.appimage).resolve())]
             env = {**os.environ, **data_env}
             env["ENTROPY_BWRAP"] = scratch + "/missing-bwrap"
         log = Path(scratch) / "desktop.log"
@@ -87,6 +88,72 @@ def main():
         def local_url():
             match = re.search(r"Bundled controller: (http://127\.0\.0\.1:\d+/)", log.read_text())
             return match.group(1) if match else None
+
+        def check_remote():
+            geometry = None
+
+            class Remote(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    nonlocal geometry
+                    if self.path == "/":
+                        media = "text/html"
+                        body = "<!doctype html><title>Entropy layout probe</title><script src='/size.js'></script>"
+                    elif self.path == "/size.js":
+                        media = "text/javascript"
+                        body = """
+                            function report() {
+                                fetch(`/size/${innerWidth}/${innerHeight}/${devicePixelRatio}`);
+                            }
+                            addEventListener("resize", report);
+                            report();
+                        """
+                    else:
+                        media, body = "application/json", "[]"
+                        if self.path.startswith("/size/"):
+                            geometry = tuple(map(float, self.path.split("/")[2:]))
+                    self.send_response(200)
+                    self.send_header("Content-Type", media)
+                    self.end_headers()
+                    self.wfile.write(body.encode())
+
+            with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Remote) as server:
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                process = start(["--controller", f"http://127.0.0.1:{server.server_port}/"])
+                try:
+                    window = until(lambda: find_window("Entropy"))
+
+                    def check_viewport(current):
+                        native = window.get_geometry()
+                        width, height, scale = current
+                        print(f"Window: {native.width}x{native.height}; WebView: {width:g}x{height:g} at {scale:g}x.")
+                        # Allow for the native update strip and client-side decorations.
+                        assert 0 <= native.width / scale - width <= 64, (native, current)
+                        assert 0 <= native.height / scale - height <= 100, (native, current)
+                        return height, scale
+
+                    initial_height, scale = check_viewport(until(lambda: geometry))
+                    before = window.get_geometry()
+                    window.configure(height=before.height - round(200 * scale))
+                    x.flush()
+
+                    def resized_viewport():
+                        current = geometry
+                        return current if current[1] != initial_height else None
+
+                    resized = check_viewport(until(resized_viewport))
+                    assert resized == (initial_height - 200, scale), (initial_height, resized)
+                    assert not local_url()
+                    print("Remote panel fills the native window below the update strip before and after resize.")
+                except BaseException:
+                    print(log.read_text())
+                    raise
+                finally:
+                    stop(process)
+                    server.shutdown()
+
+        if args.native:
+            check_remote()
+            return
 
         def read(path):
             with opener.open(url + path, timeout=1) as response:
@@ -156,30 +223,7 @@ def main():
         finally:
             stop(process)
 
-        got_index = threading.Event()
-
-        class Remote(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                if self.path == "/":
-                    self.send_header("Content-Type", "text/html")
-                    self.end_headers()
-                    self.wfile.write(b"<!doctype html><title>Entropy remote smoke</title>")
-                    got_index.set()
-                else:
-                    self.end_headers()
-                    self.wfile.write(b"[]")
-
-        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Remote) as server:
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            process = start(["--controller", f"http://127.0.0.1:{server.server_port}/"])
-            try:
-                assert got_index.wait(20), log.read_text()
-                assert not local_url()
-                print("Remote mode loaded the supplied panel URL without starting a controller.")
-            finally:
-                stop(process)
-                server.shutdown()
+        check_remote()
 
 
 if __name__ == "__main__":

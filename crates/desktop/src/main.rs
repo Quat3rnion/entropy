@@ -208,7 +208,12 @@ mod linux {
                         None::<&gio::AppLaunchContext>,
                     );
                 });
-                let content = window.default_vbox()?;
+                // Tauri's default box has an expanding container for Tauri webviews.
+                // Replace it so that unused container cannot take room from our panel.
+                let native_window = window.gtk_window()?;
+                native_window.remove(&window.default_vbox()?);
+                let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                native_window.add(&content);
                 if let Some(warning) = warning {
                     let banner = gtk::Label::new(Some(&warning));
                     banner.set_line_wrap(true);
@@ -229,6 +234,7 @@ mod linux {
                 );
                 content.pack_start(&updates, false, false, 0);
                 content.pack_start(&view, true, true, 0);
+                content.show();
                 view.show();
                 view.load_uri(config.url().as_str());
                 let (hide, handle) = (window.clone(), app.handle().clone());
