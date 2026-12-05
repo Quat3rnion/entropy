@@ -87,9 +87,13 @@ export function viewRows(rows, {q = '', sort = 'activity', show = 'active', arch
 /** Plain words for the sandbox settings, or null when unknown. */
 export function sandboxText(sb) {
   if (!sb) return null;
-  const mode = {required: 'required', best_effort: 'best effort', off: 'off'}[sb.mode] ?? sb.mode ?? 'unknown';
-  const net = sb.offline ? 'offline' : sb.localOnly ? 'local only' : ({none: 'no network', host: 'host network'}[sb.network] ?? sb.network ?? 'network unknown');
-  return {mode, net};
+  const net = sb.offline ? 'offline' : sb.localOnly ? 'local only' : sb.network ? `network setting: ${sb.network}` : 'network unknown';
+  switch (sb.mode) {
+    case 'off': return {mode: 'Trusted local', net, detail: 'If the controller allows an unconfined run, it has no filesystem isolation.'};
+    case 'best_effort': return {mode: 'Best effort', net, detail: 'If the sandbox is unavailable, the controller may allow an unconfined run.'};
+    case 'required': return {mode: 'Required', net, detail: 'No unconfined fallback.'};
+    default: return {mode: sb.mode ?? 'unknown', net, detail: null};
+  }
 }
 
 export const toggleArchived = (list, id) => (list.includes(id) ? list.filter(x => x !== id) : [...list, id].slice(-200));

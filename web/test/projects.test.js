@@ -68,8 +68,16 @@ test('m736 7-day cost is honest: loading, error, no requests, unpriced and unkno
 
 test('m736 sandbox words and archive toggle', () => {
   assert.equal(sandboxText(null), null);
-  assert.deepEqual(sandboxText({mode: 'required', network: 'none'}), {mode: 'required', net: 'no network'});
-  assert.deepEqual(sandboxText({mode: 'off', network: 'host', offline: true}), {mode: 'off', net: 'offline'});
+  const trusted = sandboxText({mode: 'off', network: 'none'});
+  assert.equal(trusted.mode, 'Trusted local');
+  assert.equal(trusted.net, 'network setting: none');
+  assert.match(trusted.detail, /If the controller allows an unconfined run, it has no filesystem isolation/);
+  assert.match(sandboxText({mode: 'best_effort'}).detail, /may allow an unconfined run/i);
+  assert.match(sandboxText({mode: 'required'}).detail, /no unconfined fallback/i);
+  assert.equal(sandboxText({mode: 'off', network: 'host', offline: true}).net, 'offline');
+  assert.equal(sandboxText({mode: 'off', network: 'host', localOnly: true}).net, 'local only');
+  assert.deepEqual(sandboxText({}), {mode: 'unknown', net: 'network unknown', detail: null});
+  assert.deepEqual(sandboxText({mode: 'other', network: 'custom'}), {mode: 'other', net: 'network setting: custom', detail: null});
   assert.deepEqual(toggleArchived(['a'], 'b'), ['a', 'b']); assert.deepEqual(toggleArchived(['a', 'b'], 'a'), ['b']);
 });
 

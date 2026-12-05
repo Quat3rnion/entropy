@@ -117,7 +117,9 @@
                 <dt>Waiting for you</dt><dd class="num" data-pj-interactions class:warn-t={r.interactionsPending > 0}>{n(r.interactionsPending)}</dd>
                 <dt>Last activity</dt><dd data-pj-activity>{#if r.lastActivity}<time datetime={r.lastActivity} title={clock(r.lastActivity)}>{relTime(r.lastActivity, ui.now)}</time>{:else}<span class="faint">{r.fallback ? 'unknown' : 'none recorded'}</span>{/if}</dd>
                 <dt>7-day cost</dt><dd data-pj-cost data-state={c.state} title={c.error ?? ''}>{#if c.state === 'loading'}<span class="faint">loading...</span>{:else if c.state === 'error'}<span class="warn-t">unavailable</span>{:else}{c.text}{#if c.requests}{' '}<span class="faint xs">· {c.requests} {c.requests === 1 ? 'request' : 'requests'}</span>{/if}{/if}</dd>
-                <dt>Sandbox</dt><dd data-pj-sandbox>{#if sb}{sb.mode} · {sb.net}{:else}<span class="faint">unknown</span>{/if}</dd>
+                <dt>Sandbox settings</dt><dd data-pj-sandbox>{#if sb}{sb.mode} · {sb.net}
+                  {#if sb.detail}<div>{sb.detail}</div>{/if}
+                {:else}<span class="faint">unknown</span>{/if}</dd>
               </dl>
               {#if Object.keys(r.errors).filter(k => k !== 'repo' && k !== 'cards').length}<p class="hint xs warn-t" data-pj-part-errors>Not read: {Object.entries(r.errors).filter(([k]) => k !== 'repo' && k !== 'cards').map(([k, v]) => `${k} (${v})`).join('; ')}</p>{/if}
               <div class="cluster row-acts">

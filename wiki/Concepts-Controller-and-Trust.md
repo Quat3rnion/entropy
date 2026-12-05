@@ -5,8 +5,15 @@ The controller is the source of truth for projects, board state, tool policy, ac
 1. The controller matches each request against its route catalogue. Expected result: unknown operations do not dispatch.
 2. The controller checks the caller's role and project scope. Expected result: a request outside that authority is refused.
 3. The controller checks tool policy before it runs an allowed tool. Expected result: a call can be allowed, held for approval, or denied.
-4. The worker sandbox limits where and how a permitted command runs. Expected result: tool approval does not remove sandbox restrictions.
+4. For commands that run in the worker sandbox, the sandbox limits where and how they run. Expected result: tool approval does not remove sandbox restrictions.
 5. The controller records run results and check evidence. Expected result: absent evidence stays absent instead of appearing as a pass.
+
+On the **Projects** page, **Trusted local** means the project does not request
+the worker sandbox. If the controller permits a command to run without it,
+the command has the controller account's file access. **Best effort** can
+also run without the sandbox if isolation is unavailable and the controller
+permits it. **Required** refuses to fall back. When a command runs without
+the sandbox, do not rely on the sandbox's filesystem or network restrictions.
 
 Keep the controller on a trusted host. Protect its state directory because it can contain credentials, session records, and project data. Use a trusted HTTPS reverse proxy for remote access. Create the first owner before you expose a new controller on a shared network.
 

@@ -62,6 +62,18 @@ async function openSessionsAll(t) {
 }
 
 module.exports = suite('m736', [
+  {name: 'm736 trusted local: configured mode does not promise isolation', viewports: ['desktop', 'mobile'], needs: ['project'], noWaitRows: true, fn: async t => {
+    const P = t.data.projectId;
+    await fakeProjects(t, {summary: [ROW(P, 'Local checkout', {sandbox: {mode: 'off', network: 'none', offline: false, local_only: false}})]});
+    await openView(t);
+    const fact = row(t, P).locator('[data-pj-sandbox]');
+    await fact.scrollIntoViewIfNeeded();
+    await t.shot(`m736-trusted-local-${t.vpName}.png`);
+    const text = await fact.innerText();
+    assert.match(text, /Trusted local · network setting: none/);
+    assert.match(text, /If the controller allows an unconfined run, it has no filesystem isolation/);
+    await noOverflow(t);
+  }},
   {name: 'm736 list: one row per project with folder, branch and dirty, status chips, running and stalled, sessions, interactions, activity, lazy 7-day cost and sandbox; unknown stays unknown', viewports: ['desktop', 'mobile'], needs: ['project'], noWaitRows: true, allowResourceErrors: true, fn: async t => {
     const st = await fakeProjects(t); const P = t.data.projectId;
     await openView(t);
@@ -81,8 +93,8 @@ module.exports = suite('m736', [
     assert.deepEqual(await a.locator('.pj-chip').evaluateAll(es => es.map(e => e.dataset.status + ':' + e.textContent.trim().split(/\s+/).pop())), ['ready:2', 'running:1', 'review:1', 'done:5']);
     assert.deepEqual([await a.locator('[data-pj-running]').innerText(), await a.locator('[data-pj-stalled]').innerText(), await a.locator('[data-pj-sessions]').innerText(), await a.locator('[data-pj-interactions]').innerText()], ['1', '1', '2', '3']);
     assert.equal(await row(t, 'prj-m736-b').locator('[data-pj-clean]').count(), 1);
-    assert.equal(await row(t, 'prj-m736-b').locator('[data-pj-sandbox]').innerText(), 'best effort · host network');
-    assert.equal(await a.locator('[data-pj-sandbox]').innerText(), 'required · no network');
+    assert.match(await row(t, 'prj-m736-b').locator('[data-pj-sandbox]').innerText(), /Best effort · network setting: host\s+If the sandbox is unavailable, the controller may allow an unconfined run/);
+    assert.match(await a.locator('[data-pj-sandbox]').innerText(), /Required · network setting: none\s+No unconfined fallback/);
     // Unknown is never 0.
     const c = row(t, 'prj-m736-c');
     for (const k of ['running', 'stalled', 'sessions', 'interactions']) assert.equal(await c.locator(`[data-pj-${k}]`).innerText(), 'unknown', k);
