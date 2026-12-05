@@ -12,7 +12,7 @@
   import QueuedWork from './QueuedWork.svelte';
   import ProviderPicker from './ProviderPicker.svelte';
   import {hasCapabilities, discoveredModels, markersLost, markedKeys, capabilityPayload} from '../lib/capabilities.js';
-  import {ui, submit, need} from '../lib/store.svelte.js';
+  import {ui, submit, need, refreshReadiness} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
   const adminNeed = $derived(need('POST', '/providers'));
   // Sign-in needs the operator role (the controller's rule for /providers/oauth); a key or a custom endpoint needs admin.
@@ -132,9 +132,17 @@
   }
   async function test(p) {
     tests[p.id] = {loading: true};
-    try { tests[p.id] = {result: await post(`/providers/${enc(p.id)}/test`, {})}; }
+    try {
+      const r = await post(`/providers/${enc(p.id)}/test`, {});
+      if (r?.ok && modelList(r).length) {
+        await Promise.all([load(), refreshReadiness()]);
+        tests[p.id] = {result: r};
+        return;
+      }
+      tests[p.id] = {result: r};
+    }
     catch (e) { tests[p.id] = {error: e.message}; }
-    finally { await loadAuth(p); }
+    await loadAuth(p);
   }
 </script>
 

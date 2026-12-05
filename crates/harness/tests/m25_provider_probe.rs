@@ -60,6 +60,131 @@ fn parsed(body: &str) -> Value {
 }
 
 #[test]
+fn provider_test_completes_model_discovery_for_chat_readiness() {
+    let (base, seen) = serve_models(
+        r#"{"data":[{"id":"q38fn","context_length":4096,"input_modalities":["text"]},{"id":"embedder","context_length":2048}]}"#,
+        200,
+    );
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m25-test-readiness"), 1).unwrap());
+    controller.board.create_project("demo").unwrap();
+    // Seed a provider without the API's automatic discovery on create.
+    let mut provider = config(&base, ProviderProtocol::OpenAI, AuthSource::None);
+    provider.model = "operator-default".to_string();
+    provider.context_windows.insert("q38fn".into(), 8192);
+    provider
+        .modalities
+        .insert("q38fn".into(), vec!["image".into()]);
+    controller.providers.upsert(&provider).unwrap();
+    let api = Api::new(controller.clone());
+    let readiness = || {
+        let (status, body) = api.handle("GET", "/api/readiness", "");
+        assert_eq!(status, 200, "{body}");
+        parsed(&body)
+    };
+    let discovery_done = |check: &Value| {
+        check["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["id"] == "models")
+            .unwrap()["done"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(!discovery_done(&readiness()));
+
+    let (status, body) = api.handle("POST", &format!("/api/providers/{}/test", provider.id), "");
+    assert_eq!(status, 200, "{body}");
+    let probe = parsed(&body);
+    assert_eq!(probe["ok"], true, "{body}");
+    assert_eq!(probe["status"], 200, "{body}");
+    assert_eq!(probe["models"], json!(["q38fn", "embedder"]), "{body}");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["/v1/models"],
+        "no inference request"
+    );
+
+    let check = readiness();
+    assert!(
+        discovery_done(&check),
+        "Test listed models but readiness still asks for discovery: {check}"
+    );
+    assert_eq!(check["ready"], true, "{check}");
+    let (status, body) = api.handle("GET", &format!("/api/providers/{}/models", provider.id), "");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(parsed(&body), json!(["q38fn", "embedder"]));
+    let stored = controller.providers.get(&provider.id).unwrap().unwrap();
+    assert_eq!(stored.model, "operator-default");
+    assert_eq!(stored.context_window("q38fn"), Some(8192));
+    assert_eq!(stored.context_window("embedder"), Some(2048));
+    assert!(stored.accepts_images("q38fn"));
+}
+
+#[test]
+fn provider_test_keeps_cached_models_when_the_listing_yields_no_model_ids() {
+    let controller =
+        Arc::new(Controller::open_fixture(&Controller::scratch("m25-test-no-models"), 1).unwrap());
+    let api = Api::new(controller.clone());
+    for (reply, upstream_status) in [
+        (r#"{"data":[]}"#, 200),
+        (r#"{"data":[{"id":"capability:vision:q38fn"}]}"#, 200),
+        (MODELS, 503),
+    ] {
+        let (base, _) = serve_models(reply, upstream_status);
+        let mut provider = config(&base, ProviderProtocol::OpenAI, AuthSource::None);
+        provider.models = vec!["q38fn".into(), "capability:web_search".into()];
+        controller.providers.upsert(&provider).unwrap();
+
+        let (status, body) =
+            api.handle("POST", &format!("/api/providers/{}/test", provider.id), "");
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(parsed(&body)["status"], upstream_status);
+        let (status, body) =
+            api.handle("GET", &format!("/api/providers/{}/models", provider.id), "");
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(parsed(&body), json!(["q38fn", "capability:web_search"]));
+    }
+}
+
+#[test]
+fn provider_test_and_refresh_report_discovery_write_failures() {
+    let (base, seen) = serve_models(MODELS, 200);
+    let dir = Controller::scratch("m25-discovery-write-failure");
+    let controller = Arc::new(Controller::open_fixture(&dir, 1).unwrap());
+    let provider = config(&base, ProviderProtocol::OpenAI, AuthSource::None);
+    controller.providers.upsert(&provider).unwrap();
+    // Reject cache writes while leaving reads and the remote probe working.
+    rusqlite::Connection::open(dir.join("providers.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_discovery BEFORE UPDATE OF models ON providers
+             BEGIN SELECT RAISE(ABORT, 'fixture storage failure'); END;",
+        )
+        .unwrap();
+    let api = Api::new(controller);
+    for route in ["test", "models/refresh"] {
+        let (status, body) = api.handle(
+            "POST",
+            &format!("/api/providers/{}/{route}", provider.id),
+            "",
+        );
+        assert_eq!(status, 400, "{body}");
+        let error = parsed(&body)["error"].as_str().unwrap().to_string();
+        assert!(
+            error.contains("Could not save discovered models"),
+            "{error}"
+        );
+        assert!(error.contains("fixture storage failure"), "{error}");
+    }
+    assert_eq!(*seen.lock().unwrap(), ["/v1/models", "/v1/models"]);
+    let (status, body) = api.handle("GET", &format!("/api/providers/{}/models", provider.id), "");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(parsed(&body), json!([]));
+}
+
+#[test]
 fn probe_uses_a_real_models_request_and_discovers_ids() {
     let (base, seen) = serve_models(MODELS, 200);
     let probe: ProviderProbe = chat_model::probe(

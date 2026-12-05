@@ -109,7 +109,7 @@ export function testOutcome(r, enabled) {
   if (enabled === false && r.status === 0) return {live: true, tone: 'warn', text: `The provider is disabled, so no request was sent. Credential: ${a.label}.`, status: 0, error, models};
   if (r.status === 0) return {live: true, tone: 'bad', text: `No request was sent${error ? '' : ' (no reason given)'}. Credential: ${a.label}.`, status: 0, error, models};
   // The HTTP status is detail for the Details disclosure, not part of the sentence.
-  if (r.ok) return {live: true, tone: 'ok', text: 'The endpoint answered and the request worked.', status: r.status, error, models};
+  if (r.ok) return {live: true, tone: 'ok', text: 'The model-list request succeeded. This does not test chat.', status: r.status, error, models};
   return {live: true, tone: 'bad', text: 'The endpoint answered, but the request failed.', status: r.status, error, models};
 }
 

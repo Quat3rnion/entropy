@@ -154,19 +154,27 @@ module.exports = suite('m740', [
   }},
   {name: 'm740 providers: visible notes are plain words for an operator (no HTTP codes, API paths or cipher names); warnings stay; status codes and errors are in Details', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const PVS = [
-      {id: 'prv-1111-aaaa', name: 'Hosted main', kind: 'hosted', model: 'big-1', endpoint: 'https://api.example/v1', auth: {type: 'inline', secret: H.BLOB}, enabled: true, models: ['big-1', 'big-2']},
+      {id: 'prv-1111-aaaa', name: 'Hosted main', kind: 'hosted', model: 'big-1', endpoint: 'https://api.example/v1', auth: {type: 'inline', secret: H.BLOB}, enabled: true, models: []},
       {id: 'prv-2222-bbbb', name: 'Backup', kind: 'hosted', model: 'b-1', endpoint: 'https://backup.example/v1', auth: {type: 'env', var: 'BACKUP_KEY'}, enabled: true, models: []},
       {id: 'prv-3333-cccc', name: 'Local llama', kind: 'local', model: 'llama', endpoint: null, auth: {type: 'none'}, enabled: true, models: []}
     ];
     fake(t.page).route(['GET /api/providers'], r => json(r, PVS));
     fake(t.page).route(['GET /api/providers/{id}/auth'], r => { const id = r.request().url().split('/').slice(-2)[0]; return id === 'prv-3333-cccc' ? json(r, {error: 'credential store is busy'}, 503) : json(r, id === 'prv-2222-bbbb' ? {status: 'missing', source: 'env:BACKUP_KEY'} : {status: 'present'}); });
-    fake(t.page).route(['POST /api/providers/{id}/test'], r => { const id = r.request().url().split('/').slice(-2)[0]; return json(r, id === 'prv-1111-aaaa' ? {id, ok: true, status: 200, auth: {status: 'present'}, models: ['big-1', 'big-2'], error: null} : {id, ok: false, status: 401, auth: {status: 'present'}, models: [], error: 'the key was refused'}); });
+    fake(t.page).route(['POST /api/providers/{id}/test'], r => {
+      const id = r.request().url().split('/').slice(-2)[0];
+      if (id === PVS[0].id) {
+        PVS[0].models = ['big-1', 'big-2'];
+        return json(r, {id, ok: true, status: 200, auth: {status: 'present'}, models: PVS[0].models, error: null});
+      }
+      return json(r, {id, ok: false, status: 401, auth: {status: 'present'}, models: [], error: 'the key was refused'});
+    });
     fake(t.page).route(['POST /api/providers/{id}/models/refresh'], r => json(r, {ok: false, status: 404, models: [], error: 'the endpoint does not list models'}));
     fake(t.page).route(['GET /api/concurrency'], r => json(r, {error: 'not found'}, 404)); fake(t.page).route(['GET /api/queue'], r => json(r, {error: 'not found'}, 404));
     fake(t.page).route(['GET /api/providers/presets'], r => json(r, []), {url: /\/api\/providers\/presets(\/oauth)?$/});
     await H.cc(t, 'Providers'); await t.page.locator('[data-provider]').nth(2).waitFor(); await t.page.waitForTimeout(400);
     const card = id => t.page.locator(`[data-provider="${id}"]`);
     await card('prv-1111-aaaa').getByRole('button', {name: /^Test provider/}).click(); await card('prv-1111-aaaa').locator('[data-test]').waitFor();
+    if (!BEFORE) await card('prv-1111-aaaa').locator('[data-models-line]').getByText('2 discovered', {exact: true}).waitFor({timeout: 2000});
     await card('prv-2222-bbbb').getByRole('button', {name: /^Test provider/}).click(); await card('prv-2222-bbbb').locator('[data-test]').waitFor();
     await card('prv-2222-bbbb').getByRole('button', {name: /^Refresh the models/}).click(); await card('prv-2222-bbbb').locator('[data-refresh]').waitFor();
     await H.addProvider(t, 'custom'); await t.page.waitForTimeout(250);
@@ -177,7 +185,7 @@ module.exports = suite('m740', [
     for (const re of [/HTTP \d{3}/, /\(\d{3}\)/, /\/api\//, /\bGET \//, /AES|GCM|cipher/i, /returned 404/]) assert.doesNotMatch(text, re, `visible developer detail: ${re}`);
     // Warnings that matter stay visible.
     assert.match(text, /Secrets stay on the controller host/); assert.match(text, /A capability is a credential grant|A low cap makes chat answer "Model busy"/);
-    const ok = card('prv-1111-aaaa').locator('[data-test]'); assert.match(await ok.innerText(), /Live request: The endpoint answered and the request worked\./);
+    const ok = card('prv-1111-aaaa').locator('[data-test]'); assert.match(await ok.innerText(), /Live request: The model-list request succeeded\. This does not test chat\./);
     await ok.locator('[data-test-details] summary').click(); assert.equal((await ok.locator('[data-test-status]').innerText()).trim(), 'HTTP 200');
     const bad = card('prv-2222-bbbb').locator('[data-test]'); assert.match(await bad.innerText(), /The endpoint answered, but the request failed\.[\s\S]*Reason: the key was refused/);
     const rf = card('prv-2222-bbbb').locator('[data-refresh]'); assert.match(await rf.innerText(), /Model refresh failed\. 0 models found\. the endpoint does not list models/); assert.match(await rf.locator('details').textContent(), /HTTP 404/);

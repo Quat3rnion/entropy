@@ -44,13 +44,15 @@ provider's models endpoint. For OpenAI-compatible providers that is
 `/v1/models`; for endpoints that already contain a `/v1` segment it is
 `/models`. Anthropic-compatible providers receive the `x-api-key` and
 `anthropic-version` headers. The result reports `ok`, HTTP `status`, discovered
-`models`, an `auth` status and a redacted `error`. A failure is a real result,
-not a page error.
+`models`, an `auth` status and a redacted `error`. A successful Test saves
+discovered model IDs for Chat setup without changing the configured default
+model. Test checks model listing, not chat inference.
 
 Creating a provider runs the same probe and caches the discovered model list.
 `POST /api/providers/:id/models/refresh` repeats it. If discovery succeeds and
 the configured model is not in the list, refresh adopts the first discovered
-id. `GET /api/providers/:id/models` returns the cached ids.
+ID. Test and Refresh report an error if the controller cannot save the list.
+`GET /api/providers/:id/models` returns the saved IDs.
 
 ## Concurrency limits
 

@@ -396,19 +396,23 @@ impl ProviderStore {
         Ok(())
     }
 
-    /// A probe only updates discovery data. It must not restore an older
-    /// authentication record if sign-out and discovery run at the same time.
+    /// Do not write authentication or other provider settings. Only explicit
+    /// discovery can supply a replacement for the configured default model.
     pub(crate) fn save_model_discovery(
         &self,
         config: &ProviderConfig,
+        default: Option<&str>,
     ) -> Result<(), ProviderError> {
         let conn = self.lock()?;
         let encode = |value: serde_json::Value| value.to_string();
-        conn.execute(
-            "UPDATE providers SET model=?2, models=?3, context_windows=?4, modalities=?5 WHERE id=?1",
-            params![config.id, config.model, encode(serde_json::json!(config.models)),
+        let updated = conn.execute(
+            "UPDATE providers SET model=COALESCE(?2, model), models=?3, context_windows=?4, modalities=?5 WHERE id=?1",
+            params![config.id, default, encode(serde_json::json!(config.models)),
                 encode(serde_json::json!(config.context_windows)), encode(serde_json::json!(config.modalities))],
         ).map_err(|err| ProviderError::Io(err.to_string()))?;
+        if updated == 0 {
+            return Err(ProviderError::NotFound(config.id.clone()));
+        }
         Ok(())
     }
 

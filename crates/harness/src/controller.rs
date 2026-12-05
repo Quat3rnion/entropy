@@ -2018,9 +2018,23 @@ impl Controller {
         Ok(report)
     }
 
-    /// Send a real authenticated request to a provider and report what came
-    /// back. No credential is stored or returned by the probe.
+    /// Test the models endpoint and cache discovered models. This does not
+    /// change the provider's default model or test inference.
     pub fn test_provider(&self, id: &str) -> Result<chat_model::ProviderProbe, String> {
+        self.discover_provider_models(id, false)
+    }
+
+    /// Refresh the cached model list, replacing a default model that is no
+    /// longer listed. This is an explicit discovery action, unlike Test.
+    pub fn refresh_provider_models(&self, id: &str) -> Result<chat_model::ProviderProbe, String> {
+        self.discover_provider_models(id, true)
+    }
+
+    fn discover_provider_models(
+        &self,
+        id: &str,
+        refresh: bool,
+    ) -> Result<chat_model::ProviderProbe, String> {
         let provider = self
             .providers
             .get(id)
@@ -2030,41 +2044,82 @@ impl Controller {
             .providers
             .resolve_secret(id)
             .map_err(|err| err.to_string())?;
-        Ok(chat_model::probe(&provider, secret.as_deref()))
-    }
+        let probe = chat_model::probe(&provider, secret.as_deref());
+        if !probe.ok {
+            return Ok(probe);
+        }
+        // Capability markers are operator settings, not discovered model IDs.
+        let mut models: Vec<_> = probe
+            .models
+            .iter()
+            .filter(|model| {
+                refresh || (!model.trim().is_empty() && !model.starts_with("capability:"))
+            })
+            .cloned()
+            .collect();
+        if !refresh && models.is_empty() {
+            return Ok(probe);
+        }
 
-    /// Refresh the cached model list after a successful live probe.
-    pub fn refresh_provider_models(&self, id: &str) -> Result<chat_model::ProviderProbe, String> {
-        let probe = self.test_provider(id)?;
-        if probe.ok {
-            if let Ok(Some(mut provider)) = self.providers.get(id) {
-                // Capability markers are operator config, not engine data:
-                // preserve them across discovery refreshes.
-                let markers: Vec<String> = provider
-                    .models
-                    .iter()
-                    .filter(|model| model.starts_with("capability:"))
-                    .cloned()
-                    .collect();
-                provider.models = probe.models.clone();
-                // Discovered windows refresh; operator-set entries for models
-                // the listing does not describe are kept.
-                for (model, window) in &probe.context_windows {
-                    provider.context_windows.insert(model.clone(), *window);
-                }
-                provider.modalities.extend(probe.modalities.clone());
-                if !markers.is_empty() {
-                    provider.models.extend(markers);
-                }
-                // A stale or prefixed name may be refused by the engine. When
-                // discovery returns real IDs, prefer the first one unless the
-                // configured model is already in the list.
-                if !probe.models.is_empty() && !probe.models.contains(&provider.model) {
-                    provider.model = probe.models[0].clone();
-                }
-                let _ = self.providers.save_model_discovery(&provider);
+        // Merge into the latest settings while excluding provider edits.
+        // Do not hold this lock during the request or credential resolution.
+        let lock = self
+            .providers
+            .oauth_lock(id)
+            .map_err(|err| err.to_string())?;
+        let _locked = lock
+            .lock()
+            .map_err(|_| "Could not lock provider settings.".to_string())?;
+        let mut current = self
+            .providers
+            .get(id)
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| format!("no provider {id}"))?;
+        if current.endpoint != provider.endpoint
+            || current.protocol != provider.protocol
+            || current.auth != provider.auth
+        {
+            return Err("Provider connection settings changed. Try again.".to_string());
+        }
+
+        models.extend(
+            current
+                .models
+                .iter()
+                .filter(|model| model.starts_with("capability:"))
+                .cloned(),
+        );
+        current.models = models;
+        // Test fills gaps in model metadata. Only explicit refresh replaces
+        // existing metadata for models described by the listing.
+        for (model, window) in &probe.context_windows {
+            if refresh {
+                current.context_windows.insert(model.clone(), *window);
+            } else {
+                current
+                    .context_windows
+                    .entry(model.clone())
+                    .or_insert(*window);
             }
         }
+        for (model, modalities) in &probe.modalities {
+            if refresh {
+                current.modalities.insert(model.clone(), modalities.clone());
+            } else {
+                current
+                    .modalities
+                    .entry(model.clone())
+                    .or_insert_with(|| modalities.clone());
+            }
+        }
+        let default = if refresh && !probe.models.contains(&current.model) {
+            probe.models.first().map(String::as_str)
+        } else {
+            None
+        };
+        self.providers
+            .save_model_discovery(&current, default)
+            .map_err(|err| format!("Could not save discovered models: {err}"))?;
         Ok(probe)
     }
 
