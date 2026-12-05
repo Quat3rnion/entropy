@@ -22,7 +22,6 @@ mlua = { version = "0.12.3", features = ["lua55", "vendored", "serialize"] }
 regex-lite = "0.1.7"
 glob = "0.3.4"
 rustix = { version = "1.1.6", features = ["fs"] }
-lsp-types = "0.97.0"
 url = "2.5.9"
 rusqlite = { version = "0.43.0", features = ["bundled", "hooks", "limits", "serialize"] }
 clap = { version = "4.6.10", features = ["derive"] }

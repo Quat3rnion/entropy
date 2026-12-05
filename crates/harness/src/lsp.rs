@@ -10,11 +10,6 @@
 //! `failed` (server could not start or died). The tool never reports "clean"
 //! just because nothing arrived.
 
-use lsp_types::{
-    DiagnosticSeverity, DidChangeTextDocumentParams, DidOpenTextDocumentParams,
-    TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem, Uri,
-    VersionedTextDocumentIdentifier,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -24,6 +19,7 @@ use std::process::{Child, ChildStdin};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use url::Url;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(45);
 const DIAGNOSTIC_WAIT: Duration = Duration::from_secs(6);
@@ -352,12 +348,27 @@ fn language_of(path: &Path) -> &'static str {
     }
 }
 
-fn severity_name(severity: Option<DiagnosticSeverity>) -> &'static str {
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DidOpenTextDocumentParams<'a> {
+    text_document: TextDocumentItem<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TextDocumentItem<'a> {
+    uri: &'a str,
+    language_id: &'a str,
+    version: i32,
+    text: &'a str,
+}
+
+fn severity_name(severity: Option<i64>) -> &'static str {
     match severity {
-        Some(DiagnosticSeverity::ERROR) => "error",
-        Some(DiagnosticSeverity::WARNING) => "warning",
-        Some(DiagnosticSeverity::INFORMATION) => "info",
-        Some(DiagnosticSeverity::HINT) => "hint",
+        Some(1) => "error",
+        Some(2) => "warning",
+        Some(3) => "info",
+        Some(4) => "hint",
         _ => "unspecified",
     }
 }
@@ -513,7 +524,13 @@ fn reader_loop(
             continue;
         };
         if message["method"] == "textDocument/publishDiagnostics" {
-            let uri = message["params"]["uri"].as_str().unwrap_or("").to_string();
+            let uri = message["params"]["uri"].as_str().unwrap_or("");
+            let path = Url::parse(uri)
+                .ok()
+                .filter(|url| url.scheme() == "file")
+                .and_then(|url| url.to_file_path().ok())
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| uri.strip_prefix("file://").unwrap_or(uri).to_string());
             let rows: Vec<DiagnosticRow> = message["params"]["diagnostics"]
                 .as_array()
                 .cloned()
@@ -521,28 +538,18 @@ fn reader_loop(
                 .iter()
                 .map(|diagnostic| {
                     let start = &diagnostic["range"]["start"];
-                    let path = uri.strip_prefix("file://").unwrap_or(&uri).to_string();
                     DiagnosticRow {
-                        path,
+                        path: path.clone(),
                         line: start["line"].as_u64().unwrap_or(0) as u32,
                         column: start["character"].as_u64().unwrap_or(0) as u32,
-                        severity: severity_name(diagnostic["severity"].as_i64().and_then(
-                            |value| match value {
-                                1 => Some(DiagnosticSeverity::ERROR),
-                                2 => Some(DiagnosticSeverity::WARNING),
-                                3 => Some(DiagnosticSeverity::INFORMATION),
-                                4 => Some(DiagnosticSeverity::HINT),
-                                _ => None,
-                            },
-                        ))
-                        .to_string(),
+                        severity: severity_name(diagnostic["severity"].as_i64()).to_string(),
                         message: diagnostic["message"].as_str().unwrap_or("").to_string(),
                         source: diagnostic["source"].as_str().map(str::to_string),
                     }
                 })
                 .collect();
             if let Ok(mut guard) = cache.lock() {
-                guard.insert(uri, rows);
+                guard.insert(uri.to_string(), rows);
             }
             continue;
         }
@@ -560,18 +567,10 @@ fn reader_loop(
     }
 }
 
-fn file_url(root: &Path, relative: &str) -> Result<Uri, LspError> {
-    let clean = relative.trim_start_matches('/');
-    if clean.contains("..") {
-        return Err(LspError::Protocol(format!(
-            "path '{relative}' escapes the workspace"
-        )));
-    }
-    let absolute = root.join(clean);
-    let as_text = format!("file://{}", absolute.display());
-    as_text
-        .parse::<Uri>()
-        .map_err(|err| LspError::Protocol(format!("cannot make a file URI for {relative}: {err}")))
+fn file_url(path: &Path) -> Result<Url, LspError> {
+    let error = || LspError::Protocol(format!("cannot make a file URI for {}", path.display()));
+    let absolute = std::path::absolute(path).map_err(|_| error())?;
+    Url::from_file_path(absolute).map_err(|()| error())
 }
 
 /// Diagnose one file: start a server for the language, open the document with
@@ -631,8 +630,9 @@ pub(crate) fn diagnose_in(
         None => std::fs::read_to_string(&absolute)
             .map_err(|e| LspError::Protocol(format!("read {relative_path}: {e}")))?,
     };
+    let uri = file_url(&absolute)?;
+    let root_uri = file_url(root)?;
     let (mut process, cache) = ServerProcess::spawn(&executable, &server.args, root, sandbox)?;
-    let uri = file_url(root, relative_path_path(&relative_path))?;
     process
         .rpc(
             "initialize",
@@ -642,10 +642,10 @@ pub(crate) fn diagnose_in(
                     "textDocument": {"synchronization": {"didSave": false}},
                 },
                 "workspaceFolders": [{
-                    "uri": format!("file://{}", root.display()),
+                    "uri": root_uri.as_str(),
                     "name": root.file_name().and_then(|name| name.to_str()).unwrap_or("workspace"),
                 }],
-                "rootUri": format!("file://{}", root.display()),
+                "rootUri": root_uri.as_str(),
             }),
             INIT_TIMEOUT,
         )
@@ -667,10 +667,10 @@ pub(crate) fn diagnose_in(
         "textDocument/didOpen",
         json!(DidOpenTextDocumentParams {
             text_document: TextDocumentItem {
-                uri: uri.clone(),
-                language_id: language.to_string(),
+                uri: uri.as_str(),
+                language_id: language,
                 version: 1,
-                text: content,
+                text: &content,
             },
         }),
     )?;
@@ -695,14 +695,6 @@ pub(crate) fn diagnose_in(
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let _ = DidChangeTextDocumentParams {
-        text_document: VersionedTextDocumentIdentifier {
-            uri: uri.clone(),
-            version: 2,
-        },
-        content_changes: Vec::<TextDocumentContentChangeEvent>::new(),
-    };
-    let _ = TextDocumentIdentifier { uri: uri.clone() };
     let status = if received { "ok" } else { "pending" };
     rows.truncate(MAX_DIAGNOSTICS);
     let hint = (!received).then(|| {
@@ -726,10 +718,6 @@ pub(crate) fn diagnose_in(
         hint,
         unconfined: process.unconfined.clone(),
     })
-}
-
-fn relative_path_path(relative: &str) -> &str {
-    relative
 }
 
 /// Which servers are installed right now, for the settings page.
