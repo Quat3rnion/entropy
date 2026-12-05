@@ -52,6 +52,16 @@ async fn viewer_can_read_but_cannot_send_a_turn() {
             req.respond(Response::from_string(body.to_string()))
                 .unwrap();
         }
+        let updates = server
+            .recv_timeout(Duration::from_secs(8))
+            .unwrap()
+            .unwrap();
+        assert_eq!(updates.url(), "/api/updates");
+        updates
+            .respond(Response::from_string(
+                r#"{"status":"unavailable","checked_at":null,"release":null}"#,
+            ))
+            .unwrap();
         assert!(server
             .recv_timeout(Duration::from_millis(300))
             .unwrap()
@@ -71,6 +81,9 @@ async fn viewer_can_read_but_cannot_send_a_turn() {
             && shown.contains("operator role required")
             && !shown.contains("You:")
     );
+    key(&mut app, KeyCode::Char('?')).await;
+    key(&mut app, KeyCode::Char('u')).await;
+    wait_for(&mut app, &mut terminal, "Update check unavailable").await;
     mock.join().unwrap();
 }
 
@@ -123,6 +136,7 @@ async fn keyboard_drives_board_chat_guidance_and_asks() {
                 "entropy_session=fixture-cookie"
             );
             let response = match path.as_str() {
+                "/api/updates" => json!({"status":"unavailable","checked_at":null,"release":null}),
                 "/api/auth/state" => {
                     json!({"required":true,"principal":{"name":"ada","role":"operator"}})
                 }

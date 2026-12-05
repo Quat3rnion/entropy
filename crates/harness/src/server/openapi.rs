@@ -83,6 +83,12 @@ pub fn document() -> Value {
         if path == "/api/tools/catalogue" {
             operation["description"] = json!("Lists tool schemas and their sources. Select a project to include its plugins and MCP servers; select a profile within that project to apply profile restrictions. MCP names are resources of the mcp tool. The inventory does not authorize tool calls.");
         }
+        if path == "/api/updates" {
+            operation["description"] = json!("Checks for public Entropy releases at most once every 24 hours. Returns the shared result, including the result of any due check. Sign in is required when enabled.");
+        }
+        if path == "/api/updates/check" {
+            operation["description"] = json!("Checks for public Entropy releases unless the controller attempted a check in the past 60 seconds. Returns the shared result. Sign in is required when enabled.");
+        }
         if path.contains("/user-model") || path.contains("/skills-hub") {
             operation["description"] = json!("Requires the operator role when sign-in is enabled.");
         }

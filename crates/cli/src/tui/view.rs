@@ -1,4 +1,4 @@
-use super::{display::fit, App, Ask, Display, Page, Row, Tone, ToolState, COLUMNS};
+use super::{display::fit, App, Ask, Display, Help, Page, Row, Tone, ToolState, COLUMNS};
 use ratatui::{
     layout::{Constraint, Layout, Margin, Rect},
     style::Modifier,
@@ -27,6 +27,7 @@ pub(super) const HELP: &[(&str, &str)] = &[
     ),
     ("Mouse wheel", "Scroll chat or move selection"),
     ("Esc / ? / q", "Close / Help / Quit"),
+    ("u", "Show update status"),
 ];
 
 #[derive(Default)]
@@ -67,7 +68,7 @@ impl App {
     pub(super) fn tick(&mut self, now: Instant, width: u16, height: u16) -> bool {
         let visible = self.display.motion
             && matches!(self.page, Page::Chat)
-            && !self.help
+            && matches!(self.help, Help::Closed)
             && self.inspector.is_none()
             && self.activity_label().is_some()
             && width >= 18

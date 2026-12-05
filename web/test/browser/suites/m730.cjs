@@ -4,7 +4,7 @@
 // Read-only tests mock GET /api/auth/state (and the few POSTs they need) with page.route. The WRITE test drives a SCRATCH controller end to
 // end (first owner, switch on, viewer, 403, sign out, last owner refused, switch off). Never run the WRITE test against a controller you keep:
 // it creates the first owner, which closes POST /api/auth/setup for good.
-const {suite, assert, BASE} = require('../lib.cjs');
+const {suite, assert, BASE, blockWrites} = require('../lib.cjs');
 const {controller} = require('../fake-controller.cjs');
 const fake = target => controller(target, 'm730');
 const {json} = require('./_shared.cjs');
@@ -151,7 +151,7 @@ module.exports = suite('m730', [
     await page.locator('[data-auth-done]').waitFor(); await page.locator(`[data-user="${VIEWER}"]`).waitFor();
     assert.ok(!(await page.content()).includes(VPASS), 'the viewer password stayed in the page');
     // 4. A fresh context (no cookie) and a reload show the sign-in screen.
-    const ctx2 = await t.browser.newContext({viewport: t.vp}); const p2 = await ctx2.newPage();
+    const ctx2 = await t.browser.newContext({viewport: t.vp}); await blockWrites(ctx2, t.writes); const p2 = await ctx2.newPage();
     try {
       await p2.goto(BASE + '?view=settings'); await p2.locator('[data-signin]').waitFor(); await p2.reload(); await p2.locator('[data-signin]').waitFor();
       assert.equal(await p2.locator('.topbar').count(), 0);

@@ -276,6 +276,13 @@ operations! {
         ("GET", "/api/health", Public, NoBody, "200", "Health"),
     }
 
+    GetUpdates {
+        ("GET", "/api/updates", Viewer, NoBody, "200", "UpdateCheck"),
+    }
+    PostUpdatesCheck {
+        ("POST", "/api/updates/check", Viewer, NoBody, "200", "UpdateCheck"; max_body_bytes [0]),
+    }
+
     // openapi.json
     GetOpenapiJson {
         ("GET", "/api/openapi.json", Viewer),

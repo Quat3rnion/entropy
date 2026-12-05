@@ -119,6 +119,7 @@ pub struct Controller {
     pub(crate) hosts: crate::hosts::Store,
     pub extensions: Arc<ExtensionManager>,
     pub auth: Arc<AuthStore>,
+    pub(crate) releases: crate::releases::Checks,
     pub boards: Arc<BoardRegistry>,
     pub schedules: Arc<ScheduleStore>,
     pub permissions: Arc<PermissionStore>,
@@ -178,6 +179,20 @@ impl Controller {
     pub fn open_fixture(dir: &Path, capacity: usize) -> Result<Self, String> {
         Self::seed_fixture_catalog(dir)?;
         Self::open_inner(dir, capacity, true, Default::default(), false)
+    }
+
+    /// Exercise the release transport against a local test server only.
+    #[cfg(feature = "test-platform")]
+    #[doc(hidden)]
+    pub fn open_updates_fixture(
+        dir: &Path,
+        address: std::net::SocketAddr,
+        now: impl Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        let mut controller = Self::open_fixture(dir, 1)?;
+        controller.releases =
+            crate::releases::Checks::open(dir, true).with_loopback(address, now)?;
+        Ok(controller)
     }
 
     #[cfg(feature = "test-platform")]
@@ -321,6 +336,7 @@ impl Controller {
                 ExtensionManager::open(&dir.join("extensions.db")).map_err(|e| e.to_string())?,
             ),
             auth: Arc::new(AuthStore::open(&dir.join("auth.db")).map_err(|e| e.to_string())?),
+            releases: crate::releases::Checks::open(dir, fixture),
             boards: Arc::new(BoardRegistry::open(&dir).map_err(|e| e.to_string())?),
             schedules: Arc::new(
                 ScheduleStore::open(&dir.join("schedules.db")).map_err(|e| e.to_string())?,

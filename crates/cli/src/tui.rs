@@ -24,12 +24,14 @@ mod approval;
 mod display;
 #[cfg(test)]
 mod tests;
+mod updates;
 mod view;
 
 pub(super) use display::Overrides;
 #[cfg(test)]
 pub(super) use display::{ColorMode, Theme};
 use display::{Display, Tone};
+use updates::Updates;
 use view::{Activity, HELP};
 
 const COLUMNS: &[(CardStatus, &str, Tone)] = &[
@@ -55,6 +57,14 @@ enum Page {
     Sessions,
     Projects,
     Inbox,
+}
+
+#[derive(Default)]
+enum Help {
+    #[default]
+    Closed,
+    Keyboard,
+    Updates,
 }
 
 enum Row {
@@ -150,7 +160,8 @@ pub(super) struct App {
     ask: usize,
     typing: bool,
     draft: String,
-    help: bool,
+    help: Help,
+    updates: Updates,
     thinking: bool,
     confirm_stop: bool,
     notice: String,
@@ -194,7 +205,8 @@ impl App {
             ask: 0,
             typing: false,
             draft: String::new(),
-            help: false,
+            help: Help::Closed,
+            updates: Updates::default(),
             thinking: false,
             confirm_stop: false,
             notice: String::new(),
@@ -202,6 +214,7 @@ impl App {
             scrollback: 0,
         };
         app.load_board().await;
+        app.updates.start(&app.client, false);
         Ok(app)
     }
 
@@ -432,7 +445,7 @@ impl App {
     }
 
     pub(super) fn drain(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.updates.drain();
         if let Some(refresh) = &mut self.chat.spend_refresh {
             match refresh.try_recv() {
                 Ok(spend) => {
@@ -729,11 +742,28 @@ impl App {
             self.quit = true;
             return;
         }
-        if self.help {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
-                self.help = false;
+        match self.help {
+            Help::Closed => {}
+            Help::Keyboard => {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('?') => self.help = Help::Closed,
+                    KeyCode::Char('u') if key.kind == KeyEventKind::Press => {
+                        self.help = Help::Updates;
+                    }
+                    _ => {}
+                }
+                return;
             }
-            return;
+            Help::Updates => {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('?') => self.help = Help::Keyboard,
+                    KeyCode::Char('u') if key.kind == KeyEventKind::Press => {
+                        self.updates.start(&self.client, true);
+                    }
+                    _ => {}
+                }
+                return;
+            }
         }
         if key.code != KeyCode::F(4) && self.confirm_stop {
             self.confirm_stop = false;
@@ -783,7 +813,7 @@ impl App {
             return;
         }
         match key.code {
-            KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('?') => self.help = Help::Keyboard,
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('b') => {
                 self.change(Page::Board);
@@ -967,8 +997,9 @@ impl App {
                     .collect(),
             );
         }
-        if self.help {
-            self.overlay(
+        match self.help {
+            Help::Closed => {}
+            Help::Keyboard => self.overlay(
                 frame,
                 "Keyboard help (Esc closes)",
                 HELP.iter()
@@ -979,7 +1010,12 @@ impl App {
                         ])
                     })
                     .collect(),
-            );
+            ),
+            Help::Updates => self.overlay(
+                frame,
+                "Updates (Esc returns to Help)",
+                self.updates.lines(d),
+            ),
         }
     }
 

@@ -1,5 +1,5 @@
 <script>
-  import {onMount, untrack} from 'svelte';
+  import {onMount, tick, untrack} from 'svelte';
   import Rail from './components/Rail.svelte';
   import Header from './components/Header.svelte';
   import JobStrip from './components/JobStrip.svelte';
@@ -34,6 +34,7 @@
   import {ui, startPolling, selectCard, focusProjects, projectLabel, loadAuth} from './lib/store.svelte.js';
   import {viewLabel} from './lib/nav.js';
   import {gateOf} from './lib/auth.js';
+  import {panelUpdate, startUpdateCheck} from './lib/updates.svelte.js';
   import {chatScope} from './lib/chatView.js';
   const viewName = $derived(viewLabel(ui.view));
 
@@ -42,6 +43,12 @@
   const gate = $derived(gateOf(ui.auth));
   onMount(() => { loadAuth(); });
   $effect(() => { if (gate === 'app') return untrack(() => startPolling()); });
+  $effect(() => { if (gate === 'app') startUpdateCheck(); });
+  const update = $derived(panelUpdate());
+  async function showUpdates() {
+    ui.view = 'settings'; ui.cc = 'updates'; ui.rail = false;
+    await tick(); document.getElementById('updates-heading')?.focus();
+  }
   const drawerOpen = $derived(!!ui.selected && ['board', 'queue', 'activity'].includes(ui.view));
   $effect(() => { ui.view; ui.notice = ''; });
   // Header and footer heights feed sticky offsets. clientHeight rounds to whole pixels, which left the
@@ -94,6 +101,10 @@
         {:else if ui.notice}<p class="note ok"><b>Accepted.</b> {ui.notice} <button class="btn ghost small" onclick={() => (ui.notice = '')}>Dismiss</button></p>{/if}
       </div>
       {#if ui.failure}<p class="note bad" role="alert"><b>Request failed.</b> {ui.failure} <button class="btn ghost small" onclick={() => (ui.failure = '')}>Dismiss</button></p>{/if}
+      {#if update.newer && !(ui.view === 'settings' && ui.cc === 'updates')}
+        <div class="note info between"><span><b>Panel update available:</b> {update.release.version}{update.release.prerelease ? ' (pre-release)' : ''}</span>
+          <button class="btn small" onclick={showUpdates}>View update</button></div>
+      {/if}
       {#if ui.view === 'board'}<BoardView />
       {:else if ui.view === 'chat'}
         {#key JSON.stringify([ui.project, chatScope(ui.auth, ui.project)])}<ChatView />{/key}

@@ -1,7 +1,9 @@
 //! HTTP client for a running Entropy controller. No controller state is opened.
 
 mod stream;
+mod updates;
 pub use stream::{ChatEvent, ChatStream};
+pub use updates::{PublishedRelease, UpdateCheck, UpdateStatus};
 
 use reqwest::{header, Method, Response, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};

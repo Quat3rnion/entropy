@@ -2251,6 +2251,7 @@ name = "entropy-client"
 version = "0.2.0"
 dependencies = [
  "reqwest",
+ "semver",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3167,6 +3168,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "scraper",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.11.1",

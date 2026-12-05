@@ -133,6 +133,10 @@ impl Api {
                 }
                 ok(health)
             }
+            GetUpdates | PostUpdatesCheck => {
+                let manual = matches!(operation, PostUpdatesCheck);
+                ok(json!(self.controller.releases.check(manual)))
+            }
             GetOpenapiJson => (200, include_str!("server/openapi.json").into()),
             PostExportTrajectories => match serde_json::from_str(body) {
                 Ok(filters) => match trajectories::export(&self.controller, filters) {
@@ -5378,6 +5382,9 @@ impl Api {
             return;
         }
         let mut response = json_response(status, text.clone());
+        if matches!(route.trim_matches('/'), "api/updates" | "api/updates/check") {
+            response = response.with_header(http_header("Cache-Control", "no-store"));
+        }
         if route == "/api/phone/git-credential"
             || route.trim_matches('/') == "api/permissions/pending"
             || route.trim_matches('/') == "api/providers/oauth/callback"

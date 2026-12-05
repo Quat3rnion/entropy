@@ -40,7 +40,16 @@ class MainActivity : TauriActivity() {
   private val preferences by lazy { getSharedPreferences("controller", MODE_PRIVATE) }
   private val handler = Handler(Looper.getMainLooper())
   private val worker = Executors.newSingleThreadExecutor()
+  private val updateWorker = Executors.newSingleThreadExecutor()
   private lateinit var body: LinearLayout
+  private lateinit var updateButton: Button
+  private val installedVersion by lazy {
+    @Suppress("DEPRECATION")
+    runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull()
+  }
+  private val updates = AppUpdateState()
+  private var updateRoot = false
+  private var updateDialog: AlertDialog? = null
   private var panel: WebView? = null
   private var controller: URI? = null
   private var phoneToken: String? = null
@@ -88,6 +97,11 @@ class MainActivity : TauriActivity() {
         text = "Controller settings"
         setOnClickListener { chooseController() }
       })
+      updateButton = Button(this).apply {
+        text = "App updates"
+        setOnClickListener { showAppUpdates() }
+      }
+      body.addView(updateButton)
       setContentView(body)
       restoreMode()
     }
@@ -134,6 +148,7 @@ class MainActivity : TauriActivity() {
         if (phoneToken == local.token && panel != null) {
           panel?.settings?.blockNetworkLoads = false
           panel?.onResume()
+          refreshUpdateState()
           schedulePoll()
           return@open
         }
@@ -231,6 +246,9 @@ class MainActivity : TauriActivity() {
       mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
     }
     web.webViewClient = object : WebViewClient() {
+      private var mainFrameFailed = false
+      private var controllerRootCommitted = false
+
       override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
         val target = parseUri(request.url.toString())
         if (target != null && sameOrigin(origin, target)) return false
@@ -250,6 +268,9 @@ class MainActivity : TauriActivity() {
       }
       override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
         super.onPageStarted(view, url, favicon)
+        mainFrameFailed = false
+        controllerRootCommitted = false
+        setUpdateRoot(view, false)
         val target = parseUri(url)
         if (target == null || !sameOrigin(origin, target)) {
           view.stopLoading()
@@ -259,10 +280,25 @@ class MainActivity : TauriActivity() {
       }
       override fun onPageCommitVisible(view: WebView, url: String) {
         view.visibility = if (parseUri(url)?.let { sameOrigin(origin, it) } == true) View.VISIBLE else View.INVISIBLE
+        controllerRootCommitted = !mainFrameFailed && isControllerRoot(origin, url)
+        setUpdateRoot(view, controllerRootCommitted)
+      }
+      override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
+        setUpdateRoot(view, controllerRootCommitted && isControllerRoot(origin, url))
       }
       override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
         if (request.isForMainFrame) {
+          mainFrameFailed = true
+          controllerRootCommitted = false
+          setUpdateRoot(view, false)
           Toast.makeText(this@MainActivity, "Cannot open the controller. Check the URL and connection.", Toast.LENGTH_LONG).show()
+        }
+      }
+      override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
+        if (request.isForMainFrame) {
+          mainFrameFailed = true
+          controllerRootCommitted = false
+          setUpdateRoot(view, false)
         }
       }
     }
@@ -305,12 +341,16 @@ class MainActivity : TauriActivity() {
 
   private fun closePanel() {
     handler.removeCallbacks(poll)
+    updateRoot = false
+    updates.reset()
+    updateDialog?.dismiss()
     panel?.let {
       body.removeView(it)
       it.stopLoading()
       it.destroy()
     }
     panel = null
+    refreshUpdateState()
     seen.clear()
     initialized = false
     lastCookie = null
@@ -318,6 +358,8 @@ class MainActivity : TauriActivity() {
 
   override fun onPause() {
     active = false
+    updateDialog?.dismiss()
+    refreshUpdateState()
     handler.removeCallbacks(poll)
     panel?.onPause()
     super.onPause()
@@ -327,6 +369,7 @@ class MainActivity : TauriActivity() {
     super.onResume()
     active = true
     if (!isPhone()) panel?.onResume()
+    refreshUpdateState()
     schedulePoll()
   }
 
@@ -351,7 +394,115 @@ class MainActivity : TauriActivity() {
     active = false
     closePanel()
     worker.shutdownNow()
+    updateWorker.shutdownNow()
     super.onDestroy()
+  }
+
+  private fun setUpdateRoot(view: WebView, root: Boolean) {
+    if (panel !== view) return
+    updateRoot = root
+    refreshUpdateState()
+  }
+
+  private fun updateTarget(): AppUpdateState.Target? {
+    if (!active || !visible || !updateRoot) return null
+    val web = panel ?: return null
+    val base = controller ?: return null
+    if (web.settings.blockNetworkLoads || !isControllerRoot(base, web.url)) return null
+    val onPhone = isPhone()
+    val phone = phoneToken.takeIf { onPhone }
+    if (onPhone && phone == null) return null
+    fun cookie(manual: Boolean): String? =
+      AppUpdates.credentials(CookieManager.getInstance().getCookie(AppUpdates.endpoint(base, manual).toString()), phone)
+    val cookie = cookie(false)
+    val manualCookie = cookie(true)
+    if (onPhone && (cookie == null || manualCookie == null)) return null
+    return AppUpdateState.Target(base, cookie, manualCookie, onPhone)
+  }
+
+  private fun refreshUpdateState(): AppUpdateState.Session? {
+    val session = updates.select(updateTarget())
+    if (session != null) checkAppUpdates(session, manual = false)
+    renderUpdateState(session)
+    return session
+  }
+
+  private fun checkAppUpdates(session: AppUpdateState.Session, manual: Boolean) {
+    if (!updates.begin(session, manual)) return
+    val target = session.target
+    updateWorker.execute {
+      val result = if (updates.isEligible(session)) {
+        AppUpdates.check(target.base, manual, if (manual) target.manualCookie else target.cookie, target.onPhone)
+      } else null
+      handler.post {
+        if (isDestroyed) return@post
+        updates.finish(session, result)
+        refreshUpdateState()
+      }
+    }
+  }
+
+  private fun showAppUpdates() {
+    if (!visible || !active) return
+    updateDialog = AlertDialog.Builder(this)
+      .setTitle("App updates")
+      .setMessage("")
+      .setPositiveButton("Check now", null)
+      .setNeutralButton("Release notes", null)
+      .setNegativeButton("Close", null)
+      .show().also { dialog ->
+        dialog.setOnDismissListener { if (updateDialog === dialog) updateDialog = null }
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+          refreshUpdateState()?.let {
+            checkAppUpdates(it, manual = true)
+            renderUpdateState(it)
+          }
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+          val session = refreshUpdateState() ?: return@setOnClickListener
+          if (updates.busy) return@setOnClickListener
+          val release = (session.result as? AppUpdates.Result.Checked)?.release ?: return@setOnClickListener
+          try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(release.notes)).addCategory(Intent.CATEGORY_BROWSABLE))
+          } catch (_: android.content.ActivityNotFoundException) {
+            Toast.makeText(this, "No browser can open the release notes.", Toast.LENGTH_SHORT).show()
+          }
+        }
+      }
+    refreshUpdateState()
+  }
+
+  private fun renderUpdateState(session: AppUpdateState.Session?) {
+    val running = updates.busy
+    val release = (session?.result as? AppUpdates.Result.Checked)?.release
+    val newer = release?.isNewerThan(installedVersion)
+    val label = if (!running && newer == true) "App update available" else "App updates"
+    if (::updateButton.isInitialized && updateButton.text != label) {
+      updateButton.text = label
+    }
+    updateDialog?.let { dialog ->
+      val status = when {
+        session == null -> "Update information is unavailable. Open the controller to check for updates."
+        running -> "Checking for updates…"
+        release != null -> {
+          val channel = if (release.prerelease) " (pre-release)" else ""
+          val comparison = when (newer) {
+            true -> "An update is available."
+            false -> "No newer release is available."
+            null -> "Cannot compare the installed version with this release."
+          }
+          "Latest release: ${release.version}$channel\n$comparison"
+        }
+        session.result == AppUpdates.Result.SignInRequired -> "Sign in to the controller to check for updates."
+        session.result == AppUpdates.Result.Unavailable -> "Update information is unavailable."
+        session.result is AppUpdates.Result.Checked -> "No release was found."
+        else -> "Select Check now to check for an update."
+      }
+      dialog.setMessage("Installed app: ${installedVersion ?: "Unknown"}\n\n$status")
+      dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled =
+        session != null && !running && session.result != AppUpdates.Result.SignInRequired
+      dialog.getButton(AlertDialog.BUTTON_NEUTRAL).visibility = if (release != null && !running) View.VISIBLE else View.GONE
+    }
   }
 
   private fun schedulePoll(delay: Long = 5000) {
@@ -362,6 +513,8 @@ class MainActivity : TauriActivity() {
   private fun pollNotifications() {
     val current = panel ?: return
     val base = controller ?: return
+    // Web sign-in can change the session cookie without a page navigation.
+    refreshUpdateState()
     val endpoint = URI("${base.scheme}://${base.rawAuthority}${base.rawPath.trimEnd('/')}/api/notifications")
     val cookie = CookieManager.getInstance().getCookie(endpoint.toString())
       ?.split(';')?.map(String::trim)?.filter {
@@ -441,13 +594,17 @@ private fun parseController(value: String): URI? = parseUri(value)?.takeIf {
     (it.scheme == "https" || (BuildConfig.DEBUG && it.host in setOf("10.0.2.2", "127.0.0.1")))
 }
 
+private fun isControllerRoot(base: URI, url: String?): Boolean = url?.let(::parseUri)?.let {
+  sameOrigin(base, it) && base.rawPath.removeSuffix("/") == it.rawPath.removeSuffix("/")
+} == true
+
 private fun sameOrigin(a: URI, b: URI): Boolean =
   a.scheme == b.scheme && a.host.equals(b.host, ignoreCase = true) && effectivePort(a) == effectivePort(b)
 
 private fun effectivePort(url: URI): Int = if (url.port != -1) url.port else if (url.scheme == "https") 443 else 80
 
 // InputStream.readNBytes is not available on all supported Android releases.
-private fun java.io.InputStream.readNBytesCompat(limit: Int): ByteArray {
+internal fun java.io.InputStream.readNBytesCompat(limit: Int): ByteArray {
   val out = java.io.ByteArrayOutputStream()
   val buffer = ByteArray(8192)
   while (out.size() < limit) {

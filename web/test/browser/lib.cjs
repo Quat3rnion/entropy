@@ -67,14 +67,17 @@ async function discover() {
 
 // The read-only rule: non-GET /api requests are aborted and recorded unless ALLOW_WRITES=1. Every context of a test needs it.
 // A request for an operation that is not in the controller's route catalogue fails the test too (fake-controller.cjs).
-function blockWrites(ctx, writes = []) {
+async function blockWrites(ctx, writes = []) {
   const fc = require('./fake-controller.cjs');
-  return ctx.route('**/api/**', route => {
+  await ctx.route('**/api/**', route => {
     const m = route.request().method(), u = new URL(route.request().url());
     if (u.pathname.startsWith('/api/') && !fc.resolve(m, u.pathname)) fc.state.current?.push(`${fc.state.suite}: ${m} ${u.pathname} is not in the controller's route catalogue`);
     if (m !== 'GET' && !ALLOW_WRITES) { writes.push(`${m} ${route.request().url()}`); return route.abort('blockedbyclient'); }
     return route.continue();
   });
+  // The startup GET can cause outbound traffic from the controller. Keep it
+  // offline even when an unrelated suite opens the shell against a live host.
+  await fc.controller(ctx, 'shell').json('GET /api/updates', {checked_at: null, release: null, status: 'unavailable'});
 }
 
 class Skip extends Error { constructor(why) { super(why); this.skip = true; } }

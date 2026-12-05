@@ -1,6 +1,6 @@
 use super::{
     display::{Config, Display, Overrides},
-    App, Ask, ChatState, Page, Row, ToolState,
+    App, Ask, ChatState, Help, Page, Row, ToolState,
 };
 use clap::Parser;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -119,7 +119,8 @@ fn fixture(display: Display) -> App {
         ask: 0,
         typing: false,
         draft: String::new(),
-        help: false,
+        help: Help::Closed,
+        updates: Default::default(),
         thinking: false,
         confirm_stop: false,
         notice: String::new(),
@@ -159,6 +160,162 @@ fn text(buffer: &Buffer) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[tokio::test]
+async fn workshop_keeps_keyboard_help_visible_on_a_short_terminal() {
+    let mut app = fixture(display(&[
+        "--skin",
+        "workshop-powerline",
+        "--glyphs",
+        "ascii",
+    ]));
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let screen = |app: &App| text(&draw(app, 80, 18));
+    app.key(key(KeyCode::Char('?'))).await;
+    let shown = screen(&app);
+    for label in [
+        "Approve once / Project if offered / Deny / Answer",
+        "Close / Help / Quit",
+        "Show update status",
+    ] {
+        assert!(shown.contains(label), "Missing {label}: {shown}");
+    }
+    assert!(!shown.contains("Installed CLI:"), "{shown}");
+
+    app.key(key(KeyCode::Char('u'))).await;
+    let shown = screen(&app);
+    assert!(shown.contains("Updates (Esc returns to Help)"), "{shown}");
+    assert!(shown.contains("Installed CLI:"), "{shown}");
+    assert!(shown.contains("Check for updates"), "{shown}");
+
+    app.key(key(KeyCode::Esc)).await;
+    let shown = screen(&app);
+    assert!(shown.contains("Close / Help / Quit"), "{shown}");
+}
+
+#[tokio::test]
+async fn release_check_keeps_help_responsive_at_startup_and_on_request() {
+    use std::{io::Write as _, sync::mpsc};
+    use tiny_http::{Method, Response, Server};
+
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let client = Client::loopback(&format!("http://{addr}"), Auth::None).unwrap();
+    let (send_startup, wait_startup) = mpsc::channel();
+    let (send_manual, wait_manual) = mpsc::channel();
+    let installed = env!("CARGO_PKG_VERSION");
+    let major = installed.split('.').next().unwrap().parse::<u64>().unwrap();
+    let version = format!("{}.10.0-rc.10+fixture", major + 1);
+    let url = format!("https://github.com/Quat3rnion/entropy/releases/tag/v{version}");
+    let latest = json!({
+        "status":"ok", "checked_at":"2026-12-05T10:00:00Z",
+        "release":{"version":version,"tag":format!("v{version}"),"prerelease":true,"url":url},
+    });
+    let mock = std::thread::spawn(move || {
+        let limit = Duration::from_secs(8);
+        let recv = || server.recv_timeout(limit).unwrap().unwrap();
+        for (path, body) in [
+            ("/api/auth/state", r#"{"required":false,"principal":null}"#),
+            ("/api/projects", "[]"),
+        ] {
+            let request = recv();
+            assert_eq!(request.url(), path);
+            request.respond(Response::from_string(body)).unwrap();
+        }
+        let request = recv();
+        assert_eq!(
+            (request.method(), request.url()),
+            (&Method::Get, "/api/updates")
+        );
+        wait_startup.recv_timeout(limit).unwrap();
+        request
+            .respond(Response::from_string(latest.to_string()))
+            .unwrap();
+
+        let mut request = recv();
+        assert_eq!(
+            (request.method(), request.url()),
+            (&Method::Post, "/api/updates/check")
+        );
+        let mut body = String::new();
+        request.as_reader().read_to_string(&mut body).unwrap();
+        assert!(body.is_empty(), "Unexpected update request body: {body}");
+        wait_manual.recv_timeout(limit).unwrap();
+        request
+            .respond(Response::from_string(
+                r#"{"status":"unavailable","checked_at":null,"release":null}"#,
+            ))
+            .unwrap();
+
+        let request = recv();
+        assert_eq!(request.url(), "/api/updates/check");
+        let mut writer = request.into_writer();
+        writer
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        writer.flush().unwrap();
+    });
+
+    let limit = Duration::from_secs(5);
+    let mut app = tokio::time::timeout(limit, App::open(client, display(&[])))
+        .await
+        .expect("startup must not wait for release information")
+        .unwrap();
+    let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    let screen = |app: &App| text(&draw(app, 100, 24));
+    app.key(key('?')).await;
+    app.key(key('u')).await;
+    let shown = screen(&app);
+    assert!(
+        shown.contains(&format!("Installed CLI: {installed}")),
+        "{shown}"
+    );
+    assert!(shown.contains("Checking for updates"), "{shown}");
+    send_startup.send(()).unwrap();
+    wait_for_update_text(&mut app, "Update available").await;
+    let shown = screen(&app);
+    assert!(
+        shown.contains(&format!("Newest published: {version} (pre-release)")),
+        "{shown}"
+    );
+    assert!(shown.contains(&url), "{shown}");
+
+    tokio::time::timeout(limit, app.key(key('u')))
+        .await
+        .expect("the manual key must not wait for release information");
+    let shown = screen(&app);
+    assert!(shown.contains("Checking for updates"), "{shown}");
+    send_manual.send(()).unwrap();
+    wait_for_update_text(&mut app, "Update check unavailable").await;
+
+    app.key(key('u')).await;
+    wait_for_update_text(&mut app, "This controller does not support update checks").await;
+    mock.join().unwrap();
+
+    tokio::time::timeout(limit, async {
+        while std::net::TcpStream::connect(addr).is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("fixture controller must close its listening socket");
+    app.key(key('u')).await;
+    wait_for_update_text(&mut app, "Cannot reach the controller").await;
+}
+
+async fn wait_for_update_text(app: &mut App, expected: &str) {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            app.drain();
+            if text(&draw(app, 100, 24)).contains(expected) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("Missing {expected:?}\n{}", text(&draw(app, 100, 24))));
 }
 
 fn style_snapshot(buffer: &Buffer) -> String {
@@ -518,7 +675,7 @@ fn glyph_tiers_render_distinct_cells_at_60_columns() {
                 assert!(buf.content().iter().all(|cell| cell.symbol().is_ascii()));
             }
         }
-        app.help = true;
+        app.help = Help::Keyboard;
         let help = text(&draw(&app, 60, 24));
         assert!(
             help.contains("Keyboard help") && help.contains("Ctrl+Enter"),
@@ -527,7 +684,7 @@ fn glyph_tiers_render_distinct_cells_at_60_columns() {
         if tier == "ascii" {
             assert!(help.is_ascii());
         }
-        app.help = false;
+        app.help = Help::Closed;
         app.page = Page::Chat;
         for (width, height) in [(1, 1), (6, 3), (12, 7)] {
             draw(&app, width, height);
@@ -598,9 +755,9 @@ fn animation_steps_only_in_view_and_respects_reduced_motion() {
     assert!(!app.tick(now + Duration::from_millis(100), 112, 20));
     assert!(app.tick(now + Duration::from_millis(310), 112, 20));
     assert!(shown(&app).contains("◓ thinking..."));
-    app.help = true;
+    app.help = Help::Keyboard;
     assert!(!app.tick(now + Duration::from_secs(1), 112, 20));
-    app.help = false;
+    app.help = Help::Closed;
     assert!(!app.tick(now + Duration::from_secs(2), 112, 20));
     assert!(shown(&app).contains("◓ thinking..."));
     assert!(!app.tick(now + Duration::from_secs(3), 60, 7));
@@ -679,7 +836,7 @@ fn preview_frames() {
                     "workshop-powerline-night-approval",
                     &draw(&app, 126, 24),
                 );
-                app.help = true;
+                app.help = Help::Keyboard;
                 capture(
                     directory,
                     "workshop-powerline-night-help",

@@ -19,6 +19,7 @@ surrealdb = ["dep:surrealdb", "tokio/rt-multi-thread"]
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
+semver = "=1.0.28"
 uuid.workspace = true
 sha2.workspace = true
 argon2.workspace = true

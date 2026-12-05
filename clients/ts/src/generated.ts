@@ -19527,6 +19527,111 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/updates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * GET updates
+         * @description Checks for public Entropy releases at most once every 24 hours. Returns the shared result, including the result of any due check. Sign in is required when enabled.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["UpdateCheck"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/updates/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * POST updates/check
+         * @description Checks for public Entropy releases unless the controller attempted a check in the past 60 seconds. Returns the shared result. Sign in is required when enabled.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["UpdateCheck"];
+                    };
+                };
+                /** @description The request body exceeds 0 bytes. */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/usage": {
         parameters: {
             query?: never;
@@ -20432,6 +20537,25 @@ export interface components {
             redactions: number;
             steps: number;
             trajectories: number;
+        };
+        UpdateCheck: {
+            /**
+             * Format: date-time
+             * @description When the controller last attempted a check, or null if it has not checked.
+             */
+            checked_at: string | null;
+            /** @description The highest release by SemVer precedence, or null if no release was found or the check is unavailable. */
+            release: components["schemas"]["UpdateRelease"] | null;
+            /** @enum {string} */
+            status: "ok" | "unavailable";
+        };
+        UpdateRelease: {
+            prerelease: boolean;
+            tag: string;
+            /** Format: uri */
+            url: string;
+            /** @description Semantic version without the optional v prefix. */
+            version: string;
         };
     };
     responses: never;

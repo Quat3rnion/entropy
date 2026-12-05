@@ -2320,6 +2320,67 @@
           "redactions"
         ],
         "type": "object"
+      },
+      "UpdateCheck": {
+        "properties": {
+          "checked_at": {
+            "description": "When the controller last attempted a check, or null if it has not checked.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "release": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UpdateRelease"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The highest release by SemVer precedence, or null if no release was found or the check is unavailable."
+          },
+          "status": {
+            "enum": [
+              "ok",
+              "unavailable"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "checked_at",
+          "status",
+          "release"
+        ],
+        "type": "object"
+      },
+      "UpdateRelease": {
+        "properties": {
+          "prerelease": {
+            "type": "boolean"
+          },
+          "tag": {
+            "type": "string"
+          },
+          "url": {
+            "format": "uri",
+            "type": "string"
+          },
+          "version": {
+            "description": "Semantic version without the optional v prefix.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "tag",
+          "prerelease",
+          "url"
+        ],
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -19397,6 +19458,80 @@
         "summary": "GET transfers/{id}/content",
         "tags": [
           "transfers"
+        ]
+      }
+    },
+    "/api/updates": {
+      "get": {
+        "description": "Checks for public Entropy releases at most once every 24 hours. Returns the shared result, including the result of any due check. Sign in is required when enabled.",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateCheck"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "GET updates",
+        "tags": [
+          "updates"
+        ]
+      }
+    },
+    "/api/updates/check": {
+      "post": {
+        "description": "Checks for public Entropy releases unless the controller attempted a check in the past 60 seconds. Returns the shared result. Sign in is required when enabled.",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateCheck"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request body exceeds 0 bytes."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "POST updates/check",
+        "tags": [
+          "updates"
         ]
       }
     },

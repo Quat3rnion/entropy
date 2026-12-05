@@ -90,6 +90,7 @@ pub mod publish;
 pub mod publish_worker;
 mod recipes;
 pub mod registry_index;
+mod releases;
 #[doc(hidden)]
 pub mod repo_map;
 mod run_context;

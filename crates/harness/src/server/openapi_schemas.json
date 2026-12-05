@@ -1,4 +1,23 @@
 {
+  "UpdateCheck": {
+    "type": "object",
+    "required": ["checked_at", "status", "release"],
+    "properties": {
+      "checked_at": {"type": ["string", "null"], "format": "date-time", "description": "When the controller last attempted a check, or null if it has not checked."},
+      "status": {"type": "string", "enum": ["ok", "unavailable"]},
+      "release": {"anyOf": [{"$ref": "#/components/schemas/UpdateRelease"}, {"type": "null"}], "description": "The highest release by SemVer precedence, or null if no release was found or the check is unavailable."}
+    }
+  },
+  "UpdateRelease": {
+    "type": "object",
+    "required": ["version", "tag", "prerelease", "url"],
+    "properties": {
+      "version": {"type": "string", "description": "Semantic version without the optional v prefix."},
+      "tag": {"type": "string"},
+      "prerelease": {"type": "boolean"},
+      "url": {"type": "string", "format": "uri"}
+    }
+  },
   "OrchestratorDefinition": {
     "type": "object",
     "required": ["name", "soul_md", "system_prompt", "model", "tool_allow", "scope", "is_default"],

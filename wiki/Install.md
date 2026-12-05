@@ -10,4 +10,22 @@ Choose a distribution that matches where you plan to run Entropy. The pre-releas
 
 Verify the tag and release files before installation. Keep signing keys and private credentials out of the project checkout. Set up the first owner on loopback. Turn sign-in on in **Control Center → Access** and check that a signed-out browser asks you to sign in before you expose the controller on a shared network.
 
+## Check for updates
+
+Entropy checks for updates in the background after startup. The controller
+checks the public GitHub release list at most once a day for automatic
+checks. The list includes published pre-releases. You can also start a
+manual check. Manual checks reuse a result from the past minute. Sign in
+first if your controller requires sign-in.
+
+In the web panel, open **Control Center → Updates**. In the terminal app,
+press **?** for Help, then **u** to show the update status. Press **u** again for
+a manual check. The desktop and Android apps have separate update controls.
+
+The web panel reports its own version. The desktop and Android apps also
+report their installed app version, which can differ from the panel on a
+remote controller. Use the release link to read the notes. The check does
+not download or install anything. If the check is unavailable, you can
+continue to use Entropy.
+
 This page summarizes package choices. Use the [release install guide](https://github.com/Quat3rnion/entropy/blob/main/INSTALL.md) for exact verification, install, health, sign-in, backup, and restore steps. Use [source install guidance](https://github.com/Quat3rnion/entropy/blob/main/docs/install.md) for a Linux source build or an advanced controller setup.

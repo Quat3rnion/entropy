@@ -6,6 +6,8 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod local;
+#[cfg(target_os = "linux")]
+mod updates;
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -213,6 +215,19 @@ mod linux {
                     content.pack_start(&banner, false, false, 8);
                     banner.show();
                 }
+                let updates = crate::updates::update_strip(
+                    context.cookie_manager(),
+                    config.clone(),
+                    local,
+                    app.package_info().version.to_string(),
+                    |url| {
+                        let _ = gio::AppInfo::launch_default_for_uri(
+                            url,
+                            None::<&gio::AppLaunchContext>,
+                        );
+                    },
+                );
+                content.pack_start(&updates, false, false, 0);
                 content.pack_start(&view, true, true, 0);
                 view.show();
                 view.load_uri(config.url().as_str());
@@ -489,21 +504,33 @@ mod linux {
             let origin = format!("http://{}", panel.server_addr());
             let outside = format!("http://{}", foreign.server_addr());
             let js_outside = outside.clone();
-            std::thread::spawn(move || {
-                for (expected, media, body) in [
-                    ("/", "text/html", "<!doctype html><title>waiting</title><script src='/probe.js'></script>".into()),
-                    ("/probe.js", "application/javascript", format!(
+            let server = std::thread::spawn(move || {
+                for (method, expected, media, code, body) in [
+                    (tiny_http::Method::Get, "/", "text/html", 200, "<!doctype html><title>waiting</title><script src='/probe.js'></script>".into()),
+                    (tiny_http::Method::Get, "/probe.js", "application/javascript", 200, format!(
                         "const ipc = typeof window.__TAURI__ === 'undefined' && typeof window.__TAURI_INTERNALS__ === 'undefined' && typeof window.ipc === 'undefined' && !window.webkit?.messageHandlers?.ipc && !document.cookie.includes('entropy_session'); window.open('{js_outside}/popup'); fetch('{js_outside}/probe').then(() => document.title = 'escaped', () => document.title = ipc ? 'isolated' : 'ipc');"
                     )),
+                    (tiny_http::Method::Get, "/api/updates", "application/json", 401, String::new()),
+                    (tiny_http::Method::Get, "/sign-in", "text/html", 200, "<!doctype html><title>Signed in</title>".into()),
+                    (tiny_http::Method::Get, "/api/updates", "application/json", 200, r#"{"checked_at":null,"status":"ok","release":{"version":"0.2.0","tag":"v0.2.0","prerelease":false,"url":"https://github.com/Quat3rnion/entropy/releases/tag/v0.2.0"}}"#.into()),
+                    (tiny_http::Method::Post, "/api/updates/check", "application/json", 200, r#"{"checked_at":null,"status":"ok","release":{"version":"0.3.0-rc.1","tag":"v0.3.0-rc.1","prerelease":true,"url":"https://github.com/Quat3rnion/entropy/releases/tag/v0.3.0-rc.1"}}"#.into()),
+                    (tiny_http::Method::Post, "/api/updates/check", "application/json", 200, r#"{"checked_at":null,"status":"ok","release":null}"#.into()),
+                    (tiny_http::Method::Post, "/api/updates/check", "application/json", 200, r#"{"checked_at":null,"status":"unavailable","release":null}"#.into()),
                 ] {
                     let req = panel.recv_timeout(Duration::from_secs(15)).unwrap().unwrap();
+                    assert_eq!(req.method(), &method);
                     assert_eq!(req.url(), expected);
                     let mut response = Response::from_string(body)
+                        .with_status_code(code)
                         .with_header(Header::from_bytes("Content-Type", media).unwrap());
-                    if expected == "/" {
+                    let cookie = req.headers().iter().find(|header| header.field.equiv("Cookie"));
+                    if matches!(expected, "/" | "/sign-in") {
+                        assert!(cookie.is_none());
                         response.add_header(Header::from_bytes("Set-Cookie", "entropy_session=fixture; Path=/; HttpOnly; SameSite=Strict").unwrap());
+                    } else if code == 401 {
+                        assert!(cookie.is_none());
                     } else {
-                        assert!(req.headers().iter().any(|header| header.field.equiv("Cookie") && header.value.as_str() == "entropy_session=fixture"));
+                        assert!(cookie.is_some_and(|header| header.value.as_str() == "entropy_session=fixture"));
                     }
                     req.respond(response).unwrap();
                 }
@@ -512,7 +539,7 @@ mod linux {
             let window = gtk::Window::new(gtk::WindowType::Toplevel);
             let config = Arc::new(Config::parse(&origin).unwrap());
             let context = WebContext::new_ephemeral();
-            let view = panel_view(&context, config, |_| {
+            let view = panel_view(&context, config.clone(), |_| {
                 panic!("No user gesture opened a browser")
             });
             window.add(&view);
@@ -551,6 +578,93 @@ mod linux {
                 foreign.try_recv().unwrap().is_none(),
                 "Cross-origin request reached the other origin"
             );
+
+            // Start a fresh profile and sign in through its own WebKit panel.
+            let context = WebContext::new_ephemeral();
+            let cookies = context.cookie_manager().unwrap();
+            let login_view = panel_view(&context, config.clone(), |_| {
+                panic!("Sign-in must stay in the panel")
+            });
+            window.remove(&view);
+            window.add(&login_view);
+            login_view.show();
+            let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let strip = crate::updates::update_strip(
+                Some(cookies.clone()),
+                config,
+                false,
+                "0.2.0".into(),
+                {
+                    let opened = opened.clone();
+                    move |url| opened.borrow_mut().push(url.to_owned())
+                },
+            );
+            let mut children = strip.children().into_iter();
+            let status = children.next().unwrap().downcast::<gtk::Label>().unwrap();
+            let check = children.next().unwrap().downcast::<gtk::Button>().unwrap();
+            let notes = children
+                .next()
+                .unwrap()
+                .downcast::<gtk::LinkButton>()
+                .unwrap();
+            let wait_for_check = || {
+                glib::MainContext::default().block_on(async {
+                    let deadline = Instant::now() + Duration::from_secs(15);
+                    while !check.is_sensitive() && Instant::now() < deadline {
+                        glib::timeout_future(Duration::from_millis(10)).await;
+                    }
+                });
+                assert!(check.is_sensitive(), "Update request did not finish");
+            };
+            assert!(
+                !check.is_sensitive(),
+                "Startup did not start an update check"
+            );
+            wait_for_check();
+            assert!(status.text().contains("Sign in to the controller"));
+            assert!(!notes.is_visible());
+
+            login_view.load_uri(&format!("{origin}/sign-in"));
+            glib::MainContext::default().block_on(async {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !notes.is_visible() && Instant::now() < deadline {
+                    glib::timeout_future(Duration::from_millis(10)).await;
+                }
+            });
+            assert_eq!(status.text(), "Desktop app 0.2.0: Latest published version");
+            assert!(notes.is_visible());
+            assert!(opened.borrow().is_empty());
+
+            // Further cookie observations must not issue another startup GET.
+            cookies.emit_by_name::<()>("changed", &[]);
+            glib::MainContext::default().block_on(glib::timeout_future(Duration::from_millis(50)));
+            check.emit_clicked();
+            wait_for_check();
+            assert_eq!(
+                status.text(),
+                "Desktop app 0.2.0: Update available: 0.3.0-rc.1 (pre-release)"
+            );
+            assert!(notes.is_visible());
+            assert!(opened.borrow().is_empty());
+            notes.emit_clicked();
+            assert_eq!(
+                opened.borrow().as_slice(),
+                ["https://github.com/Quat3rnion/entropy/releases/tag/v0.3.0-rc.1"]
+            );
+
+            check.emit_clicked();
+            wait_for_check();
+            assert_eq!(
+                status.text(),
+                "Desktop app 0.2.0: No published release found"
+            );
+            assert!(!notes.is_visible());
+
+            check.emit_clicked();
+            wait_for_check();
+            assert_eq!(status.text(), "Desktop app 0.2.0: Update check unavailable");
+            assert!(!notes.is_visible());
+            server.join().unwrap();
         }
     }
 }
