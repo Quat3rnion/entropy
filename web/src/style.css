@@ -1072,8 +1072,8 @@ dialog.dialog::backdrop { background: var(--scrim); }
    (model and route picker, attach, active skill chips | context meter, keys note, Send or Stop). Popover panels (.cpop-panel) open from a
    compact button and use the sticky layer of the scale; Combo lists and InfoNote popups still portal above them. Tokens only, no shadows. */
 .chat-page { min-width: 0; }
-.console { height: max(460px, calc(100dvh - var(--chrome-h) - var(--foot-h) - 2 * var(--s-4))); }
-.console > .chat-wrap { flex: 1 1 0; min-height: 200px; display: flex; flex-direction: column; }
+.console { min-height: calc(100dvh - var(--chrome-h) - var(--foot-h) - 2 * var(--s-4)); }
+.console > .chat-wrap { flex: 1 1 0; min-height: clamp(5rem, 16dvh, 200px); display: flex; flex-direction: column; }
 .console .chat { flex: 1 1 0; height: auto; min-height: 0; }
 .console .c-head { flex-wrap: nowrap; position: relative; z-index: var(--z-sticky); }
 .console .c-head h2 { flex: none; }
@@ -1108,7 +1108,7 @@ dialog.dialog::backdrop { background: var(--scrim); }
 .composer-box[data-composer-surface] { display: grid; gap: 0; border: 1px solid var(--line-strong); border-radius: var(--r-tile); background: var(--bg); }
 .composer-box[data-composer-surface]:hover { border-color: var(--accent); }
 .composer-box[data-composer-surface]:focus-within { border-color: var(--accent); }
-.composer-box[data-composer-surface] textarea { border: 0; border-radius: var(--r-tile) var(--r-tile) 0 0; background: transparent; min-height: 52px; resize: none; padding: var(--s-2) var(--s-3); }
+.composer-box[data-composer-surface] textarea { border: 0; border-radius: var(--r-tile) var(--r-tile) 0 0; background: transparent; min-height: calc(1lh + 2 * var(--s-2)); resize: none; padding: var(--s-2) var(--s-3); }
 .composer-box[data-composer-surface] textarea:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .composer-box[data-composer-surface] > .c-bar { justify-content: space-between; padding: var(--s-1) var(--s-2) var(--s-2); }
 .c-bar-l, .c-bar-r { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); min-width: 0; }
@@ -1156,7 +1156,7 @@ dialog.dialog::backdrop { background: var(--scrim); }
 .c-bar-r:has([data-spend]) { max-width: 100%; }
 
 @media (max-width: 760px) {
-  .console { height: max(420px, calc(100dvh - var(--chrome-h) - var(--foot-h) - 2 * var(--s-3))); }
+  .console { min-height: calc(100dvh - var(--chrome-h) - var(--foot-h) - 2 * var(--s-3)); }
   .console .c-head { flex-wrap: wrap; gap: var(--s-1) var(--s-2); }
   .console .c-head .c-proj code { display: none; }
   .console .c-head .cpop-v { max-width: 16ch; }

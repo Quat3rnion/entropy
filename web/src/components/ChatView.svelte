@@ -55,6 +55,7 @@
   let commands = $state(null), cmdErr = $state(''), cmdLoading = $state(false), skills = $state(null), skillErr = $state(''), tools = $state(null), toolErr = $state('');
   let usage = $state(null), usageErr = $state(''), routes = $state(null), providers = $state(null), modelErr = $state(''), noRoutes = $state(false), routesErr = $state('');
   let text = $state(''), sending = $state(false), listEl = $state(), starting = $state(false);
+  let listHeight = $state(0);
   // Streaming (M7.26): the turn being streamed, its AbortController, whether the list follows the stream, operator choices per thinking block and per approval.
   let streaming = $state(false), follow = $state(true), thinkOpen = $state({}), decisions = $state({}), rev = $state(0);
   const newChatDisabled = $derived(starting || sending || streaming);
@@ -288,7 +289,7 @@
   }
   async function jumpLatest() { follow = true; await scroll(); }
   // Follow the stream only while the operator is at the bottom of the list.
-  $effect(() => { rev; turns.length; if (follow) scroll(); });
+  $effect(() => { rev; turns.length; listHeight; if (follow) scroll(); });
 
   const store = (k, turn) => { if (!mounted && k === draftKey && recorded) return; const list = ui.chat[k] ?? []; ui.chat[k] = list.some(x => x.id === turn.id) ? list.map(x => (x.id === turn.id ? structuredClone(turn) : x)) : [...list, structuredClone(turn)]; rev++; };
   const refusal = (k, at, input, message, attachments = []) => { ui.chat[k] = [...(ui.chat[k] ?? []), {id: at + 'e', at, input, error: message, actions: [], tools: [], text: '', parts: [], attachments}]; };
@@ -574,7 +575,7 @@
 
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <div class="chat-wrap">
-    <ol class="chat" bind:this={listEl} aria-label="Conversation" tabindex="0" onscroll={onListScroll} data-chat-density={dense ? 'compact' : undefined}>
+    <ol class="chat" bind:this={listEl} bind:clientHeight={listHeight} aria-label="Conversation" tabindex="0" onscroll={onListScroll} data-chat-density={dense ? 'compact' : undefined}>
       {#if pendingRestore}<li class="chat-note"><p class="hint" role="status">Looking for the last chat in this project...</p></li>{/if}
       {#if restoreNote}<li class="chat-note"><p class="note warn slim" role="status">{restoreNote} Choose another session or start a new chat.</p></li>{/if}
       {#if rewindError}<li class="chat-note"><p class="note bad" role="alert">{rewindError}</p></li>{/if}
@@ -729,7 +730,7 @@
       <button type="button" class="btn small" data-open-parent onclick={() => selectSession(parentOf)}>Open the parent chat</button></div>{/if}
     {#if stopErr}<p class="note bad slim" role="alert" data-stop-error>{stopErr}</p>{/if}
     {#if injectErr}<p class="note bad slim" role="alert">{injectErr}</p>{/if}
-    <ChatComposer bind:text sid={eff} historyScope={scope || uid} agents={agentSugg} {stopping} locked={pendingRestore || restoring ? 'Opening the last chat...' : parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : cardRun ? 'Guide this run from the card inspector.' : ''} project={ui.project} specialist={specialist ? activeProfile.name : ''} commands={specialist ? [] : commands} skills={scopedSkills} tools={specialist ? [] : tools} sending={sending || (streaming && streamKey !== key)} streaming={streaming && streamKey === key} onstop={stop} oninject={inject} {guidanceSession} {queueRevision} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={specialist ? undefined : loadCommands}
+    <ChatComposer bind:text conversation={listEl} sid={eff} historyScope={scope || uid} agents={agentSugg} {stopping} locked={pendingRestore || restoring ? 'Opening the last chat...' : parentOf ? 'Subagent session: read-only. Continue in the parent chat.' : cardRun ? 'Guide this run from the card inspector.' : ''} project={ui.project} specialist={specialist ? activeProfile.name : ''} commands={specialist ? [] : commands} skills={scopedSkills} tools={specialist ? [] : tools} sending={sending || (streaming && streamKey !== key)} streaming={streaming && streamKey === key} onstop={stop} oninject={inject} {guidanceSession} {queueRevision} {usage} {usageErr} usageScope={sid ? 'session' : 'all'} onsend={send} onslash={specialist ? undefined : loadCommands}
       onstart={startSession} {cmdErr} {cmdLoading} {skillErr} {toolErr} {catalogLine} {picker} {meter} />
     {#if profilePrompt}<Dialog title={`Switch to ${profilePrompt.label}?`} onclose={() => finishSwitch(false)}>
       <p>The transcript stays. The next turn uses the selected profile’s memory, skills and secret grants.</p>

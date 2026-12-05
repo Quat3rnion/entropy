@@ -23,6 +23,68 @@ const RESP = {
 };
 
 module.exports = suite('console', [
+  {name: 'composer divider resizes the draft without losing the conversation or toolbar', viewports: ['desktop', 'mobile'], needs: ['project'], fn: async t => {
+    const s = SESS('ses-divider', 'Divider review');
+    const rows = Array.from({length: 36}, (_, i) => ({at: s.created_at, role: 'user', text: `Review note ${i}`}));
+    const st = fakeChat(t, {sessions: [s], transcript: {[s.id]: rows}});
+    await chatOpen(t); await H.pick(t, 'Record in session', /Divider review/);
+    const chat = conv(t), box = composer(t), handle = t.page.getByRole('separator', {name: 'Message input height'});
+    await chat.getByText('Review note 35').waitFor(); await box.fill('Keep this draft\nand its second line.');
+    const height = async el => Math.round((await el.boundingBox()).height);
+    const contained = () => t.page.waitForFunction(() => {
+      const list = document.querySelector('.chat'), toolbar = document.querySelector('[data-composer-toolbar]').getBoundingClientRect();
+      const foot = document.querySelector('.foot').getBoundingClientRect();
+      return list.scrollHeight > list.clientHeight && toolbar.top >= list.getBoundingClientRect().bottom &&
+        document.querySelector('.composer').getBoundingClientRect().bottom <= foot.top + 1 && foot.bottom <= innerHeight + 1;
+    }, null, {timeout: 3000});
+    await contained();
+    const natural = await height(box), transcript = await height(chat);
+    await t.shot(`divider-default-${t.vpName}.png`);
+    assert.equal(await handle.count(), 1, 'the composer needs a named resize handle');
+    assert.equal(await handle.getAttribute('aria-controls'), await box.getAttribute('id'));
+    await box.press('Shift+Tab'); await t.page.keyboard.press('Shift+Tab');
+    assert.ok(await handle.evaluate(e => e === document.activeElement && e.matches(':focus-visible')), 'Tab order must include the divider');
+    const drag = async dy => {
+      const r = await handle.boundingBox(), x = r.x + r.width / 2, y = r.y + r.height / 2;
+      if (t.vpName === 'mobile') {
+        const cdp = await t.ctx.newCDPSession(t.page);
+        try { for (const [type, touchPoints] of [['touchStart', [{x, y}]], ['touchMove', [{x, y: y + dy}]], ['touchEnd', []]]) await cdp.send('Input.dispatchTouchEvent', {type, touchPoints}); }
+        finally { await cdp.detach(); }
+      } else {
+        await t.page.mouse.move(x, y); await t.page.mouse.down(); await t.page.mouse.move(x, y + dy, {steps: 4}); await t.page.mouse.up();
+      }
+    };
+    await drag(-64);
+    assert.equal(await height(box), natural + 64);
+    assert.equal(await height(chat), transcript - 64);
+    assert.ok(await chat.evaluate(e => e.scrollHeight - e.clientHeight - e.scrollTop < 2), 'latest output stays visible');
+    await chat.evaluate(e => { e.scrollTop = 120; });
+    await t.page.locator('[data-jump-latest]').waitFor();
+    await drag(32); assert.equal(await height(box), natural + 32);
+    await handle.focus(); await handle.press('ArrowUp'); const grown = await height(box);
+    assert.ok(grown > natural + 32); await handle.press('ArrowDown'); assert.equal(await height(box), natural + 32);
+    await handle.press('End'); await handle.press('ArrowUp');
+    assert.equal(Number(await handle.getAttribute('aria-valuenow')), await height(box));
+    assert.equal(Number(await handle.getAttribute('aria-valuemax')), await height(box));
+    assert.equal(await chat.evaluate(e => Math.round(e.scrollTop)), 120);
+    await contained();
+    await t.shot(`divider-expanded-${t.vpName}.png`);
+    await t.page.setViewportSize({width: t.vp.width, height: 570});
+    await contained();
+    assert.ok(await height(chat) >= 80, 'a short viewport must keep readable output');
+    await handle.press('Home'); await handle.press('ArrowDown'); assert.equal(Number(await handle.getAttribute('aria-valuemin')), await height(box));
+    await handle.press('Enter'); assert.equal(await height(box), natural);
+    assert.equal(await box.inputValue(), 'Keep this draft\nand its second line.');
+    await t.page.getByRole('button', {name: 'Attach or reference'}).click(); await t.page.getByRole('menu', {name: 'Attach or reference'}).waitFor();
+    await t.page.keyboard.press('Escape');
+    // When zoom leaves too little vertical space for both panes, the page
+    // must scroll to the toolbar rather than clip it beneath the footer.
+    await t.page.setViewportSize({width: 360, height: 360});
+    const attach = t.page.getByRole('button', {name: 'Attach or reference'});
+    await attach.click(); await t.page.getByRole('menu', {name: 'Attach or reference'}).waitFor();
+    assert.ok(await height(chat) >= 80); assert.equal(st.calls.length, 0);
+    await H.noOverflow(t);
+  }},
   // ================= Console layout =================
   {name: 'console: a slim header shows project and session state; tool and skill counts sit in the strip under it; the header stays put while the conversation scrolls', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, fn: async t => {
     fakeChat(t, {sessions: [SESS('ses-c1', 'Operator chat')], skills: [SK('review')], respond: Object.fromEntries(Array.from({length: 25}, (_, i) => ['m' + i, {text: 'answer ' + i, commands: [], skills: [], tool_calls: [], actions: []}])), usage: U()});

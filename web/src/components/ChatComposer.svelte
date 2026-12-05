@@ -19,10 +19,11 @@
   import {MAX_LABEL, fileProblem, officeKind, imageFileName, isImage, tokenFor, chipsInText, removeToken, insertToken, serializeInput, pickerStep, pickerAccept, pushHistory, historyKey, recall, joinAbs, isAbs, cardRef} from '../lib/attachments.js';
   import {composerAction} from '../lib/steering.js';
   import PendingQueue from './PendingQueue.svelte';
+  import ChatInputDivider from './ChatInputDivider.svelte';
 
   let {text = $bindable(''), sid = '', project = '', historyScope, commands = null, skills = null, tools = null, sending = false, usage = null, usageErr = '', usageScope = 'all',
     onsend, onslash, onstart, cmdErr = '', cmdLoading = false, skillErr = '', toolErr = '', catalogLine = '', streaming = false, onstop, picker, meter,
-    agents = [], stopping = false, locked = '', specialist = '', guidanceSession = '', queueRevision = 0, oninject} = $props();
+    conversation, agents = [], stopping = false, locked = '', specialist = '', guidanceSession = '', queueRevision = 0, oninject} = $props();
   let injecting = $state(false);
 
   let caret = $state(0), dismissed = $state(false), active = $state(0), area = $state(), fileInput = $state();
@@ -195,6 +196,7 @@
   const usageNote = $derived(usageErr ? 'usage unavailable' : usageScope === 'session' ? 'this session' : 'all sessions');
 </script>
 
+<ChatInputDivider {area} {conversation} controls="message-{uid}" />
 <form class="composer" class:drag={dragOver} onsubmit={e => { e.preventDefault(); send(); }} aria-label="Message composer" ondragover={dragover} ondragleave={() => (dragOver = false)} ondrop={drop}>
   <div class="speed-float" role="status" aria-label="Decode speed" data-speed data-state={sp.state} data-source={sp.source} title={usageErr ? usageErr : `${sp.why} Scope: ${usageNote}.`}>
     <span class="sf-k">decode</span>
@@ -237,7 +239,7 @@
       </ul>
     {/if}
     <label class="field"><span class="sr">Message to the orchestrator</span>
-      <textarea bind:this={area} bind:value={text} rows="2" role="combobox" aria-label="Message to the orchestrator" aria-autocomplete="list" aria-expanded={open} aria-controls={open ? `sug-${uid}` : undefined}
+      <textarea id="message-{uid}" bind:this={area} bind:value={text} rows="2" role="combobox" aria-label="Message to the orchestrator" aria-autocomplete="list" aria-expanded={open} aria-controls={open ? `sug-${uid}` : undefined}
         aria-describedby={hint ? `command-hint-${uid}` : undefined}
         aria-activedescendant={open ? `sug-${uid}-${active}` : undefined} aria-haspopup="listbox" spellcheck="false"
         disabled={!!locked} placeholder={locked || (specialist ? `Message ${specialist}. $ skills, @ profiles, + attach` : 'Message the orchestrator. / commands, $ skills, @ agents and tools, + attach')} oninput={oninput} onkeydown={keydown} onkeyup={sync} onclick={sync} onselect={sync} onpaste={paste}></textarea></label>

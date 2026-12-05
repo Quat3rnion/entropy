@@ -37,6 +37,10 @@ model, or a saved route. The next message uses that choice in the current
 chat. This does not change the provider default or a saved route, or resend
 an earlier message. A profile with its own model keeps that binding.
 
+Drag the divider above the message box up to make more room for your draft.
+Drag it down to make more room for the conversation. With the divider in
+focus, use the Up and Down arrow keys. Press Enter to reset its height.
+
 ## Create an agent
 
 Sign in as an Operator, Admin, or Owner. In a recorded General chat, ask
