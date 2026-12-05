@@ -345,6 +345,21 @@ Stop if a command fails or a result does not agree with the expected result.
    in [SECURITY.md](../SECURITY.md). GitHub can require sign-in to file
    a private report. Record the results on the release card.
 
+## Set up the GitHub wiki
+
+1. In the GitHub mirror, open **Settings > General > Features** and enable
+   **Wikis**.
+2. Open the **Wiki** tab and save the first page as **Home**. GitHub creates
+   the wiki Git repository only after you save that page.
+3. On `main`, run **Publish wiki** from the **Actions** tab. Check that the
+   wiki shows the `Home` page from `wiki/Home.md`.
+
+After setup, edit pages in `wiki/`. A push to `main` that changes `wiki/`
+publishes the pages. The wiki commit message records the source commit SHA.
+The workflow leaves other pages in place. To retire a page, remove its source
+file and list its exact Markdown filename in `wiki/.retired`, one filename
+per line. Do not edit the generated wiki pages on GitHub.
+
 ## Repair an image signature or attestation
 
 Use this procedure only for a public release that has a valid SSH tag

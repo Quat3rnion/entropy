@@ -1,0 +1,76 @@
+name: Publish wiki
+
+on:
+  push:
+    branches: [main]
+    paths: ['wiki/**']
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: publish-wiki
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'Quat3rnion/entropy' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A queued run must not publish an older copy of main.
+          ref: main
+          persist-credentials: false
+      - name: Check wiki
+        run: python3 scripts/check-wiki.py
+      - name: Publish pages
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          source_sha=$(git rev-parse HEAD)
+          mirror="$RUNNER_TEMP/entropy-wiki"
+          url=https://github.com/Quat3rnion/entropy.wiki.git
+          auth=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.$url.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+          unset GITHUB_TOKEN auth
+
+          if ! git clone -- "$url" "$mirror"; then
+            echo 'Enable Wikis in repository Settings > General > Features and save the first page in the Wiki tab.' >&2
+            echo 'Then run Publish wiki on main. See docs/release.md.' >&2
+            exit 1
+          fi
+
+          for file in wiki/*.md; do
+            page=${file##*/}
+            cp --remove-destination -- "$file" "$mirror/$page"
+            git --literal-pathspecs -C "$mirror" add -- "$page"
+          done
+
+          if [[ -f wiki/.retired ]]; then
+            while IFS= read -r page || [[ -n "$page" ]]; do
+              [[ -z "$page" || "$page" == \#* ]] && continue
+              if [[ "$page" != *.md || "$page" == */* || -e "wiki/$page" ]]; then
+                printf 'Invalid retired wiki page: %s\n' "$page" >&2
+                exit 1
+              fi
+              git --literal-pathspecs -C "$mirror" rm --ignore-unmatch -- "$page"
+            done < wiki/.retired
+          fi
+
+          if git -C "$mirror" diff --cached --quiet; then
+            echo 'Wiki is up to date.'
+            exit 0
+          fi
+          git -C "$mirror" -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "docs(wiki): sync Entropy $source_sha"
+          git -C "$mirror" push origin HEAD
