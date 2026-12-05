@@ -11,8 +11,16 @@ on:
       - 'web/**'
       - 'scripts/**'
       - 'packaging/**'
+      - 'tools/**'
+      - 'trials/**/Cargo.lock'
+      - '**/package.json'
+      - '**/package-lock.json'
+      - '**/.npmrc'
+      - 'package*.json'
+      - '.npmrc'
       - 'Containerfile'
       - '.dockerignore'
+      - '.gitlab-ci.yml'
       - '.github/workflows/**'
       - '!**/*.md'
       - 'THIRD_PARTY_NOTICES.md'
@@ -26,8 +34,16 @@ on:
       - 'web/**'
       - 'scripts/**'
       - 'packaging/**'
+      - 'tools/**'
+      - 'trials/**/Cargo.lock'
+      - '**/package.json'
+      - '**/package-lock.json'
+      - '**/.npmrc'
+      - 'package*.json'
+      - '.npmrc'
       - 'Containerfile'
       - '.dockerignore'
+      - '.gitlab-ci.yml'
       - '.github/workflows/**'
       - '!**/*.md'
       - 'THIRD_PARTY_NOTICES.md'
@@ -56,6 +72,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: wiki
         run: |
           TMPDIR="$RUNNER_TEMP" python3 scripts/test-check-wiki.py
@@ -66,15 +83,59 @@ jobs:
           sudo apt-get install -y --no-install-recommends python3-yaml
           TMPDIR="$RUNNER_TEMP" bash scripts/test-github-workflows.sh
           bash scripts/check-github-workflows.sh
+      - name: Check Rust advisories, licences and dependency cooldown
+        env:
+          PREVIOUS_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,rust-analyzer,rust-src
+          archive=cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
+          curl --fail --silent --show-error --location \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$archive" \
+            --output "$RUNNER_TEMP/$archive"
+          printf '%s  %s\n' 'f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c' \
+            "$RUNNER_TEMP/$archive" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          deny="$RUNNER_TEMP/${archive%.tar.gz}/cargo-deny"
+          "$deny" --locked --config packaging/deny.toml check advisories licenses
+          "$deny" --locked --config packaging/deny.toml \
+            --features entropy-desktop/native,entropy-desktop/mobile check advisories licenses
+          python3 scripts/test-dependency-cooldown.py
+          if [[ -n "$PREVIOUS_SHA" ]] && git cat-file -e "$PREVIOUS_SHA^{commit}" 2>/dev/null &&
+            git diff --quiet "$PREVIOUS_SHA" HEAD -- '**/Cargo.lock' Cargo.lock \
+              '**/package-lock.json' package-lock.json '**/bun.lock' bun.lock \
+              scripts/dependency_cooldown.py packaging/dependency-cooldown-baseline.txt \
+              packaging/dependency-security-fixes.toml; then
+            echo 'No lockfile or cooldown policy changes.'
+          else
+            python3 scripts/dependency_cooldown.py --cargo-deny "$deny"
+          fi
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           cache: npm
-          cache-dependency-path: web/package-lock.json
+          cache-dependency-path: '**/package-lock.json'
+      - name: Check npm dependencies and install CI tools
+        run: |
+          for package in web clients/ts sdk/plugin-ts tools/ci; do
+            npm --prefix "$package" ci --ignore-scripts
+            npm --prefix "$package" audit signatures
+            npm --prefix "$package" audit --audit-level=high
+          done
+          ast_grep="$PWD/tools/ci/node_modules/@ast-grep/cli-linux-x64-gnu"
+          "$ast_grep/ast-grep" --version
+          printf '%s\n' "$ast_grep" >> "$GITHUB_PATH"
       - name: Check the web panel
         working-directory: web
         run: |
-          npm ci
+          npm test
+          npm run build
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.4.5'
+      - name: Check the TypeScript controller client
+        working-directory: clients/ts
+        run: |
           npm test
           npm run build
       - name: Free runner disk space
@@ -86,10 +147,8 @@ jobs:
           df -h / /arboretum 2>/dev/null || df -h /
       - name: Set up Rust tests
         run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,rust-analyzer,rust-src
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap pkg-config libssl-dev sqlite3
-          npm install --global @ast-grep/cli@0.51.3
           # Keep this Alpine 3.23 digest in sync with tests/support/docker.rs.
           docker pull alpine@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
           # The sandbox fixtures need user namespaces on this disposable runner.

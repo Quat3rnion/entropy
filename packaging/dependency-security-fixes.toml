@@ -1,0 +1,22 @@
+[[fixes]]
+crate = "wasmtime"
+previous = "51.0.0"
+version = "51.0.1"
+reference = "3c2d31dd1f2e2e1c468252744c9214399411b60b"
+reason = "Upgrade the Wasmtime engine and its coordinated release crates before the cooldown to fix vulnerabilities in plugin execution."
+expiry = "2026-12-12"
+advisories = [
+  "RUSTSEC-2026-0633",
+  "RUSTSEC-2026-0634",
+  "RUSTSEC-2026-0636",
+  "RUSTSEC-2026-0637",
+  "RUSTSEC-2026-0638",
+  "RUSTSEC-2026-0639",
+  "RUSTSEC-2026-0640",
+  "RUSTSEC-2026-0641",
+  "RUSTSEC-2026-0642",
+  "RUSTSEC-2026-0643",
+  "RUSTSEC-2026-0645",
+  "RUSTSEC-2026-0646",
+  "RUSTSEC-2026-0648",
+]

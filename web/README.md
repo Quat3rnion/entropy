@@ -3,7 +3,7 @@
 A Svelte 5 + Vite single-page operator console for the Entropy controller. Run these commands from `web/` with Node.js 22.12 or later:
 
 ```sh
-npm ci
+npm ci --ignore-scripts
 ENTROPY_CONTROLLER=http://127.0.0.1:8080 npm run dev
 npm test
 npm run build

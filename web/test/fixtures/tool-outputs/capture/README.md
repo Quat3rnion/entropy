@@ -16,6 +16,8 @@ untracked changes) and starts the controller and `mock-provider.cjs`. The mock i
 in the `CALL {...}` line of the user message, then answers. It also serves local fixtures for the network tools: a SearXNG JSON search,
 a page for the browser and `web_fetch` (through the project's browser allowlist), OpenAI image generation and edit, Gemini grounded search,
 and a streamable-HTTP MCP server. In the edit request, the mock checks the source image and returns a different image.
+For Vitest captures, set `ENTROPY_CAPTURE_VITEST_DIR` to a local Vitest project
+installed from its lockfile with `npm ci --ignore-scripts`.
 Tools that wait for the operator are answered through `/api/interactions` while the turn runs. To capture only the M76 outputs:
 
     node web/test/fixtures/tool-outputs/capture/capture.cjs provider_image_edit-ok web_fetch-ok mcp-call-image

@@ -7,7 +7,9 @@
 !crates/**
 !sdk/
 !sdk/**
+sdk/plugin-ts/node_modules
 !web/
+!web/.npmrc
 !web/package.json
 !web/package-lock.json
 !web/index.html

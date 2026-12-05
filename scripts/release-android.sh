@@ -4,7 +4,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 output="$(realpath -m "${1:?Usage: release-android.sh OUTPUT_DIRECTORY [debug|unsigned|release]}")"
 mode="${2:-debug}"
-cli="${ENTROPY_TAURI_CLI:?Set ENTROPY_TAURI_CLI to the Tauri 2.13 CLI script.}"
+cli="${ENTROPY_TAURI_CLI:?Set ENTROPY_TAURI_CLI to the locked Tauri CLI script.}"
 cd "$root"
 CARGO_TARGET_DIR="$(realpath -m "${CARGO_TARGET_DIR:-target}")"
 export CARGO_TARGET_DIR
@@ -19,7 +19,7 @@ if [ "$mode" = release ]; then
   : "${ENTROPY_ANDROID_STORE_PASSWORD:?Set to the keystore password.}"
   : "${ENTROPY_ANDROID_KEY_PASSWORD:?Set to the key password.}"
 fi
-npm --prefix web ci
+npm --prefix web ci --ignore-scripts
 npm --prefix web run build
 export ENTROPY_ANDROID_ASSETS="$CARGO_TARGET_DIR/android-assets"
 assets="$ENTROPY_ANDROID_ASSETS/entropy-panel"

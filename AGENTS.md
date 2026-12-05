@@ -22,7 +22,9 @@
 - One integration test: `TMPDIR=/arboretum CARGO_TARGET_DIR=/arboretum/<scratch> cargo test -p harness --test <name> -- --nocapture`
 - For storage changes, run the SurrealDB tests locally: `cargo test --locked -p harness --features surrealdb --lib storage --test m105_storage`. Run `cargo test --locked -p harness --features surrealdb --test m105_storage` separately to run the full integration matrix without the `storage` name filter.
 - Format check: `cargo fmt --all -- --check` (format with `cargo fmt --all`)
-- Web: from `web/`, `npm ci`, `npm test`, `npm run build`, `npm run test:browser`
+- Web: from `web/`, run `npm ci --ignore-scripts`, `npm test`, `npm run build`, and `npm run test:browser`.
+- TypeScript client: from `clients/ts/`, run `npm ci --ignore-scripts`, `npm test`, and `npm run build`. The tests and build use Bun.
+- Dependency policy: run `bash scripts/check-github-workflows.sh`, `python3 scripts/test-dependency-cooldown.py`, and `cargo deny --locked --config packaging/deny.toml --features entropy-desktop/native,entropy-desktop/mobile check advisories licenses`.
 - Browser suites run only locally, never on GitHub runners.
 - Browser suite is read-only by default: non-GET `/api` requests fail the test. `BASE_URL` selects the target; `test/browser/scratch.sh` builds, seeds and runs against a scratch controller. See `web/test/browser/README.md`.
 - Release install/backup/restore: `scripts/install.sh`, `scripts/backup.sh`, `scripts/restore.sh`. `ENTROPY_SKIP_SYSTEM=1` skips useradd/systemd when testing locally.
@@ -31,13 +33,20 @@
 
 - Run the [Ubuntu 24.04 Podman recipe](docs/evidence/t_20b2a5c0-ubuntu-ci.md#reproduce-github-ci-locally) before spending runner minutes on Rust CI failures. Use the format and Rust test commands from `.github/workflows/ci.yml`; keep Docker inside the disposable runner.
 
+### Adding or bumping a dependency
+
+- Pin each direct npm dependency to an exact version. Resolve lockfile changes with `npm install --package-lock-only --ignore-scripts --before="$(date -u -d '7 days ago' +%FT%TZ)"`. Use `npm ci --ignore-scripts` to install. No install scripts are approved.
+- Select versions that have been public for at least seven days, including transitive versions. Check the uncommitted locks with `python3 scripts/dependency_cooldown.py --as-of "$(date -u +%FT%TZ)"`. CI uses the introducing commit's date. Keep the main-branch baseline unchanged.
+- A Rust security fix can skip the cooldown only when cargo-deny confirms it fixes the listed RustSec advisories. In `packaging/dependency-security-fixes.toml`, record the exact versions, comparison commit, advisory IDs, reason and last date before the exception expires. The expiry limits when the version can first enter a lockfile.
+- Run `npm audit signatures` and `npm audit --audit-level=high` in the affected npm packages. Every Rust advisory exception in `packaging/deny.toml` needs an ID, a reason, and a `YYYY-MM-DD` expiry date. For a yank, use the exact crate and version as the ID and put the expiry in `packaging/dependency-yank-exceptions.toml`.
+
 ## Environment quirks
 
 - Keep all scratch builds, fixtures and worktrees under `/arboretum`, never `/tmp`. Set `TMPDIR=/arboretum`. Target directories are large; delete old `entropy-*-target` directories before a full suite if disk is tight.
 - Keep `target/`, `web/node_modules/`, and generated Tauri schemas out of Git. Keep `web/dist/` tracked and refresh it when web source changes.
 - The server serves only `/api` by default. Set `ENTROPY_WEB_DIR` to `web/dist` for same-port hosting, or continue to use a separate proxy. The controller needs `ENTROPY_STATE_DIR`, `ENTROPY_LISTEN` and `ENTROPY_CAPACITY`.
 - Agent shells run with `SCHED_IDLE` and the idle I/O class, and child processes inherit both, so every fsync waits behind other host I/O. Run timing tests (m51, m73) as a transient service: `systemd-run --user --collect --wait --pipe -p LimitNOFILE=65536 <cmd>`. A `--scope` still inherits the idle classes. Without `LimitNOFILE` a user unit gets 1024 open files, and the controller and m58 run out of SQLite handles. Start the long-running live host as user units, not from a shell: `systemd-run --user --unit=entropy-live --collect -p WorkingDirectory=$PWD -p LimitNOFILE=65536 -E ENTROPY_STATE_DIR=... -E ENTROPY_LISTEN=... -E ENTROPY_CAPACITY=... $PWD/target/release/entropy-server`, and do the same for the proxy (`entropy-live-proxy`). Restart with `systemctl --user restart entropy-live`.
-- Latest crate versions are required. Check `cargo search <crate> --limit 1` before adding a dependency; workspace pins are already current.
+- Use the newest crate version that meets the dependency cooldown. Check `cargo search <crate> --limit 1` before adding a crate.
 - For tests with loopback fixtures, set `NO_PROXY=127.0.0.1,localhost` and `no_proxy=127.0.0.1,localhost` inside the transient `systemd-run` user service. Also pass `--setenv=PATH` (or `-E PATH`): the user manager's default PATH has no `~/.cargo/bin`, so m38 cannot find `rust-analyzer`.
 - Use `Controller::open_fixture` in Rust tests. It seeds a local pricing catalog and disables downloads. For a spawned controller binary, seed with `Controller::seed_fixture_catalog` and set a loopback pricing URL. To check for accidental default pricing requests, run `python3 scripts/test-rust-offline-pricing.py`.
 

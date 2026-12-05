@@ -3,7 +3,7 @@
 These notices cover dependencies in the Entropy release binaries and web
 panel. They do not change the licences of those dependencies or the licence
 of Entropy itself. To regenerate this file, install cargo-about 0.9.3 and
-run `cargo fetch --locked`, `npm --prefix web ci`, and
+run `cargo fetch --locked`, `npm --prefix web ci --ignore-scripts`, and
 `bash scripts/third-party-notices.sh`.
 
 The container image's Debian packages have their own notices in `/usr/share/doc`.
@@ -33,7 +33,7 @@ mailparse 0.19.0, quoted_printable 0.5.2
 
 ### Apache-2.0
 
-cranelift-bforest 0.138.0, cranelift-codegen 0.138.0, cranelift-codegen-shared 0.138.0, cranelift-control 0.138.0, cranelift-entity 0.138.0, cranelift-frontend 0.138.0, cranelift-native 0.138.0, regalloc2 0.15.4, target-lexicon 0.13.6, wasmtime 51.0.0, wasmtime-environ 51.0.0, wasmtime-internal-cranelift 51.0.0, wasmtime-internal-fiber 51.0.0, wasmtime-internal-unwinder 51.0.0, wasmtime-wasi 51.0.0
+cranelift-bforest 0.138.1, cranelift-codegen 0.138.1, cranelift-codegen-shared 0.138.1, cranelift-control 0.138.1, cranelift-entity 0.138.1, cranelift-frontend 0.138.1, cranelift-native 0.138.1, regalloc2 0.15.4, target-lexicon 0.13.6, wasmtime 51.0.1, wasmtime-environ 51.0.1, wasmtime-internal-cranelift 51.0.1, wasmtime-internal-fiber 51.0.1, wasmtime-internal-unwinder 51.0.1, wasmtime-wasi 51.0.1
 
 
                                      Apache License
@@ -672,7 +672,7 @@ dpi 0.1.2, tao 0.38.0
 
 ### Apache-2.0
 
-agent-client-protocol 5.6.1, agent-client-protocol-derive 5.6.1, agent-client-protocol-schema 1.22.0, aws-lc-sys 0.47.0, cranelift-assembler-x64 0.138.0, cranelift-bitset 0.138.0, dunce 1.0.5, pulley-interpreter 51.0.0, pulley-macros 51.0.0, ryu 1.0.23, sync_wrapper 1.0.2, wasmtime-internal-component-macro 51.0.0, wasmtime-internal-component-util 51.0.0, wasmtime-internal-core 51.0.0, wasmtime-internal-jit-icache-coherence 51.0.0, wasmtime-internal-versioned-export-macros 51.0.0, wasmtime-internal-wit-bindgen 51.0.0, wasmtime-wasi-io 51.0.0
+agent-client-protocol 5.6.1, agent-client-protocol-derive 5.6.1, agent-client-protocol-schema 1.22.0, aws-lc-sys 0.47.0, cranelift-assembler-x64 0.138.1, cranelift-bitset 0.138.1, dunce 1.0.5, pulley-interpreter 51.0.1, pulley-macros 51.0.1, ryu 1.0.23, sync_wrapper 1.0.2, wasmtime-internal-component-macro 51.0.1, wasmtime-internal-component-util 51.0.1, wasmtime-internal-core 51.0.1, wasmtime-internal-jit-icache-coherence 51.0.1, wasmtime-internal-versioned-export-macros 51.0.1, wasmtime-internal-wit-bindgen 51.0.1, wasmtime-wasi-io 51.0.1
 
     Apache License
     Version 2.0, January 2004
@@ -2735,7 +2735,7 @@ reqwest 0.13.5
 
 ### MIT
 
-sha1 0.11.0, sha2 0.11.2
+sha1 0.11.0, sha2 0.11.1
 
     Copyright (c) 2016-2026 The RustCrypto Project Developers
     Copyright (c) 2016 Artyom Pavlov

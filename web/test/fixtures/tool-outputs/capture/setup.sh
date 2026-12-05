@@ -89,9 +89,14 @@ G add -A; GIT_AUTHOR_DATE=2026-01-01T00:00:00Z GIT_COMMITTER_DATE=2026-01-01T00:
 # pytest for the tests capture, inside the checkout so the sandbox can see it; excluded from git status.
 "${PIP:-/arboretum/entropy-m734/venv/bin/pip}" install -q --target "$R/.pylib" pytest >/dev/null 2>&1 || echo "pytest not installed; the pytest captures will show the error" >&2
 printf '.pylib/\n__pycache__/\n.pytest_cache/\n' >> "$R/.git/info/exclude"
-# vitest for the tests capture (installed on the host; the sandbox has no network).
+# The sandbox has no network. Copy Vitest from a local locked installation.
 printf '{"name":"demo","private":true,"type":"module"}\n' > "$R/package.json"
-(cd "$R" && npm i -q --no-audit --no-fund vitest@latest >/dev/null 2>&1) || echo "vitest not installed" >&2
+if [ -n "${ENTROPY_CAPTURE_VITEST_DIR:-}" ] &&
+   [ -f "$ENTROPY_CAPTURE_VITEST_DIR/node_modules/vitest/vitest.mjs" ]; then
+  cp -a "$ENTROPY_CAPTURE_VITEST_DIR/node_modules" "$R/"
+else
+  echo "Set ENTROPY_CAPTURE_VITEST_DIR to a local locked Vitest project to include Vitest captures." >&2
+fi
 cat > "$R/tests/vmath.test.js" <<'T'
 import {test, expect} from 'vitest';
 test('adds numbers', () => expect(1 + 1).toBe(2));

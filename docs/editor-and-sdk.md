@@ -73,8 +73,8 @@ have concrete wire schemas, while other operations use generic JSON.
   `Auth::Bearer`, `Auth::SessionCookie`, or `Auth::None`. Use `projects`, `cards`,
   `sessions`, and `new_session` for typed data. `chat` returns a `ChatStream`;
   call `next().await` until `Done` or `Error`.
-- TypeScript: in `clients/ts`, run `bun install`, `bun run build`, and
-  `bun test`. Use `Client` from `@entropy/controller-client`. The `json`
+- TypeScript: in `clients/ts`, run `npm ci --ignore-scripts`, `npm run build`,
+  and `npm test`. The build and tests use Bun. Use `Client` from `@entropy/controller-client`. The `json`
   method takes a method and an OpenAPI path template. `chat` returns an async
   iterable of typed events. Set `token` for bearer authentication or use
   browser-managed cookies on the controller's origin.
@@ -229,8 +229,8 @@ entry. To refresh the document and TypeScript types, run:
 cargo run -p harness --example generate_openapi
 cargo test -p harness --test m95_openapi
 cd clients/ts
-bun install
-bun run generate
+npm ci --ignore-scripts
+npm run generate
 ```
 
 Update both generated files when you change a route or its schema.
