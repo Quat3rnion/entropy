@@ -1,0 +1,15 @@
+# Set Up a Provider
+
+Add an inference provider before you assign a card that needs a model. Provider credentials stay on the controller host or in the encrypted secret store.
+
+1. Open Control Center and select Providers. Choose Add provider. Expected result: the provider form opens.
+2. Select the provider type and protocol. Enter its endpoint and model. Expected result: the form has the connection details for one hosted or local provider.
+3. Choose an authentication source. Choose `none` when the endpoint needs no credential. Choose a host environment variable or file for a host-managed credential. Use an inline secret only when needed. Expected result: the provider record does not expose a plaintext credential.
+4. Save the provider and run Test. The test sends an authenticated request to discover models. Expected result: a successful test lists the models reported by the provider; a failed test shows an error.
+5. Open Control Center and select Agents. Choose the provider and model for the required route. Expected result: the route has an enabled provider with a usable credential.
+
+Do not paste credentials into a chat, card, or project file. If you use `ENTROPY_SECRET_KEY`, back it up privately. Changing or losing the key can make inline credentials unreadable.
+
+Inference routing is separate from tool network access. A local-only or offline project can refuse hosted inference even when its provider is configured.
+
+See [Providers and credentials](https://github.com/Quat3rnion/entropy/blob/main/docs/providers.md) and [Agents, models, permissions and skills](https://github.com/Quat3rnion/entropy/blob/main/docs/agents-and-models.md).

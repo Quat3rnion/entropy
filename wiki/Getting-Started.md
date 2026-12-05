@@ -1,0 +1,15 @@
+# Getting Started
+
+Use these steps to set up a controller and run your first card. For package-specific commands, see [Install](Install) and [INSTALL.md](https://github.com/Quat3rnion/entropy/blob/main/INSTALL.md).
+
+1. Choose and verify a distribution. The release packages support SQLite. Expected result: you have a verified package for your platform.
+2. Start the controller on a private host or loopback address. Open `/api/health`. Expected result: the response reports `status: "ok"` and the storage and sandbox fields.
+3. Open the web panel or app. Create the first owner before you expose the controller on a shared network. Expected result: you can sign in as the owner.
+4. Add a provider in Control Center, then run its test. Select a provider and model for the required agent route. Expected result: the provider test reports available models, and the route has a usable target.
+5. Enroll or create a project, then create a card with a clear goal and acceptance checks. Expected result: the card appears on that project's board.
+6. Review the project's tool policy and sandbox status, then move the card to Ready. Expected result: the card becomes eligible for dispatch; creating it alone does not start a run.
+7. Open the card after the run. Review its changes, activity, and checks. Expected result: each check has recorded evidence or shows `not_run`.
+
+Stop if the health check fails, a required provider is unavailable, or the worker sandbox is not ready. A healthy HTTP listener does not prove that worker isolation is available.
+
+See [Run a Card](Run-a-Card), [Review and Publish](Review-and-Publish), and [Known Gaps](Known-Gaps) before you use a release workflow. For the full first-sign-in procedure, see the [release install guide](https://github.com/Quat3rnion/entropy/blob/main/INSTALL.md#health-and-first-sign-in).

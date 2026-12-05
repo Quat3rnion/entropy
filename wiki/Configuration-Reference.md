@@ -1,0 +1,52 @@
+# Configuration Reference
+
+This page lists operator-facing environment variables and profile defaults. Set controller variables in the controller process environment. Do not put secret values in project files or chat.
+
+## Controller and installer variables
+
+| Variable | Default or behavior |
+| --- | --- |
+| `ENTROPY_STATE_DIR` | `/var/lib/entropy` for the service; launchers use their own paths. |
+| `ENTROPY_LISTEN` | `127.0.0.1:8080`; container and app launchers set their own addresses. |
+| `ENTROPY_CAPACITY` | `2` worker slots. |
+| `ENTROPY_WEB_DIR` | Unset; the controller serves the API only. Set a panel directory to serve the web UI. |
+| `ENTROPY_REQUIRE_AUTH` | Unset; sign-in is off on a new standalone controller. Set to `1` to require sign-in. |
+| `ENTROPY_SECRET_KEY` | Unset; the controller creates `secret.key`. A supplied key encodes 32 bytes in hex or Base64. |
+| `ENTROPY_STORE_BACKEND` | `sqlite`. Other backends need a source build with the `harness/surrealdb` feature. |
+| `ENTROPY_EVENT_LOG` | Unset; event recording is off. Set to `1` to record new events for all profiles. |
+| `ENTROPY_FS_ROOTS` | Unset; file selection uses `~/Projects` and `/arboretum`. Set colon-separated roots to override them. |
+| `ENTROPY_BWRAP` | `/usr/bin/bwrap`. Set an executable path to override it. |
+| `ENTROPY_CHROMIUM` | Unset; Entropy searches `PATH` and the Playwright browser cache. |
+| `ENTROPY_DISABLE_WORKSTATION_OVERLAY` | Unset. If set, workstation overlays are disabled and home-only mode is used. |
+| `ENTROPY_OTLP_ENDPOINT` | Unset; trace export is off. |
+| `ENTROPY_OTLP_TOKEN_ENV` | Unset; otherwise names the environment variable that contains the OTLP token. |
+| `ENTROPY_MODELS_DEV_URL` | `https://models.dev/api.json`. |
+| `ENTROPY_PUBLIC_URL` | Unset; no public base URL override. |
+| `ENTROPY_PLUGIN_JCO` | `/usr/bin/jco`; set an absolute path to another executable. |
+| `ENTROPY_GITLAB_API` | `https://git.lumina.software/api/v4`. |
+| `ENTROPY_GITLAB_WEB` | `https://git.lumina.software`. |
+| `ENTROPY_FORGE_CALL_TIMEOUT_MS` | `45000` milliseconds. |
+| `ENTROPY_SURREAL_URL`, `ENTROPY_SURREAL_NAMESPACE`, `ENTROPY_SURREAL_DATABASE` | Unset; required for an external SurrealDB install. |
+| `ENTROPY_SURREAL_DECLARED_SYNC` | Unset; an optional declaration, not a check of server durability. |
+
+The installer uses `PREFIX=/opt/entropy`, `ENTROPY_USER=entropy`, and `ENTROPY_SKIP_SYSTEM=0` by default. `ENTROPY_LOG_DIR` defaults to `/var/log/entropy`; `ENTROPY_BIN` defaults to `$PREFIX/bin/entropy-server` for backup scripts.
+
+The CLI uses `ENTROPY_URL=http://127.0.0.1:8080` by default. `ENTROPY_TOKEN` and `ENTROPY_SESSION_COOKIE` are optional; the token takes precedence. ACP supports `ENTROPY_ACP_PROJECT`, `ENTROPY_ACP_PROFILE`, and `ENTROPY_ACP_PROVIDER`; the profile defaults to `general`.
+
+The host environment variable that supplies a provider or GitLab token is selected in its settings. The installer requires `ENTROPY_SURREAL_URL`, `ENTROPY_SURREAL_NAMESPACE`, and `ENTROPY_SURREAL_DATABASE` only for an external SurrealDB backend.
+
+`TMPDIR` sets the scratch root; if unset, test fixtures and worktrees use `/arboretum/entropy-tests`. The app launchers own `ENTROPY_LOCAL_APP`, `ENTROPY_ANDROID_TOKEN`, `ENTROPY_ANDROID_GIT`, and `ENTROPY_ANDROID_GIT_HOME`. Do not set them manually.
+
+## Profile fields and defaults
+
+| Field | Default |
+| --- | --- |
+| `name`, `description`, `avatar` | Empty string. |
+| `agent`, `model`, `planner_model`, `editor_model`, `summary_model` | `None`. |
+| `memory_mode` | `classic`. |
+| `context_mode` | `compaction`. |
+| `turn_meter` | `false`. |
+| `permissions` | Deny by default. |
+| `skill_ids`, `secret_refs` | Empty list. |
+
+Control Center stores provider, route, access, project, extension, and display settings in controller state. Their values can be project-specific. See [Settings and Control Center](https://github.com/Quat3rnion/entropy/blob/main/docs/settings.md), [Providers](https://github.com/Quat3rnion/entropy/blob/main/docs/providers.md), and [Profiles](https://github.com/Quat3rnion/entropy/blob/main/docs/agents-and-models.md).

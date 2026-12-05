@@ -1,0 +1,1 @@
+[Entropy repository](https://github.com/Quat3rnion/entropy) | [Apache License 2.0](https://github.com/Quat3rnion/entropy/blob/main/LICENSE) | [Security reporting](https://github.com/Quat3rnion/entropy/blob/main/SECURITY.md)
