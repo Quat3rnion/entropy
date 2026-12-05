@@ -2,6 +2,7 @@
 
 ## Source of truth
 
+- Keep this file current when authorized work changes durable project rules or verification commands. Record only verified guidance. Put task status on the board.
 - `docs/plan.md` is the agreed milestone plan; `docs/product-scope.md` fixes the domain (development and sysadmin work).
 - `README.md` describes Entropy. Use `INSTALL.md` for the release packages and `docs/install.md` for a source install or advanced controller setup.
 - Edit user docs in `wiki/` and run `python3 scripts/check-wiki.py`. The GitHub wiki is a generated mirror; do not edit it directly after setup.

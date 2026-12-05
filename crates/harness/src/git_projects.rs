@@ -9,17 +9,44 @@ use crate::types::scratch_root;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-// Serialize classification and initialization, including an ancestor and its
-// descendant being submitted at the same time.
+// Serialize folder enrollment writes, including concurrent requests for an
+// ancestor and its descendant.
 #[cfg(target_os = "linux")]
 static ENROLLMENT_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum FolderKind {
+enum FolderKind {
     Checkout,
     Plain,
 }
+
+#[derive(serde::Serialize)]
+pub(crate) struct FolderEnrollment {
+    kind: FolderKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agents_md: Option<AgentsMd>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum AgentsMd {
+    #[cfg(target_os = "linux")]
+    Missing,
+    #[cfg(target_os = "linux")]
+    Existing,
+}
+
+#[cfg(target_os = "linux")]
+const AGENTS_MD: &str = "AGENTS.md";
+#[cfg(target_os = "linux")]
+const STARTER_GUIDANCE: &str = "\
+# Project guidance
+
+- Read the project README if one is present.
+- Find the build and test commands in the project documentation and configuration. Run the checks that apply to your change.
+- Update this file when you verify lasting project guidance that is not already documented. Record the verified commands or link to the documents that maintain them.
+";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitProjectError {
@@ -105,13 +132,85 @@ pub(crate) fn phone_endpoint(input: &str) -> Result<url::Url, String> {
 }
 
 impl crate::controller::Controller {
-    pub(crate) fn folder_enrollment(&self, path: &str) -> Result<FolderKind, String> {
+    pub(crate) fn folder_enrollment(&self, path: &str) -> Result<FolderEnrollment, String> {
         let folder = self.explorer.browse_path(path).map_err(|e| e.to_string())?;
-        folder_kind(&folder)
+        #[cfg(target_os = "linux")]
+        if !self.on_phone() {
+            if let Ok(pinned) = PinnedFolder::open(path, &folder) {
+                let (kind, is_checkout_root) = folder_kind_at(&folder, &pinned.proc_path())?;
+                let mut agents_md = None;
+                if (kind == FolderKind::Plain || is_checkout_root)
+                    && pinned.verify_guidance_ancestors().is_ok()
+                {
+                    agents_md = match pinned.guidance_exists() {
+                        Ok(true) => Some(AgentsMd::Existing),
+                        Ok(false)
+                            if pinned.entry_exists("CLAUDE.md") == Ok(false)
+                                && pinned.check_write().is_ok()
+                                && pinned.guidance_key().is_ok_and(|key| {
+                                    self.effects.get(&key).is_ok_and(|record| record.is_none())
+                                }) =>
+                        {
+                            Some(AgentsMd::Missing)
+                        }
+                        _ => None,
+                    };
+                }
+                return Ok(FolderEnrollment { kind, agents_md });
+            }
+        }
+        Ok(FolderEnrollment {
+            kind: folder_kind_at(&folder, &folder)?.0,
+            agents_md: None,
+        })
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(crate) fn initialize_project_folder(&self, _: &str, _: &str) -> Result<Project, String> {
+    pub(crate) fn locate_with_guidance(&self, _: &str, _: &str) -> Result<Project, String> {
+        Err("Creating AGENTS.md during enrollment requires a Linux controller.".into())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn locate_with_guidance(&self, id: &str, path: &str) -> Result<Project, String> {
+        if self.on_phone() {
+            return Err(
+                "Creating AGENTS.md during enrollment is unavailable on this controller.".into(),
+            );
+        }
+        let _guard = ENROLLMENT_GATE.lock().map_err(|e| e.to_string())?;
+        self.board.project(id).map_err(|e| e.to_string())?;
+        let folder = self.explorer.browse_path(path).map_err(|e| e.to_string())?;
+        let pinned = PinnedFolder::open(path, &folder)
+            .map_err(|err| format!("{err} Enroll without creating guidance."))?;
+        pinned.verify_guidance_ancestors()?;
+        if !folder_kind_at(&folder, &pinned.proc_path())?.1 {
+            return Err(
+                "Select the root of a Git checkout to create AGENTS.md. A plain folder also requires Git initialization."
+                    .into(),
+            );
+        }
+        let branch = enrollment_git(&pinned.proc_path())
+            .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .map(|name| name.trim_end_matches('\n').to_owned())
+            .filter(|name| !name.is_empty());
+        self.create_enrollment_guidance(id, &pinned)?;
+        pinned.verify()?;
+        self.board
+            .set_project_location(id, pinned.directory()?, None, branch.as_deref())
+            .map_err(|err| err.to_string())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn initialize_project_folder(
+        &self,
+        _: &str,
+        _: &str,
+        _: bool,
+    ) -> Result<Project, String> {
         Err("Git folder initialization is only available on a Linux controller.".into())
     }
 
@@ -120,39 +219,41 @@ impl crate::controller::Controller {
         &self,
         id: &str,
         path: &str,
+        create_agents_md: bool,
     ) -> Result<Project, String> {
         use crate::effect::effect_key;
-        use rustix::fs::{
-            accessat, mkdirat, openat, openat2, renameat_with, unlinkat, Access, AtFlags, Mode,
-            OFlags, RenameFlags, ResolveFlags, CWD,
-        };
-        use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+        use rustix::fs::{mkdirat, openat, renameat_with, unlinkat, AtFlags, Mode, RenameFlags};
+        use std::os::unix::fs::MetadataExt;
 
+        if create_agents_md && self.on_phone() {
+            return Err(
+                "Creating AGENTS.md during enrollment is unavailable on this controller.".into(),
+            );
+        }
         let _guard = ENROLLMENT_GATE.lock().map_err(|e| e.to_string())?;
         self.board.project(id).map_err(|e| e.to_string())?;
         let folder = self.explorer.browse_path(path).map_err(|e| e.to_string())?;
-        let directory = folder
-            .to_str()
-            .ok_or("The folder path is not valid UTF-8.")?;
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = openat2(
-            CWD,
-            &folder,
-            flags,
-            Mode::empty(),
-            ResolveFlags::NO_SYMLINKS,
-        )
-        .map_err(|e| format!("Cannot open the folder without following links: {e}"))?;
-        let pinned = PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
+        let pinned = if create_agents_md {
+            PinnedFolder::open(path, &folder)
+                .map_err(|err| format!("{err} Enroll without creating guidance."))?
+        } else {
+            PinnedFolder::open_with_path(&folder, &folder)?
+        };
+        let directory = pinned.directory()?;
+        let fd = &pinned.fd;
+        let cwd = pinned.proc_path();
         let check_plain = || -> Result<(), String> {
-            if fs::read_link(&pinned).ok().as_ref() != Some(&folder)
-                || self.explorer.browse_path(path).map_err(|e| e.to_string())? != folder
-            {
+            if create_agents_md {
+                pinned.verify_guidance_ancestors()?;
+            } else {
+                pinned.verify()?;
+            }
+            if self.explorer.browse_path(path).map_err(|e| e.to_string())? != folder {
                 return Err(
                     "The selected folder moved. Check its location before enrolling.".into(),
                 );
             }
-            if folder_kind(&folder)? != FolderKind::Plain {
+            if folder_kind_at(&folder, &cwd)?.0 != FolderKind::Plain {
                 return Err(
                     "This folder is already a Git checkout. Enroll it without initialization."
                         .into(),
@@ -164,13 +265,9 @@ impl crate::controller::Controller {
         // Check access on the pinned directory before reserving intent. A
         // failed check cannot create a staging directory; a failed mkdirat
         // can leave one behind on some filesystems.
-        accessat(
-            &fd,
-            ".",
-            Access::WRITE_OK | Access::EXEC_OK,
-            AtFlags::EACCESS,
-        )
-        .map_err(|err| format!("Could not prepare Git initialization: {err}"))?;
+        pinned
+            .check_write()
+            .map_err(|err| format!("Could not prepare Git initialization: {err}"))?;
 
         let key = effect_key(&["project.initialize_git", directory]);
         let nonce = uuid::Uuid::new_v4();
@@ -182,14 +279,14 @@ impl crate::controller::Controller {
         // Prepare Git metadata in a private folder on the same mount, then
         // install it atomically without replacing any existing .git entry.
         let stage_name = format!(".entropy-git-{nonce}");
-        mkdirat(&fd, stage_name.as_str(), Mode::from_raw_mode(0o700))
+        mkdirat(fd, stage_name.as_str(), Mode::from_raw_mode(0o700))
             .map_err(|err| format!("Could not prepare Git initialization: {err}. Check {stage_name} before enrolling; initialization will not be retried."))?;
         let preparation_error = |err: &str| {
             format!("{err} Git was not installed in the selected folder. Check {stage_name} for partial Git metadata; no files were removed.")
         };
-        let stage = openat(&fd, stage_name.as_str(), flags, Mode::empty())
+        let stage = openat(fd, stage_name.as_str(), PIN_DIR_FLAGS, Mode::empty())
             .map_err(|err| preparation_error(&err.to_string()))?;
-        let stage_path = PathBuf::from(format!("/proc/self/fd/{}", stage.as_raw_fd()));
+        let stage_path = proc_fd_path(&stage);
         let stage_meta =
             fs::metadata(&stage_path).map_err(|err| preparation_error(&err.to_string()))?;
         // A writable parent can replace the staging entry before openat.
@@ -227,20 +324,103 @@ impl crate::controller::Controller {
             .and_then(|name| name.strip_suffix('\n'))
             .ok_or_else(|| preparation_error("Git did not report an initial branch."))?;
         check_plain().map_err(|err| preparation_error(&err))?;
-        renameat_with(&stage, ".git", &fd, ".git", RenameFlags::NOREPLACE)
+        renameat_with(&stage, ".git", fd, ".git", RenameFlags::NOREPLACE)
             .map_err(|err| preparation_error(&format!("Cannot install .git: {err}")))?;
         // Never delete files or recurse, even if the directory was changed.
-        let _ = unlinkat(&fd, stage_name.as_str(), AtFlags::REMOVEDIR);
+        let _ = unlinkat(fd, stage_name.as_str(), AtFlags::REMOVEDIR);
 
         let bind_error =
             |err| format!("Git was initialized. The project location was not confirmed: {err}");
         self.effects.complete(&key, directory).map_err(bind_error)?;
-        if fs::read_link(&pinned).ok().as_ref() != Some(&folder) {
-            return Err(bind_error("the folder moved during initialization".into()));
+        if create_agents_md {
+            self.create_enrollment_guidance(id, &pinned)
+                .map_err(bind_error)?;
         }
+        pinned.verify().map_err(bind_error)?;
         self.board
             .set_project_location(id, directory, None, Some(branch))
             .map_err(|err| bind_error(err.to_string()))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn create_enrollment_guidance(
+        &self,
+        id: &str,
+        pinned: &PinnedFolder<'_>,
+    ) -> Result<(), String> {
+        use rustix::fs::{fsync, linkat, openat, AtFlags, Mode, OFlags, CWD};
+        use rustix::io::Errno;
+        use std::io::Write;
+
+        pinned.verify_guidance_ancestors()?;
+        if pinned.guidance_exists()? || pinned.entry_exists("CLAUDE.md")? {
+            return Ok(());
+        }
+        pinned
+            .check_write()
+            .map_err(|err| format!("Cannot prepare AGENTS.md: {err}"))?;
+        let key = pinned.guidance_key()?;
+        // Opening an unnamed inode changes no directory entry. Try it before
+        // reserving intent so unsupported filesystems do not bar a later retry.
+        let tmp = openat(
+            &pinned.fd,
+            ".",
+            OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o644),
+        )
+        .map_err(|err| {
+            format!("Cannot prepare AGENTS.md: {err}. Enroll without creating guidance.")
+        })?;
+        let intent = format!("{id}:{}", uuid::Uuid::new_v4());
+        if self.effects.begin(&key, &intent)?.intent_id != intent {
+            return Err("An earlier AGENTS.md creation was recorded. Check the folder and enroll without creating guidance; creation will not be retried.".into());
+        }
+        let write_error = |err: &dyn std::fmt::Display| {
+            format!("Cannot confirm AGENTS.md creation: {err}. Check the folder and enroll without creating guidance; creation will not be retried.")
+        };
+        // An unnamed inode cannot be swapped by another writer in the folder.
+        // Publish it only once all bytes are durable; linkat never replaces an entry.
+        let mut tmp = fs::File::from(tmp);
+        tmp.write_all(STARTER_GUIDANCE.as_bytes())
+            .and_then(|()| tmp.sync_all())
+            .map_err(|err| write_error(&err))?;
+        pinned
+            .verify_guidance_ancestors()
+            .map_err(|err| format!("{err} Creation will not be retried."))?;
+        // A CLAUDE.md may have appeared after consent. Do not publish a
+        // generic starter that would hide the current root guidance.
+        if pinned.entry_exists("CLAUDE.md")? {
+            self.effects
+                .reconcile(&key, "CLAUDE.md")
+                .map_err(|err| write_error(&err))?;
+            return Ok(());
+        }
+        let reference = pinned.folder.join(AGENTS_MD);
+        let reference = reference
+            .to_str()
+            .ok_or("The guidance path is not valid UTF-8.")?;
+        match linkat(
+            CWD,
+            proc_fd_path(&tmp),
+            &pinned.fd,
+            AGENTS_MD,
+            AtFlags::SYMLINK_FOLLOW, // Follow only the trusted proc FD of our unnamed inode.
+        ) {
+            Ok(()) => {
+                fsync(&pinned.fd).map_err(|err| write_error(&err))?;
+                self.effects
+                    .complete(&key, reference)
+                    .map_err(|err| write_error(&err))?;
+            }
+            Err(Errno::EXIST) => {
+                // A concurrent writer won; leave its entry alone.
+                self.effects
+                    .reconcile(&key, reference)
+                    .map_err(|err| write_error(&err))?;
+            }
+            Err(err) => return Err(write_error(&err)),
+        }
+        Ok(())
     }
 
     pub(crate) fn phone_branch_status(
@@ -558,6 +738,130 @@ fn phone_branch_result(branch: &str, sha: &str) -> serde_json::Value {
     serde_json::json!({"status":"branch_pushed","message":"Branch pushed (no PR on this phone)","branch":branch,"revision":sha})
 }
 
+#[cfg(target_os = "linux")]
+const PIN_DIR_FLAGS: rustix::fs::OFlags = rustix::fs::OFlags::RDONLY
+    .union(rustix::fs::OFlags::DIRECTORY)
+    .union(rustix::fs::OFlags::NOFOLLOW)
+    .union(rustix::fs::OFlags::CLOEXEC);
+
+#[cfg(target_os = "linux")]
+fn proc_fd_path(fd: &impl std::os::fd::AsRawFd) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+}
+
+/// Keep the directory selected under a browse root pinned for all writes.
+/// Recheck its path before publishing and before binding it to the project.
+#[cfg(target_os = "linux")]
+struct PinnedFolder<'a> {
+    fd: std::os::fd::OwnedFd,
+    folder: &'a Path,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> PinnedFolder<'a> {
+    fn open(path: &str, folder: &'a Path) -> Result<Self, String> {
+        Self::open_with_path(Path::new(path), folder)
+    }
+
+    fn open_with_path(path: &Path, folder: &'a Path) -> Result<Self, String> {
+        use rustix::fs::{openat2, Mode, ResolveFlags, CWD};
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err("Select an absolute folder path without parent traversal.".into());
+        }
+        let fd = openat2(
+            CWD,
+            path,
+            PIN_DIR_FLAGS,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )
+        .map_err(|e| format!("Cannot open the folder without following links: {e}"))?;
+        let pinned = Self { fd, folder };
+        pinned.verify()?;
+        Ok(pinned)
+    }
+
+    fn directory(&self) -> Result<&str, String> {
+        self.folder
+            .to_str()
+            .ok_or_else(|| "The folder path is not valid UTF-8.".into())
+    }
+
+    fn proc_path(&self) -> PathBuf {
+        proc_fd_path(&self.fd)
+    }
+
+    fn verify(&self) -> Result<(), String> {
+        if fs::read_link(self.proc_path()).ok().as_deref() != Some(self.folder) {
+            return Err("The selected folder moved. Check its location before enrolling.".into());
+        }
+        Ok(())
+    }
+
+    fn verify_guidance_ancestors(&self) -> Result<(), String> {
+        use rustix::fs::{fstat, open, openat, Mode, OFlags};
+
+        let refusal = "Cannot create AGENTS.md unless every parent folder is owned by the controller user or root and is not group- or world-writable. Enroll without creating guidance.";
+        // A writer in any parent can move a descendant out of the browse root.
+        // Walk down from / with pinned parents and compare the final inode to
+        // the selected directory. Repeat before publication to detect changes
+        // since preview/preparation. This does not lock out the host owner;
+        // publication authorizes the pinned directory, never a replacement path.
+        let euid = unsafe { libc::geteuid() };
+        let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut dir = open("/", flags, Mode::empty()).map_err(|_| refusal)?;
+        for part in self.folder.components().skip(1) {
+            let meta = fstat(&dir).map_err(|_| refusal)?;
+            if (meta.st_uid != euid && meta.st_uid != 0) || meta.st_mode & 0o022 != 0 {
+                return Err(refusal.into());
+            }
+            dir = openat(&dir, part.as_os_str(), flags, Mode::empty()).map_err(|_| refusal)?;
+        }
+        let current = fstat(&dir).map_err(|_| refusal)?;
+        let selected = fstat(&self.fd).map_err(|_| refusal)?;
+        if (current.st_dev, current.st_ino) != (selected.st_dev, selected.st_ino) {
+            return Err(refusal.into());
+        }
+        self.verify()
+            .map_err(|err| format!("{err} Enroll without creating guidance."))
+    }
+
+    fn check_write(&self) -> rustix::io::Result<()> {
+        use rustix::fs::{accessat, Access, AtFlags};
+        accessat(
+            &self.fd,
+            ".",
+            Access::WRITE_OK | Access::EXEC_OK,
+            AtFlags::EACCESS,
+        )
+    }
+
+    fn guidance_exists(&self) -> Result<bool, String> {
+        self.entry_exists(AGENTS_MD)
+    }
+
+    fn entry_exists(&self, name: &str) -> Result<bool, String> {
+        use rustix::fs::{statat, AtFlags};
+        use rustix::io::Errno;
+        match statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(true),
+            Err(Errno::NOENT) => Ok(false),
+            Err(e) => Err(format!("Cannot inspect {name}: {e}")),
+        }
+    }
+
+    fn guidance_key(&self) -> Result<String, String> {
+        Ok(crate::effect::effect_key(&[
+            "project.create_agents_md",
+            self.directory()?,
+        ]))
+    }
+}
+
 fn enrollment_git(folder: &Path) -> std::process::Command {
     let mut git = crate::execution::controller_git();
     // Keep the user's Git config (including init.defaultBranch), but never
@@ -581,9 +885,10 @@ fn marker(path: &Path) -> Result<Option<fs::Metadata>, String> {
     }
 }
 
-fn folder_kind(folder: &Path) -> Result<FolderKind, String> {
-    fs::read_dir(folder).map_err(|e| format!("Cannot read the folder: {e}"))?;
-    let out = enrollment_git(folder)
+/// Returns the kind and whether the selected folder is the exact checkout root.
+fn folder_kind_at(folder: &Path, cwd: &Path) -> Result<(FolderKind, bool), String> {
+    fs::read_dir(cwd).map_err(|e| format!("Cannot read the folder: {e}"))?;
+    let out = enrollment_git(cwd)
         .args(["rev-parse", "--is-inside-work-tree", "--show-toplevel"])
         .output()
         .map_err(|e| format!("Cannot inspect the folder's Git state: {e}"))?;
@@ -605,22 +910,23 @@ fn folder_kind(folder: &Path) -> Result<FolderKind, String> {
         return Err(unknown.into());
     };
     for parent in folder.ancestors() {
-        let dot_git = marker(&parent.join(".git"))?;
+        let scan = if parent == folder { cwd } else { parent };
+        let dot_git = marker(&scan.join(".git"))?;
         if checkout == Some(parent) && dot_git.as_ref().is_some_and(|m| m.is_file() || m.is_dir()) {
-            return Ok(FolderKind::Checkout);
+            return Ok((FolderKind::Checkout, parent == folder));
         }
         // Git can skip broken metadata during discovery. Never treat such
         // a folder as plain or as a subfolder of a higher working checkout.
         if dot_git.is_some()
-            || (marker(&parent.join("HEAD"))?.is_some()
-                && (marker(&parent.join("objects"))?.is_some()
-                    || marker(&parent.join("refs"))?.is_some()))
+            || (marker(&scan.join("HEAD"))?.is_some()
+                && (marker(&scan.join("objects"))?.is_some()
+                    || marker(&scan.join("refs"))?.is_some()))
         {
             return Err(unknown.into());
         }
     }
     if checkout.is_none() {
-        Ok(FolderKind::Plain)
+        Ok((FolderKind::Plain, false))
     } else {
         Err(unknown.into())
     }

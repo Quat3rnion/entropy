@@ -2569,7 +2569,7 @@ impl Api {
             GetFsEnrollment => {
                 let path = query_param_text(path, "path").unwrap_or_default();
                 match self.controller.folder_enrollment(&path) {
-                    Ok(kind) => ok(json!({"kind": kind})),
+                    Ok(enrollment) => ok(json!(enrollment)),
                     Err(err) => bad(&err),
                 }
             }
@@ -2653,18 +2653,30 @@ impl Api {
                     Err(err) => return bad(&err.to_string()),
                 };
                 let directory = payload["directory"].as_str().unwrap_or("");
+                let create_agents_md = match payload.get("create_agents_md") {
+                    Some(Value::Bool(value)) => *value,
+                    None => false,
+                    _ => return bad("create_agents_md must be a boolean"),
+                };
                 match payload.get("initialize_git") {
                     Some(Value::Bool(true)) => {
-                        return match self
-                            .controller
-                            .initialize_project_folder(project_id, directory)
-                        {
+                        return match self.controller.initialize_project_folder(
+                            project_id,
+                            directory,
+                            create_agents_md,
+                        ) {
                             Ok(project) => ok(json!(project)),
                             Err(err) => bad(&err),
                         };
                     }
                     None | Some(Value::Bool(false)) => {}
                     _ => return bad("initialize_git must be a boolean"),
+                }
+                if create_agents_md {
+                    return match self.controller.locate_with_guidance(project_id, directory) {
+                        Ok(project) => ok(json!(project)),
+                        Err(err) => bad(&err),
+                    };
                 }
                 match crate::git_projects::locate(&self.controller.board, project_id, directory) {
                     Ok(project) => ok(json!(project)),

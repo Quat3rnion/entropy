@@ -50,10 +50,10 @@
     else { await enrollment?.review(); return; }
     if (ok) { name = url = dir = ''; target = ''; }
   }
-  async function enroll(initializeGit) {
+  async function enroll(options) {
     const ok = which === 'new'
-      ? await createAndLocate(name, dir, initializeGit, project => { target = project.id; which = 'existing'; })
-      : await locateProject(target, dir, rows.find(r => r.id === target)?.name, initializeGit);
+      ? await createAndLocate(name, dir, options, project => { target = project.id; which = 'existing'; })
+      : await locateProject(target, dir, rows.find(r => r.id === target)?.name, options);
     if (ok) { name = dir = target = ''; }
   }
 </script>

@@ -5,11 +5,12 @@ use crate::chat_model::ChatEvent;
 use crate::chat_tools::{ContextSink, Failover, ProviderAdapter};
 use crate::controller::Controller;
 use crate::lifecycle::Lifecycle;
-use crate::run_context::RunContext;
+use crate::run_context::{RunContext, RunKind};
 use crate::sessions::{Session, SessionRegistry};
 use crate::tools::{ToolContext, ToolError, ToolRegistry, ToolResult};
 use crate::types::excerpt as bounded;
 use serde_json::{json, Value};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -103,6 +104,7 @@ impl Cancellation {
 /// Restrictions carried forward at every delegation.
 pub struct SubagentRun<'a> {
     pub(crate) parent_session_id: &'a str,
+    pub(crate) maintain_guidance: bool,
     #[cfg(target_os = "linux")]
     pub(crate) workstation: Option<&'a crate::workstation::Run>,
 }
@@ -218,6 +220,7 @@ pub(crate) struct Tasks<'a> {
     pub parent_agent: &'a str,
     pub observer: Option<Observer<'a>>,
     pub parent: &'a Mutex<Option<Session>>,
+    pub instruction_root: Option<&'a Path>,
     #[cfg(target_os = "linux")]
     pub workstation: Option<&'a crate::workstation::Run>,
 }
@@ -435,7 +438,19 @@ impl Tasks<'_> {
                 board: self.ctx.board.clone(),
                 journal: self.ctx.journal.clone(),
             };
-            let mut instructions = crate::instructions::Instructions::new(Some(&ctx.root), None);
+            // Recipe steps already require an enrolled checkout. Their
+            // children can still read its guidance, but do not maintain it.
+            // Do not use ctx.root as a fallback for chat's scratch workspace.
+            let root = self.instruction_root.or_else(|| {
+                (self.context.kind() == RunKind::RecipeStep).then_some(ctx.root.as_path())
+            });
+            let maintain_guidance = self.instruction_root.is_some()
+                && self
+                    .options
+                    .subagent
+                    .as_ref()
+                    .is_none_or(|child| child.maintain_guidance);
+            let mut instructions = crate::instructions::Instructions::new(root, None);
             let project = self
                 .controller
                 .board
@@ -480,6 +495,7 @@ impl Tasks<'_> {
                         ),
                         subagent: Some(SubagentRun {
                             parent_session_id: &parent.id,
+                            maintain_guidance,
                             #[cfg(target_os = "linux")]
                             workstation: (agent.name == self.parent_agent)
                                 .then_some(self.workstation)

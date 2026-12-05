@@ -33,12 +33,14 @@ module.exports = suite('enrollment', [
     viewports: ['desktop', 'mobile'], needs: ['project', 'fs'], fn: async t => {
       const fake = controller(t.page, 'enrollment'), directory = t.data.fsRoots[0], writes = [], checks = [];
       const project = t.data.projects.find(p => p.id === t.data.projectId);
-      await fake.route('GET /api/fs/enrollment', r => { checks.push(new URL(r.request().url()).searchParams.get('path')); return json(r, {kind: 'plain'}); });
+      await fake.route('GET /api/fs/enrollment', r => { checks.push(new URL(r.request().url()).searchParams.get('path')); return json(r, {kind: 'plain', agents_md: 'missing'}); });
       await fake.route('POST /api/projects', r => { writes.push(r.request().postDataJSON()); return json(r, {...project, name: 'Notes'}, 201); });
       await fake.route('POST /api/projects/{project}/location', r => { writes.push(r.request().postDataJSON()); return json(r, {...project, directory}); });
       const {form, submit} = await openFolder(t, surface);
       await submit.click(); const preview = form.getByRole('group', {name: 'Confirm Git initialization'});
       await preview.waitFor(); assert.equal(await preview.locator('code').first().innerText(), directory);
+      const guidance = preview.getByRole('checkbox', {name: /Create AGENTS\.md if missing/});
+      assert.ok(await guidance.isChecked({timeout: 2000}));
       assert.match(await preview.innerText(), /default branch.*Git configuration[\s\S]*files stay in place[\s\S]*staged, committed, or pushed[\s\S]*No remote/i);
       assert.ok(await t.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       await t.shot(`enroll-confirm-${surface.replace(' ', '-')}-${t.vpName}.png`);
@@ -47,7 +49,41 @@ module.exports = suite('enrollment', [
       await t.page.keyboard.press('Enter'); await preview.waitFor(); await t.page.keyboard.press('Tab'); await t.page.keyboard.press('Enter');
       await t.page.locator('.note.ok', {hasText: directory}).waitFor();
       assert.deepEqual(checks, [directory, directory]);
-      assert.deepEqual(writes, [...(surface === 'Projects' ? [{name: 'Notes'}] : []), {directory, initialize_git: true}]);
+      assert.deepEqual(writes, [...(surface === 'Projects' ? [{name: 'Notes'}] : []), {directory, initialize_git: true, create_agents_md: true}]);
+    }
+  })),
+  ...[
+    {kind: 'checkout', status: 'missing', selection: 'default', flags: {create_agents_md: true}},
+    {kind: 'checkout', status: 'missing', selection: 'opt-out', flags: {}},
+    {kind: 'checkout', status: 'existing', selection: 'keep', flags: {}},
+    {kind: 'plain', status: 'missing', selection: 'opt-out', flags: {initialize_git: true}},
+  ].map(({kind, status, selection, flags}) => ({
+    name: `Control Center: ${kind} enrollment reviews ${status} root guidance (${selection})`,
+    viewports: ['desktop', 'mobile'], needs: ['project', 'fs'], fn: async t => {
+      const fake = controller(t.page, 'enrollment'), writes = [], directory = t.data.fsRoots[0];
+      const project = t.data.projects.find(p => p.id === t.data.projectId);
+      await fake.route('GET /api/fs/enrollment', r => json(r, {kind, agents_md: status}));
+      await fake.route('POST /api/projects/{project}/location', r => { writes.push(r.request().postDataJSON()); return json(r, {...project, directory}); });
+      const {form, submit} = await openFolder(t, 'Control Center');
+      await submit.click(); const preview = form.getByRole('group', {name: kind === 'plain' ? 'Confirm Git initialization' : 'Confirm checkout enrollment'});
+      await preview.waitFor(); assert.deepEqual(writes, []);
+      assert.equal(await preview.locator('code').first().innerText(), directory);
+      assert.equal(await t.page.evaluate(() => document.activeElement.textContent.trim()), 'Cancel');
+      const guidance = preview.getByRole('checkbox', {name: /Create AGENTS\.md if missing/});
+      if (status === 'existing') {
+        assert.match(await preview.innerText(), /already contains AGENTS\.md.*leave it unchanged/s);
+        assert.equal(await guidance.count(), 0);
+      } else {
+        assert.ok(await guidance.isChecked());
+        if (selection === 'opt-out') {
+          await t.page.keyboard.press('Shift+Tab'); await t.page.keyboard.press('Space');
+          assert.equal(await guidance.isChecked(), false); await t.page.keyboard.press('Tab');
+        }
+      }
+      await t.shot(`enroll-${kind}-${selection}-${t.vpName}.png`);
+      await t.page.keyboard.press('Tab'); await t.page.keyboard.press('Enter');
+      await t.page.locator('.note.ok', {hasText: directory}).waitFor();
+      assert.deepEqual(writes, [{directory, ...flags}]);
     }
   })),
   {name: 'Control Center: classification failure blocks changes; legacy and checkout enrollment send no initialization flag',
@@ -57,6 +93,7 @@ module.exports = suite('enrollment', [
       await fake.route('GET /api/fs/enrollment', r => status === 200 ? json(r, {kind: 'checkout'}) : json(r, {error: 'unavailable'}, status));
       await fake.route('POST /api/projects/{project}/location', r => { writes.push(r.request().postDataJSON()); return json(r, {error: 'location refused'}, 400); });
       const {form, submit} = await openFolder(t, 'Control Center');
+      await form.getByText(/Otherwise, enrollment does not create the file/).waitFor();
       await submit.click(); await form.getByRole('alert').filter({hasText: 'unavailable'}).waitFor(); assert.deepEqual(writes, []);
       for (status of [404, 200]) {
         await submit.click(); await t.page.getByRole('alert').filter({hasText: 'location refused'}).waitFor();
@@ -76,7 +113,8 @@ module.exports = suite('enrollment', [
         return calls.length === 2 ? json(r, {error: 'permission denied'}, 400) : json(r, {...project, directory});
       });
       const {form, submit} = await openFolder(t, 'Projects');
-      await submit.click(); await form.getByRole('button', {name: 'Initialize Git and enroll'}).click();
+      await submit.click(); await form.getByText(/controller did not offer to create/).waitFor();
+      await form.getByRole('button', {name: 'Initialize Git and enroll'}).click();
       await t.page.getByRole('alert').filter({hasText: /Project Notes .*was created.*permission denied/}).waitFor();
       await form.getByRole('button', {name: 'Enroll checkout'}).click();
       await form.getByRole('button', {name: 'Initialize Git and enroll'}).click();

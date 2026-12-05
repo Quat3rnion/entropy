@@ -193,7 +193,7 @@
               <PathField label={current?.directory ? 'Replace the enrolled directory on the controller host' : 'Enroll a directory on the controller host'} bind:value={relocate} hint="Choose a Git checkout or a plain folder. A plain folder needs your confirmation before Git is initialized." />
               {#key JSON.stringify([ui.project, relocate])}
                 <EnrollDirectoryAction bind:this={enrollment} directory={relocate} label="Enroll checkout" ready={!!relocate} requiredRole={need('POST', '/projects/id/location')}
-                  onenroll={async initializeGit => { if (await locateProject(ui.project, relocate, projectLabel(ui.project), initializeGit)) relocate = ''; }} />
+                  onenroll={async options => { if (await locateProject(ui.project, relocate, projectLabel(ui.project), options)) relocate = ''; }} />
               {/key}
             </form>
             {/if}

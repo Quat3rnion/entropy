@@ -106,6 +106,303 @@ fn project_directory_and_remote_survive_reopen_and_api_reads() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn checkout_enrollment_creates_untracked_guidance_only_on_explicit_opt_in() {
+    let folder = make_repo("m14-guidance-checkout");
+    let root = Controller::scratch("m14-guidance-checkout");
+    let mut controller = Controller::open_fixture(&root, 1).unwrap();
+    controller.explorer = harness::fs::FileExplorer::new(vec![folder.clone()]);
+    let project = controller
+        .board
+        .create_project("checkout guidance")
+        .unwrap();
+    let api = Api::new(Arc::new(controller));
+    let route = format!("/api/projects/{}/location", project.id);
+    let query = enrollment_query(&folder);
+    let guidance = folder.join("AGENTS.md");
+    let probe = |state| {
+        let (status, body) = api.handle("GET", &query, "");
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!({"kind":"checkout", "agents_md":state})
+        );
+    };
+    for payload in [
+        json!({"directory":folder}),
+        json!({"directory":folder,"create_agents_md":false}),
+    ] {
+        let (status, body) = api.handle("POST", &route, &payload.to_string());
+        assert_eq!(status, 200, "{body}");
+        assert!(!guidance.exists());
+    }
+    let (status, body) = api.handle(
+        "POST",
+        &route,
+        &json!({"directory":folder,"create_agents_md":"true"}).to_string(),
+    );
+    assert_eq!(status, 400, "{body}");
+    probe("missing");
+    assert!(!guidance.exists());
+    let (status, body) = api.handle(
+        "POST",
+        &route,
+        &json!({"directory":folder,"create_agents_md":true}).to_string(),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["directory"],
+        folder.to_str().unwrap()
+    );
+    let text = std::fs::read_to_string(&guidance).unwrap();
+    assert!(text.starts_with("# Project guidance\n"));
+    assert!(text.contains("README"));
+    assert!(text.contains("verified"));
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .current_dir(&folder)
+            .output()
+            .unwrap()
+    };
+    assert!(git(&["ls-files"]).stdout.is_empty());
+    assert!(!git(&["rev-parse", "--verify", "HEAD"]).status.success());
+    assert!(git(&["remote"]).stdout.is_empty());
+    probe("existing");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn guidance_is_unavailable_under_a_group_writable_parent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = Controller::scratch("m14-guidance-shared-parent");
+    let parent = home.join("shared");
+    let checkout = parent.join("checkout");
+    let plain = parent.join("plain");
+    for folder in [&checkout, &plain] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let init = Command::new("git")
+        .current_dir(&checkout)
+        .args(["init", "--quiet"])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{init:?}");
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let mut controller = Controller::open_fixture(&home.join("state"), 1).unwrap();
+    controller.explorer = harness::fs::FileExplorer::new(vec![home]);
+    let project = controller.board.create_project("shared parent").unwrap();
+    let api = Api::new(Arc::new(controller));
+    let route = format!("/api/projects/{}/location", project.id);
+    for (folder, kind, initialize_git) in [(&checkout, "checkout", false), (&plain, "plain", true)]
+    {
+        let (status, body) = api.handle("GET", &enrollment_query(folder), "");
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!({"kind":kind})
+        );
+        let (status, body) = api.handle(
+            "POST",
+            &route,
+            &json!({"directory":folder,"initialize_git":initialize_git,"create_agents_md":true})
+                .to_string(),
+        );
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("Enroll without creating guidance."), "{body}");
+        assert!(!folder.join("AGENTS.md").exists());
+    }
+    assert!(!plain.join(".git").exists());
+    let (status, body) = api.handle("POST", &route, &json!({"directory":checkout}).to_string());
+    assert_eq!(status, 200, "{body}");
+    assert!(!checkout.join("AGENTS.md").exists());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn enrollment_does_not_mask_existing_root_guidance() {
+    let folder = make_repo("m14-guidance-fallback");
+    std::fs::write(folder.join("CLAUDE.md"), "Keep this project guidance.").unwrap();
+    let mut controller =
+        Controller::open_fixture(&Controller::scratch("m14-guidance-fallback-state"), 1).unwrap();
+    controller.explorer = harness::fs::FileExplorer::new(vec![folder.clone()]);
+    let project = controller
+        .board
+        .create_project("fallback guidance")
+        .unwrap();
+    let api = Api::new(Arc::new(controller));
+    let (status, body) = api.handle("GET", &enrollment_query(&folder), "");
+    assert_eq!(status, 200, "{body}");
+    assert!(serde_json::from_str::<Value>(&body)
+        .unwrap()
+        .get("agents_md")
+        .is_none());
+    let (status, body) = api.handle(
+        "POST",
+        &format!("/api/projects/{}/location", project.id),
+        &json!({"directory":folder,"create_agents_md":true}).to_string(),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(!folder.join("AGENTS.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(folder.join("CLAUDE.md")).unwrap(),
+        "Keep this project guidance."
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn guidance_enrollment_preserves_every_existing_entry() {
+    use std::os::unix::fs::{symlink, MetadataExt};
+
+    let folder = make_repo("m14-guidance-existing");
+    let outside = Controller::scratch("m14-guidance-targets");
+    std::fs::create_dir_all(&outside).unwrap();
+    let existing_target = outside.join("existing");
+    let dangling_target = outside.join("missing");
+    std::fs::write(&existing_target, "external bytes").unwrap();
+    let guidance = folder.join("AGENTS.md");
+    let mut controller = Controller::open_fixture(&outside.join("state"), 1).unwrap();
+    controller.explorer = harness::fs::FileExplorer::new(vec![folder.clone()]);
+    let project = controller
+        .board
+        .create_project("preserved guidance")
+        .unwrap();
+    let api = Api::new(Arc::new(controller));
+    let route = format!("/api/projects/{}/location", project.id);
+    let query = enrollment_query(&folder);
+    let payload = json!({"directory":folder,"create_agents_md":true}).to_string();
+    for kind in [
+        "file",
+        "symlink",
+        "dangling",
+        "hardlink",
+        "fifo",
+        "directory",
+    ] {
+        match kind {
+            "file" => std::fs::write(&guidance, "local bytes").unwrap(),
+            "symlink" => symlink(&existing_target, &guidance).unwrap(),
+            "dangling" => symlink(&dangling_target, &guidance).unwrap(),
+            "hardlink" => std::fs::hard_link(&existing_target, &guidance).unwrap(),
+            "fifo" => rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &guidance,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::RUSR,
+                0,
+            )
+            .unwrap(),
+            "directory" => std::fs::create_dir(&guidance).unwrap(),
+            _ => unreachable!(),
+        }
+        let before = std::fs::symlink_metadata(&guidance).unwrap();
+        let (status, body) = api.handle("GET", &query, "");
+        assert_eq!(status, 200, "{kind}: {body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["agents_md"],
+            "existing"
+        );
+        let (status, body) = api.handle("POST", &route, &payload);
+        assert_eq!(status, 200, "{kind}: {body}");
+        let after = std::fs::symlink_metadata(&guidance).unwrap();
+        assert_eq!(before.ino(), after.ino(), "{kind}");
+        assert_eq!(before.mode(), after.mode(), "{kind}");
+        assert_eq!(before.mtime_nsec(), after.mtime_nsec(), "{kind}");
+        if kind == "file" {
+            assert_eq!(std::fs::read_to_string(&guidance).unwrap(), "local bytes");
+        }
+        if kind == "directory" {
+            assert_eq!(std::fs::read_dir(&guidance).unwrap().count(), 0);
+            std::fs::remove_dir(&guidance).unwrap();
+        } else {
+            std::fs::remove_file(&guidance).unwrap();
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(existing_target).unwrap(),
+        "external bytes"
+    );
+    assert!(!dangling_target.exists());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn plain_folder_requires_separate_init_authority_and_can_retry_without_guidance() {
+    let root = Controller::scratch("m14-guidance-plain");
+    let state = root.join("state");
+    let fresh = root.join("fresh");
+    let pending = root.join("pending");
+    for folder in [&fresh, &pending] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let open = || {
+        let mut controller = Controller::open_fixture(&state, 1).unwrap();
+        controller.explorer = harness::fs::FileExplorer::new(vec![root.clone()]);
+        Arc::new(controller)
+    };
+    let enroll = |api: &Api, id, folder, init| {
+        api.handle(
+            "POST",
+            &format!("/api/projects/{id}/location"),
+            &json!({"directory":folder,"initialize_git":init,"create_agents_md":true}).to_string(),
+        )
+    };
+    let controller = open();
+    let new_project = controller.board.create_project("new checkout").unwrap();
+    let retry_project = controller.board.create_project("retry").unwrap();
+    let api = Api::new(controller.clone());
+    let (status, body) = enroll(&api, &new_project.id, &fresh, false);
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(std::fs::read_dir(&fresh).unwrap().count(), 0);
+    let (status, body) = enroll(&api, &new_project.id, &fresh, true);
+    assert_eq!(status, 200, "{body}");
+    assert!(fresh.join(".git/HEAD").is_file());
+    assert!(fresh.join("AGENTS.md").is_file());
+    let key = harness::effect::effect_key(&["project.create_agents_md", pending.to_str().unwrap()]);
+    controller.effects.begin(&key, "interrupted").unwrap();
+    drop(api);
+    drop(controller);
+
+    let controller = open();
+    let api = Api::new(controller.clone());
+    let (status, body) = enroll(&api, &retry_project.id, &pending, true);
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("Git was initialized"), "{body}");
+    assert!(body.contains("creation will not be retried"), "{body}");
+    assert!(pending.join(".git/HEAD").is_file());
+    assert!(!pending.join("AGENTS.md").exists());
+    let (status, body) = api.handle("GET", &enrollment_query(&pending), "");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({"kind":"checkout"})
+    );
+    let (status, body) = enroll(&api, &retry_project.id, &pending, false);
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("creation will not be retried"), "{body}");
+    assert!(controller
+        .board
+        .project(&retry_project.id)
+        .unwrap()
+        .directory
+        .is_none());
+    let (status, body) = api.handle(
+        "POST",
+        &format!("/api/projects/{}/location", retry_project.id),
+        &json!({"directory":pending}).to_string(),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(!pending.join("AGENTS.md").exists());
+    assert_eq!(
+        controller.effects.get(&key).unwrap().unwrap().status,
+        harness::effect::EffectStatus::Pending
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn folder_probe_is_read_only_and_initialization_requires_opt_in() {
     let root = Controller::scratch("m14-enrollment");
     let folder = root.join("project with spaces");
@@ -122,7 +419,7 @@ fn folder_probe_is_read_only_and_initialization_requires_opt_in() {
         assert_eq!(status, 200, "{body}");
         assert_eq!(
             serde_json::from_str::<Value>(&body).unwrap(),
-            json!({"kind": kind})
+            json!({"kind": kind, "agents_md": "missing"})
         );
     };
     probe("plain");
@@ -172,6 +469,7 @@ fn folder_probe_is_read_only_and_initialization_requires_opt_in() {
     assert!(!git(&["rev-parse", "--verify", "HEAD"]).status.success());
     assert!(git(&["ls-files"]).stdout.is_empty());
     assert!(git(&["remote"]).stdout.is_empty());
+    assert!(!folder.join("AGENTS.md").exists());
     assert_eq!(
         std::fs::read_to_string(folder.join("notes.txt")).unwrap(),
         "existing content"
@@ -399,6 +697,13 @@ fn enrollment_refuses_unsafe_folders_without_changing_legacy_checkout_enrollment
         400
     );
     assert!(!plain.join(".git").exists());
+    let guidance =
+        |folder: &std::path::Path| json!({"directory":folder,"create_agents_md":true}).to_string();
+    assert_eq!(
+        api.handle_with_auth("POST", &route, &guidance(&repo), Some(&viewer.token))
+            .0,
+        403
+    );
 
     for folder in [&bare, &broken, &broken_nested, &outside] {
         assert_eq!(
@@ -424,13 +729,38 @@ fn enrollment_refuses_unsafe_folders_without_changing_legacy_checkout_enrollment
         assert_eq!(call("GET", &enrollment_query(&symlink), "").0, 400);
         assert_eq!(call("POST", &route, &init(&symlink)).0, 400);
         assert!(!outside.join(".git").exists());
+        let alias = allowed.join("alias");
+        std::os::unix::fs::symlink(&repo, &alias).unwrap();
+        let (status, body) = call("GET", &enrollment_query(&alias), "");
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!({"kind":"checkout"})
+        );
+        assert_eq!(call("POST", &route, &guidance(&alias)).0, 400);
+        assert!(!repo.join("AGENTS.md").exists());
     }
+    for folder in [&nested, &checkout] {
+        let (status, body) = call("POST", &route, &guidance(folder));
+        assert_eq!(status, 400, "{folder:?}: {body}");
+        assert!(!folder.join("AGENTS.md").exists(), "{folder:?}");
+        assert_eq!(
+            call("POST", &route, &json!({"directory":folder}).to_string()).0,
+            200,
+            "{folder:?}",
+        );
+    }
+    assert!(!repo.join("AGENTS.md").exists());
     for folder in [&nested, &worktree] {
         let (status, body) = call("GET", &enrollment_query(folder), "");
         assert_eq!(status, 200, "{body}");
         assert_eq!(
             serde_json::from_str::<Value>(&body).unwrap(),
-            json!({"kind":"checkout"})
+            if cfg!(target_os = "linux") && folder == &worktree {
+                json!({"kind":"checkout", "agents_md":"missing"})
+            } else {
+                json!({"kind":"checkout"})
+            }
         );
     }
     let original_gitfile = std::fs::read(worktree.join(".git")).unwrap();
@@ -459,6 +789,8 @@ fn enrollment_refuses_unsafe_folders_without_changing_legacy_checkout_enrollment
         std::os::unix::fs::symlink(&outside, &allowed).unwrap();
         assert_eq!(call("GET", &enrollment_query(&allowed), "").0, 400);
         assert_eq!(call("POST", &route, &init(&allowed)).0, 400);
+        assert_eq!(call("POST", &route, &guidance(&allowed)).0, 400);
         assert!(!outside.join(".git").exists());
+        assert!(!outside.join("AGENTS.md").exists());
     }
 }

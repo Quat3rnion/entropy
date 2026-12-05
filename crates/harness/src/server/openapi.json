@@ -876,6 +876,14 @@
       },
       "FolderEnrollment": {
         "properties": {
+          "agents_md": {
+            "description": "Observed AGENTS.md state at an eligible root. Omitted when the controller cannot offer guidance creation. Any existing entry is preserved.",
+            "enum": [
+              "missing",
+              "existing"
+            ],
+            "type": "string"
+          },
           "kind": {
             "enum": [
               "checkout",
@@ -1833,6 +1841,10 @@
       },
       "ProjectLocation": {
         "properties": {
+          "create_agents_md": {
+            "description": "Create AGENTS.md if absent at the exact checkout root inside the controller browse roots. Each parent must be owned by the controller user or root and must not be group- or world-writable. A plain folder also requires initialize_git. Existing entries are not changed. Omit or set to false for no guidance write.",
+            "type": "boolean"
+          },
           "directory": {
             "type": "string"
           },

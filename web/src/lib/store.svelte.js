@@ -353,23 +353,22 @@ export async function cloneProject(name, gitUrl) {
 }
 
 // Associate an existing checkout with a project the controller already has.
-const enrollDirectory = (id, directory, initializeGit) => post(`/projects/${enc(id)}/location`,
-  initializeGit === true ? {directory, initialize_git: true} : {directory});
-export const locateProject = (id, directory, label = '', initializeGit = false) => submit(async () => {
-  const p = await enrollDirectory(id, directory, initializeGit);
+const enrollDirectory = (id, directory, options) => post(`/projects/${enc(id)}/location`, {directory, ...options});
+export const locateProject = (id, directory, label = '', options = {}) => submit(async () => {
+  const p = await enrollDirectory(id, directory, options);
   await refreshProjects();
   return p;
 }, p => `Enrolled ${p.directory ?? directory.trim()}${p.default_branch ? ` on branch ${p.default_branch}` : ''}.`, label || shortId(id));
 
 // Create a project, then enroll a checkout. Two controller calls; if the second fails the
 // project exists without a location and the error says so.
-export async function createAndLocate(name, directory, initializeGit = false, onPartial) {
+export async function createAndLocate(name, directory, options = {}, onPartial) {
   if (ui.busy) return false;
   ui.busy = true; ui.failure = ''; ui.notice = '';
   let created = null;
   try {
     created = await post('/projects', {name: name.trim()});
-    const p = await enrollDirectory(created.id, directory, initializeGit);
+    const p = await enrollDirectory(created.id, directory, options);
     await refreshProjects(); openProject(p.id, p.name);
     ui.notice = `Created ${p.name} and enrolled ${p.directory ?? directory.trim()}${p.default_branch ? ` on branch ${p.default_branch}` : ''}.`;
     ui.receipts = pushReceipt(ui.receipts, makeReceipt(true, ui.notice, name.trim()));

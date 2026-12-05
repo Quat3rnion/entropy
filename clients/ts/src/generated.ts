@@ -20132,6 +20132,11 @@ export interface components {
             recording: components["schemas"]["EventMemoryRecording"];
         };
         FolderEnrollment: {
+            /**
+             * @description Observed AGENTS.md state at an eligible root. Omitted when the controller cannot offer guidance creation. Any existing entry is preserved.
+             * @enum {string}
+             */
+            agents_md?: "missing" | "existing";
             /** @enum {string} */
             kind: "checkout" | "plain";
         };
@@ -20389,6 +20394,8 @@ export interface components {
             name: string;
         };
         ProjectLocation: {
+            /** @description Create AGENTS.md if absent at the exact checkout root inside the controller browse roots. Each parent must be owned by the controller user or root and must not be group- or world-writable. A plain folder also requires initialize_git. Existing entries are not changed. Omit or set to false for no guidance write. */
+            create_agents_md?: boolean;
             directory: string;
             /** @description Initialize a plain folder inside the controller browse roots before enrollment. Omit or set to false to enroll an existing checkout. */
             initialize_git?: boolean;

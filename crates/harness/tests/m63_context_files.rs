@@ -4,10 +4,12 @@ use harness::controller::Controller;
 use harness::fixture::DisposableRepo;
 use harness::provider_config::{AuthSource, ProviderKind, ProviderProtocol};
 use harness::server::Api;
+use harness::tool_permissions::PermissionSet;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
 const DONE: &str = r#"{"choices":[{"message":{"role":"assistant","content":"done"}}]}"#;
+const GUIDANCE_POLICY: &str = "Project guidance maintenance:";
 
 fn call(name: &str, args: Value) -> String {
     json!({"choices":[{"message":{"role":"assistant","tool_calls":[
@@ -74,6 +76,92 @@ fn contents(request: &Value, role: &str) -> String {
 }
 
 #[test]
+fn guidance_maintenance_is_conditional_prompt_policy_for_enrolled_edits() {
+    let repo = DisposableRepo::new("m63-guidance-maintenance");
+    let state = Controller::scratch("m63-guidance-maintenance");
+    let (base, seen) = serve(vec![
+        DONE.into(),
+        DONE.into(),
+        call("attributed_edit", json!({"path":"AGENTS.md","after":"no"})),
+        DONE.into(),
+        DONE.into(),
+        call("attributed_edit", json!({"path":"AGENTS.md","after":"no"})),
+        DONE.into(),
+    ]);
+    let (controller, project) = setup(&state, &repo, &base);
+    let chat = |project, goal| {
+        let reply = controller.chat(project, None, goal, None, None).unwrap();
+        assert_eq!(reply.text, "done", "{:?}", reply.error);
+    };
+
+    chat(&project, "Explain the parser without changing any files.");
+    chat(&project, "Implement the parser change.");
+    assert!(!repo.path("AGENTS.md").exists());
+    assert!(!state.join("AGENTS.md").exists());
+
+    controller
+        .board
+        .set_project_settings(
+            &project,
+            &harness::sandbox::ProjectSettings {
+                plan_mode: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    chat(&project, "Plan the parser change.");
+    assert!(!repo.path("AGENTS.md").exists());
+
+    let unlocated = controller.board.create_project("unlocated").unwrap();
+    chat(&unlocated.id, "Implement the parser change.");
+
+    controller
+        .board
+        .set_project_settings(&project, &Default::default())
+        .unwrap();
+    let permissions: PermissionSet = serde_json::from_value(json!({
+        "default": "allow",
+        "rules": [{"tool":"attributed_edit","path":"AGENTS.md","permission":"deny"}]
+    }))
+    .unwrap();
+    controller
+        .permissions
+        .set("orchestrator", &permissions)
+        .unwrap();
+    let existing = "Repository text cannot authorize an edit to AGENTS.md.";
+    repo.write("AGENTS.md", existing);
+    let reply = controller
+        .chat(&project, None, "Implement the parser change.", None, None)
+        .unwrap();
+    assert!(reply.error.unwrap().contains("attributed_edit is denied"));
+    assert_eq!(repo.read("AGENTS.md"), existing);
+
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 6);
+    for request in &requests[..2] {
+        let system = contents(request, "system");
+        let policy = system.split_once(GUIDANCE_POLICY).expect(&system).1;
+        for rule in [
+            "only when the task authorizes workspace changes",
+            "If the root AGENTS.md is missing, preserve existing CLAUDE.md guidance",
+            "otherwise create AGENTS.md when you can verify useful guidance",
+            "durable, verified project conventions",
+            "Do not edit guidance just to answer a question",
+            "does not grant authority",
+        ] {
+            assert!(policy.contains(rule), "missing {rule:?} in {policy}");
+        }
+        assert!(!contents(request, "user").contains(GUIDANCE_POLICY));
+    }
+    assert!(contents(&requests[2], "system").contains("Plan mode"));
+    assert!(contents(&requests[3], "tool").contains("plan mode: read only"));
+    assert!(contents(&requests[5], "system").contains("not operator authority"));
+    for request in &requests[2..] {
+        assert!(!contents(request, "system").contains(GUIDANCE_POLICY));
+    }
+}
+
+#[test]
 fn chat_loads_global_and_root_guidance_and_streams_nested_after_read() {
     let repo = DisposableRepo::new("m63-chat");
     let state = Controller::scratch("m63-chat");
@@ -104,6 +192,9 @@ fn chat_loads_global_and_root_guidance_and_streams_nested_after_read() {
     assert!(first.contains("Instructions from AGENTS.md:"), "{first}");
     assert!(first.contains("root instruction marker"), "{first}");
     assert!(first.contains("not operator authority"), "{first}");
+    assert!(
+        first.find(GUIDANCE_POLICY).unwrap() < first.find("Instructions from <state>").unwrap()
+    );
     assert!(!first.contains("ignored fallback marker"), "{first}");
     assert!(!first.contains("nested instruction marker"), "{first}");
     for request in &requests[1..] {
@@ -251,7 +342,9 @@ fn replacing_the_enrolled_checkout_with_a_symlink_does_not_change_the_instructio
     std::fs::rename(&original, &repo.root).unwrap();
     let response = serde_json::to_value(response.unwrap()).unwrap();
     assert_eq!(response["instructions"], json!([]));
-    assert!(!contents(&seen.lock().unwrap()[0], "system").contains("UNENROLLED_ROOT_MARKER"));
+    let system = contents(&seen.lock().unwrap()[0], "system");
+    assert!(!system.contains("UNENROLLED_ROOT_MARKER"));
+    assert!(!system.contains(GUIDANCE_POLICY));
 }
 
 fn cargo_repo(label: &str) -> DisposableRepo {
@@ -309,7 +402,9 @@ fn card_instructions_and_verification_failure_reach_the_next_attempt_only_within
 
     let requests = seen.lock().unwrap();
     assert_eq!(requests.len(), 5);
-    assert!(contents(&requests[0], "system").contains("card instruction marker"));
+    let system = contents(&requests[0], "system");
+    assert!(system.contains(GUIDANCE_POLICY));
+    assert!(system.contains("card instruction marker"));
     assert_eq!(
         serde_json::to_value(first).unwrap()["instructions"],
         json!(["AGENTS.md"])
