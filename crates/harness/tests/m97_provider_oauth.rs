@@ -810,7 +810,7 @@ fn cli_device_specs_use_the_vendors_current_grants() {
                 );
                 (200, Value::Null)
             }
-            "/backend-api/codex/models?client_version=0.99.0" => {
+            "/backend-api/codex/models?client_version=0.174.0" => {
                 assert!(req
                     .headers()
                     .iter()

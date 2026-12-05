@@ -705,7 +705,8 @@ fn probe_inner(
     };
     let vendor = oauth::vendor(provider);
     let target = match vendor {
-        Some(Vendor::Codex) => join_url(endpoint, "models?client_version=0.99.0"),
+        // https://github.com/openai/codex/releases/tag/rust-v0.174.0
+        Some(Vendor::Codex) => join_url(endpoint, "models?client_version=0.174.0"),
         Some(Vendor::Copilot) => join_url(endpoint, "models"),
         Some(Vendor::Router) => join_url(endpoint, "models/user"),
         Some(Vendor::Gemini | Vendor::Antigravity | Vendor::Vertex) => {
