@@ -41,6 +41,7 @@ installed candidate.
 
 ## Documentation
 
+- [User and operator wiki](https://github.com/Quat3rnion/entropy/wiki)
 - [Product scope](docs/product-scope.md) and [milestones](docs/plan.md)
 - [Kanban workflow](docs/kanban-workflow.md) and [controller settings](docs/settings.md)
 - [Model providers](docs/providers.md) and [agents and models](docs/agents-and-models.md)

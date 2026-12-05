@@ -16,6 +16,7 @@ on:
       - '.github/workflows/**'
       - '!**/*.md'
       - 'THIRD_PARTY_NOTICES.md'
+      - 'wiki/**'
   pull_request:
     paths:
       - 'Cargo.*'
@@ -30,6 +31,7 @@ on:
       - '.github/workflows/**'
       - '!**/*.md'
       - 'THIRD_PARTY_NOTICES.md'
+      - 'wiki/**'
   workflow_dispatch:
 
 permissions:
@@ -54,6 +56,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: wiki
+        run: |
+          TMPDIR="$RUNNER_TEMP" python3 scripts/test-check-wiki.py
+          python3 scripts/check-wiki.py
       - name: Check workflow policy
         run: |
           sudo apt-get update
