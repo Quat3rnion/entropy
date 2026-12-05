@@ -432,7 +432,13 @@ const SUITE = suite('orchestrator', [
     await tool.locator('.tcall summary').click(); assert.match(await tool.locator('[data-tool-result]').innerText(), /tool error[\s\S]*No such file/); await t.shot('ch-real.png');
     assert.equal(sess.goal, 'Operator chat'); assert.equal(sess.agent, 'orchestrator'); const tr = (await call('GET', `/sessions/${sess.id}/transcript`)).body;
     assert.ok(tr.some(m => m.role === 'user' && m.text === 'hello controller')); assert.ok(tr.some(m => m.role === 'system' && m.text === 'goal: ship the release'), 'the goal was not recorded as a system message'); assert.ok(tr.filter(m => m.role === 'user').length >= 6);
-    await t.page.reload(); await t.page.locator('.topbar').waitFor(); await t.page.waitForTimeout(500); await t.go('chat'); await composer(t).waitFor(); assert.match(await conv(t).innerText(), /No messages yet/, 'turns survive a reload only through a recorded session that is selected again');
+    const [restored] = await Promise.all([
+      t.page.waitForResponse(r => r.url() === `${BASE}api/sessions/${sess.id}/transcript` && r.request().method() === 'GET'),
+      t.page.reload()
+    ]);
+    assert.ok(restored.ok(), `reopen recorded transcript: HTTP ${restored.status()}`);
+    await t.page.getByRole('button', {name: /^Session: Operator chat/}).waitFor();
+    await conv(t).getByText('hello controller', {exact: true}).waitFor();
   }},
   // ================= Agents =================
   {name: 'agents: create requires a signed-in Operator even when panel sign-in is optional', needs: ['project'], noWaitRows: true, allowResourceErrors: true, fn: async t => {

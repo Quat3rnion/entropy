@@ -1,7 +1,7 @@
 // M7.20: provider capabilities (the capability:<key> markers in a provider's models list), legacy sign-in reference editing, the capability
 // tools in Chat's @ list, the GitLab lists' Retry and the Language servers empty state. The controller is MOCKED with page.route: no test
 // reaches a model endpoint, and the read-only pass writes nothing.
-const {suite, assert, BASE} = require('../lib.cjs');
+const {suite, assert, BASE, getJson} = require('../lib.cjs');
 const {controller} = require('../fake-controller.cjs');
 const fake = target => controller(target, 'capabilities');
 const {json} = require('./_shared.cjs');
@@ -75,10 +75,14 @@ module.exports = suite('capabilities', [
     H.fakeChat(t, {tools}); await H.chatOpen(t); await t.page.locator('[data-catalog]').waitFor({state: 'attached'}); assert.match(await t.page.locator('[data-catalog]').textContent(), / 4 tools/); await H.composer(t).fill('@provider'); const list = H.sugg(t, 'Tools'); await list.waitFor();
     assert.deepEqual(await list.locator('[role=option][data-sug-kind=tool]').evaluateAll(es => es.map(e => e.querySelector('b').textContent)), ['@provider_image_edit', '@provider_image_generate', '@provider_web_search']); await t.shot('cap-chat-tools.png');
   }},
-  {name: 'live read-only: the real tool list contains the three capability tools, and the Chat @ list shows exactly what the controller sends', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, fn: async t => {
-    const r = await fetch(BASE + 'api/tools'); const real = (await r.json()).map(x => (typeof x === 'string' ? x : x.name)); const caps = ['provider_web_search', 'provider_image_generate', 'provider_image_edit'].filter(n => real.includes(n));
-    if (!caps.length) throw Object.assign(new Error('this controller has no capability tools'), {skip: true}); await H.chatOpen(t); await H.composer(t).fill('@provider_'); const list = H.sugg(t, 'Tools'); await list.waitFor();
-    assert.deepEqual(await list.locator('[role=option][data-sug-kind=tool]').evaluateAll(es => es.map(e => e.querySelector('b').textContent.slice(1))), [...caps].sort());
+  {name: 'live read-only: the real tool list contains the three capability tools, and the Chat @ list shows all provider tools the controller sends', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, fn: async t => {
+    const real = (await getJson(BASE + 'api/tools')).map(x => (typeof x === 'string' ? x : x.name));
+    const providerTools = real.filter(name => name.startsWith('provider_')).sort();
+    if (!providerTools.length) throw Object.assign(new Error('this controller has no provider tools'), {skip: true});
+    const caps = ['provider_web_search', 'provider_image_generate', 'provider_image_edit'];
+    for (const name of caps) assert.ok(providerTools.includes(name), `${name} is missing from the real tool list`);
+    await H.chatOpen(t); await H.composer(t).fill('@provider_'); const list = H.sugg(t, 'Tools'); await list.waitFor();
+    assert.deepEqual(await list.locator('[role=option][data-sug-kind=tool]').evaluateAll(es => es.map(e => e.querySelector('b').textContent.slice(1))), providerTools);
   }},
 
   // ================= small fixes =================

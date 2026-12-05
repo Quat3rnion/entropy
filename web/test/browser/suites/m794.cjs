@@ -103,7 +103,7 @@ module.exports = suite('m794', [
   {name: 'm794 chat switch requires mention confirmation and retains transcript', viewports: ['desktop', 'mobile'], needs: ['project', 'cards'], fn: async t => {
     await mock(t);
     const id = 'ses-profile-fixture';
-    const session = {...H.SESS(id, 'Profile chat'), profile_id: 'general'};
+    const session = {...H.SESS(id, 'Profile chat'), project: t.data.projectId};
     const calls = [];
     await fake(t.page).route(['GET /api/sessions'], route => json(route, [session]), {url: '**/api/sessions?project=*'});
     await fake(t.page).route(['GET /api/sessions/{session}/transcript'], route => json(route, [{role: 'assistant', at: new Date().toISOString(), text: 'Earlier reply stays.'}]), {url: `**/api/sessions/${id}/transcript`});
