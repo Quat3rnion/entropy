@@ -76,3 +76,87 @@ jobs:
       - run: npm run test:browser
 YAML
 reject 'only on a local host'
+
+cat > "$workflow" <<'YAML'
+jobs:
+  build:
+    steps:
+      - run: |
+          npm --prefix "$RUNNER_TEMP/tools" \
+            install --no-save example@1.0.0
+YAML
+reject 'Use npm ci --ignore-scripts'
+
+cat > "$workflow" <<'YAML'
+jobs:
+  build:
+    steps:
+      - run: npm --prefix tools/ci ci
+YAML
+reject 'Use npm ci --ignore-scripts'
+sed -i 's/tools\/ci ci$/tools\/ci ci --ignore-scripts/' "$workflow"
+check
+
+cat > "$workflow" <<'YAML'
+jobs:
+  build:
+    steps:
+      - run: npm --prefix tools/ci ci --ignore-scripts=false
+YAML
+reject 'Use npm ci --ignore-scripts'
+sed -i 's/--ignore-scripts=false/--ignore-scripts/' "$workflow"
+
+mkdir "$scratch/scripts"
+cp scripts/check-github-workflows.sh "$scratch/scripts/"
+(
+  cd "$scratch"
+  git init -q
+  printf 'ignore-scripts=true\nsave-exact=true\n' > .npmrc
+  for range in '^1.2.3' '~1.2.3' '*' 'latest' '1.x' '1.2' '>=1.2.3'; do
+    printf '{"devDependencies":{"example":"%s"}}\n' "$range" > package.json
+    git add -N package.json
+    if check > output 2>&1 || ! grep -Fq 'Pin example to an exact version' output; then
+      echo "Expected package.json rejection: $range" >&2
+      cat output >&2
+      exit 1
+    fi
+  done
+  printf '%s\n' '{"dependencies":{"example":"1.2.3-next.0"}}' > package.json
+  printf '%s\n' 'npm i -g example@1.2.3' > scripts/release-fixture.sh
+  git add -N scripts/release-fixture.sh
+  if check > output 2>&1 || ! grep -Fq 'scripts/release-fixture.sh: Use npm ci --ignore-scripts' output; then
+    echo 'Expected release script rejection.' >&2
+    cat output >&2
+    exit 1
+  fi
+  printf '%s\n' 'npm ci --ignore-scripts' > scripts/release-fixture.sh
+  check
+
+  mkdir packaging
+  cat > packaging/deny.toml <<'TOML'
+[advisories]
+ignore = [{ id = "RUSTSEC-2026-0001", reason = "Fixture only." }]
+TOML
+  if check > output 2>&1 || ! grep -Fq 'Advisory exceptions require an id, reason, and expiry date' output; then
+    echo 'Expected advisory exception without an expiry date to fail.' >&2
+    cat output >&2
+    exit 1
+  fi
+
+  cat > packaging/deny.toml <<'TOML'
+[advisories]
+ignore = [{ crate = "example@1.2.3", reason = "Fixture only." }]
+TOML
+  cat > packaging/dependency-yank-exceptions.toml <<'TOML'
+[[exceptions]]
+id = "example@1.2.3"
+expiry = "2000-01-01"
+TOML
+  if check > output 2>&1 || ! grep -Fq 'Yank exception for example@1.2.3 expired' output; then
+    echo 'Expected expired yank exception to fail.' >&2
+    cat output >&2
+    exit 1
+  fi
+  sed -i 's/2000-01-01/2999-01-01/' packaging/dependency-yank-exceptions.toml
+  check
+)

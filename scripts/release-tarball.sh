@@ -9,7 +9,7 @@ build="$(mktemp -d)"
 trap 'rm -rf "$build"' EXIT
 
 cargo build --locked --release -p entropy-cli -p entropy-server
-npm --prefix web ci
+npm --prefix web ci --ignore-scripts
 npm --prefix web run build
 name="entropy-linux-$(uname -m)"
 package="$build/$name"

@@ -20,8 +20,8 @@ stages: [package, release]
   extends: .linux-package
   before_script:
     - !reference [.linux-package, before_script]
-    - npm install --prefix "$CI_PROJECT_DIR/.tauri-cli" --no-save @tauri-apps/cli@2.13.0
-    - export ENTROPY_TAURI_CLI="$CI_PROJECT_DIR/.tauri-cli/node_modules/@tauri-apps/cli/tauri.js"
+    - npm --prefix tools/ci ci --ignore-scripts
+    - export ENTROPY_TAURI_CLI="$CI_PROJECT_DIR/tools/ci/node_modules/@tauri-apps/cli/tauri.js"
 
 tarball:
   extends: .linux-package

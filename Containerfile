@@ -1,7 +1,7 @@
 FROM node:24-trixie-slim AS panel
 WORKDIR /src/web
-COPY web/package*.json ./
-RUN npm ci
+COPY web/package*.json web/.npmrc ./
+RUN npm ci --ignore-scripts
 COPY web/ ./
 RUN npm run build
 

@@ -8,6 +8,9 @@
     "./panel": "./panel.ts"
   },
   "devDependencies": {
-    "@bytecodealliance/jco": "1.43.0"
+    "@bytecodealliance/jco": "1.42.0"
+  },
+  "overrides": {
+    "tar": "8.0.2"
   }
 }

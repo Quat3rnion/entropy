@@ -29,7 +29,7 @@ generate --manifest-path crates/desktop/Cargo.toml --features mobile \
 These notices cover dependencies in the Entropy release binaries and web
 panel. They do not change the licences of those dependencies or the licence
 of Entropy itself. To regenerate this file, install cargo-about 0.9.3 and
-run `cargo fetch --locked`, `npm --prefix web ci`, and
+run `cargo fetch --locked`, `npm --prefix web ci --ignore-scripts`, and
 `bash scripts/third-party-notices.sh`.
 
 The container image's Debian packages have their own notices in `/usr/share/doc`.

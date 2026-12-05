@@ -3,7 +3,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 output="$(realpath -m "${1:?Usage: release-appimage.sh OUTPUT_DIRECTORY}")"
-cli="${ENTROPY_TAURI_CLI:?Set ENTROPY_TAURI_CLI to the Tauri 2.13 CLI script.}"
+cli="${ENTROPY_TAURI_CLI:?Set ENTROPY_TAURI_CLI to the locked Tauri CLI script.}"
 cd "$root"
 CARGO_TARGET_DIR="$(realpath -m "${CARGO_TARGET_DIR:-target}")"
 export CARGO_TARGET_DIR
@@ -14,7 +14,7 @@ trap 'rm -rf "$root/$input"' EXIT
 cargo build --locked --release -p entropy-server
 triple="$(rustc --print host-tuple)"
 install -s "$CARGO_TARGET_DIR/release/entropy-server" "$input/entropy-server-$triple"
-npm --prefix web ci
+npm --prefix web ci --ignore-scripts
 npm --prefix web run build
 cd crates/desktop
 config=(--config tauri.appimage.conf.json)

@@ -20,7 +20,7 @@ the source directory do not change the installed plugin.
 | Runtime | Entry | Requirements |
 | --- | --- | --- |
 | `rust-wasm` (default) | Rust Wasm component | Build on a development machine with `wasm32-wasip2`. |
-| `ts-wasm` | JS or TS module | Install Bun, Linux bwrap and jco 1.43.0 on the controller. |
+| `ts-wasm` | JS or TS module | Install Bun, Linux bwrap and the locked jco CLI on the controller. |
 | `rust-process` | Native executable for the controller host | Build on a development machine; Linux bwrap on the controller. |
 | `ts-process` | JS or TS module | Bun, Node and Linux bwrap on the controller. |
 | `lua` | UTF-8 Lua script | No external tools. |
@@ -48,8 +48,9 @@ install path to that directory. A TS Wasm entry exports the `setup` and
 `handle` functions from `definePlugin`. They use the same WIT interface as
 Rust. Bun compiles and bundles the source inside bwrap before enable. The
 controller then calls its provisioned jco CLI to build a StarlingMonkey
-component with `--disable all`. Set `ENTROPY_PLUGIN_JCO` to the absolute path
-of the local executable if it is not `/usr/bin/jco`. The controller does not
+component with `--disable all`. Run `npm ci --ignore-scripts` in
+`sdk/plugin-ts` to install the locked CLI. Set `ENTROPY_PLUGIN_JCO` to the
+absolute path of `node_modules/.bin/jco` if it is not `/usr/bin/jco`. The controller does not
 install package dependencies or use `npx`. Put all package dependencies in
 the package directory before install. Bun and jco do not run on hook or tool
 calls.

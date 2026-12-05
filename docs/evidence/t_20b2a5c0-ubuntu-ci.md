@@ -98,6 +98,7 @@ podman run -d --name entropy-ubuntu-ci --privileged --cgroups=split \
 
 podman exec -e TMPDIR=/arboretum/ci-tmp entropy-ubuntu-ci bash -euc '
   set -o pipefail
+  tools="$PWD/tools/ci"
   chown ubuntu:ubuntu /arboretum
   chmod 1777 "$TMPDIR"
   apt-get update
@@ -113,7 +114,10 @@ podman exec -e TMPDIR=/arboretum/ci-tmp entropy-ubuntu-ci bash -euc '
     | grep -F "  $archive" | sha256sum --check
   mkdir -p "$prefix"
   tar -xJf "$archive" --strip-components=1 -C "$prefix"
-  PATH="$prefix/bin:$PATH" npm install --global @ast-grep/cli@0.51.3
+  mkdir -p "$TMPDIR/tools"
+  cp "$tools"/{package.json,package-lock.json,.npmrc} "$TMPDIR/tools/"
+  chown -R ubuntu:ubuntu "$TMPDIR/tools"
+  runuser -u ubuntu -- env PATH="$prefix/bin:$PATH" npm --prefix "$TMPDIR/tools" ci --ignore-scripts
 '
 
 podman exec -d -e TMPDIR=/arboretum/ci-tmp entropy-ubuntu-ci \
@@ -148,6 +152,7 @@ are debugging one failure.
   -e CARGO_INCREMENTAL=0 -e CARGO_BUILD_JOBS=2 -e ENTROPY_REQUIRE_DOCKER=1 \
   entropy-ubuntu-ci bash -ec '
     export PATH=/opt/hostedtoolcache/node/24.23.0/x64/bin:$PATH
+    export PATH="$TMPDIR/tools/node_modules/@ast-grep/cli-linux-x64-gnu:$PATH"
     . "$HOME/.cargo/env"
     cargo fmt --all -- --check
     python3 scripts/test-rust-offline-pricing.py \
