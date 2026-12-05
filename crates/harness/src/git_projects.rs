@@ -123,8 +123,8 @@ impl crate::controller::Controller {
     ) -> Result<Project, String> {
         use crate::effect::effect_key;
         use rustix::fs::{
-            mkdirat, openat, openat2, renameat_with, unlinkat, AtFlags, Mode, OFlags, RenameFlags,
-            ResolveFlags, CWD,
+            accessat, mkdirat, openat, openat2, renameat_with, unlinkat, Access, AtFlags, Mode,
+            OFlags, RenameFlags, ResolveFlags, CWD,
         };
         use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
 
@@ -161,6 +161,16 @@ impl crate::controller::Controller {
             Ok(())
         };
         check_plain()?;
+        // Check access on the pinned directory before reserving intent. A
+        // failed check cannot create a staging directory; a failed mkdirat
+        // can leave one behind on some filesystems.
+        accessat(
+            &fd,
+            ".",
+            Access::WRITE_OK | Access::EXEC_OK,
+            AtFlags::EACCESS,
+        )
+        .map_err(|err| format!("Could not prepare Git initialization: {err}"))?;
 
         let key = effect_key(&["project.initialize_git", directory]);
         let nonce = uuid::Uuid::new_v4();
@@ -173,7 +183,7 @@ impl crate::controller::Controller {
         // install it atomically without replacing any existing .git entry.
         let stage_name = format!(".entropy-git-{nonce}");
         mkdirat(&fd, stage_name.as_str(), Mode::from_raw_mode(0o700))
-            .map_err(|err| format!("Could not prepare Git initialization: {err}"))?;
+            .map_err(|err| format!("Could not prepare Git initialization: {err}. Check {stage_name} before enrolling; initialization will not be retried."))?;
         let preparation_error = |err: &str| {
             format!("{err} Git was not installed in the selected folder. Check {stage_name} for partial Git metadata; no files were removed.")
         };

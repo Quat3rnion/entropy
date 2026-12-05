@@ -15,7 +15,7 @@ also run without the sandbox if isolation is unavailable and the controller
 permits it. **Required** refuses to fall back. When a command runs without
 the sandbox, do not rely on the sandbox's filesystem or network restrictions.
 
-Keep the controller on a trusted host. Protect its state directory because it can contain credentials, session records, and project data. Use a trusted HTTPS reverse proxy for remote access. Create the first owner before you expose a new controller on a shared network.
+Keep the controller on a trusted host. Protect its state directory because it can contain credentials, session records, and project data. Set up the first owner on loopback and turn sign-in on in **Control Center → Access**. Check that a signed-out browser asks you to sign in. Only then expose the controller through a trusted HTTPS reverse proxy.
 
 Treat repository files, issue text, plugin packages, and remote tool output as untrusted input. Review code and grants before you enable extensions. Keep SSH keys on the controller host, outside project files and transcripts.
 

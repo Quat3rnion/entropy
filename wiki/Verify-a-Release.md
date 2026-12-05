@@ -9,6 +9,6 @@ Verify a release before you install it. Stop if an identity, signature, checksum
 5. For an Android APK, check the APK signature and compare its certificate fingerprint with the release notes. Expected result: the signature is valid and the fingerprints match.
 6. Install only the verified artifact, then check controller health and first sign-in. Expected result: the controller returns a healthy result and the owner can sign in.
 
-Do not use a private rehearsal artifact as a verified public release. The v0.1.0 private rehearsal has no container signature or build provenance. Record a check as `not_run` if it did not run; do not treat it as passed.
+Do not use a private rehearsal artifact as a verified public release. Private rehearsals do not include a container signature or build provenance. Record a check as `not_run` if it did not run; do not treat it as passed.
 
-Use the exact commands and expected output in [INSTALL.md](https://github.com/Quat3rnion/entropy/blob/main/INSTALL.md). Read [SECURITY.md](https://github.com/Quat3rnion/entropy/blob/main/SECURITY.md) to confirm the public keys. Read the [release notes](https://github.com/Quat3rnion/entropy/blob/main/docs/release-notes/v0.1.0.md) for the current artifact status.
+Use the exact commands and expected output in [INSTALL.md](https://github.com/Quat3rnion/entropy/blob/main/INSTALL.md). Read [SECURITY.md](https://github.com/Quat3rnion/entropy/blob/main/SECURITY.md) to confirm the public keys. Read the notes for your tag on the [releases page](https://github.com/Quat3rnion/entropy/releases) for its artifact signatures and build provenance.

@@ -25,7 +25,7 @@ fixture model gives the chat reply; no hosted model produced it.
 
 ## Install
 
-The v0.1.0 pre-release has five distribution formats:
+Entropy pre-releases have five distribution formats:
 
 - Container image for a Linux controller: `ghcr.io/quat3rnion/entropy`.
 - AppImage for a Linux desktop.
@@ -34,7 +34,7 @@ The v0.1.0 pre-release has five distribution formats:
 - Android APK for a local controller or a connection to a remote controller.
 
 See [INSTALL.md](INSTALL.md) for verification, installation, and first sign-in.
-The [release notes](docs/release-notes/v0.1.0.md) list the limits of this
+The [v0.2.0 release notes](docs/release-notes/v0.2.0.md) list the limits of this
 pre-release. In particular, the [M8.4 release gate](docs/evidence/M8.4-release.md)
 is still open: a live Discord bot has not driven the two-agent feature on the
 installed candidate.

@@ -412,7 +412,10 @@ See `docs/schedules.md` for target and cadence shapes.
 On Linux, the messaging gateway uses Rustls and the controller host's
 certificate roots for secure WebSockets, IMAP on port 993, and implicit TLS
 SMTP on port 465. If the controller uses `SSL_CERT_FILE` or `SSL_CERT_DIR`,
-include all the certificates it must trust in the selected trust paths.
+include all the certificates it must trust in standard PEM format in the
+selected trust paths. The server certificate must identify the configured
+host in a Subject Alternative Name. A matching Common Name alone is not
+sufficient.
 Android's TLS configuration is unchanged.
 
 | Method | Path | Purpose |

@@ -6,9 +6,9 @@ Use this wiki to install Entropy, set up a project, run a card, and review its r
 
 ![Entropy web panel showing the board columns and cards.](https://raw.githubusercontent.com/Quat3rnion/entropy/main/docs/images/board.png)
 
-## Important for v0.1.0
+## Release status
 
-The v0.1.0 release is a pre-release for evaluation. Keep a backup of existing state. The M8.4 release gate remains open. Some release checks have not run, and some workflows still need qualification.
+Entropy pre-releases are for evaluation. Keep a backup of existing state. The M8.4 release gate remains open. Read the [v0.2.0 release notes](https://github.com/Quat3rnion/entropy/blob/main/docs/release-notes/v0.2.0.md) for changes and limits.
 
 Treat `not_run` as missing evidence, not as a pass. The controller does not replay an effect when it cannot confirm that effect's result. Review [Known Gaps](Known-Gaps) before you rely on publication or recovery.
 

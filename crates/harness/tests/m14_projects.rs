@@ -180,6 +180,118 @@ fn folder_probe_is_read_only_and_initialization_requires_opt_in() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn explicit_enrollment_retries_after_a_no_write_failure_and_reopen() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("Run this permission test as an unprivileged user.");
+        return;
+    }
+    let root = Controller::scratch("m14-enrollment-retry");
+    let folder = root.join("folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("notes.txt"), "preserve me").unwrap();
+    let open = || {
+        let mut controller = Controller::open_fixture(&root.join("state"), 1).unwrap();
+        controller.explorer = harness::fs::FileExplorer::new(vec![root.clone()]);
+        Arc::new(controller)
+    };
+    let controller = open();
+    let project = controller.board.create_project("retry").unwrap();
+    let route = format!("/api/projects/{}/location", project.id);
+    let init = json!({"directory":folder,"initialize_git":true}).to_string();
+    let api = Api::new(controller.clone());
+    let original_permissions = std::fs::metadata(&folder).unwrap().permissions();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let (status, body) = api.handle("POST", &route, &init);
+    std::fs::set_permissions(&folder, original_permissions).unwrap();
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.contains("Could not prepare Git initialization"),
+        "{body}"
+    );
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    assert!(controller
+        .board
+        .project(&project.id)
+        .unwrap()
+        .directory
+        .is_none());
+    drop(api);
+    drop(controller);
+
+    let api = Api::new(open());
+    assert!(!folder.join(".git").exists());
+    let (status, body) = api.handle("POST", &route, &init);
+    assert_eq!(status, 200, "{body}");
+    assert!(folder.join(".git/HEAD").is_file());
+    assert_eq!(
+        std::fs::read_to_string(folder.join("notes.txt")).unwrap(),
+        "preserve me"
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn explicit_enrollment_does_not_replay_unknown_or_partial_git_initialization() {
+    let root = Controller::scratch("m14-enrollment-pending");
+    let state = root.join("state");
+    let open = || {
+        let mut controller = Controller::open_fixture(&state, 1).unwrap();
+        controller.explorer = harness::fs::FileExplorer::new(vec![root.clone()]);
+        Arc::new(controller)
+    };
+    for partial in [false, true] {
+        let folder = root.join(if partial { "partial" } else { "unknown" });
+        std::fs::create_dir_all(&folder).unwrap();
+        let controller = open();
+        let project = controller.board.create_project("pending").unwrap();
+        let nonce = Uuid::new_v4();
+        let stage = folder.join(format!(".entropy-git-{nonce}"));
+        let key =
+            harness::effect::effect_key(&["project.initialize_git", folder.to_str().unwrap()]);
+        controller
+            .effects
+            .begin(&key, &format!("{}:{nonce}", project.id))
+            .unwrap();
+        if partial {
+            std::fs::create_dir_all(stage.join(".git")).unwrap();
+            std::fs::write(stage.join(".git/HEAD"), "partial metadata").unwrap();
+        }
+        drop(controller);
+
+        let controller = open();
+        let api = Api::new(controller.clone());
+        let (status, body) = api.handle(
+            "POST",
+            &format!("/api/projects/{}/location", project.id),
+            &json!({"directory":folder,"initialize_git":true}).to_string(),
+        );
+        assert_eq!(status, 400, "{body}");
+        assert!(
+            body.contains("initialization will not be retried"),
+            "{body}"
+        );
+        assert!(!folder.join(".git").exists());
+        assert_eq!(
+            std::fs::read_dir(&folder).unwrap().count(),
+            usize::from(partial)
+        );
+        if partial {
+            assert_eq!(
+                std::fs::read_to_string(stage.join(".git/HEAD")).unwrap(),
+                "partial metadata"
+            );
+        }
+        assert_eq!(
+            controller.effects.get(&key).unwrap().unwrap().status,
+            harness::effect::EffectStatus::Pending
+        );
+    }
+}
+
+#[test]
 fn enrollment_refuses_unsafe_folders_without_changing_legacy_checkout_enrollment() {
     let checkout = make_repo("m14-enrollment-checkout");
     let root = Controller::scratch("m14-enrollment-boundaries");
