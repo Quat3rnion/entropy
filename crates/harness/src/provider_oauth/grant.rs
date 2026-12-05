@@ -35,6 +35,14 @@ impl Tokens {
         self.expires_at
             .is_some_and(|expires| expires <= now() + if self.refresh.is_some() { 60 } else { 0 })
     }
+
+    pub(crate) fn absent_from(&self, value: &str) -> bool {
+        [Some(self.access.as_str()), self.refresh.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|credential| !credential.is_empty())
+            .all(|credential| !value.contains(credential))
+    }
 }
 
 pub(super) struct Device {
@@ -52,11 +60,17 @@ pub(super) enum Poll {
 }
 
 impl Transport {
-    fn request(&self, method: reqwest::Method, url: &str) -> Result<RequestBuilder, Error> {
+    pub(crate) fn request(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+    ) -> Result<RequestBuilder, Error> {
         let mut url = Url::parse(url).map_err(|_| Error::Protocol)?;
         if let Some(mock) = self.mock_origin.get() {
-            let path = url.path().to_string();
-            url = mock.join(&path).map_err(|_| Error::Protocol)?;
+            let mut remapped = mock.clone();
+            remapped.set_path(url.path());
+            remapped.set_query(url.query());
+            url = remapped;
         }
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())

@@ -11,10 +11,11 @@ const PRESETS = [
 ];
 const VIEWS = ['desktop', 'mobile'];
 
-async function mount(t, role = 'admin') {
+async function mount(t, role = 'admin', source = 'provider') {
   let settings = {apps: {}, allow_claude: false};
   let state = 'sign_in_expired';
   const calls = [];
+  let start;
   const list = [{id: 'prv-router', name: 'Existing OpenRouter', kind: 'hosted', enabled: true,
     endpoint: 'https://openrouter.ai/api/v1', model: 'router-model', models: [],
     auth: {type: 'oauth', preset: 'openrouter'}}];
@@ -22,7 +23,14 @@ async function mount(t, role = 'admin') {
   await t.page.route('https://huggingface.co/**', route => route.abort());
   await fake(t.page).route(['GET /api/auth/state'], route => json(route, {required: true, env_forced: false, has_users: true, principal: {id: role, name: role, role}}));
   await fake(t.page).route(['GET /api/providers'], route => json(route, list));
-  await fake(t.page).route(['GET /api/providers/{id}/auth'], route => json(route, {status: state}), {url: '**/api/providers/prv-router/auth'});
+  await fake(t.page).route(['PUT /api/providers/{id}'], route => {
+    const provider = list.find(p => p.id === route.params.id);
+    const body = route.request().postDataJSON();
+    calls.push(['edit', body]);
+    provider.name = body.name; provider.model = body.model;
+    return json(route, provider);
+  });
+  await fake(t.page).route(['GET /api/providers/{id}/auth'], route => json(route, {status: route.params.id === 'prv-router' ? state : 'present'}));
   await fake(t.page).route(['GET /api/providers/presets'], route => json(route, PRESETS));
   await fake(t.page).route(['GET /api/providers/presets/oauth'], route => json(route, PRESETS));
   await fake(t.page).route(['GET /api/providers/oauth/settings'], route => json(route, settings));
@@ -38,14 +46,21 @@ async function mount(t, role = 'admin') {
   }, {url: '**/api/providers/oauth/apps/hugging_face'});
   await fake(t.page).route(['POST /api/providers/oauth/start'], route => {
     const body = route.request().postDataJSON();
-    calls.push(['start', body]);
+    calls.push(['start', body]); start = body;
     return json(route, body.preset === 'hugging_face'
       ? {id: 'device', status: 'pending', method: 'device', user_code: 'ABCD-1234', verification_url: 'https://huggingface.co/device', interval: 5}
       : {id: 'pkce', status: 'pending', method: 'pkce', authorize_url: 'https://openrouter.ai/auth?mock=1'});
   });
   await fake(t.page).route(['GET /api/providers/oauth/attempts/{id}'], route => json(route, {id: route.params.id, status: 'pending'}));
   await fake(t.page).route(['POST /api/providers/oauth/attempts/{id}/paste'], route => {
-    calls.push(['paste', route.request().postDataJSON()]); state = 'present';
+    calls.push(['paste', route.request().postDataJSON()]);
+    if (!start.provider_id) {
+      if (!source) return json(route, {id: 'pkce', status: 'failed', message: 'Sign-in succeeded, but no chat model catalogue is available. No provider was added.'});
+      const models = ['example-small', 'example-large'];
+      list.push({...list[0], id: 'prv-new', name: start.name, model: '', models, model_source: source});
+      return json(route, {id: 'pkce', status: 'complete', provider_id: 'prv-new', models, model_source: source});
+    }
+    state = 'present';
     return json(route, {id: 'pkce', status: 'complete', provider_id: 'prv-router'});
   }, {url: '**/api/providers/oauth/attempts/pkce/paste'});
   await fake(t.page).route(['DELETE /api/providers/{id}/oauth'], route => {
@@ -72,9 +87,10 @@ module.exports = suite('m797', [
     await panel.getByRole('button', {name: 'Save OAuth app'}).click();
     await panel.getByText('Register an OAuth app first.').waitFor({state: 'hidden'});
     assert.equal(calls[0][1].client_secret, 'fake-registration-secret');
-    await panel.getByLabel('Model', {exact: true}).fill('mock-model');
+    assert.equal(await panel.getByLabel('Model', {exact: true}).count(), 0, 'OAuth does not ask for a model');
     await panel.getByRole('button', {name: 'Start sign-in', exact: true}).click();
     await panel.getByText('ABCD-1234', {exact: true}).waitFor();
+    assert(!('model' in calls.find(([op]) => op === 'start')[1]));
     assert.equal(await panel.getByRole('link', {name: 'Open verification page'}).getAttribute('href'), 'https://huggingface.co/device');
     assert.match(await panel.getByRole('img', {name: /QR code/}).getAttribute('src'), /^data:image\/gif/);
     assert(await panel.getByRole('button', {name: 'Copy code'}).isVisible());
@@ -108,7 +124,6 @@ module.exports = suite('m797', [
   {name: 'm797 Claude is off until the operator confirms the warning', viewports: VIEWS, fn: async t => {
     const {panel, calls} = await mount(t, 'operator');
     await H.addProvider(t, 'claude');
-    await panel.getByLabel('Model', {exact: true}).fill('mock-model');
     assert(await panel.getByRole('button', {name: 'Start sign-in', exact: true}).isDisabled());
     assert.match(await panel.getByRole('link', {name: "Read Anthropic's terms"}).getAttribute('href'), /legal-and-compliance/);
     await panel.getByRole('button', {name: 'Enable unofficial Claude sign-in'}).click();
@@ -117,4 +132,52 @@ module.exports = suite('m797', [
     assert(await panel.getByRole('button', {name: 'Start sign-in', exact: true}).isEnabled());
     assert.deepEqual(calls, [['claude', {enabled: true}]]);
   }},
+  ...['provider', 'models.dev', null].map(source => ({
+    name: `m797 new OAuth connection with ${source ?? 'no model list'}`, viewports: VIEWS, fn: async t => {
+      const {panel, calls} = await mount(t, 'admin', source);
+      await H.addProvider(t, 'openrouter');
+      const start = panel.getByRole('button', {name: 'Start sign-in', exact: true});
+      await start.waitFor();
+      assert(await start.isEnabled(), 'A model is not required to start sign-in');
+      await panel.getByLabel('Provider name').focus();
+      await t.page.keyboard.press('Tab');
+      assert(await start.evaluate(el => el === document.activeElement));
+      await t.page.keyboard.press('Enter');
+      const redirect = panel.getByLabel('Redirect address');
+      await redirect.fill('https://panel.example/api/providers/oauth/callback?state=mock&code=sample');
+      await redirect.press('Tab');
+      await t.page.keyboard.press('Enter');
+      assert(!('model' in calls[0][1]));
+      const card = t.page.locator('[data-provider="prv-new"]');
+      if (!source) {
+        await panel.getByRole('alert').filter({hasText: 'No provider was added'}).waitFor();
+        assert(await start.isEnabled(), 'A failed attempt can be retried');
+        assert.equal(await card.count(), 0);
+        return;
+      }
+      const result = panel.getByRole('status').filter({hasText: '2 models'});
+      await result.waitFor();
+      assert.match(await result.innerText(), source === 'provider' ? /from the provider/i : /models\.dev.*not verified for this account/i);
+      assert.match(await result.innerText(), /inference was not tested/i);
+      assert.equal(await panel.getByRole('combobox').count(), 0, 'No second setup step');
+      await card.getByText('No default model').waitFor();
+      await card.locator('[data-models-line] summary').click();
+      for (const model of ['example-small', 'example-large']) await card.getByText(model, {exact: true}).waitFor();
+      if (source === 'models.dev') await card.getByText(/not verified for this account/i).waitFor();
+      await result.scrollIntoViewIfNeeded();
+      await t.shot(`m797-${source}-${t.vpName}.png`);
+      if (source === 'models.dev') {
+        await card.getByRole('button', {name: 'Edit provider OpenRouter'}).click();
+        const form = t.page.locator('#pv-form');
+        await form.getByLabel('Name', {exact: true}).fill('Renamed OpenRouter');
+        const save = form.getByRole('button', {name: 'Save changes'});
+        assert(await save.isEnabled(), 'Renaming an OAuth provider must not require a default');
+        assert.equal(await form.getByRole('combobox', {name: /model/i}).inputValue(), '');
+        await save.click();
+        await card.getByText('Renamed OpenRouter', {exact: true}).waitFor();
+        assert.equal(calls.at(-1)[1].model, '');
+        assert.deepEqual(calls.at(-1)[1].models, ['example-small', 'example-large']);
+      }
+    },
+  })),
 ]);

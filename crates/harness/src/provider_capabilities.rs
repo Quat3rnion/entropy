@@ -79,6 +79,7 @@ pub fn capable_providers(
         .into_iter()
         .filter(|provider| {
             provider.enabled
+                && (provider.auth.oauth_preset().is_none() || !provider.model.trim().is_empty())
                 && provider
                     .endpoint
                     .as_deref()

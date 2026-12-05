@@ -2224,6 +2224,8 @@ impl Api {
                     Err(err) => return bad(&err.to_string()),
                 };
                 if let Some(existing) = existing.as_ref() {
+                    // Catalogue provenance is recorded only by the controller.
+                    payload["model_source"] = json!(existing.model_source);
                     if payload.get("context_windows").is_none() {
                         payload["context_windows"] = json!(existing.context_windows);
                     }
@@ -2250,6 +2252,8 @@ impl Api {
                     payload["auth"] = json!(existing.auth);
                 } else if matches!(requested_auth, "oauth" | "antigravity") {
                     return bad("use provider sign-in to connect an OAuth provider");
+                } else {
+                    payload["model_source"] = Value::Null;
                 }
                 let config: crate::provider_config::ProviderConfig =
                     match serde_json::from_value(payload) {
@@ -3967,6 +3971,7 @@ impl Api {
         } = *call;
         let oauth = &self.provider_sign_ins;
         let providers = &self.controller.providers;
+        let pricing = &self.controller.pricing;
         let caller = || self.provider_oauth_caller(token);
         use crate::provider_oauth;
         match operation {
@@ -3978,14 +3983,14 @@ impl Api {
                 let Ok(input) = serde_json::from_str(body) else {
                     return bad("Invalid provider sign-in request.");
                 };
-                oauth_result(oauth.start(providers.clone(), caller, input))
+                oauth_result(oauth.start(providers.clone(), pricing.clone(), caller, input))
             }
             GetProvidersOauthCallback => {
                 // A cross-site redirect cannot carry the Strict panel cookie.
                 // The one-time state identifies an attempt initiated by a
                 // still-authorized operator, and its verifier never leaves us.
                 let query = path.split_once('?').map(|(_, query)| query).unwrap_or("");
-                let result = oauth.callback(providers, query);
+                let result = oauth.callback(providers, pricing, query);
                 match result {
                     Ok(value) if value["status"] == "complete" => {
                         ok(json!({"message":"Provider connected. You can close this tab."}))
@@ -4011,6 +4016,7 @@ impl Api {
                 let payload = parse_json(body);
                 oauth_result(oauth.paste(
                     providers,
+                    pricing,
                     id,
                     &caller.principal,
                     payload["redirect"].as_str().unwrap_or(""),

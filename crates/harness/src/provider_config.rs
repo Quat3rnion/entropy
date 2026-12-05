@@ -35,6 +35,23 @@ pub enum ProviderProtocol {
     Gemini,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModelSource {
+    #[serde(rename = "provider")]
+    Provider,
+    #[serde(rename = "models.dev")]
+    ModelsDev,
+}
+
+impl ModelSource {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Provider => "provider",
+            Self::ModelsDev => "models.dev",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AuthSource {
@@ -85,9 +102,11 @@ pub struct ProviderConfig {
     /// Defaults to OpenAI-compatible when omitted by older clients.
     #[serde(default)]
     pub protocol: ProviderProtocol,
-    /// Model IDs discovered from the provider's models endpoint.
+    /// Model IDs discovered from the provider or a cached model catalogue.
     #[serde(default)]
     pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_source: Option<ModelSource>,
     /// Operator-set limit on concurrent inference requests to this provider.
     /// None means unlimited. Enforced by the controller's concurrency gates.
     #[serde(default)]
@@ -210,6 +229,7 @@ impl ProviderStore {
             "ALTER TABLE providers ADD COLUMN models_dev_provider TEXT",
             [],
         );
+        let _ = conn.execute("ALTER TABLE providers ADD COLUMN model_source TEXT", []);
         Ok(Self {
             conn: Mutex::new(conn),
             secrets: None,
@@ -231,7 +251,14 @@ impl ProviderStore {
     }
 
     fn validate(config: &ProviderConfig) -> Result<(), ProviderError> {
-        if config.name.trim().is_empty() || config.model.trim().is_empty() {
+        let discovered = matches!(config.auth, AuthSource::OAuth { .. })
+            && config.model_source.is_some()
+            && config.models.iter().any(|id| {
+                !id.trim().is_empty()
+                    && !id.starts_with("capability:")
+                    && !id.contains(char::is_control)
+            });
+        if config.name.trim().is_empty() || (config.model.trim().is_empty() && !discovered) {
             return Err(ProviderError::Invalid(
                 "name and model are required".to_string(),
             ));
@@ -263,16 +290,21 @@ impl ProviderStore {
     pub fn upsert(&self, config: &ProviderConfig) -> Result<ProviderConfig, ProviderError> {
         Self::validate(config)?;
         let conn = self.lock()?;
+        Self::save_config(&conn, config)?;
+        Ok(config.clone())
+    }
+
+    fn save_config(conn: &Connection, config: &ProviderConfig) -> Result<(), ProviderError> {
         let auth =
             serde_json::to_string(&config.auth).map_err(|e| ProviderError::Io(e.to_string()))?;
         conn.execute(
-            "INSERT INTO providers (id, name, kind, model, endpoint, auth, protocol, models, enabled, context_windows, modalities, models_dev_provider)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "INSERT INTO providers (id, name, kind, model, endpoint, auth, protocol, models, enabled, context_windows, modalities, models_dev_provider, model_source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind,
                model=excluded.model, endpoint=excluded.endpoint, auth=excluded.auth,
                protocol=excluded.protocol, models=excluded.models, enabled=excluded.enabled,
                context_windows=excluded.context_windows, modalities=excluded.modalities,
-               models_dev_provider=excluded.models_dev_provider",
+               models_dev_provider=excluded.models_dev_provider, model_source=excluded.model_source",
             params![
                 config.id,
                 config.name,
@@ -296,10 +328,11 @@ impl ProviderStore {
                 serde_json::to_string(&config.modalities)
                     .map_err(|e| ProviderError::Io(e.to_string()))?,
                 config.models_dev_provider,
+                config.model_source.map(ModelSource::key),
             ],
         )
         .map_err(|e| ProviderError::Io(e.to_string()))?;
-        Ok(config.clone())
+        Ok(())
     }
 
     pub fn create(
@@ -331,6 +364,7 @@ impl ProviderStore {
             auth,
             protocol,
             models: Vec::new(),
+            model_source: None,
             max_concurrency: None,
             context_windows: Default::default(),
             modalities: Default::default(),
@@ -342,7 +376,7 @@ impl ProviderStore {
     pub fn list(&self) -> Result<Vec<ProviderConfig>, ProviderError> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare("SELECT id, name, kind, model, endpoint, auth, protocol, models, max_concurrency, enabled, context_windows, modalities, models_dev_provider FROM providers ORDER BY name")
+            .prepare("SELECT id, name, kind, model, endpoint, auth, protocol, models, max_concurrency, enabled, context_windows, modalities, models_dev_provider, model_source FROM providers ORDER BY name")
             .map_err(|e| ProviderError::Io(e.to_string()))?;
         let rows = stmt
             .query_map([], |row| {
@@ -371,6 +405,11 @@ impl ProviderStore {
                         _ => ProviderProtocol::OpenAI,
                     },
                     models: serde_json::from_str(&models).unwrap_or_default(),
+                    model_source: match row.get::<_, Option<String>>(13)?.as_deref() {
+                        Some("provider") => Some(ModelSource::Provider),
+                        Some("models.dev") => Some(ModelSource::ModelsDev),
+                        _ => None,
+                    },
                     max_concurrency: max_concurrency
                         .filter(|value| *value > 0)
                         .map(|value| value as u64),
@@ -406,9 +445,10 @@ impl ProviderStore {
         let conn = self.lock()?;
         let encode = |value: serde_json::Value| value.to_string();
         let updated = conn.execute(
-            "UPDATE providers SET model=COALESCE(?2, model), models=?3, context_windows=?4, modalities=?5 WHERE id=?1",
+            "UPDATE providers SET model=COALESCE(?2, model), models=?3, context_windows=?4, modalities=?5, model_source=?6 WHERE id=?1",
             params![config.id, default, encode(serde_json::json!(config.models)),
-                encode(serde_json::json!(config.context_windows)), encode(serde_json::json!(config.modalities))],
+                encode(serde_json::json!(config.context_windows)), encode(serde_json::json!(config.modalities)),
+                config.model_source.map(ModelSource::key)],
         ).map_err(|err| ProviderError::Io(err.to_string()))?;
         if updated == 0 {
             return Err(ProviderError::NotFound(config.id.clone()));
@@ -503,6 +543,10 @@ impl ProviderStore {
     }
 
     pub(crate) fn oauth_access(&self, expected: &ProviderConfig) -> Result<String, OAuthError> {
+        self.oauth_credential(expected).map(|tokens| tokens.access)
+    }
+
+    pub(crate) fn oauth_credential(&self, expected: &ProviderConfig) -> Result<Tokens, OAuthError> {
         let id = &expected.id;
         let lock = self.oauth_lock(id)?;
         let _locked = lock.lock().map_err(|_| OAuthError::Storage)?;
@@ -536,7 +580,7 @@ impl ProviderStore {
             },
         };
         if !prior.should_refresh() {
-            return Ok(prior.access);
+            return Ok(prior);
         }
         let spec = Spec::get(preset).ok_or(OAuthError::Protocol)?;
         let refreshed = ClientRegistration::load(self, preset, spec)
@@ -544,7 +588,7 @@ impl ProviderStore {
         match refreshed {
             Ok(tokens) => {
                 self.write_oauth_row(id, &tokens, false)?;
-                Ok(tokens.access)
+                Ok(tokens)
             }
             Err(_) => {
                 self.write_oauth_row(id, &prior, true)?;
@@ -693,6 +737,20 @@ impl ProviderStore {
         )
         .map_err(|_| OAuthError::Storage)?;
         save_oauth_row(&tx, id, &encrypted, false)?;
+        tx.commit().map_err(|_| OAuthError::Storage)
+    }
+
+    pub(crate) fn add_oauth_provider(
+        &self,
+        config: &ProviderConfig,
+        tokens: &Tokens,
+    ) -> Result<(), OAuthError> {
+        Self::validate(config).map_err(|_| OAuthError::Storage)?;
+        let encrypted = self.encrypt_tokens(tokens)?;
+        let mut conn = self.lock().map_err(|_| OAuthError::Storage)?;
+        let tx = conn.transaction().map_err(|_| OAuthError::Storage)?;
+        Self::save_config(&tx, config).map_err(|_| OAuthError::Storage)?;
+        save_oauth_row(&tx, &config.id, &encrypted, false)?;
         tx.commit().map_err(|_| OAuthError::Storage)
     }
 

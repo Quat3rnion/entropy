@@ -16,6 +16,7 @@ use std::time::Instant;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatModelError {
     MissingEndpoint,
+    MissingModel,
     NoCredential(String),
     Http(String),
     Decode(String),
@@ -29,6 +30,7 @@ impl std::fmt::Display for ChatModelError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MissingEndpoint => write!(f, "provider has no endpoint"),
+            Self::MissingModel => write!(f, "Select a model for this provider."),
             Self::NoCredential(source) => write!(f, "no credential available from {source}"),
             Self::Http(msg) => write!(f, "model request failed: {msg}"),
             Self::Decode(msg) => write!(f, "model response could not be read: {msg}"),
@@ -658,115 +660,148 @@ fn models_path(endpoint: &str) -> &'static str {
 /// engines need no credential; if one is configured, it is sent in the
 /// protocol's header. This verifies the endpoint and discovers model IDs.
 pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
+    probe_inner(provider, secret, None, None)
+}
+
+pub(crate) fn probe_oauth(
+    store: &crate::provider_config::ProviderStore,
+    provider: &ProviderConfig,
+    tokens: &crate::provider_oauth::Tokens,
+) -> ProviderProbe {
+    if !crate::provider_oauth::endpoint_allowed(store, provider) {
+        return probe_failure(0, "Provider sign-in does not allow this endpoint.");
+    }
+    probe_inner(
+        provider,
+        Some(tokens.access.as_str()),
+        Some(&store.oauth_transport),
+        Some(tokens),
+    )
+}
+
+fn probe_failure(status: u16, error: impl Into<String>) -> ProviderProbe {
+    ProviderProbe {
+        ok: false,
+        status,
+        models: Vec::new(),
+        context_windows: Default::default(),
+        modalities: Default::default(),
+        error: Some(error.into()),
+    }
+}
+
+fn probe_inner(
+    provider: &ProviderConfig,
+    secret: Option<&str>,
+    transport: Option<&crate::provider_oauth::Transport>,
+    tokens: Option<&crate::provider_oauth::Tokens>,
+) -> ProviderProbe {
     let Some(endpoint) = provider
         .endpoint
         .as_deref()
         .filter(|value| !value.trim().is_empty())
     else {
-        return ProviderProbe {
-            ok: false,
-            status: 0,
-            models: Vec::new(),
-            context_windows: Default::default(),
-            modalities: Default::default(),
-            error: Some("provider has no endpoint".to_string()),
-        };
+        return probe_failure(0, "provider has no endpoint");
     };
-    let target = match oauth::vendor(provider) {
+    let vendor = oauth::vendor(provider);
+    let target = match vendor {
         Some(Vendor::Codex) => join_url(endpoint, "models?client_version=0.99.0"),
         Some(Vendor::Copilot) => join_url(endpoint, "models"),
+        Some(Vendor::Router) => join_url(endpoint, "models/user"),
         Some(Vendor::Gemini | Vendor::Antigravity | Vendor::Vertex) => {
-            return ProviderProbe {
-                ok: false, status: 0, models: vec![], context_windows: Default::default(),
-                modalities: Default::default(), error: Some("This sign-in does not support model discovery. Use chat to test the selected model.".into()),
-            };
+            return probe_failure(0, "This sign-in does not have a supported models endpoint.");
         }
         _ => join_url(endpoint, models_path(endpoint)),
     };
-    let client = match reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    {
-        Ok(client) => client,
-        Err(err) => {
-            return ProviderProbe {
-                ok: false,
-                status: 0,
-                models: Vec::new(),
-                context_windows: Default::default(),
-                modalities: Default::default(),
-                error: Some(err.to_string()),
-            }
+    let mut request = if let Some(transport) = transport {
+        match transport.request(reqwest::Method::GET, &target) {
+            Ok(request) => request,
+            Err(err) => return probe_failure(0, err.to_string()),
+        }
+    } else {
+        match reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+        {
+            Ok(client) => client.get(target),
+            Err(err) => return probe_failure(0, err.to_string()),
         }
     };
-    let mut request = client.get(target);
     if provider.protocol == ProviderProtocol::Anthropic {
         request = request.header("anthropic-version", "2023-06-01");
+    }
+    if vendor == Some(Vendor::Claude) {
+        request = request.query(&[("limit", 1000)]);
     }
     if let Some(secret) = secret {
         request = oauth::authenticate(request, provider, secret);
     }
     let response = match request.send() {
         Ok(response) => response,
-        Err(err) => {
-            return ProviderProbe {
-                ok: false,
-                status: 0,
-                models: Vec::new(),
-                context_windows: Default::default(),
-                modalities: Default::default(),
-                error: Some(TraceStore::redact(&err.to_string())),
-            }
+        Err(_) if vendor.is_some() => {
+            return probe_failure(0, "Could not reach the model service.")
         }
+        Err(err) => return probe_failure(0, TraceStore::redact(&err.to_string())),
     };
     let status = response.status().as_u16();
-    let raw = match response.text() {
-        Ok(raw) => raw,
-        Err(err) => {
-            return ProviderProbe {
-                ok: false,
-                status,
-                models: Vec::new(),
-                context_windows: Default::default(),
-                modalities: Default::default(),
-                error: Some(err.to_string()),
+    let parsed: Value = if vendor.is_some() {
+        if !(200..300).contains(&status) {
+            return probe_failure(status, format!("Model service returned HTTP {status}."));
+        }
+        // Never expose an authenticated service's response body as an error.
+        // Bound the catalogue too; do not keep a partial list on truncation.
+        use std::io::Read;
+        const MAX_CATALOGUE: u64 = 8 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        if response
+            .take(MAX_CATALOGUE + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MAX_CATALOGUE
+        {
+            return probe_failure(status, "Could not read the model catalogue.");
+        }
+        match serde_json::from_slice(&bytes) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                return probe_failure(status, "The model service returned an invalid catalogue.")
             }
         }
-    };
-    if status < 200 || status >= 300 {
-        return ProviderProbe {
-            ok: false,
-            status,
-            models: Vec::new(),
-            context_windows: Default::default(),
-            modalities: Default::default(),
-            error: Some(status_error(status, &raw, secret).to_string()),
+    } else {
+        let raw = match response.text() {
+            Ok(raw) => raw,
+            Err(err) => return probe_failure(status, err.to_string()),
         };
-    }
-    let raw = oauth::safe_response(provider, &raw, secret);
-    let parsed: Value = match serde_json::from_str(&raw) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            return ProviderProbe {
-                ok: false,
-                status,
-                models: Vec::new(),
-                context_windows: Default::default(),
-                modalities: Default::default(),
-                error: Some(format!("models response could not be read: {err}")),
+        if !(200..300).contains(&status) {
+            return probe_failure(status, status_error(status, &raw, secret).to_string());
+        }
+        match serde_json::from_str(&raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return probe_failure(status, format!("models response could not be read: {err}"))
             }
         }
     };
+    if vendor.is_some() && parsed["has_more"] == true {
+        return probe_failure(
+            status,
+            "The model service returned an incomplete catalogue.",
+        );
+    }
     let rows = parsed["data"]
         .as_array()
         .or_else(|| parsed["models"].as_array())
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
+    let not_credential = |value: &str| match tokens {
+        Some(tokens) => tokens.absent_from(value),
+        None => secret.is_none_or(|secret| secret.is_empty() || !value.contains(secret)),
+    };
     let mut models = Vec::new();
     let mut context_windows = std::collections::BTreeMap::new();
     let mut modalities = std::collections::BTreeMap::new();
-    for row in &rows {
+    for row in rows {
         // Gemini lists "models/<id>" under "name".
         let id = row["id"]
             .as_str()
@@ -776,7 +811,14 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
                     .as_str()
                     .map(|n| n.trim_start_matches("models/"))
             });
-        if let Some(id) = id {
+        if let Some(id) = id.filter(|id| {
+            vendor.is_none()
+                || (!id.trim().is_empty()
+                    && !id.starts_with("capability:")
+                    && !id.contains(char::is_control)
+                    && not_credential(id)
+                    && supports_chat(row))
+        }) {
             models.push(id.to_string());
             if let Some(window) = context_window_of(row) {
                 context_windows.insert(id.to_string(), window);
@@ -794,10 +836,18 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
                     kinds
                         .iter()
                         .filter_map(Value::as_str)
+                        .filter(|kind| vendor.is_none() || not_credential(kind))
                         .map(str::to_string)
                         .collect(),
                 );
             }
+        }
+    }
+    if vendor.is_some() {
+        models.sort_unstable();
+        models.dedup();
+        if models.is_empty() {
+            return probe_failure(status, "The model service returned no chat models.");
         }
     }
     ProviderProbe {
@@ -808,6 +858,40 @@ pub fn probe(provider: &ProviderConfig, secret: Option<&str>) -> ProviderProbe {
         modalities,
         error: None,
     }
+}
+
+fn supports_chat(row: &Value) -> bool {
+    if matches!(
+        row["capabilities"]["type"].as_str(),
+        Some("embedding" | "embeddings" | "rerank" | "image" | "audio")
+    ) {
+        return false;
+    }
+    // A missing capability is unknown, not proof that a model cannot chat.
+    let text = |fields: &[&Value]| {
+        fields
+            .iter()
+            .find_map(|field| field.as_array())
+            .is_none_or(|values| values.iter().any(|value| value == "text"))
+    };
+    text(&[
+        &row["architecture"]["input_modalities"],
+        &row["input_modalities"],
+        &row["modalities"]["input"],
+    ]) && text(&[
+        &row["architecture"]["output_modalities"],
+        &row["output_modalities"],
+        &row["modalities"]["output"],
+    ]) && [&row["endpoints"], &row["supported_endpoints"]]
+        .into_iter()
+        .find_map(Value::as_array)
+        .is_none_or(|endpoints| {
+            endpoints.iter().any(|value| {
+                value.as_str().is_some_and(|endpoint| {
+                    endpoint.ends_with("/chat/completions") || endpoint.ends_with("/responses")
+                })
+            })
+        })
 }
 
 pub(crate) fn status_error(status: u16, body: &str, secret: Option<&str>) -> ChatModelError {

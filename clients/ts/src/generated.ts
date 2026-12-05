@@ -20076,6 +20076,13 @@ export interface components {
             message?: string;
             /** @enum {string} */
             method?: "device" | "pkce";
+            /**
+             * @description Provider-reported models, or cached models.dev models that were not verified for this account.
+             * @enum {string}
+             */
+            model_source?: "provider" | "models.dev";
+            /** @description The saved chat model list, when available. Sign-in does not choose a default model. */
+            models?: string[];
             paste_code?: boolean;
             provider_id?: string;
             /** @enum {string} */
@@ -20103,8 +20110,6 @@ export interface components {
              * @description OpenRouter controller callback URL (HTTPS or loopback HTTP).
              */
             callback_uri?: string;
-            /** @description Required for new providers. */
-            model?: string;
             name?: string;
             preset: string;
             /** @description Google Cloud project ID for Vertex AI. */

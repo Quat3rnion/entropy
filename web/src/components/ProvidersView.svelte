@@ -70,9 +70,10 @@
 
   const current = $derived((list ?? []).find(p => p.id === editing));
   const preset = $derived((presets ?? []).find(p => p.id === presetId));
+  const optionalModel = $derived(current?.auth?.type === 'oauth' && !!current.model_source && discoveredModels(current.models).length > 0);
   const problems = $derived({
     name: f.name.trim() ? '' : 'Enter a name.',
-    model: f.model.trim() ? '' : 'Enter the model name.',
+    model: optionalModel || f.model.trim() ? '' : 'Enter the model name.',
     endpoint: endpointProblem(f.endpoint),
     ref: f.auth === 'inline' ? keyProblem(f.apiKey) : f.auth === 'env' ? envNameProblem(f.envVar) : f.auth === 'file' ? credentialPathProblem(f.filePath) : ''
   });
@@ -170,8 +171,9 @@
                   <span class="badge" data-tone={info?.tone ?? 'unknown'} data-auth><span class="shape" aria-hidden="true"></span>{a?.loading ? 'checking credential' : a?.error ? 'credential state unavailable' : signing_(p) && a?.status?.status === 'present' ? 'signed in' : (info?.label ?? 'not checked')}</span>
                 </span></div>
               <dl class="kv small-kv">
-                <dt>Model</dt><dd><code>{p.model}</code></dd>
+                <dt>Default model</dt><dd>{#if p.model}<code class="wrap-any">{p.model}</code>{:else if p.model === ''}<span class="muted">No default model</span>{:else}<span class="muted">Not reported</span>{/if}</dd>
                 <dt>Models</dt><dd data-models-line>{#if dm.length}<details class="disclosure inline"><summary>{dm.length} discovered</summary><ul class="plain mem-models" aria-label="Discovered models of {p.name}">{#each dm.slice(0, 80) as m (m)}<li><code>{m}</code></li>{/each}</ul>{#if p.models.length > 80}<p class="hint xs">{p.models.length - 80} more not listed.</p>{/if}</details>{:else if 'models' in p}<span class="muted">none discovered yet</span>{:else}<span class="muted">not reported by this controller</span>{/if}</dd>
+                {#if p.model_source}<dt>Model source</dt><dd>{p.model_source === 'models.dev' ? 'models.dev catalogue (not verified for this account)' : p.model_source === 'provider' ? 'Provider' : 'Unknown source'}</dd>{/if}
                 <dt>Protocol</dt><dd><code data-protocol>{protocolOf(p)}</code>{#if !p.protocol} <span class="faint">not reported by the controller, so openai applies</span>{/if}</dd>
                 <dt>Endpoint</dt><dd>{#if p.endpoint}<code class="wrap-any">{redactText(p.endpoint)}</code>{:else}<span class="muted">none (local provider)</span>{/if}</dd>
                 <dt>Credential</dt><dd><code class="wrap-any" data-ref>{authRef(p.auth)}</code>{#if p.auth?.type === 'env' || p.auth?.type === 'file'} <span class="faint">on the controller host</span>{/if}</dd>
@@ -246,8 +248,8 @@
             {#each PROTOCOLS as pr (pr)}<button type="button" disabled={signing} aria-pressed={f.protocol === pr} onclick={() => (f.protocol = pr)}>{protocolLabel(pr)}</button>{/each}</div></div>
         <p class="hint xs">How the controller talks to the endpoint.<InfoNote topic="the protocol">A preset sets the protocol. For an API key or credential reference, select the protocol that the endpoint accepts.</InfoNote></p>
         {#if editing && discoveredModels(current?.models).length && !manualModel}
-          <Combo label="Model (discovered from the endpoint)" bind:value={f.model} options={discoveredModels(current.models).map(m => ({value: m, label: m}))} fallback={f.model ? `${f.model} (set on this record, not in the discovered list)` : ''} empty="No models were discovered." placeholder="Search models" />
-          <div class="cluster"><button type="button" class="btn small" onclick={() => (manualModel = true)}>Type a model name instead</button>
+          <Combo label={optionalModel ? 'Default model (optional)' : 'Model (discovered from the endpoint)'} bind:value={f.model} clearable={optionalModel} options={discoveredModels(current.models).map(m => ({value: m, label: m}))} fallback={f.model ? `${f.model} (set on this record, not in the discovered list)` : ''} empty="No models were discovered." placeholder={optionalModel ? 'No default model' : 'Search models'} />
+          <div class="cluster">{#if !optionalModel}<button type="button" class="btn small" onclick={() => (manualModel = true)}>Type a model name instead</button>{/if}
             <button type="button" class="btn small" disabled={refreshes[editing]?.loading} onclick={() => current && refreshModels(current)}>{refreshes[editing]?.loading ? 'Refreshing...' : 'Refresh models'}</button>
             <span class="faint xs">{discoveredModels(current.models).length} discovered</span></div>
         {:else}

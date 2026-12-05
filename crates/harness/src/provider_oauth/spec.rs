@@ -128,6 +128,22 @@ impl Spec {
         matches!(self.vendor, Vendor::Hf | Vendor::Entra | Vendor::Vertex)
     }
 
+    pub(super) fn models_dev_key(self) -> Option<&'static str> {
+        // Match the exact service, not another endpoint with the same brand.
+        // Azure uses resource-specific deployment IDs, not catalogue model IDs.
+        match self.vendor {
+            Vendor::Router => Some("openrouter"),
+            Vendor::Copilot => Some("github-copilot"),
+            Vendor::Hf => Some("huggingface"),
+            Vendor::Kimi => Some("kimi-code-plan-cn"), // api.kimi.com, not kimi.ai
+            Vendor::Claude => Some("anthropic"),
+            Vendor::Vertex => Some("google-vertex"),
+            Vendor::Codex | Vendor::Qwen | Vendor::Entra | Vendor::Gemini | Vendor::Antigravity => {
+                None
+            }
+        }
+    }
+
     pub fn unofficial(self) -> bool {
         !self.registration() && self.vendor != Vendor::Router
     }

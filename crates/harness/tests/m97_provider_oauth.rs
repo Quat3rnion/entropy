@@ -15,7 +15,14 @@ const DEVICE: &str = "mock-oauth-device-never-serialized";
 const CLIENT_SECRET: &str = "mock-app-secret-never-serialized";
 
 fn fixture() -> (Api, String) {
-    let controller = Controller::open_fixture(&Controller::scratch("m97-oauth"), 1).unwrap();
+    fixture_with_catalogue(json!({"fixture":{"models":{}}}))
+}
+
+fn fixture_with_catalogue(catalogue: Value) -> (Api, String) {
+    let dir = Controller::scratch("m97-oauth");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("models-dev.json"), catalogue.to_string()).unwrap();
+    let controller = Controller::open_fixture(&dir, 1).unwrap();
     controller
         .auth
         .set_password("operator", Role::Operator, "m97-operator-test")
@@ -52,7 +59,7 @@ fn start(api: &Api, token: &str, preset: &str) -> Value {
         "POST",
         &format!("{BASE}/start"),
         json!({
-            "preset":preset, "name":preset, "model":"model", "callback_uri":CALLBACK,
+            "preset":preset, "name":preset, "callback_uri":CALLBACK,
             "resource":"azure-resource", "project":"cloud-project",
         }),
     )
@@ -108,7 +115,7 @@ fn only_an_operator_can_start_provider_sign_in() {
         .unwrap()
         .unwrap();
     let path = "/api/providers/oauth/start";
-    let input = json!({"preset":"openrouter","name":"OpenRouter","model":"openrouter/auto",
+    let input = json!({"preset":"openrouter","name":"OpenRouter",
         "callback_uri":"https://panel.example/api/providers/oauth/callback"})
     .to_string();
     assert_eq!(api.handle("POST", path, &input).0, 401);
@@ -126,6 +133,231 @@ fn only_an_operator_can_start_provider_sign_in() {
 }
 
 #[test]
+fn new_sign_in_adds_the_authenticated_catalogue_without_a_default() {
+    let (listing_started, started) = std::sync::mpsc::channel();
+    let (release_listing, released) = std::sync::mpsc::channel();
+    let mut first = true;
+    let origin = mock(move |path, _, request| match path {
+        "/api/v1/auth/keys" => (200, json!({"key":ACCESS})),
+        "/api/v1/models/user" => {
+            assert!(request
+                .headers()
+                .iter()
+                .any(|header| header.field.equiv("Authorization")
+                    && header.value.as_str() == format!("Bearer {ACCESS}")));
+            if std::mem::take(&mut first) {
+                listing_started.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            (
+                200,
+                json!({"data":[
+                    {"id":"vendor/z-next","architecture":{"output_modalities":["text"]}},
+                    {"id":"vendor/embed","architecture":{"output_modalities":["embeddings"]}},
+                    {"id":"vendor/a-chat","architecture":{"output_modalities":["text"]}},
+                    {"id":ACCESS},
+                ]}),
+            )
+        }
+        _ => panic!("unexpected OAuth request {path}"),
+    });
+    let (api, operator) = fixture_with_catalogue(json!({
+        "openrouter":{"models":{"fallback-only":{}}}
+    }));
+    let api = api.with_provider_oauth_mock(&origin);
+    let pending = ok(
+        &api,
+        &operator,
+        "POST",
+        &format!("{BASE}/start"),
+        json!({"preset":"openrouter", "callback_uri":CALLBACK}),
+    );
+    let authorize = Url::parse(pending["authorize_url"].as_str().unwrap()).unwrap();
+    let redirect = authorize
+        .query_pairs()
+        .find(|(key, _)| key == "callback_url")
+        .unwrap()
+        .1;
+    let callback = format!(
+        "{BASE}/callback?{}&code=valid",
+        Url::parse(&redirect).unwrap().query().unwrap()
+    );
+    let attempt = format!("{BASE}/attempts/{}", id(&pending));
+    let providers = || ok(&api, &operator, "GET", "/api/providers", Value::Null);
+    let (status, message) = std::thread::scope(|scope| {
+        let request = scope.spawn(|| api.handle("GET", &callback, ""));
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(providers(), json!([]));
+        assert_eq!(
+            ok(&api, &operator, "GET", &attempt, Value::Null)["status"],
+            "pending"
+        );
+        release_listing.send(()).unwrap();
+        request.join().unwrap()
+    });
+    assert_eq!(status, 200, "{message}");
+    assert!(message.contains("Provider connected"));
+
+    let complete = ok(&api, &operator, "GET", &attempt, Value::Null);
+    assert_eq!(complete["status"], "complete");
+    assert_eq!(complete["model_source"], "provider");
+    assert_eq!(
+        complete["models"],
+        json!(["vendor/a-chat", "vendor/z-next"])
+    );
+    assert_eq!(providers()[0]["id"], complete["provider_id"]);
+    assert_eq!(providers()[0]["model"], "");
+    assert_eq!(providers()[0]["models"], complete["models"]);
+    assert_eq!(providers()[0]["model_source"], "provider");
+    let provider_id = complete["provider_id"].as_str().unwrap();
+    api.controller
+        .auth
+        .set_password("admin", Role::Admin, "m97-admin-test")
+        .unwrap();
+    let admin = api
+        .controller
+        .auth
+        .authenticate("admin", "m97-admin-test")
+        .unwrap()
+        .unwrap();
+    for operation in ["test", "models/refresh"] {
+        let result = ok(
+            &api,
+            &admin.token,
+            "POST",
+            &format!("/api/providers/{provider_id}/{operation}"),
+            Value::Null,
+        );
+        assert_eq!(result["ok"], true);
+        assert_eq!(providers()[0]["model"], "");
+        assert_eq!(providers()[0]["models"], complete["models"]);
+    }
+
+    api.controller
+        .auth
+        .set_password("other", Role::Operator, "m97-other-test")
+        .unwrap();
+    let other = api
+        .controller
+        .auth
+        .authenticate("other", "m97-other-test")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        call(&api, &other.token, "GET", &attempt, Value::Null).0,
+        404
+    );
+    assert_eq!(api.handle("GET", &callback, "").0, 400);
+    assert_eq!(providers().as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn unavailable_catalogue_uses_only_a_relevant_cache_or_adds_nothing() {
+    let origin = mock(|path, _, _| match path {
+        "/api/v1/auth/keys" => (200, json!({"key":ACCESS})),
+        "/api/v1/models/user" => (503, json!({"error":ACCESS})),
+        _ => panic!("unexpected OAuth request {path}"),
+    });
+    for catalogue_has_openrouter in [true, false] {
+        let mut catalogue = json!({"openai":{"models":{"unrelated-chat":{}}}});
+        if catalogue_has_openrouter {
+            catalogue["openrouter"] = json!({"models":{
+                "vendor/second":{"modalities":{"output":["text"]}},
+                "vendor/no-price":{},
+                "vendor/image":{"modalities":{"output":["image"]}},
+            }});
+        }
+        let (api, operator) = fixture_with_catalogue(catalogue);
+        let api = api.with_provider_oauth_mock(&origin);
+        let pending = start(&api, &operator, "openrouter");
+        let authorize = Url::parse(pending["authorize_url"].as_str().unwrap()).unwrap();
+        let redirect = authorize
+            .query_pairs()
+            .find(|(k, _)| k == "callback_url")
+            .unwrap()
+            .1;
+        let response = ok(
+            &api,
+            &operator,
+            "POST",
+            &format!("{BASE}/attempts/{}/paste", id(&pending)),
+            json!({"redirect":format!("{redirect}&code=test")}),
+        );
+        let providers = ok(&api, &operator, "GET", "/api/providers", Value::Null);
+        if catalogue_has_openrouter {
+            assert_eq!(response["status"], "complete");
+            assert_eq!(response["model_source"], "models.dev");
+            assert_eq!(
+                response["models"],
+                json!(["vendor/no-price", "vendor/second"])
+            );
+            assert_eq!(providers[0]["models"], response["models"]);
+            assert_eq!(providers[0]["model"], "");
+            assert_eq!(providers[0]["model_source"], "models.dev");
+
+            let project = api
+                .controller
+                .board
+                .create_project("OAuth readiness")
+                .unwrap();
+            let readiness = || ok(&api, &operator, "GET", "/api/readiness", Value::Null);
+            let check = readiness();
+            let step = |id| {
+                check["steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|step| step["id"] == id)
+                    .unwrap()
+            };
+            assert_eq!(step("models")["done"], true);
+            assert!(step("models")["detail"]
+                .as_str()
+                .unwrap()
+                .contains("models.dev"));
+            assert_eq!(step("route")["done"], false);
+            assert!(step("route")["detail"]
+                .as_str()
+                .unwrap()
+                .contains("orchestrator"));
+            assert_eq!(check["ready"], false);
+
+            api.controller
+                .auth
+                .set_password("admin", Role::Admin, "m97-route-test")
+                .unwrap();
+            let admin = api
+                .controller
+                .auth
+                .authenticate("admin", "m97-route-test")
+                .unwrap()
+                .unwrap();
+            for key in ["review", "orchestrator"] {
+                let (status, result) = call(
+                    &api,
+                    &admin.token,
+                    "POST",
+                    "/api/model-routes",
+                    json!({
+                        "key":key, "project_id":project.id,
+                        "primary":{"provider_id":response["provider_id"],"model":"vendor/second"}, "fallbacks":[],
+                    }),
+                );
+                assert_eq!(status, 201, "{result}");
+                assert_eq!(readiness()["ready"], key == "orchestrator");
+            }
+        } else {
+            assert_eq!(providers, json!([]));
+            assert_eq!(response["status"], "failed");
+            assert!(response["message"]
+                .as_str()
+                .unwrap()
+                .contains("Sign-in succeeded, but no chat model catalogue"));
+        }
+    }
+}
+
+#[test]
 fn pkce_callback_and_paste_check_state_and_consume_the_attempt_once() {
     let challenges = Arc::new(Mutex::new(
         std::collections::HashMap::<String, String>::new(),
@@ -134,6 +366,9 @@ fn pkce_callback_and_paste_check_state_and_consume_the_attempt_once() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let count = calls.clone();
     let origin = mock(move |path, body, _| {
+        if path == "/api/v1/models/user" {
+            return (200, json!({"data":[{"id":"vendor/mock"}]}));
+        }
         assert_eq!(path, "/api/v1/auth/keys");
         let value: Value = serde_json::from_str(body).unwrap();
         let code = value["code"].as_str().unwrap();
@@ -237,6 +472,14 @@ fn device_poll_honors_pending_slow_down_expiry_and_denial() {
     let mut issued = 0;
     let mut polls = 0;
     let origin = mock(move |path, raw, req| {
+        if path == "/v1/models" {
+            assert!(req
+                .headers()
+                .iter()
+                .any(|header| header.field.equiv("Authorization")
+                    && header.value.as_str() == format!("Bearer {ACCESS}")));
+            return (200, json!({"data":[{"id":"vendor/mock"}]}));
+        }
         let data = form(raw);
         assert_eq!(data["client_id"], "fixture-hf-client");
         assert!(req
@@ -292,7 +535,7 @@ fn device_poll_honors_pending_slow_down_expiry_and_denial() {
             "POST",
             &format!("{BASE}/start"),
             json!({
-                "preset":"hugging_face","model":"m"
+                "preset":"hugging_face"
             })
         )
         .1["error"],
@@ -343,6 +586,8 @@ fn device_poll_honors_pending_slow_down_expiry_and_denial() {
     assert!(times[2].duration_since(times[1]) >= Duration::from_secs(6));
     assert_eq!(progress(&denied)["status"], "denied");
     assert_eq!(progress(&expired)["status"], "expired");
+    let providers = ok(&api, &operator, "GET", "/api/providers", Value::Null);
+    assert_eq!(providers.as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -384,7 +629,9 @@ fn refresh_is_single_flight_and_failure_expires_the_sign_in_without_fallback() {
             _ => panic!("unexpected fixture request"),
         }
     });
-    let (api, operator) = fixture();
+    let (api, operator) = fixture_with_catalogue(json!({
+        "google-vertex":{"models":{"gemini-test":{}}}
+    }));
     let api = api.with_provider_oauth_mock(&origin);
     ok(
         &api,
@@ -563,6 +810,28 @@ fn cli_device_specs_use_the_vendors_current_grants() {
                 );
                 (200, Value::Null)
             }
+            "/backend-api/codex/models?client_version=0.99.0" => {
+                assert!(req
+                    .headers()
+                    .iter()
+                    .any(|header| header.field.equiv("Authorization")
+                        && header.value.as_str() == format!("Bearer {ACCESS}")));
+                (
+                    200,
+                    json!({"models":[{"slug":"codex/chat-next","context_window":272000}]}),
+                )
+            }
+            "/models"
+            | "/compatible-mode/v1/models"
+            | "/coding/v1/models"
+            | "/openai/v1/models" => {
+                assert!(req
+                    .headers()
+                    .iter()
+                    .any(|header| header.field.equiv("Authorization")
+                        && header.value.as_str() == format!("Bearer {ACCESS}")));
+                (200, json!({"data":[{"id":"vendor/mock"}]}))
+            }
             "/11111111-2222-3333-4444-555555555555/oauth2/v2.0/devicecode" => {
                 assert_eq!(
                     body,
@@ -611,6 +880,10 @@ fn cli_device_specs_use_the_vendors_current_grants() {
             std::thread::sleep(Duration::from_millis(50));
         };
         let provider = result["provider_id"].as_str().unwrap();
+        assert_eq!(result["model_source"], "provider");
+        if preset == "codex" {
+            assert_eq!(result["models"], json!(["codex/chat-next"]));
+        }
         assert_eq!(
             api.controller
                 .providers
@@ -676,6 +949,12 @@ fn vendor_paste_flows_use_fixed_redirects_and_gemini_onboards() {
                     json!({"done":true,"response":{"cloudaicompanionProject":{"id":"fixture-project"}}}),
                 );
             }
+            "/v1/models?limit=1000" => {
+                return (
+                    200,
+                    json!({"data":[{"id":"claude-test"}], "has_more":false}),
+                )
+            }
             _ => panic!("Unexpected vendor paste request"),
         }
         (
@@ -692,7 +971,7 @@ fn vendor_paste_flows_use_fixed_redirects_and_gemini_onboards() {
             "POST",
             &format!("{BASE}/start"),
             json!({
-                "preset":"claude","model":"mock-model"
+                "preset":"claude"
             })
         )
         .0,
@@ -706,7 +985,34 @@ fn vendor_paste_flows_use_fixed_redirects_and_gemini_onboards() {
         json!({"enabled":true}),
     );
     for preset in ["gemini-cli", "claude"] {
-        let attempt = start(&api, &operator, preset);
+        let attempt = if preset == "gemini-cli" {
+            // Code Assist has no catalog listing in this adapter. An existing
+            // provider can reconnect without changing its configured model.
+            let existing = api
+                .controller
+                .providers
+                .create_with_protocol(
+                    "Gemini",
+                    harness::provider_config::ProviderKind::Hosted,
+                    "gemini-pinned",
+                    Some("https://cloudcode-pa.googleapis.com"),
+                    harness::provider_config::AuthSource::OAuth {
+                        preset: preset.into(),
+                        context: None,
+                    },
+                    harness::provider_config::ProviderProtocol::Gemini,
+                )
+                .unwrap();
+            ok(
+                &api,
+                &operator,
+                "POST",
+                &format!("{BASE}/start"),
+                json!({"preset":preset, "provider_id":existing.id}),
+            )
+        } else {
+            start(&api, &operator, preset)
+        };
         assert_eq!(attempt["paste_code"], true);
         let authorize = Url::parse(attempt["authorize_url"].as_str().unwrap()).unwrap();
         let code = if preset == "claude" {
@@ -729,7 +1035,14 @@ fn vendor_paste_flows_use_fixed_redirects_and_gemini_onboards() {
         assert_eq!(result["status"], "complete", "{result}");
     }
     let list = ok(&api, &operator, "GET", "/api/providers", Value::Null);
-    assert_eq!(list[1]["auth"]["context"], "fixture-project");
+    let gemini = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Gemini")
+        .unwrap();
+    assert_eq!(gemini["auth"]["context"], "fixture-project");
+    assert_eq!(gemini["model"], "gemini-pinned");
 }
 
 #[test]
@@ -739,8 +1052,15 @@ fn model_echoes_cannot_put_oauth_credentials_in_chat_or_the_transcript() {
             if path == "/api/v1/auth/keys" {
                 return (200, json!({"key":ACCESS}));
             }
+            if path == "/api/v1/models/user" {
+                return (200, json!({"data":[{"id":"vendor/mock"}]}));
+            }
             assert_eq!(path, "/chat/completions");
             assert!(!raw.contains(ACCESS));
+            assert_eq!(
+                serde_json::from_str::<Value>(raw).unwrap()["model"],
+                "vendor/mock"
+            );
             assert!(req.headers().iter().any(|h| h.field.equiv("Authorization")
                 && h.value.as_str() == format!("Bearer {ACCESS}")));
             (
@@ -818,12 +1138,33 @@ fn model_echoes_cannot_put_oauth_credentials_in_chat_or_the_transcript() {
         400
     );
     api.controller.providers.upsert(&provider).unwrap();
+    for body in [
+        json!({"project_id":p.id,"session_id":session.id,"input":"without default"}),
+        json!({"provider_id":id,"project_id":p.id,"session_id":session.id,"input":"without default"}),
+    ] {
+        let (_, result) = call(&api, &operator, "POST", "/api/chat", body);
+        assert_ne!(result["text"], "mock model echoed [redacted]");
+    }
+    assert_eq!(
+        call(
+            &api,
+            &session_admin.token,
+            "POST",
+            "/api/model-routes",
+            json!({
+                "key":"orchestrator","project_id":p.id,
+            "primary":{"provider_id":id,"model":"vendor/mock"}, "fallbacks":[],
+            })
+        )
+        .0,
+        201
+    );
     let result = ok(
         &api,
         &operator,
         "POST",
         "/api/chat",
-        json!({"provider_id":id,"project_id":p.id,"session_id":session.id,"input":"hello"}),
+        json!({"project_id":p.id,"session_id":session.id,"input":"hello"}),
     );
     assert_eq!(result["text"], "mock model echoed [redacted]");
     let transcript = ok(

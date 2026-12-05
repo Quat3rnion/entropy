@@ -30,7 +30,7 @@ use crate::orchestrator::{self, OrchestratorAction};
 use crate::otlp::OtlpExporter;
 use crate::overrides::OverrideStore;
 use crate::plugin_api::PluginStore;
-use crate::provider_config::{AuthStatus, ProviderConfig, ProviderStore};
+use crate::provider_config::{AuthStatus, ModelSource, ProviderConfig, ProviderStore};
 use crate::registry_index::{RegistryEndpoints, RegistryIndex};
 use crate::run_context::{RunContext, RunIdentity};
 use crate::run_wiring::RunWiring;
@@ -1305,16 +1305,51 @@ impl Controller {
         let providers = self.providers.list().unwrap_or_default();
         let enabled: Vec<_> = providers.iter().filter(|p| p.enabled).collect();
         let discovered = enabled.iter().any(|p| !p.models.is_empty());
-        let usable = self.chat_provider("", None, None).is_some()
-            || enabled.iter().any(|p| {
-                matches!(
-                    self.providers.auth_status(&p.id),
-                    Ok(crate::provider_config::AuthStatus::Present)
-                        | Ok(crate::provider_config::AuthStatus::NotRequired)
-                )
-            });
+        let cached_models = enabled
+            .iter()
+            .any(|p| !p.models.is_empty() && p.model_source == Some(ModelSource::ModelsDev));
+        let auth_ready = |p: &ProviderConfig| {
+            matches!(
+                self.providers.auth_status(&p.id),
+                Ok(AuthStatus::Present | AuthStatus::NotRequired)
+            )
+        };
+        let usable =
+            self.chat_provider("", None, None).is_some() || enabled.iter().any(|p| auth_ready(p));
         let projects = self.board.projects().unwrap_or_default();
         let routes = self.routes.list(None).unwrap_or_default();
+        let unpinned_oauth = enabled
+            .iter()
+            .any(|p| p.auth.oauth_preset().is_some() && p.model.trim().is_empty());
+        let route_ready = if unpinned_oauth {
+            enabled
+                .iter()
+                .any(|p| !p.model.trim().is_empty() && auth_ready(p))
+                || routes.iter().any(|route| {
+                    let applicable = (route.key == "orchestrator" && route.project_id.is_none())
+                        || projects.iter().any(|project| {
+                            (route.key == "orchestrator" || route.key == project.id)
+                                && route
+                                    .project_id
+                                    .as_deref()
+                                    .is_none_or(|id| id == project.id)
+                        });
+                    applicable
+                        && std::iter::once(&route.primary)
+                            .chain(&route.fallbacks)
+                            .any(|target| {
+                                !target.model.trim().is_empty()
+                                    && enabled.iter().any(|p| {
+                                        p.id == target.provider_id
+                                            && auth_ready(p)
+                                            && (!p.model.trim().is_empty()
+                                                || p.models.contains(&target.model))
+                                    })
+                            })
+                })
+        } else {
+            usable && (!routes.is_empty() || enabled.len() == 1)
+        };
         let skills = self
             .extensions
             .list(None, Some(crate::extension_catalog::ExtensionKind::Skill))
@@ -1336,7 +1371,9 @@ impl Controller {
                 "models",
                 "Discover models",
                 discovered,
-                if discovered {
+                if cached_models {
+                    "The model lists include cached models.dev entries. These entries are not verified for your account.".to_string()
+                } else if discovered {
                     "A provider reported its models.".to_string()
                 } else {
                     "Run Test on a provider so its models are listed.".to_string()
@@ -1346,8 +1383,11 @@ impl Controller {
             step(
                 "route",
                 "Choose the orchestrator model",
-                usable && (!routes.is_empty() || enabled.len() == 1),
-                if routes.is_empty() {
+                route_ready,
+                if unpinned_oauth && !route_ready {
+                    "Add a model route named orchestrator and select one of the listed models."
+                        .to_string()
+                } else if routes.is_empty() {
                     "Optional with one provider. Add a model route named orchestrator to pin a model and fallbacks.".to_string()
                 } else {
                     format!("{} model route(s).", routes.len())
@@ -2040,11 +2080,20 @@ impl Controller {
             .get(id)
             .map_err(|err| err.to_string())?
             .ok_or_else(|| format!("no provider {id}"))?;
-        let secret = self
-            .providers
-            .resolve_secret(id)
-            .map_err(|err| err.to_string())?;
-        let probe = chat_model::probe(&provider, secret.as_deref());
+        let oauth = provider.auth.oauth_preset().is_some();
+        let probe = if oauth {
+            let tokens = self
+                .providers
+                .oauth_credential(&provider)
+                .map_err(|err| err.to_string())?;
+            chat_model::probe_oauth(&self.providers, &provider, &tokens)
+        } else {
+            let secret = self
+                .providers
+                .resolve_secret(id)
+                .map_err(|err| err.to_string())?;
+            chat_model::probe(&provider, secret.as_deref())
+        };
         if !probe.ok {
             return Ok(probe);
         }
@@ -2112,7 +2161,13 @@ impl Controller {
                     .or_insert_with(|| modalities.clone());
             }
         }
-        let default = if refresh && !probe.models.contains(&current.model) {
+        if oauth {
+            current.model_source = Some(ModelSource::Provider);
+        }
+        let default = if refresh
+            && !(oauth && current.model.trim().is_empty())
+            && !probe.models.contains(&current.model)
+        {
             probe.models.first().map(String::as_str)
         } else {
             None
@@ -2142,22 +2197,10 @@ impl Controller {
         provider_id: Option<&str>,
         route_key: Option<&str>,
     ) -> Option<(ProviderConfig, Vec<ModelTarget>)> {
-        let usable = |provider: &ProviderConfig| -> bool {
-            provider.enabled
-                && matches!(
-                    self.providers.auth_status(&provider.id),
-                    Ok(AuthStatus::Present) | Ok(AuthStatus::NotRequired)
-                )
-        };
         if let Some(id) = provider_id {
             return self
-                .providers
-                .get(id)
-                .ok()
-                .flatten()
-                .filter(|provider| {
-                    usable(provider) || (provider.enabled && provider.auth.oauth_preset().is_some())
-                })
+                .explicit_model_provider(id)
+                .filter(|provider| !provider.model.trim().is_empty())
                 .map(|provider| (provider, Vec::new()));
         }
         let mut keys: Vec<&str> = Vec::new();
@@ -2167,6 +2210,18 @@ impl Controller {
         keys.push("orchestrator");
         keys.push(project_id);
         self.routed_targets(project_id, &keys)
+    }
+
+    /// Get a provider for an explicit target that can supply its own model.
+    fn explicit_model_provider(&self, id: &str) -> Option<ProviderConfig> {
+        self.providers.get(id).ok().flatten().filter(|provider| {
+            provider.enabled
+                && (provider.auth.oauth_preset().is_some()
+                    || matches!(
+                        self.providers.auth_status(&provider.id),
+                        Ok(AuthStatus::Present | AuthStatus::NotRequired)
+                    ))
+        })
     }
 
     fn command_targets(
@@ -2216,7 +2271,7 @@ impl Controller {
         };
         let mut targets = std::iter::once(primary).chain(fallbacks);
         let provider = targets.find_map(|target| {
-            let mut provider = self.chat_provider(project, Some(&target.provider_id), None)?;
+            let mut provider = self.explicit_model_provider(&target.provider_id)?;
             if local_only && provider.kind != crate::provider_config::ProviderKind::Local
                 || provider.endpoint.as_deref().is_none_or(str::is_empty)
             {
@@ -2327,8 +2382,8 @@ impl Controller {
         }
         let mut targets = std::iter::once(route.primary).chain(route.fallbacks);
         let provider = targets.find_map(|target| {
-            self.chat_targets(project_id, Some(&target.provider_id), None)
-                .map(|(mut provider, _)| {
+            self.explicit_model_provider(&target.provider_id)
+                .map(|mut provider| {
                     provider.model = target.model;
                     provider
                 })
@@ -2397,7 +2452,7 @@ impl Controller {
             .filter(&usable)
             .find_map(|mut provider| {
                 if model.is_empty() || provider.id == model || provider.model == model {
-                    return Some(provider);
+                    return (!provider.model.trim().is_empty()).then_some(provider);
                 }
                 let model_id = model
                     .strip_prefix(&format!("{}/", provider.id))

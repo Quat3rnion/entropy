@@ -117,6 +117,13 @@ pub struct Match {
 struct CatalogModel {
     cost: Option<Price>,
     limit: Option<Limit>,
+    modalities: Option<CatalogModalities>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CatalogModalities {
+    input: Option<Vec<String>>,
+    output: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -128,6 +135,7 @@ struct CatalogProvider {
 #[derive(Debug, Default)]
 struct PriceBook {
     providers: BTreeMap<String, BTreeMap<String, Price>>,
+    chat_models: BTreeMap<String, Vec<String>>,
     hosts: BTreeMap<String, Vec<String>>,
     models_known: usize,
 }
@@ -149,6 +157,24 @@ impl PriceBook {
                 .keys()
                 .filter(|id| !id.starts_with("capability:"))
                 .count();
+            let chat = provider
+                .models
+                .iter()
+                .filter(|(id, model)| {
+                    !id.trim().is_empty()
+                        && !id.starts_with("capability:")
+                        && !id.contains(char::is_control)
+                        && model.modalities.as_ref().is_none_or(|m| {
+                            [&m.input, &m.output].into_iter().all(|modalities| {
+                                modalities.as_ref().is_none_or(|modalities| {
+                                    modalities.iter().any(|kind| kind == "text")
+                                })
+                            })
+                        })
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            result.chat_models.insert(id.clone(), chat);
             let models = provider
                 .models
                 .into_iter()
@@ -338,6 +364,19 @@ impl Pricing {
             providers_known: cached.book.providers.len(),
             models_known: cached.book.models_known,
         }
+    }
+
+    /// Read the exact provider entry from the existing cache, including
+    /// models without advertised prices. Never starts a network refresh.
+    pub(crate) fn cached_chat_models(&self, provider: &str) -> Vec<String> {
+        self.cached
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .book
+            .chat_models
+            .get(provider)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn refresh_if_stale(&self) {

@@ -12,9 +12,9 @@
   let {open = $bindable(false), onChanged, onKey} = $props();
   let presets = $state(null), settings = $state(null);
   let error = $state(''), notice = $state(''), busy = $state(false);
-  let choice = $state(''), name = $state(''), model = $state(''), resource = $state(''), project = $state('');
+  let choice = $state(''), name = $state(''), resource = $state(''), project = $state('');
   let client = $state(''), secret = $state(''), tenant = $state(''), callback = $state('');
-  let attempt = $state(null), pasted = $state(''), retry = $state(null);
+  let attempt = $state(null), pasted = $state(''), retry = $state(null), closeButton = $state();
   const route = '/providers/oauth';
   const callbackPath = '/api/providers/oauth/callback';
   const preset = $derived(presets?.find(p => p.id === choice));
@@ -70,7 +70,7 @@
     return () => { cancelled = true; clearTimeout(timer); };
   });
   function choose(id) {
-    choice = id; name = presets?.find(p => p.id === id)?.name ?? ''; model = '';
+    choice = id; name = presets?.find(p => p.id === id)?.name ?? '';
     resource = ''; project = ''; client = ''; secret = ''; tenant = ''; retry = null;
     callback = defaultCallback();
     error = ''; notice = ''; attempt = null; pasted = '';
@@ -78,9 +78,13 @@
   async function progress(next) {
     attempt = next;
     if (next.status === 'complete') {
-      notice = 'Provider connected.';
-      retry = null;
+      const count = Array.isArray(next.models) ? next.models.length : null;
+      const source = next.model_source === 'provider' ? 'from the provider' : next.model_source === 'models.dev'
+        ? 'from the models.dev catalogue (not verified for this account)' : '';
+      notice = retry || count === null ? 'Provider connected.' :
+        `Provider added with ${count} ${count === 1 ? 'model' : 'models'}${source ? ` ${source}` : ''}. Inference was not tested.`;
       await onChanged?.();
+      closeButton?.focus();
     }
   }
   async function act(action) {
@@ -93,7 +97,7 @@
   const start = () => act(async () => {
     pasted = ''; attempt = null;
     await progress(await post(`${route}/start`, {
-      preset: choice, name, model, resource, project, provider_id: retry?.id,
+      preset: choice, name, resource, project, provider_id: retry?.id,
       callback_uri: callback,
     }, 16000));
   });
@@ -123,7 +127,7 @@
     const id = p.auth?.preset ?? 'gemini-cli';
     open = true;
     if (!presets) await load();
-    choose(id); retry = p; name = p.name; model = p.model; show();
+    choose(id); retry = p; name = p.name; show();
   }
   async function copy(text, what) {
     try { await navigator.clipboard.writeText(text); notice = `Copied: ${what}.`; }
@@ -133,14 +137,14 @@
 
 {#if open}
 <section class="panel" id="provider-sign-in" aria-labelledby="provider-sign-in-title">
-  <header><h2 id="provider-sign-in-title">{retry ? `Sign in to ${retry.name} again` : preset ? `Sign in to ${preset.name}` : 'Provider sign-in'}</h2>
-    <button type="button" class="btn small ghost" onclick={() => { open = false; attempt = null; retry = null; }}>Close</button>
+  <header><h2 id="provider-sign-in-title">{attempt?.status === 'complete' ? 'Sign-in complete' : retry ? `Sign in to ${retry.name} again` : preset ? `Sign in to ${preset.name}` : 'Provider sign-in'}</h2>
+    <button type="button" bind:this={closeButton} class="btn small ghost" onclick={() => { open = false; attempt = null; retry = null; document.querySelector('[data-add-provider]')?.focus(); }}>Close</button>
   </header>
   <div class="body stack">
     {#if denied}<p class="hint">Sign in to Entropy as an operator to manage provider sign-in. If panel sign-in is off, turn it on in Control Center, Access.</p>{/if}
     {#if error}{@const pe = plainError(error)}<div class="note bad" role="alert"><p>{pe.text}</p><div class="cluster">{#if !presets}<button class="btn small" onclick={load}>Retry</button>{/if}<ErrorDetails detail={pe.detail} /></div></div>{/if}
-    {#if notice}<p class="note" role="status">{notice}</p>{/if}
-    {#if open}
+    {#if notice}<p class="note" class:ok={attempt?.status === 'complete'} role="status">{notice}</p>{/if}
+    {#if attempt?.status !== 'complete'}
       <div class="form narrow" id="provider-oauth-form">
         <p class="hint">The controller stores tokens encrypted. This panel never receives them.</p>
         <p class="note warn">Agents can send requests with this credential when they use this provider. They cannot read the credential.</p>
@@ -186,12 +190,12 @@
           {/if}
           {#if !retry}
             <label class="field"><span>Provider name</span><input bind:value={name} autocomplete="off"></label>
-            <label class="field"><span>Model</span><input bind:value={model} autocomplete="off"></label>
+            <p class="hint">After sign-in, the controller adds this provider with its model list. It does not choose a default model.</p>
             {#if choice === 'entra'}<label class="field"><span>Azure OpenAI resource name</span><input bind:value={resource} autocomplete="off"></label>{/if}
             {#if choice === 'google_vertex'}<label class="field"><span>Google Cloud project ID</span><input bind:value={project} autocomplete="off"></label>{/if}
             {#if choice === 'gemini-cli' || choice === 'gemini_cli'}<label class="field"><span>Google Cloud project ID (if required by your account)</span><input bind:value={project} autocomplete="off"></label>{/if}
           {:else}<p>Connect {retry.name} again.</p>{/if}
-          <button class="btn primary" disabled={busy || denied || !model.trim() || needsApp || claudeOff || attempt?.status === 'pending'} onclick={start}>
+          <button class="btn primary" disabled={busy || denied || needsApp || claudeOff || attempt?.status === 'pending'} onclick={start}>
             {retry ? 'Start sign-in again' : 'Start sign-in'}</button>
         {/if}
         {#if attempt?.status === 'pending' && attempt.method === 'device'}

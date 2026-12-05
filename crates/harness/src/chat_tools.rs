@@ -348,6 +348,9 @@ fn converse_with(
     tools: &[Value],
     sink: &mut dyn FnMut(ChatEvent),
 ) -> Result<Turn, ChatModelError> {
+    if provider.auth.oauth_preset().is_some() && provider.model.trim().is_empty() {
+        return Err(ChatModelError::MissingModel);
+    }
     let endpoint = provider
         .endpoint
         .as_deref()

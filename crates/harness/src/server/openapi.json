@@ -1792,6 +1792,21 @@
             ],
             "type": "string"
           },
+          "model_source": {
+            "description": "Provider-reported models, or cached models.dev models that were not verified for this account.",
+            "enum": [
+              "provider",
+              "models.dev"
+            ],
+            "type": "string"
+          },
+          "models": {
+            "description": "The saved chat model list, when available. Sign-in does not choose a default model.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "paste_code": {
             "type": "boolean"
           },
@@ -1869,10 +1884,6 @@
           "callback_uri": {
             "description": "OpenRouter controller callback URL (HTTPS or loopback HTTP).",
             "format": "uri",
-            "type": "string"
-          },
-          "model": {
-            "description": "Required for new providers.",
             "type": "string"
           },
           "name": {

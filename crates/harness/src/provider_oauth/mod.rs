@@ -5,7 +5,10 @@ pub(crate) mod inference;
 mod spec;
 
 use crate::auth::{AuthStore, Role};
-use crate::provider_config::{AuthSource, ProviderConfig, ProviderKind, ProviderStore};
+use crate::pricing::Pricing;
+use crate::provider_config::{
+    AuthSource, ModelSource, ProviderConfig, ProviderKind, ProviderStore,
+};
 use crate::provider_presets::{self, AuthFlow};
 use crate::secret_store::EncryptedSecret;
 use grant::{browser_url, challenge, random, Poll};
@@ -107,6 +110,7 @@ pub(crate) enum Error {
     Network,
     Protocol,
     Rejected,
+    NoModels,
     Expired,
     Denied,
     Missing,
@@ -121,6 +125,9 @@ impl std::fmt::Display for Error {
             Self::Network => "The controller could not reach the sign-in service.",
             Self::Protocol => "The sign-in service returned an invalid response.",
             Self::Rejected => "The sign-in service rejected the request.",
+            Self::NoModels => {
+                "Sign-in succeeded, but no chat model catalogue is available. No provider was added."
+            }
             Self::Expired => "Sign-in expired. Sign in again.",
             Self::Denied => "The provider did not approve sign-in.",
             Self::Missing => "No active sign-in was found.",
@@ -253,7 +260,6 @@ pub(crate) fn settings(store: &ProviderStore) -> Result<Value, Error> {
 pub(crate) struct Start {
     preset: String,
     name: Option<String>,
-    model: Option<String>,
     resource: Option<String>,
     project: Option<String>,
     provider_id: Option<String>,
@@ -281,7 +287,6 @@ impl Caller {
 struct Target {
     preset: String,
     name: String,
-    model: String,
     endpoint: String,
     project: Option<String>,
     existing: Option<String>,
@@ -315,7 +320,6 @@ impl Target {
             return Ok(Self {
                 preset: configured,
                 name: existing.name,
-                model: existing.model,
                 endpoint: if spec.vendor == Vendor::Gemini {
                     preset.base_url.into()
                 } else {
@@ -331,15 +335,8 @@ impl Target {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(preset.name);
-        let model = input.model.as_deref().map(str::trim).unwrap_or("");
-        if model.is_empty()
-            || name.len() > 250
-            || model.len() > 250
-            || [name, model]
-                .into_iter()
-                .any(|s| s.contains(char::is_control))
-        {
-            return Err(Error::Input("Enter a valid provider name and model."));
+        if name.len() > 250 || name.contains(char::is_control) {
+            return Err(Error::Input("Enter a valid provider name."));
         }
         let endpoint = if spec.vendor == Vendor::Entra {
             let resource = label(
@@ -380,50 +377,62 @@ impl Target {
         Ok(Self {
             preset: input.preset.clone(),
             name: name.into(),
-            model: model.into(),
             endpoint,
             project,
             existing: None,
         })
     }
 
-    fn install(
-        self,
+    fn discover(
+        &self,
         store: &ProviderStore,
+        pricing: &Pricing,
         spec: Spec,
         tokens: &Tokens,
     ) -> Result<ProviderConfig, Error> {
-        if !store.claude_oauth_allowed()? && spec.vendor == Vendor::Claude {
-            return Err(Error::Denied);
-        }
-        let auth = AuthSource::OAuth {
-            preset: self.preset,
-            context: self.project,
+        let mut provider = ProviderConfig {
+            id: format!("prv-{}", uuid::Uuid::new_v4()),
+            name: self.name.clone(),
+            kind: ProviderKind::Hosted,
+            model: String::new(),
+            endpoint: Some(self.endpoint.clone()),
+            auth: self.auth(),
+            protocol: spec.protocol,
+            models: Vec::new(),
+            model_source: None,
+            max_concurrency: None,
+            context_windows: Default::default(),
+            modalities: Default::default(),
+            models_dev_provider: None,
+            enabled: true,
         };
-        let provider = if let Some(id) = &self.existing {
-            store
-                .get(id)
-                .map_err(|_| Error::Storage)?
-                .ok_or(Error::Missing)?
-        } else {
-            store
-                .create_with_protocol(
-                    &self.name,
-                    ProviderKind::Hosted,
-                    &self.model,
-                    Some(&self.endpoint),
-                    auth.clone(),
-                    spec.protocol,
-                )
-                .map_err(|_| Error::Storage)?
-        };
-        if let Err(err) = store.install_oauth_tokens(&provider, &self.endpoint, auth, tokens) {
-            if self.existing.is_none() {
-                let _ = store.delete(&provider.id);
+        let probe = crate::chat_model::probe_oauth(store, &provider, tokens);
+        if !probe.models.is_empty() {
+            provider.models = probe.models;
+            provider.context_windows = probe.context_windows;
+            provider.modalities = probe.modalities;
+            provider.model_source = Some(ModelSource::Provider);
+        } else if let Some(key) = spec.models_dev_key() {
+            provider.models = pricing.cached_chat_models(key);
+            provider.models.retain(|id| tokens.absent_from(id));
+            // Vertex serves Gemini here, not other publishers' Model Garden
+            // APIs. Do not advertise IDs this adapter cannot address.
+            if spec.vendor == Vendor::Vertex {
+                provider.models.retain(|id| id.starts_with("gemini-"));
             }
-            return Err(err);
+            provider.model_source = Some(ModelSource::ModelsDev);
+        }
+        if provider.models.is_empty() {
+            return Err(Error::NoModels);
         }
         Ok(provider)
+    }
+
+    fn auth(&self) -> AuthSource {
+        AuthSource::OAuth {
+            preset: self.preset.clone(),
+            context: self.project.clone(),
+        }
     }
 }
 
@@ -538,7 +547,10 @@ enum Progress {
     },
     Browser(Box<Browser>),
     Exchanging,
-    Complete(String),
+    Complete {
+        provider_id: String,
+        catalogue: Option<(ModelSource, Vec<String>)>,
+    },
     Failed(Error),
 }
 
@@ -555,7 +567,10 @@ struct Attempt {
 impl Attempt {
     fn expire(&mut self) {
         if Instant::now() >= self.deadline
-            && !matches!(self.progress, Progress::Complete(_) | Progress::Failed(_))
+            && !matches!(
+                self.progress,
+                Progress::Complete { .. } | Progress::Failed(_)
+            )
         {
             self.finish(Err(Error::Expired));
         }
@@ -565,7 +580,12 @@ impl Attempt {
         self.registration = None;
         self.caller = None;
         self.progress = match result {
-            Ok(provider) => Progress::Complete(provider.id),
+            Ok(provider) => Progress::Complete {
+                provider_id: provider.id,
+                catalogue: provider
+                    .model_source
+                    .map(|source| (source, provider.models)),
+            },
             Err(error) => Progress::Failed(error),
         };
     }
@@ -585,7 +605,17 @@ impl Attempt {
                 "status":"pending", "method":"pkce", "authorize_url":browser.start_url.as_str(),
                 "paste_code":browser.paste_code,
             }),
-            Progress::Complete(provider) => json!({"status":"complete", "provider_id":provider}),
+            Progress::Complete {
+                provider_id,
+                catalogue,
+            } => {
+                let mut complete = json!({"status":"complete", "provider_id":provider_id});
+                if let Some((source, models)) = catalogue {
+                    complete["model_source"] = json!(source);
+                    complete["models"] = json!(models);
+                }
+                complete
+            }
             Progress::Failed(err) => json!({
                 "status": match err { Error::Expired => "expired", Error::Denied => "denied", _ => "failed" },
                 "message": err.to_string(),
@@ -605,7 +635,10 @@ impl Attempts {
             let now = Instant::now();
             rows.values().any(|row| {
                 row.deadline > now
-                    && !matches!(row.progress, Progress::Complete(_) | Progress::Failed(_))
+                    && !matches!(
+                        row.progress,
+                        Progress::Complete { .. } | Progress::Failed(_)
+                    )
             })
         })
     }
@@ -613,6 +646,7 @@ impl Attempts {
     pub(crate) fn start(
         self: &Arc<Self>,
         store: Arc<ProviderStore>,
+        pricing: Arc<Pricing>,
         caller: Caller,
         input: Start,
     ) -> Result<Value, Error> {
@@ -634,7 +668,12 @@ impl Attempts {
             }
             if rows
                 .values()
-                .filter(|row| !matches!(row.progress, Progress::Complete(_) | Progress::Failed(_)))
+                .filter(|row| {
+                    !matches!(
+                        row.progress,
+                        Progress::Complete { .. } | Progress::Failed(_)
+                    )
+                })
                 .count()
                 >= MAX_ATTEMPTS
                 || rows.len() >= MAX_ATTEMPTS * 4
@@ -646,7 +685,10 @@ impl Attempts {
             if target.existing.is_some()
                 && rows.values().any(|row| {
                     row.target.existing == target.existing
-                        && !matches!(row.progress, Progress::Complete(_) | Progress::Failed(_))
+                        && !matches!(
+                            row.progress,
+                            Progress::Complete { .. } | Progress::Failed(_)
+                        )
                 })
             {
                 return Err(Error::Input(
@@ -749,6 +791,7 @@ impl Attempts {
                                     let result = attempts.commit(
                                         &attempt_id,
                                         &store,
+                                        &pricing,
                                         &caller,
                                         target,
                                         spec,
@@ -798,7 +841,10 @@ impl Attempts {
     fn finish(&self, id: &str, result: Result<ProviderConfig, Error>) -> Result<Value, Error> {
         let mut rows = self.0.lock().map_err(|_| Error::Storage)?;
         let row = rows.get_mut(id).ok_or(Error::Missing)?;
-        if !matches!(row.progress, Progress::Failed(_) | Progress::Complete(_)) {
+        if !matches!(
+            row.progress,
+            Progress::Failed(_) | Progress::Complete { .. }
+        ) {
             row.finish(result);
         }
         Ok(row.view(id))
@@ -808,11 +854,15 @@ impl Attempts {
         &self,
         id: &str,
         store: &ProviderStore,
+        pricing: &Pricing,
         caller: &Caller,
         mut target: Target,
         spec: Spec,
         tokens: Tokens,
     ) -> Result<Value, Error> {
+        if !caller.allowed() {
+            return self.finish(id, Err(Error::Denied));
+        }
         if spec.vendor == Vendor::Gemini {
             match store
                 .oauth_transport
@@ -822,17 +872,40 @@ impl Attempts {
                 Err(err) => return self.finish(id, Err(err)),
             }
         }
+        // Fetch models only for a new connection, outside the global attempt
+        // lock. A reconnect never changes the configured model or catalogue.
+        let discovered = target
+            .existing
+            .is_none()
+            .then(|| target.discover(store, pricing, spec, &tokens));
         let mut rows = self.0.lock().map_err(|_| Error::Storage)?;
         let row = rows.get_mut(id).ok_or(Error::Missing)?;
-        if matches!(row.progress, Progress::Failed(_) | Progress::Complete(_)) {
+        row.expire();
+        if matches!(
+            row.progress,
+            Progress::Failed(_) | Progress::Complete { .. }
+        ) {
             return Ok(row.view(id));
         }
         let result = if !caller.allowed() {
             Err(Error::Denied)
-        } else if Instant::now() >= row.deadline {
-            Err(Error::Expired)
         } else {
-            target.install(store, spec, &tokens)
+            (|| {
+                if spec.vendor == Vendor::Claude && !store.claude_oauth_allowed()? {
+                    return Err(Error::Denied);
+                }
+                if let Some(discovered) = discovered {
+                    let provider = discovered?;
+                    store.add_oauth_provider(&provider, &tokens)?;
+                    return Ok(provider);
+                }
+                let provider = store
+                    .get(target.existing.as_deref().ok_or(Error::Missing)?)
+                    .map_err(|_| Error::Storage)?
+                    .ok_or(Error::Missing)?;
+                store.install_oauth_tokens(&provider, &target.endpoint, target.auth(), &tokens)?;
+                Ok(provider)
+            })()
         };
         row.finish(result);
         Ok(row.view(id))
@@ -846,7 +919,10 @@ impl Attempts {
             .values_mut()
             .filter(|row| row.target.existing.as_deref() == Some(id))
         {
-            if !matches!(row.progress, Progress::Failed(_) | Progress::Complete(_)) {
+            if !matches!(
+                row.progress,
+                Progress::Failed(_) | Progress::Complete { .. }
+            ) {
                 row.finish(Err(Error::Denied));
             }
         }
@@ -855,7 +931,12 @@ impl Attempts {
         revoke(store, local)
     }
 
-    pub(crate) fn callback(&self, store: &ProviderStore, query: &str) -> Result<Value, Error> {
+    pub(crate) fn callback(
+        &self,
+        store: &ProviderStore,
+        pricing: &Pricing,
+        query: &str,
+    ) -> Result<Value, Error> {
         let submitted = Submitted::query(query)?;
         let state = submitted.state.as_deref().ok_or(Error::State)?;
         let id = self
@@ -870,22 +951,24 @@ impl Attempts {
                 _ => None,
             })
             .ok_or(Error::State)?;
-        self.exchange(store, &id, None, submitted)
+        self.exchange(store, pricing, &id, None, submitted)
     }
 
     pub(crate) fn paste(
         &self,
         store: &ProviderStore,
+        pricing: &Pricing,
         id: &str,
         principal: &str,
         text: &str,
     ) -> Result<Value, Error> {
-        self.exchange(store, id, Some(principal), Submitted::paste(text)?)
+        self.exchange(store, pricing, id, Some(principal), Submitted::paste(text)?)
     }
 
     fn exchange(
         &self,
         store: &ProviderStore,
+        pricing: &Pricing,
         id: &str,
         principal: Option<&str>,
         mut submitted: Submitted,
@@ -944,7 +1027,7 @@ impl Attempts {
             &browser.state,
         );
         match result {
-            Ok(tokens) => self.commit(id, store, &caller, target, spec, tokens),
+            Ok(tokens) => self.commit(id, store, pricing, &caller, target, spec, tokens),
             Err(err) => self.finish(id, Err(err)),
         }
     }

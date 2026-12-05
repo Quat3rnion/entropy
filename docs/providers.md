@@ -37,6 +37,19 @@ calls. The web preset picker fills the form, including the wire protocol.
 ChatGPT device metadata and the legacy Codex OAuth flow are marked unverified
 because the source material is inconsistent or deprecated.
 
+## Add a provider with OAuth
+
+Sign in to Entropy as an Operator, Admin, or Owner to start provider OAuth.
+Sign-in does not ask for a model. The controller tries the authenticated
+provider model API first. If that list is unavailable, it can use the matching
+service in its local models.dev cache. It does not use a similar service's list
+as a substitute. Cache entries do not confirm access for your account.
+
+The controller saves the provider and its encrypted credential only after it
+finds models. It does not set a default model; select a model in a model route
+to use it for inference. Signing in again preserves the existing model and
+list. A model list does not verify inference.
+
 ## Test and model discovery
 
 `POST /api/providers/:id/test` sends a real authenticated request to the
@@ -51,7 +64,8 @@ model. Test checks model listing, not chat inference.
 Creating a provider runs the same probe and caches the discovered model list.
 `POST /api/providers/:id/models/refresh` repeats it. If discovery succeeds and
 the configured model is not in the list, refresh adopts the first discovered
-ID. Test and Refresh report an error if the controller cannot save the list.
+ID. An OAuth provider with no default stays unpinned. Test and Refresh report
+an error if the controller cannot save the list.
 `GET /api/providers/:id/models` returns the saved IDs.
 
 ## Concurrency limits

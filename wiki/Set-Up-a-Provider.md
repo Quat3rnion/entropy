@@ -8,6 +8,15 @@ Add an inference provider before you assign a card that needs a model. Provider 
 4. Save the provider and run Test. The test sends an authenticated request to discover models. Expected result: a successful test lists the models reported by the provider; a failed test shows an error.
 5. Open Control Center and select Agents. Choose the provider and model for the required route. Expected result: the route has an enabled provider with a usable credential.
 
+## Add a provider with sign-in
+
+1. Sign in to Entropy as an Operator, Admin, or Owner. Open **Control Center → Providers → Add provider** and select a preset that uses sign-in.
+2. Select **Start sign-in** and complete the provider's steps. You do not need to enter or select a model.
+3. Check the provider card. Entropy adds the provider after it obtains a model list. **Provider** means the list came from the provider API. **models.dev** means Entropy used its cached catalogue and did not verify access for your account. Neither source verifies chat inference.
+4. To use a model in Chat, select it in a model route. Sign-in does not set a default model for a new provider. Signing in again keeps the existing default.
+
+If no relevant model list is available from either source, Entropy does not add the provider.
+
 ## Set a provider concurrency cap
 
 1. Open Control Center. Select Providers. Find the provider. Expected result: its Concurrency controls are visible.
