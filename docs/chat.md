@@ -37,6 +37,20 @@ model, or a saved route. The next message uses that choice in the current
 chat. This does not change the provider default or a saved route, or resend
 an earlier message. A profile with its own model keeps that binding.
 
+## Create an agent
+
+Sign in as an Operator, Admin, or Owner. In a recorded General chat, ask
+the orchestrator to create a named agent.
+Specify **global** for an agent that every project can use, or **project**
+for an agent that only the current project can use. Inspect the proposed
+name, scope and prompt in the approval card. Select **Approve** to save
+that definition or **Deny** to leave the agent list unchanged.
+
+Decide this request in Chat, not in the general approval list or a messaging
+bridge. Approval applies to one request only. It does not replace a definition,
+start the agent or give it tool permissions. Agent creation is unavailable
+in plan mode.
+
 ## Custom slash commands
 
 Put Markdown files in `.entropy/commands` in the project directory, or in

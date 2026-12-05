@@ -34,6 +34,8 @@ pub(super) struct Route {
     pub response: ResponseShape,
     pub socket: Option<Socket>,
     pub query: &'static [&'static str],
+    pub requires_sign_in: bool,
+    pub max_body_bytes: Option<usize>,
     native: Option<NativeControl>,
     handler: fn(&Api, &Call<'_>) -> (u16, String),
 }
@@ -181,6 +183,8 @@ macro_rules! route {
             },
             socket: Option::None,
             query: &[],
+            requires_sign_in: false,
+            max_body_bytes: None,
             native: None,
             handler: $handler,
         }
@@ -190,6 +194,12 @@ macro_rules! route {
 // Optional request metadata stays beside each route declaration.
 macro_rules! metadata {
     ($route:expr) => { $route };
+    ($route:expr; signed_in $($rest:tt)*) => {
+        metadata!(Route { requires_sign_in: true, ..$route } $($rest)*)
+    };
+    ($route:expr; max_body_bytes [$limit:expr] $($rest:tt)*) => {
+        metadata!(Route { max_body_bytes: Some($limit), ..$route } $($rest)*)
+    };
     ($route:expr; query [$($name:literal),*] $($rest:tt)*) => {
         metadata!($route.query(&[$($name),*]) $($rest)*)
     };

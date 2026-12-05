@@ -505,16 +505,24 @@
     <InteractionCard id={p.id} seed={{kind: p.ikind, payload: p.payload, state: p.state, rev: p.rev}} />
   {:else if p.kind === 'approval'}
     {@const d = decisions[p.requestId]}{@const rk = 'appr:' + t.id + ':' + i}{@const cmd = typeof p.args?.command === 'string' ? p.args.command : ''}
+    {@const creationSignIn = p.name === 'agent_create' && !['operator', 'admin', 'owner'].includes(ui.auth.principal?.role)}
+    {@const decisionDisabled = creationSignIn || !p.requestId || ['sending', 'approved', 'denied'].includes(d?.state)}
     <div class="appr" data-chat-approval={p.requestId} data-state={d?.state ?? (p.orphan ? 'orphan' : 'pending')}>
       <div class="between"><span class="cluster"><span class="badge" data-tone="warn"><span class="shape" aria-hidden="true"></span>approval</span><b>Allow <code>{p.name}</code>?</b></span>
         <InfoNote topic="tool approvals">The tool policy says Ask for this tool, so the controller waits for your decision before it runs the call. The run waits about 45 seconds, then reports that the tool awaits approval.</InfoNote></div>
       <p class="tc-s" data-approval-summary>{summaryText(toolSummary(p.name, p.args, {cardTitle}))}</p>
       {#if cmd}<pre class="tc-cmd" aria-label="Command">{redactText(cmd)}</pre>{/if}
+      {#if p.name === 'agent_create'}
+        {#if typeof p.args?.system_prompt === 'string'}<p class="eyebrow">System prompt</p><pre class="tc-cmd" aria-label="System prompt">{redactText(p.args.system_prompt)}</pre>{/if}
+        {#if typeof p.args?.soul_md === 'string' && p.args.soul_md}<p class="eyebrow">SOUL.md</p><pre class="tc-cmd" aria-label="SOUL.md">{redactText(p.args.soul_md)}</pre>{/if}
+        <p class="hint">Approval saves this definition only. It does not start the agent or grant tool access.</p>
+        {#if creationSignIn}<p class="hint">Sign in as an Operator, Admin, or Owner in Control Center → Access, then request creation again.</p>{/if}
+      {/if}
       <div class="tc-raw-bar"><button type="button" class="btn small ghost" aria-pressed={!!rawOn[rk]} data-raw-toggle onclick={() => (rawOn[rk] = !rawOn[rk])}>Raw</button></div>
       {#if rawOn[rk]}<pre aria-label="Arguments of {p.name}, exact" data-raw-args>{redactText(argsJson(p.args))}</pre>{/if}
       <div class="cluster">
-        <ApprovalChoices resources={p.resources} options={p.options} disabled={!p.requestId || ['sending', 'approved', 'denied'].includes(d?.state)} onapprove={remember => decide(p, 'approve', remember)} />
-        <button type="button" class="btn small danger" data-deny disabled={!p.requestId || ['sending', 'approved', 'denied'].includes(d?.state)} onclick={() => decide(p, 'deny')}>Deny</button>
+        <ApprovalChoices resources={p.resources} options={p.options} disabled={decisionDisabled} onapprove={remember => decide(p, 'approve', remember)} />
+        <button type="button" class="btn small danger" data-deny disabled={decisionDisabled} onclick={() => decide(p, 'deny')}>Deny</button>
         {#if d?.state === 'sending'}<span class="hint xs" role="status">Sending...</span>{/if}
       </div>
       {#if d?.state === 'approved' || d?.state === 'denied'}<p class="note slim {d.state === 'approved' ? 'ok' : 'warn'}" role="status" data-decision>{d.state === 'approved' ? 'Approved.' : 'Denied.'} The controller accepted the decision.</p>

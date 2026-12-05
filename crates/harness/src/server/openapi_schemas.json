@@ -17,6 +17,26 @@
       }
     }
   },
+  "AgentDefinition": {
+    "type": "object",
+    "required": ["name", "soul_md", "system_prompt", "model", "tool_allow", "scope"],
+    "properties": {
+      "name": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$", "maxLength": 96},
+      "soul_md": {"type": "string"},
+      "system_prompt": {"type": "string"},
+      "model": {"type": "string"},
+      "planner_model": {"anyOf": [{"$ref": "#/components/schemas/AgentPhaseTarget"}, {"type": "null"}]},
+      "editor_model": {"anyOf": [{"$ref": "#/components/schemas/AgentPhaseTarget"}, {"type": "null"}]},
+      "tool_allow": {"type": "array", "items": {"type": "string"}},
+      "scope": {
+        "description": "The create URL sets the stored scope.",
+        "oneOf": [
+          {"const": "global"},
+          {"type": "object", "required": ["project"], "properties": {"project": {"type": "string"}}}
+        ]
+      }
+    }
+  },
   "AgentPhaseTarget": {
     "oneOf": [
       {

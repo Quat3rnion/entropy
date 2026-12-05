@@ -49,6 +49,19 @@ pub fn document() -> Value {
         if route.is_public() {
             operation["security"] = json!([]);
         }
+        if route.requires_sign_in {
+            let role = route.required_role().unwrap().key();
+            operation["security"] = json!([{"bearerAuth":[]},{"sessionCookie":[]}]);
+            operation["x-entropy-role"] = json!(role);
+            operation["description"] = json!(format!("Requires sign-in and the {role} role."));
+            operation["responses"]["401"] = error_response("Sign-in is missing or invalid.");
+            operation["responses"]["403"] =
+                error_response("The caller does not have the required role.");
+        }
+        if let Some(max) = route.max_body_bytes {
+            operation["responses"]["413"] =
+                error_response(&format!("The request body exceeds {max} bytes."));
+        }
         if output == "#ndjson" {
             operation["description"] = json!("Sign-in and the operator role are required. Exports one redacted trajectory per session with a transcript. Linked card runs carry a card ID and recorded verification. Date filters apply to the UTC session creation date and include both endpoints. A dry run returns counts only.");
             operation["responses"]["200"]["content"]["application/json"] = json!({
@@ -112,6 +125,13 @@ pub fn document() -> Value {
     // serde_json's preserve_order feature.
     document.sort_all_objects();
     document
+}
+
+fn error_response(description: &str) -> Value {
+    json!({
+        "description":description,
+        "content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}
+    })
 }
 
 fn reference(name: &str, schemas: &Value) -> Value {

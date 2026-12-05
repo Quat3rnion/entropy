@@ -444,6 +444,7 @@ impl ToolCheck {
             resources
         } else {
             match name {
+                crate::chat_agent_create::NAME => resource.agent = arg("name"),
                 "board_move_card" => resource.name = arg("status"),
                 "board_ready_card" | "board_archive_card" => resource.name = arg("card_id"),
                 "editor_read" | "editor_write" => {
@@ -832,6 +833,45 @@ impl PermissionStore {
     pub fn get(&self, agent: &str) -> Result<PermissionSet, String> {
         let conn = self.lock()?;
         read_set(&conn, agent)
+    }
+
+    /// Creating an identity must not attach existing rules or grants to its
+    /// new instructions. Keep permission writers out until creation finishes.
+    pub(crate) fn with_unsaved_agent<T>(
+        &self,
+        agent: &str,
+        create: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let found: bool = tx
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM tool_permission_sets WHERE agent = ?1
+                     UNION ALL SELECT 1 FROM tool_session_grants WHERE agent = ?1
+                     UNION ALL SELECT 1 FROM tool_approval_requests_v2
+                         WHERE agent = ?1 AND consumed = 0 AND state IN ('pending', 'approved')
+                 )",
+                [agent],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        if found {
+            return Err(format!("Agent '{agent}' already has permission records."));
+        }
+        create()
+    }
+
+    pub(crate) fn needs_signed_in_operator(&self, id: &str) -> Result<bool, String> {
+        self.lock()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM tool_approval_requests_v2 WHERE id = ?1 AND tool = ?2)",
+                params![id, crate::chat_agent_create::NAME],
+                |row| row.get(0),
+            )
+            .map_err(db_error)
     }
 
     /// Legacy exact-call workflow for API clients (not a model grant).

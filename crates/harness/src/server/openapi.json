@@ -1,6 +1,78 @@
 {
   "components": {
     "schemas": {
+      "AgentDefinition": {
+        "properties": {
+          "editor_model": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgentPhaseTarget"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model": {
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 96,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+            "type": "string"
+          },
+          "planner_model": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgentPhaseTarget"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "scope": {
+            "description": "The create URL sets the stored scope.",
+            "oneOf": [
+              {
+                "const": "global"
+              },
+              {
+                "properties": {
+                  "project": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "project"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "soul_md": {
+            "type": "string"
+          },
+          "system_prompt": {
+            "type": "string"
+          },
+          "tool_allow": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "soul_md",
+          "system_prompt",
+          "model",
+          "tool_allow",
+          "scope"
+        ],
+        "type": "object"
+      },
       "AgentPhaseTarget": {
         "oneOf": [
           {
@@ -2390,6 +2462,87 @@
         "tags": [
           "agents"
         ]
+      }
+    },
+    "/api/agents/definitions/global/create": {
+      "post": {
+        "description": "Requires sign-in and the operator role.",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentDefinition"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentDefinition"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Sign-in is missing or invalid."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The caller does not have the required role."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request body exceeds 131072 bytes."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "POST agents/definitions/global/create",
+        "tags": [
+          "agents"
+        ],
+        "x-entropy-role": "operator"
       }
     },
     "/api/agents/global": {
@@ -12125,6 +12278,96 @@
         "tags": [
           "projects"
         ]
+      }
+    },
+    "/api/projects/{project}/agents/create": {
+      "post": {
+        "description": "Requires sign-in and the operator role.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentDefinition"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentDefinition"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Sign-in is missing or invalid."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The caller does not have the required role."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request body exceeds 131072 bytes."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "POST projects/{project}/agents/create",
+        "tags": [
+          "projects"
+        ],
+        "x-entropy-role": "operator"
       }
     },
     "/api/projects/{project}/cards": {

@@ -297,6 +297,18 @@ impl Board {
         data.as_deref().map(decode).transpose()
     }
 
+    pub(crate) fn has_nonterminal_child_owner(&self, name: &str) -> Result<bool, BoardError> {
+        self.lock()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM delegated_assignments a JOIN cards c ON c.id=a.card_id
+                 WHERE c.status NOT IN ('done', 'canceled', 'archived')
+                   AND json_extract(a.payload, '$.spec.owner') = ?1)",
+                [name],
+                |row| row.get(0),
+            )
+            .map_err(board_io)
+    }
+
     pub(crate) fn paused_child_checkout(
         &self,
         card: &str,

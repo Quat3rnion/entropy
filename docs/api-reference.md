@@ -107,7 +107,9 @@ initialization with an unknown result.
 | GET | `/api/agents/global` | Orchestrator singleton. |
 | PUT | `/api/agents/global` | Update the singleton. |
 | GET, POST | `/api/agents/definitions/global` | Global definitions. |
+| POST | `/api/agents/definitions/global/create` | Create a fresh global agent. Requires Operator or higher. |
 | GET, POST | `/api/projects/:id/agents` | Effective project definitions. |
+| POST | `/api/projects/:id/agents/create` | Create a fresh agent in this project. Requires Operator or higher. |
 | DELETE | `/api/agents/:name?scope=` | Delete a definition. |
 | GET, POST | `/api/model-routes` | List or save model routes with fallbacks. |
 | GET, DELETE | `/api/model-routes/:key` | Read or delete one route. |

@@ -168,6 +168,7 @@
         {#if agentsInPending.length > 1}<label class="sel"><span class="sr">Show agent</span><select bind:value={filter}><option value="all">All agents</option>{#each agentsInPending as a (a)}<option value={a}>{a}</option>{/each}</select></label>{/if}
         <button class="btn small" onclick={loadPending}>Refresh</button></div></header>
     <div class="body">
+      <p class="hint">To decide an agent creation request, open its approval card in Chat and review the proposed definition.</p>
       {#if pendErr}<p class="note bad" role="alert">{pendErr.includes('(404)') ? 'This controller has no approvals endpoint (HTTP 404). ' : 'Approvals could not be read. '}{pendErr}</p>
       {:else if !pending}<p class="hint">Loading approvals...</p>
       {:else if !pending.length}<div class="empty left"><h3>Nothing is waiting</h3><p>An agent asks here when its policy says <code>ask</code> for a tool. Approved and denied requests leave this list.</p></div>

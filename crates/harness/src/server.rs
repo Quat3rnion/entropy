@@ -6,7 +6,7 @@ use crate::controller::{ChatSelection, Controller};
 use crate::dispatch::Decision;
 use crate::verifier::CheckOutcome;
 use serde_json::{json, Value};
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::Path;
 use std::sync::Arc;
 use tiny_http::{Header, Method, Response, StatusCode};
@@ -1955,7 +1955,11 @@ impl Api {
             GetPermissionsPending => {
                 let agent = query_param(path, "agent");
                 match self.controller.permissions.pending(agent.as_deref()) {
-                    Ok(requests) => ok(json!(requests)),
+                    Ok(mut requests) => {
+                        // Only the live Chat proposal shows the exact definition.
+                        requests.retain(|request| request.tool != crate::chat_agent_create::NAME);
+                        ok(json!(requests))
+                    }
                     Err(err) => bad(&err),
                 }
             }
@@ -2122,6 +2126,23 @@ impl Api {
                 }
                 match self.controller.agents.upsert_global(&definition) {
                     Ok(agent) => (201, serde_json::to_string(&agent).unwrap_or_default()),
+                    Err(err) => bad(&err),
+                }
+            }
+            PostAgentsDefinitionsGlobalCreate | PostProjectsProjectAgentsCreate => {
+                use crate::agents::{AgentDefinition, AgentScope};
+                let mut definition: AgentDefinition = match serde_json::from_str(body) {
+                    Ok(definition) => definition,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                definition.scope = match operation {
+                    PostProjectsProjectAgentsCreate => {
+                        AgentScope::Project(percent_decode(parts[2]))
+                    }
+                    _ => AgentScope::Global,
+                };
+                match self.controller.create_named_agent(&definition) {
+                    Ok(agent) => (201, json!(agent).to_string()),
                     Err(err) => bad(&err),
                 }
             }
@@ -3978,6 +3999,28 @@ impl Api {
         if let Err(refusal) = self.authorize_route(entry, route, token) {
             return refusal;
         }
+        if entry
+            .and_then(|route| route.max_body_bytes)
+            .is_some_and(|max| body.len() > max)
+        {
+            return body_too_large();
+        }
+        // These routes normally honor the panel's optional sign-in setting.
+        // Only exact agent creation decisions always require a signed-in
+        // operator. The request ID and tool association cannot change.
+        if let ("POST", ["api", "permissions", "approvals", id, "approve" | "deny"]) =
+            (method, parts.as_slice())
+        {
+            match self.controller.permissions.needs_signed_in_operator(id) {
+                Ok(false) => {}
+                Ok(true) => {
+                    if let Err(refusal) = self.authorize_agent_creation_answer(token) {
+                        return refusal;
+                    }
+                }
+                Err(err) => return (500, json!({"error":err}).to_string()),
+            }
+        }
         let call = routes::Call {
             method,
             parts: &parts,
@@ -3989,6 +4032,29 @@ impl Api {
             Some(entry) => entry.dispatch(self, &call),
             None => not_found("not found"),
         }
+    }
+
+    fn authorize_agent_creation_answer(&self, token: Option<&str>) -> Result<(), (u16, String)> {
+        let principal = token
+            .map(|token| self.controller.auth.session(token))
+            .transpose()
+            .map_err(|err| (500, json!({"error":err}).to_string()))?
+            .flatten()
+            .ok_or_else(|| {
+                (
+                    401,
+                    json!({"error":"Sign in as an Operator to decide this agent creation."})
+                        .to_string(),
+                )
+            })?;
+        if principal.role < crate::auth::Role::Operator {
+            return Err((
+                403,
+                json!({"error":"The Operator role is required to decide this agent creation."})
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn handle_authenticated(
@@ -4572,7 +4638,7 @@ impl Api {
                 json!({"error":"native launch credential required"}).to_string(),
             ));
         }
-        if !self.auth_required() {
+        if !entry.is_some_and(|route| route.requires_sign_in) && !self.auth_required() {
             let area = entry.and_then(|route| route.path.split('/').nth(2));
             if matches!(area, Some("hosts" | "runbooks" | "export"))
                 && entry
@@ -5135,7 +5201,34 @@ impl Api {
             return;
         }
         let mut body = String::new();
-        let _ = request.as_reader().read_to_string(&mut body);
+        let request_parts: Vec<_> = route.trim_matches('/').split('/').collect();
+        let entry = routes::find(&method, &route, &request_parts);
+        if let Some(max) = entry.and_then(|entry| entry.max_body_bytes) {
+            if let Err((status, text)) = self.authorize_route(entry, &route, token.as_deref()) {
+                let _ = request.respond(json_response(status, text));
+                return;
+            }
+            let mut bytes = Vec::new();
+            let result = request
+                .as_reader()
+                .take(max as u64 + 1)
+                .read_to_end(&mut bytes);
+            if bytes.len() > max {
+                let (status, text) = body_too_large();
+                let _ = request.respond(json_response(status, text));
+                return;
+            }
+            let Ok(text) =
+                result.and_then(|_| String::from_utf8(bytes).map_err(std::io::Error::other))
+            else {
+                let (status, text) = bad("The request body must be valid UTF-8.");
+                let _ = request.respond(json_response(status, text));
+                return;
+            };
+            body = text;
+        } else {
+            let _ = request.as_reader().read_to_string(&mut body);
+        }
         if let Some(Socket::RunStream) = lane {
             let card = parts[2];
             if let Err((status, text)) = self.authorize("GET", &route, token.as_deref()) {
@@ -5813,6 +5906,13 @@ fn ok(value: Value) -> (u16, String) {
 
 fn bad(message: &str) -> (u16, String) {
     (400, json!({"error": message}).to_string())
+}
+
+fn body_too_large() -> (u16, String) {
+    (
+        413,
+        json!({"error": "The request body is too large."}).to_string(),
+    )
 }
 
 fn not_found(message: &str) -> (u16, String) {

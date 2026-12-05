@@ -1,4 +1,5 @@
 use super::*;
+use crate::agents::MAX_DEFINITION_BYTES;
 use crate::auth::Role::{Admin, Owner, Viewer};
 
 macro_rules! operations {
@@ -89,6 +90,9 @@ operations! {
     }
     PostProjectsProjectAgents {
         ("POST", "/api/projects/{project}/agents", Operator),
+    }
+    PostProjectsProjectAgentsCreate {
+        ("POST", "/api/projects/{project}/agents/create", Operator, Json("AgentDefinition"), "201", "AgentDefinition"; signed_in; max_body_bytes [MAX_DEFINITION_BYTES]),
     }
     GetProjectsProjectSections {
         ("GET", "/api/projects/{project}/sections", Viewer),
@@ -758,6 +762,9 @@ operations! {
     }
     PostAgentsDefinitionsGlobal {
         ("POST", "/api/agents/definitions/global", Admin),
+    }
+    PostAgentsDefinitionsGlobalCreate {
+        ("POST", "/api/agents/definitions/global/create", Operator, Json("AgentDefinition"), "201", "AgentDefinition"; signed_in; max_body_bytes [MAX_DEFINITION_BYTES]),
     }
     DeleteAgentsName {
         ("DELETE", "/api/agents/{name}", Admin),

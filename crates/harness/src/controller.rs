@@ -690,6 +690,7 @@ impl Controller {
         task_parent: &std::sync::Mutex<Option<crate::sessions::Session>>,
         profile: &Arc<crate::profiles::Profile>,
         editor: Option<&crate::editor_chat::Editor<'_>>,
+        native_operator_turn: bool,
     ) -> Result<ChatTurn, String> {
         let default_agent = self.profile_agent(profile)?;
         let selected_agent = match command.and_then(|(command, _)| command.agent.as_deref()) {
@@ -733,7 +734,16 @@ impl Controller {
             project_settings.plan_mode,
             &ceilings,
             &agent.tool_allow,
-        );
+        )
+        .with_agent_creation_message(message_index.filter(|_| {
+            native_operator_turn
+                && kind == UsageKind::Chat
+                && sink.is_some()
+                && !profile.specialist()
+                && command.is_none()
+                && first_task.is_none()
+                && editor.is_none()
+        }));
         let schemas = crate::subagents::schemas(self, &run_context, editor, true, true)?;
 
         let (sender, receiver) = std::sync::mpsc::channel::<chat_model::ChatEvent>();
@@ -3040,6 +3050,11 @@ impl Controller {
                                 &task_parent,
                                 &profile,
                                 editor,
+                                native_input
+                                    .is_some_and(|text| !text.trim_start().starts_with(['/', '@']))
+                                    && !response.actions.iter().any(|action| {
+                                        matches!(action, OrchestratorAction::RunTool { .. })
+                                    }),
                             );
                             match outcome {
                                 Ok(turn) => {

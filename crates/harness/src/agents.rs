@@ -44,6 +44,10 @@ pub struct AgentRegistry {
 
 // Valid names cannot be empty, so no named row can use this slot.
 const ORCHESTRATOR_SLOT: &str = "";
+const ORCHESTRATOR_NAME: &str = "orchestrator";
+// Also used by Linux workstation paths. A fresh name must be usable there.
+pub(crate) const MAX_NAME_BYTES: usize = 96;
+pub(crate) const MAX_DEFINITION_BYTES: usize = 128 * 1024;
 // Project IDs cannot be blank, so this key identifies named global agents.
 const GLOBAL_SCOPE: &str = "";
 
@@ -104,6 +108,41 @@ impl AgentRegistry {
             )
             .map_err(storage_error)?;
         Ok(())
+    }
+
+    /// Register a fresh named identity without changing any existing row.
+    /// Permissions are keyed by name, so a new identity cannot shadow another
+    /// scope. Global definitions created here are inherited by projects.
+    pub fn create_named(&self, def: &AgentDefinition) -> Result<AgentDefinition, String> {
+        validate_new_name(&def.name)?;
+        let project_id = scope_key(&def.scope)?;
+        let definition = encode(def)?;
+        if definition.len() > MAX_DEFINITION_BYTES {
+            return Err("The agent definition exceeds 128 KiB.".into());
+        }
+        let changed = self
+            .conn()?
+            .execute(
+                "INSERT INTO scoped_agent_definitions (project_id, name, definition, inherited)
+                 SELECT ?1, ?2, ?3, ?4
+                 WHERE NOT EXISTS (SELECT 1 FROM scoped_agent_definitions WHERE name = ?2)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM agent_definitions
+                       WHERE slot = ?5 AND json_extract(definition, '$.name') = ?2
+                   )",
+                params![
+                    project_id,
+                    def.name,
+                    definition,
+                    def.scope == AgentScope::Global,
+                    ORCHESTRATOR_SLOT
+                ],
+            )
+            .map_err(storage_error)?;
+        if changed == 0 {
+            return Err(format!("The agent name '{}' is already in use.", def.name));
+        }
+        Ok(def.clone())
     }
 
     /// Find a named definition by exact name. If scopes share the name, return
@@ -259,7 +298,7 @@ impl AgentRegistry {
 
     pub(crate) fn built_in_orchestrator() -> AgentDefinition {
         AgentDefinition {
-            name: "orchestrator".into(),
+            name: ORCHESTRATOR_NAME.into(),
             soul_md: include_str!("../prompts/orchestrator-soul.md").into(),
             system_prompt: include_str!("../prompts/orchestrator.md").into(),
             model: String::new(),
@@ -305,6 +344,60 @@ impl AgentRegistry {
             .map_err(storage_error)?;
         definition.as_deref().map(decode).transpose()
     }
+}
+
+impl crate::controller::Controller {
+    /// Create a named identity without changing existing definitions or granting tools.
+    pub fn create_named_agent(&self, def: &AgentDefinition) -> Result<AgentDefinition, String> {
+        if let AgentScope::Project(project) = &def.scope {
+            self.board.project(project).map_err(|err| err.to_string())?;
+        }
+        self.validate_agent_phase_targets(def)?;
+        if self
+            .routes
+            .get(&def.name)
+            .map_err(|err| err.to_string())?
+            .is_some()
+        {
+            return Err(format!("The name '{}' is already a model route.", def.name));
+        }
+        // Standing work resolves agent names again when it runs.
+        if crate::goals::has_active_owner(&self.schedules, &def.name)? {
+            return Err(format!("Agent '{}' owns an active goal.", def.name));
+        }
+        if self.profiles.has_saved_agent(&def.name)? {
+            return Err(format!(
+                "Agent '{}' is assigned to a saved specialist profile.",
+                def.name
+            ));
+        }
+        if self
+            .board
+            .has_nonterminal_child_owner(&def.name)
+            .map_err(|err| err.to_string())?
+        {
+            return Err(format!(
+                "Agent '{}' owns a nonterminal delegated child card.",
+                def.name
+            ));
+        }
+        self.permissions
+            .with_unsaved_agent(&def.name, || self.agents.create_named(def))
+    }
+}
+
+pub(crate) fn validate_new_name(value: &str) -> Result<(), String> {
+    let mut name = value.bytes();
+    if value.len() > MAX_NAME_BYTES
+        || !name.next().is_some_and(|byte| byte.is_ascii_alphanumeric())
+        || !name.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(format!("Use 1 to {MAX_NAME_BYTES} ASCII letters, digits, dots, dashes or underscores for the agent name. Start with a letter or digit."));
+    }
+    if matches!(value, ORCHESTRATOR_NAME | "worker") {
+        return Err(format!("The agent name '{value}' is reserved."));
+    }
+    Ok(())
 }
 
 fn scope_key(scope: &AgentScope) -> Result<&str, String> {

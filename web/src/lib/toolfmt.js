@@ -120,6 +120,11 @@ export function toolSummary(name, args, opts = {}) {
       return S('Inspect card', title || shortCard(id), '', {mono: !title});
     }
     case 'session_recover': return S('Check recovery');
+    case 'agent_create': {
+      if (a.scope === 'global') return S('Create global agent', s('name'), 'available to every project');
+      if (a.scope === 'project') return S('Create project agent', s('name'), 'this project only');
+      return S('Create agent', s('name'), 'scope not reported');
+    }
     case 'agent_message': return S('Message workers', '', a.tool && typeof a.tool === 'object' ? String(a.tool.action ?? a.tool.kind ?? '') : '');
     case 'memory': {
       const ops = Array.isArray(a.operations) ? a.operations : [];

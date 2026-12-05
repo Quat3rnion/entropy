@@ -18,6 +18,7 @@ mod browser_proxy;
 pub mod budget;
 pub mod card_run;
 mod card_run_lifecycle;
+mod chat_agent_create;
 pub mod chat_attachments;
 pub mod chat_model;
 pub mod chat_tools;

@@ -69,7 +69,7 @@ const drawer = t => t.page.getByRole('complementary', {name: 'Card inspector'});
 module.exports = suite('m722', [
   // ---------- 1. agent model select ----------
   {name: 'm722 agents: the orchestrator and agent model fields are searchable selects of provider models, never text inputs; saving sends the chosen name', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    provs(t, [P1, P2]); const st = H.fakeAgents(t); await H.cc(t, 'Agents');
+    await H.agentAuth(t, 'admin'); provs(t, [P1, P2]); const st = H.fakeAgents(t); await H.cc(t, 'Agents');
     const c = t.combo('Orchestrator model'); await c.waitFor(); assert.equal(await t.page.getByRole('textbox', {name: /^Model/}).count(), 0, 'a typed model field remains');
     await H.openCombo(t, 'Orchestrator model'); assert.deepEqual(await options(t), ['big-1', 'small-2', 'tiny-3'], 'options are the provider models without capability markers');
     await t.page.locator('ul[role=listbox]').getByRole('option', {name: /small-2/}).click(); assert.equal(await c.inputValue(), 'small-2');

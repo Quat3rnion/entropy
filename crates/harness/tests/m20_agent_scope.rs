@@ -42,6 +42,36 @@ fn named_global_agent_is_inherited_by_two_projects() {
 }
 
 #[test]
+fn concurrent_create_in_separate_scopes_saves_only_one_named_identity() {
+    let path = scratch_database();
+    let global = definition("reviewer", AgentScope::Global);
+    let alpha = definition("reviewer", project("alpha"));
+    let first = AgentRegistry::open(&path).unwrap();
+    let second = AgentRegistry::open(&path).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let register = |registry: &AgentRegistry, def: &AgentDefinition| {
+        barrier.wait();
+        registry.create_named(def)
+    };
+    let (global_result, alpha_result) = std::thread::scope(|scope| {
+        let t = scope.spawn(|| register(&first, &global));
+        let alpha_result = register(&second, &alpha);
+        (t.join().unwrap(), alpha_result)
+    });
+    let winner = match (global_result, alpha_result) {
+        (Ok(winner), Err(err)) | (Err(err), Ok(winner)) => {
+            assert!(err.contains("already in use"), "{err}");
+            winner
+        }
+        other => panic!("expected one registration to succeed: {other:?}"),
+    };
+    assert_eq!(first.list().unwrap(), [winner.clone()]);
+    assert_eq!(second.resolve("reviewer", "alpha").unwrap(), Some(winner));
+    drop((first, second));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn project_overrides_replace_globals_without_crossing_projects() {
     let registry = AgentRegistry::open_in_memory().unwrap();
     let global = definition("reviewer", AgentScope::Global);

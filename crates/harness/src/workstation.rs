@@ -129,7 +129,7 @@ fn lock(path: &Path) -> Result<File, String> {
 }
 
 fn component(value: &str) -> Result<String, String> {
-    if value.is_empty() || value.len() > 96 {
+    if value.is_empty() || value.len() > crate::agents::MAX_NAME_BYTES {
         return Err("invalid workstation project or agent name".into());
     }
     if value

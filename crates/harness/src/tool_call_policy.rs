@@ -157,6 +157,11 @@ impl Question<'_> {
             let _ = self.store.deny(&self.request.id);
             return Err("session stopped".into());
         }
+        if decision.is_none() && self.request.tool == crate::chat_agent_create::NAME {
+            // The recorded Chat call cannot resume after the wait expires.
+            let _ = self.store.deny(&self.request.id);
+            return Err("The agent creation approval expired.".into());
+        }
         Ok(match decision {
             None => Err(self.request.id),
             Some(decision) => Ok(Answer {
@@ -417,6 +422,18 @@ fn decide_inner<'a>(
 ) -> Result<Decision<'a>, Denial> {
     let tool = call.tool;
     let args = call.args;
+    let exact_create = tool == crate::chat_agent_create::NAME;
+    if exact_create {
+        preflight(run, tool, args)?;
+        if !matches!(dispatch, Dispatch::Agent { editor: None, .. })
+            || !crate::chat_agent_create::supports(run)
+            || ctx.services.project.as_deref() != run.project()
+        {
+            return Err(Denial::Early(crate::chat_agent_create::CHAT_ONLY.into()));
+        }
+        crate::chat_agent_create::definition(args, run.project().unwrap())
+            .map_err(Denial::Early)?;
+    }
     if crate::working_context::is_tool(tool) && !matches!(dispatch, Dispatch::Agent { .. }) {
         return Err(Denial::Early(format!(
             "tool {tool} needs an active model loop"
@@ -619,7 +636,12 @@ fn decide_inner<'a>(
         }
         return allow(bound, false);
     };
-    let check = check_resources(run, ctx, store, tool, args)?;
+    let mut check = check_resources(run, ctx, store, tool, args)?;
+    if exact_create {
+        // A grant for another call cannot authorize this creation, even if
+        // the current rules already Allow the resource.
+        check.ask = check.resources.clone();
+    }
     if let Dispatch::Redirect { initial } = dispatch {
         if check.denied {
             return Err(Denial::Rule(
@@ -646,7 +668,12 @@ fn decide_inner<'a>(
             Err(denied())
         };
     }
-    let scope = run.approval_scope();
+    let mut scope = run.approval_scope();
+    if exact_create {
+        // Use the controller's recorded turn and model request slot, not a
+        // provider ID which may repeat while an old approval is unconsumed.
+        scope.caller = call.id;
+    }
     emit(Hook::PermissionEvaluate, &|| {
         if let Some(store) = &ctx.services.plugins {
             let display = crate::working_context::is_tool(tool)
@@ -696,7 +723,7 @@ fn decide_inner<'a>(
                 .ask
                 .iter()
                 .all(|resource| answer.check.ask.contains(resource)),
-            ApprovalDecision::Recheck => remembered()?,
+            ApprovalDecision::Recheck => !exact_create && remembered()?,
             ApprovalDecision::Denied => {
                 return Err(Denial::Rule(format!(
                     "tool {tool} was denied by the operator"
@@ -709,7 +736,7 @@ fn decide_inner<'a>(
             Err(changed())
         };
     }
-    if remembered()? {
+    if !exact_create && remembered()? {
         return allow(bound, false);
     }
     let request = store
@@ -719,7 +746,7 @@ fn decide_inner<'a>(
             &binding.args_hash,
             Some(&scope),
             &check.ask,
-            !run.ancestors().is_empty() || !run.ceilings().is_empty(),
+            exact_create || !run.ancestors().is_empty() || !run.ceilings().is_empty(),
         )
         .map_err(Denial::Rule)?;
     Ok(Decision::Ask(Question {
@@ -822,6 +849,11 @@ pub(crate) fn registry_gate(
     run: Option<&crate::tools::ToolRun<'_>>,
 ) -> Result<(), crate::tools::ToolError> {
     use crate::tools::ToolError;
+    if name == crate::chat_agent_create::NAME {
+        return Err(ToolError::EgressDenied(
+            crate::chat_agent_create::CHAT_ONLY.into(),
+        ));
+    }
     if crate::working_context::is_tool(name) {
         return Err(ToolError::EgressDenied(format!(
             "{name} needs an active model loop"

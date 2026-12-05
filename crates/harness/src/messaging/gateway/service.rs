@@ -467,6 +467,9 @@ impl Controller {
                 if text.is_some() {
                     return Err("Choose Approve or Deny.".into());
                 }
+                if self.permissions.needs_signed_in_operator(&id)? {
+                    return Err("Decide this agent creation in Entropy Chat.".into());
+                }
                 if approve {
                     self.permissions.approve(&id)?;
                 } else {
@@ -686,7 +689,9 @@ impl Controller {
             }
         }
         for approval in self.permissions.pending(None)? {
-            if approval.project.as_deref() != Some(project) {
+            if approval.project.as_deref() != Some(project)
+                || approval.tool == crate::chat_agent_create::NAME
+            {
                 continue;
             }
             let resources = serde_json::to_string(&approval.resources).unwrap_or_default();

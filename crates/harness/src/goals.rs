@@ -163,6 +163,19 @@ pub(crate) fn list(store: &ScheduleStore, project: &str) -> Result<Vec<Goal>, St
         .collect()
 }
 
+pub(crate) fn has_active_owner(store: &ScheduleStore, name: &str) -> Result<bool, String> {
+    store
+        .lock()?
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM goals
+             WHERE json_extract(payload, '$.status') = 'active'
+               AND json_extract(payload, '$.owner') = ?1)",
+            [name],
+            |row| row.get(0),
+        )
+        .map_err(error)
+}
+
 fn save(conn: &Connection, goal: &Goal) -> Result<(), String> {
     let payload = serde_json::to_string(goal).map_err(error)?;
     conn.execute(

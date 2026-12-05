@@ -13,14 +13,24 @@ effective global definitions with project overrides kept in their position,
 plus project-only agents sorted by name. A project definition with the same
 name as a global one is an override and is marked as such in the UI.
 
+In Control Center, open **Agents** to add a global or project agent. Sign in
+as an Operator, Admin, or Owner to use either create action. Choose a name
+that is not already in use. Deleting a definition does not free its name
+while standing work still refers to it. A global agent is available to every
+project.
+A project agent is available only in the selected project. The create
+actions do not replace existing definitions or change the orchestrator.
+
 API:
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/agents/definitions/global` | Inheritable global definitions. |
 | POST | `/api/agents/definitions/global` | Create a global definition. |
+| POST | `/api/agents/definitions/global/create` | Create a new global agent as Operator or higher. Does not replace a definition. |
 | GET | `/api/projects/:id/agents` | Effective project definitions. |
-| POST | `/api/projects/:id/agents` | Create a project definition. |
+| POST | `/api/projects/:id/agents` | Save a project definition. |
+| POST | `/api/projects/:id/agents/create` | Create a new agent in this project as Operator or higher. Does not replace a definition. |
 | DELETE | `/api/agents/:name?scope=global\|<project>` | Remove one definition. |
 | GET | `/api/agents/global` | Orchestrator singleton. `is_default` is true when its definition matches the built-in default. |
 | PUT | `/api/agents/global` | Update the singleton. |

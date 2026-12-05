@@ -83,6 +83,21 @@ module.exports = suite('m728', [
     await ev(t, 'done', DONE('Waiting.', {actions: [{type: 'create_card', data: {title: 'New card', priority: 1}}]})); const act = conv(t).locator('[data-action=create_card]'); await act.waitFor();
     await act.locator('summary').click(); await noRawJson(act, 'expanded action'); await act.locator('[data-raw-toggle]').click(); assert.match(await act.locator('[data-raw-action]').innerText(), /"title": "New card"/);
   }},
+  {name: 'Chat agent creation approval shows the definition and scope before approval', viewports: ['desktop', 'mobile'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    await open(t); await ask(t, 'Propose a global reviewer.');
+    const args = {name: 'release-reviewer', scope: 'global', system_prompt: 'Check the release notes.\nReport missing evidence.', soul_md: 'Use plain language.'};
+    await ev(t, 'approval', {id: 'agent', name: 'agent_create', request_id: 'apr-agent-create', arguments: args});
+    const card = asst(t).locator('[data-chat-approval=apr-agent-create]');
+    await card.waitFor();
+    assert.equal(await card.locator('[data-approval-summary]').innerText(), 'Create global agent release-reviewer (available to every project)');
+    assert.equal(await card.getByLabel('System prompt', {exact: true}).textContent(), args.system_prompt);
+    assert.equal(await card.getByLabel('SOUL.md', {exact: true}).textContent(), args.soul_md);
+    assert.equal(await card.getByRole('button', {name: 'Approve', exact: true}).count(), 1);
+    assert.ok(await card.getByRole('button', {name: 'Approve', exact: true}).isDisabled());
+    assert.match(await card.innerText(), /Sign in as an Operator, Admin, or Owner/);
+    await noOverflow(t);
+    await ev(t, 'done', DONE('Waiting for approval.'));
+  }},
   {name: 'm728 long output: a result over 20 lines shows the first 20 and Show all N lines; truncation by the controller is said', viewports: ['desktop'], needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
     await open(t); await ask(t, 'long'); const a = asst(t); await a.waitFor(); const out = Array.from({length: 45}, (_, i) => `line ${i + 1}`).join('\n');
     await ev(t, 'tool_call', {id: 'x', name: 'my_plugin_tool', arguments: {target: 'all', depth: 3}}); await ev(t, 'tool_result', {id: 'x', name: 'my_plugin_tool', output: out, truncated: true}); await ev(t, 'done', DONE('ok'));

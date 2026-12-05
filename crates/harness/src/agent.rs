@@ -1764,13 +1764,15 @@ impl AgentLoop {
                             // serialize naturally). Results keep call order.
                             // Without a permission store, tools are ungated and
                             // parallel is safe.
+                            let batched = calls.len() > 1;
                             let parallel = !plan_read_only
-                                && calls.len() > 1
+                                && batched
                                 && wiring
                                     .plugins
                                     .is_none_or(|store| !store.has_control_hooks())
                                 && calls.iter().all(|call| {
                                     if call.name.starts_with("plugin_")
+                                        || call.name == crate::chat_agent_create::NAME
                                         || crate::board_tools::WriteTool::find(&call.name).is_some()
                                         || crate::working_context::is_tool(&call.name)
                                     {
@@ -2056,21 +2058,15 @@ impl AgentLoop {
                                     continue;
                                 }
                                 let count = usage_tools.entry(call.name.clone()).or_default();
-                                let authorization = authorize(
-                                    context,
-                                    ctx,
-                                    (&call).into(),
-                                    Dispatch::Agent {
-                                        editor: options.editor,
-                                        plugins: wiring.plugins,
-                                        egress: &egress,
-                                        cancellation: cancellation.as_ref(),
-                                    },
-                                    wiring
-                                        .approval_wait
-                                        .unwrap_or(std::time::Duration::from_secs(45)),
-                                    || interrupt().is_some() || cancelled(),
-                                    |request| {
+                                let agent_create = call.name == crate::chat_agent_create::NAME;
+                                let create_site = context
+                                    .agent_creation_message()
+                                    .filter(|_| agent_create)
+                                    .map(|message| {
+                                        format!("agent-create:{message}:{requests}:{ordinal}")
+                                    });
+                                let on_approval =
+                                    |request: &crate::tool_permissions::ApprovalRequest| {
                                         emit_trace(
                                             wiring.traces,
                                             &trace_id,
@@ -2086,23 +2082,41 @@ impl AgentLoop {
                                                 id: call.id.clone(),
                                                 name: call.name.clone(),
                                                 request_id: request.id.clone(),
-                                                arguments: if crate::working_context::is_tool(
+                                                arguments: display_tool_arguments(
                                                     &call.name,
-                                                ) {
-                                                    display_tool_arguments(
-                                                        &call.name,
-                                                        &call.arguments,
-                                                    )
-                                                } else {
-                                                    call.arguments.clone()
-                                                },
+                                                    &call.arguments,
+                                                ),
                                                 resources: request.resources.clone(),
                                                 remember_options: request.remember_options.clone(),
                                             },
                                         );
-                                    },
-                                );
-                                let bound_args = match authorization {
+                                    };
+                                let authorization = if agent_create && batched {
+                                    Authorization::Deny(Denial::Early(
+                                        crate::chat_agent_create::CHAT_ONLY.into(),
+                                    ))
+                                } else {
+                                    authorize(
+                                        context,
+                                        ctx,
+                                        Call {
+                                            id: create_site.as_deref().unwrap_or(&call.id),
+                                            ..(&call).into()
+                                        },
+                                        Dispatch::Agent {
+                                            editor: options.editor,
+                                            plugins: wiring.plugins,
+                                            egress: &egress,
+                                            cancellation: cancellation.as_ref(),
+                                        },
+                                        wiring
+                                            .approval_wait
+                                            .unwrap_or(std::time::Duration::from_secs(45)),
+                                        || interrupt().is_some() || cancelled(),
+                                        on_approval,
+                                    )
+                                };
+                                let (bound_args, approved) = match authorization {
                                     Authorization::Allow(allow) => {
                                         if allow.approved {
                                             emit_trace(
@@ -2115,12 +2129,12 @@ impl AgentLoop {
                                                 None,
                                             );
                                         }
-                                        allow.bound
+                                        (allow.bound, allow.approved)
                                     }
                                     Authorization::Deny(Denial::Rule(_))
                                         if interrupt().is_some() =>
                                     {
-                                        None
+                                        (None, false)
                                     }
                                     outcome => {
                                         let output = match outcome {
@@ -2134,6 +2148,10 @@ impl AgentLoop {
                                             }
                                             Authorization::Deny(Denial::Binding(error)) => {
                                                 return Err(AgentError::Tool(error))
+                                            }
+                                            Authorization::Deny(error) if agent_create => {
+                                                count.errors += 1;
+                                                format!("error: {}", error.reason())
                                             }
                                             Authorization::Deny(error) => {
                                                 count.errors += 1;
@@ -2272,6 +2290,15 @@ impl AgentLoop {
                                         }
                                         if call.name == "task" {
                                             return task(&call);
+                                        }
+                                        if agent_create {
+                                            return crate::chat_agent_create::execute(
+                                                context,
+                                                wiring.interactions,
+                                                authorized_args,
+                                                create_site.as_deref().unwrap_or_default(),
+                                                approved,
+                                            );
                                         }
                                         if crate::working_context::is_tool(&call.name) {
                                             let working =

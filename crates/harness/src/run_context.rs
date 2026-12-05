@@ -72,6 +72,7 @@ pub(crate) struct RunContext<'a> {
     ceilings: Vec<PermissionSet>,
     ancestors: Vec<String>,
     allowlists: Vec<Vec<String>>,
+    agent_creation_message: Option<i64>,
     memory: Option<Arc<MemoryGraphStore>>,
     inherited_services: Option<ToolServices<'a>>,
     wiring: RunWiring<'a>,
@@ -100,6 +101,7 @@ impl<'a> RunContext<'a> {
                 .then(|| tools.to_vec())
                 .into_iter()
                 .collect(),
+            agent_creation_message: None,
             memory: None,
             inherited_services: None,
             wiring: RunWiring::default(),
@@ -248,6 +250,16 @@ impl<'a> RunContext<'a> {
     pub(crate) fn restrict_to(mut self, tools: &[String]) -> Self {
         self.allowlists.push(tools.to_vec());
         self
+    }
+
+    pub(crate) fn with_agent_creation_message(mut self, message: Option<i64>) -> Self {
+        self.agent_creation_message = message;
+        self
+    }
+
+    pub(crate) fn agent_creation_message(&self) -> Option<i64> {
+        self.agent_creation_message
+            .filter(|_| self.kind == RunKind::Chat)
     }
 
     pub(crate) fn with_prepared_memory(mut self, memory: Arc<MemoryGraphStore>) -> Self {

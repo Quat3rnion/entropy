@@ -145,6 +145,9 @@ pub(crate) fn schemas(
             Some(schema)
         })
         .collect();
+    if crate::chat_agent_create::supports(run) {
+        schemas.push(crate::chat_agent_create::schema());
+    }
     for reg in controller
         .plugins
         .tool_registrations(Some(project))

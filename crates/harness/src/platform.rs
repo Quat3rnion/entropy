@@ -163,6 +163,7 @@ impl PlatformCapabilities {
                     | "git_status"
                     | "git_diff"
                     | "board_inspect"
+                    | "agent_create"
                     | "session_recover"
                     | "goal_update"
                     | "web_fetch"

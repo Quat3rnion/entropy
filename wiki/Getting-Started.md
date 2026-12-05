@@ -6,6 +6,12 @@ Use these steps to set up a controller and run your first card. For package-spec
 2. Start the controller on a private host or loopback address. Open `/api/health`. Expected result: the response reports `status: "ok"` and the storage and sandbox fields.
 3. Open the web panel or app. Create the first owner before you expose the controller on a shared network. Expected result: you can sign in as the owner.
 4. Add a provider in Control Center, then run its test. Select a provider and model for the required agent route. Expected result: the provider test reports available models, and the route has a usable target.
+
+To add a reusable agent, open **Control Center → Agents** as an Operator or
+higher. Add a global agent for all projects, or select a project and add an
+agent for that project only. You can also ask the orchestrator in a recorded
+General chat. Check the proposed definition and approve it before Entropy
+saves it. This does not start the agent.
 5. Enroll or create a project, then create a card with a clear goal and acceptance checks. Expected result: the card appears on that project's board.
 6. Review the project's tool policy and sandbox status, then move the card to Ready. Expected result: the card becomes eligible for dispatch; creating it alone does not start a run.
 7. Open the card after the run. Review its changes, activity, and checks. Expected result: each check has recorded evidence or shows `not_run`.

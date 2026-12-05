@@ -138,6 +138,18 @@ impl ProfileStore {
         ).optional().map_err(db_error)?.ok_or_else(|| "Profile not found in this project.".into())
     }
 
+    pub(crate) fn has_saved_agent(&self, name: &str) -> Result<bool, String> {
+        // Queued card runs can continue with an archived profile.
+        self.db()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM profiles
+                 WHERE json_extract(config, '$.agent') = ?1)",
+                [name],
+                |row| row.get(0),
+            )
+            .map_err(db_error)
+    }
+
     pub(crate) fn set_general_memory_mode(
         &self,
         project: &str,
