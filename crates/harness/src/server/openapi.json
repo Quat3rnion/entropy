@@ -575,6 +575,130 @@
         ],
         "type": "object"
       },
+      "ConnectedForgeAccount": {
+        "properties": {
+          "repository_key": {
+            "description": "Opaque key for the resolved repository. Use it to match the source view before displaying the verified account.",
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "repository_key"
+        ],
+        "type": "object"
+      },
+      "ConnectedForgeItem": {
+        "properties": {
+          "author": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "iid": {
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "state": {
+            "enum": [
+              "opened",
+              "closed",
+              "merged",
+              "unknown"
+            ],
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "web_url": {
+            "format": "uri",
+            "type": "string"
+          }
+        },
+        "required": [
+          "iid",
+          "title",
+          "state",
+          "web_url",
+          "author",
+          "labels"
+        ],
+        "type": "object"
+      },
+      "ConnectedForgePage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ConnectedForgeItem"
+            },
+            "type": "array"
+          },
+          "next": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "repository_key": {
+            "description": "Opaque key for the resolved repository. Use it to match the source view before displaying items.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "items",
+          "next",
+          "repository_key"
+        ],
+        "type": "object"
+      },
+      "ConnectedForgeProvider": {
+        "enum": [
+          "forgejo",
+          "gitea",
+          "codeberg"
+        ],
+        "type": "string"
+      },
+      "ConnectedForgeSource": {
+        "properties": {
+          "forge": {
+            "$ref": "#/components/schemas/ConnectedForgeProvider"
+          },
+          "instance": {
+            "description": "Configured web base, including any port and path prefix.",
+            "format": "uri",
+            "type": "string"
+          },
+          "repository": {
+            "description": "Owner and repository on the connected forge.",
+            "type": "string"
+          },
+          "repository_key": {
+            "description": "Opaque key that matches the gitlab_project field on stored links.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "forge",
+          "instance",
+          "repository",
+          "repository_key"
+        ],
+        "type": "object"
+      },
       "Credentials": {
         "properties": {
           "name": {
@@ -894,6 +1018,287 @@
         },
         "required": [
           "kind"
+        ],
+        "type": "object"
+      },
+      "ForgeCredentialRemove": {
+        "additionalProperties": false,
+        "properties": {
+          "repository_key": {
+            "description": "Copy the repository key from the project forge source. Removing the token affects all projects on the same configured instance.",
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_key"
+        ],
+        "type": "object"
+      },
+      "ForgeCredentialSave": {
+        "additionalProperties": false,
+        "properties": {
+          "repository_key": {
+            "description": "Copy the repository key from the project forge source. The controller checks it against the current enrollment.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "token": {
+            "description": "API token to store. Saving does not verify the token with the forge.",
+            "format": "password",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string",
+            "writeOnly": true
+          }
+        },
+        "required": [
+          "repository_key",
+          "token"
+        ],
+        "type": "object"
+      },
+      "ForgeCredentialStatus": {
+        "additionalProperties": false,
+        "description": "The credential is shared by projects on the same configured instance of this forge provider.",
+        "properties": {
+          "repository_key": {
+            "description": "Resolved project repository key.",
+            "type": "string"
+          },
+          "stored": {
+            "description": "True if the controller has a token for this instance. This does not verify the token with the forge.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "repository_key",
+          "stored"
+        ],
+        "type": "object"
+      },
+      "ForgeImport": {
+        "properties": {
+          "card": {
+            "$ref": "#/components/schemas/Card"
+          },
+          "link": {
+            "$ref": "#/components/schemas/ForgeLink"
+          }
+        },
+        "required": [
+          "card",
+          "link"
+        ],
+        "type": "object"
+      },
+      "ForgeImportInput": {
+        "if": {
+          "properties": {
+            "forge": {
+              "$ref": "#/components/schemas/ConnectedForgeProvider"
+            }
+          },
+          "required": [
+            "forge"
+          ]
+        },
+        "properties": {
+          "forge": {
+            "default": "gitlab",
+            "enum": [
+              "gitlab",
+              "forgejo",
+              "gitea",
+              "codeberg"
+            ],
+            "type": "string"
+          },
+          "gitlab_project": {
+            "description": "Use only for GitLab imports. The controller selects the repository for other providers.",
+            "type": "string"
+          },
+          "iid": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "kind": {
+            "description": "Use merge_request for a pull request.",
+            "enum": [
+              "issue",
+              "merge_request"
+            ],
+            "type": "string"
+          },
+          "project_id": {
+            "description": "Project that receives the new card.",
+            "type": "string"
+          },
+          "repository_key": {
+            "description": "Echo the key from the connected forge item list. It cannot select a network destination.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "kind",
+          "iid"
+        ],
+        "then": {
+          "properties": {
+            "iid": {
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "repository_key"
+          ]
+        },
+        "type": "object"
+      },
+      "ForgeLink": {
+        "properties": {
+          "card_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "forge": {
+            "$ref": "#/components/schemas/ConnectedForgeProvider"
+          },
+          "gitlab_project": {
+            "description": "Legacy field that contains the repository key.",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "iid": {
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "issue",
+              "merge_request"
+            ],
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "web_url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "card_id",
+          "project_id",
+          "kind",
+          "gitlab_project",
+          "iid",
+          "web_url",
+          "title",
+          "state",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "ForgeLinkInput": {
+        "if": {
+          "properties": {
+            "forge": {
+              "$ref": "#/components/schemas/ConnectedForgeProvider"
+            }
+          },
+          "required": [
+            "forge"
+          ]
+        },
+        "properties": {
+          "forge": {
+            "default": "gitlab",
+            "enum": [
+              "gitlab",
+              "github",
+              "forgejo",
+              "gitea",
+              "codeberg"
+            ],
+            "type": "string"
+          },
+          "gitlab_project": {
+            "description": "Use only for GitLab links. The controller selects the repository for other providers.",
+            "type": "string"
+          },
+          "iid": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "kind": {
+            "description": "Use merge_request for a pull request.",
+            "enum": [
+              "issue",
+              "merge_request"
+            ],
+            "type": "string"
+          },
+          "repository_key": {
+            "description": "Echo the key from the connected forge item list. It cannot select a network destination.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "iid"
+        ],
+        "then": {
+          "properties": {
+            "iid": {
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "repository_key"
+          ]
+        },
+        "type": "object"
+      },
+      "ForgeSource": {
+        "properties": {
+          "connected": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConnectedForgeSource"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "github": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "github",
+          "connected"
         ],
         "type": "object"
       },
@@ -4404,10 +4809,15 @@
           }
         ],
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ForgeLink"
+                  },
+                  "type": "array"
+                }
               }
             },
             "description": "Successful controller response."
@@ -4536,16 +4946,20 @@
         "requestBody": {
           "content": {
             "application/json": {
-              "schema": {}
+              "schema": {
+                "$ref": "#/components/schemas/ForgeImportInput"
+              }
             }
           },
-          "required": false
+          "required": true
         },
         "responses": {
-          "2XX": {
+          "201": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ForgeImport"
+                }
               }
             },
             "description": "Successful controller response."
@@ -4582,16 +4996,20 @@
         "requestBody": {
           "content": {
             "application/json": {
-              "schema": {}
+              "schema": {
+                "$ref": "#/components/schemas/ForgeLinkInput"
+              }
             }
           },
-          "required": false
+          "required": true
         },
         "responses": {
-          "2XX": {
+          "201": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ForgeLink"
+                }
               }
             },
             "description": "Successful controller response."
@@ -13169,6 +13587,398 @@
         ]
       }
     },
+    "/api/projects/{project}/forge/connected/credential": {
+      "get": {
+        "description": "Requires sign-in and the admin role.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForgeCredentialStatus"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Sign-in is missing or invalid."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The caller does not have the required role."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request body exceeds 0 bytes."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "GET projects/{project}/forge/connected/credential",
+        "tags": [
+          "projects"
+        ],
+        "x-entropy-role": "admin"
+      },
+      "put": {
+        "description": "Requires sign-in and the admin role.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ForgeCredentialSave"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForgeCredentialStatus"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Sign-in is missing or invalid."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The caller does not have the required role."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request body exceeds 16384 bytes."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "PUT projects/{project}/forge/connected/credential",
+        "tags": [
+          "projects"
+        ],
+        "x-entropy-role": "admin"
+      }
+    },
+    "/api/projects/{project}/forge/connected/credential/remove": {
+      "post": {
+        "description": "Requires sign-in and the admin role.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ForgeCredentialRemove"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForgeCredentialStatus"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Sign-in is missing or invalid."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The caller does not have the required role."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request body exceeds 16384 bytes."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "POST projects/{project}/forge/connected/credential/remove",
+        "tags": [
+          "projects"
+        ],
+        "x-entropy-role": "admin"
+      }
+    },
+    "/api/projects/{project}/forge/connected/issues": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectedForgePage"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "GET projects/{project}/forge/connected/issues",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/api/projects/{project}/forge/connected/pulls": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectedForgePage"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "GET projects/{project}/forge/connected/pulls",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/api/projects/{project}/forge/connected/whoami": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectedForgeAccount"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "GET projects/{project}/forge/connected/whoami",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
     "/api/projects/{project}/forge/github/issues": {
       "get": {
         "parameters": [
@@ -13258,10 +14068,15 @@
           }
         ],
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ForgeLink"
+                  },
+                  "type": "array"
+                }
               }
             },
             "description": "Successful controller response."
@@ -13380,10 +14195,12 @@
           }
         ],
         "responses": {
-          "2XX": {
+          "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ForgeSource"
+                }
               }
             },
             "description": "Successful controller response."

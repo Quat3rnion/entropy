@@ -28,6 +28,7 @@ pub(super) const HELP: &[(&str, &str)] = &[
     ("Mouse wheel", "Scroll chat or move selection"),
     ("Esc / ? / q", "Close / Help / Quit"),
     ("u", "Show update status"),
+    ("F6", "Admin: Forge token"),
 ];
 
 #[derive(Default)]
@@ -197,13 +198,15 @@ impl App {
         if d.workshop() {
             line = line.style(d.palette.paint(Tone::Text, Tone::Surface));
         }
-        frame.render_widget(
-            Paragraph::new(vec![
-                line,
-                Line::styled(d.inline(&self.notice), d.palette.ink(Tone::Warn)),
-            ]),
-            area,
-        );
+        let second_line = if self.notice.is_empty() && self.forge_admin() {
+            Line::from(vec![
+                d.chip("F6", Tone::Accent),
+                Span::raw(" Admin: Forge token"),
+            ])
+        } else {
+            Line::styled(d.inline(&self.notice), d.palette.ink(Tone::Warn))
+        };
+        frame.render_widget(Paragraph::new(vec![line, second_line]), area);
     }
 
     pub(super) fn draw_board(&self, frame: &mut Frame<'_>, area: Rect) {

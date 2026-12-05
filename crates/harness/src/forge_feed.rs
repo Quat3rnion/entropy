@@ -150,9 +150,19 @@ impl Controller {
         ))
     }
 
-    pub(crate) fn forge_feed_source(&self, project: &str) -> Result<serde_json::Value, String> {
+    pub(crate) fn forge_feed_source(
+        &self,
+        project: &str,
+        instances: &crate::forge_instances::ForgeInstances,
+    ) -> Result<serde_json::Value, String> {
         let project = self.board.project(project).map_err(|err| err.to_string())?;
-        Ok(serde_json::json!({"github": github_remote(&project)}))
+        let connected = crate::forge::connected::source_view(&project, instances)?;
+        let github = if connected.is_none() {
+            github_remote(&project)
+        } else {
+            None
+        };
+        Ok(serde_json::json!({"github": github, "connected": connected}))
     }
 
     pub(crate) fn feed_settings(&self, project: &str) -> Result<FeedSettings, String> {

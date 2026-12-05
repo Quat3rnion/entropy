@@ -26,6 +26,7 @@ names.push('m798');
 names.push('chat-restore');
 names.push('agent-change');
 names.push('updates');
+names.push('connected-forge');
 const requested = process.env.SUITES?.split(',').map(n => n.trim()) ?? names;
 const unknown = requested.filter(n => !names.includes(n));
 if (unknown.length) { console.error(`unknown browser suites: ${unknown.join(', ')}`); process.exit(2); }

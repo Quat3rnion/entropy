@@ -137,6 +137,7 @@ pub struct Controller {
     pub lsp: Arc<LspSettings>,
     pub registry: Arc<RegistryIndex>,
     pub forge: Arc<ForgeStore>,
+    pub(crate) forge_credentials: crate::forge_credentials::ForgeCredentials,
     pub(crate) forge_reader: Option<Arc<dyn crate::forge::Forge>>,
     pub(crate) publish_forge: Option<Arc<dyn crate::publish_worker::PublishForge>>,
     pub(crate) feed_forge: Option<Arc<dyn crate::forge_feed::FeedForge>>,
@@ -248,6 +249,9 @@ impl Controller {
             FileExplorer::default_roots()
         };
         let secrets = Arc::new(SecretStore::open(dir).map_err(|e| e.to_string())?);
+        let forge_credentials =
+            crate::forge_credentials::ForgeCredentials::open(dir, secrets.clone())
+                .map_err(|err| err.to_string())?;
         let storage = crate::storage::Storage::open(dir, &secrets)?;
         let board = Arc::new(Board::open(&dir.join("board.db")).map_err(|e| e.to_string())?);
         let providers = Arc::new(
@@ -379,6 +383,7 @@ impl Controller {
                 RegistryEndpoints::default(),
             )?),
             forge: Arc::new(ForgeStore::open(&dir.join("forge.db")).map_err(|e| e.to_string())?),
+            forge_credentials,
             forge_reader: None,
             publish_forge: None,
             feed_forge: None,
@@ -1682,6 +1687,9 @@ impl Controller {
         gitlab_project: &str,
         iid: u64,
     ) -> Result<ForgeLink, String> {
+        if gitlab_project.starts_with(crate::forge_store::CONNECTED_KEY_PREFIX) {
+            return Err("This project key is reserved for connected forge links.".into());
+        }
         let card = self.board.card(card_id).map_err(|err| err.to_string())?;
         let client = self.forge.client(&card.project_id)?;
         let item = match kind {
@@ -1740,6 +1748,9 @@ impl Controller {
         gitlab_project: &str,
         iid: u64,
     ) -> Result<(crate::board::Card, ForgeLink), String> {
+        if gitlab_project.starts_with(crate::forge_store::CONNECTED_KEY_PREFIX) {
+            return Err("This project key is reserved for connected forge links.".into());
+        }
         let client = self.forge.client(project_id)?;
         let item = match kind {
             ForgeLinkKind::Issue => {
@@ -1809,6 +1820,7 @@ impl Controller {
             .filter(|link| {
                 !link.id.starts_with("flnk-published-")
                     && !link.web_url.starts_with("https://github.com/")
+                    && link.connected_provider().is_none()
             })
             .collect();
         if links.is_empty() {

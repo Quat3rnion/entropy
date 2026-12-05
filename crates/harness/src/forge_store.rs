@@ -12,6 +12,10 @@ use std::path::Path;
 use std::sync::Mutex;
 use uuid::Uuid;
 
+// Reserve this namespace in the legacy project-key column. The unique index
+// already includes that column, the card, the item kind, and the item number.
+pub(crate) const CONNECTED_KEY_PREFIX: &str = "connected:";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ForgeLinkKind {
@@ -48,6 +52,16 @@ pub struct ForgeLink {
     pub state: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl ForgeLink {
+    pub(crate) fn connected_provider(&self) -> Option<&str> {
+        let (provider, _) = self
+            .gitlab_project
+            .strip_prefix(CONNECTED_KEY_PREFIX)?
+            .split_once(':')?;
+        self.id.starts_with("flnk-connected-").then_some(provider)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -107,35 +121,58 @@ impl ForgeStore {
     }
 
     pub fn link(&self, link: &ForgeLink) -> Result<ForgeLink, String> {
+        if link.gitlab_project.starts_with(CONNECTED_KEY_PREFIX) {
+            return Err("This project key is reserved for connected forge links.".into());
+        }
+        self.store_link(link, false)
+    }
+
+    pub(crate) fn link_connected(&self, link: &ForgeLink) -> Result<ForgeLink, String> {
+        self.store_link(link, true)
+    }
+
+    fn store_link(&self, link: &ForgeLink, connected: bool) -> Result<ForgeLink, String> {
         let now = Utc::now();
         let mut stored = link.clone();
         stored.created_at = now;
         stored.updated_at = now;
-        if stored.id.trim().is_empty() {
+        if connected {
+            stored.id = format!("flnk-connected-{}", Uuid::new_v4());
+        } else if stored.id.trim().is_empty() {
             stored.id = format!("flnk-{}", Uuid::new_v4());
         }
-        self.lock()?
-            .execute(
-                "INSERT INTO forge_links (id, card_id, project_id, kind, gitlab_project, iid, web_url, title, state, created_at, updated_at)
+        let write = "INSERT INTO forge_links (id, card_id, project_id, kind, gitlab_project, iid, web_url, title, state, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT(card_id, gitlab_project, kind, iid) DO UPDATE SET
                    web_url=excluded.web_url, title=excluded.title, state=excluded.state,
-                   updated_at=excluded.updated_at",
-                params![
-                    stored.id,
-                    stored.card_id,
-                    stored.project_id,
-                    stored.kind.as_str(),
-                    stored.gitlab_project,
-                    stored.iid as i64,
-                    stored.web_url,
-                    stored.title,
-                    stored.state,
-                    stored.created_at.to_rfc3339(),
-                    stored.updated_at.to_rfc3339()
-                ],
+                   updated_at=excluded.updated_at";
+        let created = stored.created_at.to_rfc3339();
+        let updated = stored.updated_at.to_rfc3339();
+        let iid = stored.iid as i64;
+        let kind = stored.kind.as_str();
+        let args = params![
+            stored.id,
+            stored.card_id,
+            stored.project_id,
+            kind,
+            stored.gitlab_project,
+            iid,
+            stored.web_url,
+            stored.title,
+            stored.state,
+            created,
+            updated
+        ];
+        let conn = self.lock()?;
+        if connected {
+            return conn.query_row(
+                &format!("{write} RETURNING id, card_id, project_id, kind, gitlab_project, iid, web_url, title, state, created_at, updated_at"),
+                args,
+                Self::parse,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string());
+        }
+        conn.execute(write, args).map_err(|e| e.to_string())?;
         Ok(stored)
     }
 

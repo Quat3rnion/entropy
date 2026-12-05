@@ -213,7 +213,7 @@
           {#key card.id}<WorkflowTab {card} events={d.events} checks={d.checks} />{/key}
         {:else if ui.tab === 'links'}
           <LinksTab {card} />
-          <ForgeCardLinks {card} />
+          {#key card.id}<ForgeCardLinks {card} />{/key}
         {:else if ui.tab === 'publish'}
           {#key card.id}<CardPublication {card} />{/key}
           <dl class="kv">

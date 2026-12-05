@@ -1,4 +1,135 @@
 {
+  "ConnectedForgeProvider": {
+    "type": "string",
+    "enum": ["forgejo", "gitea", "codeberg"]
+  },
+  "ConnectedForgeSource": {
+    "type": "object",
+    "required": ["forge", "instance", "repository", "repository_key"],
+    "properties": {
+      "forge": {"$ref": "#/components/schemas/ConnectedForgeProvider"},
+      "instance": {"type": "string", "format": "uri", "description": "Configured web base, including any port and path prefix."},
+      "repository": {"type": "string", "description": "Owner and repository on the connected forge."},
+      "repository_key": {"type": "string", "description": "Opaque key that matches the gitlab_project field on stored links."}
+    }
+  },
+  "ForgeSource": {
+    "type": "object",
+    "required": ["github", "connected"],
+    "properties": {
+      "github": {"type": ["string", "null"]},
+      "connected": {"anyOf": [{"$ref": "#/components/schemas/ConnectedForgeSource"}, {"type": "null"}]}
+    }
+  },
+  "ConnectedForgeAccount": {
+    "type": "object",
+    "required": ["username", "repository_key"],
+    "properties": {
+      "username": {"type": "string"},
+      "repository_key": {"type": "string", "description": "Opaque key for the resolved repository. Use it to match the source view before displaying the verified account."}
+    }
+  },
+  "ConnectedForgePage": {
+    "type": "object",
+    "required": ["items", "next", "repository_key"],
+    "properties": {
+      "items": {"type": "array", "items": {"$ref": "#/components/schemas/ConnectedForgeItem"}},
+      "next": {"type": ["integer", "null"], "minimum": 1},
+      "repository_key": {"type": "string", "description": "Opaque key for the resolved repository. Use it to match the source view before displaying items."}
+    }
+  },
+  "ForgeCredentialStatus": {
+    "type": "object",
+    "description": "The credential is shared by projects on the same configured instance of this forge provider.",
+    "required": ["repository_key", "stored"],
+    "additionalProperties": false,
+    "properties": {
+      "repository_key": {"type": "string", "description": "Resolved project repository key."},
+      "stored": {"type": "boolean", "description": "True if the controller has a token for this instance. This does not verify the token with the forge."}
+    }
+  },
+  "ForgeCredentialSave": {
+    "type": "object",
+    "required": ["repository_key", "token"],
+    "additionalProperties": false,
+    "properties": {
+      "repository_key": {"type": "string", "minLength": 1, "description": "Copy the repository key from the project forge source. The controller checks it against the current enrollment."},
+      "token": {"type": "string", "format": "password", "writeOnly": true, "minLength": 1, "maxLength": 4096, "description": "API token to store. Saving does not verify the token with the forge."}
+    }
+  },
+  "ForgeCredentialRemove": {
+    "type": "object",
+    "required": ["repository_key"],
+    "additionalProperties": false,
+    "properties": {
+      "repository_key": {"type": "string", "minLength": 1, "description": "Copy the repository key from the project forge source. Removing the token affects all projects on the same configured instance."}
+    }
+  },
+  "ConnectedForgeItem": {
+    "type": "object",
+    "required": ["iid", "title", "state", "web_url", "author", "labels"],
+    "properties": {
+      "iid": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+      "title": {"type": "string"},
+      "state": {"type": "string", "enum": ["opened", "closed", "merged", "unknown"]},
+      "web_url": {"type": "string", "format": "uri"},
+      "author": {"type": ["string", "null"]},
+      "labels": {"type": "array", "items": {"type": "string"}}
+    }
+  },
+  "ForgeLinkInput": {
+    "type": "object",
+    "required": ["kind", "iid"],
+    "properties": {
+      "forge": {"type": "string", "enum": ["gitlab", "github", "forgejo", "gitea", "codeberg"], "default": "gitlab"},
+      "kind": {"type": "string", "enum": ["issue", "merge_request"], "description": "Use merge_request for a pull request."},
+      "iid": {"type": "integer", "minimum": 1},
+      "gitlab_project": {"type": "string", "description": "Use only for GitLab links. The controller selects the repository for other providers."},
+      "repository_key": {"type": "string", "description": "Echo the key from the connected forge item list. It cannot select a network destination."}
+    },
+    "if": {"required": ["forge"], "properties": {"forge": {"$ref": "#/components/schemas/ConnectedForgeProvider"}}},
+    "then": {"required": ["repository_key"], "properties": {"iid": {"maximum": 9007199254740991}}}
+  },
+  "ForgeImportInput": {
+    "type": "object",
+    "required": ["project_id", "kind", "iid"],
+    "properties": {
+      "forge": {"type": "string", "enum": ["gitlab", "forgejo", "gitea", "codeberg"], "default": "gitlab"},
+      "project_id": {"type": "string", "description": "Project that receives the new card."},
+      "kind": {"type": "string", "enum": ["issue", "merge_request"], "description": "Use merge_request for a pull request."},
+      "iid": {"type": "integer", "minimum": 1},
+      "gitlab_project": {"type": "string", "description": "Use only for GitLab imports. The controller selects the repository for other providers."},
+      "repository_key": {"type": "string", "description": "Echo the key from the connected forge item list. It cannot select a network destination."}
+    },
+    "if": {"required": ["forge"], "properties": {"forge": {"$ref": "#/components/schemas/ConnectedForgeProvider"}}},
+    "then": {"required": ["repository_key"], "properties": {"iid": {"maximum": 9007199254740991}}}
+  },
+  "ForgeLink": {
+    "type": "object",
+    "required": ["id", "card_id", "project_id", "kind", "gitlab_project", "iid", "web_url", "title", "state", "created_at", "updated_at"],
+    "properties": {
+      "id": {"type": "string"},
+      "card_id": {"type": "string"},
+      "project_id": {"type": "string"},
+      "kind": {"type": "string", "enum": ["issue", "merge_request"]},
+      "gitlab_project": {"type": "string", "description": "Legacy field that contains the repository key."},
+      "iid": {"type": "integer"},
+      "web_url": {"type": "string"},
+      "title": {"type": "string"},
+      "state": {"type": "string"},
+      "created_at": {"type": "string", "format": "date-time"},
+      "updated_at": {"type": "string", "format": "date-time"},
+      "forge": {"$ref": "#/components/schemas/ConnectedForgeProvider"}
+    }
+  },
+  "ForgeImport": {
+    "type": "object",
+    "required": ["card", "link"],
+    "properties": {
+      "card": {"$ref": "#/components/schemas/Card"},
+      "link": {"$ref": "#/components/schemas/ForgeLink"}
+    }
+  },
   "UpdateCheck": {
     "type": "object",
     "required": ["checked_at", "status", "release"],

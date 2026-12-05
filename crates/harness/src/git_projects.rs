@@ -6,6 +6,7 @@
 
 use crate::board::{Board, BoardError, Project};
 use crate::types::scratch_root;
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -875,6 +876,126 @@ fn enrollment_git(folder: &Path) -> std::process::Command {
         .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1")
         .current_dir(folder);
     git
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum EnrolledOriginError {
+    Unavailable,
+    Ambiguous,
+}
+
+impl std::fmt::Display for EnrolledOriginError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cannot identify one exact origin for the enrolled Git checkout.")
+    }
+}
+
+/// The stored clone URL is authoritative. For an enrolled local checkout,
+/// read one local origin without includes, config inheritance or URL rewrites.
+pub(crate) fn enrolled_origin(
+    project: &Project,
+) -> Result<Option<Cow<'_, str>>, EnrolledOriginError> {
+    if let Some(url) = &project.git_url {
+        return Ok(Some(Cow::Borrowed(url)));
+    }
+    let Some(directory) = project.directory.as_deref().map(Path::new) else {
+        return Ok(None);
+    };
+    let invalid = EnrolledOriginError::Unavailable;
+    let canonical = directory.canonicalize().map_err(|_| invalid)?;
+    if canonical.as_os_str() != directory.as_os_str() {
+        return Err(invalid);
+    }
+    let top = enrollment_git(&canonical)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .map_err(|_| invalid)?;
+    if !top.status.success() {
+        return Ok(None);
+    }
+    let path = std::str::from_utf8(&top.stdout)
+        .ok()
+        .and_then(|s| s.strip_suffix('\n'))
+        .ok_or(invalid)?;
+    if Some(path) != canonical.to_str() {
+        return Err(invalid);
+    }
+    let output = enrollment_git(&canonical)
+        .args([
+            "config",
+            "--local",
+            "--no-includes",
+            "--null",
+            "--get-all",
+            "remote.origin.url",
+        ])
+        .output()
+        .map_err(|_| invalid)?;
+    if output.status.code() == Some(1) && output.stdout.is_empty() {
+        return Ok(None);
+    }
+    let origin = std::str::from_utf8(&output.stdout)
+        .ok()
+        .and_then(|s| s.strip_suffix('\0'))
+        .filter(|s| !s.is_empty())
+        .ok_or(invalid)?;
+    if !output.status.success() {
+        return Err(invalid);
+    }
+    if origin.contains('\0') {
+        return Err(EnrolledOriginError::Ambiguous);
+    }
+    Ok(Some(Cow::Owned(origin.to_owned())))
+}
+
+/// Read origins for legacy classification only. Git can discover a parent
+/// checkout and use controller-supplied `insteadOf` configuration. Check both
+/// the clean and inherited Git configurations before choosing an adapter.
+pub(crate) fn legacy_checkout_origins(
+    project: &Project,
+) -> Result<(Vec<String>, String), &'static str> {
+    let invalid = "Cannot identify one exact origin for the enrolled Git checkout.";
+    let directory = project.directory.as_deref().map(Path::new).ok_or(invalid)?;
+    let canonical = directory.canonicalize().map_err(|_| invalid)?;
+    if canonical.as_os_str() != directory.as_os_str() {
+        return Err(invalid);
+    }
+    let get = |mut command: std::process::Command, args: &[&str], ending: char| {
+        let output = command.args(args).output().map_err(|_| invalid)?;
+        if !output.status.success() {
+            return Err(invalid);
+        }
+        std::str::from_utf8(&output.stdout)
+            .ok()
+            .and_then(|value| value.strip_suffix(ending))
+            .filter(|value| !value.is_empty() && !value.contains(['\0', '\n', '\r']))
+            .map(str::to_owned)
+            .ok_or(invalid)
+    };
+    let clean = || enrollment_git(&canonical);
+    let inherited = || {
+        let mut git = crate::execution::controller_git();
+        git.current_dir(&canonical);
+        git
+    };
+    let root = ["rev-parse", "--show-toplevel"];
+    if get(clean(), &root, '\n')? != get(inherited(), &root, '\n')? {
+        return Err(invalid);
+    }
+    let raw = [
+        "config",
+        "--includes",
+        "--null",
+        "--get-all",
+        "remote.origin.url",
+    ];
+    let rewritten = ["remote", "get-url", "--all", "origin"];
+    let origins = vec![
+        get(clean(), &raw, '\0')?,
+        get(inherited(), &raw, '\0')?,
+        get(clean(), &rewritten, '\n')?,
+    ];
+    Ok((origins, get(inherited(), &rewritten, '\n')?))
 }
 
 fn marker(path: &Path) -> Result<Option<fs::Metadata>, String> {

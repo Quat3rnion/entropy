@@ -1,7 +1,7 @@
 use crossterm::{
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers, MouseEventKind,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
     },
     execute,
 };
@@ -22,6 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 
 mod approval;
 mod display;
+mod forge_credentials;
 #[cfg(test)]
 mod tests;
 mod updates;
@@ -31,6 +32,7 @@ pub(super) use display::Overrides;
 #[cfg(test)]
 pub(super) use display::{ColorMode, Theme};
 use display::{Display, Tone};
+use forge_credentials::ForgeCredentials;
 use updates::Updates;
 use view::{Activity, HELP};
 
@@ -57,6 +59,7 @@ enum Page {
     Sessions,
     Projects,
     Inbox,
+    ForgeCredentials,
 }
 
 #[derive(Default)]
@@ -160,6 +163,7 @@ pub(super) struct App {
     ask: usize,
     typing: bool,
     draft: String,
+    forge_credentials: ForgeCredentials,
     help: Help,
     updates: Updates,
     thinking: bool,
@@ -205,6 +209,7 @@ impl App {
             ask: 0,
             typing: false,
             draft: String::new(),
+            forge_credentials: ForgeCredentials::default(),
             help: Help::Closed,
             updates: Updates::default(),
             thinking: false,
@@ -739,6 +744,7 @@ impl App {
             return;
         }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.forge_credentials = ForgeCredentials::default();
             self.quit = true;
             return;
         }
@@ -812,6 +818,9 @@ impl App {
             }
             return;
         }
+        if self.forge_credential_key(key).await {
+            return;
+        }
         match key.code {
             KeyCode::Char('?') => self.help = Help::Keyboard,
             KeyCode::Char('q') => self.quit = true,
@@ -820,6 +829,7 @@ impl App {
                 self.load_board().await;
             }
             KeyCode::Char('p') => self.change(Page::Projects),
+            KeyCode::F(6) if key.kind == KeyEventKind::Press => self.open_forge_credentials().await,
             KeyCode::Char('s') => {
                 self.change(Page::Sessions);
                 self.load_sessions().await;
@@ -843,6 +853,9 @@ impl App {
                 }
             }
             KeyCode::Esc if matches!(self.page, Page::Inbox) => self.change(self.previous),
+            KeyCode::Esc if matches!(self.page, Page::ForgeCredentials) => {
+                self.change(Page::Board);
+            }
             KeyCode::Char('/') if matches!(self.page, Page::Sessions | Page::Projects) => {
                 self.searching = true
             }
@@ -929,6 +942,7 @@ impl App {
     }
 
     fn change(&mut self, page: Page) {
+        self.forge_credentials = ForgeCredentials::default();
         self.page = page;
         self.row = 0;
         self.filter.clear();
@@ -952,6 +966,7 @@ impl App {
             Page::Board => self.draw_board(frame, body),
             Page::Chat => self.draw_chat(frame, body),
             Page::Inbox => self.draw_inbox(frame, body),
+            Page::ForgeCredentials => self.draw_forge_credentials(frame, body),
             Page::Projects | Page::Sessions => {
                 let rows = if matches!(self.page, Page::Projects) {
                     self.project_options()
@@ -1003,6 +1018,7 @@ impl App {
                 frame,
                 "Keyboard help (Esc closes)",
                 HELP.iter()
+                    .filter(|&&(keys, _)| keys != "F6" || self.forge_admin())
                     .map(|&(keys, action)| {
                         Line::from(vec![
                             d.chip(keys, Tone::Accent),
@@ -1159,6 +1175,7 @@ fn card_summary(status: &CardStatus, priority: i32, deps: usize) -> String {
 pub async fn run(client: Client, display: Display) -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App::open(client, display).await?;
     let mut terminal = ratatui::try_init()?;
+    let mut bracketed_paste = false;
     let result = async {
         if app.display.mouse {
             execute!(terminal.backend_mut(), EnableMouseCapture)?;
@@ -1176,6 +1193,20 @@ pub async fn run(client: Client, display: Display) -> Result<(), Box<dyn std::er
                 match event::read()? {
                     Event::Key(key) => {
                         app.key(key).await;
+                        let entering_token = app.forge_credentials.entering_token();
+                        if entering_token != bracketed_paste {
+                            if entering_token {
+                                bracketed_paste = true;
+                                execute!(terminal.backend_mut(), EnableBracketedPaste)?;
+                            } else {
+                                execute!(terminal.backend_mut(), DisableBracketedPaste)?;
+                                bracketed_paste = false;
+                            }
+                        }
+                        dirty = true;
+                    }
+                    Event::Paste(pasted) if bracketed_paste => {
+                        app.forge_credentials.paste_token(&pasted);
                         dirty = true;
                     }
                     Event::Mouse(mouse)
@@ -1212,6 +1243,9 @@ pub async fn run(client: Client, display: Display) -> Result<(), Box<dyn std::er
     .await;
     if let Some(job) = app.chat.job {
         job.abort();
+    }
+    if bracketed_paste {
+        let _ = execute!(terminal.backend_mut(), DisableBracketedPaste);
     }
     if display.mouse {
         let _ = execute!(terminal.backend_mut(), DisableMouseCapture);

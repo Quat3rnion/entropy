@@ -2,6 +2,11 @@
 // Query values go out RAW: the controller does not percent-decode query strings, so only values made of safe characters are sent.
 import {envNameProblem} from './management.js';
 
+const connectedNames = new Map([['forgejo', 'Forgejo'], ['gitea', 'Gitea'], ['codeberg', 'Codeberg']]);
+export const connectedName = id => connectedNames.get(id) ?? '';
+export const sameRepository = (reply, key) => typeof key === 'string' && key.length > 0 && reply?.repository_key === key;
+export const linkProvider = link => connectedName(link.forge) || (link.web_url?.startsWith('https://github.com/') ? 'GitHub' : 'GitLab');
+
 export const DEFAULT_TOKEN_VAR = 'GITLAB_TOKEN';
 export const KINDS = [{value: 'issue', label: 'Issue'}, {value: 'merge_request', label: 'Merge request'}];
 export const ISSUE_STATES = ['opened', 'closed', 'all'];

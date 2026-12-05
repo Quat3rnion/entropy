@@ -119,6 +119,7 @@ fn fixture(display: Display) -> App {
         ask: 0,
         typing: false,
         draft: String::new(),
+        forge_credentials: Default::default(),
         help: Help::Closed,
         updates: Default::default(),
         thinking: false,
@@ -160,6 +161,320 @@ fn text(buffer: &Buffer) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+async fn forge_key(app: &mut App, code: KeyCode) {
+    app.key(KeyEvent::new(code, KeyModifiers::NONE)).await;
+}
+
+fn forge_app(client: Client, role: &str) -> App {
+    let mut app = fixture(display(&[]));
+    app.client = client;
+    app.chat.live = false;
+    app.access = serde_json::from_value(json!({
+        "required":true,"principal":{"name":"ada","role":role},
+    }))
+    .unwrap();
+    app
+}
+
+const FORGE_SOURCE: &str = "/api/projects/p/forge/source";
+const FORGE_CREDENTIAL: &str = "/api/projects/p/forge/connected/credential";
+const FORGE_REMOVE: &str = "/api/projects/p/forge/connected/credential/remove";
+const FORGE_REPOSITORY_KEY: &str = "connected:forgejo:https://example.test/git/org/repo";
+const FORGE_TOKEN_FIXTURE: &str = "fixture-secret";
+
+fn forge_source(key: Option<&str>) -> serde_json::Value {
+    let mut body = json!({"github":null,"connected":{
+        "forge":"forgejo","instance":"https://example.test/git","repository":"org/repo"
+    }});
+    if let Some(key) = key {
+        body["connected"]["repository_key"] = json!(key);
+    }
+    body
+}
+
+#[tokio::test]
+async fn connected_forge_token_uses_current_project_and_never_echoes_input() {
+    use tiny_http::{Method, Response, Server};
+
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let mut app = forge_app(
+        Client::loopback(&format!("http://{}", server.server_addr()), Auth::None).unwrap(),
+        "admin",
+    );
+    app.projects.insert(
+        0,
+        serde_json::from_value(json!({"id":"other","name":"Other workshop"})).unwrap(),
+    );
+    let mock = std::thread::spawn(move || {
+        for (method, path, sent, reply) in [
+            (Method::Get, "/api/projects/p/cards", None, json!([])),
+            (
+                Method::Get,
+                FORGE_SOURCE,
+                None,
+                forge_source(Some(FORGE_REPOSITORY_KEY)),
+            ),
+            (
+                Method::Get,
+                FORGE_CREDENTIAL,
+                None,
+                json!({
+                    "repository_key":FORGE_REPOSITORY_KEY,"stored":false,
+                }),
+            ),
+            (
+                Method::Put,
+                FORGE_CREDENTIAL,
+                Some(json!({
+                    "repository_key":FORGE_REPOSITORY_KEY,"token":FORGE_TOKEN_FIXTURE,
+                })),
+                json!({"repository_key":FORGE_REPOSITORY_KEY,"stored":true}),
+            ),
+            (
+                Method::Post,
+                FORGE_REMOVE,
+                Some(json!({
+                    "repository_key":FORGE_REPOSITORY_KEY,
+                })),
+                json!({"repository_key":FORGE_REPOSITORY_KEY,"stored":false}),
+            ),
+            (Method::Get, "/api/projects/other/cards", None, json!([])),
+            (
+                Method::Get,
+                "/api/projects/other/forge/source",
+                None,
+                json!({"connected":null}),
+            ),
+        ] {
+            let mut request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert_eq!((request.method(), request.url()), (&method, path));
+            if let Some(sent) = sent {
+                let body: serde_json::Value = serde_json::from_reader(request.as_reader()).unwrap();
+                assert!(body == sent, "Unexpected credential request fields");
+            } else {
+                let mut body = Vec::new();
+                request.as_reader().read_to_end(&mut body).unwrap();
+                assert!(body.is_empty());
+            }
+            request
+                .respond(Response::from_string(reply.to_string()))
+                .unwrap();
+        }
+    });
+    let screen = |app: &App| text(&draw(app, 52, 18));
+    let start = screen(&app);
+    for label in [
+        "Board",
+        "Chat",
+        "Inbox",
+        "Help",
+        "Quit",
+        "Admin: Forge token",
+    ] {
+        assert!(start.contains(label), "Missing {label}");
+    }
+    forge_key(&mut app, KeyCode::Char('p')).await;
+    forge_key(&mut app, KeyCode::Down).await;
+    forge_key(&mut app, KeyCode::Enter).await;
+    forge_key(&mut app, KeyCode::F(6)).await;
+    let shown = screen(&app);
+    for label in [
+        "Motor Workshop",
+        "https://example.test/git",
+        "org/repo",
+        "Not stored",
+    ] {
+        assert!(shown.contains(label), "Missing {label}");
+    }
+
+    forge_key(&mut app, KeyCode::Char('e')).await;
+    for c in "discard-me".chars() {
+        forge_key(&mut app, KeyCode::Char(c)).await;
+    }
+    assert!(!screen(&app).contains("discard-me"));
+    forge_key(&mut app, KeyCode::Esc).await;
+    forge_key(&mut app, KeyCode::Char('e')).await;
+    for c in FORGE_TOKEN_FIXTURE.chars() {
+        forge_key(&mut app, KeyCode::Char(c)).await;
+    }
+    let masked = screen(&app);
+    assert!(masked.contains("****"));
+    assert!(!masked.contains(FORGE_TOKEN_FIXTURE));
+    forge_key(&mut app, KeyCode::Enter).await;
+    assert!(screen(&app).contains("Token: Stored"));
+    assert!(!screen(&app).contains(FORGE_TOKEN_FIXTURE));
+
+    forge_key(&mut app, KeyCode::Char('r')).await;
+    assert!(screen(&app).contains("Remove the shared token?"));
+    forge_key(&mut app, KeyCode::Esc).await;
+    assert!(screen(&app).contains("Token: Stored"));
+    forge_key(&mut app, KeyCode::Char('r')).await;
+    forge_key(&mut app, KeyCode::Enter).await;
+    assert!(screen(&app).contains("Not stored"));
+    forge_key(&mut app, KeyCode::Char('e')).await;
+    forge_key(&mut app, KeyCode::Char('x')).await;
+    forge_key(&mut app, KeyCode::Esc).await;
+    forge_key(&mut app, KeyCode::Char('p')).await;
+    forge_key(&mut app, KeyCode::Enter).await;
+    forge_key(&mut app, KeyCode::F(6)).await;
+    assert!(screen(&app).contains("Other workshop"));
+    assert!(!screen(&app).contains("Token:"));
+    mock.join().unwrap();
+}
+
+#[tokio::test]
+async fn connected_forge_token_fails_closed_for_permission_missing_support_or_stale_source() {
+    use tiny_http::{Method, Response, Server};
+
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let client = Client::loopback(&format!("http://{}", server.server_addr()), Auth::None).unwrap();
+    let screen = |app: &App| text(&draw(app, 52, 18));
+    for role in ["viewer", "operator", "unknown"] {
+        let mut app = forge_app(client.clone(), role);
+        assert!(!screen(&app).contains("Admin: Forge token"));
+        forge_key(&mut app, KeyCode::F(6)).await;
+        assert!(screen(&app).contains("Sign in as an admin"));
+    }
+    let mut app = forge_app(client.clone(), "owner");
+    app.access.required = false;
+    app.access.principal = None;
+    forge_key(&mut app, KeyCode::F(6)).await;
+    assert!(screen(&app).contains("Sign in as an admin"));
+    assert!(server
+        .recv_timeout(Duration::from_millis(50))
+        .unwrap()
+        .is_none());
+
+    let mock = std::thread::spawn(move || {
+        for (path, status, reply) in [
+            (FORGE_SOURCE, 200, json!({"github":null})),
+            (FORGE_SOURCE, 200, json!({"github":null,"connected":null})),
+            (FORGE_SOURCE, 200, forge_source(None)),
+            (FORGE_SOURCE, 200, forge_source(Some(""))),
+            (FORGE_SOURCE, 200, forge_source(Some(FORGE_REPOSITORY_KEY))),
+            (FORGE_CREDENTIAL, 404, json!({})),
+            (FORGE_SOURCE, 200, forge_source(Some(FORGE_REPOSITORY_KEY))),
+            (FORGE_CREDENTIAL, 403, json!({"error":FORGE_TOKEN_FIXTURE})),
+            (FORGE_SOURCE, 200, forge_source(Some(FORGE_REPOSITORY_KEY))),
+            (FORGE_CREDENTIAL, 200, json!({"stored":true})),
+            (FORGE_SOURCE, 200, forge_source(Some(FORGE_REPOSITORY_KEY))),
+            (
+                FORGE_CREDENTIAL,
+                200,
+                json!({"stored":true,"repository_key":"different"}),
+            ),
+        ] {
+            let request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert_eq!((request.method(), request.url()), (&Method::Get, path));
+            request
+                .respond(Response::from_string(reply.to_string()).with_status_code(status))
+                .unwrap();
+        }
+        assert!(server
+            .recv_timeout(Duration::from_millis(100))
+            .unwrap()
+            .is_none());
+    });
+    let mut app = forge_app(client, "owner");
+    for expected in [
+        "This controller does not support",
+        "This project has no connected forge",
+        "Cannot load connected forge credentials",
+        "Cannot load connected forge credentials",
+        "This controller does not support",
+        "Sign in as an admin",
+        "Cannot load connected forge credentials",
+        "Cannot load connected forge credentials",
+    ] {
+        forge_key(&mut app, KeyCode::F(6)).await;
+        let shown = screen(&app);
+        assert!(shown.contains(expected), "Missing {expected}\n{shown}");
+        assert!(!shown.contains("org/repo"));
+        assert!(!shown.contains("Token:"));
+        assert!(!shown.contains(FORGE_TOKEN_FIXTURE));
+        for code in [KeyCode::Char('e'), KeyCode::Char('r'), KeyCode::Enter] {
+            forge_key(&mut app, code).await;
+        }
+        assert!(!screen(&app).contains("New token"));
+    }
+    mock.join().unwrap();
+}
+
+#[tokio::test]
+async fn connected_forge_token_does_not_trust_a_write_reply_with_the_wrong_key() {
+    use tiny_http::{Method, Response, Server};
+
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let mut app = forge_app(
+        Client::loopback(&format!("http://{}", server.server_addr()), Auth::None).unwrap(),
+        "admin",
+    );
+    let mock = std::thread::spawn(move || {
+        for (method, path, reply) in [
+            (
+                Method::Get,
+                FORGE_SOURCE,
+                forge_source(Some(FORGE_REPOSITORY_KEY)),
+            ),
+            (
+                Method::Get,
+                FORGE_CREDENTIAL,
+                json!({"repository_key":FORGE_REPOSITORY_KEY,"stored":false}),
+            ),
+            (
+                Method::Put,
+                FORGE_CREDENTIAL,
+                json!({"repository_key":"other","stored":true,"token":FORGE_TOKEN_FIXTURE}),
+            ),
+        ] {
+            let mut request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert_eq!((request.method(), request.url()), (&method, path));
+            if method == Method::Put {
+                let body: serde_json::Value = serde_json::from_reader(request.as_reader()).unwrap();
+                assert!(
+                    body == json!({
+                        "repository_key":FORGE_REPOSITORY_KEY,"token":FORGE_TOKEN_FIXTURE,
+                    }),
+                    "Unexpected credential request fields"
+                );
+            }
+            request
+                .respond(Response::from_string(reply.to_string()))
+                .unwrap();
+        }
+        assert!(server
+            .recv_timeout(Duration::from_millis(100))
+            .unwrap()
+            .is_none());
+    });
+    let screen = |app: &App| text(&draw(app, 52, 18));
+    forge_key(&mut app, KeyCode::F(6)).await;
+    forge_key(&mut app, KeyCode::Char('e')).await;
+    for c in FORGE_TOKEN_FIXTURE.chars() {
+        forge_key(&mut app, KeyCode::Char(c)).await;
+    }
+    forge_key(&mut app, KeyCode::Enter).await;
+    for code in [KeyCode::Char('e'), KeyCode::Char('r'), KeyCode::Enter] {
+        forge_key(&mut app, code).await;
+    }
+    let shown = screen(&app);
+    assert!(shown.contains("Cannot confirm the token change."));
+    assert!(!shown.contains("Token saved."));
+    assert!(!shown.contains("Token:"));
+    assert!(!shown.contains("New token:"));
+    assert!(!shown.contains(FORGE_TOKEN_FIXTURE));
+    mock.join().unwrap();
 }
 
 #[tokio::test]

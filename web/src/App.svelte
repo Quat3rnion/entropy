@@ -14,7 +14,7 @@
   import FilesView from './components/FilesView.svelte';
   import KnowledgeView from './components/KnowledgeView.svelte';
   import MemoryView from './components/MemoryView.svelte';
-  import GitLabView from './components/GitLabView.svelte';
+  import ForgeView from './components/ForgeView.svelte';
   import GitView from './components/GitView.svelte';
   import SkillsView from './components/SkillsView.svelte';
   import McpView from './components/McpView.svelte';
@@ -115,7 +115,7 @@
       {:else if ui.view === 'hosts'}<HostsView />
       {:else if ui.view === 'files'}<FilesView />
       {:else if ui.view === 'git'}<GitView />
-      {:else if ui.view === 'gitlab'}<GitLabView />
+      {:else if ui.view === 'gitlab'}<ForgeView />
       {:else if ui.view === 'knowledge'}<KnowledgeView />
       {:else if ui.view === 'memory'}<MemoryView />
       {:else if ui.view === 'skills'}<SkillsView />

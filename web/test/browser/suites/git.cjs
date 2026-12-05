@@ -26,7 +26,7 @@ module.exports = suite('git', [
   // ================= no directory =================
   {name: 'git: Git is a main view before GitLab; with no enrolled directory it says so, says what to do, and links to Project location', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => { await withDir(t);
     await fake(t.page).route(['GET /api/git/overview'], r => json(r, {error: 'the project has no enrolled directory'}, 400)); await git(t);
-    const tabs = await t.page.locator('nav[aria-label=Views] [data-view]').evaluateAll(es => es.map(e => e.textContent.trim())); assert.equal(tabs[tabs.indexOf('Git') + 1], 'GitLab'); assert.equal(tabs[tabs.indexOf('Git') - 1], 'Files');
+    const tabs = await t.page.locator('nav[aria-label=Views] [data-view]').evaluateAll(es => es.map(e => e.textContent.trim())); assert.equal(tabs[tabs.indexOf('Git') + 1], 'Forge'); assert.equal(tabs[tabs.indexOf('Git') - 1], 'Files');
     const e = t.page.locator('[data-git-nodir]'); await e.waitFor(); assert.match(await e.innerText(), /No directory is enrolled[\s\S]*Project location[\s\S]*the project has no enrolled directory \(400\)/); assert.equal(await t.page.locator('#git-timeline').count(), 0, 'tabs shown with no checkout');
     await t.shot(`git-nodir-${t.vpName}.png`); await noOverflow(t); await e.getByRole('button', {name: 'Open Project location'}).click(); await t.page.waitForTimeout(300); assert.ok(await t.page.getByRole('heading', {name: /Project location|Creating a project/}).first().isVisible());
   }},

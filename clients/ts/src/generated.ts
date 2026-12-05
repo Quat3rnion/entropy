@@ -2344,12 +2344,12 @@ export interface paths {
             requestBody?: never;
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["ForgeLink"][];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -2489,19 +2489,19 @@ export interface paths {
                 };
                 cookie?: never;
             };
-            requestBody?: {
+            requestBody: {
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["ForgeImportInput"];
                 };
             };
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                201: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["ForgeImport"];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -2540,19 +2540,19 @@ export interface paths {
                 };
                 cookie?: never;
             };
-            requestBody?: {
+            requestBody: {
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["ForgeLinkInput"];
                 };
             };
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                201: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["ForgeLink"];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -12598,6 +12598,374 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{project}/forge/connected/credential": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * GET projects/{project}/forge/connected/credential
+         * @description Requires sign-in and the admin role.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    project: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ForgeCredentialStatus"];
+                    };
+                };
+                /** @description Sign-in is missing or invalid. */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The caller does not have the required role. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The request body exceeds 0 bytes. */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        /**
+         * PUT projects/{project}/forge/connected/credential
+         * @description Requires sign-in and the admin role.
+         */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    project: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ForgeCredentialSave"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ForgeCredentialStatus"];
+                    };
+                };
+                /** @description Sign-in is missing or invalid. */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The caller does not have the required role. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The request body exceeds 16384 bytes. */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project}/forge/connected/credential/remove": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * POST projects/{project}/forge/connected/credential/remove
+         * @description Requires sign-in and the admin role.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    project: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ForgeCredentialRemove"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ForgeCredentialStatus"];
+                    };
+                };
+                /** @description Sign-in is missing or invalid. */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The caller does not have the required role. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The request body exceeds 16384 bytes. */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project}/forge/connected/issues": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET projects/{project}/forge/connected/issues */
+        get: {
+            parameters: {
+                query?: {
+                    page?: string;
+                };
+                header?: never;
+                path: {
+                    project: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ConnectedForgePage"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project}/forge/connected/pulls": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET projects/{project}/forge/connected/pulls */
+        get: {
+            parameters: {
+                query?: {
+                    page?: string;
+                };
+                header?: never;
+                path: {
+                    project: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ConnectedForgePage"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project}/forge/connected/whoami": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET projects/{project}/forge/connected/whoami */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    project: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ConnectedForgeAccount"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{project}/forge/github/issues": {
         parameters: {
             query?: never;
@@ -12712,12 +13080,12 @@ export interface paths {
             requestBody?: never;
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["ForgeLink"][];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -12857,12 +13225,12 @@ export interface paths {
             requestBody?: never;
             responses: {
                 /** @description Successful controller response. */
-                "2XX": {
+                200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": unknown;
+                        "application/json": components["schemas"]["ForgeSource"];
                     };
                 };
                 /** @description Controller rejected the request. */
@@ -20061,6 +20429,41 @@ export interface components {
         ClaudeSignInSwitch: {
             enabled: boolean;
         };
+        ConnectedForgeAccount: {
+            /** @description Opaque key for the resolved repository. Use it to match the source view before displaying the verified account. */
+            repository_key: string;
+            username: string;
+        };
+        ConnectedForgeItem: {
+            author: string | null;
+            iid: number;
+            labels: string[];
+            /** @enum {string} */
+            state: "opened" | "closed" | "merged" | "unknown";
+            title: string;
+            /** Format: uri */
+            web_url: string;
+        };
+        ConnectedForgePage: {
+            items: components["schemas"]["ConnectedForgeItem"][];
+            next: number | null;
+            /** @description Opaque key for the resolved repository. Use it to match the source view before displaying items. */
+            repository_key: string;
+        };
+        /** @enum {string} */
+        ConnectedForgeProvider: "forgejo" | "gitea" | "codeberg";
+        ConnectedForgeSource: {
+            forge: components["schemas"]["ConnectedForgeProvider"];
+            /**
+             * Format: uri
+             * @description Configured web base, including any port and path prefix.
+             */
+            instance: string;
+            /** @description Owner and repository on the connected forge. */
+            repository: string;
+            /** @description Opaque key that matches the gitlab_project field on stored links. */
+            repository_key: string;
+        };
         Credentials: {
             name: string;
             /** Format: password */
@@ -20139,6 +20542,88 @@ export interface components {
             agents_md?: "missing" | "existing";
             /** @enum {string} */
             kind: "checkout" | "plain";
+        };
+        ForgeCredentialRemove: {
+            /** @description Copy the repository key from the project forge source. Removing the token affects all projects on the same configured instance. */
+            repository_key: string;
+        };
+        ForgeCredentialSave: {
+            /** @description Copy the repository key from the project forge source. The controller checks it against the current enrollment. */
+            repository_key: string;
+            /**
+             * Format: password
+             * @description API token to store. Saving does not verify the token with the forge.
+             */
+            token: string;
+        };
+        /** @description The credential is shared by projects on the same configured instance of this forge provider. */
+        ForgeCredentialStatus: {
+            /** @description Resolved project repository key. */
+            repository_key: string;
+            /** @description True if the controller has a token for this instance. This does not verify the token with the forge. */
+            stored: boolean;
+        };
+        ForgeImport: {
+            card: components["schemas"]["Card"];
+            link: components["schemas"]["ForgeLink"];
+        };
+        ForgeImportInput: {
+            /**
+             * @default gitlab
+             * @enum {string}
+             */
+            forge: "gitlab" | "forgejo" | "gitea" | "codeberg";
+            /** @description Use only for GitLab imports. The controller selects the repository for other providers. */
+            gitlab_project?: string;
+            iid: number;
+            /**
+             * @description Use merge_request for a pull request.
+             * @enum {string}
+             */
+            kind: "issue" | "merge_request";
+            /** @description Project that receives the new card. */
+            project_id: string;
+            /** @description Echo the key from the connected forge item list. It cannot select a network destination. */
+            repository_key?: string;
+        };
+        ForgeLink: {
+            card_id: string;
+            /** Format: date-time */
+            created_at: string;
+            forge?: components["schemas"]["ConnectedForgeProvider"];
+            /** @description Legacy field that contains the repository key. */
+            gitlab_project: string;
+            id: string;
+            iid: number;
+            /** @enum {string} */
+            kind: "issue" | "merge_request";
+            project_id: string;
+            state: string;
+            title: string;
+            /** Format: date-time */
+            updated_at: string;
+            web_url: string;
+        };
+        ForgeLinkInput: {
+            /**
+             * @default gitlab
+             * @enum {string}
+             */
+            forge: "gitlab" | "github" | "forgejo" | "gitea" | "codeberg";
+            /** @description Use only for GitLab links. The controller selects the repository for other providers. */
+            gitlab_project?: string;
+            iid: number;
+            /**
+             * @description Use merge_request for a pull request.
+             * @enum {string}
+             */
+            kind: "issue" | "merge_request";
+            /** @description Echo the key from the connected forge item list. It cannot select a network destination. */
+            repository_key?: string;
+        };
+        ForgeSource: {
+            connected: components["schemas"]["ConnectedForgeSource"] | null;
+            github: string | null;
         };
         Health: {
             event_log: components["schemas"]["EventMemoryRecording"];

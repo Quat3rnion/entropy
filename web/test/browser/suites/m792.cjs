@@ -44,7 +44,7 @@ async function mock(t, role = 'operator') {
     calls.push(['validate', r.request().postDataJSON()]);
     return json(r, {host: 'github.com', username: 'Verified'});
   }, {url: `**${forge}/people/validate`});
-  await fake(t.page).route(['GET /api/projects/{project}/forge/source'], r => json(r, {github: 'example/project'}), {url: `**${forge}/source`});
+  await fake(t.page).route(['GET /api/projects/{project}/forge/source'], r => json(r, {github: 'example/project', connected: null}), {url: `**${forge}/source`});
   await fake(t.page).route(['GET /api/projects/{project}/forge/github/issues', 'GET /api/projects/{project}/forge/github/pulls'], r => json(r, {items: [{
     iid: 42, title: 'Candidate fix', author: 'Rae', state: 'opened',
     web_url: 'https://github.com/example/project/pull/42',

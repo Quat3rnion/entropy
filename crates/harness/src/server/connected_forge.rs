@@ -1,0 +1,231 @@
+use super::{bad, ok, Api};
+use crate::forge::connected::{CredentialOp, Selection};
+use crate::forge_instances::{ForgeInstances, InstanceKind};
+use crate::forge_store::{ForgeLink, ForgeLinkKind};
+use serde_json::{json, Value};
+use std::borrow::Cow;
+
+pub(super) const MAX_CREDENTIAL_BODY: usize = 16 * 1024;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveCredential {
+    repository_key: String,
+    token: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveCredential {
+    repository_key: String,
+}
+
+enum Provider {
+    GitLab,
+    GitHub,
+    Connected(InstanceKind),
+}
+
+impl Provider {
+    fn parse(value: Option<&Value>) -> Result<Self, &'static str> {
+        match value {
+            None => Ok(Self::GitLab),
+            Some(value) => match value.as_str() {
+                Some("gitlab") => Ok(Self::GitLab),
+                Some("github") => Ok(Self::GitHub),
+                Some("forgejo") => Ok(Self::Connected(InstanceKind::Forgejo)),
+                Some("gitea") => Ok(Self::Connected(InstanceKind::Gitea)),
+                Some("codeberg") => Ok(Self::Connected(InstanceKind::Codeberg)),
+                _ => Err("Unknown forge provider."),
+            },
+        }
+    }
+}
+
+fn api_link(link: &ForgeLink) -> Value {
+    let mut row = json!(link);
+    if let Some(provider) = link.connected_provider() {
+        row["forge"] = json!(provider);
+    }
+    row
+}
+
+pub(super) fn api_links(links: &[ForgeLink]) -> Value {
+    Value::Array(links.iter().map(api_link).collect())
+}
+
+impl Api {
+    pub(super) fn connected_forge_credential(
+        &self,
+        project: &str,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> (u16, String) {
+        let change = || -> Result<Value, String> {
+            if path.contains('?') {
+                return Err("No query parameters are accepted for forge credentials.".into());
+            }
+            let instances = self.connected_forge_instances()?;
+            let controller = &self.controller;
+            match method {
+                "GET" if body.is_empty() => {
+                    controller.connected_forge_credential(project, &instances, CredentialOp::Status)
+                }
+                "PUT" => {
+                    let input: SaveCredential = serde_json::from_str(body)
+                        .map_err(|_| "Expected a repository key and a forge API token.")?;
+                    controller.connected_forge_credential(
+                        project,
+                        &instances,
+                        CredentialOp::Save {
+                            repository_key: &input.repository_key,
+                            token: &input.token,
+                        },
+                    )
+                }
+                "POST" => {
+                    let input: RemoveCredential =
+                        serde_json::from_str(body).map_err(|_| "Expected a repository key.")?;
+                    controller.connected_forge_credential(
+                        project,
+                        &instances,
+                        CredentialOp::Remove {
+                            repository_key: &input.repository_key,
+                        },
+                    )
+                }
+                _ => Err("No request body is accepted for forge credential status.".into()),
+            }
+        };
+        change().map_or_else(|err| bad(&err), ok)
+    }
+
+    pub(super) fn connected_forge_instances(&self) -> Result<Cow<'_, ForgeInstances>, String> {
+        #[cfg(test)]
+        if let Some(instances) = &self.connected_forge_fixture {
+            return instances
+                .as_ref()
+                .map(Cow::Borrowed)
+                .map_err(|err| err.to_string());
+        }
+        ForgeInstances::from_env()
+            .map(Cow::Owned)
+            .map_err(|err| err.to_string())
+    }
+
+    pub(super) fn read_connected_forge(
+        &self,
+        project: &str,
+        endpoint: &str,
+        path: &str,
+    ) -> (u16, String) {
+        let read = || {
+            let query = path.split_once('?').map(|(_, query)| query);
+            let instances = self.connected_forge_instances()?;
+            let kind = match endpoint {
+                "whoami" if query.is_none() => {
+                    return self.controller.connected_forge_account(project, &instances);
+                }
+                "issues" => ForgeLinkKind::Issue,
+                "pulls" => ForgeLinkKind::MergeRequest,
+                _ => {
+                    return Err("No query parameters are accepted for account verification.".into())
+                }
+            };
+            let page = match query {
+                None => 1,
+                Some(query) => query
+                    .strip_prefix("page=")
+                    .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .filter(|value| *value > 0)
+                    .ok_or("Use a positive page number.")?,
+            };
+            self.controller
+                .connected_forge_items(project, &instances, kind, page)
+        };
+        match read() {
+            Ok(value) => ok(value),
+            Err(err) => bad(&err),
+        }
+    }
+
+    pub(super) fn change_forge_link(&self, card: &str, body: &str, import: bool) -> (u16, String) {
+        let change = || {
+            let payload: Value =
+                serde_json::from_str(body).map_err(|_| "Expected a forge item.")?;
+            let fields = payload.as_object().ok_or("Expected a forge item.")?;
+            let provider = Provider::parse(fields.get("forge"))?;
+            let kind = payload["kind"]
+                .as_str()
+                .and_then(ForgeLinkKind::parse)
+                .ok_or("kind must be issue or merge_request")?;
+            let iid = payload["iid"].as_u64().unwrap_or(0);
+            let gitlab_project = payload["gitlab_project"].as_str().unwrap_or("");
+            let project = payload["project_id"].as_str().unwrap_or("");
+            match (provider, import) {
+                (Provider::GitLab, false) => self
+                    .controller
+                    .forge_link(card, kind, gitlab_project, iid)
+                    .map(|link| api_link(&link)),
+                (Provider::GitLab, true) => self
+                    .controller
+                    .forge_import(project, kind, gitlab_project, iid)
+                    .map(|(card, link)| json!({"card": card, "link": api_link(&link)})),
+                (Provider::GitHub, false) => self
+                    .controller
+                    .link_github_feed_item(card, kind, iid)
+                    .map(|link| api_link(&link)),
+                (Provider::GitHub, true) => Err("GitHub item import is not supported.".into()),
+                (Provider::Connected(provider), import) => {
+                    if fields.keys().any(|field| match field.as_str() {
+                        "forge" | "kind" | "iid" | "repository_key" => false,
+                        "project_id" => !import,
+                        _ => true,
+                    }) {
+                        return Err("Unexpected field in connected forge request.".into());
+                    }
+                    let selection = Selection {
+                        provider,
+                        kind,
+                        iid,
+                        repository_key: payload["repository_key"]
+                            .as_str()
+                            .filter(|key| !key.is_empty())
+                            .ok_or("Reload the forge items to choose a connected repository.")?,
+                    };
+                    let instances = self.connected_forge_instances()?;
+                    if import {
+                        if project.is_empty() {
+                            return Err("Choose a project to import into.".into());
+                        }
+                        if card != "new" {
+                            let card = self
+                                .controller
+                                .board
+                                .card(card)
+                                .map_err(|err| err.to_string())?;
+                            if card.project_id != project {
+                                return Err(
+                                    "The import project does not match the card's project.".into(),
+                                );
+                            }
+                        }
+                        self.controller
+                            .import_connected_forge_item(project, &instances, selection)
+                            .map(|(card, link)| json!({"card": card, "link": api_link(&link)}))
+                    } else {
+                        self.controller
+                            .link_connected_forge_item(card, &instances, selection)
+                            .map(|link| api_link(&link))
+                    }
+                }
+            }
+        };
+        match change() {
+            Ok(value) => (201, value.to_string()),
+            Err(err) => bad(&err),
+        }
+    }
+}

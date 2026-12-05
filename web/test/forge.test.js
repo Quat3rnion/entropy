@@ -1,8 +1,27 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import {connectedName, linkProvider, sameRepository} from '../src/lib/forge.js';
 import {ref, rawSafe, forgeQuery, projectSearch, settingsView, connectionState, settingsProblem, settingsPayload, sameSettings, projectOption, branchOption, page, labelsOf, labelFilterOptions, unsafeLabels, stateLabel, stateTone, pipelineTone, mergeLabel, linkIndex, linkKey, linksByCard, linkPayload, importPayload, syncView, syncKey, syncText, safeUrl} from '../src/lib/forge.js';
 
 test('refs use # for issues and ! for merge requests', () => { assert.equal(ref('issue', 12), '#12'); assert.equal(ref('merge_request', 3), '!3'); });
+test('only an exact nonempty repository key binds an account or page to its source', () => {
+  const key = 'connected:gitea:https://forge.test/team/app';
+  for (const fields of [{username: 'rae'}, {items: [], next: null}]) {
+    assert.equal(sameRepository(fields, key), false);
+    assert.equal(sameRepository(fields, undefined), false);
+    assert.equal(sameRepository({...fields, repository_key: ''}, ''), false);
+    assert.equal(sameRepository({...fields, repository_key: `${key}-other`}, key), false);
+    assert.equal(sameRepository({...fields, repository_key: key}, key), true);
+  }
+});
+test('connected links use the stored provider, not a guess from the link URL', () => {
+  for (const [id, name] of [['forgejo', 'Forgejo'], ['gitea', 'Gitea'], ['codeberg', 'Codeberg']]) {
+    assert.equal(linkProvider({forge: id, web_url: ''}), name);
+  }
+  assert.equal(linkProvider({web_url: 'https://github.com/example/app/issues/1'}), 'GitHub');
+  assert.equal(linkProvider({gitlab_project: '42'}), 'GitLab');
+  assert.equal(connectedName('constructor'), '');
+});
 test('queries go out raw and skip empty values', () => {
   assert.equal(forgeQuery({project: 'prj-1', gitlab_project: '42', state: 'opened', labels: '', page: 2}), '?project=prj-1&gitlab_project=42&state=opened&page=2');
   assert.equal(forgeQuery({}), ''); assert.ok(rawSafe('bug')); assert.ok(!rawSafe('needs review')); assert.ok(!rawSafe('a/b'));

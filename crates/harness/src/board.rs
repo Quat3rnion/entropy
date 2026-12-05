@@ -378,6 +378,7 @@ impl std::error::Error for BoardError {}
 #[derive(Debug)]
 pub struct Board {
     conn: Mutex<Connection>,
+    project_locations: Mutex<()>,
     child_sessions: OnceLock<Weak<crate::sessions::SessionRegistry>>,
     pub(crate) formatter_notices: crate::formatters::MissingNotices,
 }
@@ -480,6 +481,7 @@ impl Board {
         }
         Ok(Self {
             conn: Mutex::new(conn),
+            project_locations: Mutex::new(()),
             child_sessions: OnceLock::new(),
             formatter_notices: Default::default(),
         })
@@ -831,6 +833,7 @@ impl Board {
         git_url: Option<&str>,
         default_branch: Option<&str>,
     ) -> Result<Project, BoardError> {
+        let _location = self.lock_project_locations()?;
         let conn = self.lock()?;
         let changed = conn
             .execute(
@@ -845,6 +848,16 @@ impl Board {
             .map_err(|e| BoardError::Io(e.to_string()))?;
         drop(conn);
         self.project(id)
+    }
+
+    /// Serialize enrollment with operations that check the recorded location
+    /// and then make local writes. Acquire before the board connection lock.
+    pub(crate) fn lock_project_locations(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, ()>, BoardError> {
+        self.project_locations
+            .lock()
+            .map_err(|_| BoardError::Io("Cannot lock project locations.".into()))
     }
 
     fn event_static(

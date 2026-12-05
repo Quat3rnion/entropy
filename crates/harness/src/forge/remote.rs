@@ -2,10 +2,10 @@
 
 use super::{ForgeKind, Target};
 use crate::board::Project;
+use crate::forge_instances::ForgeInstances;
 use crate::forge_store::{ForgeLink, ForgeLinkKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Pull {
@@ -27,22 +27,50 @@ pub(crate) fn safe_part(part: &str) -> bool {
 }
 
 fn project_remote(project: &Project) -> Result<(String, String), String> {
+    let instances = ForgeInstances::from_env().map_err(|err| err.to_string())?;
+    let local;
     let origin = if let Some(url) = &project.git_url {
-        crate::gitlab::parse_gitlab_url(url)
-            .ok()
-            .map(|(host, path, _)| (host, path))
+        url
     } else {
-        project
-            .directory
-            .as_deref()
-            .and_then(|dir| crate::gitlab::origin_of(Path::new(dir)))
+        let (origins, effective) = crate::git_projects::legacy_checkout_origins(project)?;
+        for raw in origins.iter().filter(|url| url.as_str() != effective) {
+            // Legacy names like `work:owner/repo.git` may be rewritten by
+            // Git. Check their authority too; a rewrite cannot remove a
+            // configured host from the connected-forge boundary.
+            let scp;
+            let original = match raw.split_once(':') {
+                Some((name, path)) if safe_part(name) && !path.starts_with("//") => {
+                    scp = format!("git@{raw}");
+                    &scp
+                }
+                _ => raw,
+            };
+            require_legacy_origin(&instances, original)?;
+        }
+        local = effective;
+        &local
     };
-    let (host, path) = origin.ok_or("project has no supported forge remote")?;
+    require_legacy_origin(&instances, origin)?;
+    let (host, path, _) =
+        crate::gitlab::parse_gitlab_url(origin).map_err(|_| "invalid forge remote")?;
     let host = host.trim_start_matches("git@").to_ascii_lowercase();
     if !host.split('.').all(safe_part) || !path.split('/').all(safe_part) {
         return Err("invalid forge remote".into());
     }
     Ok((host, path))
+}
+
+fn require_legacy_origin(instances: &ForgeInstances, origin: &str) -> Result<(), String> {
+    if instances
+        .resolve(origin)
+        .map_err(|err| err.to_string())?
+        .is_some()
+    {
+        return Err(
+            "This connected forge does not support Entropy publication or forge wait yet.".into(),
+        );
+    }
+    Ok(())
 }
 
 impl Pull {
@@ -184,6 +212,9 @@ impl Item {
     }
 
     pub(crate) fn from_link(link: &ForgeLink) -> Option<Self> {
+        if link.connected_provider().is_some() {
+            return None;
+        }
         let url = reqwest::Url::parse(&link.web_url).ok()?;
         if url.scheme() != "https"
             || !url.username().is_empty()
@@ -292,4 +323,98 @@ fn change_prefix(kind: ForgeKind, host: &str, path: &str) -> String {
 pub(crate) fn github_remote(project: &Project) -> Option<String> {
     let (host, repo) = project_remote(project).ok()?;
     (kind_for_host(&host) == ForgeKind::GitHub).then_some(repo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codeberg_origin_is_not_a_legacy_forge() {
+        let mut project = Project {
+            id: "project".into(),
+            name: "Test project".into(),
+            created_at: chrono::Utc::now(),
+            directory: None,
+            git_url: Some("git@codeberg.org:owner/repository.git".into()),
+            default_branch: Some("main".into()),
+            instructions: Vec::new(),
+        };
+        assert!(Destination::from_project(&project).is_none());
+        assert!(Pull::from_project(&project, &serde_json::json!(1)).is_err());
+        assert!(Item::origin(&project).is_none());
+
+        project.git_url = Some("https://gitlab.example/owner/repository.git".into());
+        assert_eq!(
+            Destination::from_project(&project).unwrap().kind,
+            ForgeKind::GitLab
+        );
+        assert!(Pull::from_project(&project, &serde_json::json!(1)).is_ok());
+        assert!(Item::origin(&project).is_some());
+    }
+
+    #[test]
+    fn legacy_forge_resolves_nested_checkouts_and_safe_git_aliases() {
+        let repo = crate::fixture::DisposableRepo::new("legacy-forge-origin");
+        let nested = repo.root.canonicalize().unwrap().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let project = Project {
+            id: "project".into(),
+            name: "Test project".into(),
+            created_at: chrono::Utc::now(),
+            directory: Some(nested.to_str().unwrap().into()),
+            git_url: None,
+            default_branch: Some("main".into()),
+            instructions: Vec::new(),
+        };
+        repo.git_ok(&["remote", "add", "origin", "https://github.com/org/repo.git"]);
+        assert_eq!(github_remote(&project).as_deref(), Some("org/repo"));
+        assert_eq!(
+            Destination::from_project(&project).unwrap().kind,
+            ForgeKind::GitHub
+        );
+
+        repo.git_ok(&[
+            "config",
+            "url.https://gitlab.example/.insteadOf",
+            "example:",
+        ]);
+        repo.git_ok(&["remote", "set-url", "origin", "example:org/repo.git"]);
+        assert_eq!(
+            Destination::from_project(&project).unwrap().host,
+            "gitlab.example"
+        );
+
+        repo.git_ok(&["config", "url.https://codeberg.org/.insteadOf", "other:"]);
+        repo.git_ok(&["remote", "set-url", "origin", "other:org/repo.git"]);
+        assert!(Destination::from_project(&project).is_none());
+
+        repo.git_ok(&[
+            "config",
+            "--add",
+            "url.https://codeberg.org/.insteadOf",
+            "https://github.com/",
+        ]);
+        repo.git_ok(&[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/org/repo.git",
+        ]);
+        assert!(Destination::from_project(&project).is_none());
+
+        repo.git_ok(&[
+            "config",
+            "url.https://gitlab.example/.insteadOf",
+            "https://codeberg.org/",
+        ]);
+        repo.git_ok(&[
+            "remote",
+            "set-url",
+            "origin",
+            "https://codeberg.org/org/repo.git",
+        ]);
+        assert!(Destination::from_project(&project).is_none());
+        assert!(Item::origin(&project).is_none());
+    }
 }

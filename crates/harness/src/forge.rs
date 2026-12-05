@@ -1,7 +1,9 @@
 //! Forge references, operations and deterministic in-process adapters.
 
 mod activity;
+pub(crate) mod connected;
 mod disposition;
+pub(crate) mod gitea_api;
 #[cfg(test)]
 mod outcome_tests;
 mod outcomes;

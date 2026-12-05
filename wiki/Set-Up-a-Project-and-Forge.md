@@ -16,7 +16,7 @@ To enroll an existing folder, use a supported Linux controller, including when y
    that the project points to the selected folder.
 3. Review the project's sandbox, network, and tool permissions. Expected result: the project permits only the work and network access you intend.
 4. To link GitLab, open the GitLab settings for the project. Enter the GitLab project and default branch, and set the name of the host environment variable that holds the token. Expected result: Entropy verifies the token and displays its account name.
-5. Link or import an issue or merge request from the project's forge view. Expected result: the controller creates a card or link in this project.
+5. To link or import a GitLab item, use the GitLab controls. To link or import a Forgejo, Gitea, or Codeberg item, open **Code > Forge** on a remote controller. Choose an issue or pull request, then link it to a card or create a card. Expected result: the controller saves the link in this project.
 6. Review imported text before you use it as instructions. Expected result: remote text remains ordinary, untrusted project data.
 
 If the controller cannot write to the folder before Git initialization starts, correct access and confirm enrollment again. If initialization starts but enrollment fails, check the folder before you try again. If it is now a checkout, enroll it as is. Create the first Git commit before you use features that require a commit or a worktree.
@@ -31,6 +31,51 @@ of it.
 
 For GitLab, use a personal access token with `api` scope. Store its value in the controller host environment under the configured variable name. Entropy does not store that token in project state.
 
-The forge integration uses the GitLab REST API for issue and merge-request links. GitHub and GitLab publication use separate forge tooling and project publication policy. Review the current release limits before publication.
+## Connect Forgejo, Gitea, or Codeberg
+
+For a self-hosted Forgejo or Gitea instance, set ENTROPY_FORGE_INSTANCES in the controller host environment. Use a JSON array with one entry per instance.
+
+```json
+[
+  {
+    "kind": "forgejo",
+    "base_url": "https://forge.example:8443/forge/",
+    "ssh_base_url": "ssh://git@ssh.forge.example:2222/repos/"
+  }
+]
+```
+
+Set kind to forgejo or gitea. Set base_url to the instance's HTTPS web base, not its /api/v1 endpoint. Include its port and path prefix. Do not add a token_env field or a token value. Restart the controller after you change this environment variable.
+
+Do not put Forgejo, Gitea, or Codeberg token values in this JSON or in environment variables. Manage those tokens through the shared panel.
+
+The optional ssh_base_url field applies to SSH clone URLs. Set it only when the project uses SSH. Use ssh:// or git@host:path syntax.
+
+These clone origins match this example:
+
+```text
+https://forge.example:8443/forge/owner/repo.git
+ssh://git@ssh.forge.example:2222/repos/owner/repo.git
+```
+
+Match the clone origin exactly. Its transport, host, port, and path prefix must match the configured base. The SSH user name must also match. A host name alone does not match.
+
+Codeberg uses the built-in preset for https://codeberg.org. Do not add it to the JSON array.
+
+Entropy encrypts each token in controller state. A token is shared by projects that use the same forge provider and exact HTTPS instance URL. The URL's port and path prefix are part of its identity. This does not limit a token to one repository.
+
+Open **Code > Forge** in the shared panel to manage an instance token. A signed-in administrator can add, replace, or remove the token. Confirm removal to clear it. The panel masks the value and reports only whether a token is stored. It does not return the token value. You do not need to create or edit a token file.
+
+The shared panel is intended for Web, Desktop, and Android, including remote and on-phone Android controllers. On-phone coverage here is limited to source lookup, issue and pull request reads, and administrator token management. Use a remote controller for card links and imports. In the native terminal client, press F6 to open **Admin: Forge token**.
+
+In the shared panel, select **Check account** after you save or replace a token. This check is separate from saving the token. If it fails, do not treat the connection as verified.
+
+Without a token, Entropy sends unauthenticated read requests. Public issues and pull requests may load only if the forge allows public API reads.
+
+Entropy uses a project's saved clone URL when one exists. Otherwise, it reads the single local origin from the enrolled checkout. Confirm that this URL points to the intended repository. The origin selects which repository Entropy reads; it does not limit the token to that repository. The forge applies the token's access rules.
+
+For token details, see [Forgejo access token scopes](https://forgejo.org/docs/latest/user/authentication/token-scope/) and [Gitea API usage](https://docs.gitea.com/development/api-usage/).
+
+The GitLab integration uses the GitLab REST API for issue and merge-request links. On remote controllers, the connected Forge view supports issue and pull request reads, links, and imports for Forgejo, Gitea, and Codeberg. It does not support Entropy publication, draft pull requests, automatic merge, or forge wait on these providers. GitHub and GitLab publication use separate forge tooling and project publication policy. Review the current limits before publication.
 
 See [Git and GitLab integration](https://github.com/Quat3rnion/entropy/blob/main/docs/git-and-gitlab.md), [Control Center settings](https://github.com/Quat3rnion/entropy/blob/main/docs/settings.md), and [Known Gaps](Known-Gaps).

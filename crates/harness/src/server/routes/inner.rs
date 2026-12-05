@@ -1,6 +1,7 @@
 use super::*;
 use crate::agents::MAX_DEFINITION_BYTES;
 use crate::auth::Role::{Admin, Owner, Viewer};
+use crate::server::connected_forge::MAX_CREDENTIAL_BODY;
 
 macro_rules! operations {
     ($( $op:ident { $( ($($entry:tt)*) ),+ $(,)? } )+) => {
@@ -64,11 +65,23 @@ operations! {
         ("GET", "/api/projects/{project}/forge/activity", Viewer),
     }
     GetProjectsProjectForgeSource {
-        ("GET", "/api/projects/{project}/forge/source", Viewer),
+        ("GET", "/api/projects/{project}/forge/source", Viewer, NoBody, "200", "ForgeSource"),
     }
     GetProjectsProjectForgeGithubIssues {
         ("GET", "/api/projects/{project}/forge/github/issues", Viewer),
         ("GET", "/api/projects/{project}/forge/github/pulls", Viewer),
+    }
+    GetProjectsProjectForgeConnectedAccount {
+        ("GET", "/api/projects/{project}/forge/connected/whoami", Viewer, NoBody, "200", "ConnectedForgeAccount"),
+    }
+    GetProjectsProjectForgeConnectedItems {
+        ("GET", "/api/projects/{project}/forge/connected/issues", Viewer, NoBody, "200", "ConnectedForgePage"; query ["page"]),
+        ("GET", "/api/projects/{project}/forge/connected/pulls", Viewer, NoBody, "200", "ConnectedForgePage"; query ["page"]),
+    }
+    ProjectsProjectForgeConnectedCredential {
+        ("GET", "/api/projects/{project}/forge/connected/credential", Admin, NoBody, "200", "ForgeCredentialStatus"; signed_in; max_body_bytes [0]),
+        ("PUT", "/api/projects/{project}/forge/connected/credential", Admin, Json("ForgeCredentialSave"), "200", "ForgeCredentialStatus"; signed_in; max_body_bytes [MAX_CREDENTIAL_BODY]),
+        ("POST", "/api/projects/{project}/forge/connected/credential/remove", Admin, Json("ForgeCredentialRemove"), "200", "ForgeCredentialStatus"; signed_in; max_body_bytes [MAX_CREDENTIAL_BODY]),
     }
     PutProjectsProjectForgeActivity {
         ("PUT", "/api/projects/{project}/forge/activity", Operator),
@@ -80,7 +93,7 @@ operations! {
         ("POST", "/api/projects/{project}/forge/people/validate", Operator),
     }
     GetProjectsProjectForgeLinks {
-        ("GET", "/api/projects/{project}/forge/links", Viewer),
+        ("GET", "/api/projects/{project}/forge/links", Viewer, NoBody, "200", "ForgeLink[]"),
     }
     PostProjectsProjectForgeSync {
         ("POST", "/api/projects/{project}/forge/sync", Operator),
@@ -156,13 +169,13 @@ operations! {
         ("POST", "/api/cards/{card}/schedule", Operator),
     }
     PostCardsCardForgeLink {
-        ("POST", "/api/cards/{card}/forge/link", Operator),
+        ("POST", "/api/cards/{card}/forge/link", Operator, Json("ForgeLinkInput"), "201", "ForgeLink"),
     }
     PostCardsCardForgeImport {
-        ("POST", "/api/cards/{card}/forge/import", Operator),
+        ("POST", "/api/cards/{card}/forge/import", Operator, Json("ForgeImportInput"), "201", "ForgeImport"),
     }
     GetCardsCardForge {
-        ("GET", "/api/cards/{card}/forge", Viewer),
+        ("GET", "/api/cards/{card}/forge", Viewer, NoBody, "200", "ForgeLink[]"),
     }
     GetCardsCardForgeActivity {
         ("GET", "/api/cards/{card}/forge/activity", Viewer),

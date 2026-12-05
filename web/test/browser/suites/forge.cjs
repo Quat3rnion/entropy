@@ -26,6 +26,7 @@ const BRANCHES = [{name: 'main', default: true, merged: false, protected: true, 
 
 // A stateful stand-in for the controller's forge routes. `token` decides whether the token works: a string error makes whoami, save and every list fail with it.
 function fakeForge(t, {settings = null, token = null, issues = [], mrs = [], links = [], comments = {}, perPage = 20, failImport = '', failLink = '', sync = null, settingsStatus = 200} = {}) {
+  fake(t.page).json('GET /api/projects/{project}/forge/source', {github: null, connected: null});
   const st = {settings: {project_id: P(t), gitlab_project: null, token_var: null, account: null, default_branch: null, updated_at: at, ...(settings ?? {})}, token, issues, mrs, links: links.map(l => ({...l})), comments, calls: [], gets: [], failImport, failLink, sync, n: 0};
   const err = r => json(r, {error: st.token}, 400);
   const paged = (list, pg) => { const p = Number(pg || 1), s = (p - 1) * perPage, items = list.slice(s, s + perPage); return {items, next: s + perPage < list.length ? p + 1 : null}; };
@@ -68,8 +69,9 @@ const issues = n => Array.from({length: n}, (_, i) => ISSUE(n - i, {labels: i % 
 
 module.exports = suite('forge', [
   // ================= navigation and the empty state =================
-  {name: 'gitlab: GitLab is a main view after Git; with nothing saved it explains exactly what to do: a token variable on the controller host, then save here', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
-    fakeForge(t); await gl(t); const tabs = await t.page.locator('nav[aria-label=Views] [data-view]').evaluateAll(es => es.map(e => e.textContent.trim())); assert.equal(tabs[tabs.indexOf('Git') + 1], 'GitLab'); assert.match(t.page.url(), /view=gitlab|project=/);
+  {name: 'gitlab: Forge is a main view after Git; older controllers show GitLab setup', viewports: VP, needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+    fakeForge(t); await fake(t.page).json('GET /api/projects/{project}/forge/source', {error: 'not found'}, 404);
+    await gl(t); const tabs = await t.page.locator('nav[aria-label=Views] [data-view]').evaluateAll(es => es.map(e => e.textContent.trim())); assert.equal(tabs[tabs.indexOf('Git') + 1], 'Forge'); assert.match(t.page.url(), /view=gitlab|project=/);
     const e = t.page.locator('[data-forge-empty]'); await e.waitFor(); assert.match(await e.innerText(), /not set up[\s\S]*controller host[\s\S]*GITLAB_TOKEN[\s\S]*restart[\s\S]*variable name[\s\S]*asks GitLab who the token belongs to/);
     assert.equal(await t.page.locator('[data-conn-state]').innerText(), 'not configured'); assert.match(await t.page.locator('[data-lists-wait]').innerText(), /once a token works/); assert.ok(await t.page.locator('[data-choose-project]').isVisible());
     await t.shot(`gl-empty-${t.vpName}.png`); await noOverflow(t);

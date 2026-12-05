@@ -1,7 +1,9 @@
 //! HTTP client for a running Entropy controller. No controller state is opened.
 
+mod forge;
 mod stream;
 mod updates;
+pub use forge::ConnectedForgeSource;
 pub use stream::{ChatEvent, ChatStream};
 pub use updates::{PublishedRelease, UpdateCheck, UpdateStatus};
 
@@ -18,6 +20,8 @@ pub enum Error {
     Transport,
     #[error("controller returned HTTP {0}")]
     Http(u16),
+    #[error("controller does not support this operation")]
+    Unsupported,
     #[error("invalid controller response: {0}")]
     Wire(&'static str),
 }

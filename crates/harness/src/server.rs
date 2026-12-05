@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tiny_http::{Header, Method, Response, StatusCode};
 
+mod connected_forge;
 mod event_memory;
 mod hosts;
 mod messaging_gateway;
@@ -23,6 +24,9 @@ mod skills_hub;
 mod tool_catalogue;
 mod trajectories;
 mod transfers;
+
+#[cfg(test)]
+mod connected_forge_tests;
 
 use routes::Inner;
 use routes::Socket;
@@ -50,6 +54,9 @@ pub struct Api {
     phone_token: Option<String>,
     editor_requests: crate::editor_chat::Requests,
     provider_sign_ins: Arc<crate::provider_oauth::Attempts>,
+    #[cfg(test)]
+    connected_forge_fixture:
+        Option<Result<crate::forge_instances::ForgeInstances, crate::forge_instances::ConfigError>>,
 }
 
 impl Api {
@@ -65,6 +72,8 @@ impl Api {
             phone_token: None,
             editor_requests: Default::default(),
             provider_sign_ins: Default::default(),
+            #[cfg(test)]
+            connected_forge_fixture: None,
         }
     }
 
@@ -1093,56 +1102,12 @@ impl Api {
                     Err(err) => bad(&err),
                 }
             }
-            PostCardsCardForgeLink => {
-                let card_id = &parts[2];
-                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
-                let Some(kind) = crate::forge_store::ForgeLinkKind::parse(
-                    payload["kind"].as_str().unwrap_or(""),
-                ) else {
-                    return bad("kind must be issue or merge_request");
-                };
-                if payload["forge"] == "github" {
-                    return match self.controller.link_github_feed_item(
-                        card_id,
-                        kind,
-                        payload["iid"].as_u64().unwrap_or(0),
-                    ) {
-                        Ok(link) => (201, json!(link).to_string()),
-                        Err(err) => bad(&err),
-                    };
-                }
-                match self.controller.forge_link(
-                    card_id,
-                    kind,
-                    payload["gitlab_project"].as_str().unwrap_or(""),
-                    payload["iid"].as_u64().unwrap_or(0),
-                ) {
-                    Ok(link) => (201, serde_json::to_string(&link).unwrap_or_default()),
-                    Err(err) => bad(&err),
-                }
-            }
-            PostCardsCardForgeImport => {
-                let _card_id = &parts[2];
-                let payload: Value = serde_json::from_str(body).unwrap_or(json!({}));
-                let Some(kind) = crate::forge_store::ForgeLinkKind::parse(
-                    payload["kind"].as_str().unwrap_or(""),
-                ) else {
-                    return bad("kind must be issue or merge_request");
-                };
-                match self.controller.forge_import(
-                    payload["project_id"].as_str().unwrap_or(""),
-                    kind,
-                    payload["gitlab_project"].as_str().unwrap_or(""),
-                    payload["iid"].as_u64().unwrap_or(0),
-                ) {
-                    Ok((card, link)) => (201, json!({"card": card, "link": link}).to_string()),
-                    Err(err) => bad(&err),
-                }
-            }
+            PostCardsCardForgeLink => self.change_forge_link(parts[2], body, false),
+            PostCardsCardForgeImport => self.change_forge_link(parts[2], body, true),
             GetCardsCardForge => {
                 let card_id = &parts[2];
                 match self.controller.forge_links_for_card(card_id) {
-                    Ok(links) => ok(json!(links)),
+                    Ok(links) => ok(connected_forge::api_links(&links)),
                     Err(err) => bad(&err),
                 }
             }
@@ -1175,10 +1140,22 @@ impl Api {
             }
             GetProjectsProjectForgeSource => {
                 let project_id = &parts[2];
-                match self.controller.forge_feed_source(project_id) {
+                match self
+                    .connected_forge_instances()
+                    .and_then(|instances| self.controller.forge_feed_source(project_id, &instances))
+                {
                     Ok(source) => ok(source),
                     Err(err) => bad(&err),
                 }
+            }
+            GetProjectsProjectForgeConnectedAccount => {
+                self.read_connected_forge(parts[2], "whoami", path)
+            }
+            GetProjectsProjectForgeConnectedItems => {
+                self.read_connected_forge(parts[2], parts[5], path)
+            }
+            ProjectsProjectForgeConnectedCredential => {
+                self.connected_forge_credential(parts[2], method, path, body)
             }
             GetProjectsProjectForgeGithubIssues => {
                 let project_id = &parts[2];
@@ -1228,7 +1205,7 @@ impl Api {
             GetProjectsProjectForgeLinks => {
                 let project_id = &parts[2];
                 match self.controller.forge_links_for_project(project_id) {
-                    Ok(links) => ok(json!(links)),
+                    Ok(links) => ok(connected_forge::api_links(&links)),
                     Err(err) => bad(&err),
                 }
             }
@@ -5402,6 +5379,19 @@ impl Api {
             || route.trim_matches('/') == "api/providers/oauth/callback"
             || route.starts_with("/api/providers/oauth/")
             || route.trim_matches('/').starts_with("api/messaging")
+            || matches!(
+                request_parts.as_slice(),
+                ["api", "projects", _, "forge", "connected", "credential"]
+                    | [
+                        "api",
+                        "projects",
+                        _,
+                        "forge",
+                        "connected",
+                        "credential",
+                        "remove"
+                    ]
+            )
         {
             response = response
                 .with_header(http_header("Cache-Control", "no-store"))
@@ -5476,6 +5466,22 @@ impl Api {
 
 fn phone_endpoint_forbidden(method: &str, parts: &[&str]) -> bool {
     match parts {
+        ["api", "projects", _, "forge", "source"]
+        | ["api", "projects", _, "forge", "connected", "whoami" | "issues" | "pulls"]
+            if method == "GET" =>
+        {
+            false
+        }
+        ["api", "projects", _, "forge", "connected", "credential"]
+            if matches!(method, "GET" | "PUT") =>
+        {
+            false
+        }
+        ["api", "projects", _, "forge", "connected", "credential", "remove"]
+            if method == "POST" =>
+        {
+            false
+        }
         ["api", "hosts" | "lsp" | "workstations" | "runbooks" | "mcp" | "screenshots" | "forge", ..]
         | ["api", "projects", _, "environment" | "environments" | "runbooks" | "forge" | "location" | "repo-map", ..]
         | ["api", "cards", _, "environment" | "best-of", ..]
