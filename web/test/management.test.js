@@ -10,9 +10,9 @@ test('credential references refuse secret values and accept names and paths', ()
   assert.equal(looksLikeSecret('MY_PROVIDER_KEY'), false);
 });
 
-test('endpoint: http(s) only, no userinfo, no key in the query; hosted needs one, local may omit it', () => {
-  assert.equal(endpointProblem('https://api.example/v1', 'hosted'), ''); assert.equal(endpointProblem('', 'local'), ''); assert.notEqual(endpointProblem('', 'hosted'), '');
-  for (const bad of ['ftp://x.example', 'not a url', 'https://user:pw@x.example', 'https://x.example/v1?api_key=abc', 'https://x.example/?token=1']) assert.notEqual(endpointProblem(bad, 'hosted'), '', bad);
+test('endpoint: require an HTTP(S) URL without userinfo or a key in the query', () => {
+  assert.equal(endpointProblem('https://api.example/v1'), '');
+  for (const bad of ['', '   ', 'ftp://x.example', 'not a url', 'https://user:pw@x.example', 'https://x.example/v1?api_key=abc', 'https://x.example/?token=1']) assert.notEqual(endpointProblem(bad), '', bad);
 });
 
 test('payload carries references only; there is no key for a credential value', () => {

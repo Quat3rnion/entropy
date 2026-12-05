@@ -73,7 +73,7 @@
   const problems = $derived({
     name: f.name.trim() ? '' : 'Enter a name.',
     model: f.model.trim() ? '' : 'Enter the model name.',
-    endpoint: endpointProblem(f.endpoint, f.kind),
+    endpoint: endpointProblem(f.endpoint),
     ref: f.auth === 'inline' ? keyProblem(f.apiKey) : f.auth === 'env' ? envNameProblem(f.envVar) : f.auth === 'file' ? credentialPathProblem(f.filePath) : ''
   });
   const invalid = $derived(Object.values(problems).find(Boolean) ?? '');
@@ -248,8 +248,8 @@
             <button type="button" class="btn small" disabled={refreshes[editing]?.loading} onclick={() => current && refreshModels(current)}>{refreshes[editing]?.loading ? 'Refreshing...' : 'Refresh models'}</button>
             {#if current && 'models' in current && !current.models.length}<span class="faint xs">No models discovered yet.</span>{/if}</div>{/if}
         {/if}
-        <label class="field"><span>Endpoint {f.kind === 'hosted' ? '(required)' : '(optional)'}</span>
-          <input bind:value={f.endpoint} readonly={signing} type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://host.example/v1" aria-invalid={f.endpoint && problems.endpoint ? 'true' : undefined} aria-describedby="pe-{uid}"></label>
+        <label class="field"><span>Endpoint (required)</span>
+          <input bind:value={f.endpoint} required={!signing} readonly={signing} type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://host.example/v1" aria-invalid={f.endpoint && problems.endpoint ? 'true' : undefined} aria-describedby="pe-{uid}"></label>
         <p class="hint" id="pe-{uid}" class:bad-t={f.endpoint && problems.endpoint}>{(f.endpoint && problems.endpoint) || 'No user name, password or key in the address.'}</p>
 
         <div class="field"><span id="pa-{uid}">Credential</span>

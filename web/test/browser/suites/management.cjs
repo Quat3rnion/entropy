@@ -79,6 +79,32 @@ module.exports = suite('management', [
     await form.getByLabel(/^Endpoint/).fill('https://user:pw@x.example/v1'); assert.ok(await go.isDisabled()); assert.match(await form.locator('#pe-' + await form.getByLabel(/^Endpoint/).getAttribute('aria-describedby').then(x => x.replace('pe-', ''))).innerText(), /user name or password/);
     assert.equal(st.calls.length, 0, 'a request was sent while the form was invalid'); await t.shot(`mg-provider-form-${t.vpName}.png`);
   }},
+  {name: 'Providers: endpoint is required for create and edit, including local servers and cleared presets', viewports: ['desktop', 'mobile'], noWaitRows: true, fn: async t => {
+    const st = fakeProviders(t, PV); await cc(t, 'Providers');
+    const form = t.page.locator('#pv-form'), endpoint = form.getByRole('textbox', {name: /^Endpoint/});
+    const create = form.getByRole('button', {name: 'Create provider'}), save = form.getByRole('button', {name: 'Save changes'});
+    await H.addProvider(t, 'local'); await form.getByLabel('Model', {exact: true}).fill('local-model');
+    await endpoint.click(); await t.page.keyboard.press('Tab'); await t.page.keyboard.press('Shift+Tab');
+    assert.ok(await endpoint.evaluate(e => e === document.activeElement));
+    await t.shot(`provider-endpoint-${t.vpName}.png`);
+    assert.equal(await endpoint.evaluate(e => e.labels[0].innerText.trim()), 'Endpoint (required)');
+    assert.ok(await endpoint.evaluate(e => e.validity.valueMissing));
+    assert.ok(await create.isDisabled());
+    await endpoint.fill('  http://127.0.0.1:1234/v1  '); await create.click();
+    await form.waitFor({state: 'detached'}); assert.equal(st.calls.at(-1).body.endpoint, 'http://127.0.0.1:1234/v1');
+
+    await t.page.getByRole('button', {name: 'Edit provider Local llama'}).click();
+    assert.ok(await endpoint.evaluate(e => e.validity.valueMissing));
+    await endpoint.fill('   '); assert.ok(await save.isDisabled());
+    await endpoint.fill('http://localhost:8088/v1'); await save.click();
+    await form.waitFor({state: 'detached'}); assert.equal(st.calls.at(-1).body.endpoint, 'http://localhost:8088/v1');
+
+    await H.addProvider(t, 'openai'); await form.getByLabel('Model', {exact: true}).fill('hosted-model');
+    await form.getByRole('button', {name: 'None', exact: true}).click();
+    assert.equal(await endpoint.inputValue(), 'https://api.openai.com'); assert.ok(await create.isEnabled());
+    await endpoint.fill(''); assert.ok(await create.isDisabled()); assert.ok(await endpoint.evaluate(e => e.validity.valueMissing));
+    assert.deepEqual(st.calls.map(c => c.m), ['POST', 'PUT']); await noOverflow(t);
+  }},
   {name: 'Providers: create sends only references; edit sends id and the enabled flag; disable, test and delete use their endpoints (fake controller)', allowResourceErrors: true, noWaitRows: true, fn: async t => {
     const st = fakeProviders(t, PV, {authFor: PV_AUTH}); await cc(t, 'Providers'); await t.page.locator('[data-provider]').nth(2).waitFor();
     await H.addProvider(t, 'custom'); const form = t.page.locator('#pv-form'); await form.getByLabel('Name', {exact: true}).fill('New one'); await form.getByLabel('Model').fill('m-1'); await form.getByLabel(/^Endpoint/).fill('https://new.example/v1');

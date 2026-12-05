@@ -31,9 +31,9 @@ export function credentialPathProblem(text) {
   return '';
 }
 
-export function endpointProblem(text, kind) {
+export function endpointProblem(text) {
   const s = String(text ?? '').trim();
-  if (!s) return kind === 'hosted' ? 'A hosted provider needs an endpoint.' : '';
+  if (!s) return 'Enter the provider endpoint URL.';
   let u;
   try { u = new URL(s); } catch { return 'The endpoint is not a valid URL.'; }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return 'Use an http or https endpoint.';
