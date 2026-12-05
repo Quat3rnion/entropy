@@ -849,11 +849,8 @@ impl Builtin {
                 let mut hits = 0usize;
                 let mut output = String::new();
                 let mut truncated = false;
-                for entry in walk(&ctx.root) {
-                    if hits >= head_limit {
-                        truncated = true;
-                        break;
-                    }
+                let mut counts = BTreeMap::new();
+                'files: for entry in walk(&ctx.root) {
                     let relative = entry.strip_prefix(&ctx.root).unwrap().display().to_string();
                     if !glob_filter.is_empty() && !glob_matches(glob_filter, &relative) {
                         continue;
@@ -861,6 +858,20 @@ impl Builtin {
                     let Ok(text) = std::fs::read_to_string(&entry) else {
                         continue;
                     };
+                    if mode == "count" {
+                        let count = if case_sensitive {
+                            regex.find_iter(&text).count()
+                        } else {
+                            regex.find_iter(&text.to_lowercase()).count()
+                        };
+                        if count > 0 {
+                            counts.insert(relative, count);
+                            if let Some(paths) = touched.as_deref_mut() {
+                                paths.insert(entry);
+                            }
+                        }
+                        continue;
+                    }
                     let lines: Vec<&str> = text.lines().collect();
                     let mut printed = std::collections::BTreeSet::new();
                     for (index, line) in lines.iter().enumerate() {
@@ -872,18 +883,17 @@ impl Builtin {
                         if !matched {
                             continue;
                         }
-                        hits += 1;
-                        if hits > head_limit {
+                        // A limit is reached before results are necessarily
+                        // truncated. Stop only at the first omitted match.
+                        if hits == head_limit {
                             truncated = true;
-                            break;
+                            break 'files;
                         }
+                        hits += 1;
                         match mode {
                             "files_with_matches" => {
                                 output.push_str(&relative);
                                 output.push('\n');
-                            }
-                            "count" => {
-                                // Counted after the loop below.
                             }
                             _ => {
                                 let from = index.saturating_sub(context);
@@ -903,45 +913,17 @@ impl Builtin {
                                 }
                             }
                         }
-                        if mode != "count" {
-                            if let Some(paths) = touched.as_deref_mut() {
-                                paths.insert(entry.clone());
-                            }
+                        if let Some(paths) = touched.as_deref_mut() {
+                            paths.insert(entry.clone());
                         }
-                    }
-                    if mode == "count" && printed.is_empty() {
-                        // fall through: count handled below
                     }
                 }
                 if mode == "count" {
-                    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-                    for entry in walk(&ctx.root) {
-                        let relative = entry.strip_prefix(&ctx.root).unwrap().display().to_string();
-                        if !glob_filter.is_empty() && !glob_matches(glob_filter, &relative) {
-                            continue;
-                        }
-                        let Ok(text) = std::fs::read_to_string(&entry) else {
-                            continue;
-                        };
-                        let lower = if case_sensitive {
-                            text.clone()
-                        } else {
-                            text.to_lowercase()
-                        };
-                        let count = regex.find_iter(&lower).count();
-                        if count > 0 {
-                            counts.insert(relative, count);
-                            if let Some(paths) = touched.as_deref_mut() {
-                                paths.insert(entry);
-                            }
-                        }
-                    }
                     output = counts
                         .into_iter()
                         .map(|(path, count)| format!("{path}:{count}"))
                         .collect::<Vec<_>>()
                         .join("\n");
-                    hits = output.lines().count();
                 }
                 if truncated {
                     output.push_str(&format!(
@@ -951,7 +933,6 @@ impl Builtin {
                 if output.is_empty() {
                     output = format!("no matches for {needle}").to_string();
                 }
-                let _ = hits;
                 Ok(ToolResult {
                     output,
                     log_handle: None,

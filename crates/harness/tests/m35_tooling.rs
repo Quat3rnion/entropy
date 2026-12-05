@@ -143,9 +143,36 @@ fn grep_is_regex_with_modes_filters_and_limits() {
     assert!(output.contains("app.rs:1:"), "{output}");
     assert!(output.contains("app.rs:3:"), "{output}");
 
-    // head_limit with a truncation notice.
-    let output = call("grep", json!({"pattern": "x", "head_limit": 2}), &ctx);
-    assert!(output.contains("stopped at 2 matches"), "{output}");
+    // At the limit, neither a nonmatching file nor a file excluded by a glob
+    // means a result was omitted. Either file can be visited first.
+    for (pattern, expected) in [
+        ("add_one\\(", "app.rs:1"),
+        ("documented", "docs/notes.md:1"),
+    ] {
+        let output = call("grep", json!({"pattern": pattern, "head_limit": 1}), &ctx);
+        assert!(output.starts_with(expected), "{output}");
+        assert_eq!(output.lines().count(), 1, "{output}");
+    }
+    let output = call(
+        "grep",
+        json!({"pattern": "add_one", "glob": "*.rs", "head_limit": 1}),
+        &ctx,
+    );
+    assert_eq!(output.lines().count(), 1, "{output}");
+
+    // Above the limit, report the omitted match.
+    let output = call("grep", json!({"pattern": "x", "head_limit": 1}), &ctx);
+    assert!(output.contains("app.rs:1"), "{output}");
+    assert!(!output.contains("app.rs:2"), "{output}");
+    assert!(output.contains("stopped at 1 matches"), "{output}");
+
+    // Count mode returns the full aggregate and does not omit matches.
+    let output = call(
+        "grep",
+        json!({"pattern": "add_one", "mode": "count", "head_limit": 1}),
+        &ctx,
+    );
+    assert_eq!(output.trim(), "app.rs:1\ndocs/notes.md:1");
 
     // Bad regex is an actionable error, not a literal fallback.
     let output = call("grep", json!({"pattern": "([unclosed"}), &ctx);
