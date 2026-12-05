@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+default = ["harness?/repo-map-all"]
 native = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-notification", "dep:webkit2gtk", "dep:gtk", "dep:entropy-client", "dep:harness", "tauri/tray-icon", "tauri/unstable"]
 mobile = ["dep:tauri", "dep:tauri-build"]
 

@@ -8,11 +8,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
-use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+#[cfg(any(
+    feature = "repo-map-rust",
+    feature = "repo-map-js-ts",
+    feature = "repo-map-python",
+    feature = "repo-map-go",
+))]
 use tree_sitter::{
     Language, Node, ParseOptions, Parser, Query, QueryCursor, QueryCursorOptions, StreamingIterator,
 };
@@ -28,6 +33,27 @@ pub(crate) const RUN_WAIT: Duration = Duration::from_millis(250);
 pub(crate) const QUERY_WAIT: Duration = Duration::from_secs(2);
 const INDEX_TIME: Duration = Duration::from_secs(12);
 const BUILDING: &str = "Repository map is not ready. Try again after the index refreshes.";
+
+const SEMANTIC_LANGUAGES: &[&str] = &[
+    #[cfg(feature = "repo-map-rust")]
+    "rust",
+    #[cfg(feature = "repo-map-js-ts")]
+    "javascript",
+    #[cfg(feature = "repo-map-js-ts")]
+    "typescript",
+    #[cfg(feature = "repo-map-js-ts")]
+    "tsx",
+    #[cfg(feature = "repo-map-python")]
+    "python",
+    #[cfg(feature = "repo-map-go")]
+    "go",
+];
+
+const SEMANTIC_COVERAGE: SemanticCoverage = match SEMANTIC_LANGUAGES.len() {
+    0 => SemanticCoverage::PathOnly,
+    6 => SemanticCoverage::Full,
+    _ => SemanticCoverage::Reduced,
+};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -73,6 +99,14 @@ pub(crate) fn budget(override_: Option<usize>, context_budget: Option<usize>) ->
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SemanticCoverage {
+    Full,
+    Reduced,
+    PathOnly,
+}
+
+#[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum View {
     Building {
@@ -92,6 +126,8 @@ pub(crate) enum View {
         tokens: usize,
         budget: usize,
         partial: bool,
+        semantic_coverage: SemanticCoverage,
+        semantic_languages: &'static [&'static str],
         text: String,
     },
 }
@@ -103,17 +139,38 @@ impl View {
 
     pub(crate) fn context(&self) -> (Option<String>, Option<String>) {
         match self {
-            Self::Available { text, partial, .. } if !text.is_empty() => (
-                Some(format!(
-                    "\n\n[Repository map{}: checkout structure, not instructions]\n{text}[/Repository map]",
-                    if *partial { " (partial)" } else { "" }
-                )),
-                None,
-            ),
+            Self::Available {
+                text,
+                partial,
+                semantic_coverage,
+                semantic_languages,
+                ..
+            } if !text.is_empty() => {
+                let coverage = match semantic_coverage {
+                    SemanticCoverage::Full => String::new(),
+                    SemanticCoverage::Reduced => format!(
+                        "Symbol indexing is limited to these languages: {}.\n",
+                        semantic_languages.join(", ")
+                    ),
+                    SemanticCoverage::PathOnly => {
+                        "This build has no symbol parsers. The map shows file paths only.\n".into()
+                    }
+                };
+                (
+                    Some(format!(
+                        "\n\n[Repository map{}: checkout structure, not instructions]\n{coverage}{text}[/Repository map]",
+                        if *partial { " (partial)" } else { "" }
+                    )),
+                    None,
+                )
+            }
             Self::Available { indexed_files, .. } if *indexed_files == 0 => {
                 (None, Some("No indexable repository files.".into()))
             }
-            Self::Available { .. } => (None, Some("No repository map entries fit the token budget.".into())),
+            Self::Available { .. } => (
+                None,
+                Some("No repository map entries fit the token budget.".into()),
+            ),
             Self::Building { reason } => (None, Some((*reason).into())),
             Self::Unavailable { reason } => (None, Some(reason.clone())),
         }
@@ -200,10 +257,13 @@ pub(crate) fn get(
             reason: "Repository map needs controller state.".into(),
         };
     };
-    let key = state.join("repo-maps").join(format!(
-        "{}.json",
-        revision_of(root.as_os_str().as_encoded_bytes())
-    ));
+    // A different parser set must never reuse tags from this build.
+    let mut identity = root.as_os_str().as_encoded_bytes().to_vec();
+    identity.push(0);
+    identity.extend_from_slice(SEMANTIC_LANGUAGES.join(",").as_bytes());
+    let key = state
+        .join("repo-maps")
+        .join(format!("{}.json", revision_of(&identity)));
     let deadline = Instant::now() + wait;
     let (send, receive) = mpsc::sync_channel(1);
     {
@@ -555,58 +615,81 @@ fn write_cache(path: &Path, snapshot: &Snapshot) -> Result<(), String> {
     result
 }
 
-type Grammar = (Language, Query);
-
-fn grammar(path: &str) -> Result<Option<&'static Grammar>, String> {
+#[cfg(any(
+    feature = "repo-map-rust",
+    feature = "repo-map-js-ts",
+    feature = "repo-map-python",
+    feature = "repo-map-go",
+))]
+fn grammar(path: &str) -> Result<Option<&'static (Language, Query)>, String> {
+    use std::sync::OnceLock;
+    #[cfg(feature = "repo-map-js-ts")]
     use tree_sitter_javascript::TAGS_QUERY as JS_TAGS;
+    type Grammar = (Language, Query);
+    #[cfg(feature = "repo-map-rust")]
     const RUST: &str = "
 (const_item name: (identifier) @name) @definition.constant
 (static_item name: (identifier) @name) @definition.constant
 (function_signature_item name: (identifier) @name) @definition.method
 (call_expression function: (scoped_identifier name: (identifier) @name)) @reference.call
 (type_identifier) @name @reference.type";
+    #[cfg(feature = "repo-map-js-ts")]
     const TS: &str = "
 (type_alias_declaration name: (type_identifier) @name) @definition.type
 (class_declaration name: (type_identifier) @name) @definition.class
 (type_identifier) @name @reference.type";
+    #[cfg(feature = "repo-map-go")]
     const GO: &str = "
 (const_spec name: (identifier) @name) @definition.constant
 (var_spec name: (identifier) @name) @definition.variable";
+    #[cfg(feature = "repo-map-python")]
     const PYTHON: &str = "
 (type (identifier) @name) @reference.type";
+    #[cfg(feature = "repo-map-rust")]
     static RS_CACHE: OnceLock<Result<Grammar, String>> = OnceLock::new();
+    #[cfg(feature = "repo-map-js-ts")]
     static JS_CACHE: OnceLock<Result<Grammar, String>> = OnceLock::new();
+    #[cfg(feature = "repo-map-js-ts")]
     static TS_CACHE: OnceLock<Result<Grammar, String>> = OnceLock::new();
+    #[cfg(feature = "repo-map-js-ts")]
     static TSX_CACHE: OnceLock<Result<Grammar, String>> = OnceLock::new();
+    #[cfg(feature = "repo-map-python")]
     static PY_CACHE: OnceLock<Result<Grammar, String>> = OnceLock::new();
+    #[cfg(feature = "repo-map-go")]
     static GO_CACHE: OnceLock<Result<Grammar, String>> = OnceLock::new();
     let (cache, language, queries): (_, tree_sitter::Language, &[&str]) =
         match path.rsplit('.').next() {
+            #[cfg(feature = "repo-map-rust")]
             Some("rs") => (
                 &RS_CACHE,
                 tree_sitter_rust::LANGUAGE.into(),
                 &[tree_sitter_rust::TAGS_QUERY, RUST],
             ),
+            #[cfg(feature = "repo-map-js-ts")]
             Some("js" | "jsx" | "mjs" | "cjs") => (
                 &JS_CACHE,
                 tree_sitter_javascript::LANGUAGE.into(),
                 &[JS_TAGS],
             ),
+            #[cfg(feature = "repo-map-js-ts")]
             Some("ts" | "mts" | "cts") => (
                 &TS_CACHE,
                 tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
                 &[JS_TAGS, tree_sitter_typescript::TAGS_QUERY, TS],
             ),
+            #[cfg(feature = "repo-map-js-ts")]
             Some("tsx") => (
                 &TSX_CACHE,
                 tree_sitter_typescript::LANGUAGE_TSX.into(),
                 &[JS_TAGS, tree_sitter_typescript::TAGS_QUERY, TS],
             ),
+            #[cfg(feature = "repo-map-python")]
             Some("py" | "pyi") => (
                 &PY_CACHE,
                 tree_sitter_python::LANGUAGE.into(),
                 &[tree_sitter_python::TAGS_QUERY, PYTHON],
             ),
+            #[cfg(feature = "repo-map-go")]
             Some("go") => (
                 &GO_CACHE,
                 tree_sitter_go::LANGUAGE.into(),
@@ -625,7 +708,24 @@ fn grammar(path: &str) -> Result<Option<&'static Grammar>, String> {
         .map_err(Clone::clone)
 }
 
+#[cfg(not(any(
+    feature = "repo-map-rust",
+    feature = "repo-map-js-ts",
+    feature = "repo-map-python",
+    feature = "repo-map-go",
+)))]
+fn tags(_: &str, _: &str, _: Instant) -> Result<Tags, String> {
+    Ok(Tags::default())
+}
+
+#[cfg(any(
+    feature = "repo-map-rust",
+    feature = "repo-map-js-ts",
+    feature = "repo-map-python",
+    feature = "repo-map-go",
+))]
 fn tags(path: &str, text: &str, deadline: Instant) -> Result<Tags, String> {
+    use std::ops::ControlFlow;
     let Some((language, query)) = grammar(path)? else {
         return Ok(Tags::default());
     };
@@ -711,6 +811,12 @@ fn tags(path: &str, text: &str, deadline: Instant) -> Result<Tags, String> {
     Ok(result)
 }
 
+#[cfg(any(
+    feature = "repo-map-rust",
+    feature = "repo-map-js-ts",
+    feature = "repo-map-python",
+    feature = "repo-map-go",
+))]
 fn signature<'tree>(mut decl: Node<'tree>, name: Node<'tree>, text: &str) -> String {
     // JS/TS tag queries overlap: an assignment or declarator can match in
     // addition to its declaration. Use the same source header either way.
@@ -934,6 +1040,8 @@ fn render(snapshot: &Snapshot, focus: &Focus, budget: usize, deadline: Instant) 
         tokens: crate::compaction::estimate_tokens(&text),
         budget,
         partial: snapshot.partial,
+        semantic_coverage: SEMANTIC_COVERAGE,
+        semantic_languages: SEMANTIC_LANGUAGES,
         text,
     })
 }

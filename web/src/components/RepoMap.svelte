@@ -14,6 +14,7 @@
       <dt>Size</dt><dd class="wrap-any" data-map-size>{value(map.tokens)} / {value(map.budget)} estimated tokens · {value(map.shown)} of {value(map.indexed)} files · {value(map.definitions)} definitions shown</dd>
       <dt>Indexed</dt><dd data-map-age>{#if map.builtAt}<time datetime={map.builtAt} title={clock(map.builtAt)}>{relTime(map.builtAt, now)}</time>{:else}unknown{/if}</dd>
     </dl>
+    {#if map.semanticNote}<p class="note info slim" role="status">{map.semanticNote}</p>{/if}
     {#if map.partial}<p class="note warn slim" role="status">The index reached a scan limit. This map shows part of the checkout.</p>{/if}
     {#if map.text}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->

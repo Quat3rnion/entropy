@@ -19,7 +19,8 @@ module.exports = suite('m785', [
       let requests = 0;
       await fake(t.page).route(['GET /api/projects/{project}/repo-map'], r => {
         assert.equal(r.request().method(), 'GET');
-        return json(r, ++requests === 1 ? {status: 'building', reason: 'Repository map is not ready.'} : map);
+        return json(r, ++requests === 1 ? {status: 'building', reason: 'Repository map is not ready.'}
+          : {...map, semantic_coverage: 'reduced', semantic_languages: ['rust'], partial: true});
       }, {url: `**/api/projects/${project}/repo-map`});
       await t.open({view: 'projects'});
       const open = t.page.locator(`[data-project-row="${project}"]`).getByRole('button', {name: 'Repository map'});
@@ -35,13 +36,15 @@ module.exports = suite('m785', [
       assert.equal(await dialog.locator('[data-map-revision]').innerText(), map.revision);
       assert.match(await dialog.locator('[data-map-size]').innerText(), /12 \/ 200 estimated tokens/);
       assert.equal(await dialog.locator('[data-map-age] time').getAttribute('datetime'), map.built_at);
+      assert.equal(await dialog.getByText('Symbol indexing is limited to Rust.').count(), 1);
+      assert.equal(await dialog.getByText('The index reached a scan limit. This map shows part of the checkout.').count(), 1);
       assert.equal(await t.page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
       await t.shot(`m785-map-${t.vpName}.png`);
       await t.page.keyboard.press('Escape');
       await dialog.waitFor({state: 'hidden'});
       assert.equal(await open.evaluate(el => el === document.activeElement), true);
     }},
-  {name: 'm785 chat formats a repo_map result as signatures and shows its size', needs: ['project'],
+  {name: 'm785 chat shows path-only repo_map results with a coverage notice', needs: ['project'],
     noWaitRows: true, allowResourceErrors: true, fn: async t => {
       await t.page.addInitScript(payload => {
         const fetch = window.fetch.bind(window);
@@ -54,7 +57,7 @@ module.exports = suite('m785', [
           ].map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`).join('');
           return Promise.resolve(new Response(events, {headers: {'Content-Type': 'text/event-stream'}}));
         };
-      }, map);
+      }, {...map, text: 'src/lib.rs:\n', shown_definitions: 0, semantic_coverage: 'path_only', semantic_languages: []});
       H.fakeChat(t);
       await H.chatOpen(t);
       await H.composer(t).fill('Find run'); await t.page.keyboard.press('Enter');
@@ -63,7 +66,8 @@ module.exports = suite('m785', [
       assert.match(await row.locator('[data-tool-summary]').innerText(), /Read repository map.*src\/lib.rs/);
       assert.equal(await row.locator('[data-chip=tokens]').innerText(), '12 tokens');
       await row.locator('[data-kind=repomap]').getByLabel('Repository map contents').waitFor();
-      assert.match(await row.getByLabel('Repository map contents').innerText(), /pub fn run<T>/);
+      assert.match(await row.getByLabel('Repository map contents').innerText(), /src\/lib\.rs/);
+      assert.equal(await row.getByText('This build has no symbol parsers. This map lists file paths only.').count(), 1);
     }},
   {name: 'm785 project budget accepts a fixed size and restores the automatic default', needs: ['project'],
     noWaitRows: true, allowResourceErrors: true, fn: async t => {

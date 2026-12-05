@@ -6,6 +6,12 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+default = ["repo-map-all"]
+repo-map-all = ["repo-map-rust", "repo-map-js-ts", "repo-map-python", "repo-map-go"]
+repo-map-rust = ["dep:tree-sitter", "dep:tree-sitter-rust"]
+repo-map-js-ts = ["dep:tree-sitter", "dep:tree-sitter-javascript", "dep:tree-sitter-typescript"]
+repo-map-python = ["dep:tree-sitter", "dep:tree-sitter-python"]
+repo-map-go = ["dep:tree-sitter", "dep:tree-sitter-go"]
 test-platform = []
 surrealdb = ["dep:surrealdb", "tokio/rt-multi-thread"]
 
@@ -38,12 +44,12 @@ native-tls = "0.2.18"
 lettre = { version = "0.11.25", default-features = false, features = ["builder", "smtp-transport", "native-tls"] }
 imap = { version = "3.0.0-alpha.15", default-features = false }
 mailparse = "0.19.0"
-tree-sitter = "0.27.2"
-tree-sitter-rust = "0.24.2"
-tree-sitter-typescript = "0.23.2"
-tree-sitter-javascript = "0.25.0"
-tree-sitter-python = "0.25.0"
-tree-sitter-go = "0.25.0"
+tree-sitter = { version = "0.27.2", optional = true }
+tree-sitter-rust = { version = "0.24.2", optional = true }
+tree-sitter-typescript = { version = "0.23.2", optional = true }
+tree-sitter-javascript = { version = "0.25.0", optional = true }
+tree-sitter-python = { version = "0.25.0", optional = true }
+tree-sitter-go = { version = "0.25.0", optional = true }
 wasmtime = { version = "51.0.1", default-features = false, features = ["anyhow", "component-model", "cranelift", "runtime", "std"] }
 wasmtime-wasi = { version = "51.0.1", default-features = false, features = ["p2"] }
 [target.'cfg(not(target_os = "android"))'.dependencies]
@@ -63,4 +69,4 @@ rustix.workspace = true
 
 [dev-dependencies]
 # Integration tests link the library without cfg(test).
-harness = { path = ".", features = ["test-platform"] }
+harness = { path = ".", default-features = false, features = ["test-platform"] }

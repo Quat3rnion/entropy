@@ -22,4 +22,19 @@ test('map validation keeps missing measurements unknown and rejects malformed re
   assert.equal(view.indexed, 0);
   assert.equal(view.tokens, null);
   assert.equal(view.builtAt, null);
+  assert.equal(view.semanticNote, null);
+});
+
+test('map distinguishes parser coverage from scan limits and missing metadata', () => {
+  const render = (coverage, languages) => repoMapOf({
+    status: 'available', text: 'src/lib.rs\n', revision: 'abc', partial: true,
+    semantic_coverage: coverage, semantic_languages: languages,
+  });
+  assert.equal(render('reduced', ['rust', 'javascript', 'typescript', 'tsx']).semanticNote,
+    'Symbol indexing is limited to Rust, JavaScript, TypeScript, and TSX.');
+  assert.equal(render('path_only', []).semanticNote, 'This build has no symbol parsers. This map lists file paths only.');
+  assert.equal(render('path_only', []).partial, true);
+  assert.equal(render('full', ['rust', 'javascript', 'typescript', 'tsx', 'python', 'go']).semanticNote, null);
+  assert.equal(render('future_mode', ['rust']).semanticNote, null);
+  assert.equal(render('reduced', ['rust', 'unknown']).semanticNote, 'This build has limited symbol indexing.');
 });

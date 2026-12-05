@@ -32,6 +32,25 @@ To install a tagged Linux tarball, extract it and run
 `bash scripts/install.sh` from the extracted directory. The script uses
 the supplied binaries and does not build them again.
 
+### Select repository map parsers
+
+Default builds include symbol parsers for Rust, JavaScript, TypeScript and
+TSX, Python, and Go. To build the controller and CLI without these parsers:
+
+```sh
+cargo build --release --locked -p entropy-server -p entropy-cli --no-default-features
+```
+
+To enable only selected parsers, add `--features` with a comma-separated
+list from `harness/repo-map-rust`, `harness/repo-map-js-ts`,
+`harness/repo-map-python`, and `harness/repo-map-go`. The JavaScript and
+TypeScript parsers are one group. For a native desktop source build, keep
+`entropy-desktop/native` in the feature list.
+
+A build without parsers still lists files in the repository map. The map
+reports reduced parser coverage separately from a scan limit. This setting
+does not limit the languages an agent can edit or test.
+
 ### Select the storage backend
 
 Release packages support only SQLite. A default source build also supports
