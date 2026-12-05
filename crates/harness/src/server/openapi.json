@@ -164,6 +164,11 @@
               "project"
             ],
             "type": "string"
+          },
+          "reviewed_hash": {
+            "description": "Required when a signed-in Operator or higher approves an agent edit or deletion. Use the arguments_hash of the exact pending proposal.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
           }
         },
         "type": "object"
@@ -2332,7 +2337,7 @@
   "info": {
     "description": "Sign-in, when enabled, uses a bearer session token or the entropy_session cookie. The controller enforces roles. Operations without a specific wire schema use generic JSON.",
     "title": "Entropy Controller API",
-    "version": "0.1.0"
+    "version": "0.2.0"
   },
   "openapi": "3.1.0",
   "paths": {

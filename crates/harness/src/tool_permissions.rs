@@ -11,7 +11,15 @@ use std::time::Instant;
 use uuid::Uuid;
 
 const APPROVAL_COLUMNS: &str =
-    "id, agent, tool, arguments_hash, state, created_at, project, session, scope_key, resources, once_only";
+    "id, agent, tool, arguments_hash, state, created_at, project, session, scope_key, resources, once_only, proposal";
+
+pub(crate) fn requires_approval_preview(tool: &str) -> bool {
+    crate::agent_change_tool::is_tool(tool)
+}
+
+pub(crate) fn requires_signed_in_operator(tool: &str) -> bool {
+    crate::agent_change_tool::exact_approval(tool)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -77,6 +85,24 @@ impl ToolRule {
             pattern: pattern.into(),
             permission,
         })
+    }
+
+    fn agent_change_permission(
+        &self,
+        project: &str,
+        tool: &str,
+        resource: Option<&PermissionResource>,
+    ) -> Option<ToolPermission> {
+        match self {
+            Self::Ordered(rule)
+                if rule.tool == tool
+                    && rule.project.as_deref() == Some(project)
+                    && resource.is_none_or(|r| rule.resource.matches(r, rule.literal, None)) =>
+            {
+                Some(rule.permission)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -308,6 +334,27 @@ impl PermissionSet {
             })
     }
 
+    /// The effective policy can still deny the call; only an explicit rule
+    /// can make a project agent eligible to request an agent change.
+    pub(crate) fn explicitly_allows_agent_change(
+        &self,
+        project: &str,
+        tool: &str,
+        resource: &PermissionResource,
+    ) -> bool {
+        let matching =
+            |rule: &ToolRule| rule.agent_change_permission(project, tool, Some(resource));
+        self.order() == RuleOrder::LastMatch
+            && self.rules.iter().rev().find_map(matching) == Some(ToolPermission::Allow)
+    }
+
+    pub(crate) fn advertises_agent_change(&self, project: &str, tool: &str) -> bool {
+        self.order() == RuleOrder::LastMatch
+            && self.rules.iter().any(|rule| {
+                rule.agent_change_permission(project, tool, None) == Some(ToolPermission::Allow)
+            })
+    }
+
     /// A recipe-level permission applies to every resource. Accept it only
     /// when it is no wider than any possible applicable project decision.
     pub(crate) fn accepts_ceiling(
@@ -444,7 +491,7 @@ impl ToolCheck {
             resources
         } else {
             match name {
-                crate::chat_agent_create::NAME => resource.agent = arg("name"),
+                tool if requires_signed_in_operator(tool) => resource.agent = arg("name"),
                 "board_move_card" => resource.name = arg("status"),
                 "board_ready_card" | "board_archive_card" => resource.name = arg("card_id"),
                 "editor_read" | "editor_write" => {
@@ -695,6 +742,8 @@ pub struct ApprovalRequest {
     pub agent: String,
     pub tool: String,
     pub arguments_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<Value>,
     pub state: ApprovalState,
     pub created_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -719,6 +768,17 @@ impl ApprovalScope<'_> {
         let scope = serde_json::json!([self.project, self.session, self.caller, resources]);
         crate::types::revision_of(scope.to_string().as_bytes())
     }
+}
+
+enum RequestMode<'a> {
+    Standard { once_only: bool },
+    Preview(&'a Value),
+}
+
+enum DecisionSource<'a> {
+    Trusted,
+    External,
+    SignedInOperator { reviewed_hash: Option<&'a str> },
 }
 
 #[derive(Debug)]
@@ -777,6 +837,13 @@ impl PermissionStore {
             tx.execute("ALTER TABLE tool_approval_requests_v2 ADD COLUMN once_only INTEGER NOT NULL DEFAULT 0", [])
                 .map_err(db_error)?;
         }
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tool_approval_requests_v2') WHERE name = 'proposal')",
+            [], |row| row.get::<_, bool>(0),
+        ).map_err(db_error)? {
+            tx.execute("ALTER TABLE tool_approval_requests_v2 ADD COLUMN proposal TEXT", [])
+                .map_err(db_error)?;
+        }
         let legacy: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'tool_approval_requests')",
             [], |row| row.get(0),
@@ -788,6 +855,13 @@ impl PermissionStore {
                  DROP TABLE tool_approval_requests;",
             ).map_err(db_error)?;
         }
+        // A model call waiting for this exact preview cannot survive restart.
+        tx.execute(
+            "UPDATE tool_approval_requests_v2 SET state = 'denied', consumed = 1
+             WHERE tool IN (?1, ?2) AND consumed = 0 AND state IN ('pending', 'approved')",
+            crate::agent_change_tool::TOOLS,
+        )
+        .map_err(db_error)?;
         tx.commit().map_err(db_error)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -867,10 +941,12 @@ impl PermissionStore {
     pub(crate) fn needs_signed_in_operator(&self, id: &str) -> Result<bool, String> {
         self.lock()?
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM tool_approval_requests_v2 WHERE id = ?1 AND tool = ?2)",
-                params![id, crate::chat_agent_create::NAME],
-                |row| row.get(0),
+                "SELECT tool FROM tool_approval_requests_v2 WHERE id = ?1",
+                [id],
+                |row| row.get::<_, String>(0),
             )
+            .optional()
+            .map(|tool| tool.as_deref().is_some_and(requires_signed_in_operator))
             .map_err(db_error)
     }
 
@@ -893,6 +969,57 @@ impl PermissionStore {
         resources: &[PermissionResource],
         once_only: bool,
     ) -> Result<ApprovalRequest, String> {
+        self.save_request(
+            agent,
+            tool,
+            arguments_hash,
+            scope,
+            resources,
+            RequestMode::Standard { once_only },
+        )
+    }
+
+    pub(crate) fn request_with_proposal(
+        &self,
+        agent: &str,
+        tool: &str,
+        arguments_hash: &str,
+        scope: &ApprovalScope<'_>,
+        resources: &[PermissionResource],
+        proposal: &Value,
+    ) -> Result<ApprovalRequest, String> {
+        self.save_request(
+            agent,
+            tool,
+            arguments_hash,
+            Some(scope),
+            resources,
+            RequestMode::Preview(proposal),
+        )
+    }
+
+    fn save_request(
+        &self,
+        agent: &str,
+        tool: &str,
+        arguments_hash: &str,
+        scope: Option<&ApprovalScope<'_>>,
+        resources: &[PermissionResource],
+        mode: RequestMode<'_>,
+    ) -> Result<ApprovalRequest, String> {
+        let (once_only, proposal) = match mode {
+            RequestMode::Preview(proposal)
+                if requires_approval_preview(tool) && !proposal.is_null() =>
+            {
+                (true, Some(proposal))
+            }
+            RequestMode::Preview(_) => return Err("Invalid approval proposal.".into()),
+            RequestMode::Standard { .. } if requires_approval_preview(tool) => {
+                return Err("This tool requires an exact approval preview.".into())
+            }
+            RequestMode::Standard { once_only } => (once_only, None),
+        };
+        let proposal_json = proposal.map(Value::to_string);
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -901,12 +1028,12 @@ impl PermissionStore {
         let resource_json = serde_json::to_string(resources).map_err(|err| err.to_string())?;
         tx.execute(
             "INSERT OR IGNORE INTO tool_approval_requests_v2
-             (id, agent, tool, arguments_hash, state, created_at, project, session, scope_key, resources, once_only)
-             VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?9, ?10)",
+             (id, agent, tool, arguments_hash, state, created_at, project, session, scope_key, resources, once_only, proposal)
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 Uuid::new_v4().to_string(), agent, tool, arguments_hash,
                 Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
-                scope.and_then(|s| s.project), scope.and_then(|s| s.session), key, resource_json, once_only
+                scope.and_then(|s| s.project), scope.and_then(|s| s.session), key, resource_json, once_only, proposal_json
             ],
         ).map_err(db_error)?;
         let request = tx.query_row(
@@ -917,6 +1044,9 @@ impl PermissionStore {
             params![agent, tool, arguments_hash, key],
             read_approval,
         ).map_err(db_error)?;
+        if request.proposal.as_ref() != proposal {
+            return Err("The approval request has a different proposal.".into());
+        }
         tx.commit().map_err(db_error)?;
         if let Some(log) = &self.event_log {
             log.record(
@@ -939,11 +1069,30 @@ impl PermissionStore {
     }
 
     pub fn approve_with(&self, id: &str, remember: Remember) -> Result<ApprovalRequest, String> {
-        self.resolve(id, "approved", remember)
+        self.resolve(id, "approved", remember, DecisionSource::Trusted)
     }
 
     pub fn deny(&self, id: &str) -> Result<ApprovalRequest, String> {
-        self.resolve(id, "denied", Remember::Once)
+        self.resolve(id, "denied", Remember::Once, DecisionSource::Trusted)
+    }
+
+    pub(crate) fn resolve_external(
+        &self,
+        id: &str,
+        approve: bool,
+        remember: Remember,
+        signed_in_operator: bool,
+        reviewed_hash: Option<&str>,
+    ) -> Result<ApprovalRequest, String> {
+        let source = if signed_in_operator {
+            DecisionSource::SignedInOperator { reviewed_hash }
+        } else {
+            DecisionSource::External
+        };
+        let state = if approve { "approved" } else { "denied" };
+        let mut request = self.resolve(id, state, remember, source)?;
+        request.proposal = None;
+        Ok(request)
     }
 
     fn resolve(
@@ -951,6 +1100,7 @@ impl PermissionStore {
         id: &str,
         state: &str,
         remember: Remember,
+        source: DecisionSource<'_>,
     ) -> Result<ApprovalRequest, String> {
         let mut conn = self.lock()?;
         let tx = conn
@@ -960,7 +1110,8 @@ impl PermissionStore {
             .query_one(
                 &format!(
                     "UPDATE tool_approval_requests_v2 SET state = ?2
-                 WHERE id = ?1 AND state = 'pending' RETURNING {APPROVAL_COLUMNS}"
+                 WHERE id = ?1 AND state = 'pending' AND consumed = 0
+                 RETURNING {APPROVAL_COLUMNS}"
                 ),
                 params![id, state],
                 read_approval,
@@ -968,6 +1119,21 @@ impl PermissionStore {
             .optional()
             .map_err(db_error)?
             .ok_or_else(|| format!("approval request {id} does not exist or is already final"))?;
+        match source {
+            DecisionSource::External if requires_signed_in_operator(&request.tool) => {
+                return Err("Sign in as an Operator to decide this agent change.".into());
+            }
+            DecisionSource::SignedInOperator { reviewed_hash }
+                if state == "approved" && requires_approval_preview(&request.tool) =>
+            {
+                if request.proposal.as_ref().is_none_or(Value::is_null)
+                    || reviewed_hash != Some(request.arguments_hash.as_str())
+                {
+                    return Err("The reviewed hash must match the pending approval preview.".into());
+                }
+            }
+            _ => {}
+        }
         if !request.remember_options.contains(&remember) {
             return Err("this request cannot be remembered at that scope".into());
         }
@@ -1216,6 +1382,11 @@ fn read_approval(row: &Row<'_>) -> rusqlite::Result<ApprovalRequest> {
     let session: Option<String> = row.get(7)?;
     let resources: Vec<PermissionResource> = serde_json::from_str(row.get_ref(9)?.as_str()?)
         .map_err(|err| rusqlite::Error::FromSqlConversionFailure(9, Type::Text, Box::new(err)))?;
+    let proposal = row
+        .get::<_, Option<String>>(11)?
+        .map(|json| serde_json::from_str(&json))
+        .transpose()
+        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(11, Type::Text, Box::new(err)))?;
     let mut remember_options = vec![Remember::Once];
     if !row.get::<_, bool>(10)?
         && !resources.is_empty()
@@ -1232,6 +1403,7 @@ fn read_approval(row: &Row<'_>) -> rusqlite::Result<ApprovalRequest> {
         agent: row.get(1)?,
         tool: row.get(2)?,
         arguments_hash: row.get(3)?,
+        proposal,
         state,
         created_at,
         project,

@@ -37,9 +37,69 @@ pub struct AgentDefinition {
     pub scope: AgentScope,
 }
 
+impl AgentDefinition {
+    /// Explicit default saved by an approved agent edit. Other strings keep
+    /// their legacy routing behavior.
+    pub(crate) fn explicit_default_model(&self) -> Option<crate::model_routing::PhaseTarget> {
+        use crate::model_routing::PhaseTarget;
+        if let Some(route) = self.model.strip_prefix("route:") {
+            Some(PhaseTarget::Route {
+                route: route.into(),
+            })
+        } else {
+            self.model
+                .split_once('/')
+                .map(|(provider_id, model)| PhaseTarget::Direct {
+                    provider_id: provider_id.into(),
+                    model: model.into(),
+                })
+        }
+    }
+}
+
 /// SQLite catalog for trusted callers. Scopes do not grant access.
 pub struct AgentRegistry {
     db: std::sync::Mutex<Connection>,
+    bindings: std::sync::Mutex<AgentBindings>,
+}
+
+type AgentBindings = HashMap<String, HashMap<String, usize>>;
+
+pub(crate) struct AgentUse<'a> {
+    registry: &'a AgentRegistry,
+    project: String,
+    names: Vec<String>,
+}
+
+impl Drop for AgentUse<'_> {
+    fn drop(&mut self) {
+        let mut bindings = self
+            .registry
+            .bindings
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        for name in &self.names {
+            if let Some(projects) = bindings.get_mut(name) {
+                if let Some(count) = projects.get_mut(&self.project) {
+                    *count -= 1;
+                    if *count == 0 {
+                        projects.remove(&self.project);
+                    }
+                }
+                if projects.is_empty() {
+                    bindings.remove(name);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoredAgentDefinition {
+    pub(crate) definition: AgentDefinition,
+    encoded: String,
+    inherited: bool,
+    pub(crate) generation: String,
 }
 
 // Valid names cannot be empty, so no named row can use this slot.
@@ -88,10 +148,99 @@ impl AgentRegistry {
              DELETE FROM agent_definitions WHERE slot != '';",
         )
         .map_err(storage_error)?;
+        let has_generation: bool = tx.query_one(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('scoped_agent_definitions') WHERE name = 'generation')",
+            [],
+            |row| row.get(0),
+        ).map_err(storage_error)?;
+        if !has_generation {
+            tx.execute_batch(
+                "ALTER TABLE scoped_agent_definitions ADD COLUMN generation TEXT NOT NULL DEFAULT '';
+                 UPDATE scoped_agent_definitions SET generation=lower(hex(randomblob(16)));",
+            ).map_err(storage_error)?;
+        }
+        tx.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS scoped_agent_generation_insert
+             AFTER INSERT ON scoped_agent_definitions BEGIN
+                UPDATE scoped_agent_definitions SET generation=lower(hex(randomblob(16)))
+                WHERE project_id=NEW.project_id AND name=NEW.name;
+             END;
+             CREATE TRIGGER IF NOT EXISTS scoped_agent_generation_update
+             AFTER UPDATE OF definition, inherited ON scoped_agent_definitions BEGIN
+                UPDATE scoped_agent_definitions SET generation=lower(hex(randomblob(16)))
+                WHERE project_id=NEW.project_id AND name=NEW.name;
+             END;",
+        )
+        .map_err(storage_error)?;
         tx.commit().map_err(storage_error)?;
         Ok(Self {
             db: std::sync::Mutex::new(db),
+            bindings: Default::default(),
         })
+    }
+
+    /// Serialize resolution and the admission marker with guarded deletion.
+    /// No mutex guard remains held during the run.
+    pub(crate) fn pin_agent_use<T>(
+        &self,
+        project: &str,
+        resolve: impl FnOnce() -> Result<(T, String), String>,
+    ) -> Result<(T, AgentUse<'_>), String> {
+        self.pin_agent_uses(project, || {
+            resolve().map(|(selected, name)| (selected, vec![name]))
+        })
+    }
+
+    pub(crate) fn pin_agent_uses<T>(
+        &self,
+        project: &str,
+        resolve: impl FnOnce() -> Result<(T, Vec<String>), String>,
+    ) -> Result<(T, AgentUse<'_>), String> {
+        let mut bindings = self.bindings.lock().map_err(|err| err.to_string())?;
+        let (selected, names) = resolve()?;
+        for name in &names {
+            *bindings
+                .entry(name.clone())
+                .or_default()
+                .entry(project.into())
+                .or_default() += 1;
+        }
+        Ok((
+            selected,
+            AgentUse {
+                registry: self,
+                project: project.into(),
+                names,
+            },
+        ))
+    }
+
+    /// A standing binding must be validated and persisted before releasing
+    /// this guard. Do not call another bindings operation inside it.
+    pub(crate) fn with_definition_bindings<T>(
+        &self,
+        write: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _bindings = self.bindings.lock().map_err(|err| err.to_string())?;
+        write()
+    }
+
+    pub(crate) fn if_unpinned<T>(
+        &self,
+        agent: &AgentDefinition,
+        change: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let bindings = self.bindings.lock().map_err(|err| err.to_string())?;
+        if bindings
+            .get(&agent.name)
+            .is_some_and(|projects| match &agent.scope {
+                AgentScope::Global => !projects.is_empty(),
+                AgentScope::Project(project) => projects.contains_key(project),
+            })
+        {
+            return Err("The agent is in use by an active run.".into());
+        }
+        change()
     }
 
     /// Save a named definition. Replaces the previous definition in that scope.
@@ -153,6 +302,77 @@ impl AgentRegistry {
              WHERE name = ?1 ORDER BY project_id LIMIT 1",
             [name],
         )
+    }
+
+    /// Select the stored named row only, including its exact write guard.
+    pub(crate) fn exact_named(
+        &self,
+        name: &str,
+        scope: &AgentScope,
+    ) -> Result<Option<StoredAgentDefinition>, String> {
+        let row = self
+            .conn()?
+            .query_row(
+                "SELECT definition, inherited, generation FROM scoped_agent_definitions
+                 WHERE project_id=?1 AND name=?2",
+                params![scope_key(scope)?, name],
+                |row| Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        row.map(|(encoded, inherited, generation)| {
+            let definition = decode(&encoded)?;
+            if definition.name != name || definition.scope != *scope {
+                return Err("The stored definition does not match its agent identity.".into());
+            }
+            Ok(StoredAgentDefinition {
+                definition,
+                encoded,
+                inherited,
+                generation,
+            })
+        })
+        .transpose()
+    }
+
+    /// Check the approved row in the same SQLite statement that writes it.
+    pub(crate) fn change_named(
+        &self,
+        expected: &StoredAgentDefinition,
+        next: Option<&AgentDefinition>,
+    ) -> Result<(), String> {
+        let old = &expected.definition;
+        let scope = scope_key(&old.scope)?;
+        let conn = self.conn()?;
+        let changed = if let Some(next) = next {
+            if next.name != old.name || next.scope != old.scope || next.tool_allow != old.tool_allow
+            {
+                return Err("An agent edit cannot change identity or tools.".into());
+            }
+            conn.execute(
+                "UPDATE scoped_agent_definitions SET definition=?6
+                 WHERE project_id=?1 AND name=?2 AND definition=?3 AND inherited=?4 AND generation=?5",
+                params![
+                    scope,
+                    old.name,
+                    expected.encoded,
+                    expected.inherited,
+                    expected.generation,
+                    encode_named_edit(next)?
+                ],
+            )
+        } else {
+            conn.execute(
+                "DELETE FROM scoped_agent_definitions
+                 WHERE project_id=?1 AND name=?2 AND definition=?3 AND inherited=?4 AND generation=?5",
+                params![scope, old.name, expected.encoded, expected.inherited, expected.generation],
+            )
+        }
+        .map_err(storage_error)?;
+        if changed != 1 {
+            return Err("The stored agent changed or was removed. Request a new approval.".into());
+        }
+        Ok(())
     }
 
     /// List named definitions from all scopes in name order. This list does not
@@ -427,6 +647,14 @@ fn encode(def: &AgentDefinition) -> Result<String, String> {
     serde_json::to_string(def).map_err(|err| err.to_string())
 }
 
+pub(crate) fn encode_named_edit(def: &AgentDefinition) -> Result<String, String> {
+    let definition = encode(def)?;
+    if definition.len() > MAX_DEFINITION_BYTES {
+        return Err("The agent definition exceeds 128 KiB.".into());
+    }
+    Ok(definition)
+}
+
 fn decode(definition: &str) -> Result<AgentDefinition, String> {
     serde_json::from_str(definition)
         .map_err(|err| format!("Invalid stored agent definition: {err}"))
@@ -434,4 +662,45 @@ fn decode(definition: &str) -> Result<AgentDefinition, String> {
 
 fn storage_error(err: rusqlite::Error) -> String {
     format!("Agent registry: {err}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_prepared_change_cannot_overwrite_a_new_definition() {
+        let catalog = AgentRegistry::open_in_memory().unwrap();
+        let mut agent = AgentRegistry::built_in_orchestrator();
+        agent.name = "specialist".into();
+        catalog.create_named(&agent).unwrap();
+        let expected = catalog
+            .exact_named(&agent.name, &AgentScope::Global)
+            .unwrap()
+            .unwrap();
+        let mut approved = agent.clone();
+        approved.system_prompt = "Approved edit".into();
+        agent.system_prompt = "Concurrent edit".into();
+        catalog.upsert(&agent).unwrap();
+
+        assert!(catalog.change_named(&expected, Some(&approved)).is_err());
+        assert!(catalog.change_named(&expected, None).is_err());
+        assert_eq!(catalog.get(&agent.name).unwrap(), Some(agent));
+    }
+
+    #[test]
+    fn a_prepared_delete_cannot_remove_an_identical_replacement() {
+        let catalog = AgentRegistry::open_in_memory().unwrap();
+        let mut agent = AgentRegistry::built_in_orchestrator();
+        agent.name = "specialist".into();
+        catalog.create_named(&agent).unwrap();
+        let expected = catalog
+            .exact_named(&agent.name, &agent.scope)
+            .unwrap()
+            .unwrap();
+        catalog.remove(&agent.name, agent.scope.clone()).unwrap();
+        catalog.create_named(&agent).unwrap();
+        assert!(catalog.change_named(&expected, None).is_err());
+        assert_eq!(catalog.get(&agent.name).unwrap(), Some(agent));
+    }
 }

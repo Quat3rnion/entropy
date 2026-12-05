@@ -284,6 +284,7 @@ pub enum Builtin {
     Mcp,
     Ast,
     WebSearch,
+    ProviderModelsList,
     ProviderSearch,
     ProviderImageGenerate,
     ProviderImageEdit,
@@ -336,6 +337,7 @@ impl Builtin {
             Self::Mcp => "mcp",
             Self::Ast => "ast",
             Self::WebSearch => "web_search",
+            Self::ProviderModelsList => "provider_models_list",
             Self::ProviderSearch => "provider_web_search",
             Self::ProviderImageGenerate => "provider_image_generate",
             Self::ProviderImageEdit => "provider_image_edit",
@@ -387,6 +389,7 @@ impl Builtin {
             Self::Mcp,
             Self::Ast,
             Self::WebSearch,
+            Self::ProviderModelsList,
             Self::ProviderSearch,
             Self::ProviderImageGenerate,
             Self::ProviderImageEdit,
@@ -1825,6 +1828,7 @@ impl Builtin {
             Self::Mcp => call_mcp(args, ctx, sandbox),
             Self::Ast => call_ast(args, ctx, sandbox),
             Self::WebSearch => call_web_search(args, ctx, run.and_then(|run| run.cancellation)),
+            Self::ProviderModelsList => call_provider_models_list(args, ctx),
             Self::ProviderSearch => call_provider_capability(
                 args,
                 ctx,
@@ -2911,6 +2915,45 @@ fn call_web_search(
     })
 }
 
+fn call_provider_models_list(args: &Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+    if !args.as_object().is_some_and(|fields| fields.is_empty()) {
+        return Err(ToolError::BadArguments(
+            "provider_models_list accepts no arguments.".into(),
+        ));
+    }
+    let saved = ctx
+        .services
+        .providers
+        .and_then(|store| store.list().ok())
+        .ok_or_else(|| {
+            ToolError::Workspace("The configured provider inventory is unavailable.".into())
+        })?;
+    let providers: Vec<_> = saved
+        .into_iter()
+        .map(|provider| {
+            let default_model = Some(provider.model).filter(|model| !model.trim().is_empty());
+            let mut models = provider.models;
+            // Capability markers share the stored list but are not model IDs.
+            models.retain(|id| !id.trim().is_empty() && !id.starts_with("capability:"));
+            models.extend(default_model.iter().cloned());
+            models.sort_unstable();
+            models.dedup();
+            json!({
+                "provider_id": provider.id,
+                "name": provider.name,
+                "enabled": provider.enabled,
+                "default_model": default_model,
+                "models": models,
+            })
+        })
+        .collect();
+    Ok(ToolResult {
+        output: json!({"providers": providers, "inference_verified": false}).to_string(),
+        log_handle: None,
+        revision: None,
+    })
+}
+
 fn call_provider_capability(
     args: &Value,
     ctx: &ToolContext,
@@ -3631,6 +3674,13 @@ pub fn schema(name: &str) -> Option<Value> {
     }
     if let Some(tool) = crate::board_tools::WriteTool::find(name) {
         return Some(tool.schema());
+    }
+    if name == Builtin::ProviderModelsList.name() {
+        return Some(json!({
+            "name": name,
+            "description": "List saved providers and model IDs, including disabled providers and any saved default model. This inventory does not verify inference. Takes no arguments.",
+            "input_schema": {"type":"object","properties":{},"required":[],"additionalProperties":false},
+        }));
     }
     let (description, properties, required) = match name {
         "event_memory_describe" => (

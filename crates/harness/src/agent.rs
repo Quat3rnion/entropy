@@ -544,6 +544,14 @@ pub(crate) fn display_tool_arguments(
     name: &str,
     arguments: &serde_json::Value,
 ) -> serde_json::Value {
+    if crate::agent_change_tool::is_tool(name) {
+        return serde_json::json!({
+            "name": arguments["name"].as_str()
+                .filter(|name| crate::agents::validate_new_name(name).is_ok()),
+            "scope": arguments["scope"].as_str()
+                .filter(|scope| matches!(*scope, "project" | "global")),
+        });
+    }
     if crate::working_context::is_tool(name) {
         return if name == "context_edit" {
             crate::working_context::display_args(arguments)
@@ -1772,7 +1780,7 @@ impl AgentLoop {
                                     .is_none_or(|store| !store.has_control_hooks())
                                 && calls.iter().all(|call| {
                                     if call.name.starts_with("plugin_")
-                                        || call.name == crate::chat_agent_create::NAME
+                                        || crate::agent_change_tool::exact_approval(&call.name)
                                         || crate::board_tools::WriteTool::find(&call.name).is_some()
                                         || crate::working_context::is_tool(&call.name)
                                     {
@@ -2059,12 +2067,49 @@ impl AgentLoop {
                                 }
                                 let count = usage_tools.entry(call.name.clone()).or_default();
                                 let agent_create = call.name == crate::chat_agent_create::NAME;
+                                let agent_change = crate::agent_change_tool::is_tool(&call.name);
                                 let create_site = context
                                     .agent_creation_message()
                                     .filter(|_| agent_create)
                                     .map(|message| {
                                         format!("agent-create:{message}:{requests}:{ordinal}")
                                     });
+                                let change_site = agent_change.then(|| {
+                                    let phase = wiring
+                                        .phase
+                                        .map_or("", crate::model_routing::RunPhase::as_str);
+                                    format!(
+                                        "agent-change:{attempt_id}:{phase}:{requests}:{ordinal}"
+                                    )
+                                });
+                                let approval_site = change_site
+                                    .as_ref()
+                                    .map(|site| format!("{site}:{}", uuid::Uuid::new_v4()));
+                                let proposal =
+                                    if agent_change && !batched && options.editor.is_none() {
+                                        crate::tool_call_policy::check_agent_proposal(
+                                            context,
+                                            ctx,
+                                            &call.name,
+                                            &call.arguments,
+                                        )
+                                        .map_err(|err| err.reason())
+                                        .and_then(|_| {
+                                            crate::agent_change_tool::prepare(
+                                                &call.name,
+                                                &call.arguments,
+                                                context,
+                                                wiring.interactions,
+                                                options.agent,
+                                            )
+                                        })
+                                        .map(Some)
+                                    } else if agent_change {
+                                        Err("Send the agent change as a single model tool call."
+                                            .into())
+                                    } else {
+                                        Ok(None)
+                                    };
                                 let on_approval =
                                     |request: &crate::tool_permissions::ApprovalRequest| {
                                         emit_trace(
@@ -2095,12 +2140,17 @@ impl AgentLoop {
                                     Authorization::Deny(Denial::Early(
                                         crate::chat_agent_create::CHAT_ONLY.into(),
                                     ))
+                                } else if let Err(error) = &proposal {
+                                    Authorization::Deny(Denial::Early(error.clone()))
                                 } else {
                                     authorize(
                                         context,
                                         ctx,
                                         Call {
-                                            id: create_site.as_deref().unwrap_or(&call.id),
+                                            id: create_site
+                                                .as_deref()
+                                                .or(approval_site.as_deref())
+                                                .unwrap_or(&call.id),
                                             ..(&call).into()
                                         },
                                         Dispatch::Agent {
@@ -2108,6 +2158,11 @@ impl AgentLoop {
                                             plugins: wiring.plugins,
                                             egress: &egress,
                                             cancellation: cancellation.as_ref(),
+                                            agent_proposal: proposal
+                                                .as_ref()
+                                                .ok()
+                                                .and_then(|v| v.as_ref())
+                                                .map(|p| &p.preview),
                                         },
                                         wiring
                                             .approval_wait
@@ -2149,7 +2204,9 @@ impl AgentLoop {
                                             Authorization::Deny(Denial::Binding(error)) => {
                                                 return Err(AgentError::Tool(error))
                                             }
-                                            Authorization::Deny(error) if agent_create => {
+                                            Authorization::Deny(error)
+                                                if agent_create || agent_change =>
+                                            {
                                                 count.errors += 1;
                                                 format!("error: {}", error.reason())
                                             }
@@ -2254,6 +2311,7 @@ impl AgentLoop {
                                 let ledger = wiring.effects.filter(|_| {
                                     crate::board_tools::WriteTool::find(&call.name).is_none()
                                         && !crate::working_context::is_tool(&call.name)
+                                        && !agent_change
                                 });
                                 let previously_done = match ledger {
                                     Some(ledger) => match ledger.begin(&key, &attempt_id) {
@@ -2297,6 +2355,24 @@ impl AgentLoop {
                                                 wiring.interactions,
                                                 authorized_args,
                                                 create_site.as_deref().unwrap_or_default(),
+                                                approved,
+                                            );
+                                        }
+                                        if agent_change {
+                                            return crate::agent_change_tool::execute(
+                                                context,
+                                                wiring
+                                                    .interactions
+                                                    .expect("proposal needs controller"),
+                                                options.agent,
+                                                proposal
+                                                    .as_ref()
+                                                    .ok()
+                                                    .and_then(|v| v.as_ref())
+                                                    .expect("authorized exact proposal"),
+                                                change_site
+                                                    .as_deref()
+                                                    .expect("agent change call site"),
                                                 approved,
                                             );
                                         }

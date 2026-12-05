@@ -8,7 +8,7 @@ macro_rules! operations {
         pub(in crate::server) enum Inner { $( $op, )+ }
 
         pub(super) static ROUTES: &[Route] = &[
-            $( $( json_route!(|api, call| api.dispatch_json(Inner::$op, call.method, call.parts, call.path, call.body); $($entry)*), )+ )+
+            $( $( json_route!(|api, call| api.dispatch_json(Inner::$op, call); $($entry)*), )+ )+
         ];
     };
 }

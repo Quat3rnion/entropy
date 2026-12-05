@@ -148,10 +148,13 @@ pub(crate) fn tool_schema() -> Value {
 fn wake(c: &Controller, goal: &Goal, session: &str) -> Result<String, String> {
     let project = &goal.project_id;
     crate::spending::permit(c, project, None, Some(session), Utc::now()).map_err(error)?;
-    let agent = c
-        .agents
-        .resolve(&goal.owner, project)?
-        .ok_or("The goal's owner is no longer registered.")?;
+    let (agent, _agent_use) = c.agents.pin_agent_use(project, || {
+        let agent = c
+            .agents
+            .resolve(&goal.owner, project)?
+            .ok_or("The goal's owner is no longer registered.")?;
+        Ok((agent, goal.owner.clone()))
+    })?;
     let settings = c.board.project_settings(project).map_err(error)?;
     let (provider, fallbacks) = c
         .subagent_targets(

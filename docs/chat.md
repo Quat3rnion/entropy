@@ -55,6 +55,26 @@ bridge. Approval applies to one request only. It does not replace a definition,
 start the agent or give it tool permissions. Agent creation is unavailable
 in plan mode.
 
+## Edit or delete an agent
+
+In recorded General Chat, ask the orchestrator to edit or delete a named
+agent. A project agent in a recorded run can also propose a change in its
+own project if its tool policy explicitly allows `agent_edit` or
+`agent_delete`. A default Allow policy is not enough for a project agent.
+
+Sign in as an Operator, Admin, or Owner. Review the exact before and after
+values in Chat, the card run, or **Control Center → Permissions**. Approval
+applies once. An edit can change prompts and model choices for future runs.
+It does not change the name, scope, or tool grants. Entropy refuses deletion
+while the agent is in use or when it cannot check a standing binding. Plan
+mode does not offer these changes. From terminal Chat, open Control Center
+to review the exact change.
+
+Ask the agent to list providers and models before you choose a model.
+`provider_models_list` reads all configured provider names and IDs, their
+enabled status, and their saved models. It does not show credentials or
+endpoints, refresh the list, or verify that a model can answer.
+
 ## Custom slash commands
 
 Put Markdown files in `.entropy/commands` in the project directory, or in

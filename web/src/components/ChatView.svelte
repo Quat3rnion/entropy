@@ -39,6 +39,8 @@
   import {sseParser, streamTurn, applyEvent, finishTurn, stopTurn, splitTurn, thinkLabel, argsJson, atBottom, approvalPath} from '../lib/chatstream.js';
   import {deliveredRole} from '../lib/steering.js';
   import ApprovalChoices from './ApprovalChoices.svelte';
+  import AgentChangeReview from './AgentChangeReview.svelte';
+  import {approvalBody, isAgentChange} from '../lib/agentChangeReview.js';
   import {chatHistory, toolSummary, summaryText} from '../lib/toolfmt.js';
   import AttachmentList from './AttachmentList.svelte';
   import {rememberRecords} from '../lib/attachrecords.js';
@@ -414,10 +416,10 @@
     return true;
   }
   // Approve or deny an Ask-gated tool call from its card. The outcome stays on the card; the controller's error text is shown there unchanged.
-  async function decide(p, verb, remember = 'once') {
+  async function decide(p, verb, remember = 'once', reviewedHash) {
     const rid = p.requestId; if (!rid || decisions[rid]?.state === 'sending' || decisions[rid]?.state === 'approved' || decisions[rid]?.state === 'denied') return;
     decisions[rid] = {state: 'sending', verb, error: ''};
-    const ok = await submit(() => post(approvalPath(rid, verb), verb === 'approve' && p.options?.length ? {remember} : {}), `${verb === 'approve' ? 'Approved' : 'Denied'} ${p.name} in chat.`, p.name);
+    const ok = await submit(() => post(approvalPath(rid, verb), approvalBody(p.name, verb, p.options?.length && remember, reviewedHash)), `${verb === 'approve' ? 'Approved' : 'Denied'} ${p.name} in chat.`, p.name);
     decisions[rid] = ok ? {state: verb === 'approve' ? 'approved' : 'denied', verb, error: ''} : {state: 'failed', verb, error: ui.failure || 'Another action is still running. Try again when it finishes.'};
   }
   // M773: Open session on a subagent block opens the child's read-only transcript here; its note links back to the parent.
@@ -507,25 +509,34 @@
   {:else if p.kind === 'approval'}
     {@const d = decisions[p.requestId]}{@const rk = 'appr:' + t.id + ':' + i}{@const cmd = typeof p.args?.command === 'string' ? p.args.command : ''}
     {@const creationSignIn = p.name === 'agent_create' && !['operator', 'admin', 'owner'].includes(ui.auth.principal?.role)}
+    {@const change = isAgentChange(p.name)}
     {@const decisionDisabled = creationSignIn || !p.requestId || ['sending', 'approved', 'denied'].includes(d?.state)}
     <div class="appr" data-chat-approval={p.requestId} data-state={d?.state ?? (p.orphan ? 'orphan' : 'pending')}>
       <div class="between"><span class="cluster"><span class="badge" data-tone="warn"><span class="shape" aria-hidden="true"></span>approval</span><b>Allow <code>{p.name}</code>?</b></span>
         <InfoNote topic="tool approvals">The tool policy says Ask for this tool, so the controller waits for your decision before it runs the call. The run waits about 45 seconds, then reports that the tool awaits approval.</InfoNote></div>
-      <p class="tc-s" data-approval-summary>{summaryText(toolSummary(p.name, p.args, {cardTitle}))}</p>
-      {#if cmd}<pre class="tc-cmd" aria-label="Command">{redactText(cmd)}</pre>{/if}
+      {#if !change}
+        <p class="tc-s" data-approval-summary>{summaryText(toolSummary(p.name, p.args, {cardTitle}))}</p>
+        {#if cmd}<pre class="tc-cmd" aria-label="Command">{redactText(cmd)}</pre>{/if}
+      {/if}
       {#if p.name === 'agent_create'}
         {#if typeof p.args?.system_prompt === 'string'}<p class="eyebrow">System prompt</p><pre class="tc-cmd" aria-label="System prompt">{redactText(p.args.system_prompt)}</pre>{/if}
         {#if typeof p.args?.soul_md === 'string' && p.args.soul_md}<p class="eyebrow">SOUL.md</p><pre class="tc-cmd" aria-label="SOUL.md">{redactText(p.args.soul_md)}</pre>{/if}
         <p class="hint">Approval saves this definition only. It does not start the agent or grant tool access.</p>
         {#if creationSignIn}<p class="hint">Sign in as an Operator, Admin, or Owner in Control Center → Access, then request creation again.</p>{/if}
       {/if}
-      <div class="tc-raw-bar"><button type="button" class="btn small ghost" aria-pressed={!!rawOn[rk]} data-raw-toggle onclick={() => (rawOn[rk] = !rawOn[rk])}>Raw</button></div>
-      {#if rawOn[rk]}<pre aria-label="Arguments of {p.name}, exact" data-raw-args>{redactText(argsJson(p.args))}</pre>{/if}
-      <div class="cluster">
-        <ApprovalChoices resources={p.resources} options={p.options} disabled={decisionDisabled} onapprove={remember => decide(p, 'approve', remember)} />
-        <button type="button" class="btn small danger" data-deny disabled={decisionDisabled} onclick={() => decide(p, 'deny')}>Deny</button>
-        {#if d?.state === 'sending'}<span class="hint xs" role="status">Sending...</span>{/if}
-      </div>
+      {#if !change}
+        <div class="tc-raw-bar"><button type="button" class="btn small ghost" aria-pressed={!!rawOn[rk]} data-raw-toggle onclick={() => (rawOn[rk] = !rawOn[rk])}>Raw</button></div>
+        {#if rawOn[rk]}<pre aria-label="Arguments of {p.name}, exact" data-raw-args>{redactText(argsJson(p.args))}</pre>{/if}
+      {/if}
+      {#snippet actions(reviewedHash)}
+        <div class="cluster">
+          <ApprovalChoices resources={p.resources} options={p.options} disabled={decisionDisabled || (change && !reviewedHash)} onapprove={remember => decide(p, 'approve', remember, reviewedHash)} />
+          <button type="button" class="btn small danger" data-deny disabled={decisionDisabled} onclick={() => decide(p, 'deny')}>Deny</button>
+          {#if d?.state === 'sending'}<span class="hint xs" role="status">Sending...</span>{/if}
+        </div>
+      {/snippet}
+      {#if change}<AgentChangeReview requestId={p.requestId} tool={p.name} {actions} />
+      {:else}{@render actions()}{/if}
       {#if d?.state === 'approved' || d?.state === 'denied'}<p class="note slim {d.state === 'approved' ? 'ok' : 'warn'}" role="status" data-decision>{d.state === 'approved' ? 'Approved.' : 'Denied.'} The controller accepted the decision.</p>
       {:else if d?.state === 'failed'}<p class="note bad slim" role="alert" data-decision-error>The decision was not recorded: {d.error}</p>{/if}
       {#if p.orphan && d?.state !== 'approved' && d?.state !== 'denied'}<p class="note warn slim" role="status" data-orphan>The answer finished while this call waited, so the run continued without it. A decision now updates the approval request only.</p>{/if}

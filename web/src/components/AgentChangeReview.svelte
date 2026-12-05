@@ -1,0 +1,45 @@
+<script>
+  import {ui} from '../lib/store.svelte.js';
+  import {api} from '../lib/api.js';
+  import {exactAgentReview} from '../lib/agentChangeReview.js';
+
+  let {row, requestId, tool, actions} = $props();
+  let attempt = $state(0);
+  const operator = $derived(['operator', 'admin', 'owner'].includes(ui.auth.principal?.role));
+  // Chat stream arguments are not an exact review. Fetch only after sign-in;
+  // do not copy the response into the transcript or browser storage.
+  const pending = $derived.by(() => {
+    attempt;
+    if (operator && ui.auth.principal?.id && requestId && row === undefined)
+      return api('/permissions/pending').then(rows => rows.find(r => r.id === requestId));
+  });
+</script>
+
+{#snippet reviewed(review)}
+  {#if review}
+    <div class="stack tight">
+      <h3>{tool === 'agent_edit' ? 'Edit' : 'Delete'} {review.scope} agent: {review.name}</h3>
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex (The bounded preview scrolls with the arrow keys.) -->
+      <pre role="region" tabindex="0" aria-label="Exact agent change">{review.text}</pre>
+    </div>
+  {:else}
+    <p class="note warn slim">Approval is unavailable. The controller did not provide a complete proposal and review hash.</p>
+  {/if}
+  {#key review?.hash}{@render actions(review?.hash)}{/key}
+{/snippet}
+{#if !operator}
+  <p class="note warn slim">Sign in as an Operator, Admin, or Owner to review this agent change.</p>
+  {@render actions()}
+{:else if pending}
+  {#await pending}
+    <p class="hint" role="status">Loading the agent change for review...</p>
+    {@render actions()}
+  {:then result}
+    {@render reviewed(exactAgentReview(result, requestId, tool))}
+  {:catch}
+    <p class="note warn slim" role="alert">Could not load the agent change. <button type="button" class="link" onclick={() => attempt++}>Retry</button></p>
+    {@render actions()}
+  {/await}
+{:else}
+  {@render reviewed(exactAgentReview(row, requestId, tool))}
+{/if}

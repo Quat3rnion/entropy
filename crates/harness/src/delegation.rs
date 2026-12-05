@@ -310,11 +310,22 @@ pub(crate) fn split(
                 budget,
             });
         }
-        controller.effects.begin(&key, parent_id)?;
-        controller
-            .board
-            .delegate_batch(&key, parent_id, assignments, root.is_some())
-            .map_err(error)?
+        controller.agents.with_definition_bindings(|| {
+            for child in &assignments {
+                if controller
+                    .agents
+                    .resolve(&child.spec.owner, &parent.project_id)?
+                    .is_none()
+                {
+                    return Err("A child owner is no longer registered in this project.".into());
+                }
+            }
+            controller.effects.begin(&key, parent_id)?;
+            controller
+                .board
+                .delegate_batch(&key, parent_id, assignments, root.is_some())
+                .map_err(error)
+        })?
     };
     // The authoritative card/link/claim batch is transactional and keyed. A
     // crash after it commits can only reconcile that batch, never create it twice.

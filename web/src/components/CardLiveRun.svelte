@@ -8,6 +8,8 @@
   import {cards, need, refreshDetail, submit, ui, cardSpendingOf} from '../lib/store.svelte.js';
   import AnswerText from './AnswerText.svelte';
   import ApprovalChoices from './ApprovalChoices.svelte';
+  import AgentChangeReview from './AgentChangeReview.svelte';
+  import {approvalBody, isAgentChange} from '../lib/agentChangeReview.js';
   import ContextMeter from './ContextMeter.svelte';
   import SpendMark from './SpendMark.svelte';
   import GuidanceLine from './GuidanceLine.svelte';
@@ -29,11 +31,11 @@
   let approvals = $state({}), changed = $state(0), ctl, retry, frame;
   const cardTitle = id => cards().find(c => c.id === id)?.title ?? '';
   const canApprove = $derived(!need('POST', '/permissions/approvals/id/approve'));
-  async function decide(part, verb, remember) {
+  async function decide(part, verb, remember, reviewedHash) {
     const id = part.requestId;
     if (!canApprove || !id || approvals[id]) return;
     approvals[id] = 'sending';
-    const ok = await submit(() => post(approvalPath(id, verb), remember ? {remember} : {}), `Approval ${verb === 'approve' ? 'granted' : 'denied'}.`, card.title, {concurrent: true});
+    const ok = await submit(() => post(approvalPath(id, verb), approvalBody(part.name, verb, remember, reviewedHash)), `Approval ${verb === 'approve' ? 'granted' : 'denied'}.`, card.title, {concurrent: true});
     approvals[id] = ok ? verb : '';
     if (!ok) error = ui.failure;
   }
@@ -121,15 +123,20 @@
   {:else if p.kind === 'interaction'}
     <InteractionCard id={p.id} where="card" seed={{kind: p.ikind, payload: p.payload, state: p.state, rev: p.rev}} />
   {:else if p.kind === 'approval'}
+    {@const change = isAgentChange(p.name)}
     <div class="appr" data-card-approval={p.requestId}>
       <b>Allow <code>{p.name}</code>?</b>
       {#if p.orphan || approvals[p.requestId] === 'approve' || approvals[p.requestId] === 'deny'}
         <span class="hint">{p.orphan ? 'The tool is no longer waiting here.' : approvals[p.requestId] === 'approve' ? 'Approved' : 'Denied'}</span>
       {:else}
-        <div class="cluster">
-          <ApprovalChoices resources={p.resources} options={p.options} disabled={!canApprove || !!approvals[p.requestId]} onapprove={remember => decide(p, 'approve', remember)} />
-          <button type="button" class="btn small danger" disabled={!canApprove || !!approvals[p.requestId]} onclick={() => decide(p, 'deny')}>Deny</button>
-        </div>
+        {#snippet actions(reviewedHash)}
+          <div class="cluster">
+            <ApprovalChoices resources={p.resources} options={p.options} disabled={!canApprove || !!approvals[p.requestId] || (change && !reviewedHash)} onapprove={remember => decide(p, 'approve', remember, reviewedHash)} />
+            <button type="button" class="btn small danger" disabled={!canApprove || !!approvals[p.requestId]} onclick={() => decide(p, 'deny')}>Deny</button>
+          </div>
+        {/snippet}
+        {#if change}<AgentChangeReview requestId={p.requestId} tool={p.name} {actions} />
+        {:else}{@render actions()}{/if}
       {/if}
     </div>
   {:else if p.kind === 'subagent'}

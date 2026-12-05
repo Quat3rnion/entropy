@@ -349,6 +349,26 @@ fn fixture_app_for_spend(client: Client) -> App {
 }
 
 #[tokio::test]
+async fn agent_change_approval_directs_the_operator_to_the_exact_preview() {
+    let mut app = fixture(display(&[]));
+    app.page = Page::Inbox;
+    app.asks.push(Ask::Approval {
+        id: "approval".into(),
+        name: "agent_delete".into(),
+        arguments: json!({"scope":"project","name":"reviewer"}),
+        resources: vec![],
+        remember_project: false,
+    });
+    let screen = text(&draw(&app, 60, 24));
+    assert!(screen.contains("Review in Control Center > Permissions."));
+    assert!(!screen.contains("Approve once"));
+    app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))
+        .await;
+    assert_eq!(app.asks.len(), 1);
+    assert!(app.notice.contains("Review the exact agent change"));
+}
+
+#[tokio::test]
 async fn project_approval_only_sends_when_scope_is_advertised() {
     use std::io::Write as _;
     use tiny_http::{Response, Server};

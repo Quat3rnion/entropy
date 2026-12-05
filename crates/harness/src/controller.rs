@@ -689,19 +689,10 @@ impl Controller {
         first_task: Option<crate::agent::ToolCall>,
         task_parent: &std::sync::Mutex<Option<crate::sessions::Session>>,
         profile: &Arc<crate::profiles::Profile>,
+        agent: &crate::agents::AgentDefinition,
         editor: Option<&crate::editor_chat::Editor<'_>>,
         native_operator_turn: bool,
     ) -> Result<ChatTurn, String> {
-        let default_agent = self.profile_agent(profile)?;
-        let selected_agent = match command.and_then(|(command, _)| command.agent.as_deref()) {
-            Some(name) if name != default_agent.name => Some(
-                self.agents
-                    .resolve(name, project_id)?
-                    .ok_or_else(|| format!("Unknown command agent: {name}"))?,
-            ),
-            _ => None,
-        };
-        let agent = selected_agent.as_ref().unwrap_or(&default_agent);
         // The operator chose "allow everything" for the orchestrator; seed
         // that once so a fresh controller is not silently tool-less. A saved
         // set (edited in Agents) is never overwritten.
@@ -2933,6 +2924,18 @@ impl Controller {
                 return Ok(response);
             }
             let binding = command.and_then(|(file, _)| file.model.as_deref());
+            let (agent, _definition_use) = self.agents.pin_agent_use(project_id, || {
+                let default = self.profile_agent(&profile)?;
+                let agent = match command.and_then(|(file, _)| file.agent.as_deref()) {
+                    Some(name) if name != default.name => self
+                        .agents
+                        .resolve(name, project_id)?
+                        .ok_or_else(|| format!("Unknown command agent: {name}"))?,
+                    _ => default,
+                };
+                let name = agent.name.clone();
+                Ok((agent, name))
+            })?;
             let direct_targets = first_task.as_ref().and_then(|task| {
                 let name = task.arguments["agent"].as_str()?;
                 let agent = self.agents.resolve(name, project_id).ok().flatten()?;
@@ -2958,6 +2961,22 @@ impl Controller {
                 (None, None, None, Some(model)) => self
                     .explicit_chat_target(selection.provider_id, model)
                     .map(|provider| Some((provider, Vec::new()))),
+                (None, None, None, None)
+                    if selection.provider_id.is_none()
+                        && selection.route_key.is_none()
+                        && (profile.config.agent.is_some() || command.is_some())
+                        && agent.explicit_default_model().is_some() =>
+                {
+                    let settings = self
+                        .board
+                        .project_settings(project_id)
+                        .map_err(|e| e.to_string())?;
+                    Ok(self.phase_targets(
+                        project_id,
+                        &agent.explicit_default_model().unwrap(),
+                        settings.offline || settings.local_only,
+                    ))
+                }
                 _ => Ok(self.profile_targets(&profile, selection.provider_id, selection.route_key)),
             };
             match targets {
@@ -3049,6 +3068,7 @@ impl Controller {
                                 first_task,
                                 &task_parent,
                                 &profile,
+                                &agent,
                                 editor,
                                 native_input
                                     .is_some_and(|text| !text.trim_start().starts_with(['/', '@']))

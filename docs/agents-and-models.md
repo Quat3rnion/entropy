@@ -120,13 +120,21 @@ An explicit denial or a stricter inherited policy still applies.
 Plan mode limits board writes to proposals. See
 [Agent board tools](kanban-workflow.md#agent-board-tools).
 
+To let a project agent propose an edit to a specific agent, add an ordered
+rule with `"tool":"agent_edit"`, `"project"` set to the current project ID,
+`"agent"` set to the target name, and `"permission":"allow"`. Use a separate
+rule for `agent_delete`. The grant allows a proposal, not the change. The
+operator must still approve the exact change once. Inherited restrictions
+still apply. `provider_models_list` is a read-only tool and can be permitted
+in plan mode.
+
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/permissions/:agent` | Read the policy. |
 | PUT | `/api/permissions/:agent` | Write `{default, order, rules}`. Old payloads still work. |
 | POST | `/api/permissions/:agent/request` | Create `{tool, arguments_hash}`. |
 | GET | `/api/permissions/pending?agent=` | Pending approvals. |
-| POST | `/api/permissions/approvals/:id/approve` | Approve with `{"remember":"once"}`, `"session"` or `"project"`. An empty body means `once`. |
+| POST | `/api/permissions/approvals/:id/approve` | Approve with `{"remember":"once"}`, `"session"` or `"project"`. An empty body means `once`. For `agent_edit` and `agent_delete`, a signed-in Operator or higher must send `reviewed_hash` from the exact pending proposal and can approve only once. |
 | POST | `/api/permissions/approvals/:id/deny` | Deny. |
 
 `agent_message` binds the sender and project to the caller. It cannot read or

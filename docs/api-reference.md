@@ -115,8 +115,8 @@ initialization with an unknown result.
 | GET, DELETE | `/api/model-routes/:key` | Read or delete one route. |
 | GET, PUT | `/api/permissions/:agent` | Policy with `{default, order, rules}`. See [Tool permissions](agents-and-models.md#tool-permissions). |
 | POST | `/api/permissions/:agent/request` | Create an approval request. |
-| GET | `/api/permissions/pending?agent=` | Pending approvals. |
-| POST | `/api/permissions/approvals/:id/{approve,deny}` | Decide. Approval accepts `{"remember":"once"}` (default), `session`, or `project`, as listed in `remember_options`. |
+| GET | `/api/permissions/pending?agent=` | Pending approvals. Signed-in Operators or higher also get exact previews for pending agent edits and deletions. |
+| POST | `/api/permissions/approvals/:id/{approve,deny}` | Decide. Approval accepts `{"remember":"once"}` (default), `session`, or `project`, as listed in `remember_options`. For an agent edit or deletion, sign in as an Operator or higher and send `reviewed_hash` equal to the preview row's `arguments_hash` to approve once. |
 | GET | `/api/tools` | Tool names and input schemas. |
 | GET | `/api/tools/catalogue?project=&profile=` | Tool inventory for the selected project and profile. The inventory does not authorize calls. |
 

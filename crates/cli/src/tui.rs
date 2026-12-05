@@ -688,6 +688,13 @@ impl App {
             return;
         }
         let result = match (self.asks.get(self.ask), action) {
+            (Some(Ask::Approval { name, .. }), 'a' | 'A')
+                if matches!(name.as_str(), "agent_edit" | "agent_delete") =>
+            {
+                self.notice =
+                    "Review the exact agent change in Control Center > Permissions.".into();
+                return;
+            }
             (Some(Ask::Approval { id, .. }), 'a' | 'd') => {
                 self.client.decide_approval(id, action == 'a').await
             }

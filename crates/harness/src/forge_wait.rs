@@ -65,6 +65,10 @@ pub struct Parked {
 }
 
 impl Parked {
+    pub(crate) fn agent(&self) -> Option<&str> {
+        (!self.publication).then_some(self.agent.as_str())
+    }
+
     pub(crate) fn publication(
         pull: Pull,
         deadline: DateTime<Utc>,

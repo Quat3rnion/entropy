@@ -81,6 +81,10 @@ impl Goal {
         self.status == Status::Active
     }
 
+    pub(crate) fn owner(&self) -> &str {
+        &self.owner
+    }
+
     fn ensure_active(&self) -> Result<(), String> {
         self.active()
             .then_some(())
@@ -267,7 +271,10 @@ pub(crate) fn create(c: &Controller, project: &str, input: Input) -> Result<Valu
     };
     let kind = input.kind.clone();
     configure(&mut goal, input);
-    {
+    c.agents.with_definition_bindings(|| {
+        if c.agents.resolve(&goal.owner, project)?.is_none() {
+            return Err("Select an agent registered in this project.".into());
+        }
         let _guard = c.spend_gate.lock().map_err(error)?;
         let mut conn = c.schedules.lock()?;
         let tx = conn.transaction().map_err(error)?;
@@ -281,8 +288,8 @@ pub(crate) fn create(c: &Controller, project: &str, input: Input) -> Result<Valu
         )?;
         goal.schedule_id = schedule.id;
         save(&tx, &goal)?;
-        tx.commit().map_err(error)?;
-    }
+        tx.commit().map_err(error)
+    })?;
     crate::spending::refresh_pauses(c, project)?;
     view(c, &goal)
 }
@@ -291,15 +298,20 @@ pub(crate) fn edit(c: &Controller, id: &str, input: Input) -> Result<Value, Stri
     let project = load(&c.schedules, id)?.project_id;
     validate(c, &project, &input)?;
     let kind = input.kind.clone();
-    update(c, id, |goal, tx| {
-        goal.ensure_active()?;
-        let schedule =
-            ScheduleStore::get_in(tx, &goal.schedule_id)?.ok_or("Goal schedule is missing.")?;
-        if schedule.kind != kind {
-            ScheduleStore::set_kind_in(tx, &schedule.id, &kind, Utc::now())?;
+    c.agents.with_definition_bindings(|| {
+        if c.agents.resolve(&input.owner, &project)?.is_none() {
+            return Err("Select an agent registered in this project.".into());
         }
-        configure(goal, input);
-        Ok(())
+        update(c, id, |goal, tx| {
+            goal.ensure_active()?;
+            let schedule =
+                ScheduleStore::get_in(tx, &goal.schedule_id)?.ok_or("Goal schedule is missing.")?;
+            if schedule.kind != kind {
+                ScheduleStore::set_kind_in(tx, &schedule.id, &kind, Utc::now())?;
+            }
+            configure(goal, input);
+            Ok(())
+        })
     })
 }
 

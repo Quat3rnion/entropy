@@ -33,6 +33,7 @@ pub(crate) enum Dispatch<'a> {
         plugins: Option<&'a crate::plugin_api::PluginStore>,
         egress: &'a ToolEgress,
         cancellation: Option<&'a crate::subagents::Cancellation>,
+        agent_proposal: Option<&'a Value>,
     },
     Inline,
     CustomCommand,
@@ -157,10 +158,10 @@ impl Question<'_> {
             let _ = self.store.deny(&self.request.id);
             return Err("session stopped".into());
         }
-        if decision.is_none() && self.request.tool == crate::chat_agent_create::NAME {
-            // The recorded Chat call cannot resume after the wait expires.
+        if decision.is_none() && crate::agent_change_tool::exact_approval(&self.request.tool) {
+            // Exact proposals cannot resume after the wait expires.
             let _ = self.store.deny(&self.request.id);
-            return Err("The agent creation approval expired.".into());
+            return Err("The agent change approval expired.".into());
         }
         Ok(match decision {
             None => Err(self.request.id),
@@ -194,6 +195,7 @@ fn planning_tool(name: &str) -> bool {
                 | "skill_view"
                 | "web_fetch"
                 | "web_search"
+                | "provider_models_list"
                 | "provider_web_search"
                 | "web_lookup"
         )
@@ -400,6 +402,56 @@ fn check_resources(
     Ok(effective)
 }
 
+fn check_agent_change_grant(
+    run: &RunContext<'_>,
+    store: &PermissionStore,
+    tool: &str,
+    check: &ToolCheck,
+) -> Result<(), Denial> {
+    let denied = || Denial::Rule(format!("tool {tool} is denied for agent {}", run.agent()));
+    if check.denied {
+        return Err(denied());
+    }
+    if !crate::chat_agent_create::supports(run) {
+        let project = run.project().ok_or_else(denied)?;
+        let policy = store.get(run.agent()).map_err(Denial::Rule)?;
+        if !check
+            .resources
+            .iter()
+            .all(|r| policy.explicitly_allows_agent_change(project, tool, r))
+        {
+            return Err(denied());
+        }
+    }
+    Ok(())
+}
+
+// Check permission before reading the target definition or its bindings.
+// The full policy checks it again after the operator answers.
+pub(crate) fn check_agent_proposal(
+    run: &RunContext<'_>,
+    ctx: &ToolContext<'_>,
+    tool: &str,
+    args: &Value,
+) -> Result<(), Denial> {
+    preflight(run, tool, args)?;
+    allowlist(run, tool, None)?;
+    let store = run
+        .permissions()
+        .ok_or_else(|| Denial::Rule("Agent changes require a permission-checked run.".into()))?;
+    if ctx.services.project.as_deref() != run.project() {
+        return Err(Denial::Early(
+            "Agent change project context does not match.".into(),
+        ));
+    }
+    check_agent_change_grant(
+        run,
+        store,
+        tool,
+        &check_resources(run, ctx, store, tool, args)?,
+    )
+}
+
 pub(crate) fn decide<'a>(
     run: &RunContext<'a>,
     ctx: &ToolContext<'_>,
@@ -423,6 +475,26 @@ fn decide_inner<'a>(
     let tool = call.tool;
     let args = call.args;
     let exact_create = tool == crate::chat_agent_create::NAME;
+    let proposal = if crate::agent_change_tool::is_tool(tool) {
+        preflight(run, tool, args)?;
+        match dispatch {
+            Dispatch::Agent {
+                editor: None,
+                agent_proposal: Some(preview),
+                ..
+            } if preview["kind"] == tool && ctx.services.project.as_deref() == run.project() => {
+                Some(*preview)
+            }
+            _ => {
+                return Err(Denial::Early(
+                    "Agent changes require a recorded model proposal.".into(),
+                ))
+            }
+        }
+    } else {
+        None
+    };
+    let exact_agent = exact_create || proposal.is_some();
     if exact_create {
         preflight(run, tool, args)?;
         if !matches!(dispatch, Dispatch::Agent { editor: None, .. })
@@ -494,7 +566,13 @@ fn decide_inner<'a>(
         if previous.call_id != call.id
             || previous.tool != tool
             || previous.args_hash
-                != crate::types::revision_of(bound.as_ref().unwrap_or(args).to_string().as_bytes())
+                != crate::types::revision_of(
+                    proposal
+                        .or(bound.as_ref())
+                        .unwrap_or(args)
+                        .to_string()
+                        .as_bytes(),
+                )
         {
             return Err(changed());
         }
@@ -538,8 +616,9 @@ fn decide_inner<'a>(
             } else {
                 run.agent()
             };
-            let display = crate::working_context::is_tool(tool)
-                .then(|| crate::agent::display_tool_arguments(tool, args));
+            let display = (crate::working_context::is_tool(tool)
+                || crate::agent_change_tool::is_tool(tool))
+            .then(|| crate::agent::display_tool_arguments(tool, args));
             let mut payload = json!({"tool":tool,"arguments":display.as_ref().unwrap_or(args),
                                       "agent":agent,"card_id":ctx.card_id});
             if matches!(
@@ -637,7 +716,10 @@ fn decide_inner<'a>(
         return allow(bound, false);
     };
     let mut check = check_resources(run, ctx, store, tool, args)?;
-    if exact_create {
+    if proposal.is_some() {
+        check_agent_change_grant(run, store, tool, &check)?;
+    }
+    if exact_agent {
         // A grant for another call cannot authorize this creation, even if
         // the current rules already Allow the resource.
         check.ask = check.resources.clone();
@@ -669,15 +751,15 @@ fn decide_inner<'a>(
         };
     }
     let mut scope = run.approval_scope();
-    if exact_create {
-        // Use the controller's recorded turn and model request slot, not a
-        // provider ID which may repeat while an old approval is unconsumed.
+    if exact_agent {
+        // The dispatcher supplies a controller call site, not a provider ID.
         scope.caller = call.id;
     }
     emit(Hook::PermissionEvaluate, &|| {
         if let Some(store) = &ctx.services.plugins {
-            let display = crate::working_context::is_tool(tool)
-                .then(|| crate::agent::display_tool_arguments(tool, args));
+            let display = (crate::working_context::is_tool(tool)
+                || crate::agent_change_tool::is_tool(tool))
+            .then(|| crate::agent::display_tool_arguments(tool, args));
             let event = crate::plugin_api::envelope(
                 "permission_evaluate",
                 json!({"project_id":scope.project,"session_id":scope.session,
@@ -713,7 +795,7 @@ fn decide_inner<'a>(
             Ok(false)
         }
     };
-    let binding = Binding::new(run, call, args, &check);
+    let binding = Binding::new(run, call, proposal.unwrap_or(args), &check);
     if let Some(answer) = answer {
         if answer.binding != binding {
             return Err(changed());
@@ -723,7 +805,7 @@ fn decide_inner<'a>(
                 .ask
                 .iter()
                 .all(|resource| answer.check.ask.contains(resource)),
-            ApprovalDecision::Recheck => !exact_create && remembered()?,
+            ApprovalDecision::Recheck => !exact_agent && remembered()?,
             ApprovalDecision::Denied => {
                 return Err(Denial::Rule(format!(
                     "tool {tool} was denied by the operator"
@@ -736,19 +818,29 @@ fn decide_inner<'a>(
             Err(changed())
         };
     }
-    if !exact_create && remembered()? {
+    if !exact_agent && remembered()? {
         return allow(bound, false);
     }
-    let request = store
-        .request_inner(
+    let request = if let Some(proposal) = proposal {
+        store.request_with_proposal(
+            run.agent(),
+            tool,
+            &binding.args_hash,
+            &scope,
+            &check.ask,
+            proposal,
+        )
+    } else {
+        store.request_inner(
             run.agent(),
             tool,
             &binding.args_hash,
             Some(&scope),
             &check.ask,
-            exact_create || !run.ancestors().is_empty() || !run.ceilings().is_empty(),
+            exact_agent || !run.ancestors().is_empty() || !run.ceilings().is_empty(),
         )
-        .map_err(Denial::Rule)?;
+    }
+    .map_err(Denial::Rule)?;
     Ok(Decision::Ask(Question {
         request,
         store,
@@ -852,6 +944,11 @@ pub(crate) fn registry_gate(
     if name == crate::chat_agent_create::NAME {
         return Err(ToolError::EgressDenied(
             crate::chat_agent_create::CHAT_ONLY.into(),
+        ));
+    }
+    if crate::agent_change_tool::is_tool(name) {
+        return Err(ToolError::EgressDenied(
+            "Agent changes require an exact approval in a recorded model run.".into(),
         ));
     }
     if crate::working_context::is_tool(name) {
@@ -1052,6 +1149,7 @@ mod tests {
             plugins: ctx.services.plugins.as_deref(),
             egress: &egress,
             cancellation: None,
+            agent_proposal: None,
         };
         let host = PlatformCapabilities::linux_for_test();
         let phone = PlatformCapabilities::android_for_test();
@@ -1153,6 +1251,7 @@ mod tests {
             plugins: None,
             egress: &egress,
             cancellation: None,
+            agent_proposal: None,
         };
         let args = json!({"command":"true"});
         let other_args = json!({"command":"false"});
@@ -1409,6 +1508,7 @@ mod tests {
             plugins: ctx.services.plugins.as_deref(),
             egress: &egress,
             cancellation: None,
+            agent_proposal: None,
         };
         store
             .set("worker", &PermissionSet::new(ToolPermission::Ask))

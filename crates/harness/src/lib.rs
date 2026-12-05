@@ -5,6 +5,8 @@
 //! deltas, and are reconstructed in clean checkouts.
 
 pub mod agent;
+mod agent_change_tool;
+mod agent_definition_change;
 pub mod agents;
 pub mod assembler;
 pub mod attribution;

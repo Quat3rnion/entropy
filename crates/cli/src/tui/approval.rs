@@ -32,7 +32,9 @@ impl App {
 
     pub(super) fn draw_approval(&self, frame: &mut Frame<'_>, area: Rect, ask: &Ask, inbox: bool) {
         let Ask::Approval {
-            remember_project, ..
+            name,
+            remember_project,
+            ..
         } = ask
         else {
             return;
@@ -47,6 +49,15 @@ impl App {
         }
         let actions = if !self.operator() {
             vec![Line::from("The operator role is required to respond.")]
+        } else if matches!(name.as_str(), "agent_edit" | "agent_delete") {
+            let mut lines = vec![Line::from("Review in Control Center > Permissions.")];
+            if inbox {
+                lines.push(Line::from(vec![
+                    d.key_chip("d", Tone::Bad),
+                    Span::raw(" Deny"),
+                ]));
+            }
+            lines
         } else if !inbox {
             vec![Line::from(vec![
                 d.key_chip("i", Tone::Warn),

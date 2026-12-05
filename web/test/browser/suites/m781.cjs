@@ -136,3 +136,4 @@ module.exports = suite('m781', [
     await noOverflow(t); await t.shot(`m781-card-${t.vpName}.png`);
   }},
 ]);
+module.exports.streamHelpers = {installStreams, streamReady, send};

@@ -467,14 +467,13 @@ impl Controller {
                 if text.is_some() {
                     return Err("Choose Approve or Deny.".into());
                 }
-                if self.permissions.needs_signed_in_operator(&id)? {
-                    return Err("Decide this agent creation in Entropy Chat.".into());
-                }
-                if approve {
-                    self.permissions.approve(&id)?;
-                } else {
-                    self.permissions.deny(&id)?;
-                }
+                self.permissions.resolve_external(
+                    &id,
+                    approve,
+                    crate::tool_permissions::Remember::Once,
+                    false,
+                    None,
+                )?;
                 return Ok(());
             }
             Action::Profile { .. } => return Err("Profile switch requires a chat session.".into()),
@@ -690,7 +689,7 @@ impl Controller {
         }
         for approval in self.permissions.pending(None)? {
             if approval.project.as_deref() != Some(project)
-                || approval.tool == crate::chat_agent_create::NAME
+                || crate::tool_permissions::requires_signed_in_operator(&approval.tool)
             {
                 continue;
             }

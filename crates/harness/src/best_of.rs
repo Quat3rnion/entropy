@@ -181,18 +181,25 @@ pub(crate) fn start(c: &Controller, card: &str, input: Start) -> Result<Value, B
         .canonicalize()
         .map_err(|e| BoardError::Io(format!("Best-of scratch directory: {e}")))?
         .join(format!("entropy-best-of-{}", Uuid::new_v4()));
-    c.board.start_best_of(
-        &card.id,
-        &id,
-        &directory,
-        String::from_utf8_lossy(&head.stdout).trim(),
-        scratch
-            .to_str()
-            .ok_or_else(|| BoardError::Io("Best-of scratch path is not UTF-8.".into()))?,
-        &choices,
-        plan_required,
-        card.plan.as_ref().map(|p| p.revision),
-    )?;
+    c.agents
+        .with_definition_bindings(|| {
+            for (choice, _) in &choices {
+                agent(c, &card.project_id, choice)?;
+            }
+            Ok(c.board.start_best_of(
+                &card.id,
+                &id,
+                &directory,
+                String::from_utf8_lossy(&head.stdout).trim(),
+                scratch
+                    .to_str()
+                    .ok_or("Best-of scratch path is not UTF-8.")?,
+                &choices,
+                plan_required,
+                card.plan.as_ref().map(|p| p.revision),
+            ))
+        })
+        .map_err(BoardError::Io)??;
     // If this wakeup fails, the next queue drain sees the durable batch.
     if let Err(e) = enqueue(c) {
         eprintln!("best-of enqueue: {e}");

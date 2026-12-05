@@ -6,6 +6,8 @@
   import Combo from './Combo.svelte';
   import RulePicker from './RulePicker.svelte';
   import ApprovalChoices from './ApprovalChoices.svelte';
+  import AgentChangeReview from './AgentChangeReview.svelte';
+  import {approvalBody, isAgentChange} from '../lib/agentChangeReview.js';
   import {ui, submit, need, refreshAgents, projectLabel} from '../lib/store.svelte.js';
   import RoleNeed from './RoleNeed.svelte';
   const adminNeed = $derived(need('PUT', '/permissions/agent'));
@@ -46,7 +48,10 @@
   $effect(() => { agent; loadSet(); });
 
   const save = () => submit(async () => { const r = await put(`/permissions/${enc(agent)}`, permissionPayload(def, rules, order)); await loadSet(); return r; }, `Permissions saved for ${agent}.`, agent);
-  const decide = (r, verb, remember) => submit(async () => { await post(`/permissions/approvals/${enc(r.id)}/${verb}`, verb === 'approve' && r.remember_options?.length ? {remember} : {}); }, `${verb === 'approve' ? 'Approved' : 'Denied'} ${r.tool} for ${r.agent}.`, r.agent).then(async ok => {
+  const decide = (r, verb, remember, reviewedHash) => submit(async () => {
+    const body = approvalBody(r.tool, verb, r.remember_options?.length && remember, reviewedHash);
+    await post(`/permissions/approvals/${enc(r.id)}/${verb}`, body);
+  }, `${verb === 'approve' ? 'Approved' : 'Denied'} ${r.tool} for ${r.agent}.`, r.agent).then(async ok => {
     decideErr = ok ? '' : ui.failure;
     if (ok && remember === 'project' && agent === r.agent && !dirty) await loadSet();
     await loadPending(); return ok;
@@ -121,6 +126,12 @@
                   <details class="rule-resource" open={PERMISSION_FIELDS.some(field => !!r[field])}>
                     <summary class="small">Resource matchers{r.literal ? ' (exact approval)' : ''}{r.project ? ` · ${projectLabel(r.project)}` : ''}</summary>
                     <div class="stack tight">
+                      {#if isAgentChange(r.tool)}
+                        <p class="hint">To let an agent propose changes, limit the rule to the current project. Each change still needs approval.</p>
+                        {#if ui.project && !r.literal && !r.project}
+                          <div><button type="button" class="btn small" onclick={() => { r.project = ui.project; }}>Limit to {projectLabel(ui.project)}</button></div>
+                        {/if}
+                      {/if}
                       {#each PERMISSION_FIELDS.filter(field => !r.literal || r[field]) as field (field)}
                         {#if field === 'server'}<RulePicker label={fieldNames[field]} bind:value={r[field]} source="mcp-servers" mode={r.literal ? 'literal' : 'glob'} readonly={r.literal} placeholder={examples[field]} />
                         {:else if field === 'name'}<RulePicker label={fieldNames[field]} bind:value={r[field]} source="mcp-tools" serverPattern={r.server ?? ''} mode={r.literal ? 'literal' : 'glob'} readonly={r.literal} placeholder={examples[field]} />
@@ -183,9 +194,13 @@
                 {#if r.project}<dt>Project</dt><dd>{projectLabel(r.project)}</dd>{/if}
                 <dt>Arguments hash</dt><dd><code class="wrap-any">{r.arguments_hash || 'none'}</code></dd><dt>Request</dt><dd><code class="faint">{shortId(r.id)}</code></dd>
               </dl>
-              <div class="cluster">
-                <ApprovalChoices resources={r.resources} options={r.remember_options} disabled={ui.busy} confirm onapprove={remember => decide(r, 'approve', remember)} />
-                <button class="btn small danger" disabled={ui.busy} onclick={() => decide(r, 'deny')} aria-label="Deny {r.tool} for {r.agent}">Deny</button></div>
+              {#snippet actions(reviewedHash)}
+                <div class="cluster">
+                  <ApprovalChoices resources={r.resources} options={r.remember_options} disabled={ui.busy || (isAgentChange(r.tool) && !reviewedHash)} confirm onapprove={remember => decide(r, 'approve', remember, reviewedHash)} />
+                  <button class="btn small danger" disabled={ui.busy} onclick={() => decide(r, 'deny')} aria-label="Deny {r.tool} for {r.agent}">Deny</button></div>
+              {/snippet}
+              {#if isAgentChange(r.tool)}<AgentChangeReview row={r} requestId={r.id} tool={r.tool} {actions} />
+              {:else}{@render actions()}{/if}
             </li>
           {/each}
         </ul>

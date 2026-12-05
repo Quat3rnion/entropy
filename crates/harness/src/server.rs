@@ -98,15 +98,15 @@ impl Api {
         self
     }
 
-    fn dispatch_json(
-        &self,
-        operation: Inner,
-        method: &str,
-        parts: &[&str],
-        path: &str,
-        body: &str,
-    ) -> (u16, String) {
+    fn dispatch_json(&self, operation: Inner, call: &routes::Call<'_>) -> (u16, String) {
         use Inner::*;
+        let routes::Call {
+            method,
+            parts,
+            path,
+            body,
+            token,
+        } = *call;
         match operation {
             GetProjectsProjectRunbooks => {
                 let project = &parts[2];
@@ -543,7 +543,7 @@ impl Api {
                 };
                 let from = chrono::Utc::now();
                 let project_id = payload["project_id"].as_str().unwrap_or("");
-                let created = (|| {
+                let created = self.controller.agents.with_definition_bindings(|| {
                     use crate::scheduler::ScheduleTarget;
                     let requested = payload["profile_id"].as_str();
                     let (target, profile) = if payload["target"]["type"].as_str() == Some("prompt")
@@ -581,7 +581,7 @@ impl Api {
                         from,
                         &profile.id,
                     )
-                })();
+                });
                 match created {
                     Ok(schedule) => (201, serde_json::to_string(&schedule).unwrap_or_default()),
                     Err(err) => bad(&err),
@@ -708,7 +708,7 @@ impl Api {
                         seconds: payload["kind"]["seconds"].as_u64().unwrap_or(86400),
                     }
                 };
-                let created = (|| {
+                let created = self.controller.agents.with_definition_bindings(|| {
                     let card = self
                         .controller
                         .board
@@ -731,7 +731,7 @@ impl Api {
                         chrono::Utc::now(),
                         &card.owner_profile,
                     )
-                })();
+                });
                 match created {
                     Ok(schedule) => (201, serde_json::to_string(&schedule).unwrap_or_default()),
                     Err(err) => bad(&err),
@@ -1953,11 +1953,22 @@ impl Api {
             GetProvidersPresets => ok(json!(crate::provider_presets::presets())),
             GetProvidersPresetsOauth => ok(json!(crate::provider_presets::oauth_flows())),
             GetPermissionsPending => {
+                let show_previews = match self.approval_principal_role(token) {
+                    Ok(role) => role.is_some_and(|r| r >= crate::auth::Role::Operator),
+                    Err(refusal) => return refusal,
+                };
                 let agent = query_param(path, "agent");
                 match self.controller.permissions.pending(agent.as_deref()) {
                     Ok(mut requests) => {
-                        // Only the live Chat proposal shows the exact definition.
-                        requests.retain(|request| request.tool != crate::chat_agent_create::NAME);
+                        requests.retain(|request| {
+                            // Creation is still reviewed only in the live Chat turn.
+                            request.tool != crate::chat_agent_create::NAME
+                                && (show_previews
+                                    || (request.proposal.is_none()
+                                        && !crate::tool_permissions::requires_approval_preview(
+                                            &request.tool,
+                                        )))
+                        });
                         ok(json!(requests))
                     }
                     Err(err) => bad(&err),
@@ -2038,10 +2049,15 @@ impl Api {
             }
             PostPermissionsApprovalsIdApprove => {
                 let id = &parts[3];
+                let signed_in = match self.authorize_approval_decision(id, token) {
+                    Ok(signed_in) => signed_in,
+                    Err(refusal) => return refusal,
+                };
                 #[derive(serde::Deserialize, Default)]
                 struct ApprovalInput {
                     #[serde(default)]
                     remember: crate::tool_permissions::Remember,
+                    reviewed_hash: Option<String>,
                 }
                 let input: ApprovalInput = if body.trim().is_empty() {
                     ApprovalInput::default()
@@ -2051,14 +2067,30 @@ impl Api {
                         Err(err) => return bad(&err.to_string()),
                     }
                 };
-                match self.controller.permissions.approve_with(id, input.remember) {
+                match self.controller.permissions.resolve_external(
+                    id,
+                    true,
+                    input.remember,
+                    signed_in,
+                    input.reviewed_hash.as_deref(),
+                ) {
                     Ok(request) => ok(json!(request)),
                     Err(err) => bad(&err),
                 }
             }
             PostPermissionsApprovalsIdDeny => {
                 let id = &parts[3];
-                match self.controller.permissions.deny(id) {
+                let signed_in = match self.authorize_approval_decision(id, token) {
+                    Ok(signed_in) => signed_in,
+                    Err(refusal) => return refusal,
+                };
+                match self.controller.permissions.resolve_external(
+                    id,
+                    false,
+                    crate::tool_permissions::Remember::Once,
+                    signed_in,
+                    None,
+                ) {
                     Ok(request) => ok(json!(request)),
                     Err(err) => bad(&err),
                 }
@@ -3941,7 +3973,7 @@ impl Api {
             }
             GetCommandsCatalog => {
                 if query_param(path, "project").is_some() {
-                    return self.dispatch_json(Inner::GetCommands, method, parts, path, body);
+                    return self.dispatch_json(Inner::GetCommands, call);
                 }
                 ok(json!(crate::slash_commands::catalog()))
             }
@@ -4005,22 +4037,6 @@ impl Api {
         {
             return body_too_large();
         }
-        // These routes normally honor the panel's optional sign-in setting.
-        // Only exact agent creation decisions always require a signed-in
-        // operator. The request ID and tool association cannot change.
-        if let ("POST", ["api", "permissions", "approvals", id, "approve" | "deny"]) =
-            (method, parts.as_slice())
-        {
-            match self.controller.permissions.needs_signed_in_operator(id) {
-                Ok(false) => {}
-                Ok(true) => {
-                    if let Err(refusal) = self.authorize_agent_creation_answer(token) {
-                        return refusal;
-                    }
-                }
-                Err(err) => return (500, json!({"error":err}).to_string()),
-            }
-        }
         let call = routes::Call {
             method,
             parts: &parts,
@@ -4034,27 +4050,44 @@ impl Api {
         }
     }
 
-    fn authorize_agent_creation_answer(&self, token: Option<&str>) -> Result<(), (u16, String)> {
-        let principal = token
+    fn approval_principal_role(
+        &self,
+        token: Option<&str>,
+    ) -> Result<Option<crate::auth::Role>, (u16, String)> {
+        Ok(token
             .map(|token| self.controller.auth.session(token))
             .transpose()
             .map_err(|err| (500, json!({"error":err}).to_string()))?
             .flatten()
-            .ok_or_else(|| {
-                (
-                    401,
-                    json!({"error":"Sign in as an Operator to decide this agent creation."})
-                        .to_string(),
-                )
-            })?;
-        if principal.role < crate::auth::Role::Operator {
-            return Err((
-                403,
-                json!({"error":"The Operator role is required to decide this agent creation."})
-                    .to_string(),
-            ));
+            .map(|principal| principal.role))
+    }
+
+    fn authorize_approval_decision(
+        &self,
+        id: &str,
+        token: Option<&str>,
+    ) -> Result<bool, (u16, String)> {
+        // Restricted approvals require sign-in even if the panel does not.
+        if !self
+            .controller
+            .permissions
+            .needs_signed_in_operator(id)
+            .map_err(|err| (500, json!({"error":err}).to_string()))?
+        {
+            return Ok(false);
         }
-        Ok(())
+        match self.approval_principal_role(token)? {
+            None => Err((
+                401,
+                json!({"error":"Sign in as an Operator to decide this agent change."}).to_string(),
+            )),
+            Some(role) if role < crate::auth::Role::Operator => Err((
+                403,
+                json!({"error":"The Operator role is required to decide this agent change."})
+                    .to_string(),
+            )),
+            Some(_) => Ok(true),
+        }
     }
 
     fn handle_authenticated(
@@ -5346,6 +5379,7 @@ impl Api {
         }
         let mut response = json_response(status, text.clone());
         if route == "/api/phone/git-credential"
+            || route.trim_matches('/') == "api/permissions/pending"
             || route.trim_matches('/') == "api/providers/oauth/callback"
             || route.starts_with("/api/providers/oauth/")
             || route.trim_matches('/').starts_with("api/messaging")
@@ -5952,5 +5986,191 @@ pub fn method_from(name: &str) -> Method {
     match name {
         "POST" => Method::Post,
         _ => Method::Get,
+    }
+}
+
+#[cfg(test)]
+mod approval_preview_tests {
+    use super::*;
+
+    fn api() -> Api {
+        let state = Controller::scratch("approval-preview-api");
+        let mut api = Api::new(Arc::new(Controller::open_fixture(&state, 1).unwrap()));
+        api.require_auth = false;
+        api
+    }
+
+    #[test]
+    fn generic_request_cannot_mint_agent_change_approvals() {
+        let api = api();
+        for tool in ["agent_edit", "agent_delete"] {
+            let body = json!({"tool": tool, "arguments_hash": "forged", "proposal": {}});
+            assert_eq!(
+                api.handle("POST", "/api/permissions/chat/request", &body.to_string())
+                    .0,
+                400
+            );
+        }
+        assert!(api.controller.permissions.pending(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn operator_can_review_exact_agent_change_once_or_deny_without_a_hash() {
+        use crate::auth::Role;
+        use crate::tool_permissions::{ApprovalScope, Remember};
+
+        let api = api();
+        let sign_in = |name, role| {
+            api.controller
+                .auth
+                .set_password(name, role, "fixture-password")
+                .unwrap();
+            api.controller
+                .auth
+                .authenticate(name, "fixture-password")
+                .unwrap()
+                .unwrap()
+                .token
+        };
+        let viewer = sign_in("viewer", Role::Viewer);
+        let operator = sign_in("operator", Role::Operator);
+        let permissions = &api.controller.permissions;
+        let scope = ApprovalScope {
+            project: Some("p"),
+            session: Some("s"),
+            profile: None,
+            card: None,
+            caller: "chat",
+        };
+        let proposal = json!({"scope":"project","name":"reviewer","system_prompt":"New prompt"});
+        let hash = "fixture-hash";
+        let edit = permissions
+            .request_with_proposal("chat", "agent_edit", hash, &scope, &[], &proposal)
+            .unwrap();
+        let pending = "/api/permissions/pending";
+        for token in [None, Some(viewer.as_str()), Some("invalid-token")] {
+            assert_eq!(
+                api.handle_with_auth("GET", pending, "", token),
+                (200, "[]".into())
+            );
+        }
+        let query = format!("{pending}?agent=chat");
+        let response = api.handle_with_auth("GET", &query, "", Some(&operator));
+        assert_eq!(response.0, 200);
+        let rows: Value = serde_json::from_str(&response.1).unwrap();
+        assert_eq!(rows[0]["id"], edit.id);
+        assert_eq!(rows[0]["proposal"], proposal);
+        assert_eq!(rows[0]["arguments_hash"], hash);
+        assert_eq!(rows[0]["remember_options"], json!(["once"]));
+
+        let approve = format!("/api/permissions/approvals/{}/approve", edit.id);
+        let valid = json!({"reviewed_hash":hash}).to_string();
+        assert_eq!(api.handle("POST", &approve, &valid).0, 401);
+        assert_eq!(
+            api.handle_with_auth("POST", &approve, &valid, Some(&viewer))
+                .0,
+            403
+        );
+        for invalid in [
+            json!({}),
+            json!({"reviewed_hash":"other"}),
+            json!({"reviewed_hash":hash,"remember":"project"}),
+        ] {
+            assert_eq!(
+                api.handle_with_auth("POST", &approve, &invalid.to_string(), Some(&operator))
+                    .0,
+                400
+            );
+        }
+        // A bridge action with a known ID must not bypass signed-in review.
+        for approve in [true, false] {
+            assert!(permissions
+                .resolve_external(&edit.id, approve, Remember::Once, false, Some(hash))
+                .is_err());
+        }
+        let response = api.handle_with_auth("POST", &approve, &valid, Some(&operator));
+        assert_eq!(response.0, 200);
+        assert!(serde_json::from_str::<Value>(&response.1)
+            .unwrap()
+            .get("proposal")
+            .is_none());
+        assert_eq!(
+            api.handle_with_auth("POST", &approve, &valid, Some(&operator))
+                .0,
+            400
+        );
+
+        let deletion = json!({"scope":"project","name":"reviewer"});
+        let delete = permissions
+            .request_with_proposal(
+                "chat",
+                "agent_delete",
+                "delete-hash",
+                &scope,
+                &[],
+                &deletion,
+            )
+            .unwrap();
+        let deny = format!("/api/permissions/approvals/{}/deny", delete.id);
+        assert_eq!(api.handle("POST", &deny, "").0, 401);
+        let response = api.handle_with_auth("POST", &deny, "", Some(&operator));
+        assert_eq!(response.0, 200);
+        assert!(serde_json::from_str::<Value>(&response.1)
+            .unwrap()
+            .get("proposal")
+            .is_none());
+        assert!(permissions.pending(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reopening_store_revokes_pending_and_unconsumed_approved_previews() {
+        use crate::tool_permissions::{ApprovalDecision, ApprovalScope, PermissionStore, Remember};
+        use std::time::Instant;
+
+        let state = Controller::scratch("approval-preview-restart");
+        std::fs::create_dir_all(&state).unwrap();
+        let path = state.join("permissions.db");
+        let store = PermissionStore::open(&path).unwrap();
+        let scope = ApprovalScope {
+            project: Some("p"),
+            session: Some("s"),
+            profile: None,
+            card: None,
+            caller: "chat",
+        };
+        let proposal = json!({"scope":"project","name":"reviewer"});
+        let pending = store
+            .request_with_proposal("chat", "agent_edit", "edit-hash", &scope, &[], &proposal)
+            .unwrap();
+        let approved = store
+            .request_with_proposal(
+                "chat",
+                "agent_delete",
+                "delete-hash",
+                &scope,
+                &[],
+                &proposal,
+            )
+            .unwrap();
+        store
+            .resolve_external(
+                &approved.id,
+                true,
+                Remember::Once,
+                true,
+                Some("delete-hash"),
+            )
+            .unwrap();
+        let legacy = store.request("chat", "read", "legacy-hash").unwrap();
+        drop(store);
+
+        let store = PermissionStore::open(&path).unwrap();
+        assert_eq!(store.pending(None).unwrap(), vec![legacy]);
+        for id in [pending.id, approved.id] {
+            assert!(matches!(
+                store.take_decision(&id, Instant::now(), || false).unwrap(),
+                Some(ApprovalDecision::Denied)
+            ));
+        }
     }
 }

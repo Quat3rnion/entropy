@@ -72,6 +72,394 @@ fn answer() -> Value {
     json!({"choices":[{"message":{"content":"Done"}}]})
 }
 
+#[test]
+fn native_chat_can_edit_and_delete_only_after_signed_in_exact_approval() {
+    use harness::agents::{AgentDefinition, AgentScope};
+
+    let proposed = json!({"scope":"project","name":"reviewer","system_prompt":"New prompt"});
+    let deletion = json!({"scope":"project","name":"reviewer"});
+    let call = |tool: &str, args: &Value| {
+        calls(vec![json!({
+            "id":"reused", "type":"function",
+            "function":{"name":tool,"arguments":args.to_string()}
+        })])
+    };
+    let (url, requests) = model([
+        call("agent_edit", &proposed),
+        answer(),
+        call("agent_delete", &deletion),
+        answer(),
+    ]);
+    let (controller, project, session) = fixture(&url);
+    let original = AgentDefinition {
+        name: "reviewer".into(),
+        scope: AgentScope::Project(project.clone()),
+        system_prompt: "Old prompt".into(),
+        soul_md: "Unchanged".into(),
+        model: "model".into(),
+        planner_model: None,
+        editor_model: None,
+        tool_allow: vec!["read".into()],
+    };
+    controller.create_named_agent(&original).unwrap();
+    let owner = controller
+        .auth
+        .setup_owner("owner", "fixture-password")
+        .unwrap()
+        .unwrap();
+    let controller = Arc::new(controller);
+    let api = Api::new(controller.clone());
+
+    for (tool, prompt) in [("agent_edit", "Old prompt"), ("agent_delete", "New prompt")] {
+        let mut seen = false;
+        let result = controller
+            .chat_streaming(
+                &project,
+                Some(&session),
+                "Manage the reviewer",
+                None,
+                None,
+                &mut |event| {
+                    if let ChatEvent::AwaitingApproval {
+                        name,
+                        request_id,
+                        arguments,
+                        remember_options,
+                        ..
+                    } = event
+                    {
+                        assert_eq!(name, tool);
+                        assert_eq!(arguments, json!({"name":"reviewer","scope":"project"}));
+                        assert_eq!(remember_options, [Remember::Once]);
+                        let current = controller
+                            .agents
+                            .resolve("reviewer", &project)
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(current.system_prompt, prompt);
+                        assert_eq!(current.tool_allow, ["read"]);
+                        let path = format!("/api/permissions/approvals/{request_id}/approve");
+                        assert_eq!(api.handle_with_auth("POST", &path, "{}", None).0, 401);
+                        let (_, anonymous) = api.handle("GET", "/api/permissions/pending", "");
+                        assert!(!anonymous.contains(&request_id));
+                        let (status, pending) = api.handle_with_auth(
+                            "GET",
+                            "/api/permissions/pending",
+                            "",
+                            Some(&owner.token),
+                        );
+                        assert_eq!(status, 200, "{pending}");
+                        let pending: Vec<Value> = serde_json::from_str(&pending).unwrap();
+                        let row = pending.iter().find(|r| r["id"] == request_id).unwrap();
+                        assert_eq!(row["proposal"]["before"]["system_prompt"], prompt);
+                        assert_eq!(row["proposal"]["project_id"], project);
+                        if tool == "agent_edit" {
+                            assert_eq!(row["proposal"]["after"]["system_prompt"], "New prompt");
+                        } else {
+                            assert!(row["proposal"]["after"].is_null());
+                        }
+                        assert_eq!(
+                            api.handle_with_auth("POST", &path, "{}", Some(&owner.token))
+                                .0,
+                            400
+                        );
+                        let approval = json!({"reviewed_hash":row["arguments_hash"]}).to_string();
+                        let (status, body) =
+                            api.handle_with_auth("POST", &path, &approval, Some(&owner.token));
+                        assert_eq!(status, 200, "{body}");
+                        seen = true;
+                    }
+                },
+            )
+            .unwrap();
+        assert!(result.error.is_none(), "{result:?}");
+        let request = requests.recv().unwrap();
+        assert!(
+            request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["function"]["name"] == tool),
+            "model was not offered {tool}"
+        );
+        assert!(seen, "no exact approval requested for {tool}");
+        requests.recv().unwrap();
+    }
+    assert!(controller
+        .agents
+        .resolve("reviewer", &project)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn a_project_agent_needs_an_explicit_grant_and_cannot_change_global_agents() {
+    use harness::agents::{AgentDefinition, AgentScope};
+
+    let call = |scope: &str| {
+        calls(vec![json!({
+            "id":"same-model-id",
+            "type":"function",
+            "function":{"name":"agent_edit","arguments":json!({
+                "scope":scope,"name":"reviewer","system_prompt":"Review the next change."
+            }).to_string()}
+        })])
+    };
+    let (url, requests) = model([
+        call("project"),
+        answer(),
+        call("project"),
+        answer(),
+        call("global"),
+        answer(),
+        call("project"),
+        answer(),
+    ]);
+    let (controller, project, _) = fixture(&url);
+    for name in ["proposer", "reviewer"] {
+        controller
+            .create_named_agent(&AgentDefinition {
+                name: name.into(),
+                scope: AgentScope::Project(project.clone()),
+                system_prompt: "Original prompt.".into(),
+                soul_md: String::new(),
+                model: String::new(),
+                planner_model: None,
+                editor_model: None,
+                tool_allow: Vec::new(),
+            })
+            .unwrap();
+    }
+    let owner = controller
+        .auth
+        .setup_owner("owner", "fixture-password")
+        .unwrap()
+        .unwrap();
+    let controller = Arc::new(controller);
+    let api = Api::new(controller.clone());
+    let create = |path: &str, value: Value| {
+        let (status, body) =
+            api.handle_with_auth("POST", path, &value.to_string(), Some(&owner.token));
+        assert_eq!(status, 201, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let profile = create(
+        &format!("/api/projects/{project}/profiles"),
+        json!({
+            "name":"Proposer","agent":"proposer","permissions":{"default":"allow","rules":[]}
+        }),
+    );
+    let session = create(
+        "/api/sessions",
+        json!({"project":project,"profile_id":profile,"goal":"Review"}),
+    );
+
+    for (grant, should_ask, report) in [
+        ("none", false, "denied"),
+        ("unscoped", false, "denied"),
+        (
+            "scoped",
+            false,
+            "only propose changes to agents in its project",
+        ),
+        ("scoped", true, "\"operation\":\"agent_edit\""),
+    ] {
+        let rules = match grant {
+            "scoped" => vec![
+                json!({"tool":"agent_edit","project":project,"agent":"reviewer","permission":"allow"}),
+            ],
+            "unscoped" => vec![json!({"pattern":"agent_edit","permission":"allow"})],
+            _ => Vec::new(),
+        };
+        let policy = serde_json::from_value::<PermissionSet>(json!({
+            "default":"allow","order":"last_match","rules":rules,
+        }))
+        .unwrap();
+        controller.permissions.set("proposer", &policy).unwrap();
+        let mut asked = false;
+        let response = controller
+            .chat_streaming(
+                &project,
+                Some(&session),
+                "Review the agent",
+                None,
+                None,
+                &mut |event| {
+                    if let ChatEvent::AwaitingApproval {
+                        request_id,
+                        remember_options,
+                        ..
+                    } = event
+                    {
+                        assert!(should_ask);
+                        assert_eq!(remember_options, [Remember::Once]);
+                        let (_, response) = api.handle_with_auth(
+                            "GET",
+                            "/api/permissions/pending",
+                            "",
+                            Some(&owner.token),
+                        );
+                        let rows: Vec<Value> = serde_json::from_str(&response).unwrap();
+                        let row = rows.iter().find(|r| r["id"] == request_id).unwrap();
+                        assert_eq!(row["agent"], "proposer");
+                        let path = format!("/api/permissions/approvals/{request_id}/approve");
+                        let payload = json!({"reviewed_hash":row["arguments_hash"]}).to_string();
+                        let (status, body) =
+                            api.handle_with_auth("POST", &path, &payload, Some(&owner.token));
+                        assert_eq!(status, 200, "{body}");
+                        asked = true;
+                    }
+                },
+            )
+            .unwrap();
+        assert!(response.error.is_none(), "{response:?}");
+        let advertised = requests.recv().unwrap();
+        assert_eq!(
+            advertised["tools"].as_array().is_some_and(|tools| tools
+                .iter()
+                .any(|item| item["function"]["name"] == "agent_edit")),
+            grant == "scoped"
+        );
+        let followup = requests.recv().unwrap();
+        assert!(
+            tool_results(&followup).last().unwrap().contains(report),
+            "{followup}"
+        );
+        assert_eq!(asked, should_ask);
+    }
+    assert_eq!(
+        controller
+            .agents
+            .resolve("reviewer", &project)
+            .unwrap()
+            .unwrap()
+            .system_prompt,
+        "Review the next change."
+    );
+}
+
+#[test]
+fn approved_default_model_edit_is_used_by_the_next_specialist_chat() {
+    use harness::agents::{AgentDefinition, AgentScope};
+
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let (controller, project, general) = fixture(&format!("http://{}", server.server_addr()));
+    let provider = controller.providers.list().unwrap().pop().unwrap();
+    let mut configured = provider.clone();
+    configured.models = vec!["model".into(), "new-model".into()];
+    controller.providers.upsert(&configured).unwrap();
+    let (send, requests) = mpsc::channel();
+    let args =
+        json!({"scope":"project","name":"reviewer","model":format!("{}/new-model", provider.id)});
+    std::thread::spawn(move || {
+        let reply = calls(vec![
+            json!({"id":"edit","type":"function","function":{"name":"agent_edit","arguments":args.to_string()}}),
+        ]);
+        for reply in [reply, answer(), answer()] {
+            let mut request = server
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap()
+                .unwrap();
+            send.send(serde_json::from_reader::<_, Value>(request.as_reader()).unwrap())
+                .unwrap();
+            request
+                .respond(
+                    Response::from_string(reply.to_string()).with_header(
+                        Header::from_bytes("Content-Type", "application/json").unwrap(),
+                    ),
+                )
+                .unwrap();
+        }
+    });
+    controller
+        .create_named_agent(&AgentDefinition {
+            name: "reviewer".into(),
+            scope: AgentScope::Project(project.clone()),
+            system_prompt: "Review tests.".into(),
+            soul_md: String::new(),
+            model: String::new(),
+            planner_model: None,
+            editor_model: None,
+            tool_allow: vec![],
+        })
+        .unwrap();
+    let owner = controller
+        .auth
+        .setup_owner("owner", "fixture-password")
+        .unwrap()
+        .unwrap();
+    let controller = Arc::new(controller);
+    let api = Api::new(controller.clone());
+    let post = |path: &str, payload: Value| {
+        api.handle_with_auth("POST", path, &payload.to_string(), Some(&owner.token))
+    };
+    let edited = controller
+        .chat_streaming(
+            &project,
+            Some(&general),
+            "Choose new-model for reviewer.",
+            None,
+            None,
+            &mut |event| {
+                if let ChatEvent::AwaitingApproval { request_id, .. } = event {
+                    let (_, body) = api.handle_with_auth(
+                        "GET",
+                        "/api/permissions/pending",
+                        "",
+                        Some(&owner.token),
+                    );
+                    let rows: Vec<Value> = serde_json::from_str(&body).unwrap();
+                    let row = rows.iter().find(|row| row["id"] == request_id).unwrap();
+                    let (status, body) = post(
+                        &format!("/api/permissions/approvals/{request_id}/approve"),
+                        json!({"reviewed_hash":row["arguments_hash"]}),
+                    );
+                    assert_eq!(status, 200, "{body}");
+                }
+            },
+        )
+        .unwrap();
+    assert!(edited.error.is_none(), "{edited:?}");
+    requests.recv().unwrap();
+    let completion = requests.recv().unwrap();
+    assert!(
+        tool_results(&completion)[0].contains("\"operation\":\"agent_edit\""),
+        "{completion}"
+    );
+
+    let new_id = |(status, body): (u16, String)| {
+        assert_eq!(status, 201, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let profile = new_id(post(
+        &format!("/api/projects/{project}/profiles"),
+        json!({"name":"Reviewer","agent":"reviewer"}),
+    ));
+    let session = new_id(post(
+        "/api/sessions",
+        json!({"project":project,"profile_id":profile,"goal":"Review"}),
+    ));
+    let answered = controller
+        .chat_streaming(
+            &project,
+            Some(&session),
+            "Review these changes.",
+            None,
+            None,
+            &mut |_| {},
+        )
+        .unwrap();
+    assert!(answered.error.is_none(), "{answered:?}");
+    let actual = requests.recv().unwrap();
+    assert_eq!(actual["model"], "new-model");
+}
+
 fn create_visible(request: &Value) -> bool {
     request["tools"].as_array().is_some_and(|tools| {
         tools

@@ -536,7 +536,16 @@ impl Controller {
         }
         // Publish the containment marker before any specialist can run.
         std::fs::create_dir_all(self.dir.join("profile-memory")).map_err(db_error)?;
-        self.profiles.save(project, id, config)
+        self.agents.with_definition_bindings(|| {
+            if let Some(name) = &config.agent {
+                if self.agents.global()?.name != *name
+                    && self.agents.resolve(name, project)?.is_none()
+                {
+                    return Err("The default agent is not available in this project.".into());
+                }
+            }
+            self.profiles.save(project, id, config)
+        })
     }
 
     pub(crate) fn active_profile(&self, project: &str, id: &str) -> Result<Profile, String> {

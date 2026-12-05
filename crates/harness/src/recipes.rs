@@ -106,6 +106,24 @@ pub(crate) struct Snapshot {
     pub(crate) limit_usd: Option<f64>,
 }
 
+impl Snapshot {
+    pub(crate) fn visit_agents(
+        &self,
+        mut visit: impl FnMut(&str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        fn visit_node(
+            node: &Node,
+            visit: &mut impl FnMut(&str) -> Result<(), String>,
+        ) -> Result<(), String> {
+            visit(&node.recipe.agent)?;
+            node.children
+                .values()
+                .try_for_each(|child| visit_node(child, visit))
+        }
+        visit_node(&self.root, &mut visit)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Node {
     recipe: Recipe,
@@ -228,6 +246,16 @@ fn agent(c: &Controller, project: &str, name: &str) -> Result<AgentDefinition, S
 
 fn authority(c: &Controller, project: &str, recipe: &Recipe) -> Result<AgentDefinition, String> {
     let agent = agent(c, project, &recipe.agent)?;
+    validate_authority(c, project, recipe, &agent)?;
+    Ok(agent)
+}
+
+fn validate_authority(
+    c: &Controller,
+    project: &str,
+    recipe: &Recipe,
+    agent: &AgentDefinition,
+) -> Result<(), String> {
     let base = c.permissions.get(&agent.name)?;
     let registry = crate::tools::ToolRegistry::for_platform(c.platform);
     let names = registry.names();
@@ -269,8 +297,7 @@ fn authority(c: &Controller, project: &str, recipe: &Recipe) -> Result<AgentDefi
     c.validate_phase_targets(
         Some(project),
         recipe.planner_model.iter().chain(&recipe.editor_model),
-    )?;
-    Ok(agent)
+    )
 }
 
 fn ceiling(recipe: &Recipe) -> PermissionSet {
@@ -896,9 +923,12 @@ pub(crate) fn enqueue(
     snapshot: &Snapshot,
     id: Option<&str>,
 ) -> Result<Card, String> {
-    c.board
-        .create_recipe_card(id, project, snapshot, &snapshot.root.recipe.description)
-        .map_err(error)
+    c.agents.with_definition_bindings(|| {
+        snapshot.visit_agents(|name| agent(c, project, name).map(|_| ()))?;
+        c.board
+            .create_recipe_card(id, project, snapshot, &snapshot.root.recipe.description)
+            .map_err(error)
+    })
 }
 
 pub(crate) fn from_chat(c: &Controller, project: &str, input: &str) -> Result<Card, String> {
@@ -933,14 +963,17 @@ pub(crate) fn schedule(
     }
     let snapshot = prepare(c, project, name, input)?;
     let fingerprint = fingerprint(&snapshot)?;
-    c.schedules.create_recipe(
-        project,
-        name,
-        snapshot.pin.parameters,
-        fingerprint,
-        kind,
-        chrono::Utc::now(),
-    )
+    c.agents.with_definition_bindings(|| {
+        snapshot.visit_agents(|name| agent(c, project, name).map(|_| ()))?;
+        c.schedules.create_recipe(
+            project,
+            name,
+            snapshot.pin.parameters,
+            fingerprint,
+            kind,
+            chrono::Utc::now(),
+        )
+    })
 }
 
 fn fingerprint(snapshot: &Snapshot) -> Result<String, String> {

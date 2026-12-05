@@ -148,6 +148,11 @@ pub(crate) fn schemas(
     if crate::chat_agent_create::supports(run) {
         schemas.push(crate::chat_agent_create::schema());
     }
+    for name in crate::agent_change_tool::TOOLS {
+        if crate::agent_change_tool::supports(run, name)? {
+            schemas.push(crate::agent_change_tool::schema(name));
+        }
+    }
     for reg in controller
         .plugins
         .tool_registrations(Some(project))
@@ -173,23 +178,35 @@ pub(crate) fn schemas(
 
 /// Leading mentions invoke `task` directly; a name in ordinary prose does not.
 pub(crate) fn mention(controller: &Controller, project: &str, input: &str) -> Option<ToolCall> {
-    let text = input.trim_start().strip_prefix('@')?;
+    let (agent, prompt) = mentioned_agent(controller, project, input).ok().flatten()?;
+    Some(ToolCall {
+        id: format!("task-{}", uuid::Uuid::new_v4()),
+        name: "task".into(),
+        arguments: json!({"agent":agent,"prompt":prompt,"description":"Operator request"}),
+    })
+}
+
+pub(crate) fn mentioned_agent<'a>(
+    controller: &Controller,
+    project: &str,
+    input: &'a str,
+) -> Result<Option<(String, &'a str)>, String> {
+    let Some(text) = input.trim_start().strip_prefix('@') else {
+        return Ok(None);
+    };
     let agent = controller
         .agents
-        .list_for_project(project)
-        .ok()?
+        .list_for_project(project)?
         .into_iter()
         .filter(|agent| {
             text.strip_prefix(&agent.name)
                 .is_some_and(|tail| tail.chars().next().is_none_or(char::is_whitespace))
         })
-        .max_by_key(|agent| agent.name.len())?;
-    let prompt = text[agent.name.len()..].trim();
-    Some(ToolCall {
-        id: format!("task-{}", uuid::Uuid::new_v4()),
-        name: "task".into(),
-        arguments: json!({"agent":agent.name,"prompt":prompt,"description":"Operator request"}),
-    })
+        .max_by_key(|agent| agent.name.len());
+    Ok(agent.map(|agent| {
+        let prompt = text[agent.name.len()..].trim();
+        (agent.name, prompt)
+    }))
 }
 
 pub(crate) struct Tasks<'a> {
@@ -234,12 +251,18 @@ impl Tasks<'_> {
             .project
             .as_deref()
             .ok_or_else(|| err("task requires a project".into()))?;
-        let agent = self
+        let (agent, _agent_use) = self
             .controller
             .agents
-            .resolve(name, project)
-            .map_err(err)?
-            .ok_or_else(|| err(format!("unknown subagent: {name}")))?;
+            .pin_agent_use(project, || {
+                let agent = self
+                    .controller
+                    .agents
+                    .resolve(name, project)?
+                    .ok_or_else(|| format!("unknown subagent: {name}"))?;
+                Ok((agent, name.into()))
+            })
+            .map_err(err)?;
         let parent = self
             .controller
             .sessions

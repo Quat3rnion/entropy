@@ -137,7 +137,7 @@ pub(crate) fn execute(
     })
 }
 
-fn check_current_context(
+pub(crate) fn check_current_context(
     controller: &Controller,
     project: &str,
     session: &str,

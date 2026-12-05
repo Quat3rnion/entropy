@@ -726,10 +726,6 @@ fn run_card_inner(
     if specialist.archived && queued.is_none() {
         return Err("The owner profile is archived. Select another profile.".into());
     }
-    let specialist_agent = specialist
-        .specialist()
-        .then(|| controller.profile_agent(&specialist))
-        .transpose()?;
     if card.recipe.is_some() {
         return Err("Use the recipe runner for this card.".into());
     }
@@ -770,24 +766,40 @@ fn run_card_inner(
         .board
         .child_assignment(card_id)
         .map_err(|e| e.to_string())?;
-    let assigned_agent = assignment
-        .as_ref()
-        .map(|child| {
-            controller
-                .agents
-                .resolve(&child.spec.owner, &card.project_id)?
-                .ok_or_else(|| {
-                    format!(
-                        "The child owner profile no longer exists: {}",
-                        child.spec.owner
-                    )
+    let ((selected, worker_profile), _agent_use) =
+        controller.agents.pin_agent_use(&card.project_id, || {
+            let specialist_agent = specialist
+                .specialist()
+                .then(|| controller.profile_agent(&specialist))
+                .transpose()?;
+            let assigned_agent = assignment
+                .as_ref()
+                .map(|child| {
+                    controller
+                        .agents
+                        .resolve(&child.spec.owner, &card.project_id)?
+                        .ok_or_else(|| {
+                            format!(
+                                "The child owner profile no longer exists: {}",
+                                child.spec.owner
+                            )
+                        })
                 })
-        })
-        .transpose()?;
-    let mut agent = specialist_agent
-        .as_ref()
-        .or(assigned_agent.as_ref())
-        .or(run.agent.as_ref());
+                .transpose()?;
+            let selected = specialist_agent
+                .or(assigned_agent)
+                .or_else(|| run.agent.clone());
+            let worker_profile = if !comparing && selected.is_none() {
+                controller.agents.resolve("worker", &card.project_id)?
+            } else {
+                None
+            };
+            let name = selected
+                .as_ref()
+                .map_or_else(|| "worker".into(), |agent| agent.name.clone());
+            Ok(((selected, worker_profile), name))
+        })?;
+    let mut agent = selected.as_ref();
     if card.status == CardStatus::Blocked {
         if queued.is_none()
             && controller
@@ -871,11 +883,6 @@ fn run_card_inner(
         .overrides
         .get(card_id)
         .map_err(|e| e.to_string())?;
-    let worker_profile = if !comparing && agent.is_none() {
-        controller.agents.resolve("worker", &card.project_id)?
-    } else {
-        None
-    };
     let profile = agent.or(worker_profile.as_ref());
     let planner_target = override_
         .as_ref()
@@ -1331,6 +1338,21 @@ fn run_card_inner(
             } else {
                 match provider.take() {
                     Some(routed) => Some((routed.provider, routed.remaining, Some(routed.permit))),
+                    None if agent.and_then(|a| a.explicit_default_model()).is_some() => {
+                        let target = agent.and_then(|a| a.explicit_default_model()).unwrap();
+                        Some(
+                            controller
+                                .phase_targets(
+                                    &card.project_id,
+                                    &target,
+                                    policy.local_only || policy.offline,
+                                )
+                                .map(|(provider, remaining)| (provider, remaining, None))
+                                .ok_or_else(|| {
+                                    "The agent's saved model is unavailable.".to_string()
+                                })?,
+                        )
+                    }
                     None => controller
                         .agent_provider(&card.project_id, &card.id, &agent_name)
                         .map(|(provider, remaining)| (provider, remaining, None)),

@@ -19856,6 +19856,8 @@ export interface components {
         Approve: {
             /** @enum {string} */
             remember?: "once" | "session" | "project";
+            /** @description Required when a signed-in Operator or higher approves an agent edit or deletion. Use the arguments_hash of the exact pending proposal. */
+            reviewed_hash?: string;
         };
         AuthSession: {
             principal: {
