@@ -28,7 +28,7 @@
   import PathField from './PathField.svelte';
   import EnrollDirectoryAction from './EnrollDirectoryAction.svelte';
   import SshNote from './SshNote.svelte';
-  import {ui, need, submit, refreshBoard, refreshHealth, refreshUsage, refreshAgents, projectRows, projectLabel, locateProject, goTo} from '../lib/store.svelte.js';
+  import {ui, need, submit, refreshBoard, refreshHealth, refreshUsage, refreshAgents, projectLabel, locateProject, goTo} from '../lib/store.svelte.js';
   import {api, post, put, enc} from '../lib/api.js';
   import {sessionOptions, usageStats, pct, num, shortId, relTime, level, THRESHOLDS, REDACTION_RULES, redactText} from '../lib/format.js';
 
@@ -54,7 +54,7 @@
   $effect(() => { usageSession; loadScoped(); });
   let probeText = $state('Authorization: Bearer abcd1234efgh5678 and token=hunter2 plus sk-abcdefghijkl');
   const stats = $derived(usageStats(ui.usage));
-  const current = $derived(projectRows().rows.find(r => r.id === ui.project));
+  const current = $derived(ui.projects?.find(r => r.id === ui.project));
   const settingsPath = $derived(`/projects/${enc(ui.project)}/settings`);
   const currentPolicy = $derived(ui.settings?.publish_policy);
   const policyNeed = $derived(need('PATCH', settingsPath));
@@ -185,9 +185,9 @@
         <div class="body">
           {#if !ui.project}<p class="hint">Open a project to read its location.</p>
           {:else}
-            {#if ui.projectsError}<p class="note warn" role="status">The project list could not be refreshed ({ui.projectsError}). The location below is the last list received.</p>{/if}
+            {#if ui.projectsError}<p class="note warn" role="status">The project list could not be refreshed ({ui.projectsError}).{current ? ' The directory below is from the last list received.' : ''}</p>{/if}
             <ProjectLocation project={current} />
-            <p class="hint">A path on the controller host.<InfoNote topic="the project location">Read from <code>GET /api/projects</code>. The directory is a path on the controller host, and it is shown in full here.</InfoNote></p>
+            <p class="hint">A path on the controller host.<InfoNote topic="the project location">The directory is on the controller host. Git remote names and URLs come from that checkout. They do not set the project's publication policy.</InfoNote></p>
             {#if ui.health?.platform !== 'android_local'}
             <form class="form narrow" onsubmit={e => { e.preventDefault(); enrollment?.review(); }}>
               <PathField label={current?.directory ? 'Replace the enrolled directory on the controller host' : 'Enroll a directory on the controller host'} bind:value={relocate} hint="Choose a Git checkout or a plain folder. A plain folder needs your confirmation before Git is initialized." />

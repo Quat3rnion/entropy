@@ -19,6 +19,8 @@ To enroll an existing folder, use a supported Linux controller, including when y
 5. To link or import a GitLab item, use the GitLab controls. To link or import a Forgejo, Gitea, or Codeberg item, open **Code > Forge** on a remote controller. Choose an issue or pull request, then link it to a card or create a card. Expected result: the controller saves the link in this project.
 6. Review imported text before you use it as instructions. Expected result: remote text remains ordinary, untrusted project data.
 
+**Project location** lists the named remotes from the checkout's local Git configuration. If a remote uses different fetch and push addresses, the panel shows both. The list is read-only. It does not set the project's forge or publication target.
+
 If the controller cannot write to the folder before Git initialization starts, correct access and confirm enrollment again. If initialization starts but enrollment fails, check the folder before you try again. If it is now a checkout, enroll it as is. Create the first Git commit before you use features that require a commit or a worktree.
 
 If guidance creation fails, you can enroll again with **Create AGENTS.md if

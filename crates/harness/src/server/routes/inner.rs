@@ -119,6 +119,9 @@ operations! {
     PostProjectsProjectLocation {
         ("POST", "/api/projects/{project}/location", Operator, Json("ProjectLocation"), "200", "Project"),
     }
+    GetProjectsProjectGitRemotes {
+        ("GET", "/api/projects/{project}/git/remotes", Viewer, NoBody, "200", "ProjectGitRemotes"),
+    }
     GetProjectsProjectCards {
         ("GET", "/api/projects/{project}/cards", Viewer, NoBody, "200", "Card[]"),
     }

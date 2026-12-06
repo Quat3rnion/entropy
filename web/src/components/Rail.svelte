@@ -11,7 +11,7 @@
     .sort((a, b) => (ui.pinned.includes(b.id) - ui.pinned.includes(a.id)) || (liveSession(b) - liveSession(a)) || String(b.updated_at).localeCompare(String(a.updated_at))).slice(0, 8));
   const label = r => r.name || shortId(r.id);
   const plist = $derived(projectRows());
-  const current = $derived(plist.rows.find(r => r.id === ui.project));
+  const current = $derived(ui.projects?.find(r => r.id === ui.project));
   let pq = $state(''), railEl = $state(), listEl = $state(), opened = false;
   const shownProjects = $derived(filterProjects(plist.rows, pq));
   const tabStop = $derived(shownProjects.some(r => r.id === ui.project) ? ui.project : shownProjects[0]?.id);

@@ -2660,6 +2660,16 @@ impl Api {
                     Err(err) => bad(&err.to_string()),
                 }
             }
+            GetProjectsProjectGitRemotes => {
+                let project = match self.controller.board.project(parts[2]) {
+                    Ok(project) => project,
+                    Err(_) => return not_found("Project not found."),
+                };
+                match crate::git_projects::enrolled_remotes(&project) {
+                    Some(remotes) => ok(json!(remotes)),
+                    None => not_found("Enrolled Git checkout is unavailable."),
+                }
+            }
             GetProjectsProjectCards => {
                 let project_id = &parts[2];
                 match self.controller.board.cards(project_id) {

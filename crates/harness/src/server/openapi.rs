@@ -83,6 +83,11 @@ pub fn document() -> Value {
         if path == "/api/tools/catalogue" {
             operation["description"] = json!("Lists tool schemas and their sources. Select a project to include its plugins and MCP servers; select a profile within that project to apply profile restrictions. MCP names are resources of the mcp tool. The inventory does not authorize tool calls.");
         }
+        if output == "ProjectGitRemotes" {
+            operation["description"] = json!("Lists remote display URLs from the enrolled checkout's local config. Does not use Git includes, URL rewrites, or forge settings. An available checkout with no remote entries returns an empty list.");
+            operation["responses"]["404"] =
+                error_response("The project or its enrolled Git checkout is unavailable.");
+        }
         if path == "/api/updates" {
             operation["description"] = json!("Checks for public Entropy releases at most once every 24 hours. Returns the shared result, including the result of any due check. Sign in is required when enabled.");
         }

@@ -7,8 +7,11 @@
 use crate::board::{Board, BoardError, Project};
 use crate::types::scratch_root;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 // Serialize folder enrollment writes, including concurrent requests for an
 // ancestor and its descendant.
@@ -876,6 +879,328 @@ fn enrollment_git(folder: &Path) -> std::process::Command {
         .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1")
         .current_dir(folder);
     git
+}
+
+const MAX_REMOTE_CONFIG_BYTES: usize = 256 * 1024;
+const HIDDEN_REMOTE_URL: &str = "[hidden]";
+
+#[derive(serde::Serialize)]
+pub(crate) struct ProjectGitRemotes {
+    remotes: Vec<ProjectGitRemote>,
+}
+
+#[derive(Default, serde::Serialize)]
+struct ProjectGitRemote {
+    name: String,
+    fetch: Vec<String>,
+    push: Vec<String>,
+}
+
+/// Read one checkout's local config without using remote resolution or any
+/// forge settings. Only display strings cross the HTTP boundary.
+pub(crate) fn enrolled_remotes(project: &Project) -> Option<ProjectGitRemotes> {
+    let directory = Path::new(project.directory.as_deref()?);
+    if directory.canonicalize().ok()?.as_os_str() != directory.as_os_str() {
+        return None;
+    }
+    let (git_dir, common_dir) = remote_config_dirs(directory)?;
+    let config = open_git_metadata(&common_dir.join("config"), MAX_REMOTE_CONFIG_BYTES)?;
+    // These commands deliberately run outside the checkout. Git's normal
+    // checkout discovery (including rev-parse --show-toplevel) loads config
+    // includes before the config builtin can apply --no-includes.
+    let git = || {
+        let mut command = enrollment_git(directory.ancestors().last().unwrap_or(directory));
+        command
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .stdin(Stdio::null());
+        command
+    };
+    let (success, resolved) =
+        read_git_output(git().args(["rev-parse", "--resolve-git-dir"]).arg(&git_dir))?;
+    if !success || resolved.strip_suffix(b"\n")? != git_dir.as_os_str().as_encoded_bytes() {
+        return None;
+    }
+    let (success, output) = read_git_output(
+        git()
+            .args([
+                "config",
+                "--file",
+                "-",
+                "--no-includes",
+                "--null",
+                "--get-regexp",
+                r"^(remote\..+\.[^.]+|core\.(bare|worktree)|extensions\.worktreeconfig)$",
+            ])
+            .stdin(Stdio::from(config)),
+    )?;
+    if !success && !output.is_empty() {
+        return None;
+    }
+    let mut remotes = BTreeMap::<&str, ProjectGitRemote>::new();
+    let mut separate_worktree_config = false;
+    for record in git_config_records(&output) {
+        let (key, value) = record?;
+        match key {
+            "extensions.worktreeconfig" => separate_worktree_config = git_config_is_true(value),
+            "core.bare" | "core.worktree" => continue,
+            _ => {
+                let (name, field) = key.strip_prefix("remote.")?.rsplit_once('.')?;
+                let row = remotes.entry(name).or_insert_with(|| ProjectGitRemote {
+                    name: if unsafe_display_text(name) {
+                        "[hidden]".into()
+                    } else {
+                        name.into()
+                    },
+                    ..Default::default()
+                });
+                let urls = match field {
+                    "url" => &mut row.fetch,
+                    "pushurl" => &mut row.push,
+                    _ => continue,
+                };
+                // Git treats an explicit empty entry as a reset, not a URL.
+                if value == Some(b"") {
+                    urls.clear();
+                } else {
+                    urls.push(
+                        value
+                            .and_then(|url| std::str::from_utf8(url).ok())
+                            .and_then(remote_display_url)
+                            .unwrap_or_else(|| HIDDEN_REMOTE_URL.into()),
+                    );
+                }
+            }
+        }
+    }
+    validate_checkout_config(&output, &git_dir, directory)?;
+    if separate_worktree_config {
+        let per_worktree = git_dir.join("config.worktree");
+        if !fs::symlink_metadata(&per_worktree)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        {
+            let file = open_git_metadata(&per_worktree, MAX_REMOTE_CONFIG_BYTES)?;
+            let (_, overrides) = read_git_output(
+                git()
+                    .args([
+                        "config",
+                        "--file",
+                        "-",
+                        "--no-includes",
+                        "--null",
+                        "--get-regexp",
+                        r"^core\.(bare|worktree)$",
+                    ])
+                    .stdin(Stdio::from(file)),
+            )?;
+            validate_checkout_config(&overrides, &git_dir, directory)?;
+        }
+    }
+    let remotes = remotes
+        .into_values()
+        .map(|mut row| {
+            if row.push.is_empty() {
+                row.push.clone_from(&row.fetch);
+            }
+            row
+        })
+        .collect();
+    Some(ProjectGitRemotes { remotes })
+}
+
+fn git_config_records(output: &[u8]) -> impl Iterator<Item = Option<(&str, Option<&[u8]>)>> {
+    output.split_inclusive(|byte| *byte == 0).map(|record| {
+        let entry = record.strip_suffix(b"\0")?;
+        let (key, value) = match entry.iter().position(|&byte| byte == b'\n') {
+            Some(sep) => (&entry[..sep], Some(&entry[sep + 1..])),
+            None => (entry, None),
+        };
+        Some((std::str::from_utf8(key).ok()?, value))
+    })
+}
+
+fn validate_checkout_config(output: &[u8], git_dir: &Path, checkout: &Path) -> Option<()> {
+    let mut bare = false;
+    let mut worktree = None;
+    for record in git_config_records(output) {
+        match record? {
+            ("core.bare", value) => bare = git_config_is_true(value),
+            ("core.worktree", value) => worktree = Some(std::str::from_utf8(value?).ok()?),
+            _ => {}
+        }
+    }
+    (!bare
+        && worktree
+            .is_none_or(|path| git_dir.join(path).canonicalize().ok().as_deref() == Some(checkout)))
+    .then_some(())
+}
+
+fn git_config_is_true(value: Option<&[u8]>) -> bool {
+    !value.is_some_and(|v| {
+        v.is_empty()
+            || [b"false".as_slice(), b"no", b"off", b"0"]
+                .iter()
+                .any(|off| v.eq_ignore_ascii_case(off))
+    })
+}
+
+fn read_git_output(command: &mut Command) -> Option<(bool, Vec<u8>)> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut bytes = Vec::new();
+    let read = child
+        .stdout
+        .take()?
+        .take(MAX_REMOTE_CONFIG_BYTES as u64 + 1)
+        .read_to_end(&mut bytes);
+    if read.is_err() || bytes.len() > MAX_REMOTE_CONFIG_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let status = child.wait().ok()?;
+    if !status.success() && status.code() != Some(1) {
+        return None;
+    }
+    Some((status.success(), bytes))
+}
+
+/// Require a .git marker at the enrolled root. A linked worktree is allowed
+/// only if its metadata lives under the common repo's worktrees directory
+/// and points back to the same checkout; arbitrary gitdir redirects are not.
+fn remote_config_dirs(directory: &Path) -> Option<(PathBuf, PathBuf)> {
+    let marker = directory.join(".git");
+    if fs::symlink_metadata(&marker).ok()?.is_dir() {
+        if fs::symlink_metadata(marker.join("commondir"))
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Some((marker.clone(), marker));
+        }
+        return None;
+    }
+    let file = read_git_metadata(&marker)?;
+    let git_dir = directory
+        .join(file.strip_prefix("gitdir: ")?)
+        .canonicalize()
+        .ok()?;
+    let worktrees = git_dir.parent()?;
+    if worktrees.file_name()? != "worktrees"
+        || read_git_metadata(&git_dir.join("commondir"))? != "../.."
+        || git_dir
+            .join(read_git_metadata(&git_dir.join("gitdir"))?)
+            .canonicalize()
+            .ok()?
+            != marker
+    {
+        return None;
+    }
+    let common_dir = worktrees.parent()?.to_path_buf();
+    Some((git_dir, common_dir))
+}
+
+fn read_git_metadata(path: &Path) -> Option<String> {
+    const MAX_PATH_BYTES: usize = 4096;
+    let mut value = String::new();
+    open_git_metadata(path, MAX_PATH_BYTES)?
+        .take(MAX_PATH_BYTES as u64 + 1)
+        .read_to_string(&mut value)
+        .ok()?;
+    (value.len() <= MAX_PATH_BYTES).then(|| value.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+fn open_git_metadata(path: &Path, max: usize) -> Option<fs::File> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let file: fs::File = {
+        use rustix::fs::{openat2, Mode, OFlags, ResolveFlags, CWD};
+        openat2(
+            CWD,
+            path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )
+        .ok()?
+        .into()
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let file = {
+        if path.canonicalize().ok()?.as_os_str() != path.as_os_str()
+            || !fs::symlink_metadata(path).ok()?.is_file()
+        {
+            return None;
+        }
+        fs::File::open(path).ok()?
+    };
+    let meta = file.metadata().ok()?;
+    (meta.is_file() && meta.len() <= max as u64).then_some(file)
+}
+
+fn unsafe_display_text(text: &str) -> bool {
+    text.chars().any(|c| c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+}
+
+fn remote_display_url(raw: &str) -> Option<String> {
+    if raw.len() > 4096
+        || unsafe_display_text(raw)
+        || raw.chars().any(char::is_whitespace)
+        || raw.contains('\\')
+    {
+        return None;
+    }
+    let raw = raw.split(['?', '#']).next()?;
+    if unsafe_display_text(
+        &percent_encoding::percent_decode_str(raw)
+            .decode_utf8()
+            .ok()?,
+    ) {
+        return None;
+    }
+    if let Some((scheme, tail)) = raw.split_once("://") {
+        if !["http", "https", "ssh", "git"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
+        {
+            return None;
+        }
+        let authority = tail.split('/').next()?;
+        let host = authority.rsplit('@').next()?;
+        if host.is_empty() || host.contains('%') || authority.matches('@').count() > 1 {
+            return None;
+        }
+        let mut url = url::Url::parse(raw).ok()?;
+        url::Host::parse(url.host_str()?).ok()?;
+        url.set_password(None).ok()?;
+        url.set_username("").ok()?;
+        return Some(url.into());
+    }
+
+    // Git's SCP form has no URI scheme. Accept a network host and a path,
+    // not an ext:: helper command, drive path, or alternate scheme.
+    let (user, target) = raw
+        .split_once('@')
+        .map_or((None, raw), |(u, t)| (Some(u), t));
+    if user.is_some_and(|u| u.is_empty() || u.contains([':', '/', '%'])) {
+        return None;
+    }
+    let (host, path) = if target.starts_with('[') {
+        let (host, path) = target.split_once("]:")?;
+        (&target[..host.len() + 1], path)
+    } else {
+        target.split_once(':')?
+    };
+    if host.is_empty()
+        || host.contains(['/', '%', '@'])
+        || path.is_empty()
+        || path.contains([':', '@'])
+        || (user.is_none() && !host.contains(['.', ':']) && host != "localhost")
+    {
+        return None;
+    }
+    let host = url::Host::parse(host).ok()?;
+    Some(format!("{host}:{path}"))
 }
 
 #[derive(Clone, Copy)]

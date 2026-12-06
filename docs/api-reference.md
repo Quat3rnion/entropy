@@ -344,6 +344,7 @@ See `docs/git-views.md` for the safety model and shapes.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
+| GET | `/api/projects/:id/git/remotes` | Remote names and display-only fetch and push URLs from the enrolled checkout. |
 | GET | `/api/git/overview?project=` | Timeline, branches, stashes and status in one call. |
 | GET | `/api/git/timeline?project=&since=&first_parent=` | Bounded, topologically stable commit page. |
 | GET | `/api/git/commit?project=&sha=` | Commit summary and bounded patch. |
@@ -353,6 +354,14 @@ See `docs/git-views.md` for the safety model and shapes.
 | POST | `/api/git/stashes` | push, apply, pop, drop. |
 | GET | `/api/cards/:id/worktree` | Provision or show the card's isolated worktree. |
 | DELETE | `/api/cards/:id/worktree?force=1` | Remove it; refuses while dirty without force. |
+
+The remotes response is `{remotes: [{name, fetch, push}]}`. `fetch` and `push`
+are lists. If the local config has no push URLs for a remote, `push` is the
+same as `fetch`. The controller removes user details, queries, and fragments
+from display URLs and shows `[hidden]` for unsafe values. It does not follow
+config includes or rewrite URLs. A checkout with no remotes returns an empty
+list. A missing or unavailable checkout returns `404`. This endpoint does not
+select a forge.
 
 ## Language servers
 

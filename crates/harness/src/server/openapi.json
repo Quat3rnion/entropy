@@ -2276,6 +2276,47 @@
         ],
         "type": "object"
       },
+      "ProjectGitRemote": {
+        "properties": {
+          "fetch": {
+            "description": "Display URLs from the local config. These omit credentials, queries and fragments. Unsafe values are shown as [hidden].",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "push": {
+            "description": "Display push URLs. If there are no push URLs in the local config, this is the fetch list.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "fetch",
+          "push"
+        ],
+        "type": "object"
+      },
+      "ProjectGitRemotes": {
+        "properties": {
+          "remotes": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectGitRemote"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "remotes"
+        ],
+        "type": "object"
+      },
       "ProjectLocation": {
         "properties": {
           "create_agents_md": {
@@ -14499,6 +14540,57 @@
           }
         },
         "summary": "POST projects/{project}/forge/sync",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/api/projects/{project}/git/remotes": {
+      "get": {
+        "description": "Lists remote display URLs from the enrolled checkout's local config. Does not use Git includes, URL rewrites, or forge settings. An available checkout with no remote entries returns an empty list.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectGitRemotes"
+                }
+              }
+            },
+            "description": "Successful controller response."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The project or its enrolled Git checkout is unavailable."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Controller rejected the request."
+          }
+        },
+        "summary": "GET projects/{project}/git/remotes",
         "tags": [
           "projects"
         ]

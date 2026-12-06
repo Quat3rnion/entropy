@@ -28,6 +28,71 @@ const BAD = [
 const GOOD = ['git@github.com:org/repo.git', 'ssh://git@host.example/org/repo.git', 'ssh://host:2222/srv/repo'];
 
 module.exports = suite('enrollment', [
+  {name: 'Project remotes: a local checkout shows every named remote in the rail and Control Center',
+    viewports: ['desktop', 'mobile'], needs: ['project'], noWaitRows: true, reducedMotion: true, fn: async t => {
+      const fake = controller(t.page, 'enrollment'), id = t.data.projectId, reads = [];
+      const shared = 'git.example:engineering/service.git', fetchUrl = `https://example.org/${'long-name-'.repeat(12)}.git`;
+      const pushUrls = ['mirror.example:engineering/service.git', 'backup.example:engineering/service.git'];
+      await fake.route('GET /api/projects', r => json(r, t.data.projects.map(p => p.id === id ? {...p, directory: '/srv/service', git_url: null} : p)));
+      await fake.route('GET /api/projects/{project}/git/remotes', r => {
+        reads.push(r.params.project);
+        return json(r, {remotes: [{name: 'origin', fetch: [shared], push: [shared]}, {name: 'github', fetch: [fetchUrl], push: pushUrls}]});
+      });
+      await t.open({view: 'projects'}); await t.openRail(); assert.deepEqual(reads, []);
+      const rail = t.rail().locator('[aria-labelledby=rail-loc]'), disclosure = rail.locator('summary', {hasText: 'Git remotes'});
+      await disclosure.focus(); await t.page.keyboard.press('Enter');
+      async function check(panel) {
+        const remotes = panel.getByRole('list', {name: 'Git remotes'});
+        await remotes.waitFor(); const rows = remotes.getByRole('listitem');
+        assert.equal(await rows.count(), 2); assert.match(await rows.first().innerText(), /origin/);
+        assert.equal(await rows.first().getByText(shared, {exact: true}).count(), 1);
+        assert.match(await rows.last().innerText(), /github[\s\S]*Fetch[\s\S]*Push/);
+        for (const url of [fetchUrl, ...pushUrls]) assert.ok(await rows.last().getByText(url, {exact: true}).isVisible());
+        assert.equal(await remotes.getByRole('link').count(), 0);
+        assert.ok(await remotes.evaluate(e => e.scrollWidth <= e.clientWidth + 1));
+      }
+      await check(rail); await rail.scrollIntoViewIfNeeded(); await t.shot(`remotes-rail-${t.vpName}.png`);
+      await t.page.keyboard.press('Enter'); await rail.getByRole('list', {name: 'Git remotes'}).waitFor({state: 'detached'});
+      await rail.getByRole('button', {name: 'Details'}).click();
+      const panel = t.page.locator('[aria-labelledby=pl-h]'); await check(panel); await panel.scrollIntoViewIfNeeded();
+      assert.ok(reads.length > 0 && reads.every(p => p === id)); await t.shot(`remotes-location-${t.vpName}.png`);
+    }},
+  {name: 'Project remotes: a late result cannot replace the next checkout; empty, unavailable and failed reads differ',
+    needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+      const fake = controller(t.page, 'enrollment'), original = t.data.projects.find(p => p.id === t.data.projectId);
+      const next = {...original, id: 'prj-bbbbbbbb-1111-4111-8111-bbbbbbbbbbbb', name: 'Other checkout', git_url: 'git@example.org:original.git', directory: '/srv/service'};
+      await fake.route('GET /api/projects', r => json(r, [{...original, directory: '/srv/service'}, next]));
+      let release, status = 200;
+      const gate = new Promise(r => { release = r; });
+      await fake.route('GET /api/projects/{project}/git/remotes', async r => {
+        if (r.params.project === original.id) { await gate; return json(r, {remotes: [{name: 'old-remote', fetch: [], push: []}]}); }
+        return status === 200 ? json(r, {remotes: []}) : json(r, {error: 'unavailable'}, status);
+      });
+      await t.open({view: 'settings'});
+      const location = t.page.locator('.cc-nav').getByRole('button', {name: 'Project location'}), panel = t.page.locator('[aria-labelledby=pl-h]');
+      await location.click(); await panel.getByText('Reading Git remotes…').waitFor();
+      await t.rail().getByRole('button', {name: /Other checkout/}).click();
+      await panel.getByText('No Git remotes configured.').waitFor();
+      const finished = t.page.waitForResponse(r => r.url().endsWith(`${original.id}/git/remotes`)); release(); await finished;
+      assert.equal(await panel.getByText('old-remote').count(), 0);
+      assert.match(await panel.innerText(), /Clone source[\s\S]*git@example.org:original.git/);
+      for (const [code, text] of [[404, /Git remotes are unavailable/], [500, /Could not read Git remotes/]]) {
+        status = code;
+        await t.page.locator('.cc-nav').getByRole('button', {name: 'Health', exact: true}).click(); await location.click();
+        await panel.getByText(text).waitFor();
+        assert.equal(await panel.getByText('No Git remotes configured.').count(), 0);
+      }
+    }},
+  {name: 'Project remotes: remembered projects do not imply that no checkout is enrolled',
+    needs: ['project'], allowResourceErrors: true, noWaitRows: true, fn: async t => {
+      await t.open();
+      const fake = controller(t.page, 'enrollment');
+      await fake.route('GET /api/projects', r => json(r, {error: 'unavailable'}, 500));
+      await t.open({view: 'settings'}); await t.page.locator('.cc-nav').getByRole('button', {name: 'Project location'}).click();
+      const panel = t.page.locator('[aria-labelledby=pl-h]');
+      assert.match(await panel.innerText(), /location is unknown/i);
+      assert.doesNotMatch(await panel.innerText(), /No checkout is enrolled|No Git remotes configured/);
+    }},
   ...['Projects', 'Control Center'].map(surface => ({
     name: `${surface}: plain folder confirmation uses the chosen path and permits keyboard cancel without writes`,
     viewports: ['desktop', 'mobile'], needs: ['project', 'fs'], fn: async t => {

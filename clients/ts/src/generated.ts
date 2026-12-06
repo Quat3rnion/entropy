@@ -13465,6 +13465,65 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{project}/git/remotes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * GET projects/{project}/git/remotes
+         * @description Lists remote display URLs from the enrolled checkout's local config. Does not use Git includes, URL rewrites, or forge settings. An available checkout with no remote entries returns an empty list.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    project: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ProjectGitRemotes"];
+                    };
+                };
+                /** @description The project or its enrolled Git checkout is unavailable. */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{project}/goals": {
         parameters: {
             query?: never;
@@ -21047,6 +21106,16 @@ export interface components {
             id: string;
             instructions?: string[];
             name: string;
+        };
+        ProjectGitRemote: {
+            /** @description Display URLs from the local config. These omit credentials, queries and fragments. Unsafe values are shown as [hidden]. */
+            fetch: string[];
+            name: string;
+            /** @description Display push URLs. If there are no push URLs in the local config, this is the fetch list. */
+            push: string[];
+        };
+        ProjectGitRemotes: {
+            remotes: components["schemas"]["ProjectGitRemote"][];
         };
         ProjectLocation: {
             /** @description Create AGENTS.md if absent at the exact checkout root inside the controller browse roots. Each parent must be owned by the controller user or root and must not be group- or world-writable. A plain folder also requires initialize_git. Existing entries are not changed. Omit or set to false for no guidance write. */
