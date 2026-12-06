@@ -888,10 +888,11 @@ export function chatHistory(entries) {
       const echo = !interrupted && !pending.length && lastUser !== null && lastUser.trim() === text.trim() && !text.startsWith('/');
       out.push({role: 'assistant', at: e?.at, text, tools: pairCalls(pending), echo, ...(interrupted ? {interrupted} : {}), ...flags}); pending = []; lastUser = null; continue;
     }
-    if (pending.length) { out.push({role: 'tool', at: pendingAt, text: '', tools: pairCalls(pending), echo: false, ...pendingFlags}); pending = []; }
+    if (pending.length) { out.push({role: 'tool', at: pendingAt, text: '', tools: pairCalls(pending), echo: false, ...pendingFlags}); pending = []; lastUser = null; }
     // M7.31: an interaction entry is JSON {id, kind, title}; the page reads the row by id for its payload and outcome.
     const ref = role === 'interaction' ? parseInteraction(text) : null;
-    out.push({role, at: e?.at, text, tools: [], echo: false, ...flags, ...(ref ? {ref} : {}), ...(['steer', 'queued', 'forge_event'].includes(role) ? {delivered: true} : {}), ...(role === 'user' && e?.attachments?.length ? {attachments: e.attachments} : {})}); lastUser = role === 'user' ? text : null;
+    out.push({role, at: e?.at, text, tools: [], echo: false, ...flags, ...(ref ? {ref} : {}), ...(['steer', 'queued', 'forge_event'].includes(role) ? {delivered: true} : {}), ...(role === 'user' && e?.attachments?.length ? {attachments: e.attachments} : {})});
+    if (role !== 'harness_notice') lastUser = role === 'user' ? text : null;
   }
   if (pending.length) out.push({role: 'tool', at: pendingAt, text: '', tools: pairCalls(pending), echo: false, ...pendingFlags});
   return out;

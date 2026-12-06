@@ -72,7 +72,8 @@ have concrete wire schemas, while other operations use generic JSON.
 - Rust: use the `entropy-client` workspace crate. Construct a `Client` with
   `Auth::Bearer`, `Auth::SessionCookie`, or `Auth::None`. Use `projects`, `cards`,
   `sessions`, and `new_session` for typed data. `chat` returns a `ChatStream`;
-  call `next().await` until `Done` or `Error`.
+  call `next().await` until `Done` or `Error`. `harness_notice` events arrive
+  as `ChatEvent::Other` and do not end the stream.
 - TypeScript: in `clients/ts`, run `npm ci --ignore-scripts`, `npm run build`,
   and `npm test`. The build and tests use Bun. Use `Client` from `@entropy/controller-client`. The `json`
   method takes a method and an OpenAPI path template. `chat` returns an async
@@ -208,9 +209,17 @@ entropy-cli export trajectories --project PROJECT --from 2026-11-01 > trajectori
 
 Use `--profile`, `--to`, `--outcome`, `--agent`, or `--model` to narrow the
 result. Both date bounds include the UTC session creation day. Each JSONL
-line has one session transcript, model and phase evidence, the session outcome,
-and verification. A card run keeps its card ID. An absent check is `not_run`.
-Dry run shows counts and does not return transcript data.
+line has the session's trajectory, model and phase evidence, the session
+outcome, and verification. A card run keeps its card ID. An absent check is
+`not_run`. Dry run shows counts and does not return transcript data.
+
+The raw session transcript includes display-only `harness_notice` rows.
+Their `text` contains the same JSON object as the SSE event named
+`harness_notice`, including its UUID. A `compaction` notice has
+`before_tokens` and `after_tokens` estimates. A `plugin` notice has the
+controller's hook event name and an outcome of `blocked` or `failed`, with
+no plugin details. The controller saves each recorded notice before it sends
+the event. These notices do not enter model input or trajectory exports.
 
 The controller masks known stored credentials, credential patterns, email
 addresses, and paths outside the checkout. It omits marked operator-profile

@@ -887,23 +887,26 @@ impl AgentLoop {
             crate::subagents::Cancellation::new(registry, id).with_deadline(options.deadline)
         });
         let interrupt = || cancellation.as_ref().and_then(|token| token.reason());
-        // Observer failures do not change control flow. Honor a control
-        // hook's block without giving it a way to override tool call policy.
-        let plugin_event = |event: &str, mut payload: Value, control: bool| {
-            let store = wiring.plugins?;
+        use crate::harness_notice::{HarnessNoticeKind, PluginHook};
+        let notice = |kind| {
+            if session_scope.is_some() || options.observer.is_some() {
+                if let Some(event) = crate::harness_notice::record(session_scope, kind) {
+                    notify(options.observer, event);
+                }
+            }
+        };
+        // Lifecycle observer failures do not change control flow.
+        let plugin_event = |hook: PluginHook, mut payload: Value| {
+            let Some(store) = wiring.plugins else { return };
+            let event = hook.name();
             payload["project_id"] = serde_json::json!(ctx.services.project);
             let payload = crate::plugin_api::envelope(event, payload);
             let http =
                 tool_call_policy::plugin_http_allowed(context, ctx.board.as_deref(), &egress);
-            if control && crate::plugin_api::OBSERVER_EVENTS.contains(&event) {
-                store.emit_in_context(event, &payload, false, http, cancellation.as_ref());
-            }
             let outcome =
-                store.emit_in_context(event, &payload, control, http, cancellation.as_ref());
-            if control {
-                outcome.blocked
-            } else {
-                None
+                store.emit_in_context(event, &payload, false, http, cancellation.as_ref());
+            if let Some(kind) = hook.notice(&outcome, false) {
+                notice(kind);
             }
         };
         let tool_run = wiring
@@ -1072,19 +1075,17 @@ impl AgentLoop {
             }
         }
         plugin_event(
-            "session_start",
+            PluginHook::SessionStart,
             serde_json::json!({
                 "session_id": session_id, "agent": agent_name, "card_id": ctx.card_id
             }),
-            false,
         );
         let audit_goal = options.audit_goal.unwrap_or(goal);
         plugin_event(
-            "agent_start",
+            PluginHook::AgentStart,
             serde_json::json!({
                 "session_id": session_id, "agent": agent_name, "goal": audit_goal
             }),
-            false,
         );
         if let (Some(sessions), Some(id)) = (wiring.sessions, &session_id) {
             if !options.initial_user_recorded {
@@ -1491,6 +1492,10 @@ impl AgentLoop {
                                     &format!("{before} -> {after} tokens"),
                                     None,
                                 );
+                                notice(HarnessNoticeKind::Compaction {
+                                    before_tokens: before,
+                                    after_tokens: after,
+                                });
                             }
                         }
                     } else if let Some(budget) = adapter.context_budget().or(options.context_budget)
@@ -1614,16 +1619,6 @@ impl AgentLoop {
                                     compacted.push(ModelMessage::User(kept.text.clone()));
                                 }
                             }
-                            if let (Some(sessions), Some(id)) = (wiring.sessions, &session_id) {
-                                let _ = sessions.append(
-                                    id,
-                                    "system",
-                                    &format!(
-                                        "context compacted: {} -> {} tokens",
-                                        result.before_tokens, result.after_tokens
-                                    ),
-                                );
-                            }
                             emit_trace(
                                 wiring.traces,
                                 &trace_id,
@@ -1636,6 +1631,10 @@ impl AgentLoop {
                                 ),
                                 None,
                             );
+                            notice(HarnessNoticeKind::Compaction {
+                                before_tokens: result.before_tokens,
+                                after_tokens: result.after_tokens,
+                            });
                             messages = compacted;
                             tool_image_positions = remapped_positions;
                         }
@@ -1749,19 +1748,16 @@ impl AgentLoop {
                         }
                         ModelResponse::Text(text) => {
                             plugin_event(
-                                "model_response",
+                                PluginHook::ModelResponse,
                                 serde_json::json!({"agent": agent_name, "text": text}),
-                                false,
                             );
                             plugin_event(
-                                "agent_end",
+                                PluginHook::AgentEnd,
                                 serde_json::json!({"agent": agent_name, "session_id": session_id}),
-                                false,
                             );
                             plugin_event(
-                                "session_end",
+                                PluginHook::SessionEnd,
                                 serde_json::json!({"agent": agent_name, "session_id": session_id}),
-                                false,
                             );
                             adapter.take_partial();
                             if let (Some(sessions), Some(id)) = (wiring.sessions, &session_id) {
@@ -1916,6 +1912,7 @@ impl AgentLoop {
                                             let egress = &egress;
                                             scope.spawn(move || {
                                                 let mut paths = Default::default();
+                                                let notices = std::cell::RefCell::new(Vec::new());
                                                 let result = if let Some(reason) = interrupt() {
                                                     Err(crate::tools::ToolError::Interrupted(
                                                         reason,
@@ -1930,6 +1927,9 @@ impl AgentLoop {
                                                             call.into(),
                                                             &Dispatch::ParallelHook {
                                                                 plugins: wiring.plugins,
+                                                                notice: Some(&|kind| {
+                                                                    notices.borrow_mut().push(kind)
+                                                                }),
                                                                 egress,
                                                                 cancellation,
                                                             },
@@ -1965,7 +1965,7 @@ impl AgentLoop {
                                                         &call.id,
                                                     )
                                                 };
-                                                (result, paths)
+                                                (result, paths, notices.into_inner())
                                             })
                                         })
                                         .collect();
@@ -1978,6 +1978,7 @@ impl AgentLoop {
                                                         "tool thread panicked".into(),
                                                     )),
                                                     Default::default(),
+                                                    Vec::new(),
                                                 )
                                             })
                                         })
@@ -1986,7 +1987,7 @@ impl AgentLoop {
                                 if cancelled() {
                                     return Ok(steps);
                                 }
-                                for (call, (outcome, _)) in calls.iter().zip(&outcomes) {
+                                for (call, (outcome, _, _)) in calls.iter().zip(&outcomes) {
                                     if outcome
                                         .as_ref()
                                         .map_or(true, |r| r.output.starts_with("error:"))
@@ -1996,7 +1997,11 @@ impl AgentLoop {
                                     }
                                 }
                                 let mut spending_pause = None;
-                                for (call, (outcome, paths)) in calls.iter().zip(outcomes) {
+                                for (call, (outcome, paths, notices)) in calls.iter().zip(outcomes)
+                                {
+                                    for kind in notices {
+                                        notice(kind);
+                                    }
                                     let result = match outcome {
                                         Ok(result) => result,
                                         Err(crate::tools::ToolError::SpendingPaused(reason)) => {
@@ -2209,6 +2214,7 @@ impl AgentLoop {
                                         Dispatch::Agent {
                                             editor: options.editor,
                                             plugins: wiring.plugins,
+                                            notice: Some(&notice),
                                             egress: &egress,
                                             cancellation: cancellation.as_ref(),
                                             agent_proposal: proposal
@@ -2573,12 +2579,11 @@ impl AgentLoop {
                                     }
                                 }
                                 plugin_event(
-                                    "tool_result",
+                                    PluginHook::ToolResult,
                                     serde_json::json!({
                                         "tool": call.name, "output": result.output,
                                         "agent": agent_name
                                     }),
-                                    false,
                                 );
                                 let output = tool_feedback(
                                     options.observer,

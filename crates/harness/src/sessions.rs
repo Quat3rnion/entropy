@@ -292,6 +292,9 @@ impl SessionRegistry {
     }
 
     fn record_message(&self, id: &str, role: &str, text: &str, index: Option<i64>) {
+        if role == crate::harness_notice::ROLE {
+            return;
+        }
         let Some(log) = &self.event_log else { return };
         let Ok(Some(session)) = self.get(id) else {
             log.degraded("A transcript event had no trusted session identity.");

@@ -87,6 +87,10 @@ fn export_filters_redacts_and_requires_an_operator() {
         ("user", input.as_str()),
         ("run_model", r#"{"model":"fixture-model","phase":"editor"}"#),
         ("tool", &tool.to_string()),
+        (
+            "harness_notice",
+            r#"{"id":"a8ae83f1-7879-4b22-aa41-94fbda07a1d9","kind":"compaction","before_tokens":500,"after_tokens":200}"#,
+        ),
         ("assistant", "Fixed."),
     ] {
         controller.sessions.append(&session.id, role, text).unwrap();
@@ -137,6 +141,7 @@ fn export_filters_redacts_and_requires_an_operator() {
     assert!(output.contains("src/main.rs"));
     assert_eq!(data["steps"][1]["name"], "read");
     assert_eq!(data["steps"][1]["result"], "file contents");
+    assert!(!output.contains("harness_notice"));
     for (field, value) in [
         ("project", "other"),
         ("profile", "other"),

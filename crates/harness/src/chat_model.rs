@@ -12,6 +12,10 @@ use crate::usage::UsageSample;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub use crate::harness_notice::{
+    HarnessNotice, HarnessNoticeKind, PluginHook, PluginNoticeOutcome,
+};
+
 #[cfg(test)]
 mod tool_preview_tests {
     use super::*;
@@ -206,6 +210,7 @@ pub enum ChatEvent {
         to: String,
         reason: String,
     },
+    HarnessNotice(HarnessNotice),
     /// Newly loaded repository guidance. Only paths are streamed.
     Instructions {
         paths: Vec<String>,
@@ -300,6 +305,7 @@ impl ChatEvent {
                 "model_switched",
                 json!({"from":from,"to":to,"reason":reason}),
             ),
+            Self::HarnessNotice(notice) => (crate::harness_notice::ROLE, json!(notice)),
             Self::Instructions { paths } => ("instructions", json!({"paths":paths})),
             Self::ToolCall {
                 id,

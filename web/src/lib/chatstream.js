@@ -6,6 +6,7 @@ import {usageOf} from './subagents.js';
 import {messageOf, liveCallFor, resultIds, parseChildCard} from './messages.js';
 import {deliveredRole} from './steering.js';
 import {phaseLabel} from './phaseModels.js';
+import {harnessNotice} from './harnessNotice.js';
 
 const allMessages = parts => (parts ?? []).flatMap(p => (p.kind === 'message' ? [p] : p.kind === 'tool' && p.messages ? p.messages : []));
 
@@ -61,6 +62,12 @@ export function applyEvent(turn, name, data, now = 0) {
     } else if (turn.runModel?.phase !== data.phase || turn.runModel?.model !== data.model) turn.context = null;
     turn.runModel = data;
     parts.push({kind: 'run_model', phase: data.phase, model: data.model, window: data.window});
+  } else if (name === 'harness_notice') {
+    const notice = harnessNotice(data);
+    if (!notice || !parts.some(p => p.kind === name && p.notice?.id === notice.id)) {
+      closeThinking(turn, now);
+      parts.push({kind: name, notice});
+    }
   } else if (name === 'injection_delivered') {
     const injection = data?.injection;
     if (injection?.id && !parts.some(p => p.kind === 'guidance' && p.id === injection.id)) {
@@ -243,9 +250,22 @@ export function finishTurn(turn, response, now = 0) {
   const m = makeTurn(turn.input, r, turn.at);
   closeThinking(turn, now);
   Object.assign(turn, {text: m.text, tools: m.tools, actions: m.actions, commands: m.commands, skills: m.skills, toolCalls: m.toolCalls, model: m.model, modelError: m.modelError, echo: m.echo});
-  let cut = turn.parts.length; while (cut > 0 && turn.parts[cut - 1].kind === 'text') cut--;
-  turn.parts.splice(cut);
-  if (!m.modelError && m.text.trim()) turn.parts.push({kind: 'text', text: m.text});
+  let cut = turn.parts.length;
+  while (cut > 0 && ['text', 'harness_notice'].includes(turn.parts[cut - 1].kind)) cut--;
+  let remaining = !m.modelError && m.text.trim() ? m.text : '';
+  // A notice can split the final model round. Keep confirmed prefixes before
+  // their notices, and put the remaining answer at its last streamed position.
+  const finalRound = turn.parts.splice(cut), lastText = finalRound.findLast(p => p.kind === 'text');
+  for (const p of finalRound) {
+    if (p.kind === 'harness_notice') turn.parts.push(p);
+    else if (p === lastText) {
+      if (remaining) turn.parts.push({kind: 'text', text: remaining});
+      remaining = '';
+    } else if (remaining.startsWith(p.text)) {
+      turn.parts.push(p); remaining = remaining.slice(p.text.length);
+    }
+  }
+  if (remaining) turn.parts.push({kind: 'text', text: remaining});
   const thought = typeof r.thinking === 'string' ? r.thinking : '';
   if (thought.trim() && !turn.parts.some(p => p.kind === 'thinking')) turn.parts.unshift({kind: 'thinking', text: thought, startedAt: null, endedAt: null});
   if (r.context && typeof r.context === 'object') turn.context = r.context;

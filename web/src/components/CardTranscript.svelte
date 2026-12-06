@@ -3,6 +3,7 @@
   // ?session=ID picks an older run; runs come newest first. Model turns are Markdown, tool calls are ToolCallRows with raw data behind Raw.
   import Combo from './Combo.svelte';
   import AnswerText from './AnswerText.svelte';
+  import HarnessNotice from './HarnessNotice.svelte';
   import InteractionCard from './InteractionCard.svelte';
   import ToolCallRow from './ToolCallRow.svelte';
   import InfoNote from './InfoNote.svelte';
@@ -100,7 +101,9 @@
 {#if restore}<CheckpointRestore checkpoint={restore} onclose={() => (restore = null)} onredo={restore.session_id ? redo : undefined} />{/if}
 
 {#snippet msg(it, zen)}
-  {#if it.role === 'run_model'}
+  {#if it.role === 'harness_notice'}
+    <HarnessNotice record={it.text} at={it.at} />
+  {:else if it.role === 'run_model'}
     <span class="badge plain wrap" data-run-model={it.runModel?.phase}>{redactText(phaseLabel(it.runModel?.phase, it.runModel?.model))}</span>
   {:else}
   <div class="ctr-msg" data-role={it.role}>

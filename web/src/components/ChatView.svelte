@@ -6,6 +6,7 @@
   import {onDestroy, tick, untrack} from 'svelte';
   import Combo from './Combo.svelte';
   import Markdown from './Markdown.svelte';
+  import HarnessNotice from './HarnessNotice.svelte';
   import NoProject from './NoProject.svelte';
   import ChatComposer from './ChatComposer.svelte';
   import Readiness from './Readiness.svelte';
@@ -494,6 +495,8 @@
     <div class="m-text" data-answer><AnswerText text={p.text} label="assistant message" copy onaction={blockAction} disabled={t.streaming} /></div>
   {:else if p.kind === 'guidance'}
     <GuidanceLine {p} />
+  {:else if p.kind === 'harness_notice'}
+    <HarnessNotice notice={p.notice} />
   {:else if p.kind === 'message'}
     <MessageRow msg={p} readBy={chatReads?.get(p.id)} />
   {:else if p.kind === 'child_card'}
@@ -603,12 +606,16 @@
           {#if m.reverted && (m.role === 'user' || i === 0 || !histRows[i - 1]?.reverted)}
             <div class="note slim cluster" data-reverted-bar>Reverted{#if canRestore && m.redoable}<button type="button" class="btn ghost small" disabled={sending || streaming} onclick={() => rewind('redo')}>Redo</button>{/if}</div>
           {/if}
+          {#if m.role === 'harness_notice'}
+            <HarnessNotice record={m.text} at={m.at} />
+          {:else}
           <div class="msg" data-role={m.role} data-source="transcript">
             {#if dense}<LineHead role={m.role} at={m.at} zen={ui.zen} extra={m.echo ? 'echo: the controller repeated the message, no model reply was generated' : ''} />{:else}
             <div class="m-head"><span class="m-role" title={ui.zen && m.at ? clock(m.at) : undefined}>{m.role}</span>{#if m.at}{#if ui.zen}<time class="sr" datetime={m.at}>{clock(m.at)}</time>{:else}<time class="faint xs" datetime={m.at} title={clock(m.at)}>{relTime(m.at, ui.now)}</time>{/if}{/if}{#if m.echo}<span class="badge plain" data-echo title="The controller repeated the message: no model reply was generated">echo</span>{/if}</div>{/if}
             <div class="m-body">{#if m.interrupted}<span class="badge" data-tone="warn">interrupted</span>{/if}{#if m.delivered}<span class="badge plain" data-delivered>delivered</span>{/if}{#if ui.zen && m.tools.length}<ZenWork stats={callStats(m.tools)} images={callImages(m.tools)}>{#each m.tools as c, k (k)}{@render histCall(c)}{/each}</ZenWork>{:else}{#each m.tools as c, k (k)}{@render histCall(c)}{/each}{/if}{#if ['user', 'steer', 'queued'].includes(m.role)}{#if m.text}<p class="pre-wrap">{redactText(m.text)}</p>{/if}{#if m.attachments?.length}<AttachmentList ids={m.attachments} />{/if}{:else if m.ref}{#if m.reverted}<p class="hint">Interaction from a reverted turn.</p>{:else}<InteractionCard id={m.ref.id} />{/if}{:else if m.role === 'assistant'}<AnswerText text={m.text} label="assistant message" onaction={blockAction} disabled={m.reverted} />{:else if m.role !== 'tool'}<Markdown text={m.text} label="{m.role} message" />{/if}</div>
           </div>
           {#if (m.role === 'assistant' || m.role === 'tool') && !m.reverted}{@render restoreButton(m.turn)}{/if}
+          {/if}
         </li>
       {/each}
       {#each turns as t, ti (t.id)}
@@ -625,7 +632,11 @@
               <div class="m-body"><p class="note bad" role="alert" data-chat-error>The controller refused this message: {t.error}</p></div>
             </div>
           {:else}
-            {#if t.modelError && !t.parts?.length && (isBusy(t.text) || isBusy(t.modelError))}
+            {@const noModelParts = !t.parts?.some(p => p.kind !== 'harness_notice')}
+            {#if t.modelError && noModelParts}
+              {#each t.parts ?? [] as p, i (i)}{@render part(t, p, i)}{/each}
+            {/if}
+            {#if t.modelError && noModelParts && (isBusy(t.text) || isBusy(t.modelError))}
               <div class="msg" data-role="system" data-source="turn" data-model-failed data-model-busy>
                 {#if dense}<LineHead role="system" at={t.at} zen={ui.zen} extra="model busy" />{:else}
                 <div class="m-head"><span class="m-role">system</span><span class="badge" data-tone="warn" data-model-state="busy"><span class="shape" aria-hidden="true"></span>busy</span>
@@ -634,7 +645,7 @@
                   <p class="hint xs">The provider is at its concurrency cap, so the controller did not start this request. Send the message again when a request finishes, choose another model with the model button under the message box, or change the cap in Control Center, Providers.</p>
                   <div class="cluster" data-model-help><button class="btn small" onclick={() => goTo('settings:providers')}>Open Control Center, Providers</button></div></div>
               </div>
-            {:else if t.modelError && !t.parts?.length}
+            {:else if t.modelError && noModelParts}
               <div class="msg" data-role="system" data-source="turn" data-model-failed>
                 {#if dense}<LineHead role="system" at={t.at} zen={ui.zen} extra="no reply" />{:else}
                 <div class="m-head"><span class="m-role">system</span><span class="badge" data-tone="bad" data-model-state="error"><span class="shape" aria-hidden="true"></span>no reply</span>

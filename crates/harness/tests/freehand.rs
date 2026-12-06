@@ -434,6 +434,7 @@ fn hard_limit_prunes_whole_old_exchanges_not_latest_results() {
     let wire = body["messages"].to_string();
     assert!(wire.contains("Keep the artifact review goal") && wire.contains("LATEST_ARTIFACT"));
     assert!(!wire.contains("FIRST_ARTIFACT") && !wire.contains("x.txt"));
+    assert!(!wire.contains("harness_notice") && !wire.contains("before_tokens"));
     assert_eq!(
         wire.matches("\"tool_calls\"").count(),
         wire.matches("\"role\":\"tool\"").count()
@@ -441,6 +442,22 @@ fn hard_limit_prunes_whole_old_exchanges_not_latest_results() {
     finish(turn);
     assert!(chat.join().unwrap().error.is_none());
     assert!(f.transcript().contains("FIRST_ARTIFACT"));
+    let rows = f.ctl.sessions.transcript(&f.session).unwrap();
+    let notices: Vec<_> = rows
+        .iter()
+        .filter(|row| row.role == "harness_notice")
+        .map(|row| serde_json::from_str::<Value>(&row.text).unwrap())
+        .collect();
+    assert!(
+        !notices.is_empty(),
+        "hard-limit pruning must record a notice"
+    );
+    for notice in notices {
+        assert_eq!(notice["kind"], "compaction");
+        assert!(
+            notice["before_tokens"].as_u64().unwrap() > notice["after_tokens"].as_u64().unwrap()
+        );
+    }
 }
 
 #[test]

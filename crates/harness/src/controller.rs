@@ -1049,6 +1049,7 @@ impl Controller {
     ) -> Result<Vec<crate::checkpoints::Checkpoint>, String> {
         let active: std::collections::HashSet<_> = entries
             .iter()
+            .filter(|entry| entry.role != crate::harness_notice::ROLE)
             .filter(|entry| !entry.reverted || (retry && entry.redoable))
             .map(|entry| entry.index)
             .collect();
@@ -1160,7 +1161,12 @@ impl Controller {
                 }
                 let command = entries[i + 1..]
                     .iter()
-                    .find(|next| next.role != "attachments")
+                    .find(|next| {
+                        !matches!(
+                            next.role.as_str(),
+                            "attachments" | crate::harness_notice::ROLE
+                        )
+                    })
                     .is_some_and(|next| {
                         next.role == "system" && next.text.starts_with("custom command: ")
                     });
@@ -2896,7 +2902,7 @@ impl Controller {
         let mut transcript = session_id
             .and_then(|id| self.sessions.transcript(id).ok())
             .unwrap_or_default();
-        transcript.retain(|entry| !entry.reverted);
+        transcript.retain(|entry| !entry.reverted && entry.role != crate::harness_notice::ROLE);
         if let Some(id) = session_id {
             response.message_index = Some(
                 self.sessions
@@ -2924,8 +2930,11 @@ impl Controller {
                     message_index: response.message_index,
                 });
             }
+            use crate::harness_notice::{record, PluginHook};
+            let notice_scope = session_id.map(|id| (self.sessions.as_ref(), id));
+            let request_hook = PluginHook::ModelRequest;
             let request_event = crate::plugin_api::envelope(
-                "model_request",
+                request_hook.name(),
                 serde_json::json!({
                     "project_id": project_id, "session_id": session_id, "input": input
                 }),
@@ -2937,13 +2946,21 @@ impl Controller {
                     profile.restrict_sandbox(&mut settings);
                     !settings.network_forbidden() && !settings.plan_mode
                 });
-            self.plugins
-                .emit_with_http("model_request", &request_event, false, hook_http);
-            if let Some(reason) = self
-                .plugins
-                .emit_with_http("model_request", &request_event, true, hook_http)
-                .blocked
+            let observed =
+                self.plugins
+                    .emit_with_http(request_hook.name(), &request_event, false, hook_http);
+            let outcome =
+                self.plugins
+                    .emit_with_http(request_hook.name(), &request_event, true, hook_http);
+            if let Some(event) = request_hook
+                .notice(&outcome, !observed.errors.is_empty())
+                .and_then(|kind| record(notice_scope, kind))
             {
+                if let Some(emit) = sink.as_deref_mut() {
+                    emit(event);
+                }
+            }
+            if let Some(reason) = outcome.blocked {
                 if let Some(id) = session_id {
                     let _ = self.sessions.fail_running(id);
                 }
@@ -3112,10 +3129,11 @@ impl Controller {
                                     response.context = turn.context;
                                     response.tool_calls.extend(turn.tools_used);
                                     response.model = turn.model.clone();
-                                    self.plugins.emit_with_http(
-                                        "model_response",
+                                    let hook = PluginHook::ModelResponse;
+                                    let outcome = self.plugins.emit_with_http(
+                                        hook.name(),
                                         &crate::plugin_api::envelope(
-                                            "model_response",
+                                            hook.name(),
                                             serde_json::json!({
                                                 "project_id": project_id,
                                                 "model": turn.model,
@@ -3125,6 +3143,14 @@ impl Controller {
                                         false,
                                         hook_http,
                                     );
+                                    if let Some(event) = hook
+                                        .notice(&outcome, false)
+                                        .and_then(|kind| record(notice_scope, kind))
+                                    {
+                                        if let Some(emit) = sink.as_deref_mut() {
+                                            emit(event);
+                                        }
+                                    }
                                 }
                                 Err(err) => {
                                     response.error = Some(err.clone());

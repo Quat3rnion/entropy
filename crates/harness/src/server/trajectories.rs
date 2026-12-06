@@ -138,7 +138,8 @@ pub(super) fn export(controller: &Controller, filters: Filters) -> Result<String
         let mut models = usage.remove(&session.id).unwrap_or_default();
         let mut transcript = Vec::new();
         for entry in storage(controller.sessions.recorded_transcript(&session.id))? {
-            if entry.reverted {
+            // This export is a model trajectory, not the raw display transcript.
+            if entry.reverted || entry.role == crate::harness_notice::ROLE {
                 continue;
             }
             let mut step = json!({"index":entry.index,"at":entry.at,"role":entry.role});

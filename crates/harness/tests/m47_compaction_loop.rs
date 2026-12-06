@@ -57,9 +57,25 @@ fn the_loop_compacts_under_context_pressure_and_traces_it() {
 
     // A tiny budget forces compaction between the two turns.
     let traces = harness::traces::TraceStore::open_in_memory().unwrap();
+    let registry = harness::sessions::SessionRegistry::open_in_memory().unwrap();
+    let session = registry
+        .create("tester", "fixture", "read the file")
+        .unwrap();
+    let streamed = std::sync::Mutex::new(Vec::new());
+    let observe = |event| {
+        if let harness::chat_model::ChatEvent::HarnessNotice(notice) = event {
+            streamed
+                .lock()
+                .unwrap()
+                .push(serde_json::to_value(notice).unwrap());
+        }
+    };
     let options = RunOptions {
         traces: Some(&traces),
-        context_budget: Some(200),
+        sessions: Some(&registry),
+        session_id: Some(&session.id),
+        context_budget: Some(700),
+        observer: Some(&observe),
         ..RunOptions::default()
     };
     let steps = make_loop()
@@ -75,4 +91,21 @@ fn the_loop_compacts_under_context_pressure_and_traces_it() {
         trace.contains("context.compacted"),
         "compaction traced: {trace}"
     );
+    let transcript = registry.transcript(&session.id).unwrap();
+    let notices: Vec<_> = transcript
+        .iter()
+        .filter(|row| row.role == "harness_notice")
+        .collect();
+    assert_eq!(notices.len(), 1, "{transcript:?}");
+    let notice: serde_json::Value = serde_json::from_str(&notices[0].text).unwrap();
+    assert_eq!(streamed.into_inner().unwrap(), [notice.clone()]);
+    assert_eq!(notice["kind"], "compaction");
+    let id = uuid::Uuid::parse_str(notice["id"].as_str().unwrap()).unwrap();
+    assert_eq!(id.get_version_num(), 4);
+    let before = notice["before_tokens"].as_u64().unwrap();
+    let after = notice["after_tokens"].as_u64().unwrap();
+    assert!(trace.contains(&format!("{before} -> {after} tokens")));
+    assert!(!transcript
+        .iter()
+        .any(|row| row.role == "system" && row.text.starts_with("context compacted:")));
 }

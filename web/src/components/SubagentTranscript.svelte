@@ -2,6 +2,7 @@
   // The recorded transcript of a subagent's session (M773), read when its block is expanded: GET /api/sessions/:id/transcript. Messages,
   // tool rows, questions and nested subagent blocks, the same renderers as a card transcript.
   import AnswerText from './AnswerText.svelte';
+  import HarnessNotice from './HarnessNotice.svelte';
   import ToolCallRow from './ToolCallRow.svelte';
   import InteractionCard from './InteractionCard.svelte';
   import SubagentBlock from './SubagentBlock.svelte';
@@ -26,7 +27,8 @@
   {:else if data && !items.length}<p class="hint xs">The subagent session recorded no steps.</p>
   {/if}
   {#each items as it (it.i)}
-    {#if it.role === 'tool'}<ToolCallRow call={it.call} {cardTitle} />
+    {#if it.role === 'harness_notice'}<HarnessNotice record={it.text} at={it.at} />
+    {:else if it.role === 'tool'}<ToolCallRow call={it.call} {cardTitle} />
     {:else if it.role === 'subagent'}<SubagentBlock part={it.sub} {onopen} {cardTitle} depth={depth} />
     {:else if it.ref}<InteractionCard id={it.ref.id} />
     {:else if it.role === 'assistant' || it.role === 'assistant_interrupted'}<div class="m-text">{#if it.role === 'assistant_interrupted'}<span class="badge" data-tone="warn" data-interrupted>interrupted</span>{/if}<AnswerText text={it.text} label="subagent message" compact /></div>

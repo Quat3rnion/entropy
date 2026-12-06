@@ -13,6 +13,7 @@
   import ContextMeter from './ContextMeter.svelte';
   import SpendMark from './SpendMark.svelte';
   import GuidanceLine from './GuidanceLine.svelte';
+  import HarnessNotice from './HarnessNotice.svelte';
   import InteractionCard from './InteractionCard.svelte';
   import MessageCall from './MessageCall.svelte';
   import MessageRow from './MessageRow.svelte';
@@ -112,6 +113,8 @@
     <AnswerText text={p.text} label="Assistant message" compact copy />
   {:else if p.kind === 'guidance'}
     <GuidanceLine {p} />
+  {:else if p.kind === 'harness_notice'}
+    <HarnessNotice notice={p.notice} />
   {:else if p.kind === 'tool' && isMessagingLine(p)}
     <MessageCall call={{name: p.name, args: p.args, output: p.output, messages: p.messages}} phase={p.state} />
   {:else if p.kind === 'tool'}

@@ -2,6 +2,7 @@
 
 use crate::board::Board;
 use crate::editor_chat::{Editor, TOOLS as EDITOR_TOOLS};
+use crate::harness_notice::{HarnessNoticeKind, PluginHook};
 use crate::run_context::RunContext;
 use crate::tool_permissions::{
     ApprovalDecision, ApprovalRequest, ApprovalState, PermissionStore, ToolCheck,
@@ -31,6 +32,7 @@ pub(crate) enum Dispatch<'a> {
     Agent {
         editor: Option<&'a Editor<'a>>,
         plugins: Option<&'a crate::plugin_api::PluginStore>,
+        notice: Option<&'a dyn Fn(HarnessNoticeKind)>,
         egress: &'a ToolEgress,
         cancellation: Option<&'a crate::subagents::Cancellation>,
         agent_proposal: Option<&'a Value>,
@@ -44,6 +46,7 @@ pub(crate) enum Dispatch<'a> {
     },
     ParallelHook {
         plugins: Option<&'a crate::plugin_api::PluginStore>,
+        notice: Option<&'a dyn Fn(HarnessNoticeKind)>,
         egress: &'a ToolEgress,
         cancellation: Option<&'a crate::subagents::Cancellation>,
     },
@@ -587,6 +590,22 @@ fn decide_inner<'a>(
         }
         Ok(())
     };
+    let publish = |hook: PluginHook, outcome: &crate::plugin_api::HookOutcome, observer_failed| {
+        if let Dispatch::Agent {
+            notice: Some(notice),
+            ..
+        }
+        | Dispatch::ParallelHook {
+            notice: Some(notice),
+            ..
+        } = dispatch
+        {
+            if let Some(kind) = hook.notice(outcome, observer_failed) {
+                notice(kind);
+            }
+        }
+    };
+    let observed_failure = std::cell::Cell::new(false);
     let call_hook = |control| {
         let (store, egress, cancellation) = match dispatch {
             Dispatch::Agent {
@@ -599,6 +618,7 @@ fn decide_inner<'a>(
                 plugins,
                 egress,
                 cancellation,
+                ..
             } => (*plugins, *egress, *cancellation),
             Dispatch::CustomCommand | Dispatch::RecipeCheck => (
                 ctx.services.plugins.as_deref(),
@@ -627,12 +647,16 @@ fn decide_inner<'a>(
             ) {
                 payload["project_id"] = json!(run.project());
             }
-            let event = crate::plugin_api::envelope("tool_call", payload);
+            let hook = PluginHook::ToolCall;
+            let event = crate::plugin_api::envelope(hook.name(), payload);
             let http = plugin_http_allowed(run, ctx.board.as_deref(), egress);
-            if let Some(reason) = store
-                .emit_in_context("tool_call", &event, control, http, cancellation)
-                .blocked
-            {
+            let outcome = store.emit_in_context(hook.name(), &event, control, http, cancellation);
+            if control {
+                publish(hook, &outcome, observed_failure.get());
+            } else {
+                observed_failure.set(!outcome.errors.is_empty());
+            }
+            if let Some(reason) = outcome.blocked {
                 return Err(Denial::Hook(match dispatch {
                     Dispatch::RecipeCheck => format!("Check blocked by plugin: {reason}"),
                     Dispatch::CustomCommand => format!("{tool} blocked by plugin: {reason}"),
@@ -760,15 +784,15 @@ fn decide_inner<'a>(
             let display = (crate::working_context::is_tool(tool)
                 || crate::agent_change_tool::is_tool(tool))
             .then(|| crate::agent::display_tool_arguments(tool, args));
+            let hook = PluginHook::PermissionEvaluate;
             let event = crate::plugin_api::envelope(
-                "permission_evaluate",
+                hook.name(),
                 json!({"project_id":scope.project,"session_id":scope.session,
                        "agent":run.agent(),"tool":tool,"arguments":display.as_ref().unwrap_or(args)}),
             );
-            if let Some(reason) = store
-                .emit_with_http("permission_evaluate", &event, true, false)
-                .blocked
-            {
+            let outcome = store.emit_with_http(hook.name(), &event, true, false);
+            publish(hook, &outcome, false);
+            if let Some(reason) = outcome.blocked {
                 return Err(Denial::Rule(format!(
                     "tool {tool} blocked by plugin: {reason}"
                 )));
@@ -1147,6 +1171,7 @@ mod tests {
         let dispatch = Dispatch::Agent {
             editor: None,
             plugins: ctx.services.plugins.as_deref(),
+            notice: None,
             egress: &egress,
             cancellation: None,
             agent_proposal: None,
@@ -1249,6 +1274,7 @@ mod tests {
         let dispatch = Dispatch::Agent {
             editor: None,
             plugins: None,
+            notice: None,
             egress: &egress,
             cancellation: None,
             agent_proposal: None,
@@ -1506,6 +1532,7 @@ mod tests {
         let dispatch = Dispatch::Agent {
             editor: None,
             plugins: ctx.services.plugins.as_deref(),
+            notice: None,
             egress: &egress,
             cancellation: None,
             agent_proposal: None,

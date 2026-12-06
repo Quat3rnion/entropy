@@ -4790,9 +4790,10 @@ impl Api {
     }
 
     /// Streamed chat as server-sent events. Frames: `thinking` and `delta`
-    /// carry JSON strings as they arrive; `done` carries the full chat
-    /// response (the same JSON as POST /api/chat); `error` carries a
-    /// message when the request itself was refused.
+    /// carry JSON strings as they arrive; `harness_notice` carries a display
+    /// record (also stored under that role for recorded sessions); `done`
+    /// carries the full chat response (the same JSON as POST /api/chat);
+    /// `error` carries a message when the request itself was refused.
     pub fn stream_chat(&self, body: &str, emit: &mut dyn FnMut(&str)) -> Result<(), String> {
         let frame = |event: &str, data: &Value| format!("event: {event}\ndata: {data}\n\n");
         let payload: Value = match serde_json::from_str(body) {

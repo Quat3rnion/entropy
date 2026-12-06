@@ -58,6 +58,7 @@ pub mod git_projects;
 pub mod git_timeline;
 pub mod gitlab;
 mod goals;
+mod harness_notice;
 mod hosts;
 mod instructions;
 pub mod interactions;

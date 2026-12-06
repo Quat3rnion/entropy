@@ -36,6 +36,128 @@ const OPENAI_STREAM: &str = concat!(
     "data: [DONE]\n\n",
 );
 
+#[test]
+fn plugin_hook_notices_are_curated_and_recorded_before_streaming() {
+    use harness::plugin_api::{PluginManifest, PluginScope};
+    let root = Controller::scratch("m51-plugin-notices");
+    let controller = Arc::new(Controller::open_fixture(&root, 1).unwrap());
+    let project = controller.board.create_project("plugin fixture").unwrap();
+    let capabilities = vec!["hooks:observe".into(), "hooks:control".into()];
+    controller
+        .plugins
+        .upsert(
+            &PluginManifest {
+                id: "private-fixture-id".into(),
+                name: "Fixture".into(),
+                version: "1.0.0".into(),
+                description: String::new(),
+                capabilities: capabilities.clone(),
+                scope: PluginScope::Global,
+                settings: vec![],
+            },
+            r#"function setup(e)
+                e.on({event="model_request", handler=function(event)
+                    if event.input ~= "silent" then error("private fixture error") end
+                end})
+                e.before({event="model_request", handler=function(event)
+                    if event.input == "block" then
+                        return {block=true, reason="private fixture reason"}
+                    end
+                end})
+            end"#,
+            &json!({}),
+        )
+        .unwrap();
+    controller
+        .plugins
+        .enable("private-fixture-id", true, &capabilities)
+        .unwrap();
+    let api = harness::server::Api::new(Arc::clone(&controller));
+    let mut saved = Vec::new();
+    for (input, expected_outcome) in [
+        ("block", Some("blocked")),
+        ("fail", Some("failed")),
+        ("silent", None),
+    ] {
+        let session = controller
+            .sessions
+            .create("orchestrator", &project.id, "Fixture")
+            .unwrap();
+        let mut notices = Vec::new();
+        let mut done = None;
+        api.stream_chat(
+            &json!({"project_id": project.id, "session_id": session.id, "input": input})
+                .to_string(),
+            &mut |frame| {
+                if let Some(data) = frame.strip_prefix("event: done\ndata: ") {
+                    done = Some(serde_json::from_str::<Value>(data).unwrap());
+                }
+                let Some(data) = frame.strip_prefix("event: harness_notice\ndata: ") else {
+                    return;
+                };
+                let notice: Value = serde_json::from_str(data).unwrap();
+                let row = controller
+                    .sessions
+                    .transcript(&session.id)
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row.role == "harness_notice")
+                    .expect("notice must be recorded before sending it");
+                assert_eq!(serde_json::from_str::<Value>(&row.text).unwrap(), notice);
+                notices.push(notice);
+            },
+        )
+        .unwrap();
+        if let Some(outcome) = expected_outcome {
+            assert_eq!(notices.len(), 1, "{notices:?}");
+            let id = notices[0]["id"].as_str().unwrap();
+            assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
+            assert_eq!(
+                notices[0],
+                json!({"id": id, "kind": "plugin", "event": "model_request", "outcome": outcome})
+            );
+            saved.push((session.id, notices.pop().unwrap()));
+        } else {
+            assert!(notices.is_empty(), "{notices:?}");
+        }
+        assert_eq!(
+            done.unwrap()["error"].as_str() == Some("private fixture reason"),
+            input == "block",
+            "the notice must not change whether the hook blocks"
+        );
+    }
+    // A rejected notice write must not stream a record as if it were saved.
+    rusqlite::Connection::open(root.join("sessions.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_notices BEFORE INSERT ON transcript
+             WHEN NEW.role = 'harness_notice'
+             BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;",
+        )
+        .unwrap();
+    let mut failed_write_stream = String::new();
+    api.stream_chat(
+        &json!({"project_id": project.id, "input": "block", "record_session": true}).to_string(),
+        &mut |frame| failed_write_stream.push_str(frame),
+    )
+    .unwrap();
+    assert!(!failed_write_stream.contains("event: harness_notice"));
+    assert!(failed_write_stream.contains("event: done"));
+    assert!(failed_write_stream.contains("private fixture reason"));
+
+    drop(api);
+    drop(controller);
+    let reopened = Controller::open_fixture(&root, 1).unwrap();
+    for (id, notice) in saved {
+        let rows = reopened.sessions.transcript(&id).unwrap();
+        let row = rows
+            .iter()
+            .find(|row| row.role == "harness_notice")
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&row.text).unwrap(), notice);
+    }
+}
+
 const TAGGED_STREAM: &str = concat!(
     "data: {\"choices\":[{\"delta\":{\"content\":\"<thi\"}}]}\n\n",
     "data: {\"choices\":[{\"delta\":{\"content\":\"nk>plan it</th\"}}]}\n\n",
@@ -193,7 +315,7 @@ fn recorded_chat_can_select_an_exact_catalogue_model_without_a_default() {
             .unwrap()
         {
             let payload: Value = serde_json::from_reader(request.as_reader()).unwrap();
-            recorded.lock().unwrap().push(payload["model"].clone());
+            recorded.lock().unwrap().push(payload);
             request
                 .respond(
                     Response::from_string(OPENAI_STREAM).with_header(
@@ -227,7 +349,7 @@ fn recorded_chat_can_select_an_exact_catalogue_model_without_a_default() {
         )
         .unwrap();
 
-    let api = Arc::new(harness::server::Api::new(controller));
+    let api = Arc::new(harness::server::Api::new(controller.clone()));
     let listener = Server::http("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.server_addr());
     std::thread::spawn(move || api.serve_bound(listener).unwrap());
@@ -259,13 +381,39 @@ fn recorded_chat_can_select_an_exact_catalogue_model_without_a_default() {
         .contains("No usable model"));
     assert!(models_sent.lock().unwrap().is_empty());
 
+    let display_id = "4dddf367-ffdd-4a17-aa08-5bec76a5dbe2";
+    // The controller reloads the transcript for each turn. An additive
+    // display record must not be replayed as a model message.
+    let session_id = failed["session_id"].as_str().unwrap();
+    controller
+        .sessions
+        .append(
+            session_id,
+            "harness_notice",
+            &json!({
+                "id":display_id,"kind":"compaction","before_tokens":500,"after_tokens":200
+            })
+            .to_string(),
+        )
+        .unwrap();
     let mut next = json!({
         "project_id": project.id, "provider_id": provider.id, "session_id": failed["session_id"],
         "input": "next turn", "model": "model-two"
     });
     let answer = stream(&next);
     assert_eq!(answer["text"], "Hello", "{answer}");
-    assert_eq!(*models_sent.lock().unwrap(), [json!("model-two")]);
+    let models = || {
+        models_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|payload| {
+                assert!(!payload.to_string().contains(display_id));
+                payload["model"].clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(models(), [json!("model-two")]);
 
     next["model"] = json!("unknown-model");
     let refused: Value = post("/api/chat", &next).json().unwrap();
@@ -273,15 +421,12 @@ fn recorded_chat_can_select_an_exact_catalogue_model_without_a_default() {
         .as_str()
         .unwrap()
         .contains("does not offer"));
-    assert_eq!(*models_sent.lock().unwrap(), [json!("model-two")]);
+    assert_eq!(models(), [json!("model-two")]);
 
     next["model"] = json!("model-one");
     let answer: Value = post("/api/chat", &next).json().unwrap();
     assert_eq!(answer["text"], "Hello", "{answer}");
-    assert_eq!(
-        *models_sent.lock().unwrap(),
-        [json!("model-two"), json!("model-one")]
-    );
+    assert_eq!(models(), [json!("model-two"), json!("model-one")]);
     let saved: Value = http
         .get(format!("{base}/api/providers"))
         .send()
