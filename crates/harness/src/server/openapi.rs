@@ -98,8 +98,12 @@ pub fn document() -> Value {
             operation["description"] =
                 json!(format!("Requires the {role} role when sign-in is enabled."));
         }
-        if path.starts_with("/api/messaging") {
-            operation["description"] = json!("Requires the operator role when sign-in is enabled. Platform credentials can only be stored on the controller host.");
+        if output == "MessagingCredentialPresence" {
+            operation["description"] = json!("Requires sign-in and the admin role. The platform must be disconnected. Returns only the field name and whether a value is stored. Use token for Discord, Telegram, and Matrix; token or app_token for Slack; imap_password or smtp_password for email. Connection settings stay on the controller host.");
+            operation["responses"]["409"] =
+                error_response("The platform has a connection configuration.");
+        } else if path.starts_with("/api/messaging") {
+            operation["description"] = json!("Requires the operator role when sign-in is enabled.");
         }
         if path.ends_with("/run-stream") {
             operation["responses"]["204"] = json!({"description":"No active run."});

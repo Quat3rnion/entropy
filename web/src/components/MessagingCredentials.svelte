@@ -1,0 +1,128 @@
+<script>
+  import {onDestroy, tick} from 'svelte';
+  import ConfirmButton from './ConfirmButton.svelte';
+  import {enc, noteStatus} from '../lib/api.js';
+  import {credentialLabel, hostLabel} from '../lib/messagingGateway.js';
+  import {need, ui} from '../lib/store.svelte.js';
+
+  let {platform, refresh} = $props();
+  const uid = $props.id();
+  const path = name => `/messaging/${enc(platform.platform)}/credentials/${enc(name)}`;
+  const fields = $derived(platform.credentials ?? []);
+  const credentials = $derived(fields.filter(f => credentialLabel(platform.platform, f.name)));
+  const settings = $derived(fields.filter(f => !credentialLabel(platform.platform, f.name)));
+  const admin = $derived(ui.auth.required && !!ui.auth.principal?.id && ['admin', 'owner'].includes(ui.auth.principal.role));
+  const supported = $derived(credentials.length > 0 && credentials.every(f =>
+    !need('PUT', path(f.name), {signedIn: true}) && !need('DELETE', path(f.name), {signedIn: true})));
+  const editable = $derived(admin && supported && platform.config === null);
+  let editing = $state(''), input = $state(), filled = $state(false), busy = $state(false), error = $state(''), retry = $state(), live = true;
+
+  function clear() {
+    if (input) input.value = '';
+    editing = ''; filled = false;
+  }
+  onDestroy(() => { live = false; clear(); });
+  // Clear detached inputs even if a poll changes the configuration or permission.
+  function wipe(node) { return {destroy: () => { node.value = ''; }}; }
+  async function edit(name) {
+    clear(); editing = name; await tick(); input?.focus();
+  }
+  async function restore(name) {
+    await tick();
+    if (live) (retry ?? document.getElementById(`${uid}-${name}`))?.focus();
+  }
+  function cancel() {
+    const name = editing;
+    clear(); restore(name);
+  }
+  async function change(field, remove) {
+    if (!live || !editable || busy || ui.busy || error || !credentialLabel(platform.platform, field.name) ||
+        typeof field.stored !== 'boolean' || (remove ? !field.stored : editing !== field.name || !input?.value)) return;
+    const route = path(field.name);
+    busy = true;
+    try {
+      // Never put a secret in a store, action receipt, URL or error message.
+      const pending = fetch('/api' + route, {
+        method: remove ? 'DELETE' : 'PUT', cache: 'no-store', redirect: 'error', credentials: 'same-origin',
+        signal: AbortSignal.timeout(30000),
+        ...(remove ? {} : {headers: {'Content-Type': 'application/json'}, body: JSON.stringify({value: input.value})}),
+      });
+      clear();
+      const res = await pending;
+      if (!live) return;
+      if (!res.ok) {
+        noteStatus(route, res.status);
+        if (res.status === 409) error = 'Disconnect the platform before changing credentials. Refresh its status.';
+        else if (res.status === 404 || res.status === 405) error = 'Credential management is unavailable on this controller.';
+        throw new Error();
+      }
+      const status = await res.json();
+      if (status?.name !== field.name || status.stored !== !remove) throw new Error();
+      if (live) await refresh();
+    } catch {
+      if (live) { clear(); error ||= 'The controller did not confirm the change. Refresh credential status before trying again.'; }
+    } finally { if (live) { busy = false; if (document.activeElement === document.body) restore(field.name); } }
+  }
+</script>
+
+<section class="stack tight" aria-labelledby="{uid}-title">
+  <h3 id="{uid}-title">Credentials</h3>
+  {#if !credentials.length}
+    <p class="hint">The controller did not report credential status for this platform.</p>
+  {:else}
+    {#if !admin}
+      <p class="hint">Only a signed-in Admin or Owner can change credentials here.</p>
+    {:else if !supported}
+      <p class="note warn slim">This controller does not grant credential management for this platform.</p>
+    {:else if platform.config !== null}
+      <p class="hint">Disconnect the platform before changing credentials.</p>
+    {/if}
+    <ul class="plain stack tight">
+      {#each credentials as field (field.name)}
+        {@const label = credentialLabel(platform.platform, field.name)}
+        <li class="stack tight">
+          <div class="cluster">
+            <b>{label[0].toUpperCase() + label.slice(1)}</b>
+            <span class="hint">{field.stored === true ? 'Stored' : field.stored === false ? 'Not stored' : 'Status unavailable'}</span>
+            {#if editable && !busy && !error && !editing && typeof field.stored === 'boolean'}
+              <button type="button" id="{uid}-{field.name}" class="btn small" disabled={ui.busy} onclick={() => edit(field.name)}>{field.stored ? 'Replace' : 'Add'} {label}</button>
+              {#if field.stored}
+                <ConfirmButton small label={`Remove ${label}`} confirmLabel={`Confirm removal of ${label}`} disabled={ui.busy} onconfirm={() => change(field, true)} />
+              {/if}
+            {/if}
+          </div>
+          {#if editable && editing === field.name}
+            <label class="field"><span>New {label}</span>
+              <input type="password" use:wipe bind:this={input} autocomplete="off" autocapitalize="off" spellcheck="false"
+                oninput={e => filled = !!e.currentTarget.value} />
+            </label>
+            <div class="cluster">
+              <button type="button" class="btn primary" disabled={!filled || ui.busy} onclick={() => change(field, false)}>Save {label}</button>
+              <button type="button" class="btn" onclick={cancel}>Cancel</button>
+            </div>
+          {:else if (!admin || !supported) && field.stored === false}
+            <p class="hint">On the controller host: <code>entropy-server messaging-secret {platform.platform} {field.name}</code></p>
+          {/if}
+        </li>
+      {/each}
+    </ul>
+    {#if busy}<p class="hint" role="status">Updating credential status.</p>{/if}
+    {#if error}
+      <div class="note warn" role="alert">{error}
+        <button type="button" class="btn small" bind:this={retry} disabled={busy} onclick={async () => { busy = true; await refresh(); if (live) { error = ''; busy = false; restore(credentials[0]?.name); } }}>Refresh credential status</button>
+      </div>
+    {/if}
+  {/if}
+  {#if settings.length}
+    <h3>Host settings</h3>
+    <p class="hint">Set these values on the controller host.</p>
+    <ul class="plain stack tight">
+      {#each settings as field (field.name)}
+        {@const label = hostLabel(platform.platform, field.name)}
+        <li>{label || 'Unrecognized setting'}: {field.stored === true ? 'Stored' : field.stored === false ? 'Not stored' : 'Status unavailable'}
+          {#if label && field.stored === false}<code>entropy-server messaging-secret {platform.platform} {field.name}</code>{/if}
+        </li>
+      {/each}
+    </ul>
+  {/if}
+</section>

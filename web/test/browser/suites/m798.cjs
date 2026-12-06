@@ -7,6 +7,17 @@ const noOverflow = async t => assert((await t.page.evaluate(() => document.docum
 const views = ['desktop', 'mobile'];
 const platform = {platform: 'telegram', credentials: [{name: 'token', stored: true}],
   state: 'disconnected', paired_users: [], failed_deliveries: 0, retry_at: null, config: null};
+const credentialRoute = '/api/messaging/{platform}/credentials/{field}';
+const fields = {discord: ['token'], telegram: ['token'], matrix: ['token', 'homeserver'], slack: ['token', 'app_token'],
+  email: ['imap_password', 'smtp_password', 'address', 'imap_host', 'smtp_host']};
+function platforms() {
+  return Object.entries(fields).map(([name, names]) => ({...platform, platform: name, credentials: names.map(name => ({name, stored: false}))}));
+}
+async function signIn(t, role, supported = true) {
+  const hints = require('../../fixtures/controller-route-hints.json').roles[role].hints.filter(h => supported || h.path !== credentialRoute);
+  await fake(t.page).json('GET /api/auth/state', {required: true, has_users: true, env_forced: false,
+    principal: {id: role, name: role, role}, route_hints: hints});
+}
 
 async function open(t) {
   await t.open({view: 'settings'});
@@ -15,6 +26,120 @@ async function open(t) {
 }
 
 module.exports = suite('m798', [
+  {name: 'messaging credentials: Admin saves, replaces and confirms removal; no connection or test is requested', viewports: views, fn: async t => {
+    await signIn(t, 'admin');
+    const rows = platforms(), calls = [];
+    await fake(t.page).route(['GET /api/messaging'], r => json(r, {platforms: rows}));
+    const samples = ['new', 'replace'].map(s => s + '-' + require('node:crypto').randomUUID());
+    await fake(t.page).route([`PUT ${credentialRoute}`, `DELETE ${credentialRoute}`], r => {
+      const req = r.request();
+      assert.deepEqual(r.params, {platform: 'slack', field: 'app_token'});
+      assert(!new URL(req.url()).search);
+      if (req.method() === 'PUT') {
+        const body = req.postDataJSON();
+        assert.deepEqual(Object.keys(body), ['value']);
+        assert(body.value === samples[calls.length], 'Unexpected fixture value');
+      } else assert.equal(req.postData(), null);
+      calls.push(req.method());
+      const field = rows.find(row => row.platform === 'slack').credentials[1];
+      field.stored = req.method() === 'PUT';
+      return json(r, field);
+    });
+    const panel = await open(t);
+    for (const [tab, labels] of Object.entries({Discord: ['bot token'], Telegram: ['bot token'], Matrix: ['access token'],
+      Email: ['IMAP password', 'SMTP password'], Slack: ['bot token', 'app token']})) {
+      await panel.getByRole('tab', {name: tab}).click();
+      const adds = panel.getByRole('button', {name: /^Add /});
+      assert.deepEqual(await adds.allTextContents(), labels.map(label => `Add ${label}`));
+      assert.equal(await panel.locator('input[type=password]').count(), 0);
+      if (tab === 'Email' || tab === 'Matrix') await panel.getByRole('heading', {name: 'Host settings'}).waitFor();
+    }
+    const input = panel.getByLabel('New app token'), save = panel.getByRole('button', {name: 'Save app token'});
+    await panel.getByRole('button', {name: 'Add app token'}).press('Enter');
+    assert(await input.evaluate(el => el === document.activeElement));
+    assert(await save.isDisabled());
+    await input.fill(samples[0]);
+    await input.press('Tab'); await t.page.keyboard.press('Enter');
+    const replace = panel.getByRole('button', {name: 'Replace app token'});
+    await replace.click();
+    assert.equal(await input.inputValue(), '');
+    await input.fill(samples[1]); await save.click();
+    await replace.waitFor();
+    assert.deepEqual(calls, ['PUT', 'PUT']);
+    await replace.evaluate(el => el.scrollIntoView({block: 'center'}));
+    await noOverflow(t); await t.shot(`messaging-credentials-${t.vpName}.png`);
+    await panel.getByRole('button', {name: 'Remove app token'}).click();
+    assert.deepEqual(calls, ['PUT', 'PUT']);
+    await panel.getByRole('button', {name: 'Confirm removal of app token'}).click();
+    await panel.getByRole('button', {name: 'Add app token'}).waitFor();
+    assert.deepEqual(calls, ['PUT', 'PUT', 'DELETE']);
+    assert(await t.page.evaluate(values => values.every(v => !document.body.innerText.includes(v) && !location.href.includes(v) &&
+      [sessionStorage, localStorage].every(s => !Object.values(s).some(x => x.includes(v)))), samples));
+  }},
+  {name: 'messaging credentials: Owner sees only generic failures and refresh never replays a value', allowResourceErrors: true, fn: async t => {
+    await signIn(t, 'owner');
+    const rows = platforms(), sample = 'fixture-' + require('node:crypto').randomUUID();
+    let writes = 0;
+    await fake(t.page).json('GET /api/messaging', {platforms: rows});
+    await fake(t.page).route(`PUT ${credentialRoute}`, r => { writes++; return json(r, {error: sample}, 400); });
+    const panel = await open(t);
+    const add = panel.getByRole('button', {name: 'Add bot token'}), input = panel.getByLabel('New bot token');
+    await add.click(); const old = await input.elementHandle();
+    await input.fill(sample); await panel.getByRole('button', {name: 'Save bot token'}).click();
+    await panel.getByRole('alert').filter({hasText: /did not confirm/}).waitFor();
+    assert(await old.evaluate(el => !el.isConnected && el.value === ''));
+    assert(!(await t.page.locator('body').innerText()).includes(sample));
+    await panel.getByRole('button', {name: 'Refresh credential status'}).click();
+    await add.click(); assert.equal(await input.inputValue(), ''); assert.equal(writes, 1);
+    await panel.getByRole('button', {name: 'Cancel'}).click();
+    assert.equal(await input.count(), 0);
+    assert(await add.evaluate(el => el === document.activeElement), 'Cancel restores focus to Add');
+  }},
+  ...['operator', 'anonymous', 'unsupported', 'connected', 'reconnect_required'].map(mode => ({
+    name: `messaging credentials: ${mode} has no secret editor`, fn: async t => {
+      if (mode !== 'anonymous') await signIn(t, mode === 'operator' ? 'operator' : 'admin', mode !== 'unsupported');
+      const row = {...platform, ...(mode === 'connected' || mode === 'reconnect_required' ? {state: mode, config: {project_id: t.data.projectId}} : {})};
+      await fake(t.page).json('GET /api/messaging', {platforms: [row]});
+      const panel = await open(t);
+      await panel.getByText(mode === 'unsupported' ? /does not grant credential management/ :
+        row.config ? /Disconnect the platform before changing credentials/ : /Only a signed-in Admin or Owner/).waitFor();
+      assert.equal(await panel.locator('input[type=password], input[type=hidden]').count(), 0);
+      assert.equal(await panel.getByRole('button', {name: /(?:Add|Replace|Remove) bot token/}).count(), 0);
+      if (row.config) await panel.getByRole('button', {name: 'Disconnect', exact: true}).waitFor({timeout: 2500});
+    },
+  })),
+  {name: 'messaging credentials: an older controller without messaging access hints offers no actions', fn: async t => {
+    await fake(t.page).json('GET /api/auth/state', {required: true, has_users: true, env_forced: false,
+      principal: {id: 'admin', name: 'Admin', role: 'admin'}, route_hints: []});
+    const panel = await open(t);
+    await panel.getByText(/controller did not report access to messaging/).waitFor({timeout: 2500});
+    assert.equal(await panel.locator('input').count(), 0);
+  }},
+  {name: 'messaging credentials: switching tabs and leaving Settings clears even detached password fields', viewports: views, fn: async t => {
+    await signIn(t, 'admin');
+    await fake(t.page).json('GET /api/messaging', {platforms: platforms()});
+    const panel = await open(t);
+    await panel.getByRole('button', {name: 'Add bot token'}).click({timeout: 3000});
+    const input = panel.getByLabel('New bot token');
+    assert.equal(await input.getAttribute('type'), 'password');
+    assert.equal(await input.getAttribute('autocomplete'), 'off');
+    await input.fill('cancelled-fixture');
+    await panel.getByRole('button', {name: 'Cancel'}).click();
+    const add = panel.getByRole('button', {name: 'Add bot token'});
+    assert(await add.evaluate(el => el === document.activeElement), 'Cancel restores focus to Add');
+    await add.press('Enter');
+    assert.equal(await input.inputValue(), '');
+    const old = await input.elementHandle();
+    await input.fill('unsaved-fixture');
+    await panel.getByRole('tab', {name: 'Email'}).click();
+    assert(await old.evaluate(el => !el.isConnected && el.value === ''));
+    await panel.getByRole('button', {name: 'Add IMAP password'}).click();
+    const password = panel.getByLabel('New IMAP password');
+    await password.fill('unsaved-mail-fixture');
+    const detached = await password.elementHandle();
+    await t.go('projects');
+    assert(await detached.evaluate(el => !el.isConnected && el.value === ''));
+  }},
   {name: 'm798 operator connects, pairs, selects an allowed user and sends a test', viewports: views, fn: async t => {
     const calls = [];
     let current = {...platform};

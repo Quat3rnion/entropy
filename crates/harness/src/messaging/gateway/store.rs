@@ -125,14 +125,21 @@ impl Gateway {
         self.db.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn connect(&self, platform: Platform, config: Connect) -> Result<(), String> {
-        // Submitting an unchanged configuration is harmless; changing the destination
-        // or project starts a new pairing and outbox namespace.
-        let config = serde_json::to_string(&config).map_err(|_| "Invalid connection settings.")?;
+    pub(super) fn connect(
+        &self,
+        secrets: &SecretStore,
+        platform: Platform,
+        project: &str,
+    ) -> Result<(), String> {
         let mut db = self.db();
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
+        // Submitting an unchanged configuration is harmless; changing the destination
+        // or project starts a new pairing and outbox namespace.
+        let values = credentials(secrets, platform)?;
+        let config = Connect::for_host(project, platform, &values)?;
+        let config = serde_json::to_string(&config).map_err(|_| "Invalid connection settings.")?;
         let old: Option<(String, String)> = tx
             .query_row(
                 "SELECT generation,config FROM connections WHERE platform=?1",
@@ -153,6 +160,42 @@ impl Gateway {
         )
         .map_err(sql)?;
         tx.commit().map_err(sql)
+    }
+
+    pub(crate) fn update_credential(
+        &self,
+        secrets: &SecretStore,
+        platform: Platform,
+        field: &str,
+        value: Option<&str>,
+    ) -> Result<(), CredentialError> {
+        if !platform.credentials().contains(&field)
+            || value.is_some_and(|value| validate_credential_value(value).is_err())
+        {
+            return Err(CredentialError::Invalid);
+        }
+        // Exclude connect/disconnect until the separate encrypted store has
+        // finished. This transaction does not change any gateway state.
+        let mut db = self.db();
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| CredentialError::Storage)?;
+        let connected: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM connections WHERE platform=?1)",
+                [platform.key()],
+                |row| row.get(0),
+            )
+            .map_err(|_| CredentialError::Storage)?;
+        if connected {
+            return Err(CredentialError::Connected);
+        }
+        let name = platform.secret_name(field);
+        match value {
+            Some(value) => secrets.save_named(SECRET_SCOPE, &name, value),
+            None => secrets.remove_named(SECRET_SCOPE, &name),
+        }
+        .map_err(|_| CredentialError::Storage)
     }
 
     pub fn disconnect(&self, platform: Platform) -> Result<(), String> {

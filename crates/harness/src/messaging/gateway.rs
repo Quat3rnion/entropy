@@ -6,7 +6,10 @@ mod store;
 pub use adapters::{Discord, Email, Mailbox, Matrix, Slack, Telegram};
 pub use store::Gateway;
 
-use crate::{auth::Role, secret_store::SecretStore};
+use crate::{
+    auth::Role,
+    secret_store::{SecretStore, MAX_NAMED_SECRET_BYTES},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fmt, path::Path, str::FromStr, time::Duration};
@@ -74,18 +77,33 @@ impl FromStr for Platform {
 // This is not a project ID. Project tools must not be able to resolve these names.
 const SECRET_SCOPE: &str = "@messaging";
 
-/// Host-only credential provisioning. The HTTP API can report presence, never values.
+fn validate_credential_value(value: &str) -> Result<(), &'static str> {
+    if value.chars().any(char::is_control) {
+        return Err("Invalid messaging credential field or value.");
+    }
+    if value.is_empty() || value.len() > MAX_NAMED_SECRET_BYTES {
+        return Err("secret must be nonempty, at most 32768 bytes, and contain no NUL");
+    }
+    Ok(())
+}
+
+pub(crate) enum CredentialError {
+    Invalid,
+    Connected,
+    Storage,
+}
+
+/// Host provisioning for credentials and host-only connection settings.
 pub fn save_credential(
     dir: &Path,
     platform: Platform,
     field: &str,
     value: &str,
 ) -> Result<(), String> {
-    if !(platform.credentials().contains(&field) || platform.host_settings().contains(&field))
-        || value.chars().any(char::is_control)
-    {
+    if !(platform.credentials().contains(&field) || platform.host_settings().contains(&field)) {
         return Err("Invalid messaging credential field or value.".into());
     }
+    validate_credential_value(value)?;
     SecretStore::open(dir)?.save_named(SECRET_SCOPE, &platform.secret_name(field), value)
 }
 

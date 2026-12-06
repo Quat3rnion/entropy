@@ -3,6 +3,7 @@
   import Combo from './Combo.svelte';
   import ConfirmButton from './ConfirmButton.svelte';
   import InfoNote from './InfoNote.svelte';
+  import MessagingCredentials from './MessagingCredentials.svelte';
   import RoleNeed from './RoleNeed.svelte';
   import Tabs from './Tabs.svelte';
   import {api, del, enc, post, put} from '../lib/api.js';
@@ -42,7 +43,7 @@
       error = ''; absent = false;
       if (!rows.some(row => row.platform === tab)) select(rows[0]?.platform ?? '');
     } catch (e) {
-      if (token === serial) { error = e.message; absent = e.status === 404; }
+      if (token === serial) { error = 'Could not read messaging settings.'; absent = e.status === 404; }
     } finally {
       if (token === serial) reading = false;
     }
@@ -70,7 +71,9 @@
     <InfoNote topic="messaging">A platform connects to one project. Messages and answers come from private, paired accounts on the allowlist.</InfoNote>
   </span>{#if !restriction}<button class="btn small" disabled={ui.busy} onclick={load}>Refresh</button>{/if}</header>
   <div class="body stack">
-    {#if restriction}
+    {#if restriction === 'unknown'}
+      <p class="note warn" role="status">This controller did not report access to messaging.</p>
+    {:else if restriction}
       <p class="note info" role="status">Messaging needs the {restriction} role.<RoleNeed need={restriction} what="Manage messaging" /></p>
     {:else if error}
       <p class="note {absent ? 'warn' : 'bad'}" role={absent ? 'status' : 'alert'}>{absent ? 'This controller does not have a messaging gateway.' : error}</p>
@@ -96,28 +99,25 @@
         {#if active.failed_deliveries > 0}
           <p class="note warn slim" role="status">Failed or unconfirmed deliveries: {active.failed_deliveries}. The controller does not retry an unconfirmed send.</p>
         {/if}
-        {#if active.credentials.some(field => !field.stored)}
-          <div class="note warn" role="status">
-            <p>Store the required values on the controller host. Do not paste credentials into the panel.</p>
-            <ul class="plain stack tight">
-              {#each active.credentials.filter(field => !field.stored) as field (field.name)}
-                <li class="wrap-any"><code>entropy-server messaging-secret {tab} {field.name}</code> reads this value from standard input.</li>
-              {/each}
-            </ul>
-          </div>
-        {/if}
+        {#key JSON.stringify([tab, ui.auth.principal?.id, ui.auth.principal?.role, ui.auth.required, active.config === null])}
+          <MessagingCredentials platform={active} refresh={load} />
+        {/key}
+        {#snippet disconnect()}
+          <ConfirmButton label="Disconnect" confirmLabel="Confirm disconnect" danger
+            disabled={disabled} onconfirm={() => write(async () => { await del(path); pair = null; }, 'Platform disconnected. Pair again when you reconnect.')} />
+        {/snippet}
         {#if !active.config || active.state === 'reconnect_required'}
           <div class="cluster">
             <Combo label="Messaging project" bind:value={project} options={projects} placeholder="Search projects"
               loading={ui.projects === null && !ui.projectsError} error={ui.projectsError} empty="Create a project first." />
-            <button class="btn primary" disabled={disabled || !projects.some(row => row.value === project) || active.credentials.some(field => !field.stored)}
+            <button class="btn primary" disabled={disabled || !projects.some(row => row.value === project) || !active.credentials?.length || active.credentials.some(field => field.stored !== true)}
               onclick={() => write(() => put(path, {project_id: project}), 'Connection requested.')}>Connect</button>
+            {#if active.config}{@render disconnect()}{/if}
           </div>
         {:else}
           <div class="cluster">
             <p class="hint wrap-any">Project: {projects.find(row => row.value === active.config.project_id)?.label ?? 'Unavailable'}</p>
-            <ConfirmButton label="Disconnect" confirmLabel="Confirm disconnect" danger
-              disabled={disabled} onconfirm={() => write(async () => { await del(path); pair = null; }, 'Platform disconnected. Pair again when you reconnect.')} />
+            {@render disconnect()}
           </div>
           <div class="cluster">
             <label class="field"><span>Role for new account</span><select bind:value={role} disabled={disabled}><option value="viewer">Viewer</option><option value="operator">Operator</option></select></label>

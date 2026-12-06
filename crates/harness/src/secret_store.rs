@@ -17,6 +17,7 @@ use uuid::Uuid;
 const ALGORITHM: &str = "AES-256-GCM";
 const KEY_LEN: usize = 32;
 const KEY_MODE: u32 = 0o600;
+pub(crate) const MAX_NAMED_SECRET_BYTES: usize = 32_768;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct EncryptedSecret {
@@ -60,7 +61,7 @@ impl SecretStore {
     }
 
     pub(crate) fn save_named(&self, project: &str, name: &str, value: &str) -> Result<(), String> {
-        if value.is_empty() || value.contains('\0') || value.len() > 32_768 {
+        if value.is_empty() || value.contains('\0') || value.len() > MAX_NAMED_SECRET_BYTES {
             return Err("secret must be nonempty, at most 32768 bytes, and contain no NUL".into());
         }
         let encrypted = serde_json::to_string(&self.encrypt(value)?).map_err(|e| e.to_string())?;
@@ -69,6 +70,16 @@ impl SecretStore {
                 "INSERT INTO secrets (project, name, encrypted) VALUES (?1, ?2, ?3)
              ON CONFLICT(project, name) DO UPDATE SET encrypted=excluded.encrypted",
                 rusqlite::params![project, name, encrypted],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub(crate) fn remove_named(&self, project: &str, name: &str) -> Result<(), String> {
+        self.named_connection()?
+            .execute(
+                "DELETE FROM secrets WHERE project=?1 AND name=?2",
+                rusqlite::params![project, name],
             )
             .map_err(|e| e.to_string())?;
         Ok(())

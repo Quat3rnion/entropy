@@ -37,6 +37,14 @@ The host environment variable that supplies a provider or GitLab token is select
 
 `TMPDIR` sets the scratch root; if unset, test fixtures and worktrees use `/arboretum/entropy-tests`. The app launchers own `ENTROPY_LOCAL_APP`, `ENTROPY_ANDROID_TOKEN`, `ENTROPY_ANDROID_GIT`, and `ENTROPY_ANDROID_GIT_HOME`. Do not set them manually.
 
+## Messaging credentials
+
+Sign in as an Admin or Owner. In **Control Center → Messaging**, select the platform and enter its token or password. Save the value, then connect the platform to a project. Entropy encrypts the stored value. The panel shows whether it is stored, but does not show the value again.
+
+To replace or remove a value, disconnect the platform first. After you replace it, connect the platform and pair its users again. Saving a value does not connect the platform or send a test message.
+
+Matrix and email still need their host or account settings from the controller host. Use HTTPS or a trusted local connection when you enter private values.
+
 ## Profile fields and defaults
 
 | Field | Default |

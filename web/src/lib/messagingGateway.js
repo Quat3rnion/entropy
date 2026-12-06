@@ -1,6 +1,16 @@
 export const PLATFORMS = {
   discord: 'Discord', telegram: 'Telegram', slack: 'Slack', email: 'Email', matrix: 'Matrix'
 };
+const credentialLabels = {
+  discord: {token: 'bot token'}, telegram: {token: 'bot token'}, matrix: {token: 'access token'},
+  slack: {token: 'bot token', app_token: 'app token'}, email: {imap_password: 'IMAP password', smtp_password: 'SMTP password'}
+};
+const hostLabels = {matrix: {homeserver: 'Homeserver'}, email: {address: 'Email address', imap_host: 'IMAP host', smtp_host: 'SMTP host'}};
+function label(labels, platform, name) {
+  return Object.hasOwn(labels, platform) && Object.hasOwn(labels[platform], name) ? labels[platform][name] : '';
+}
+export const credentialLabel = (platform, name) => label(credentialLabels, platform, name);
+export const hostLabel = (platform, name) => label(hostLabels, platform, name);
 export const STATES = {
   connected: 'Connected', connecting: 'Connecting', disconnected: 'Disconnected',
   credentials_missing: 'Missing credentials', unavailable: 'Platform unavailable',

@@ -9398,7 +9398,7 @@ export interface paths {
         };
         /**
          * GET messaging
-         * @description Requires the operator role when sign-in is enabled. Platform credentials can only be stored on the controller host.
+         * @description Requires the operator role when sign-in is enabled.
          */
         get: {
             parameters: {
@@ -9447,7 +9447,7 @@ export interface paths {
         get?: never;
         /**
          * PUT messaging/{platform}
-         * @description Requires the operator role when sign-in is enabled. Platform credentials can only be stored on the controller host.
+         * @description Requires the operator role when sign-in is enabled.
          */
         put: {
             parameters: {
@@ -9487,7 +9487,7 @@ export interface paths {
         post?: never;
         /**
          * DELETE messaging/{platform}
-         * @description Requires the operator role when sign-in is enabled. Platform credentials can only be stored on the controller host.
+         * @description Requires the operator role when sign-in is enabled.
          */
         delete: {
             parameters: {
@@ -9525,6 +9525,168 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/messaging/{platform}/credentials/{field}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * PUT messaging/{platform}/credentials/{field}
+         * @description Requires sign-in and the admin role. The platform must be disconnected. Returns only the field name and whether a value is stored. Use token for Discord, Telegram, and Matrix; token or app_token for Slack; imap_password or smtp_password for email. Connection settings stay on the controller host.
+         */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    platform: string;
+                    field: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["MessagingCredentialWrite"];
+                };
+            };
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MessagingCredentialPresence"];
+                    };
+                };
+                /** @description Sign-in is missing or invalid. */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The caller does not have the required role. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The platform has a connection configuration. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The request body exceeds 131072 bytes. */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        /**
+         * DELETE messaging/{platform}/credentials/{field}
+         * @description Requires sign-in and the admin role. The platform must be disconnected. Returns only the field name and whether a value is stored. Use token for Discord, Telegram, and Matrix; token or app_token for Slack; imap_password or smtp_password for email. Connection settings stay on the controller host.
+         */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    platform: string;
+                    field: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful controller response. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MessagingCredentialPresence"];
+                    };
+                };
+                /** @description Sign-in is missing or invalid. */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The caller does not have the required role. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The platform has a connection configuration. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The request body exceeds 0 bytes. */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Controller rejected the request. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/messaging/{platform}/pair": {
         parameters: {
             query?: never;
@@ -9536,7 +9698,7 @@ export interface paths {
         put?: never;
         /**
          * POST messaging/{platform}/pair
-         * @description Requires the operator role when sign-in is enabled. Platform credentials can only be stored on the controller host.
+         * @description Requires the operator role when sign-in is enabled.
          */
         post: {
             parameters: {
@@ -9590,7 +9752,7 @@ export interface paths {
         put?: never;
         /**
          * POST messaging/{platform}/test
-         * @description Requires the operator role when sign-in is enabled. Platform credentials can only be stored on the controller host.
+         * @description Requires the operator role when sign-in is enabled.
          */
         post: {
             parameters: {
@@ -9643,7 +9805,7 @@ export interface paths {
         get?: never;
         /**
          * PUT messaging/{platform}/users/{user}
-         * @description Requires the operator role when sign-in is enabled. Platform credentials can only be stored on the controller host.
+         * @description Requires the operator role when sign-in is enabled.
          */
         put: {
             parameters: {
@@ -20691,6 +20853,14 @@ export interface components {
         MessagingConnection: {
             /** @description Whether there is a configuration, not a successful network connection. */
             connected: boolean;
+        };
+        MessagingCredentialPresence: {
+            name: string;
+            stored: boolean;
+        };
+        MessagingCredentialWrite: {
+            /** @description Private value, at most 32768 UTF-8 bytes with no control characters. */
+            value: string;
         };
         MessagingPairCode: {
             /** @description One-time code to send from the user's private conversation. */

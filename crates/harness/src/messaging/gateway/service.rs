@@ -26,9 +26,7 @@ impl Controller {
         project: &str,
     ) -> Result<(), String> {
         self.board.project(project).map_err(|e| e.to_string())?;
-        let values = credentials(&self.secrets, platform)?;
-        self.gateway
-            .connect(platform, Connect::for_host(project, platform, &values)?)
+        self.gateway.connect(&self.secrets, platform, project)
     }
 
     pub(crate) fn messaging_test(&self, platform: Platform, id: &str) -> Result<(), String> {
@@ -138,6 +136,15 @@ impl Controller {
                     if current.as_ref().is_none_or(|(generation, old, _)| {
                         generation != &conn.generation || old != &values
                     }) {
+                        // A disconnect and credential update may have happened
+                        // between reading the connection and the credential store.
+                        if !matches!(
+                            c.gateway.connection(platform),
+                            Ok(Some(latest)) if latest.generation == conn.generation
+                        ) {
+                            current = None;
+                            continue;
+                        }
                         let Ok(adapter) =
                             adapters::open(platform, &conn.config, &values, conn.since)
                         else {

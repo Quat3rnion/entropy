@@ -129,7 +129,7 @@ impl Route {
 }
 
 use RequestShape::{Json, None as NoBody};
-use Role::{Operator, Viewer};
+use Role::{Admin, Operator, Viewer};
 
 macro_rules! request_shape {
     ("GET") => {
@@ -332,6 +332,18 @@ pub(super) static MESSAGING: &[Route] = &[
         "200",
         "MessagingConnection",
         |api, req| api.messaging_disconnect(req.parts[2])
+    ),
+    json_route!(
+        |api, req| api.messaging_credential(req.parts[2], req.parts[4], Some(req.body));
+        "PUT", "/api/messaging/{platform}/credentials/{field}", Admin,
+        Json("MessagingCredentialWrite"), "200", "MessagingCredentialPresence";
+        signed_in; max_body_bytes [super::messaging_gateway::MAX_CREDENTIAL_BODY_BYTES]
+    ),
+    json_route!(
+        |api, req| api.messaging_credential(req.parts[2], req.parts[4], None);
+        "DELETE", "/api/messaging/{platform}/credentials/{field}", Admin,
+        NoBody, "200", "MessagingCredentialPresence";
+        signed_in; max_body_bytes [0]
     ),
     route!(
         "POST",

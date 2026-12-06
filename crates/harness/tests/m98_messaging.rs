@@ -433,6 +433,238 @@ fn management_requires_operator_and_never_accepts_platform_credentials() {
 }
 
 #[test]
+fn signed_in_admin_can_write_and_remove_messaging_credentials_without_connecting() {
+    let f = GatewayFixture::new();
+    let api = Api::new(f.c.clone());
+    let owner = f.c.auth.setup_owner("owner", "test-pass").unwrap().unwrap();
+    f.c.auth
+        .set_password("admin", Role::Admin, "test-pass")
+        .unwrap();
+    let admin =
+        f.c.auth
+            .authenticate("admin", "test-pass")
+            .unwrap()
+            .unwrap();
+    let path = "/api/messaging/discord/credentials/token";
+    let first = "fixture-discord-secret-initial_862831";
+    let next = "fixture-discord-secret-rotation_254937";
+    let submit = |method, route, body: &str, token, expected| {
+        let (status, text) = api.handle_with_auth(method, route, body, token);
+        assert!(!text.contains(first) && !text.contains(next));
+        assert_eq!(status, expected, "{method} {route}: {text}");
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+    let status = |stored| {
+        let state = submit("GET", "/api/messaging", "", Some(&admin.token), 200);
+        assert_eq!(state["platforms"][0]["state"], "disconnected");
+        assert_eq!(state["platforms"][0]["config"], Value::Null);
+        assert_eq!(
+            state["platforms"][0]["credentials"],
+            json!([{"name":"token","stored":stored}])
+        );
+    };
+    assert_eq!(
+        submit(
+            "PUT",
+            path,
+            &json!({"value":first}).to_string(),
+            Some(&admin.token),
+            200
+        ),
+        json!({"name":"token", "stored":true})
+    );
+    status(true);
+    assert_eq!(
+        submit(
+            "PUT",
+            path,
+            &json!({"value":next}).to_string(),
+            Some(&owner.token),
+            200
+        ),
+        json!({"name":"token", "stored":true})
+    );
+    assert_eq!(
+        f.c.secrets
+            .resolve_named("@messaging", "discord-token")
+            .unwrap(),
+        next
+    );
+    assert!(f
+        .c
+        .secrets
+        .resolve_named(&f.project, "discord-token")
+        .is_err());
+    assert!(f.c.sessions.list(None).unwrap().is_empty());
+    // Check the raw databases and journal/log files, not redacted API views.
+    for file in std::fs::read_dir(&f.root).unwrap() {
+        let file = file.unwrap();
+        if !file.file_type().unwrap().is_file() {
+            continue;
+        }
+        let bytes = std::fs::read(file.path()).unwrap();
+        assert!(!bytes.windows(first.len()).any(|w| w == first.as_bytes()));
+        assert!(!bytes.windows(next.len()).any(|w| w == next.as_bytes()));
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            submit("DELETE", path, "", Some(&admin.token), 200),
+            json!({"name":"token", "stored":false})
+        );
+    }
+    status(false);
+}
+
+#[test]
+fn messaging_credentials_require_explicit_admin_and_refuse_connected_changes() {
+    let f = GatewayFixture::new();
+    let api = Api::new(f.c.clone());
+    let owner = f.c.auth.setup_owner("owner", "test-pass").unwrap().unwrap();
+    f.c.auth.set_required(false).unwrap();
+    let path = "/api/messaging/discord/credentials/token";
+    let replacement = "fixture-discord-refused_285713";
+    let body = json!({"value":replacement}).to_string();
+    for (method, data) in [("PUT", body.as_str()), ("DELETE", "")] {
+        assert_eq!(api.handle(method, path, data).0, 401);
+        assert_eq!(
+            api.handle_with_auth(method, path, data, Some("invalid-session"))
+                .0,
+            401
+        );
+    }
+    for role in [Role::Viewer, Role::Operator] {
+        let name = role.key();
+        f.c.auth.set_password(name, role, "test-pass").unwrap();
+        let user = f.c.auth.authenticate(name, "test-pass").unwrap().unwrap();
+        for (method, data) in [("PUT", body.as_str()), ("DELETE", "")] {
+            assert_eq!(
+                api.handle_with_auth(method, path, data, Some(&user.token))
+                    .0,
+                403
+            );
+        }
+    }
+    let check = |method: &str, route: &str, data: &str, expected| {
+        let (status, response) = api.handle_with_auth(method, route, data, Some(&owner.token));
+        assert!(!response.contains(replacement));
+        assert_eq!(status, expected, "{method} {route}: {response}");
+    };
+    for (platform, field) in [
+        ("discord", "app_token"),
+        ("matrix", "homeserver"),
+        ("email", "address"),
+        ("email", "imap_host"),
+        ("email", "smtp_host"),
+        ("slack", "imap_password"),
+        ("discord", "@messaging"),
+        ("unknown", "token"),
+    ] {
+        let path = format!("/api/messaging/{platform}/credentials/{field}");
+        check("PUT", &path, &body, 400);
+        check("DELETE", &path, "", 400);
+    }
+    for data in [
+        json!({"value":""}),
+        json!({"value":format!("{replacement}\n")}),
+        json!({"value":replacement, "project_id":f.project}),
+        json!({"value":1}),
+        json!([replacement]),
+        json!({"value":"x".repeat(32_769)}),
+    ] {
+        check("PUT", path, &data.to_string(), 400);
+    }
+    check("PUT", path, &" ".repeat(128 * 1024 + 1), 413);
+    check("DELETE", path, &body, 413);
+
+    let p = Platform::Discord;
+    f.connect(p);
+    let mut mock = Mock::default();
+    let peer = f.pair(p, &mut mock, "fixture-user", Role::Viewer);
+    f.permit(p, &peer, Role::Viewer, true);
+    f.api(
+        "POST",
+        "/api/messaging/discord/test",
+        json!({"user":peer}),
+        200,
+    );
+    for (method, data) in [("PUT", body.as_str()), ("DELETE", "")] {
+        check(method, path, data, 409);
+    }
+    assert_eq!(
+        f.c.secrets
+            .resolve_named("@messaging", "discord-token")
+            .unwrap(),
+        TOKEN
+    );
+    assert_eq!(f.users(p)[0]["id"], peer);
+    f.cycle(p, &mut mock);
+    assert!(mock
+        .sent
+        .iter()
+        .any(|message| message.text == "Entropy test message."));
+}
+
+#[test]
+fn messaging_credentials_use_existing_http_session_and_origin_gates() {
+    let f = GatewayFixture::new();
+    let owner = f.c.auth.setup_owner("owner", "test-pass").unwrap().unwrap();
+    let socket = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let address = socket.server_addr().to_ip().unwrap();
+    let origin = format!("http://{address}");
+    let api = Arc::new(Api::new(f.c.clone()).with_local_origin(address));
+    // Only the disconnected platform is used by requests on this server.
+    std::thread::spawn(move || api.serve_bound(socket).unwrap());
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .no_proxy()
+        .build()
+        .unwrap();
+    let url = format!("{origin}/api/messaging/slack/credentials/app_token");
+    let sample = "fixture-only-app-secret_241652";
+    let body = json!({"value":sample}).to_string();
+    let send = |method, source: &str, site: &str, body: &str| {
+        client
+            .request(method, &url)
+            .header("Cookie", format!("entropy_session={}", owner.token))
+            .header("Origin", source)
+            .header("Sec-Fetch-Site", site)
+            .header("Content-Type", "application/json")
+            .body(body.to_owned())
+            .send()
+            .unwrap()
+    };
+    use reqwest::Method;
+    assert_eq!(
+        send(Method::PUT, "https://other.invalid", "cross-site", &body).status(),
+        403
+    );
+    assert_eq!(send(Method::PUT, &origin, "same-site", &body).status(), 403);
+    assert_eq!(
+        send(
+            Method::PUT,
+            &origin,
+            "same-origin",
+            &" ".repeat(128 * 1024 + 1)
+        )
+        .status(),
+        413
+    );
+    let response = send(Method::PUT, &origin, "same-origin", &body);
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["Cache-Control"], "no-store");
+    assert_eq!(
+        response.json::<Value>().unwrap(),
+        json!({"name":"app_token","stored":true})
+    );
+    let response = send(Method::DELETE, &origin, "same-origin", "");
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().unwrap(),
+        json!({"name":"app_token","stored":false})
+    );
+}
+
+#[test]
 fn approvals_and_questions_resolve_in_the_controller_once() {
     use harness::{
         agent::{
