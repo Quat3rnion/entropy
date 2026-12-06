@@ -1313,8 +1313,8 @@ impl Builtin {
                     ["--kill-after=1s"].as_slice()
                 });
                 timeout_args.extend([duration.as_str(), "sh", "-c", command]);
-                let outcome = process
-                    .run(if sandbox.environment.is_some() { "timeout" } else { "/usr/bin/timeout" }, &timeout_args)
+                let (outcome, network_notice) = process
+                    .run_with_network_notice(if sandbox.environment.is_some() { "timeout" } else { "/usr/bin/timeout" }, &timeout_args)
                     .map_err(|e| {
                         let reason = run.and_then(|run| run.cancellation).and_then(|token| token.reason());
                         match reason {
@@ -1344,7 +1344,7 @@ impl Builtin {
                 }
                 Ok(ToolResult {
                     output: format!(
-                        "{}exit {} applied {:?} denied {:?}\n{}{}{}{}{}",
+                        "{}exit {} applied {:?} denied {:?}\n[sandbox network: {}]\n{}{}{}{}{}",
                         outcome
                             .unconfined
                             .as_ref()
@@ -1353,6 +1353,7 @@ impl Builtin {
                         outcome.exit_status,
                         outcome.applied_paths,
                         outcome.denied_paths,
+                        network_notice,
                         stdout,
                         if stderr.trim().is_empty() {
                             String::new()

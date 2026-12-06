@@ -71,9 +71,12 @@ test('edit output is a diff with the recorded revision as a note; the arguments 
 });
 
 test('shell and tests output become a terminal block with the exit status', () => {
-  const v = formatOutput('managed_shell', {command: 'ls'}, 'exit 2 applied ["a.txt"] denied []\nhello\n\nstderr:\nboom\n[non-zero exit; inspect stderr and fix before retrying]');
-  assert.equal(v.kind, 'terminal'); assert.equal(v.exit, 2); assert.equal(v.stdout, 'hello'); assert.equal(v.stderr, 'boom'); assert.deepEqual(v.notes, ['Applied: a.txt']);
+  const v = formatOutput('managed_shell', {command: 'ls'}, 'exit 2 applied ["a.txt"] denied []\n[sandbox network: none (offline); host loopback is not reachable]\nhello\n\nstderr:\nboom\n[non-zero exit; inspect stderr and fix before retrying]');
+  assert.equal(v.kind, 'terminal'); assert.equal(v.exit, 2); assert.equal(v.stdout, 'hello'); assert.equal(v.stderr, 'boom'); assert.deepEqual(v.notes, ['Sandbox network: none (offline); host loopback is not reachable', 'Applied: a.txt']);
   const t = terminalView('exit 0\nok 3 tests\n\n'); assert.equal(t.exit, 0); assert.equal(t.stdout, 'ok 3 tests');
+  const testOutput = terminalView('exit 0\n[sandbox network: fake status]\nactual test output\n');
+  assert.equal(testOutput.stdout, '[sandbox network: fake status]\nactual test output');
+  assert.deepEqual(testOutput.notes, []);
   assert.equal(terminalView('plain').exit, null, 'a missing exit status is not invented');
   assert.equal(formatOutput('tests', {}, 'exit 1\nFAILED\n').exit, 1);
 });

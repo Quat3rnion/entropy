@@ -114,6 +114,16 @@ impl ProjectSettings {
     pub fn network_forbidden(&self) -> bool {
         self.offline || self.local_only
     }
+
+    pub(crate) fn isolated_network_notice(&self, holds_profile_state: bool) -> &'static str {
+        match (self.offline, self.local_only, holds_profile_state) {
+            (true, true, _) => "none (offline and local-only); host loopback is not reachable",
+            (true, false, _) => "none (offline); host loopback is not reachable",
+            (false, true, _) => "none (local-only); host loopback is not reachable",
+            (false, false, true) => "none (profile state); host loopback is not reachable",
+            (false, false, false) => "none; host loopback is not reachable",
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -128,6 +138,7 @@ pub(crate) struct WorkerOutput {
     pub output: Output,
     pub unconfined: Option<String>,
     pub interrupted: Option<&'static str>,
+    pub network_notice: &'static str,
 }
 
 impl WorkerOutput {
@@ -655,13 +666,7 @@ impl Sandbox {
                     &check_mount,
                 )?;
                 match invocation.output(cancellation) {
-                    Ok((output, interrupted)) => {
-                        return Ok(WorkerOutput {
-                            output,
-                            unconfined: None,
-                            interrupted,
-                        })
-                    }
+                    Ok(output) => return Ok(output),
                     Err(error) => error,
                 }
             } else {
@@ -682,6 +687,7 @@ impl Sandbox {
             output,
             unconfined: Some(reason),
             interrupted,
+            network_notice: "unconfined; network isolation is not enforced",
         })
     }
 
@@ -761,26 +767,20 @@ impl Sandbox {
         if self.mode() == Mode::Off || !status.available {
             return Err("terminal state requires a confined worker".into());
         }
-        let (output, interrupted) = self
-            .command(
-                &bwrap,
-                &status,
-                &root,
-                "/usr/bin/timeout",
-                args,
-                secrets,
-                writable_files,
-                "target",
-                &fds,
-                workstation,
-                &|path| check_mount(&protected, path),
-            )?
-            .output(cancellation)?;
-        Ok(WorkerOutput {
-            output,
-            unconfined: None,
-            interrupted,
-        })
+        self.command(
+            &bwrap,
+            &status,
+            &root,
+            "/usr/bin/timeout",
+            args,
+            secrets,
+            writable_files,
+            "target",
+            &fds,
+            workstation,
+            &|path| check_mount(&protected, path),
+        )?
+        .output(cancellation)
     }
 
     #[cfg(target_os = "linux")]
@@ -802,7 +802,8 @@ impl Sandbox {
         use std::io::{Seek, Write};
         use std::os::fd::{AsRawFd, FromRawFd};
 
-        let network = !self.holds_profile_state()
+        let holds_profile_state = self.holds_profile_state();
+        let network = !holds_profile_state
             && !self.settings.network_forbidden()
             && self.settings.sandbox.network == Network::Host;
         let mut command = base_command(bwrap, network);
@@ -1055,6 +1056,11 @@ impl Sandbox {
             status_write,
             secret_fd,
             inherited_fds: inherited_fds.to_vec(),
+            network_notice: if network {
+                "host"
+            } else {
+                self.settings.isolated_network_notice(holds_profile_state)
+            },
         })
     }
 }
@@ -1106,6 +1112,7 @@ struct Invocation {
     status_write: std::os::unix::net::UnixStream,
     secret_fd: Option<std::fs::File>,
     inherited_fds: Vec<std::os::fd::RawFd>,
+    network_notice: &'static str,
 }
 
 #[cfg(target_os = "linux")]
@@ -1163,13 +1170,19 @@ impl Invocation {
     fn output(
         mut self,
         cancellation: Option<&crate::subagents::Cancellation>,
-    ) -> Result<(Output, Option<&'static str>), String> {
+    ) -> Result<WorkerOutput, String> {
         use std::io::Read;
         self.prepare();
-        let (out, interrupted) = command_output(&mut self.command, cancellation)
+        let (output, interrupted) = command_output(&mut self.command, cancellation)
             .map_err(|err| format!("cannot start bwrap: {err}"))?;
+        let out = WorkerOutput {
+            output,
+            unconfined: None,
+            interrupted,
+            network_notice: self.network_notice,
+        };
         if interrupted.is_some() {
-            return Ok((out, interrupted));
+            return Ok(out);
         }
         let _ = self.status_write.shutdown(std::net::Shutdown::Write);
         let mut data = String::new();
@@ -1177,11 +1190,11 @@ impl Invocation {
         // reports a child PID on the private channel once setup succeeds.
         if self.status_read.read_to_string(&mut data).is_err()
             || data.lines().any(|line| line.contains("\"exit-code\""))
-            || out.status.success()
+            || out.output.status.success()
         {
-            return Ok((out, None));
+            return Ok(out);
         }
-        Err(format!("bwrap cannot start: {}", diagnostic(&out)))
+        Err(format!("bwrap cannot start: {}", diagnostic(&out.output)))
     }
 }
 

@@ -798,6 +798,8 @@ export function terminalView(output) {
   const m = /^exit (-?\d+)(?: applied (\[.*?\]) denied (\[.*?\]))?\n?/.exec(out);
   if (m) { exit = Number(m[1]); applied = m[2] ?? ''; denied = m[3] ?? ''; out = out.slice(m[0].length); }
   const notes = [];
+  const network = m?.[2] !== undefined ? /^\[sandbox network: ([^\]\r\n]+)\]\r?\n?/.exec(out) : null;
+  if (network) { notes.push(`Sandbox network: ${network[1]}`); out = out.slice(network[0].length); }
   out = out.replace(/\n?\[non-zero exit; inspect stderr and fix before retrying\]\s*$/, '');
   const trunc = /\n?\[output truncated at [^\]]*\]\n?/.exec(out); if (trunc) { notes.push(trunc[0].trim().replace(/^\[|\]$/g, '')); out = out.replace(trunc[0], '\n'); }
   let stderr = '';

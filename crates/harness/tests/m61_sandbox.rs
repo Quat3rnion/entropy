@@ -282,31 +282,54 @@ fn project_settings_control_host_network_and_offline_overrides_it() {
         "curl --noproxy '*' -fs --max-time 1 http://{}/; echo status:$?",
         site.server_addr()
     );
+    let (listener_guard, done) = std::sync::mpsc::channel::<()>();
     let listener = std::thread::spawn(move || {
-        site.recv_timeout(Duration::from_secs(4))
-            .unwrap()
-            .unwrap()
-            .respond(Response::from_string("local fixture\n"))
-            .unwrap();
-        assert!(site.recv_timeout(Duration::from_secs(1)).unwrap().is_none());
+        let mut requests = 0;
+        while done.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
+            if let Some(request) = site.recv_timeout(Duration::from_millis(50)).unwrap() {
+                requests += 1;
+                request
+                    .respond(Response::from_string("local fixture\n"))
+                    .unwrap();
+            }
+        }
+        requests
     });
-    assert!(!shell(&ctx, &command).unwrap().contains("local fixture"));
+    let output = shell(&ctx, &command).unwrap();
+    assert!(
+        output.contains("[sandbox network: none; host loopback is not reachable]"),
+        "{output}"
+    );
+    assert!(!output.contains("local fixture"), "{output}");
     let current = settings(&api, &project, json!({"sandbox":{"network":"host"}}));
     assert_eq!(current["sandbox"]["mode"], "required");
-    assert!(shell(&ctx, &command).unwrap().contains("local fixture"));
+    let output = shell(&ctx, &command).unwrap();
+    assert!(output.contains("[sandbox network: host]"), "{output}");
+    assert!(output.contains("local fixture"), "{output}");
     settings(
         &api,
         &project,
         json!({"offline":true,"sandbox":{"network":"host"}}),
     );
-    assert!(!shell(&ctx, &command).unwrap().contains("local fixture"));
+    let output = shell(&ctx, &command).unwrap();
+    assert!(
+        output.contains("[sandbox network: none (offline);"),
+        "{output}"
+    );
+    assert!(!output.contains("local fixture"), "{output}");
     settings(
         &api,
         &project,
         json!({"local_only":true,"sandbox":{"network":"host"}}),
     );
-    assert!(!shell(&ctx, &command).unwrap().contains("local fixture"));
-    listener.join().unwrap();
+    let output = shell(&ctx, &command).unwrap();
+    assert!(
+        output.contains("[sandbox network: none (local-only);"),
+        "{output}"
+    );
+    assert!(!output.contains("local fixture"), "{output}");
+    drop(listener_guard);
+    assert_eq!(listener.join().unwrap(), 1);
 }
 
 #[test]
@@ -349,6 +372,10 @@ fn missing_bwrap_modes() {
     let output = shell(&ctx, "echo command-ran").unwrap();
     assert!(
         output.starts_with("unconfined: bwrap unavailable"),
+        "{output}"
+    );
+    assert!(
+        output.contains("[sandbox network: unconfined; network isolation is not enforced]"),
         "{output}"
     );
     assert!(output.contains("command-ran"), "{output}");

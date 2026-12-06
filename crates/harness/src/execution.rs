@@ -579,6 +579,15 @@ impl<'a> ManagedProcess<'a> {
     /// attributed deltas. Disallowed changes are restored to their exact
     /// pre-command bytes, so an unclaimed human edit is never discarded.
     pub fn run(&self, program: &str, args: &[&str]) -> Result<ProcessOutcome, AttributionError> {
+        self.run_with_network_notice(program, args)
+            .map(|(outcome, _)| outcome)
+    }
+
+    pub(crate) fn run_with_network_notice(
+        &self,
+        program: &str,
+        args: &[&str],
+    ) -> Result<(ProcessOutcome, &'static str), AttributionError> {
         let guard = if self.isolation == Isolation::Exclusive {
             Some(
                 EXCLUSIVE
@@ -709,7 +718,7 @@ impl<'a> ManagedProcess<'a> {
         if let Some(reason) = child.interrupted {
             return Err(ClaimError::Io(reason.into()).into());
         }
-        Ok(ProcessOutcome {
+        let outcome = ProcessOutcome {
             isolation: self.isolation,
             exit_status,
             stdout: self.redact_output(stdout.as_ref()),
@@ -725,7 +734,8 @@ impl<'a> ManagedProcess<'a> {
             revision,
             unconfined: child.unconfined,
             terminal_footer,
-        })
+        };
+        Ok((outcome, child.network_notice))
     }
 }
 
