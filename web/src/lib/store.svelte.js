@@ -2,6 +2,7 @@ import {api, post, put, del, readAll, enc, onUnauthorized} from './api.js';
 import {initialAuth, authReduce, roleOf, needOf, credentials} from './auth.js';
 import * as prefs from './prefs.js';
 import {shortId, makeReceipt, pushReceipt, toggleIn, applyCard} from './format.js';
+import {moveRefusalText} from './boardText.js';
 import {readinessTarget} from './catalog.js';
 import {cardContexts} from './context.js';
 import * as themes from './themes.js';
@@ -460,7 +461,8 @@ export async function moveCard(id, status, title = '') {
   const label = title || (ui.board?.cards ?? []).find(c => c.id === id)?.title || shortId(id);
   const ok = await submit(async () => {
     try { const r = await post(`/cards/${enc(id)}/move`, {status}); await reload(); return r; }
-    catch (e) { patchStatus(id, before); throw e; }
+    // A refusal reads in status names; the raw error (API path, HTTP code) stays on `cause`.
+    catch (e) { patchStatus(id, before); throw Object.assign(new Error(moveRefusalText(label, before, status, e)), {status: e.status, detail: e.detail, cause: e}); }
   }, r => (r?.status === status ? `Moved "${label}" to ${status}.` : `Moved "${label}". The controller placed it in ${r?.status ?? 'another status'}, not ${status}.`), label);
   delete ui.moving[id];
   if (!ok) await reload();

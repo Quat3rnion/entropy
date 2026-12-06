@@ -18,8 +18,22 @@
   const built = $derived(buildColumns(ui.sections ?? [], cards, {showArchived: ui.filters.showArchived || ui.filters.status.includes('archived')}));
   const cols = $derived(built.columns);
   let drag = $state(null), over = $state(''), grab = $state(null), live = $state('');
+  // Overflow cue: fade the edge where more columns are hidden, so a cut column does not look like the end of the board.
+  let more = $state({left: false, right: false});
+  function measure(el) { more = {left: el.scrollLeft > 2, right: el.scrollLeft + el.clientWidth < el.scrollWidth - 2}; }
+  let board = null;
+  $effect(() => { cols.length; built.unmapped.length; if (board) measure(board); });
+  function overflowCue(el) {
+    board = el; const update = () => measure(el); update();
+    const ro = new ResizeObserver(update); ro.observe(el);
+    el.addEventListener('scroll', update, {passive: true});
+    return () => { board = null; ro.disconnect(); el.removeEventListener('scroll', update); };
+  }
   const owner = c => { const m = ui.meta[c.id]; return m?.owner === undefined ? null : (m.owner || 'unclaimed'); };
   const openDeps = c => c.dependencies.filter(d => !closesDependency(byId.get(d)?.status)).length;
+  // The card in hand: dragged with the pointer or picked up with the keyboard. Columns show the likely result before the drop.
+  const held = $derived(drag ?? (grab ? cards.find(c => c.id === grab.id) ?? null : null));
+  const refused = col => !!held && held.status !== col.section.status && !likelyMove(held, col.section.status);
 
   function dragStart(e, card) { drag = card; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', card.id); }
   function dragEnd() { drag = null; over = ''; }
@@ -52,16 +66,17 @@
 <div class="k-wrap">
   <p class="sr" role="status" aria-live="assertive">{live}</p>
   <p class="hint k-hint">{#if built.usingDefaults}<b>Default columns (one per status, not saved).</b>{:else}Columns are the project's sections.{/if}<InfoNote topic="moving cards" data-kanban-note>Drag a card to another column, or focus it and press Space, then Left or Right, then Space. On a touch screen, choose the column in the card's Workflow tab. Each column maps to one status. The controller decides every move; a refused move goes back with its error.</InfoNote></p>
-  <div class="kanban" role="group" aria-label="Kanban board" ondragover={edge}>
+  <div class="kanban" class:more-left={more.left} class:more-right={more.right} role="group" aria-label="Kanban board" ondragover={edge} {@attach overflowCue}>
     {#each cols as col, ci (col.section.id)}
-      <section class="k-col" class:over={over === col.section.id} class:hint-ok={drag && likelyMove(drag, col.section.status)} class:hint-no={drag && drag.status !== col.section.status && !likelyMove(drag, col.section.status)}
+      <section class="k-col" class:over={over === col.section.id} class:hint-ok={held && likelyMove(held, col.section.status)} class:hint-no={refused(col)}
         data-section={col.section.id} data-status={col.section.status} aria-label="{col.section.name}, status {col.section.status}, {col.cards.length} cards" ondragover={e => allow(e, col)} ondragleave={() => { if (over === col.section.id) over = ''; }} ondrop={e => drop(e, col)}>
         <header class="k-head"><span class="badge plain" data-status={col.section.status}><span class="shape" aria-hidden="true"></span>{col.section.name}</span><span class="count">{col.cards.length}</span></header>
         <p class="k-map xs faint">status {col.section.status}{#if col.shares} | cards show in {col.shares.name}{/if}</p>
+        {#if over === col.section.id && refused(col)}<p class="k-refuse xs" data-refuse-hint>The controller may refuse this move.</p>{/if}
         <ul class="k-cards plain">
           {#each col.cards as card (card.id)}
             <li><button class="k-card" class:grabbed={grab?.id === card.id} class:dragging={drag?.id === card.id} class:secondary={card.status === 'archived'} draggable="true" data-card={card.id} data-status={card.status}
-              aria-selected={ui.selected === card.id} aria-roledescription="draggable card" aria-keyshortcuts="Space" aria-label="{card.title}, status {card.status}{stallOf(card.id, ui.stalled) ? ', stalled' : ''}, priority {card.priority}{card.forge_unread ? `, ${card.forge_unread} unread forge events` : ''}{ui.moving[card.id] ? ', moving' : ''}"
+              aria-current={ui.selected === card.id ? 'true' : undefined} aria-roledescription="draggable card" aria-keyshortcuts="Space" aria-label="{card.title}, status {card.status}{stallOf(card.id, ui.stalled) ? ', stalled' : ''}, priority {card.priority}{card.forge_unread ? `, ${card.forge_unread} unread forge events` : ''}{ui.moving[card.id] ? ', moving' : ''}"
               ondragstart={e => dragStart(e, card)} ondragend={dragEnd} onclick={() => selectCard(card.id)} onkeydown={e => cardKey(e, card, ci)}>
               <span class="k-title">{card.title} {#if card.labels?.includes('proposal')}<span class="badge plain">Proposal</span>{/if}</span>
               <span class="k-meta"><span class="prio" class:hi={card.priority > 0} class:lo={card.priority < 0}>P{card.priority > 0 ? '+' : ''}{card.priority}</span><code class="xs">{shortId(card.id)}</code>
@@ -90,4 +105,9 @@
 
 <style>
   .forge-wait-link { padding: var(--s-1) var(--s-2) 0; }
+  .kanban.more-right { mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent); }
+  .kanban.more-left { mask-image: linear-gradient(to right, transparent, #000 40px); }
+  .kanban.more-left.more-right { mask-image: linear-gradient(to right, transparent, #000 40px, #000 calc(100% - 40px), transparent); }
+  .k-card[aria-current='true'] { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
+  .k-refuse { margin: 0 var(--s-2); padding: var(--s-1) var(--s-2); border-radius: var(--r-sm); background: var(--warn-bg); color: var(--warn); border: 1px dashed var(--warn-line); }
 </style>

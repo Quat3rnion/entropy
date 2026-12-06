@@ -8,7 +8,8 @@
   import FilterBar from './FilterBar.svelte';
   import {ui, selectCard} from '../lib/store.svelte.js';
   import {api, enc} from '../lib/api.js';
-  import {filterCards, relTime, clock, feedRows, phaseOf, PHASE_LABEL, redactText, redactDeep} from '../lib/format.js';
+  import {filterCards, relTime, clock, feedRows, phaseOf, PHASE_LABEL, redactDeep} from '../lib/format.js';
+  import {eventSummary} from '../lib/boardText.js';
   let loaded = $state(null), errors = $state([]), phase = $state('all'), limit = $state(60), fresh = $state(new Set()), cap = 40;
   let seen = null;
   const target = $derived(filterCards((ui.board?.cards ?? []).filter(c => c.status !== 'draft'), ui.filters, ui.meta)
@@ -35,6 +36,8 @@
   onMount(() => () => { version++; });
 
   const feed = $derived(feedRows(loaded, phase));
+  const titles = $derived(new Map((ui.board?.cards ?? []).map(c => [c.id, c.title])));
+  const titleOf = id => titles.get(id);
   const phases = $derived(['all', ...new Set((loaded ?? []).flatMap(r => (r.events ?? []).map(e => phaseOf(e.kind))))]);
 </script>
 
@@ -60,7 +63,7 @@
                   <time class="faint num" datetime={r.e.at} title={clock(r.e.at)}>{relTime(r.e.at, ui.now)}</time>
                   <code class="truncate" title={r.e.kind}>{r.e.kind}</code>
                   <span class="truncate" title={r.card.title}>{r.card.title}</span>
-                  <span class="truncate muted" title={redactText(r.e.detail)}>{redactText(r.e.detail)}</span>
+                  <span class="truncate muted" title={eventSummary(r.e, titleOf)}>{eventSummary(r.e, titleOf)}</span>
                 </summary>
                 <div class="fbody">
                   <div class="cluster"><StatusMark status={r.card.status} /><button class="btn small" onclick={() => selectCard(r.card.id, 'activity')}>Open card</button><span class="faint xs">{clock(r.e.at)} | seq {r.e.seq}</span></div>

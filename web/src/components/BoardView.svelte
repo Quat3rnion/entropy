@@ -95,7 +95,7 @@
               <tbody>
                 {#if g.status}<tr class="grp"><th colspan="8" scope="colgroup"><span class="cluster"><span class="badge plain" data-status={g.status}><span class="shape" aria-hidden="true"></span>{g.status}</span><span class="count">{g.rows.length}</span><InfoNote topic="status {g.status}">{STATUS_HELP[g.status]}</InfoNote></span></th></tr>{/if}
                 {#each g.rows as c (c.id)}
-                  <tr aria-selected={ui.selected === c.id} class:secondary={c.status === 'archived'} onclick={() => selectCard(c.id)}>
+                  <tr aria-current={ui.selected === c.id ? 'true' : undefined} class:secondary={c.status === 'archived'} onclick={() => selectCard(c.id)}>
                     <td data-label="Priority"><span class="prio" title="Priority {c.priority}" class:hi={c.priority > 0} class:lo={c.priority < 0}>P{c.priority > 0 ? '+' : ''}{c.priority}</span></td>
                     <td data-label="Card" class="wrap"><button class="cell-title" data-row aria-pressed={ui.selected === c.id} onclick={e => { e.stopPropagation(); selectCard(c.id); }}>{c.title}</button>{#if c.labels?.includes('proposal')}<span class="badge plain">Proposal</span>{/if}<span class="cell-sub mono">{c.id.replace(/^card-/, '').slice(0, 8)}</span>{#if cardContextOf(c.id) || cardSpendingOf(c.id)}<span class="row-ctx"><ContextMeter compact snap={cardContextOf(c.id)} name="Card context" /><SpendMark row={cardSpendingOf(c.id)} badge /></span>{/if}{#if (ui.forgeLinks ?? []).some(l => l.card_id === c.id)}<span class="badges forge-cell"><ForgeBadges id={c.id} /></span>{/if}</td>
                     <td data-label="Status"><StatusMark status={c.status} /><StalledMark id={c.id} /><ForgeUnreadBadge count={c.forge_unread} /><PublishBadge publication={c.publish} />{#if c.waiting_on_forge && !c.publish}<ForgeWaitBadge wait={c.waiting_on_forge} />{/if}</td>
@@ -116,3 +116,10 @@
   </section>
   {#key ui.project}<Goals project={ui.project} />{/key}
 {/if}
+
+<style>
+  /* Selected row: aria-current, because aria-selected is not valid on a row of a plain table. */
+  tr[aria-current='true'] { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+  /* ContextMeter and SpendMark render nothing when no data is measured; an empty box must not add a line to the row. */
+  .row-ctx:not(:has(*)) { display: none; }
+</style>

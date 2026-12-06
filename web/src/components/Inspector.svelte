@@ -38,15 +38,14 @@
   import SpendingForm from './SpendingForm.svelte';
   import {phaseLabel} from '../lib/phaseModels.js';
   import {shortId, relTime, clock, redactText, runPresence, stallOf} from '../lib/format.js';
+  import {runForAttempt, quickLabel, autoRunOffered} from '../lib/boardText.js';
 
   // Quick transitions only. Typed operations (specify, block, unblock, changes, complete, archive, contract) are in the Workflow tab.
   // Cancel is accepted from ready and running; the controller refuses it elsewhere.
   const QUICK = {draft: ['ready'], ready: ['pause'], running: ['review', 'pause'], paused: ['resume']};
   const CANCELLABLE = new Set(['ready', 'running', 'plan_ready']);
-  // Automatic runs (M7.22) are offered until the card is finished; the controller answers already_running for a running card.
-  const NO_AUTORUN = new Set(['done', 'canceled', 'archived', 'plan_ready']);
+  // Automatic runs (M7.22) are offered until the card is finished. A running card has a run, so the form is hidden (see autoRunOffered).
   const NEEDS_WORKFLOW = new Set(['triage', 'todo', 'blocked', 'review', 'done', 'canceled']);
-  const label = a => a[0].toUpperCase() + a.slice(1);
 
   const d = $derived(ui.detail);
   const card = $derived(d?.card);
@@ -81,10 +80,13 @@
     api(`/knowledge/artifacts?project=${enc(ui.project)}&kind=card&owner=${enc(id)}`)
       .then(r => { if (id === ui.selected) artifacts = r; }).catch(e => { artifactErr = e.message; });
   });
+  // GET /api/runs/{run_id} takes the run id, not the attempt id: find the attempt's run in the run list first.
   async function checkRun(attemptId) {
     runs[attemptId] = {loading: true};
-    try { runs[attemptId] = {run: await api(`/runs/${enc(attemptId)}`)}; }
-    catch (e) { runs[attemptId] = {error: e.message}; }
+    try {
+      const found = runForAttempt(await api('/runs'), attemptId);
+      runs[attemptId] = found ? {run: await api(`/runs/${enc(found.id)}`)} : {none: true};
+    } catch (e) { runs[attemptId] = {error: e.message}; }
   }
   const lines = text => String(text ?? '').split('\n');
 </script>
@@ -104,7 +106,7 @@
         <div class="cluster">
           <StatusMark status={card.status} /><StalledMark id={card.id} />
           {#if card.labels?.includes('proposal')}<span class="badge plain">Proposal</span>{/if}
-          {#each (bestOfActive ? [] : QUICK[card.status] ?? []) as a (a)}<button class="btn" class:primary={a === QUICK[card.status][0]} disabled={ui.busy} onclick={() => cardAction(a)}>{label(a)}</button>{/each}
+          {#each (bestOfActive ? [] : QUICK[card.status] ?? []) as a (a)}<button class="btn" class:primary={a === QUICK[card.status][0]} disabled={ui.busy} onclick={() => cardAction(a)}>{quickLabel(a)}</button>{/each}
           {#if NEEDS_WORKFLOW.has(card.status)}<button class="btn primary" onclick={() => (ui.tab = 'workflow')}>Workflow actions</button>{/if}
           {#if !bestOfActive && CANCELLABLE.has(card.status)}<ConfirmButton label="Cancel card" confirmLabel="Confirm cancel" disabled={ui.busy} onconfirm={() => cardAction('cancel')} />{/if}
         </div>
@@ -122,7 +124,8 @@
         {#if card.phone_workspace_notice}<p class="note info">{card.phone_workspace_notice}</p>{/if}
         {#if card.plan}{#key card.id}<CardPlan {card} onrunning={markLaunching} />{/key}{/if}
         {#if !card.recipe && !card.phone_workspace_notice}{#key card.id}<CardBestOf {card} onactive={value => bestOfActive = value} />{/key}{/if}
-        {#if !bestOfActive && !card.waiting_on_model && !NO_AUTORUN.has(card.status)}<CardAutoRun {card} onrunning={markLaunching} />{/if}
+        {#if !bestOfActive && !card.waiting_on_model && autoRunOffered(card.status)}<CardAutoRun {card} onrunning={markLaunching} />
+        {:else if !bestOfActive && card.status === 'running'}<p class="hint xs" data-autorun-hidden>A run is in progress, so an automatic run is not offered.</p>{/if}
       {:else}<h2 id="insp-title">{d ? 'Card unavailable' : 'Loading card...'}</h2>{/if}
       {#if d?.errors?.length}<p class="note bad" role="alert">{d.errors.join(' | ')}</p>{/if}
       </div>
@@ -162,6 +165,7 @@
                   {#if runs[a.id]?.run}
                     {@const r = runs[a.id].run}
                     <p class="sub">Run <code>{shortId(r.id)}</code> worker {r.worker}: {r.state}{r.terminal ? `, terminal ${r.terminal}` : ''}, failures {r.failures}, last heartbeat {relTime(r.last_heartbeat)}</p>
+                  {:else if runs[a.id]?.none}<p class="sub" data-run-none>No run is recorded for this attempt.</p>
                   {:else if runs[a.id]?.error}<p class="sub err">{runs[a.id].error}</p>{/if}
                 </li>
               {/each}
