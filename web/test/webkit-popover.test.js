@@ -17,5 +17,6 @@ for (const sel of ['.user-pop', '.info-pop']) {
 }
 
 test('scrolling tab rows leave room under the labels for an overlay scrollbar', () => {
-  assert.match(rule('.seg.scroll'), /padding-bottom: 8px;/);
+  assert.match(rule(".seg.scroll[role='tablist']"), /padding-bottom: 8px;/);
+  assert.doesNotMatch(rule('.seg.scroll'), /padding-bottom/, 'toolbar rows keep the height of the input beside them');
 });

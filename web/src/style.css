@@ -177,8 +177,10 @@ kbd { border: 1px solid var(--line-strong); border-radius: var(--r-sm); padding:
 .seg > button[aria-selected='true'], .seg > button[aria-pressed='true'], .seg > button.on { background: var(--accent-soft); color: var(--text); border-color: var(--accent); }
 .seg > button .count { margin-left: 0; }
 .seg > button:disabled { opacity: 0.45; cursor: not-allowed; }
-/* WebKitGTK draws overlay scrollbars on top of the content (GitHub issue #3): the bottom padding keeps the bar under the labels. */
-.seg.scroll { overflow-x: auto; scrollbar-width: thin; padding-bottom: 8px; }
+.seg.scroll { overflow-x: auto; scrollbar-width: thin; }
+/* WebKitGTK draws overlay scrollbars on top of the content (GitHub issue #3): a scrolling tab row keeps room under its labels. Toolbar
+   rows that sit beside an input keep the input's height, so the room is for tab lists only. */
+.seg.scroll[role='tablist'] { padding-bottom: 8px; }
 .seg.fill { display: flex; width: 100%; }
 
 /* Form fields */
